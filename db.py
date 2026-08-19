@@ -1601,6 +1601,146 @@ class Database:
                 (limit,),
             )]
 
+    # ------------------------------------------------------------------
+    # Artist blocklist (m032)
+    # ------------------------------------------------------------------
+
+    def blocked_artist_keys(self) -> tuple[frozenset, frozenset]:
+        """The blocklist as (match_keys, mb_ids), for the refusal gates.
+
+        Deliberately uncached. Every caller resolves this ONCE per operation
+        -- ``sync.import_artists`` before its worker pool, the ``seekr`` CLI
+        once per scan over the API -- so a per-call SELECT of ten rows buys
+        nothing, and a cache here would need the invalidation machinery
+        ``artist_genres`` carries to protect a read that is never hot.
+
+        Resolving once per operation is not an optimization either: it is
+        what stops an edit made mid-import from leaving one worker refusing
+        a name another already admitted, the same reason ``popular_top_n`` is
+        resolved before that pool rather than inside it.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT match_key, mb_id FROM artist_blocks"
+            ).fetchall()
+        return (
+            frozenset(r["match_key"] for r in rows if r["match_key"]),
+            frozenset(r["mb_id"] for r in rows if r["mb_id"]),
+        )
+
+    def artist_blocks(self) -> list[dict]:
+        """Every block row, with how many library artists each one matches.
+
+        The counts are informational only -- a block gates future adds and
+        never touches a row that already exists (that deletion stays the
+        operator's, through the normal artist-delete path). The page shows
+        them so a name blocked while its artist is already held does not sit
+        there looking effective when it is not.
+
+        Both counts are indexed lookups, NOT scans: `match_key` is the same
+        folding `artists.normalized_name` stores, so idx_artists_normalized_name
+        serves it, and mb_id has its own index. This matters more than it
+        looks -- `artists` carries ~31 MiB of bio text, and m021's lesson is
+        that a per-page-view query which scans it is a multi-second page.
+        tests/test_artist_blocks.py asserts EXPLAIN QUERY PLAN against these
+        exact SQL strings, because an index that stops being used regresses
+        silently.
+        """
+        with self._ro() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, name, match_key, mb_id, note, created_at"
+                " FROM artist_blocks ORDER BY name COLLATE NOCASE"
+            )]
+            keys = [r["match_key"] for r in rows if r["match_key"]]
+            ids = [r["mb_id"] for r in rows if r["mb_id"]]
+            by_key: dict = {}
+            if keys:
+                by_key = {r[0]: r[1] for r in conn.execute(
+                    "SELECT normalized_name, COUNT(*) FROM artists"
+                    " WHERE normalized_name IN (%s)"
+                    " GROUP BY normalized_name"
+                    % ",".join("?" * len(keys)),
+                    keys,
+                )}
+            by_id: dict = {}
+            if ids:
+                by_id = {r[0]: r[1] for r in conn.execute(
+                    "SELECT mb_id, COUNT(*) FROM artists"
+                    " WHERE mb_id IS NOT NULL AND mb_id IN (%s)"
+                    " GROUP BY mb_id"
+                    % ",".join("?" * len(ids)),
+                    ids,
+                )}
+        for r in rows:
+            r["in_library"] = (
+                by_key.get(r["match_key"], 0) if r["match_key"]
+                else by_id.get(r["mb_id"], 0)
+            )
+        return rows
+
+    def add_artist_block(
+        self, *, name: str = "", mb_id: str = "", note: str = "",
+    ) -> int:
+        """Block a name, an MBID, or both. Returns the row id.
+
+        Blocking the same thing twice is not an error -- the existing row's id
+        comes back -- because the operator adding a name they already blocked
+        wants it blocked, which it is. What they must NOT get is a second row
+        that a later unblock only half removes.
+
+        A name+id add where only ONE half is already blocked FILLS IN the
+        other half on the existing row. A plain INSERT OR IGNORE is wrong
+        here: the unique index would swallow the whole statement over the
+        half that collided, and the operator would leave the page believing
+        they had blocked an id that nothing ever checks.
+
+        Read-then-write is safe without extra care because ``_tx`` holds the
+        global write lock for its whole duration.
+        """
+        name = (name or "").strip()
+        mb_id = (mb_id or "").strip().lower()
+        key = normalize_title(name) if name else ""
+        if not key and not mb_id:
+            raise ValueError("a block needs a name or a MusicBrainz id")
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, name, match_key, mb_id FROM artist_blocks"
+                " WHERE (? != '' AND match_key = ?) OR (? != '' AND mb_id = ?)",
+                (key, key, mb_id, mb_id),
+            ).fetchall()
+            if not rows:
+                cur = conn.execute(
+                    "INSERT INTO artist_blocks"
+                    " (name, match_key, mb_id, note, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (name, key, mb_id, (note or "").strip(), _now()),
+                )
+                return int(cur.lastrowid)
+            if len(rows) > 1:
+                # The name is on one row and the id on another. Both are
+                # already blocked, so there is nothing to add and merging
+                # them would silently retire a row the operator can see.
+                return int(rows[0]["id"])
+            row = rows[0]
+            # Fill blanks only. An existing value is the operator's earlier
+            # decision and is not overwritten by a later add.
+            conn.execute(
+                "UPDATE artist_blocks SET"
+                "   name = CASE WHEN name = '' THEN ? ELSE name END,"
+                "   match_key = CASE WHEN match_key = '' THEN ? ELSE match_key END,"
+                "   mb_id = CASE WHEN mb_id = '' THEN ? ELSE mb_id END,"
+                "   note = CASE WHEN note = '' THEN ? ELSE note END"
+                " WHERE id = ?",
+                (name, key, mb_id, (note or "").strip(), row["id"]),
+            )
+            return int(row["id"])
+
+    def remove_artist_block(self, block_id: int) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM artist_blocks WHERE id = ?", (int(block_id),)
+            )
+
     def record_anchor_dispute(
         self, *, name: str, source: str, declared: str, proved: str,
         evidence: list,

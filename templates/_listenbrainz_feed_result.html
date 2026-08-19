@@ -18,7 +18,7 @@
          WAS found, it just has no catalogue, so no row was kept. #}
       {{ result_row("Resolved to an artist with no releases (not added)", summary.empty, summary.empty_names) }}
       {{ result_row("Identity contradicted by the files own tags (not added)", summary.anchor_refused, summary.anchor_refused_names) }}
-      {{ result_row("Compilation credits (not artists, not added)", summary.various_artists, summary.various_artists_names) }}
+      {{ result_row("Blocked (on your blocklist, not added)", summary.blocked, summary.blocked_names) }}
       {{ ambiguous_row(summary.ambiguous, summary.ambiguous_details) }}
       {{ namesake_row(summary.namesakes, summary.namesake_details) }}
       {% if summary.failed %}

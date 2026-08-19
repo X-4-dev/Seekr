@@ -107,9 +107,16 @@ def artist_lookup_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold().strip()
 
 
-# Bucket folders the scan skips outright (mirror of seekr's _SKIP_ARTIST_NAMES)
-# — compilations / various-artists / beets' Non-Album. Not a single artist, so
-# the diagnostic excludes them rather than reporting every track as a no-match.
+# Bucket folders the scan skips outright — compilations / various-artists /
+# beets' Non-Album. Not a single artist, so the diagnostic excludes them rather
+# than reporting every track as a no-match.
+#
+# A STATIC COPY of the names the server's artist_blocks table (m032) ships
+# with. The live list is operator-editable and the scan fetches it over the
+# API; this diagnostic deliberately does not, so its output stays comparable
+# between runs. A folder blocked only by a name the operator ADDED will
+# therefore show up here as a no-match — check /ui/artist-blocks before
+# treating one as a finding.
 _SKIP_FOLDER_KEYS = frozenset(
     artist_lookup_key(n) for n in (
         "Various Artists", "Various", "VA", "#Compilations",

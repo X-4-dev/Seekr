@@ -97,7 +97,7 @@
         </details>
         {% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'identity', 'merge-split-artists'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'artist-blocks', 'identity', 'merge-split-artists'] %}
         <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
           {# Alphabetical: eight tools with no natural running order, so the
@@ -106,6 +106,7 @@
           <div class="nav-group__menu">
             <a href="/ui/downloader" class="{{ 'active' if nav_active == 'downloader' else '' }}">Downloader</a>
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
+            <a href="/ui/artist-blocks" class="{{ 'active' if nav_active == 'artist-blocks' else '' }}">Blocked artists</a>
             <a href="/ui/empty-artists" class="{{ 'active' if nav_active == 'empty-artists' else '' }}">Empty artists</a>
             <a href="/ui/identity" class="{{ 'active' if nav_active == 'identity' else '' }}">Identity</a>
             <a href="/ui/merge-split-artists" class="{{ 'active' if nav_active == 'merge-split-artists' else '' }}">Merge / split artists</a>

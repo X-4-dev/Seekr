@@ -848,7 +848,7 @@ curl -X POST http://localhost:8000/import/listenbrainz-genres \
   -d '{"limit": 500, "overwrite_owned": false}'
 ```
 
-The chart, album-chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, ambiguous, empty, anchor_refused, various_artists, namesakes, failed}` summary (see [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry)) (plus per-importer extras — the album-chart and fresh imports add `feed_albums_marked` / `feed_releases_matched` / `feed_releases_unmatched`, similar adds seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
+The chart, album-chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, ambiguous, empty, anchor_refused, blocked, namesakes, failed}` summary (see [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry)) (plus per-importer extras — the album-chart and fresh imports add `feed_albums_marked` / `feed_releases_matched` / `feed_releases_unmatched`, similar adds seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
 
 ### Users
 
@@ -908,6 +908,31 @@ curl -X POST http://localhost:8000/downloader/resume
 ```
 
 If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit with a "not configured" message; a Soularr 401/403 (key mismatch / no key configured on Soularr) or an unreachable host map to a `502` with an admin-facing reason rather than a generic error. `owned` state is **not** affected by any of this — it is reconciled by `seekr scan`, never by Soularr.
+
+---
+
+## Blocked artists
+
+A list of names and MusicBrainz ids **no importer may add**, maintained by you on `/ui/artist-blocks` (admin only). It is checked at three doors:
+
+- **Every discovery importer**, *before* the worker pool — Last.fm tags, ListenBrainz charts/feeds, Spotify playlists, similar-from-library. A refused entry lands in the panel's `blocked` bucket and still counts toward `requested`, so the buckets account for every name the source offered.
+- **The collection scan and `import-collection`**, as the folder-level skip that tells a compilation bucket from an artist. This fires *before* name-binding, so a `Compilations` folder can never latch onto an already-monitored same-named row.
+- **By MusicBrainz id**, for a folder whose tags carry a blocked identity under a name you didn't anticipate.
+
+The list ships seeded with the compilation credits that used to be hardcoded in three separate places (`Various Artists`, `Various`, `VA`, `V.A.`, `Various Artist`, `Verschiedene`, `Compilation(s)`, `#Compilations`, `Non-Album`, `Verschillende artiesten`, plus the MusicBrainz various-artists UUID). **They are ordinary rows — you can delete any of them.** Deleting `Various Artists` re-admits an entity holding 289,533 release groups; syncing it enumerates that catalogue 100 per page on one thread, measured at 1.2–2.1 hours holding an entire import open. The page warns before it lets you.
+
+Matching is on the **whole name after folding** — case, accents and punctuation are ignored, so `V.A.` and `VA` are one entry — never a substring, so `Various Cruelties` and `Various Production` still import. The folding is the same one `artists.normalized_name` stores, which is also what makes the page's "already in your library" count an indexed lookup rather than a scan.
+
+**A block gates future adds only.** It never touches, hides or deletes an artist you already hold; where one matches, the page says so and links to it, and removing it stays your decision on the artist's own page.
+
+```bash
+# The list, as the `seekr` CLI fetches it once per scan.
+curl -H "X-API-Key: $SEEKR_API_KEY" http://localhost:8000/artist-blocks
+# => [{"id": 1, "name": "Various Artists", "match_key": "various artists",
+#      "mb_id": "", "note": "...", "created_at": "...", "in_library": 0}, ...]
+```
+
+If the CLI can't reach the server it falls back to a built-in copy of the seeded names rather than to nothing — an offline scan must still skip bucket folders, or a `Compilations` folder binds to a real row on the one day the API is down.
 
 ---
 
@@ -1075,7 +1100,7 @@ For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artis
 - **Multi-value tag** (semicolon-separated, used by beets for collaborations like "Artist A vs Artist B") → each contributing artist is resolved and added separately. The album is marked owned under each artist's discography.
 - **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour).
 
-Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row.
+Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row. Both that id and the bucket **folder names** come from the [blocked-artists list](#blocked-artists) you control on `/ui/artist-blocks`; the scan fetches it once at start-up and falls back to a built-in set if the server is unreachable.
 
 **And then the ids are proved, not assumed.** Everything above decides which artist a folder is *about*; the [identity gate](#artist-identity-proving-a-cross-reference-id) decides which **cross-reference ids** the resulting row is allowed to carry. The tags the importer has already read become that artist's reference set — release-group ids, release ids, ISRCs, barcodes, catalogue numbers, tracklists and durations — and each missing source id is looked up *from a release* rather than from the name. An id two reference releases agree on is attached and trusted; one only a single release names is attached but its catalogue quarantined; one nothing supports is not attached at all. Where a folder's own tags prove an artist id that contradicts the anchor the row was created under, the row is **kept** (it owns files on disk) and the contradiction is recorded in `anchor_disputes`.
 
@@ -1110,7 +1135,7 @@ seekr import-collection /path/to/music --monitor-mode all --workers 4
 | `--fallback-report` | none | Write a TSV naming every album that did **not** bind to an artist id from its own tags: the reason, the album's path, and — for albums a Discogs name search resolved — the guessed artist it landed on. This is the work list for tag problems; omitting the flag writes no report. |
 | `--verbose` | off | Debug logging |
 
-The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `albums_skipped_compilation_name`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled. `albums_skipped_compilation_name` counts albums in bucket folders (`Compilations`, `Various Artists`, …) that skipped the Discogs name-search fallback — extend `_SKIP_ARTIST_NAMES` in the `seekr` script to add more such folder names.
+The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `albums_skipped_compilation_name`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled. `albums_skipped_compilation_name` counts albums in bucket folders (`Compilations`, `Various Artists`, …) that skipped the Discogs name-search fallback — add more such folder names on the [blocked-artists page](#blocked-artists) rather than in the script.
 
 **Summary file.** Every successful run writes the same summary it prints to stdout to a file as well — by default `$XDG_CACHE_HOME/seekr/import-summaries/import-collection-<YYYYMMDD-HHMMSS>.txt` (or `~/.cache/seekr/import-summaries/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither is writable). The CLI prints the resolved path at the end of the run. Override the location entirely with `--summary-file PATH`. The file is timestamped per run so history is preserved; delete the directory periodically if you don't want it growing.
 
@@ -1190,7 +1215,7 @@ Beyond those, three outcomes are worth knowing by name:
 | `namesakes` | The entry **did** import, but MusicBrainz holds another real artist of the same name that was passed over. Not a problem and not skipped work — you are simply entitled to know a second one exists, which is the only way you can decide to hold both. Listed with the same one-click **Add** as the ambiguity list. |
 | `empty` | The name resolved to an identity whose sources hold **no releases at all**. The row is not kept, so this bucket is the only record the name was tried. |
 | `anchor_refused` | The reference set *proved* the declared anchor wrong (see [Artist identity](#artist-identity-proving-a-cross-reference-id)). Only ever non-zero with `SEEKR_PROVE_IDENTITY` on. |
-| `various_artists` | A compilation credit (`Various Artists` and friends), refused **before** the worker pool. The entity is real and the id is correct; the problem is that syncing it means enumerating 289,533 release groups, 100 per page, on one thread — which held an entire import for over an hour while the panel said "Importing…". The match is on the exact name, so `Various Cruelties` and `Various Production` still import. |
+| `blocked` | The entry is on your [blocked-artists list](#blocked-artists), so it was refused **before** the worker pool. Seeded with the compilation credits (`Various Artists` and friends): the entity is real and the id is correct, but syncing it means enumerating 289,533 release groups, 100 per page, on one thread — which held an entire import for over an hour while the panel said "Importing…". The match is on the whole name after folding, so `Various Cruelties` and `Various Production` still import. |
 | `source_unavailable` | A source was down mid-resolution. Counted as a **failure** with its own error line naming the artist, not as "already in your library" — and deliberately kept out of `import_drops`, so a later run retries the name instead of a transient 503 becoming a permanent drop. |
 
 Alongside those, `added`, `already_existing`, `no_mbid` and `failed` carry their obvious meanings, and each has a matching `*_names` list so the panel can show you exactly who fell into it.
@@ -1509,10 +1534,10 @@ This happens on the name-based path — the CLI `add` command, the Add page, or 
 Two remedies, in order. If the row now holds **two artists' catalogues**, use **Merge / split artists** (`/ui/merge-split-artists`, admin only) — the split moves the namesake's releases onto their own row, and both actions preview before they write. If the row simply carries a **wrong id**, the merge preview marks any cross-reference that was only ever *guessed* from a name search (that's what `artists.mb_id_origin` / `deezer_id_origin` / `discogs_id_origin` record), so you can see which one to distrust; editing the column directly in the SQLite DB still works and is the shortest route for a single row. Re-running `seekr scan` over the affected artist's folder afterwards is what stops the wrong id being re-derived.
 
 **An import added fewer artists than it requested**
-That is usually correct behaviour, not a failure, and the result panel says which. The buckets always sum back to `requested`: `ambiguous` (MusicBrainz holds several artists of that name — pick one from the panel's list), `empty` (the name resolved, but the identity holds no releases at all), `anchor_refused` (the reference set proved the declared anchor wrong), `various_artists` (a compilation credit, refused before the pool), or an entry no door could place, which is dropped and recorded in the `import_drops` table. Only `failed` and `source_unavailable` are worth retrying as-is. See [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry).
+That is usually correct behaviour, not a failure, and the result panel says which. The buckets always sum back to `requested`: `ambiguous` (MusicBrainz holds several artists of that name — pick one from the panel's list), `empty` (the name resolved, but the identity holds no releases at all), `anchor_refused` (the reference set proved the declared anchor wrong), `blocked` (on your [blocked-artists list](#blocked-artists), refused before the pool), or an entry no door could place, which is dropped and recorded in the `import_drops` table. Only `failed` and `source_unavailable` are worth retrying as-is. See [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry).
 
 **An import panel sits on "Importing…" for a long time**
-Every panel now shows a live `done / total` counter, so first check whether it's moving. A counter still at `0 / N` means the importer's *pre-phase* is running — a playlist scrape, a chart fetch, or the library-wide seed gather the similar-from-library importer does. A counter that has stopped moving means one artist is holding the pool: an artist with an enormous catalogue is enumerated in full, 100 releases per page, sequentially on one thread, and the summary is only published once every worker has drained. `Various Artists` was the pathological case (289,533 release groups, measured at 1.2–2.1 hours for that one entry) and is now refused before the pool, but any genuinely huge discography can still dominate a run.
+Every panel now shows a live `done / total` counter, so first check whether it's moving. A counter still at `0 / N` means the importer's *pre-phase* is running — a playlist scrape, a chart fetch, or the library-wide seed gather the similar-from-library importer does. A counter that has stopped moving means one artist is holding the pool: an artist with an enormous catalogue is enumerated in full, 100 releases per page, sequentially on one thread, and the summary is only published once every worker has drained. `Various Artists` was the pathological case (289,533 release groups, measured at 1.2–2.1 hours for that one entry) and is refused before the pool by the seeded [blocked-artists list](#blocked-artists) — but any genuinely huge discography can still dominate a run, and the fix for a recurring one is to add it to that list.
 
 **Healthcheck failing / container restarting**
 `/health` checks SQLite is reachable. The most common cause of failures is permissions on the `./data` volume — the container runs as UID 1000 and needs write access. `chown -R 1000:1000 ./data` on the host typically resolves it.

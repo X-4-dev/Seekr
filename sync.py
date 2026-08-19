@@ -4806,12 +4806,13 @@ def _import_artist_list(
         # lists artists, not parody uploads.
         "namesakes": 0,
         "namesake_details": [],
-        # Compilation credits refused before the pool (see below). Its own
-        # bucket for the same reason `empty` and `anchor_refused` have one:
-        # `requested` counts these, so folding them into nothing would leave
-        # the buckets silently failing to account for every entry.
-        "various_artists": 0,
-        "various_artists_names": [],
+        # Entries the operator's blocklist refused before the pool (see
+        # below). Its own bucket for the same reason `empty` and
+        # `anchor_refused` have one: `requested` counts these, so folding
+        # them into nothing would leave the buckets silently failing to
+        # account for every entry.
+        "blocked": 0,
+        "blocked_names": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -4832,38 +4833,51 @@ def _import_artist_list(
     if fetch_genres:
         summary["genres_albums_tagged"] = 0
 
-    # A compilation credit is not an artist, and letting one through is what
-    # makes an import look hung. The cost is not in resolving it — the entity
-    # is real and the supplied id is usually correct — it is in syncing it:
-    # MusicBrainz's "Various Artists" holds 289,533 release groups, and
-    # sync_artist enumerates a catalogue in full, 100 per page, sequentially
-    # on one thread. Measured 2026-08-15: 2,896 pages, ~1.2–2.1 hours, while
-    # the `as_completed` loop below withholds the whole run's summary until it
-    # lands. The other 50 of that playlist's 56 artists finished in 35
-    # seconds.
+    # The operator's blocklist (m032), applied before the pool.
+    #
+    # Its seeded entries are the compilation credits, and letting one of those
+    # through is what makes an import look hung. The cost is not in resolving
+    # it — the entity is real and the supplied id is usually correct — it is
+    # in syncing it: MusicBrainz's "Various Artists" holds 289,533 release
+    # groups, and sync_artist enumerates a catalogue in full, 100 per page,
+    # sequentially on one thread. Measured 2026-08-15: 2,896 pages, ~1.2–2.1
+    # hours, while the `as_completed` loop below withholds the whole run's
+    # summary until it lands. The other 50 of that playlist's 56 artists
+    # finished in 35 seconds. But the list is no longer only about
+    # compilations: an operator can block any artist they never want a door
+    # to add, which is why the bucket is named for the mechanism rather than
+    # for what happens to be in it.
     #
     # Refused here rather than in each importer because every door can carry
     # one: a Last.fm tag, a ListenBrainz release feed and a Spotify playlist
     # all credit compilations this way.
     #
-    # The predicate stays trackbridge's. The bridge already had to solve this
-    # (5.8 trap 1) and a second name set here would drift from that one.
+    # Read ONCE, here, rather than per entry: an edit landing mid-import must
+    # not leave one worker refusing a name another already admitted — the
+    # same reason popular_top_n is resolved above rather than inside _do.
+    blocked_keys, blocked_mb_ids = db.blocked_artist_keys()
     addable = []
     for entry in artists:
-        if trackbridge.is_various_artists(entry.get("name")):
-            summary["various_artists"] += 1
-            summary["various_artists_names"].append(entry.get("name") or "")
+        name = entry.get("name") or ""
+        # Either key refuses on its own. The id catches a credit whose name is
+        # translated or unusual; the name catches a door that supplied no id
+        # at all, which most of them do.
+        mb_id = (entry.get("mbid") or "").strip().lower()
+        if (name and normalize_title(name) in blocked_keys) or (
+                mb_id and mb_id in blocked_mb_ids):
+            summary["blocked"] += 1
+            summary["blocked_names"].append(name)
         else:
             addable.append(entry)
     # Sorted here, not with the other buckets at the end of the function: a
-    # list that is ENTIRELY compilation credits returns early below, and would
-    # otherwise be the one case that skipped it.
-    summary["various_artists_names"].sort()
-    if summary["various_artists"]:
+    # list that is ENTIRELY blocked returns early below, and would otherwise
+    # be the one case that skipped it.
+    summary["blocked_names"].sort()
+    if summary["blocked"]:
         log.info(
-            "import: refused %d compilation credit(s) — not artists: %s",
-            summary["various_artists"],
-            ", ".join(sorted(set(summary["various_artists_names"]))),
+            "import: refused %d blocked entr(ies): %s",
+            summary["blocked"],
+            ", ".join(sorted(set(summary["blocked_names"]))),
         )
 
     if not addable:

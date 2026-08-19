@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime, timezone
 from typing import Callable
 
 from matching import normalize_title
@@ -1329,6 +1330,103 @@ def _m031_provenance_quarantined_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m032_artist_blocks(conn: sqlite3.Connection) -> None:
+    """The blocklist, moved out of three hardcoded sets and under the operator.
+
+    Until now "Various Artists is blocked" meant three separate constants that
+    could not be edited without a rebuild and had already drifted apart:
+
+      * `trackbridge._VA_NAMES` (7 names), consumed by the pre-pool refusal in
+        `sync.import_artists` -- the gate that keeps a 289,533-release-group
+        compilation credit from holding a whole import for 1.2-2.1 hours.
+      * `seekr._SKIP_ARTIST_NAMES` (8 names), the collection scan's bucket
+        folder skip.
+      * `seekr._VA_MB_UUIDS` (1 id), the same skip by MusicBrainz id.
+
+    The first compared with a plain `.strip().lower()` and the other two with
+    `artist_lookup_key`, so the same name could be blocked at one door and not
+    the next. This table is one list behind all three.
+
+    NOT a settings key. `settings.py`'s `csv` type splits on commas and
+    validates against a fixed `choices` tuple, so it can hold neither
+    "Earth, Wind & Fire" nor an MBID.
+
+    `match_key` is `matching.normalize_title`, deliberately the SAME folding
+    the `artists.normalized_name` column already stores (m011). That buys two
+    things: the page's "already in your library" count is an indexed lookup on
+    idx_artists_normalized_name rather than a scan of `artists` (31 MiB of bio
+    text, which m021's lesson says a per-page-view query must never touch),
+    and "V.A." / "VA" fold to one row instead of two. It IS more aggressive
+    than the `artist_lookup_key` the scan used before -- punctuation is
+    stripped and '&' folds to 'and' -- so the folder skip now catches a little
+    more. That is the trade the operator control buys back: an over-block is
+    one row-delete away, which it never was when the set was a constant.
+
+    A row carries a name, an mb_id, or both. The partial unique indexes are
+    what keep "block this twice" from becoming two rows; they are partial
+    because the empty string is the "this row does not block by that key"
+    marker and must be allowed to repeat.
+
+    Seeded with the union of all three constants (15 raw names folding to 9
+    distinct keys, plus the VA id) as ORDINARY ROWS. No builtin flag, no
+    floor: the operator can delete any of them, including "Various Artists".
+    Deleting that one re-admits the entry the pre-pool gate exists to refuse,
+    which is why the page warns on it -- but the decision is theirs.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS artist_blocks (
+            id         INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL DEFAULT '',
+            match_key  TEXT NOT NULL DEFAULT '',
+            mb_id      TEXT NOT NULL DEFAULT '',
+            note       TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artist_blocks_match_key
+            ON artist_blocks(match_key) WHERE match_key != '';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artist_blocks_mb_id
+            ON artist_blocks(mb_id) WHERE mb_id != '';
+        """
+    )
+
+    now = datetime.now(timezone.utc).isoformat()
+    # Display forms, in the order the page will show them. The folding
+    # collapses "V.A."->"va" and "#Compilations"->"compilations", so the two
+    # constants' 15 entries seed 9 name rows; INSERT OR IGNORE against the
+    # partial unique index is what absorbs the overlap rather than a
+    # hand-maintained de-duplicated list.
+    seed_names = (
+        ("Various Artists", "MusicBrainz holds 289,533 release groups here."),
+        ("Various", ""),
+        ("VA", ""),
+        ("V.A.", ""),
+        ("Various Artist", ""),
+        ("Verschiedene", ""),
+        ("Compilation", ""),
+        ("Compilations", ""),
+        ("#Compilations", ""),
+        ("Non-Album", "beets' singleton bucket."),
+        ("Verschillende artiesten", "beets' Dutch various-artists label."),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO artist_blocks"
+        " (name, match_key, mb_id, note, created_at) VALUES (?, ?, '', ?, ?)",
+        [(name, normalize_title(name), note, now)
+         for name, note in seed_names],
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO artist_blocks"
+        " (name, match_key, mb_id, note, created_at) VALUES (?, '', ?, ?, ?)",
+        ("Various Artists (MusicBrainz)",
+         "89ad4ac3-39f7-470e-963a-56509c546377",
+         "The MusicBrainz various-artists id, blocked by id so a translated "
+         "or unusual credit name still gets caught.",
+         now),
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1363,6 +1461,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
      False),
     ("031_provenance_quarantined_index", _m031_provenance_quarantined_index,
      False),
+    ("032_artist_blocks", _m032_artist_blocks, False),
 ]
 
 

@@ -3402,6 +3402,94 @@ def empty_artists_delete(
     return RedirectResponse("/ui/empty-artists", status_code=_SEE_OTHER)
 
 
+# ---------------------------------------------------------------------------
+# Blocked artists (m032)
+# ---------------------------------------------------------------------------
+
+_MB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+# Deleting one of these re-admits the entry the pre-pool gate exists to
+# refuse: MusicBrainz's various-artists identity holds 289,533 release groups,
+# and one of them held an entire import for 1.2-2.1 hours. The operator is
+# allowed to do it — that is the point of the list being theirs — but not
+# without being told what it costs, so the page marks these rows.
+_COSTLY_TO_UNBLOCK = frozenset(
+    ("various artists", "various")
+) | frozenset(("89ad4ac3-39f7-470e-963a-56509c546377",))
+
+
+def _artist_blocks_page(
+    request: Request, error: str = "", status_code: int = 200,
+):
+    blocks = request.app.state.db.artist_blocks()
+    for b in blocks:
+        b["warn_on_delete"] = (
+            b["match_key"] in _COSTLY_TO_UNBLOCK
+            or b["mb_id"] in _COSTLY_TO_UNBLOCK
+        )
+    return templates.TemplateResponse(
+        request,
+        "artist_blocks.html",
+        _ctx(request, nav_active="artist-blocks", blocks=blocks, error=error),
+        status_code=status_code,
+    )
+
+
+@router.get("/ui/artist-blocks", include_in_schema=False)
+def artist_blocks_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _artist_blocks_page(request)
+
+
+@router.post("/ui/artist-blocks/add", include_in_schema=False)
+def artist_blocks_add(
+    request: Request,
+    csrf: str = Form(""),
+    name: str = Form(""),
+    mb_id: str = Form(""),
+    note: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    name = name.strip()
+    mb_id = mb_id.strip()
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if not name and not mb_id:
+        return _artist_blocks_page(
+            request, error="Enter a name, a MusicBrainz id, or both.",
+            status_code=_BAD,
+        )
+    if mb_id and not _MB_UUID_RE.match(mb_id):
+        return _artist_blocks_page(
+            request,
+            error="That is not a MusicBrainz id (expected a UUID like "
+                  "89ad4ac3-39f7-470e-963a-56509c546377).",
+            status_code=_BAD,
+        )
+    request.app.state.db.add_artist_block(
+        name=name, mb_id=mb_id, note=note.strip()
+    )
+    return RedirectResponse("/ui/artist-blocks", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/artist-blocks/{block_id}/delete", include_in_schema=False)
+def artist_blocks_delete(
+    request: Request, block_id: int, csrf: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    request.app.state.db.remove_artist_block(block_id)
+    return RedirectResponse("/ui/artist-blocks", status_code=_SEE_OTHER)
+
+
 def _empty_sweep_ctx(*, running: bool) -> dict:
     state = _empty_sweep_state
     return {

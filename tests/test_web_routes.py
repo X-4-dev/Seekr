@@ -7195,6 +7195,94 @@ class MergeSplitArtistsSplitRouteTest(_RouteFixture):
             ["Sequence", "Time Flies"])
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ArtistBlocksPageTest(_RouteFixture):
+    """The admin page for the operator-controlled blocklist (m032)."""
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_page_renders_the_seeded_list(self):
+        r = self.client.get("/ui/artist-blocks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Various Artists", r.text)
+        self.assertIn("Non-Album", r.text)
+
+    def test_page_is_linked_from_the_admin_nav(self):
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn("/ui/artist-blocks", r.text)
+
+    def test_add_and_remove_a_block(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/artist-blocks/add", headers=_HEADERS,
+                data={"name": "Nickelback", "mb_id": "", "note": "no"},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        keys, _ = self.db.blocked_artist_keys()
+        self.assertIn("nickelback", keys)
+
+        block_id = next(b["id"] for b in self.db.artist_blocks()
+                        if b["name"] == "Nickelback")
+        with self._no_csrf():
+            self.client.post(f"/ui/artist-blocks/{block_id}/delete",
+                             headers=_HEADERS, follow_redirects=False)
+        keys, _ = self.db.blocked_artist_keys()
+        self.assertNotIn("nickelback", keys)
+
+    def test_an_empty_submission_is_refused_with_a_message(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/artist-blocks/add", headers=_HEADERS,
+                data={"name": "", "mb_id": "", "note": ""},
+            )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Enter a name", r.text)
+
+    def test_a_malformed_musicbrainz_id_is_refused(self):
+        """Storing a non-UUID would create a row that can never match, which
+        looks blocked on the page and is not."""
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/artist-blocks/add", headers=_HEADERS,
+                data={"name": "", "mb_id": "not-a-uuid", "note": ""},
+            )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("not a MusicBrainz id", r.text)
+
+    def test_the_costly_rows_carry_a_warning_on_delete(self):
+        """Unblocking 'Various Artists' re-admits a 289,533-release-group
+        entry. The operator is allowed to; they are not allowed to do it
+        without being told."""
+        r = self.client.get("/ui/artist-blocks", headers=_HEADERS)
+        self.assertIn("289,533", r.text)
+
+    def test_the_page_reports_matching_library_artists(self):
+        self._artist("Various Artists")
+        r = self.client.get("/ui/artist-blocks", headers=_HEADERS)
+        self.assertIn("1 artist", r.text)
+
+    def test_the_api_serves_the_list_for_the_cli(self):
+        r = self.client.get("/artist-blocks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        keys = {row["match_key"] for row in r.json() if row["match_key"]}
+        self.assertIn("various artists", keys)
+
+    def test_csrf_is_enforced_on_the_write_routes(self):
+        r = self.client.post(
+            "/ui/artist-blocks/add", headers=_HEADERS,
+            data={"name": "Nickelback"}, follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 403)
+        keys, _ = self.db.blocked_artist_keys()
+        self.assertNotIn("nickelback", keys)
+
+
 class DownloaderImportActionTest(unittest.TestCase):
     def test_ui_downloader_import_is_accepted(self):
         # /ui/downloader/{action} is allowlisted, so "import" must be added or

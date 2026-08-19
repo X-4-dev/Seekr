@@ -445,6 +445,27 @@ class _FakeResolver:
         return self._rg_counts.get(mb_id, 25)
 
 
+# What migration m032 seeds the artist_blocks table with, folded the way the
+# gate folds a candidate name. Derived from the migration rather than retyped,
+# so a change to the seed cannot leave these tests asserting a list nothing
+# ships.
+def _seeded_blocks():
+    import sqlite3
+    import migrations
+    conn = sqlite3.connect(":memory:")
+    try:
+        migrations.run(conn)
+        rows = conn.execute(
+            "SELECT match_key, mb_id FROM artist_blocks").fetchall()
+    finally:
+        conn.close()
+    return (frozenset(k for k, _ in rows if k),
+            frozenset(i for _, i in rows if i))
+
+
+_SEEDED_BLOCKS = _seeded_blocks()
+
+
 class _FakeDb:
     """Minimal db stand-in for the importer's wanted-marking path.
 
@@ -452,10 +473,17 @@ class _FakeDb:
     a monitor-all import actually lands albums on the Wanted page.
     """
 
-    def __init__(self, needs_track_sync=False):
+    def __init__(self, needs_track_sync=False, blocks=None):
         self._needs_track_sync = needs_track_sync
         self.wanted_calls = []
         self.monitor_calls = []
+        # The blocklist the pre-pool gate reads (m032). Defaults to the names
+        # the migration seeds, so a test that says nothing about blocking sees
+        # the behaviour a fresh install has.
+        self._blocks = _SEEDED_BLOCKS if blocks is None else blocks
+
+    def blocked_artist_keys(self):
+        return self._blocks
 
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync
@@ -734,15 +762,15 @@ class ImportLastfmTagTest(unittest.TestCase):
             )
         self.assertEqual(added, ["Real"], "Various Artists reached the pool")
         self.assertEqual(summary["added"], 1)
-        self.assertEqual(summary["various_artists"], 1)
-        self.assertEqual(summary["various_artists_names"], ["Various Artists"])
+        self.assertEqual(summary["blocked"], 1)
+        self.assertEqual(summary["blocked_names"], ["Various Artists"])
         # requested still counts it, so the buckets account for every entry.
         self.assertEqual(summary["requested"], 2)
 
     def test_various_artists_spellings_are_all_refused(self):
-        # The predicate is trackbridge's, which already had to solve this for
-        # the track bridge; the point of this test is that the importer keeps
-        # using THAT set rather than growing a second one that drifts.
+        # Every one of these folds onto a key the m032 seed carries. The
+        # folding is normalize_title, so "v.a." reaches the same row as "VA"
+        # rather than needing its own.
         for name in ("Various Artists", "various artists", "VARIOUS",
                      "VA", "v.a.", "Compilation"):
             with self.subTest(name=name):
@@ -752,12 +780,12 @@ class ImportLastfmTagTest(unittest.TestCase):
                         _FakeDb(), "shoegaze", 25,
                     )
                 add_mock.assert_not_called()
-                self.assertEqual(summary["various_artists"], 1)
+                self.assertEqual(summary["blocked"], 1)
 
     def test_a_real_artist_whose_name_merely_contains_various_is_added(self):
-        # The guard is an exact-name match, not a substring: refusing these
-        # would silently drop real artists, which is worse than the slowness
-        # it exists to prevent.
+        # The guard is a whole-name match after folding, not a substring:
+        # refusing these would silently drop real artists, which is worse than
+        # the slowness it exists to prevent.
         for name in ("Various Cruelties", "Various Production", "VA VA VOOM"):
             with self.subTest(name=name):
                 with patch.object(sync, "add_and_sync_artist") as add_mock:
@@ -769,7 +797,7 @@ class ImportLastfmTagTest(unittest.TestCase):
                         _FakeDb(), "shoegaze", 25,
                     )
                 add_mock.assert_called_once()
-                self.assertEqual(summary["various_artists"], 0)
+                self.assertEqual(summary["blocked"], 0)
                 self.assertEqual(summary["added"], 1)
 
     # -- Task 6b: which of the importer's ids are guesses -------------------

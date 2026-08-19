@@ -2041,7 +2041,7 @@ def _scan_tag_identity_override(
     only ever rebinds to an artist that *shares the folder name*."""
     mb_tags = [
         t for t in tag_ids
-        if _classify_id(t) == "musicbrainz" and t not in _VA_MB_UUIDS
+        if _classify_id(t) == "musicbrainz" and t not in _blocked_mb_ids
     ]
     # No MB tag, or the bound row has no mb_id to compare against → can't tell
     # they disagree; leave the name binding alone.
@@ -2690,6 +2690,11 @@ def _run_scan(
 ) -> int:
     c = client()
 
+    # Before anything reads a folder name: the operator's blocklist decides
+    # which folders are buckets rather than artists, and getting that wrong
+    # binds a "Compilations" folder to a real row.
+    log.info("%s", load_artist_blocks())
+
     # slim=1: only the identity + cross-ref columns _make_record reads (old
     # servers ignore it and return the full superset rows).
     artists_resp = c.get("/artists", slim=1)
@@ -3036,42 +3041,96 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Skip these well-known "various artists" / compilation IDs — importing
-# them as a single artist creates a row with tens of thousands of
-# attached albums.
-_VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
-
-# Folder names that denote a compilation / various-artists / non-album bucket
-# rather than a real artist. The _VA_MB_UUIDS set above skips these when they
-# carry the VA *tag*; this set is the by-name equivalent. It guards two paths:
-# the Discogs name-search fallback (an untagged "Compilations" folder would
-# otherwise burn a rate-limited search per album and resolve to a junk row),
-# and — more importantly — the folder-level skip in scan/import-collection,
-# which fires BEFORE name-binding so a bucket folder never latches onto an
-# already-monitored same-named row (e.g. a stray "Compilations" artist that
-# got added once and now silently swallows every compilation). Compared via
-# artist_lookup_key, so case/whitespace/Unicode variants all match. "Non-Album"
-# is beets' singleton bucket; "Verschillende artiesten" is the Dutch VA label
-# beets writes under a non-English locale. Extend as needed for other buckets.
-_SKIP_ARTIST_NAMES = frozenset(
-    artist_lookup_key(n) for n in (
-        "Various Artists",
-        "Various",
-        "VA",
-        "#Compilations",
-        "Compilations",
-        "Compilation",
-        "Non-Album",
-        "Verschillende artiesten",
-    )
+# The blocklist. It lives in the server's `artist_blocks` table (m032), under
+# the operator's control, and load_artist_blocks() below fetches it once per
+# scan. These two constants are the FALLBACK used when the server can't be
+# reached: an offline scan must still skip a bucket folder rather than let it
+# latch onto a real row, so falling back to nothing is not an option.
+#
+# They guard two paths: the Discogs name-search fallback (an untagged
+# "Compilations" folder would otherwise burn a rate-limited search per album
+# and resolve to a junk row), and — more importantly — the folder-level skip
+# in scan/import-collection, which fires BEFORE name-binding so a bucket
+# folder never latches onto an already-monitored same-named row (e.g. a stray
+# "Compilations" artist that got added once and now silently swallows every
+# compilation). The id set does the same for a folder carrying the VA *tag*:
+# importing that identity as a single artist creates a row with tens of
+# thousands of attached albums.
+#
+# "Non-Album" is beets' singleton bucket; "Verschillende artiesten" is the
+# Dutch VA label beets writes under a non-English locale. Add to the server's
+# list rather than to these — these only ever run when it is unreachable.
+_BUILTIN_BLOCK_NAMES = (
+    "Various Artists",
+    "Various",
+    "VA",
+    "V.A.",
+    "Various Artist",
+    "Verschiedene",
+    "#Compilations",
+    "Compilations",
+    "Compilation",
+    "Non-Album",
+    "Verschillende artiesten",
 )
+_BUILTIN_BLOCK_MB_IDS = ("89ad4ac3-39f7-470e-963a-56509c546377",)
+
+# Compared via normalize_title, NOT artist_lookup_key. That is the folding the
+# server stores in artist_blocks.match_key and in artists.normalized_name, and
+# both sides must fold identically or a name blocked on the page would not be
+# blocked by the scan. It is more aggressive than artist_lookup_key was here —
+# punctuation is stripped and '&' folds to 'and' — so "V.A." and "VA" are now
+# one entry rather than two. tests/test_artist_blocks.py asserts this CLI's
+# normalize_title and the server's agree over a corpus.
+_SKIP_ARTIST_NAMES = frozenset(
+    normalize_title(n) for n in _BUILTIN_BLOCK_NAMES
+)
+_VA_MB_UUIDS = frozenset(_BUILTIN_BLOCK_MB_IDS)
+
+# The live sets the predicates read. Start as the built-ins so any command
+# that never calls load_artist_blocks() behaves exactly as it did before.
+_blocked_name_keys = _SKIP_ARTIST_NAMES
+_blocked_mb_ids = _VA_MB_UUIDS
+
+
+def load_artist_blocks() -> str:
+    """Fetch the operator's blocklist from the server. Returns a log line.
+
+    Deliberately NOT api_get: that exits the process on failure, and a scan
+    that can reach the filesystem but not the API should still run with the
+    built-ins rather than die. A fetch that comes back empty is honoured as
+    empty — an operator who deleted every row meant it.
+    """
+    global _blocked_name_keys, _blocked_mb_ids
+    try:
+        result = client().get("/artist-blocks")
+        if request_failed(result):
+            raise RuntimeError(result.detail or f"HTTP {result.status_code}")
+        rows = result  # the client returns the parsed JSON body directly
+        if not isinstance(rows, list):
+            raise RuntimeError("unexpected payload")
+    except Exception as exc:
+        return (
+            f"blocklist: could not reach the server ({exc}) — "
+            f"using the {len(_SKIP_ARTIST_NAMES)} built-in names"
+        )
+    _blocked_name_keys = frozenset(
+        (r.get("match_key") or "") for r in rows if r.get("match_key")
+    )
+    _blocked_mb_ids = frozenset(
+        (r.get("mb_id") or "") for r in rows if r.get("mb_id")
+    )
+    return (
+        f"blocklist: {len(_blocked_name_keys)} name(s) and "
+        f"{len(_blocked_mb_ids)} MusicBrainz id(s) from the server"
+    )
 
 
 def _is_skippable_collection_dir(artist_name: str) -> bool:
     """True for non-artist bucket folders (compilations, various-artists,
     beets' Non-Album) that must not be resolved or matched as a single
     artist. Applied at the top of the scan / import per-folder workers."""
-    return artist_lookup_key(artist_name) in _SKIP_ARTIST_NAMES
+    return normalize_title(artist_name) in _blocked_name_keys
 
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
@@ -5274,7 +5333,7 @@ def _resolve_tag_id(
 
     cls = _classify_id(tag_id)
     if cls == "musicbrainz":
-        if tag_id in _VA_MB_UUIDS:
+        if tag_id in _blocked_mb_ids:
             _bump(ctx, "albums_skipped_various_artists")
             _reject("va_uuid")
             return None
@@ -5448,7 +5507,7 @@ def _resolve_from_name(
     # Compilation / various-artists bucket folders aren't real artists.
     # Skip the name search outright — it only wastes a rate-limited Discogs
     # call and, at best, resolves to a junk artist row. Mirrors the
-    # _VA_MB_UUIDS tag skip in _resolve_tag_id, but keyed on the folder name.
+    # blocked-id tag skip in _resolve_tag_id, but keyed on the folder name.
     if artist_lookup_key(dir_name) in _SKIP_ARTIST_NAMES:
         _bump(ctx, "albums_skipped_compilation_name")
         log.debug("skipping name-search fallback for bucket folder: %s", dir_name)
@@ -5556,7 +5615,7 @@ def _rows_named_by_tag(
     """
     cls = _classify_id(tag_id)
     if cls == "musicbrainz":
-        if tag_id in _VA_MB_UUIDS:
+        if tag_id in _blocked_mb_ids:
             return []
         rec = ctx.monitored_by_mb.get(tag_id)
         return [rec] if rec is not None else []
@@ -6633,6 +6692,10 @@ def _run_import_collection(
     fallback_report: Optional[Path] = None,
 ) -> int:
     ID3, ID3NoHeaderError, tqdm, MutagenFile = _require_collection_deps()
+
+    # Before the walk: the same blocklist the scan loads decides which folders
+    # are compilation buckets rather than artists.
+    log.info("%s", load_artist_blocks())
 
     collection: Optional[dict[str, dict[str, AlbumMeta]]] = None
     cached: Optional[dict[str, dict[str, AlbumMeta]]] = None

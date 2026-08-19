@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Blocked artists — seekr{% endblock %}
+{% block content %}
+<h1>Blocked artists</h1>
+<p class="lead">
+  Names and MusicBrainz ids no importer may add. Every discovery door — Last.fm,
+  ListenBrainz, Spotify playlists, similar-from-library — checks this list
+  <em>before</em> it starts work, and the collection scan uses it to tell a
+  bucket folder from an artist.
+</p>
+<p class="lead">
+  A block gates what gets added from here on. It never touches, hides, or
+  deletes an artist you already hold — if one is already in the library the
+  table says so, and removing it stays your call on the artist's own page.
+</p>
+
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Block an artist</h2>
+  </header>
+  <form method="post" action="/ui/artist-blocks/add" class="user-add">
+    <label>Name
+      {# Neither field is `required`: a block may be by name, by id, or both,
+         and the server rejects the case where both are empty. Marking either
+         required in HTML would make the id-only block unreachable. #}
+      <input type="text" name="name" autocomplete="off" maxlength="200"
+             title="Matched after folding — case, accents and punctuation are ignored, so “V.A.” and “VA” are the same block">
+    </label>
+    <label>MusicBrainz id
+      <input type="text" name="mb_id" autocomplete="off" maxlength="36"
+             placeholder="optional"
+             title="Blocks by identity rather than by spelling, so a translated or unusual credit name is still caught">
+    </label>
+    <label>Note
+      <input type="text" name="note" autocomplete="off" maxlength="200"
+             placeholder="optional — why you blocked it">
+    </label>
+    <button type="submit" class="ghost">Block</button>
+  </form>
+</section>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Blocked ({{ blocks|length }})</h2>
+  </header>
+  {% if not blocks %}
+  <p class="muted">Nothing is blocked. Every name any importer offers will be
+    added, including compilation credits — “Various Artists” alone is 289,533
+    release groups and has been measured holding a single import for over an
+    hour.</p>
+  {% else %}
+  <div class="table-scroll">
+  <table class="albums">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Matches on</th>
+        <th>Note</th>
+        <th>In your library</th>
+        <th>Blocked</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for b in blocks %}
+      <tr>
+        <td>{{ b.name or '—' }}</td>
+        <td class="muted">
+          {%- if b.match_key %}<code>{{ b.match_key }}</code>{% endif -%}
+          {%- if b.match_key and b.mb_id %} + {% endif -%}
+          {%- if b.mb_id %}<code>{{ b.mb_id }}</code>{% endif -%}
+        </td>
+        <td class="muted">{{ b.note or '—' }}</td>
+        <td>
+          {%- if b.in_library %}
+          {# The count is informational: the block did not put these here and
+             will not take them away. The link is the only action offered. #}
+          <a href="/ui?q={{ b.name|urlencode }}">{{ b.in_library }} artist{{ '' if b.in_library == 1 else 's' }}</a>
+          {%- else %}<span class="muted">—</span>{% endif -%}
+        </td>
+        <td class="muted">{{ b.created_at[:10] if b.created_at else '—' }}</td>
+        <td class="actions">
+          {# data-confirm is the shared #modal dialog in base.html. The costly
+             rows get a longer warning because unblocking one re-admits an
+             entry measured at 1.2–2.1 hours inside a single import. #}
+          <form method="post" action="/ui/artist-blocks/{{ b.id }}/delete"
+                class="inline-form"
+                data-confirm="{% if b.warn_on_delete %}Unblock {{ b.name }}? This is a compilation credit — MusicBrainz holds 289,533 release groups under it, and importing one has been measured holding an entire import for 1.2–2.1 hours.{% else %}Unblock {{ b.name }}? Importers will be free to add it again.{% endif %}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button type="submit" class="link">Unblock</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

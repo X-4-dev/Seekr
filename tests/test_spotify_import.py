@@ -82,13 +82,36 @@ class _FakeResolver:
                  "exact": True, "disambiguation": ""}]
 
 
+# The blocklist m032 seeds, read from the migration rather than retyped so
+# these tests cannot assert a list nothing ships.
+def _seeded_blocks():
+    import sqlite3
+    import migrations
+    conn = sqlite3.connect(":memory:")
+    try:
+        migrations.run(conn)
+        rows = conn.execute(
+            "SELECT match_key, mb_id FROM artist_blocks").fetchall()
+    finally:
+        conn.close()
+    return (frozenset(k for k, _ in rows if k),
+            frozenset(i for _, i in rows if i))
+
+
+_SEEDED_BLOCKS = _seeded_blocks()
+
+
 class _FakeDb:
     """Minimal db stand-in for the importer's wanted-marking path."""
 
-    def __init__(self, needs_track_sync=False):
+    def __init__(self, needs_track_sync=False, blocks=None):
         self._needs_track_sync = needs_track_sync
         self.wanted_calls = []
         self.monitor_calls = []
+        self._blocks = _SEEDED_BLOCKS if blocks is None else blocks
+
+    def blocked_artist_keys(self):
+        return self._blocks
 
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync
@@ -187,8 +210,8 @@ class ImportSpotifyArtistsModeTest(unittest.TestCase):
                 _sources(tracks), _FakeDb(), _PID, mode="artists",
             )
         self.assertEqual(added, ["A", "B"])
-        self.assertEqual(summary["various_artists"], 1)
-        self.assertEqual(summary["various_artists_names"], ["Various Artists"])
+        self.assertEqual(summary["blocked"], 1)
+        self.assertEqual(summary["blocked_names"], ["Various Artists"])
         self.assertEqual(summary["added"], 2)
         # It was a credited artist on the playlist, so it is still counted as
         # one: the refusal is an outcome, not a rewriting of what was found.

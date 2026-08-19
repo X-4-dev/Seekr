@@ -1045,6 +1045,23 @@ def list_genres():
     return db.get_all_genres()
 
 
+@app.get("/artist-blocks")
+def list_artist_blocks():
+    """The operator's blocklist (m032), for the host-side `seekr` CLI.
+
+    The CLI cannot import the server's modules, so this is how its collection
+    scan learns which folders are bucket folders rather than artists. It
+    fetches once per scan and falls back to its own built-in constant if this
+    is unreachable — an offline scan must still skip `Compilations` rather
+    than bind it to a real row.
+
+    Returned as raw rows rather than a pre-folded set: the CLI hand-copies
+    `normalize_title` already, and shipping the display names lets its log
+    say which entry refused a folder.
+    """
+    return db.artist_blocks()
+
+
 # IMPORTANT: literal-path routes (/artists/search, /artists/search/releases/...)
 # MUST be declared BEFORE the variable /artists/{artist_id} route.
 # FastAPI matches routes in registration order; if the variable route came

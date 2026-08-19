@@ -1536,6 +1536,11 @@ class ImportGenreBatchingTest(unittest.TestCase):
             def __init__(self):
                 self.bulk_calls = []
 
+            def blocked_artist_keys(self):
+                # Nothing blocked: this test is about genre batching, and a
+                # seeded list would only add a name neither entry uses.
+                return frozenset(), frozenset()
+
             def get_albums_for_artist(self, artist_id):
                 return [dict(a) for a in albums[artist_id]]
 
