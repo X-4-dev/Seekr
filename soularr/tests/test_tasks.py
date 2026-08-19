@@ -45,3 +45,42 @@ class TestRequestForceImport:
         assert snap["drain_deadline_at"] is None
         assert snap["last_result"] is None
         assert snap["imported"] == 0
+
+
+class TestCompletionRecord:
+    def test_record_then_already_completed(self, s):
+        assert s.tasks.already_completed(7) is False
+        assert s.tasks.record_completed(7) is True
+        assert s.tasks.already_completed(7) is True
+
+    def test_a_different_nonce_is_not_completed(self, s):
+        s.tasks.record_completed(7)
+        assert s.tasks.already_completed(8) is False
+
+    def test_none_nonce_is_never_completed(self, s):
+        # A nonce-less request has no identity to record, so it can never be
+        # suppressed — it simply runs.
+        s.tasks.record_completed(7)
+        assert s.tasks.already_completed(None) is False
+
+    def test_record_with_no_path_configured_is_a_noop(self, s):
+        s.force_import_file_path = None
+        assert s.tasks.record_completed(7) is False
+
+    def test_corrupt_record_reads_as_not_completed(self, s):
+        with open(s.force_import_file_path, "w") as f:
+            f.write("{ not json")
+        assert s.tasks.already_completed(7) is False
+
+    def test_completed_nonce_is_refused_by_request(self, s):
+        # The whole point: a persisted "import" command whose pass already ran
+        # must not re-run when the daemon restarts and replays it.
+        s.tasks.record_completed(7)
+        assert s.tasks.request_force_import(nonce=7) is False
+        assert s.tasks.snapshot()["state"] == s.tasks.IDLE
+        assert s.pause_event.is_set() is False
+
+    def test_atomic_write_leaves_no_tmp(self, s):
+        s.tasks.record_completed(7)
+        d = os.path.dirname(s.force_import_file_path)
+        assert not [f for f in os.listdir(d) if f.endswith(".tmp")]

@@ -17,6 +17,7 @@ Like the rest of the package this is best-effort — a maintenance task must nev
 raise into the download pipeline.
 """
 import time
+import json
 import logging
 import threading
 
@@ -102,6 +103,12 @@ def request_force_import(nonce=None):
     """
     global _state, _nonce, _pause_was_set, _requested_at, _drain_deadline_at
     global _counters, _started_at, _last_result
+    if already_completed(nonce):
+        logger.info(
+            "Force import %s already completed; ignoring the replayed command.",
+            nonce,
+        )
+        return False
     with _lock:
         if _state != IDLE:
             logger.info(
@@ -124,3 +131,54 @@ def request_force_import(nonce=None):
         "transfers to finish (up to %ss).", soularr.force_import_drain_timeout,
     )
     return True
+
+
+def record_completed(nonce):
+    """
+    Durably record that the force import identified by `nonce` has FINISHED.
+
+    This is what stops a completed pass re-running on every restart. run_daemon
+    resets soularr._last_control_nonce to None so a level-held "pause" left in
+    control.json is re-applied on start; an edge-triggered "import" inherits that
+    reset, so without this record the same command would fire a fresh pass every
+    time the daemon came up.
+
+    A pass abandoned by shutdown deliberately records NOTHING, so it resumes on
+    the next start — that is the resume path, not a bug.
+
+    Best-effort like every other state file: returns True on success, False on a
+    falsy nonce, an unconfigured path, or a write failure. Never raises.
+    """
+    if nonce is None or not soularr.force_import_file_path:
+        return False
+    payload = {"completed_nonce": nonce, "completed_at": time.time()}
+    try:
+        soularr.persistence._atomic_write(
+            soularr.force_import_file_path,
+            lambda f: json.dump(payload, f),
+        )
+        return True
+    except Exception:
+        logger.debug("Failed to record force-import completion", exc_info=True)
+        return False
+
+
+def already_completed(nonce):
+    """
+    True when `nonce` names a force import that has already finished.
+
+    Tolerates a missing, unreadable or half-written record by answering False:
+    the cost of a forgotten completion is one redundant pass (which is
+    idempotent), while the cost of a false True is an operator's request being
+    silently dropped.
+    """
+    if nonce is None or not soularr.force_import_file_path:
+        return False
+    try:
+        with open(soularr.force_import_file_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("completed_nonce") == nonce
