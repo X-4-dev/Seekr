@@ -575,3 +575,26 @@ class TestService:
                 assert json.load(f)["force_import"]["state"] == "queued"
         finally:
             s._status_enabled = False
+
+
+class TestCallSites:
+    """
+    Deliberately structural. Driving a full monitor run or daemon loop to assert
+    one call is far more setup than signal, and TestService already covers the
+    behaviour; what these protect is that the call exists AT ALL. Replace them if
+    the monitor ever grows a single-poll test helper.
+    """
+
+    def _source_of(self, module):
+        with open(module.__file__, encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_poll_loop_services_the_task(self, s):
+        # The monitor poll is the only site that runs during a continuous
+        # stream, which is the deployed shape — so it must service the request.
+        assert "soularr.tasks.service(" in self._source_of(s.monitor)
+
+    def test_the_daemon_idle_branch_services_the_task(self, s):
+        # Discrete mode with nothing to do never enters the windowed poll, so a
+        # request made while idle would otherwise sit until something downloaded.
+        assert "soularr.tasks.service(" in self._source_of(s.daemon)

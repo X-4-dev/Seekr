@@ -1142,6 +1142,14 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # portable file fallback and the only path for pause/resume.
             if soularr._status_enabled:
                 soularr.apply_control(soularr.control_file_path)
+                # Advance any queued maintenance task (force import). Non-blocking:
+                # it starts the worker once this poll shows the window drained, and
+                # retires it once the worker exits. This is the ONLY site that runs
+                # during a continuous stream, which blocks here until shutdown.
+                soularr.tasks.service(
+                    grab_list, import_threads=import_threads,
+                    pending_enqueues=pending_enqueues,
+                )
             paused = soularr.pause_event.is_set()
             # Phase 4.1: split the window into a transferring target + an admit
             # ceiling (a lone max_active_albums maps to ceiling == target,
