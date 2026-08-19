@@ -220,6 +220,14 @@ stalled_speed_polls = 12
 # is failed and re-queued for re-search. Default 6 (~30 s).
 vanished_transfer_polls = 6
 
+# Soularr confirms slskd is answering before it processes the queue, and never
+# removes an album from Seekr's wanted list while it isn't — an outage would
+# otherwise look like a run of empty searches and drop every album it touched.
+# health_check_interval is how many seconds that answer is cached before slskd
+# is re-probed, i.e. how long an outage (or a recovery) can go unnoticed.
+# 0 = probe on every check (one HTTP call per failed album). Default 15.
+health_check_interval = 15
+
 # Peer directory listings are cached to folder_cache.json. Entries older
 # than folder_cache_ttl_hours are discarded on load; entries beyond
 # folder_cache_max_folders (oldest first) are evicted to cap memory and
@@ -276,7 +284,9 @@ rejection_decay_hours = 168
 rejection_ban_decay_hours = 720
 
 # remove_wanted_on_failure: remove an album from Seekr's wanted list after
-# repeated failures (see max_search_failures / max_download_failures).
+# repeated failures (see max_search_failures / max_download_failures). No
+# removal ever happens while slskd is unavailable, whatever these are set to —
+# see health_check_interval above.
 # enable_search_denylist: track per-album search-failure counts; skip an
 # album once it hits max_search_failures until it ages out after
 # denylist_decay_hours (0 = never expire). With the denylist off, failed

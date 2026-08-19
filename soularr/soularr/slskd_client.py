@@ -1,8 +1,10 @@
 """
-Thread-aware slskd client proxy and slskd version detection.
+Thread-aware slskd client proxy, slskd version detection, the availability probe
+every driver gates on, and the per-album record of searches slskd cut short.
 """
 import re
 import threading
+import time
 import logging
 
 import slskd_api
@@ -49,6 +51,141 @@ class _SlskdClientProxy:
         # so this forwards real API access to the per-thread client without
         # shadowing configure()/_client()/_local/_kwargs.
         return getattr(self._client(), name)
+
+
+# Cached answer to "is slskd answering?", shared by every caller. slskd_available()
+# is consulted once per failed album and once per poll cycle, so an uncached probe
+# would become an HTTP call per album; the cache collapses a burst into one. Guarded
+# by its own lock because the search workers call it concurrently.
+_health_lock = threading.Lock()
+_health_checked_at = None
+_health_available = False
+
+
+def _probe_slskd():
+    """
+    One cheap call that proves the slskd API is answering. Raises whatever the
+    client raises; the caller decides what a failure means.
+
+    application.state() is the canonical probe. AttributeError means an older
+    slskd_api without it — not an outage — so fall back to a searches listing,
+    exactly as wait_for_slskd_healthy does.
+    """
+    try:
+        soularr.slskd.application.state()
+    except AttributeError:
+        soularr.slskd.searches.get_all()
+
+
+def record_slskd_health(available):
+    """
+    Publish the result of a probe someone else already made (wait_for_slskd_healthy)
+    so slskd_available() doesn't immediately contradict it with a stale cached value.
+    """
+    global _health_checked_at, _health_available
+    with _health_lock:
+        _health_checked_at = time.monotonic()
+        _health_available = bool(available)
+
+
+def invalidate_slskd_health():
+    """Drop the cached answer so the next slskd_available() probes for real."""
+    global _health_checked_at, _health_available
+    with _health_lock:
+        _health_checked_at = None
+        _health_available = False
+
+
+def slskd_available():
+    """
+    True when slskd answered a cheap API call within the last
+    slskd_health_interval seconds.
+
+    This is the gate that keeps an slskd outage from being mistaken for a run of
+    empty search results. Without it a stopped slskd made every album "fail its
+    search", and with the shipped defaults (remove_wanted_on_failure on, the
+    search denylist off) each of those failures removed the album from Seekr's
+    wanted list on the first attempt — one outage emptied the queue. Callers use
+    it two ways: the drivers refuse to admit new albums while it is False, and
+    the failure accounting refuses to accrue strikes or delete anything.
+
+    Deliberately conservative: ANY error from the probe reads as unavailable.
+    There is no failure mode of the probe that makes dropping an album safer, and
+    the cost of a false "unavailable" is only that some albums stay wanted a while
+    longer.
+
+    The answer is cached for slskd_health_interval seconds (0 = probe every call).
+    A negative answer is cached the same as a positive one, so a long outage costs
+    one probe per interval rather than one per album.
+    """
+    global _health_checked_at, _health_available
+    interval = soularr.slskd_health_interval or 0
+    with _health_lock:
+        if (_health_checked_at is not None
+                and (time.monotonic() - _health_checked_at) < interval):
+            return _health_available
+        try:
+            _probe_slskd()
+            available = True
+        except Exception as ex:
+            if _health_available or _health_checked_at is None:
+                # Log the transition into an outage, not every re-probe during one.
+                logger.warning(f"slskd is not answering ({ex}); treating it as unavailable.")
+            available = False
+        _health_checked_at = time.monotonic()
+        _health_available = available
+        return available
+
+
+class SearchDisrupted(Exception):
+    """
+    Raised when a search's slskd interaction was cut short, so its result says
+    nothing about the album.
+
+    The availability gate above cannot cover an slskd RESTART. A search created
+    moments before slskd went away dies with it; by the time the poll window
+    expires slskd is answering again, so `slskd_available()` says True and the
+    empty harvest reads as a genuine "no results" — and the album is dropped for
+    a miss that never happened. The knowledge has to travel with the search
+    itself, which is what this exception is for.
+    """
+
+
+# Albums whose most recent search was disrupted. The exception is raised deep in
+# _run_search, which knows the query but not the album; search_for_album catches it
+# and records the id here, so the failure accounting can refuse the album at the
+# same choke point that already handles outages. An entry lives only until that
+# album's next search produces real evidence (see search_for_album), so a restart
+# cannot make an album permanently undroppable.
+_disrupted_lock = threading.Lock()
+_disrupted_searches = set()
+
+
+def note_search_disrupted(album_id):
+    """Record that this album's last search was cut short by slskd."""
+    with _disrupted_lock:
+        _disrupted_searches.add(album_id)
+
+
+def clear_search_disruption(album_id):
+    """
+    Retire the marker: this album's search produced a real answer (results, or a
+    confirmed-empty result set), so its next failure is evidence again.
+    """
+    with _disrupted_lock:
+        _disrupted_searches.discard(album_id)
+
+
+def search_was_disrupted(album_id):
+    """True while this album's last search is known to have been cut short."""
+    with _disrupted_lock:
+        return album_id in _disrupted_searches
+
+
+def clear_all_search_disruptions():
+    """Drop every marker. Called at the start of a run, with the failure list."""
+    with _disrupted_lock:
+        _disrupted_searches.clear()
 
 
 def parse_slskd_version(version):

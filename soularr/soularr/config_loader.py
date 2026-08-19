@@ -297,6 +297,11 @@ def load_settings(cfg):
     # being reachable in normal operation. 0 restores the old unbounded
     # behaviour for anyone who needs it, but only as a deliberate choice.
     soularr.slskd_timeout = resolve_slskd_timeout(cfg)
+    # Seconds an "is slskd answering?" result stays cached before it is re-probed.
+    # Every driver gates admission on it and the failure accounting refuses to drop
+    # an album while it is False, so this is how long an outage (or a recovery) can
+    # go unnoticed. Floored at 0 (0 = probe on every check). Default 15.
+    soularr.slskd_health_interval = max(0, cfg.getint("Slskd", "health_check_interval", fallback=15))
     # Extra attempts on a transient (non-HTTP, e.g. timeout/connection) directory
     # fetch error before giving up on a folder. Floored at 0 (0 = a single attempt,
     # no retry). Default 2 (up to 3 attempts).

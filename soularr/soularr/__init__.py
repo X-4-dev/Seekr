@@ -84,6 +84,10 @@ slskd_url_base = None
 # slskd_api defaults to and why this must be set explicitly — see
 # config_loader's `timeout` setting.
 slskd_timeout = None
+# Seconds an availability answer from slskd_available() stays cached. See
+# slskd_client.slskd_available: the gate that stops an slskd outage being read as
+# a run of empty searches (and emptying the Seekr wanted list).
+slskd_health_interval = 15
 ignored_users = []
 download_filtering = None
 use_extension_whitelist = None
@@ -378,6 +382,7 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
+from soularr.slskd_client import _probe_slskd  # noqa: E402,F401
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401

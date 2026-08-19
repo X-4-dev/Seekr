@@ -146,6 +146,11 @@ def wait_for_slskd_healthy(timeout):
     timeout <= 0 waits forever. Returns True once slskd answers; False if it gives
     up after `timeout`, or if shutdown is requested while waiting. The wait uses
     shutdown_event.wait so a stop signal during startup is honoured promptly.
+
+    Each attempt is a real probe, so its result is published to the shared
+    availability cache (record_slskd_health): without that, a caller that waited
+    here and got True could be told "unavailable" a millisecond later by a cached
+    answer from before the wait — and vice versa.
     """
     start = soularr.time.time()
     delay = 1
@@ -157,14 +162,13 @@ def wait_for_slskd_healthy(timeout):
         try:
             # A cheap call that proves the API is up. application.state() is the
             # canonical health probe; fall back to a searches listing on older libs.
-            try:
-                soularr.slskd.application.state()
-            except AttributeError:
-                soularr.slskd.searches.get_all()
+            soularr._probe_slskd()
+            soularr.record_slskd_health(True)
             if attempt > 1:
                 logger.info("slskd is healthy; starting daemon cycles.")
             return True
         except Exception as ex:
+            soularr.record_slskd_health(False)
             elapsed = soularr.time.time() - start
             if timeout and timeout > 0 and elapsed >= timeout:
                 logger.error(f"slskd did not become healthy within {timeout}s: {ex}")
@@ -344,6 +348,30 @@ def run_daemon():
         # Release peer auto-bans that have decayed since the last cycle (the
         # in-memory ignored_users list is otherwise only built at startup).
         soularr.refresh_ignored_users()
+        # Confirm slskd is answering before touching the queue at all. The startup
+        # wait above only covers the FIRST cycle; slskd can stop (a restart, an
+        # image pull, a crash) at any point in a daemon's life, and a cycle run
+        # against a dead slskd searches every wanted album, fails every search and
+        # — before the accounting gate in failures.py — dropped every one of them
+        # from Seekr. Skipping the cycle outright means no wanted list is even
+        # fetched, so there is nothing to get it wrong about. Waits up to
+        # slskd_startup_timeout so a brief restart is ridden out rather than
+        # costing a whole poll interval.
+        if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
+            if soularr.shutdown_event.is_set():
+                break
+            logger.error(
+                "slskd is not available; skipping this cycle. Nothing was fetched "
+                "or searched, and the wanted list is untouched."
+            )
+            soularr.update_status(
+                state="idle", slskd_healthy=False,
+                last_cycle_outcome="slskd_unavailable",
+                admitted=0, transferring=0, pending=0, importing=0,
+            )
+            soularr._interruptible_sleep(soularr.daemon_poll_interval, soularr.shutdown_event)
+            continue
+        soularr.update_status(slskd_healthy=True)
         try:
             # Clear the per-cycle failure record up front, then reconcile the
             # persisted in-flight list against slskd before resuming it.

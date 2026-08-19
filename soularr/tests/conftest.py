@@ -46,6 +46,10 @@ _DEFAULT_GLOBALS = {
     "stalled_speed_polls": 12,
     "vanished_transfer_polls": 6,
     "slskd_url_base": "/",
+    # Availability-probe cache window. Long enough that a test making many failure
+    # calls probes once, short enough to stay a real cache; the availability tests
+    # drive it explicitly.
+    "slskd_health_interval": 15,
     "ignored_users": [],
     "download_filtering": False,
     "use_extension_whitelist": False,
@@ -135,6 +139,17 @@ def reset_state(monkeypatch, tmp_path):
     for name, value in _DEFAULT_GLOBALS.items():
         # Use copies for mutable containers so tests can't leak into each other.
         monkeypatch.setattr(soularr, name, list(value) if isinstance(value, list) else value)
+
+    # A healthy stand-in slskd for every test. The availability gate (see
+    # slskd_client.slskd_available) probes the client before admitting albums or
+    # accounting a failure, so without a client here every test would run against
+    # the unconfigured proxy and read as "slskd is down". Tests that want an outage
+    # install their own failing mock and call invalidate_slskd_health().
+    monkeypatch.setattr(soularr, "slskd", MagicMock())
+    soularr.invalidate_slskd_health()
+    # Module-level set, so a disrupted-search marker would otherwise leak into
+    # every later test and silently stop albums being dropped.
+    soularr.clear_all_search_disruptions()
 
     # Runtime caches.
     monkeypatch.setattr(soularr, "search_cache", {})

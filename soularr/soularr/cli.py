@@ -310,6 +310,20 @@ def main():
                 if not soularr.run_daemon():
                     sys.exit(1)
             else:
+                # Confirm slskd is answering before touching the queue. Run-once is
+                # the scheduled/cron shape, so it can easily fire while slskd is
+                # restarting; a cycle run against a dead slskd searches every wanted
+                # album and fails every search. Waits up to slskd_startup_timeout
+                # (the same knob the daemon's startup wait uses) so a restart in
+                # progress is ridden out, then exits non-zero so the scheduler sees
+                # the run did not happen. Nothing is fetched, so the wanted list is
+                # untouched.
+                if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
+                    logger.error(
+                        "slskd is not available; exiting without processing the "
+                        "wanted list."
+                    )
+                    sys.exit(1)
                 # Clear last run's failure record up front: failures are appended as
                 # they happen (search failures immediately, download failures at the
                 # end), covering both the in-flight resume and the new cycle in one

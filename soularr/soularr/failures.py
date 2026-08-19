@@ -15,7 +15,13 @@ def reset_failure_list():
     the current invocation. Both handle_search_failure (during the search phase)
     and purge_failed_from_wanted (for download failures) append to it as failures
     occur, so it must be cleared up front rather than overwritten at the end.
+
+    Also drops the disrupted-search markers, which are per-run for the same
+    reason. They normally retire themselves the moment an album is searched again
+    (see search_for_album), so this only sweeps up albums that were never
+    re-attempted before the run ended.
     """
+    soularr.clear_all_search_disruptions()
     try:
         open(soularr.failure_file_path, "w", encoding="utf-8").close()
     except IOError as ex:
@@ -31,7 +37,23 @@ def handle_search_failure(album):
     Records the "search_failed" outcome and then runs the shared search-side
     failure accounting (see account_failed_album). Thread-safe; safe to call from
     parallel search workers.
+
+    A search that failed because slskd is unavailable is not a failure of the
+    album, so it is not recorded as one either: the outcome would land on the
+    stats page as thousands of bogus search_failed rows for one outage.
     """
+    if not soularr.slskd_available():
+        logger.warning(
+            f"Search could not run for album {album['id']} because slskd is "
+            f"unavailable; not counting it as a search failure."
+        )
+        return
+    if soularr.search_was_disrupted(album["id"]):
+        logger.warning(
+            f"The search for album {album['id']} was cut short by slskd (it has "
+            f"since recovered); not counting it as a search failure."
+        )
+        return
     soularr.stats_record_wanted(album, "search_failed")
     soularr.account_failed_album(album)
 
@@ -45,6 +67,12 @@ def account_failed_album(album):
     (a "no match"; see find_download/grab_most_wanted). Both mean the album can't
     be satisfied from search this run, so both feed the same search denylist.
 
+    Neither conclusion can be drawn while slskd is unavailable: an outage makes
+    every album look like it has no results, so accounting one would be reasoning
+    from a false premise. The album is left completely untouched — no denylist
+    strike either, because burning strikes through an outage would drop the album
+    the moment slskd came back, which is the same bug one cycle later.
+
     Increments the album's denylist failure count and removes it from Seekr's
     wanted list — but only once it has reached max_search_failures (or whenever the
     denylist is disabled), so a single transient failure won't permanently drop an
@@ -52,6 +80,18 @@ def account_failed_album(album):
     workers. Does not record statistics — the caller records the specific outcome
     (search_failed vs no_match) so the two stay distinct on the stats page.
     """
+    if not soularr.slskd_available():
+        logger.warning(
+            f"Not accounting a failure for album {album['id']}: slskd is "
+            f"unavailable, so the album has not actually been searched."
+        )
+        return
+    if soularr.search_was_disrupted(album["id"]):
+        logger.warning(
+            f"Not accounting a failure for album {album['id']}: its search was cut "
+            f"short by slskd, so nothing was established about the album."
+        )
+        return
     with soularr.search_failure_lock:
         should_delete = soularr.remove_wanted_on_failure
         if soularr.enable_search_denylist:
@@ -97,7 +137,39 @@ def _delete_and_record(albums):
     reset once per run and earlier failures may already have written entries).
     Returns the albums actually deleted — a failed DELETE leaves its album
     wanted, and callers use the returned list to decide what to retry.
+
+    Every failure-side removal (search misses, no-match, the per-peer download
+    give-up) passes through here, which makes this the one place that can promise
+    an slskd outage never empties the queue. Each caller has its own reason to
+    give up on an album, but all of those reasons are conclusions drawn from what
+    slskd reported; while slskd is unavailable none of them hold, so nothing is
+    deleted and nothing is written to the failure list. The albums simply stay
+    wanted and are retried once slskd is back.
+
+    (Successful imports remove their album by calling delete_from_wanted directly
+    — the library genuinely has it, which is true regardless of slskd — so this
+    gate deliberately does not sit in that path.)
     """
+    if not soularr.slskd_available():
+        logger.warning(
+            f"slskd is unavailable — leaving {len(albums)} failed album(s) in the "
+            f"Seekr wanted list instead of dropping them; they will be retried "
+            f"once slskd is back."
+        )
+        return []
+    # An album whose search slskd cut short still reaches the end-of-run purge —
+    # the driver put it in failed_search before the accounting refused it — so the
+    # filter has to be here too, not only in account_failed_album. Unlike the
+    # outage check above this is per-album: genuine misses in the same batch are
+    # still dropped.
+    keep = [a for a in albums if soularr.search_was_disrupted(a["id"])]
+    if keep:
+        logger.warning(
+            f"Leaving {len(keep)} album(s) in the Seekr wanted list: their searches "
+            f"were cut short by slskd rather than genuinely failing."
+        )
+        kept_ids = {a["id"] for a in keep}
+        albums = [a for a in albums if a["id"] not in kept_ids]
     deleted = []
     for album in albums:
         if soularr.delete_from_wanted(album["id"]):

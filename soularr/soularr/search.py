@@ -85,10 +85,17 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
 
     Wraps the slskd search_text call, the settle sleep, the poll-to-"Completed"
     loop (with both deadlines and queued-state handling), the responses fetch,
-    and the delete_searches cleanup. Returns the responses list, or None on
-    timeout/failure/empty. Behaviour for the per-album path is identical to the
-    original inline implementation; the broad per-artist path raises the limit
-    params. `label` only flavours the opening log line ("album" vs "artist").
+    and the delete_searches cleanup. Returns the responses list, or None when the
+    search genuinely found nothing. Behaviour for the per-album path is identical
+    to the original inline implementation; the broad per-artist path raises the
+    limit params. `label` only flavours the opening log line ("album" vs "artist").
+
+    Raises SearchDisrupted when the slskd interaction was cut short, because the
+    caller treats None as "this album has no results" and acts on it. The rule:
+    an EMPTY harvest is evidence about the album only if slskd confirmed the
+    search reached a terminal state and nothing failed while fetching its
+    responses. A non-empty harvest is always usable — partial results are still
+    real results, which is what the overrun path below deliberately salvages.
     """
     # A query can come back empty (e.g. an album title made up entirely of
     # search_blacklist words, stripped to nothing by _build_search_query).
@@ -110,9 +117,13 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
             minimumResponseFileCount=min_response_file_count,
             responseLimit=response_limit,
         )
-    except Exception:
+    except Exception as ex:
+        # No search was ever created, so there is nothing to conclude about the
+        # album — including when slskd is up and rejected the request. Treated as
+        # a disruption rather than a miss: nothing about a failure to ASK is
+        # evidence about the answer.
         logger.exception(f"Failed to perform search via SLSKD: {query}")
-        return None
+        raise soularr.SearchDisrupted(f"could not create the search for {query}") from ex
     # Short settle before the first poll — slskd sometimes doesn't register the
     # search immediately after creation.
     time.sleep(2)
@@ -134,6 +145,28 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     poll_deadline = time.time() + grace_seconds
     hard_deadline = time.time() + grace_seconds + 1800
     state_obj = {}
+    # Did slskd ever confirm the search reached a terminal state? A read failure on
+    # its own means nothing (slskd often hasn't registered the search on the first
+    # poll), but never getting a terminal answer at all is how an slskd restart
+    # looks from here — and it is the difference between "found nothing" and
+    # "never finished asking".
+    terminal_seen = False
+
+    def _confirms_a_real_search(state_text):
+        """
+        Whether a terminal state means the search actually ran to a conclusion.
+
+        Soulseek.NET reports every terminal state as "Completed, <reason>", but
+        the reasons are not equivalent. TimedOut / ResponseLimitReached /
+        FileLimitReached mean it ran and this is what there was — an empty result
+        is a real miss. "Completed, Errored" means the search itself failed, which
+        is exactly what slskd reports for a search that was in flight when slskd
+        restarted (observed live), and is also what an slskd not logged in to the
+        Soulseek network returns for everything. Treating that as "no results"
+        drops the album for a miss that was never established.
+        """
+        return "Errored" not in state_text
+
     while True:
         try:
             state_obj = soularr.slskd.searches.state(search["id"], False)
@@ -145,6 +178,7 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
             state = "InProgress"
             state_obj = {}
         if "Completed" in state:
+            terminal_seen = _confirms_a_real_search(state)
             break
         if "InProgress" not in state:
             # Still queued/requested behind slskd's search concurrency limit; the
@@ -178,6 +212,7 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
                     state_obj = {}
                     state = "InProgress"
                 if "Completed" in state:
+                    terminal_seen = _confirms_a_real_search(state)
                     break
                 time.sleep(1)
             break
@@ -192,12 +227,26 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     # legitimately cap the final count below responseCount, so we can't simply
     # wait to reach it) or after a short deadline.
     expected = state_obj.get("responseCount", 0) if isinstance(state_obj, dict) else 0
-    search_results = soularr.slskd.searches.search_responses(search["id"])
+    try:
+        search_results = soularr.slskd.searches.search_responses(search["id"])
+    except Exception as ex:
+        # No answer at all. Previously this propagated as a bare exception into the
+        # callers' generic handlers, which accounted the album as a failure.
+        logger.warning(f"Could not fetch responses for search {query}: {ex}")
+        raise soularr.SearchDisrupted(f"could not fetch responses for {query}") from ex
+    # A failure while waiting for the payload to materialise may have truncated it,
+    # so an empty list here is not a confirmed-empty result set either.
+    harvest_errored = False
     if len(search_results) < expected:
         settle_deadline = time.time() + 10
         while time.time() < settle_deadline:
             time.sleep(1)
-            refreshed = soularr.slskd.searches.search_responses(search["id"])
+            try:
+                refreshed = soularr.slskd.searches.search_responses(search["id"])
+            except Exception:
+                logger.debug(f"Failed to refresh responses for {query}", exc_info=True)
+                harvest_errored = True
+                break
             if len(refreshed) <= len(search_results):
                 break
             search_results = refreshed
@@ -214,6 +263,15 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
         except Exception:
             logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
     if not len(search_results) > 0:
+        if not terminal_seen or harvest_errored:
+            # Empty, but slskd never confirmed the search finished (or the fetch
+            # broke part-way). That is what an slskd restart mid-search looks
+            # like, and reporting it as "no results" would drop the album for a
+            # miss that was never established.
+            raise soularr.SearchDisrupted(
+                f"slskd did not confirm the search finished, so its empty result "
+                f"is not a miss: {query}"
+            )
         return None
     return search_results
 
@@ -292,7 +350,20 @@ def search_for_album(album):
     else:
         raw_query = artist_name + " " + album_title if soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
     query = soularr._build_search_query(raw_query)
-    results = soularr._run_search(query, search_timeout=soularr.config.getint("Search Settings", "search_timeout", fallback=5000))
+    try:
+        results = soularr._run_search(query, search_timeout=soularr.config.getint("Search Settings", "search_timeout", fallback=5000))
+    except soularr.SearchDisrupted as ex:
+        # _run_search knows the query, not the album, so the marker is attached
+        # here — it is what stops the failure accounting reading this as a miss
+        # once slskd is answering again. Still returns False: to every caller this
+        # is just "no usable search this time".
+        logger.warning(f"Search for {artist_name} - {album_title} was cut short by slskd: {ex}")
+        soularr.note_search_disrupted(album_id)
+        return False
+    # Any real answer — results, or a confirmed-empty result set — retires an
+    # earlier marker, so one disrupted search can't make the album undroppable
+    # forever.
+    soularr.clear_search_disruption(album_id)
     if results is None:
         return False
     soularr.search_cache[album_id] = soularr._index_responses(results)
