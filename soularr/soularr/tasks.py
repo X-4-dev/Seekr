@@ -495,3 +495,63 @@ def import_untracked_folder(folder):
         )
         return "failed"
     return "parked"
+
+
+def run_pass(grab_list):
+    """
+    Do the force import: journaled albums first, then the disk sweep.
+
+    Journal first because those albums carry full metadata and account correctly
+    against the wanted list, so an interrupted pass loses the half that matters
+    least. Every beets invocation — here and on the normal path — serialises on
+    beets_import._beets_lock, so this interleaves with a straggler's import
+    rather than racing it on the one SQLite library.
+
+    Do NOT take _beets_lock here. It is a plain threading.Lock, not an RLock, and
+    beets_import_album acquires it internally on every call, so wrapping the pass
+    in it would deadlock on the first folder. The serialisation is already there;
+    the pass gets it for free by going through beets_import_album like every
+    other caller.
+
+    Checks shutdown_event between folders and stops cleanly. An interrupted pass
+    reports interrupted=True, and its caller deliberately does NOT record the
+    nonce, so the request survives to the next start.
+    """
+    if not soularr.use_beets:
+        logger.warning(
+            "Force import requested but [Import] use_beets is off; there is no "
+            "beets pass to run. Nothing was changed."
+        )
+        return dict(snapshot(), skipped="beets disabled", interrupted=False)
+
+    run_journal_half(grab_list)
+
+    folders = discover_untracked_folders(grab_list)
+    with _lock:
+        _counters["sweep_total"] = len(folders)
+    if folders:
+        logger.info(
+            "Force import: %d untracked album folder(s) to import.", len(folders)
+        )
+    interrupted = False
+    for folder in folders:
+        if soularr.shutdown_event.is_set():
+            logger.info(
+                "Force import: shutting down with %d folder(s) left; the request "
+                "is left outstanding and resumes on the next start.",
+                len(folders) - _counters["sweep_done"],
+            )
+            interrupted = True
+            break
+        outcome = import_untracked_folder(folder)
+        _bump({"imported": "imported", "parked": "parked",
+               "duplicate": "duplicates"}.get(outcome, "failed"))
+        _bump("sweep_done")
+
+    result = dict(snapshot(), interrupted=interrupted)
+    logger.info(
+        "Force import finished: %d imported, %d parked for review, %d already "
+        "in the library, %d failed.",
+        result["imported"], result["parked"], result["duplicates"], result["failed"],
+    )
+    return result

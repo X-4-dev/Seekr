@@ -401,3 +401,60 @@ class TestImportUntrackedFolder:
                             lambda *a, **k: pytest.fail("must not sweep"))
         monkeypatch.setattr(s, "beets_import_album", lambda f: "imported")
         assert s.tasks.import_untracked_folder(str(tmp_path)) == "imported"
+
+
+class TestRunPass:
+    def test_runs_both_halves_and_counts_outcomes(self, s, monkeypatch):
+        s.use_beets = True
+        monkeypatch.setattr(s.tasks, "run_journal_half", lambda gl: None)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl: ["/dl/a", "/dl/b", "/dl/c"])
+        outcomes = {"/dl/a": "imported", "/dl/b": "parked", "/dl/c": "duplicate"}
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: outcomes[f])
+        result = s.tasks.run_pass({})
+        assert result["imported"] == 1
+        assert result["parked"] == 1
+        assert result["duplicates"] == 1
+        assert result["sweep_total"] == 3
+        assert result["sweep_done"] == 3
+
+    def test_the_journal_half_runs_before_the_sweep(self, s, monkeypatch):
+        # Journaled albums have full metadata and account correctly; do them
+        # first so an interruption loses the cheaper half.
+        s.use_beets = True
+        order = []
+        monkeypatch.setattr(s.tasks, "run_journal_half",
+                            lambda gl: order.append("journal"))
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl: order.append("discover") or [])
+        s.tasks.run_pass({})
+        assert order == ["journal", "discover"]
+
+    def test_shutdown_stops_the_sweep_between_folders(self, s, monkeypatch):
+        s.use_beets = True
+        monkeypatch.setattr(s.tasks, "run_journal_half", lambda gl: None)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl: ["/dl/a", "/dl/b"])
+
+        def stop_after_first(folder):
+            s.shutdown_event.set()
+            return "imported"
+
+        monkeypatch.setattr(s.tasks, "import_untracked_folder", stop_after_first)
+        result = s.tasks.run_pass({})
+        assert result["sweep_done"] == 1
+        assert result["interrupted"] is True
+
+    def test_a_completed_pass_is_not_interrupted(self, s, monkeypatch):
+        s.use_beets = True
+        monkeypatch.setattr(s.tasks, "run_journal_half", lambda gl: None)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders", lambda gl: [])
+        assert s.tasks.run_pass({})["interrupted"] is False
+
+    def test_beets_disabled_is_a_clean_noop(self, s, monkeypatch):
+        s.use_beets = False
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl: pytest.fail("must not sweep"))
+        result = s.tasks.run_pass({})
+        assert result["skipped"] == "beets disabled"
