@@ -18,10 +18,13 @@ COPY beets/ ./beets/
 COPY run.sh ./
 # `import-missing` is a PATH alias for `python -m soularr.review` — the manual
 # needs-review importer — so operators can run `docker exec -it soularr import-missing`.
+# `force-import` is the same idea for `python -m soularr.force_import`, which asks
+# the DAEMON to import (it must not run beets itself — see soularr/tasks.py).
 COPY import-missing /usr/local/bin/import-missing
+COPY force-import /usr/local/bin/force-import
 
-RUN sed -i 's/\r$//' run.sh /usr/local/bin/import-missing \
-    && chmod +x run.sh /usr/local/bin/import-missing
+RUN sed -i 's/\r$//' run.sh /usr/local/bin/import-missing /usr/local/bin/force-import \
+    && chmod +x run.sh /usr/local/bin/import-missing /usr/local/bin/force-import
 
 # API server (metrics + control for Seekr). Served by soularr.api when API_ENABLED
 # is true (the default).

@@ -598,3 +598,14 @@ class TestCallSites:
         # Discrete mode with nothing to do never enters the windowed poll, so a
         # request made while idle would otherwise sit until something downloaded.
         assert "soularr.tasks.service(" in self._source_of(s.daemon)
+
+
+class TestForceImportCli:
+    def test_trigger_writes_the_import_command(self, s, tmp_path):
+        from soularr import force_import as cli
+        assert cli.trigger(str(tmp_path)) is True
+        assert s.read_control(str(tmp_path / "control.json"))["command"] == "import"
+
+    def test_trigger_reports_failure_on_an_unwritable_dir(self, s):
+        from soularr import force_import as cli
+        assert cli.trigger("/nonexistent-dir-for-tests") is False

@@ -550,6 +550,35 @@ import path adopts it anyway. The keeper is the cleanest name, then the oldest c
 `--clean` quarantines rather than deletes; `--needs-review-only` restricts it to the
 manual backlog so those albums can be cleaned and re-driven through `import-missing`.
 
+### Forcing an import
+
+`import-missing` handles the **needs-review** queue — albums beets could not
+confidently match. A *force import* handles the other backlog: albums that
+finished downloading but were never imported, either because an import thread
+crashed (they stay journaled `importing` until the daemon restarts) or because
+their folder is not tracked at all — a crash before the journal write, or one of
+slskd's `_<Ticks>` write-conflict renames.
+
+```sh
+docker exec -it soularr force-import          # queue it
+docker exec -it soularr force-import --wait   # ...and watch it finish
+```
+
+or press **Force import** on Seekr's downloader panel, or `POST /api/import`.
+
+The daemon stops admitting new albums, waits for in-flight transfers to reach a
+terminal state (up to `[Import] force_import_drain_timeout`, default 900s, after
+which it proceeds anyway), imports, and then resumes — unless you had already
+paused it, in which case it stays paused.
+
+Unlike `import-missing`, this does **not** run `beet` in your shell: beets
+invocations serialise on an in-process lock, so only the daemon may run them
+while it is up. Progress appears in `status.json` under `force_import` and on
+Seekr's panel.
+
+Albums swept from untracked folders have no Seekr album id, so they are imported
+without being accounted back to the wanted list.
+
 The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
 listing the **live** contents of `needs_review_dir` (folder name, file/audio
 counts, size, parked time) — re-scanned per request, so albums you resolve by
