@@ -16,6 +16,7 @@ would stall everything the daemon does.
 Like the rest of the package this is best-effort — a maintenance task must never
 raise into the download pipeline.
 """
+import os
 import time
 import json
 import logging
@@ -286,3 +287,137 @@ def run_journal_half(grab_list):
             grab_list.pop(album_id, None)
         _bump("journal_done")
     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+
+
+# How recently a folder may have been written and still be swept. A guard against
+# a transfer slskd has not reported in its index yet: the index is authoritative,
+# this is the belt to its braces. Not configurable — it is a safety margin, not a
+# tuning knob.
+_QUIET_SECONDS = 60
+
+
+def _claimed_folders(grab_list):
+    """
+    The download-dir folders the live grab_list already owns.
+
+    Mirrors importer.move_files_to_import_folder's derivation exactly: a tracked
+    file's local folder is slskd_download_dir/<last segment of its file_dir>.
+    Deriving it any other way would let the sweep hand beets an album the normal
+    import path is about to stage.
+    """
+    claimed = set()
+    with soularr.grab_list_lock:
+        entries = list((grab_list or {}).values())
+    for entry in entries:
+        for file in (entry.get("files") or []):
+            file_dir = file.get("file_dir") or ""
+            leaf = file_dir.split("\\")[-1]
+            if leaf:
+                claimed.add(os.path.normcase(os.path.normpath(
+                    os.path.join(soularr.slskd_download_dir, leaf))))
+    return claimed
+
+
+def _busy_folders(index):
+    """
+    Folders holding a transfer slskd does not report as completed.
+
+    `index` is fetch_downloads_index()'s map, keyed by **(username, file id)** —
+    NOT by filename — so this walks its VALUES. Each value is the transfer dict
+    slskd returns, carrying `filename` (the full remote path) and `state`.
+
+    slskd downloads into slskd_download_dir/<last component of the remote
+    folder> (see importer.move_files_to_import_folder), so the local folder is
+    named by the second-to-last segment of that remote path. Any transfer whose
+    state does not contain "Completed" is still live, so its folder is off
+    limits.
+    """
+    busy = set()
+    for transfer in (index or {}).values():
+        state = (transfer or {}).get("state") or ""
+        if "Completed" in state:
+            continue
+        remote = str((transfer or {}).get("filename") or "").replace("/", "\\")
+        parts = [p for p in remote.split("\\") if p]
+        if len(parts) < 2:
+            continue
+        busy.add(os.path.normcase(os.path.normpath(
+            os.path.join(soularr.slskd_download_dir, parts[-2]))))
+    return busy
+
+
+def _has_audio(folder):
+    try:
+        return any(soularr.beets_import._is_audio(n) for n in os.listdir(folder))
+    except OSError:
+        return False
+
+
+def _newest_mtime(folder):
+    newest = 0
+    try:
+        newest = os.path.getmtime(folder)
+        for name in os.listdir(folder):
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(folder, name)))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return newest
+
+
+def discover_untracked_folders(grab_list, now=None):
+    """
+    Album folders in the download dir that no grab_list entry claims.
+
+    These are the albums nothing else will ever import: a crash before the
+    journal write, slskd's "_<Ticks>" write-conflict rename leaving a second
+    folder, leftovers from an abandoned run. orphans.py finds redundant FILES
+    within a folder; nothing looks for the folders themselves.
+
+    Excluded: anything under .staging (owned by an in-flight normal import),
+    needs_review_dir / processed_dir / duplicates_dir / dupe_quarantine_dir if
+    they sit inside the download dir, folders a grab_list entry claims, folders
+    with a live transfer, folders with no audio, and folders written within
+    _QUIET_SECONDS.
+
+    Returns [] — sweeping nothing — when slskd's download index cannot be read.
+    Without the index there is no way to tell a finished folder from one being
+    written into, and handing beets a half-downloaded album is worse than
+    deferring the sweep to the next request.
+    """
+    root = soularr.slskd_download_dir
+    if not root or not os.path.isdir(root):
+        return []
+    index = soularr.fetch_downloads_index()
+    if index is None:
+        logger.warning(
+            "Force import: slskd's download list could not be read, so the disk "
+            "sweep is skipped this pass. Journaled imports still ran."
+        )
+        return []
+    claimed = _claimed_folders(grab_list)
+    busy = _busy_folders(index)
+    excluded_roots = [
+        os.path.join(root, soularr.importer.STAGING_SUBDIR),
+        soularr.needs_review_dir, soularr.processed_dir,
+        soularr.duplicates_dir, soularr.dupe_quarantine_dir,
+    ]
+    excluded = {os.path.normcase(os.path.normpath(p)) for p in excluded_roots if p}
+    cutoff = (now if now is not None else time.time()) - _QUIET_SECONDS
+    found = []
+    for name in sorted(os.listdir(root)):
+        folder = os.path.join(root, name)
+        if not os.path.isdir(folder):
+            continue
+        key = os.path.normcase(os.path.normpath(folder))
+        if key in excluded or key in claimed or key in busy:
+            continue
+        if not _has_audio(folder):
+            continue
+        if _newest_mtime(folder) > cutoff:
+            logger.debug("Force import: %s was written recently; skipping.", folder)
+            continue
+        found.append(folder)
+    return found

@@ -243,3 +243,78 @@ class TestJournalHalf:
                             lambda p, gl: saved.append(dict(gl)))
         s.tasks.run_journal_half({1: self._entry()})
         assert saved and saved[-1] == {}
+
+
+class TestDiscovery:
+    def _album(self, tmp_path, name, filename="01.flac", age=3600):
+        folder = tmp_path / name
+        folder.mkdir(parents=True, exist_ok=True)
+        f = folder / filename
+        f.write_text("audio")
+        old = os.path.getmtime(f) - age
+        os.utime(f, (old, old))
+        os.utime(folder, (old, old))
+        return str(folder)
+
+    def test_finds_a_completed_untracked_folder(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        folder = self._album(tmp_path, "Artist - Album")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        assert s.tasks.discover_untracked_folders({}) == [folder]
+
+    def test_ignores_a_folder_with_no_audio(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, "Artist - Album", filename="cover.jpg")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        assert s.tasks.discover_untracked_folders({}) == []
+
+    def test_ignores_a_folder_a_grab_list_entry_claims(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, "Artist - Album")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        # Raw strings: slskd reports remote paths with backslash separators,
+        # and "\01" would otherwise parse as an octal escape.
+        grab_list = {1: {"files": [{"file_dir": r"remote\path\Artist - Album",
+                                    "filename": r"x\01.flac"}]}}
+        assert s.tasks.discover_untracked_folders(grab_list) == []
+
+    def test_ignores_the_staging_subdir(self, s, tmp_path, monkeypatch):
+        # .staging holds albums the normal path is mid-way through importing.
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, os.path.join(s.importer.STAGING_SUBDIR, "5", "Artist - Album"))
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        assert s.tasks.discover_untracked_folders({}) == []
+
+    def test_ignores_needs_review_processed_and_duplicates(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        s.needs_review_dir = self._album(tmp_path, "review")
+        s.processed_dir = self._album(tmp_path, "processed")
+        s.duplicates_dir = self._album(tmp_path, "dupes")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        assert s.tasks.discover_untracked_folders({}) == []
+
+    def test_ignores_a_folder_touched_within_the_quiet_window(self, s, tmp_path, monkeypatch):
+        # A transfer slskd has not reported yet must not be handed to beets.
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, "Artist - Album", age=0)
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        assert s.tasks.discover_untracked_folders({}) == []
+
+    def test_ignores_a_folder_with_an_incomplete_transfer(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, "Artist - Album")
+        # Keyed by (username, file id); the VALUE carries filename + state.
+        monkeypatch.setattr(s, "fetch_downloads_index",
+                            lambda: {("peer", 1): {
+                                "filename": r"@@x\Music\Artist - Album\01.flac",
+                                "state": "InProgress"}})
+        assert s.tasks.discover_untracked_folders({}) == []
+
+    def test_an_unreadable_index_stops_the_sweep(self, s, tmp_path, monkeypatch):
+        # fetch_downloads_index returning None means slskd could not be read at
+        # all. Without it there is no way to tell a finished folder from one
+        # being written, so sweep nothing rather than guess.
+        s.slskd_download_dir = str(tmp_path)
+        self._album(tmp_path, "Artist - Album")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: None)
+        assert s.tasks.discover_untracked_folders({}) == []
