@@ -152,6 +152,10 @@ def setup_file_paths(args):
     # Seekr integration Phase 2: the daemon control command file (pause/resume/run),
     # written by the API server and read by the daemon loop + windowed monitor.
     soularr.control_file_path = os.path.join(args.var_dir, "control.json")
+    # Durable record of the last COMPLETED force import, so a persisted "import"
+    # command is not re-applied on every daemon restart (run_daemon deliberately
+    # resets _last_control_nonce so a level-held pause survives).
+    soularr.force_import_file_path = os.path.join(args.var_dir, "force_import.json")
 
 
 def load_and_validate_config():
@@ -224,6 +228,10 @@ def load_settings(cfg):
     # log-only (surplus is detected and reported, but nothing is moved).
     soularr.dupe_quarantine_dir = cfg.get(
         "Import", "dupe_quarantine_dir", fallback="/data/dupes").strip()
+    # Seconds a force import waits for in-flight transfers to reach a terminal
+    # state before importing anyway. Floored at 0 (0 = do not wait). Default 900.
+    soularr.force_import_drain_timeout = max(
+        0, cfg.getint("Import", "force_import_drain_timeout", fallback=900))
     if soularr.use_beets:
         # beets needs somewhere to file matches (processed_dir) and somewhere to park
         # unmatched albums (needs_review_dir). Missing either would make the import

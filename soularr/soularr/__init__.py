@@ -68,6 +68,14 @@ beets_config_dir = None
 # before the import runs (quarantine, not delete, so a wrong call is recoverable).
 # Empty = log-only: surplus is detected and reported but nothing is moved.
 dupe_quarantine_dir = ""
+# Seconds a force import waits for in-flight transfers to reach a terminal state
+# before it proceeds anyway. The wait must be bounded: a stalled peer would
+# otherwise hold the queued pass forever. See tasks.drained.
+force_import_drain_timeout = 900
+# Path of the durable force-import record (set in setup_file_paths as
+# <var_dir>/force_import.json). Holds the nonce of the last COMPLETED pass, so a
+# command left in control.json is not re-run on every restart.
+force_import_file_path = None
 slskd_host_url = None
 seekr_host_url = None
 # Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
@@ -324,6 +332,11 @@ enqueue_lock = threading.Lock()
 # the on-disk write itself (see save_grab_list_locked). user_load stays under
 # enqueue_lock; this lock is independent of it.
 grab_list_lock = threading.Lock()
+# Album ids currently owned by a live import thread. Guarded by grab_list_lock.
+# A force import consults it so it can never re-drive an album another thread is
+# already importing — the drain normally empties this set first, so it matters
+# only on the drain-timeout path where stragglers may still be running.
+_import_owned = set()
 # Guards the immediate search-failure handling (denylist read/increment/save,
 # failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
@@ -379,6 +392,9 @@ from soularr.monitor import *  # noqa: E402,F401,F403
 from soularr.config_loader import *  # noqa: E402,F401,F403
 from soularr.cli import *  # noqa: E402,F401,F403
 from soularr.daemon import *  # noqa: E402,F401,F403
+# Not a star-import: tasks is reached as soularr.tasks.x (the whole module is the
+# interface), and the daemon/monitor call sites name it that way.
+from soularr import tasks  # noqa: E402,F401
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
@@ -413,6 +429,7 @@ from soularr.search import (  # noqa: E402,F401
 )
 from soularr.monitor import (  # noqa: E402,F401
     _poll_cycle,
+    _run_threaded_import,
     _release_album_load,
     _apply_not_started_grace,
     _resolve_window,

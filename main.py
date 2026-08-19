@@ -2244,3 +2244,11 @@ def downloader_resume():
     return _downloader_command("resume")
 
 
+@app.post("/downloader/import")
+def downloader_import():
+    """Ask Soularr to force an import: stop admitting albums, let in-flight
+    transfers finish, then run beets over everything downloaded but not yet
+    imported. Single-flight downstream, so a repeat is a no-op."""
+    return _downloader_command("import")
+
+

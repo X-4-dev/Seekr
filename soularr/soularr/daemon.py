@@ -414,6 +414,11 @@ def run_daemon():
                     state="paused" if paused else "idle",
                     admitted=0, transferring=0, pending=0, importing=0,
                 )
+                # Nothing is downloading and no monitor run is active, so the
+                # windowed poll's service() call never fires. Service any queued
+                # force import here instead — an empty grab_list is drained by
+                # definition, so a request made while idle starts at once.
+                soularr.tasks.service({})
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
             # Setup failed before the inner handler could record anything, so

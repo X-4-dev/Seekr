@@ -288,8 +288,8 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     Build the Flask app bound to the given config/var directories.
 
     control_api_key / allow_open_control gate the MUTATING control endpoints
-    (/api/run, /api/pause, /api/resume) that Seekr drives. With a key set, those
-    requests must carry a matching ``X-API-Key`` header; with no key set they are
+    (/api/run, /api/pause, /api/resume, /api/import) that Seekr drives. With a key
+    set, those requests must carry a matching ``X-API-Key`` header; with no key set they are
     refused (403) unless allow_open_control opts in — so an unconfigured instance on
     a shared network can't be triggered by anyone. /api/stats and the log stream
     also require the key once one is configured; only /api/status stays open
@@ -462,5 +462,15 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     @app.route("/api/resume", methods=["POST"])
     def resume():
         return _dispatch_control("resume")
+
+    @app.route("/api/import", methods=["POST"])
+    def force_import():
+        # Queue a force import: stop admitting albums, let in-flight transfers
+        # finish, then run beets over everything downloaded but not imported. No
+        # signal_after — the windowed poll picks the command up within 5s, and
+        # apply_control sets wake_event itself for the discrete-mode idle sleep.
+        # Single-flight is enforced daemon-side (tasks.request_force_import), so
+        # a repeated POST is a no-op rather than a second pass.
+        return _dispatch_control("import")
 
     return app

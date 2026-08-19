@@ -1,0 +1,8 @@
+#!/bin/sh
+# Convenience alias for the force importer:
+#   docker exec -it soularr force-import
+# Unlike `import-missing`, which runs `beet` ITSELF, this only asks the running
+# daemon to do it — `beet` invocations serialise on an in-process lock, so a
+# second process running beets would race the daemon on the one SQLite library.
+# See soularr/tasks.py. Extra args (e.g. --wait) are forwarded.
+cd /app && exec python -m soularr.force_import "$@"

@@ -7162,6 +7162,13 @@ class MergeSplitArtistsSplitRouteTest(_RouteFixture):
             ["Sequence", "Time Flies"])
 
 
+class DownloaderImportActionTest(unittest.TestCase):
+    def test_ui_downloader_import_is_accepted(self):
+        # /ui/downloader/{action} is allowlisted, so "import" must be added or
+        # the panel's Force import button 404s.
+        self.assertIn("import", web._DOWNLOADER_ACTIONS)
+
+
 if __name__ == "__main__":
     unittest.main()
 

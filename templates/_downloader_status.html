@@ -62,8 +62,18 @@
       <button hx-post="/ui/downloader/pause" hx-target="#downloader-status" hx-swap="outerHTML">Pause</button>
       {% endif %}
       <button class="ghost" hx-post="/ui/downloader/run" hx-target="#downloader-status" hx-swap="outerHTML">Run now</button>
+      {# The panel re-polls every 5s, so a disabled button labelled with the
+         live state tracks the pass's progress with no extra wiring. #}
+      {% set fi = dl.force_import %}
+      {% if fi and fi.state and fi.state != 'idle' %}
+      <button class="ghost" disabled>
+        Force import: {{ fi.state }}{% if fi.sweep_total %} ({{ fi.sweep_done }}/{{ fi.sweep_total }}){% endif %}
+      </button>
+      {% else %}
+      <button class="ghost" hx-post="/ui/downloader/import" hx-target="#downloader-status" hx-swap="outerHTML">Force import</button>
+      {% endif %}
     {% else %}
-      <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / resume.</p>
+      <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / resume / force import.</p>
     {% endif %}
   </div>
   {% endif %}

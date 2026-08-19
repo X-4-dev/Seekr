@@ -4601,7 +4601,7 @@ def sync_start(
 # rendered as "Down" overriding whatever `state` says.
 # ---------------------------------------------------------------------------
 
-_DOWNLOADER_ACTIONS = ("run", "pause", "resume")
+_DOWNLOADER_ACTIONS = ("run", "pause", "resume", "import")
 # State strings (lowercased) that read as a healthy, settled daemon — shown
 # green. Transitional states (starting/draining) get the gold "working" badge;
 # paused and anything unknown fall through to the neutral badge.
@@ -4726,8 +4726,8 @@ def partial_downloader_status(request: Request):
 
 @router.post("/ui/downloader/{action}", include_in_schema=False)
 def downloader_control(request: Request, action: str):
-    """Forward run/pause/resume to Soularr and re-render the panel with the
-    outcome. CSRF-checked like every other mutating UI form."""
+    """Forward run/pause/resume/import to Soularr and re-render the panel with
+    the outcome. CSRF-checked like every other mutating UI form."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if action not in _DOWNLOADER_ACTIONS:
@@ -4739,7 +4739,10 @@ def downloader_control(request: Request, action: str):
     if code == 200:
         message = {"run": "Run requested.", "pause": "Pausing — admission of "
                    "new albums suspended; in-flight downloads finish.",
-                   "resume": "Resumed admitting albums."}[action]
+                   "resume": "Resumed admitting albums.",
+                   "import": "Force import queued — admission stops, in-flight "
+                             "downloads finish, then everything downloaded but "
+                             "not imported is handed to beets."}[action]
         flash = {"ok": True, "message": message}
     else:
         flash = {"ok": False, "message": body.get("error") or "Command failed."}
