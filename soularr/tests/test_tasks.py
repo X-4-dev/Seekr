@@ -84,3 +84,58 @@ class TestCompletionRecord:
         s.tasks.record_completed(7)
         d = os.path.dirname(s.force_import_file_path)
         assert not [f for f in os.listdir(d) if f.endswith(".tmp")]
+
+
+class _FakeImportThreads:
+    """Stands in for monitor.ImportThreads — only the liveness answer matters."""
+    def __init__(self, alive):
+        self._alive = alive
+
+    def prune_and_any_alive(self):
+        return self._alive
+
+
+class TestDrained:
+    def test_empty_grab_list_is_drained(self, s):
+        assert s.tasks.drained({}) is True
+
+    def test_a_live_download_is_not_drained(self, s):
+        grab_list = {1: {"title": "A", "files": []}}
+        assert s.tasks.drained(grab_list) is False
+
+    def test_an_importing_entry_is_drained(self, s):
+        # An album journaled "importing" has finished every transfer; it is the
+        # force import's own work, not something to wait for.
+        grab_list = {1: {"title": "A", "import_state": "importing"}}
+        assert s.tasks.drained(grab_list) is True
+
+    def test_a_live_import_thread_is_not_drained(self, s):
+        assert s.tasks.drained({}, import_threads=_FakeImportThreads(True)) is False
+
+    def test_a_finished_import_thread_is_drained(self, s):
+        assert s.tasks.drained({}, import_threads=_FakeImportThreads(False)) is True
+
+    def test_a_pending_enqueue_is_not_drained(self, s):
+        assert s.tasks.drained({}, pending_enqueues=[1]) is False
+
+    def test_no_pending_enqueues_is_drained(self, s):
+        assert s.tasks.drained({}, pending_enqueues=[0]) is True
+
+
+class TestDeadline:
+    def test_not_expired_before_the_deadline(self, s):
+        s.force_import_drain_timeout = 900
+        s.tasks.request_force_import(nonce=1)
+        assert s.tasks.deadline_expired(now=s.tasks.snapshot()["requested_at"]) is False
+
+    def test_expired_after_the_deadline(self, s):
+        s.force_import_drain_timeout = 900
+        s.tasks.request_force_import(nonce=1)
+        later = s.tasks.snapshot()["requested_at"] + 901
+        assert s.tasks.deadline_expired(now=later) is True
+
+    def test_zero_timeout_expires_immediately(self, s):
+        # 0 means "do not wait at all", not "wait forever".
+        s.force_import_drain_timeout = 0
+        s.tasks.request_force_import(nonce=1)
+        assert s.tasks.deadline_expired(now=s.tasks.snapshot()["requested_at"]) is True

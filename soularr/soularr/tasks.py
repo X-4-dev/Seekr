@@ -182,3 +182,48 @@ def already_completed(nonce):
     if not isinstance(data, dict):
         return False
     return data.get("completed_nonce") == nonce
+
+
+def drained(grab_list, import_threads=None, pending_enqueues=None):
+    """
+    True when nothing is left for the download side to finish, so the force
+    import can start.
+
+    Three conditions, all of which the monitor's poll loop already has to hand:
+
+      - every grab_list entry is gone or journaled import_state="importing".
+        An "importing" album has finished all its transfers and IS the force
+        import's work, so waiting on it would deadlock the pass against itself;
+      - no normal import thread is still running;
+      - no admit task is in flight (an album popped for admission but not yet
+        inserted into grab_list would otherwise be invisible to the first check).
+
+    Read under grab_list_lock: a background admit worker may be inserting an
+    entry concurrently, exactly as monitor._poll_cycle guards.
+    """
+    with soularr.grab_list_lock:
+        entries = list((grab_list or {}).values())
+    if any(e.get("import_state") != "importing" for e in entries):
+        return False
+    if import_threads is not None and import_threads.prune_and_any_alive():
+        return False
+    if pending_enqueues is not None and pending_enqueues[0] > 0:
+        return False
+    return True
+
+
+def deadline_expired(now=None):
+    """
+    True when the drain wait has run out and the pass should proceed anyway.
+
+    The wait MUST be bounded. A single stalled peer would otherwise hold a queued
+    force import forever — the unbounded-wait shape this codebase keeps
+    producing. Proceeding is safe: the pass is idempotent, the ownership set
+    (see run_journal_half) stops it double-driving a straggler, and any transfer
+    that completes during the pass queues its own import behind _beets_lock.
+    """
+    with _lock:
+        deadline = _drain_deadline_at
+    if deadline is None:
+        return False
+    return (now if now is not None else time.time()) >= deadline
