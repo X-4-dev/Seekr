@@ -661,6 +661,14 @@ def service(grab_list=None, import_threads=None, pending_enqueues=None):
         return
     # RUNNING: retire the pass once the worker has exited.
     if worker is not None and worker.is_alive():
+        # Republish first. The counters live in module globals the WORKER
+        # mutates, and no other writer carries the force_import key, so without
+        # this the payload stays frozen at the running-transition snapshot for
+        # the whole pass — showing sweep_total 0, which reads as "nothing to do"
+        # rather than "not published yet". This poll is the only thread that can
+        # publish them, and progress is the one thing an operator watches during
+        # a run that can last hours.
+        soularr.update_status(force_import=snapshot())
         return
     with _lock:
         result = _result_holder[-1] if _result_holder else None

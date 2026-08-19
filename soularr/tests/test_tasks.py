@@ -609,3 +609,41 @@ class TestForceImportCli:
     def test_trigger_reports_failure_on_an_unwritable_dir(self, s):
         from soularr import force_import as cli
         assert cli.trigger("/nonexistent-dir-for-tests") is False
+
+
+class TestProgressPublishing:
+    def test_service_republishes_counters_while_running(self, s, monkeypatch):
+        # The counters are mutated by run_pass on the WORKER thread. Nothing
+        # else writes them out, so without a republish here the status payload
+        # freezes at the running-transition snapshot -- sweep_total 0, which
+        # reads as "nothing to do" rather than "not published yet", and the
+        # panel shows no progress for the whole pass.
+        import json as _json
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_pass(grab_list):
+            started.set()
+            s.tasks._counters["sweep_total"] = 77
+            s.tasks._counters["sweep_done"] = 6
+            s.tasks._counters["imported"] = 6
+            release.wait(timeout=5)
+            return dict(s.tasks.snapshot(), interrupted=False)
+
+        monkeypatch.setattr(s.tasks, "run_pass", slow_pass)
+        s._status_enabled = True
+        try:
+            s.tasks.request_force_import(nonce=1)
+            s.tasks.service({})           # starts the worker
+            assert started.wait(timeout=5) is True
+            s.tasks.service({})           # a later poll, worker still alive
+            with open(s.status_file_path, encoding="utf-8") as f:
+                published = _json.load(f)["force_import"]
+            assert published["state"] == "running"
+            assert published["sweep_total"] == 77
+            assert published["sweep_done"] == 6
+            assert published["imported"] == 6
+        finally:
+            release.set()
+            s.tasks.join(timeout=5)
+            s._status_enabled = False
