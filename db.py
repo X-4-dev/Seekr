@@ -37,7 +37,16 @@ VALID_RELEASE_TYPES = {
     "Compilation", "Live", "Soundtrack",
     "Remix", "Mixtape", "Demo", "Other",
 }
-VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
+LOCAL_SOURCE = "local"
+# 'local' is the placeholder anchor: an artist held only because the operator
+# blocked the name and the collection has albums under it. It has no external
+# identity, is never synced, and its albums are written from the filesystem.
+VALID_SOURCES = {"discogs", "musicbrainz", "deezer", LOCAL_SOURCE}
+
+# Worst rank in the source-priority ordering (lower = better; the three real
+# sources occupy 0-2 via SOURCE_PRIORITY). A local album is evidence of files
+# on disk, never a catalogue claim, so it must lose every tie.
+LOCAL_SOURCE_PRIORITY = 99
 
 _write_lock = threading.Lock()
 
