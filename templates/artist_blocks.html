@@ -3,10 +3,12 @@
 {% block content %}
 <h1>Blocked artists</h1>
 <p class="lead">
-  Names and MusicBrainz ids no importer may add. Every discovery door — Last.fm,
-  ListenBrainz, Spotify playlists, similar-from-library — checks this list
-  <em>before</em> it starts work, and the collection scan uses it to tell a
-  bucket folder from an artist.
+  Names and MusicBrainz ids no importer may look up. Every discovery door —
+  Last.fm, ListenBrainz, Spotify playlists, similar-from-library — checks this
+  list <em>before</em> it starts work, and the collection scan uses it to tell
+  a bucket folder from an artist. A blocked entry is still <em>held</em>, as a
+  placeholder with no discography, so albums you already own under that name
+  have somewhere to live.
 </p>
 <p class="lead">
   A block <em>freezes</em> matching artists as well as gating new ones. One you

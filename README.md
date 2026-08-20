@@ -913,7 +913,7 @@ If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit wi
 
 ## Blocked artists
 
-A list of names and MusicBrainz ids **no importer may add**, maintained by you on `/ui/artist-blocks` (admin only). It is checked at three doors:
+A list of names and MusicBrainz ids **no importer may look up**, maintained by you on `/ui/artist-blocks` (admin only). It is checked at three doors:
 
 - **Every discovery importer**, *before* the worker pool — Last.fm tags, ListenBrainz charts/feeds, Spotify playlists, similar-from-library. A refused entry lands in the panel's `blocked` bucket and still counts toward `requested`, so the buckets account for every name the source offered.
 - **The collection scan and `import-collection`**, as the folder-level rule that tells a compilation bucket from an artist. It fires *before* name-binding, so a `Compilations` folder can never latch onto an already-monitored same-named row.
