@@ -37,7 +37,16 @@ VALID_RELEASE_TYPES = {
     "Compilation", "Live", "Soundtrack",
     "Remix", "Mixtape", "Demo", "Other",
 }
-VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
+LOCAL_SOURCE = "local"
+# 'local' is the placeholder anchor: an artist held only because the operator
+# blocked the name and the collection has albums under it. It has no external
+# identity, is never synced, and its albums are written from the filesystem.
+VALID_SOURCES = {"discogs", "musicbrainz", "deezer", LOCAL_SOURCE}
+
+# Worst rank in the source-priority ordering (lower = better; the three real
+# sources occupy 0-2 via SOURCE_PRIORITY). A local album is evidence of files
+# on disk, never a catalogue claim, so it must lose every tie.
+LOCAL_SOURCE_PRIORITY = 99
 
 _write_lock = threading.Lock()
 
@@ -168,6 +177,38 @@ def _normalize_search(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
     return normalize_title(value)
+
+
+def _blocked_predicate(alias: str = "artists") -> str:
+    """SQL boolean: is this artist row on the operator's blocklist (m032)?
+
+    THE definition of "blocked", derived rather than materialized. A block
+    added or deleted on /ui/artist-blocks therefore takes effect everywhere at
+    once, and unblocking restores a hidden discography with no repair pass --
+    which is the whole reason there is no `artists.blocked` column to drift.
+
+    Two halves, either sufficient on its own: the folded name (the same
+    normalize_title folding artists.normalized_name and
+    artist_blocks.match_key both store) and the MusicBrainz id, which catches
+    a credit whose name is translated or unusual.
+
+    The `!= ''` guards are load-bearing, not defensive. In artist_blocks the
+    empty string is the "this row does not block by that key" marker, and
+    artists.normalized_name is NOT NULL DEFAULT '' -- so without the guard
+    every nameless artist row would match an id-only block.
+
+    `alias` is the artists table's alias in the caller's FROM clause. It is
+    interpolated into SQL, so callers pass a literal, never user input. Both
+    subqueries seek their partial unique index; tests/test_artist_blocks.py
+    asserts that on the real SQL string.
+    """
+    return (
+        f"(EXISTS (SELECT 1 FROM artist_blocks b"
+        f"          WHERE b.match_key = {alias}.normalized_name"
+        f"            AND b.match_key != '')"
+        f" OR EXISTS (SELECT 1 FROM artist_blocks b2"
+        f"             WHERE b2.mb_id = {alias}.mb_id AND b2.mb_id != ''))"
+    )
 
 
 def _now() -> str:
@@ -490,6 +531,91 @@ class Database:
                 # and we shouldn't swallow it.
                 raise
 
+    def add_local_artist(self, name: str) -> tuple[int, bool]:
+        """Ensure the local placeholder row for `name`. Returns (id, created).
+
+        The anchor is the folded name, so "V.A." and "VA" are one row and a
+        re-scan is idempotent. Nothing external is contacted or stored: no
+        cross-ref ids, monitor_mode 'none' (so no album under it is ever
+        monitored, hence never wanted), and synced_at NULL forever.
+
+        This does NOT check the blocklist. The doors do — see
+        ``main.add_local_artist_endpoint`` — because the importers' pre-pool
+        gate reads the list once for a whole operation, and re-reading it here
+        per row is the very thing that gate exists to avoid.
+        """
+        folded = _normalize_search(name) or ""
+        if not folded:
+            raise ValueError("a local artist needs a name that folds to text")
+        return self.add_artist(
+            source=LOCAL_SOURCE, source_artist_id=folded,
+            name=name.strip(), monitor_mode="none",
+        )
+
+    def upsert_local_albums(
+        self, artist_id: int, albums: list[dict],
+    ) -> list[dict]:
+        """Create/refresh filesystem-derived albums under a local artist.
+
+        Deliberately NOT :meth:`upsert_albums`: that one exists to merge a
+        catalogue's claims across sources and writes album_provenance for the
+        ids it carries. These rows carry no ids at all — they are "this folder
+        is on disk" — so they get their own narrow statement and touch no
+        provenance, no aliases and no cross-refs.
+
+        owned=1 (there are files), monitored=0 and wanted=0 (there is nothing
+        to fetch). Returns ``[{id, title, created}]`` in input order.
+        """
+        now = _now()
+        out: list[dict] = []
+        with self._tx() as conn:
+            for rec in albums:
+                title = (rec.get("title") or "").strip()
+                if not title:
+                    continue
+                normalized = normalize_title(title)
+                release_type = rec.get("release_type") or "Album"
+                if release_type not in VALID_RELEASE_TYPES:
+                    release_type = "Album"
+                year = rec.get("year")
+                try:
+                    year = int(year) if year is not None else None
+                except (TypeError, ValueError):
+                    year = None
+                existing = conn.execute(
+                    "SELECT id FROM albums WHERE artist_id = ?"
+                    " AND normalized_title = ?",
+                    (artist_id, normalized),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE albums SET title = ?, year = COALESCE(?, year),"
+                        " release_type = ?, owned = 1,"
+                        " path = COALESCE(?, path), updated_at = ?"
+                        " WHERE id = ?",
+                        (title, year, release_type, rec.get("path"), now,
+                         existing["id"]),
+                    )
+                    out.append({"id": existing["id"], "title": title,
+                                "created": False})
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO albums (
+                        artist_id, title, normalized_title, year,
+                        release_type, source, source_priority,
+                        owned, monitored, monitor_override, wanted,
+                        path, added_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?, ?)
+                    """,
+                    (artist_id, title, normalized, year, release_type,
+                     LOCAL_SOURCE, LOCAL_SOURCE_PRIORITY, rec.get("path"),
+                     now, now),
+                )
+                out.append({"id": cur.lastrowid, "title": title,
+                            "created": True})
+        return out
+
     @staticmethod
     def _find_conflicting_artist(
         conn: sqlite3.Connection,
@@ -535,12 +661,38 @@ class Database:
         return row["id"] if row else None
 
     def get_artist(self, artist_id: int) -> Optional[dict]:
+        """The full artist row plus a derived ``blocked`` flag (m032/m033).
+
+        Every consumer that decides whether to offer a sync, a want or a
+        discography reads it, so it travels with the row rather than being
+        re-derived by each caller."""
         with self._ro() as conn:
             row = conn.execute(
-                "SELECT * FROM artists WHERE id = ?",
+                f"SELECT ar.*, {_blocked_predicate('ar')} AS blocked"
+                f"  FROM artists ar WHERE ar.id = ?",
                 (artist_id,),
             ).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            out = dict(row)
+            out["blocked"] = bool(out["blocked"])
+            return out
+
+    def is_artist_blocked(self, artist_id: int) -> bool:
+        """Whether this artist is on the blocklist right now.
+
+        The write-side gate for anything that would resolve, sync, fetch or
+        want on an artist's behalf. Reads are filtered in SQL instead (see
+        :func:`_blocked_predicate`); this is for the call sites that hold an
+        id and are about to spend a source request on it.
+        """
+        with self._ro() as conn:
+            row = conn.execute(
+                f"SELECT {_blocked_predicate('ar')} AS blocked"
+                f"  FROM artists ar WHERE ar.id = ?",
+                (int(artist_id),),
+            ).fetchone()
+        return bool(row["blocked"]) if row else False
 
     def get_artist_art(self, artist_id: int) -> Optional[dict]:
         """Just the image URLs the art endpoint needs ({image, thumb}), or
@@ -777,6 +929,8 @@ class Database:
         slim: bool = False,
         cross_ref: bool = False,
         columns: Optional[tuple[str, ...]] = None,
+        exclude_blocked: bool = False,
+        with_blocked: bool = False,
     ) -> list[dict]:
         """Return artists (filtered, name-sorted) each with a ``genres`` list
         attached (distinct genres across the artist's albums; empty for artists
@@ -812,6 +966,16 @@ class Database:
         only ``id, name, synced_at`` and must not drag every ``profile`` bio
         into the worker dispatch list. It takes precedence over both flags;
         pair it with ``with_genres=False``.
+
+        ``exclude_blocked=True`` drops artists on the operator's blocklist.
+        The full-library sync walk and the similar-artist backfill pass it: a
+        blocked artist must never cost a source request. The UI's library
+        index does NOT pass it — a blocked artist with albums is still part of
+        the collection and must stay reachable.
+
+        ``with_blocked=True`` adds an integer ``blocked`` column so a listing
+        can badge the row. A separate flag rather than a column name because
+        it has to compose with ``slim``/``cross_ref``/``columns``.
         """
         if genre_ids or with_genres:
             self._ensure_artist_genres()
@@ -828,6 +992,10 @@ class Database:
             cols = "id, name"
         else:
             cols = "*"
+        if with_blocked:
+            cols += f", {_blocked_predicate('artists')} AS blocked"
+        if exclude_blocked:
+            where.append(f"NOT {_blocked_predicate('artists')}")
         sql = f"SELECT {cols} FROM artists"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -915,13 +1083,19 @@ class Database:
         Read-only; a full grouped scan of albums, run on demand from the
         admin maintenance page.
         """
-        sql = """
+        sql = f"""
             SELECT ar.id, ar.name, ar.discogs_id, ar.mb_id, ar.deezer_id,
                    ar.synced_at,
                    COUNT(al.id)               AS release_count,
                    COALESCE(SUM(al.owned), 0) AS owned_count
             FROM artists ar
             LEFT JOIN albums al ON al.artist_id = ar.id
+            -- Blocked artists are not maintenance work. The sweep's remedy is
+            -- a re-sync, which is exactly what a block forbids, and a local
+            -- placeholder legitimately holds zero albums until a scan fills
+            -- it -- so offering either here would only invite the operator to
+            -- delete a row they deliberately kept.
+            WHERE NOT {_blocked_predicate('ar')}
             GROUP BY ar.id
             HAVING release_count = 0 OR owned_count = 0
             ORDER BY ar.name COLLATE NOCASE, ar.name
@@ -2366,14 +2540,20 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_albums_for_artist(self, artist_id: int) -> list[dict]:
+    def get_albums_for_artist(
+        self, artist_id: int, *, owned_only: bool = False,
+    ) -> list[dict]:
+        """Every album row for the artist, or only the owned ones.
+
+        ``owned_only`` is what the artist page passes for a blocked artist:
+        its unowned discography is hidden rather than deleted, and the hero's
+        totals are computed over what comes back here — so the filter has to
+        happen at the fetch, not after."""
         with self._ro() as conn:
             rows = conn.execute(
-                """
-                SELECT * FROM albums
-                WHERE artist_id = ?
-                ORDER BY year ASC, title ASC
-                """,
+                "SELECT * FROM albums WHERE artist_id = ?"
+                + (" AND owned = 1" if owned_only else "")
+                + " ORDER BY year ASC, title ASC",
                 (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -2961,21 +3141,41 @@ class Database:
             )
         return {"ok": True, "reason": None, "old_origin": row["held_origin"]}
 
+    # Appended to a wanted-setting UPDATE when (and only when) it turns the
+    # flag ON. Wanting a blocked artist's album is refused at the last
+    # possible moment -- in the statement itself -- because the callers are
+    # many (the add doors' want_scope, the empty sweep, the UI buttons, the
+    # importers) and every one of them treats the write as fire-and-forget.
+    # CLEARING is never guarded: un-wanting is the repair action for rows
+    # wanted before the block was added, and refusing it would strand them.
+    _NOT_BLOCKED_ALBUM_GUARD = (
+        " AND NOT EXISTS (SELECT 1 FROM artists ar"
+        "                  WHERE ar.id = albums.artist_id"
+        "                    AND " + _blocked_predicate("ar") + ")"
+    )
+
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
+        """Flag/unflag every monitored, unowned album of this artist.
+
+        Setting wanted TRUE is a silent no-op for a blocked artist; clearing
+        always works. See :attr:`_NOT_BLOCKED_ALBUM_GUARD`."""
+        guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
         with self._tx() as conn:
             conn.execute(
                 """
                 UPDATE albums SET wanted = ?, updated_at = ?
                 WHERE artist_id = ?
                   AND monitored = 1 AND owned = 0
-                """,
+                """ + guard,
                 (1 if wanted else 0, _now(), artist_id),
             )
 
     def set_album_wanted(self, album_id: int, wanted: bool) -> None:
+        guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
         with self._tx() as conn:
             conn.execute(
-                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?",
+                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?"
+                + guard,
                 (1 if wanted else 0, _now(), album_id),
             )
 
@@ -2991,9 +3191,11 @@ class Database:
             return
         now = _now()
         flag = 1 if wanted else 0
+        guard = self._NOT_BLOCKED_ALBUM_GUARD if wanted else ""
         with self._tx() as conn:
             conn.executemany(
-                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?",
+                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?"
+                + guard,
                 [(flag, now, aid) for aid in album_ids],
             )
 
@@ -3012,13 +3214,14 @@ class Database:
     def get_wanted_artists(self) -> list[dict]:
         with self._ro() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT ar.id, ar.name, ar.thumb, ar.priority,
                        COUNT(al.id) AS wanted_albums
                 FROM artists ar
                 JOIN albums al ON al.artist_id = ar.id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
+                  AND NOT {_blocked_predicate('ar')}
                 GROUP BY ar.id
                 -- Manually prioritized artists (priority NOT NULL) lead, in
                 -- rank order; the rest fall back to FIFO by add date, so a
@@ -3148,7 +3351,7 @@ class Database:
         """
         with self._ro() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT al.id, al.title, al.year, al.release_type,
                        ar.id AS artist_id, ar.name AS artist_name,
                        ar.priority AS artist_priority,
@@ -3158,6 +3361,12 @@ class Database:
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
+                  -- A blocked artist's discography is hidden, not deleted:
+                  -- the rows stay so unblocking restores the view, but
+                  -- nothing here may reach the downloader. Soularr reads this
+                  -- query through /wanted, so this one line is also what
+                  -- keeps a frozen artist out of the download queue.
+                  AND NOT {_blocked_predicate('ar')}
                 -- Manual priority (when set) leads, in rank order; otherwise
                 -- FIFO by add date so a newly added artist lands at the back
                 -- of the queue instead of jumping ahead by name. priority is
@@ -3476,9 +3685,12 @@ class Database:
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
                 WHERE a.id > ? AND (s.newest IS NULL OR s.newest < ?)
+                  -- Fetching neighbours is a source request like any other,
+                  -- and a blocked artist may not cost one.
+                  AND NOT {blocked}
                 ORDER BY a.id
                 LIMIT ?
-                """,
+                """.format(blocked=_blocked_predicate("a")),
                 (max(0, int(after_id)), cutoff, max(1, int(limit))),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -3499,8 +3711,9 @@ class Database:
                     SELECT artist_id, MAX(fetched_at) AS newest
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
-                WHERE s.newest IS NULL OR s.newest < ?
-                """,
+                WHERE (s.newest IS NULL OR s.newest < ?)
+                  AND NOT {blocked}
+                """.format(blocked=_blocked_predicate("a")),
                 (cutoff,),
             ).fetchone()
         return int(row["n"]) if row else 0

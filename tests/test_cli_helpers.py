@@ -2886,8 +2886,18 @@ class ResolveOrAddFallbackRecordingTest(unittest.TestCase):
 
 class BucketSkipFallbackRecordingTest(unittest.TestCase):
     def test_skipped_bucket_folder_records_every_album(self):
+        # The bucket folder is also HELD as a local placeholder now, so the
+        # double needs the two fields that path reads: music_root (album paths
+        # are reported relative to it) and a client to post to. The posted
+        # payload is asserted in tests/test_seekr_scan.py; here it only has to
+        # not get in the way of the fallback records.
+        posts = []
         ctx = SimpleNamespace(
-            client=None, stats={}, stats_lock=threading.Lock(),
+            client=SimpleNamespace(
+                post=lambda path, payload=None, **kw: posts.append(path)
+                or {"status": "ok", "artist_id": 1, "albums": []}),
+            dry_run=False, music_root=Path("/music"),
+            stats={}, stats_lock=threading.Lock(),
             fallback=[], fallback_lock=threading.Lock(),
         )
         albums = {
@@ -2896,6 +2906,7 @@ class BucketSkipFallbackRecordingTest(unittest.TestCase):
         }
         cli._process_collection_artist(
             ctx, "Various Artists", albums, collect_fallback=True)
+        self.assertEqual(posts, ["/artists/local"])
         self.assertEqual(len(ctx.fallback), 2)
         self.assertTrue(
             all(r.reason == "skipped_bucket" and r.outcome == "skipped"

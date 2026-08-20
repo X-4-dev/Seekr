@@ -264,8 +264,29 @@ class _FakeClient:
         self._search = search if search is not None else []
         self._add_response = add_response or {"artist_id": 999, "albums_synced": 0}
         self.added_payloads: list[dict] = []
+        # POST /artists/local -- the door a blocked bucket folder goes through.
+        self.local_payloads: list[dict] = []
 
     def get(self, path, *, tolerate=(), **params):
+        if path == "/artist-blocks":
+            # The list the scan reads once, before it looks at a folder name.
+            # Answering it (rather than letting load_artist_blocks fall back
+            # on its unreachable-server path) is what lets a test drive the
+            # blocked-folder path.
+            #
+            # The default MIRRORS the CLI's own built-ins deliberately. This
+            # response replaces module-level state that outlives the test --
+            # the CLI is loaded once per session -- so a shorter list here
+            # would silently unblock names for every test that ran after,
+            # including the ones in tests/test_artist_blocks.py that assert
+            # the built-ins survive.
+            return getattr(self, "blocks", [
+                {"id": i, "name": key, "match_key": key, "mb_id": ""}
+                for i, key in enumerate(sorted(cli._SKIP_ARTIST_NAMES), 1)
+            ] + [
+                {"id": 900 + i, "name": "by id", "match_key": "", "mb_id": u}
+                for i, u in enumerate(sorted(cli._VA_MB_UUIDS), 1)
+            ])
         if path == "/artists":
             return self._artists
         if path == "/artists/search":
@@ -291,6 +312,16 @@ class _FakeClient:
                 return cli._RequestFailed(500, "boom")
             resp = self._add_response
             return resp() if callable(resp) else resp
+        if path == "/artists/local":
+            self.local_payloads.append(payload)
+            if not self._post_ok:
+                return cli._RequestFailed(409, "not on the block list")
+            return {
+                "status": "ok", "artist_id": 500, "created": True,
+                "albums": [{"id": 900 + i, "title": a["title"],
+                            "created": True}
+                           for i, a in enumerate(payload["albums"])],
+            }
         if path == "/albums/own" and self._bulk_own_unsupported:
             return cli._RequestFailed(404, "no such route")
         if not self._post_ok:
@@ -1118,8 +1149,13 @@ class ScanSkipsCompilationTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
-        # Skipped before binding: no own write attempted for the bucket album.
-        self.assertEqual(fake.post_payloads, [])
+        # Never BOUND to the same-named row: no own write, no album fetch for
+        # artist 2. The folder is instead held as a local placeholder, which
+        # is the whole point -- the album exists somewhere without the bucket
+        # having captured a real artist's row.
+        self.assertEqual([p for p, _ in fake.post_payloads],
+                         ["/artists/local"])
+        self.assertNotIn("/albums/own", fake.posts)
 
     def test_real_artist_alongside_compilation_still_matches(self):
         # The skip must not disturb a normal artist scanned in the same run.
@@ -2302,3 +2338,93 @@ class ScanDropsEmptyArtistTest(unittest.TestCase):
         cli._add_resolved_artist(ctx, self._resolved())
         printed = {k.replace("_", " ").title() for k in ctx.stats}
         self.assertIn("Artists Dropped Empty", printed)
+
+
+class BlockedFolderScanTest(unittest.TestCase):
+    """A bucket folder used to be dropped whole. It is now held as a local
+    placeholder so the albums under it have somewhere to live."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_a_bucket_folder_becomes_a_local_placeholder(self):
+        _music_tree(self.root, {"Various Artists": ["Now 42 (2001)"]})
+        fake = _FakeClient(artists=[], albums_by_id={})
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.local_payloads), 1)
+        payload = fake.local_payloads[0]
+        self.assertEqual(payload["name"], "Various Artists")
+        album = payload["albums"][0]
+        self.assertEqual(album["title"], "Now 42")
+        self.assertEqual(album["year"], 2001)
+        self.assertEqual(album["path"], "Various Artists/Now 42 (2001)")
+        self.assertEqual([f["relpath"] for f in album["files"]],
+                         ["01 track.mp3"])
+
+    def test_nothing_is_resolved_or_added_for_it(self):
+        """The refusal the blocklist exists for is untouched: no name search,
+        no POST /artists."""
+        _music_tree(self.root, {"Various Artists": ["Now 42 (2001)"]})
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"discogs_id": 7, "name": "Various Artists"}],
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(fake.added_payloads, [])
+        self.assertNotIn("/artists", fake.posts)
+
+    def test_dry_run_posts_nothing(self):
+        _music_tree(self.root, {"Various Artists": ["Now 42 (2001)"]})
+        fake = _FakeClient(artists=[], albums_by_id={})
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=True)
+        self.assertEqual(fake.local_payloads, [])
+
+    def test_no_add_artists_leaves_the_folder_alone(self):
+        _music_tree(self.root, {"Various Artists": ["Now 42 (2001)"]})
+        fake = _FakeClient(artists=[], albums_by_id={})
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False, add_artists=False)
+        self.assertEqual(fake.local_payloads, [])
+
+    def test_a_refused_post_does_not_end_the_scan(self):
+        """A 409 (the server does not block this name -- most likely the CLI
+        is running on its built-in fallback list) leaves the folder exactly as
+        it was before: skipped."""
+        _music_tree(self.root, {"Various Artists": ["Now 42 (2001)"]})
+        fake = _FakeClient(artists=[], albums_by_id={}, post_ok=False)
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.local_payloads), 1)
+
+    def test_an_ordinary_folder_is_untouched(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(fake.local_payloads, [])
+
+    def test_every_album_of_the_folder_is_carried(self):
+        _music_tree(self.root, {
+            "Compilations": ["Chillout 2003 (2003)", "Summer Hits"],
+        })
+        fake = _FakeClient(artists=[], albums_by_id={})
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        albums = fake.local_payloads[0]["albums"]
+        self.assertEqual(
+            sorted((a["title"], a["year"]) for a in albums),
+            [("Chillout 2003", 2003), ("Summer Hits", None)],
+        )

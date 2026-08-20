@@ -213,9 +213,17 @@ class _GateDb:
 
     def __init__(self, blocks):
         self._blocks = blocks
+        self.held: list[str] = []
 
     def blocked_artist_keys(self):
         return self._blocks
+
+    def add_local_artist(self, name):
+        """A refused entry is now HELD as a placeholder rather than dropped,
+        so the gate's own stub has to answer this too. Records the name and
+        hands back a stable id per name, like the real idempotent writer."""
+        self.held.append(name)
+        return (900 + self.held.index(name), True)
 
     def get_setting(self, key):
         return None
@@ -428,6 +436,373 @@ class CliBlocklistTest(unittest.TestCase):
             conn.close()
         self.assertEqual(set(self.cli._SKIP_ARTIST_NAMES), seeded_keys)
         self.assertEqual(set(self.cli._VA_MB_UUIDS), seeded_ids)
+
+# ---------------------------------------------------------------------------
+# The derived blocked state (B1)
+# ---------------------------------------------------------------------------
+
+
+class BlockedPredicateTest(_DBFixture):
+    def _artist(self, name, *, source="discogs", sid="1", mb_id=None):
+        aid, _ = self.db.add_artist(
+            source=source, source_artist_id=sid, name=name, mb_id=mb_id,
+        )
+        return aid
+
+    def test_a_name_on_the_list_reads_as_blocked(self):
+        aid = self._artist("Various Artists")
+        self.assertTrue(self.db.is_artist_blocked(aid))
+        self.assertTrue(self.db.get_artist(aid)["blocked"])
+
+    def test_folding_applies_both_ways(self):
+        # "V.A." folds to "va", which the seed holds.
+        aid = self._artist("V.A.")
+        self.assertTrue(self.db.is_artist_blocked(aid))
+
+    def test_an_ordinary_artist_is_not_blocked(self):
+        aid = self._artist("Portishead")
+        self.assertFalse(self.db.is_artist_blocked(aid))
+        self.assertFalse(self.db.get_artist(aid)["blocked"])
+
+    def test_the_mb_id_half_blocks_on_its_own(self):
+        aid = self._artist(
+            "Translated Credit", source="musicbrainz",
+            sid="89ad4ac3-39f7-470e-963a-56509c546377",
+            mb_id="89ad4ac3-39f7-470e-963a-56509c546377",
+        )
+        self.assertTrue(self.db.is_artist_blocked(aid))
+
+    def test_an_empty_normalized_name_does_not_match_an_id_only_row(self):
+        """The '' marker trap: artist_blocks rows that block by id carry
+        match_key = '', and artists.normalized_name defaults to ''. Without
+        the != '' guards every nameless artist would read as blocked."""
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name,"
+                " added_at, normalized_name) VALUES ('discogs', '77', '',"
+                " 'now', '')"
+            )
+            aid = conn.execute("SELECT id FROM artists WHERE"
+                               " source_artist_id = '77'").fetchone()["id"]
+        self.assertFalse(self.db.is_artist_blocked(aid))
+
+    def test_deleting_the_block_unblocks_immediately(self):
+        aid = self._artist("Various Artists")
+        block = [b for b in self.db.artist_blocks()
+                 if b["match_key"] == normalize_title("Various Artists")][0]
+        self.db.remove_artist_block(block["id"])
+        self.assertFalse(self.db.is_artist_blocked(aid))
+
+    def test_the_predicate_seeks_both_block_indexes(self):
+        """m021's lesson: assert the plan on the real SQL string, because a
+        partial index falling out of use regresses silently."""
+        from db import _blocked_predicate
+        sql = ("SELECT ar.id FROM artists ar WHERE %s"
+               % _blocked_predicate("ar"))
+        with self.db._ro() as conn:
+            plan = " | ".join(r[3] for r in
+                              conn.execute("EXPLAIN QUERY PLAN " + sql))
+        self.assertIn("idx_artist_blocks_match_key", plan)
+        self.assertIn("idx_artist_blocks_mb_id", plan)
+        self.assertNotIn("SCAN b", plan)
+
+
+class BlockedListingTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.blocked, _ = self.db.add_artist(
+            source="local", source_artist_id="various artists",
+            name="Various Artists", monitor_mode="none",
+        )
+        self.normal, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Portishead",
+        )
+
+    def test_the_library_list_still_shows_a_blocked_artist(self):
+        names = [a["name"] for a in
+                 self.db.get_artists(with_genres=False, with_blocked=True)]
+        self.assertIn("Various Artists", names)
+
+    def test_with_blocked_marks_the_row(self):
+        rows = {a["name"]: a for a in
+                self.db.get_artists(with_genres=False, with_blocked=True)}
+        self.assertTrue(rows["Various Artists"]["blocked"])
+        self.assertFalse(rows["Portishead"]["blocked"])
+
+    def test_exclude_blocked_drops_it(self):
+        names = [a["name"] for a in self.db.get_artists(
+            with_genres=False, exclude_blocked=True)]
+        self.assertEqual(names, ["Portishead"])
+
+    def test_exclude_blocked_composes_with_slim_and_columns(self):
+        rows = self.db.get_artists(
+            with_genres=False, exclude_blocked=True,
+            columns=("id", "name", "synced_at"))
+        self.assertEqual([r["name"] for r in rows], ["Portishead"])
+
+    def test_empty_artists_ignores_blocked_rows(self):
+        """A placeholder with no albums yet is not a shell to sweep: a
+        re-sync can never fill it, and the sweep would hand it to the very
+        source lookups the block exists to prevent."""
+        buckets = self.db.empty_artists()
+        flat = [r["name"] for b in buckets.values() for r in b]
+        self.assertNotIn("Various Artists", flat)
+        self.assertIn("Portishead", flat)
+
+    def test_similar_backfill_skips_blocked_rows(self):
+        ids = [a["id"] for a in
+               self.db.artists_needing_similar(ttl_days=0, limit=50)]
+        self.assertNotIn(self.blocked, ids)
+        self.assertIn(self.normal, ids)
+        self.assertEqual(self.db.count_artists_needing_similar(0), 1)
+
+
+class BlockedWantedTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="9", name="Portishead")
+        self.db.upsert_albums(self.aid, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        self.album = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def _block_the_artist(self):
+        self.db.add_artist_block(name="Portishead", mb_id="", note="")
+
+    def test_wanted_albums_disappear_from_the_queue_when_blocked(self):
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
+        self._block_the_artist()
+        self.assertEqual(self.db.get_all_wanted_missing(), [])
+        self.assertEqual(self.db.get_wanted_artists(), [])
+
+    def test_unblocking_restores_them_untouched(self):
+        self.db.set_wanted_for_artist(self.aid, True)
+        self._block_the_artist()
+        block = [b for b in self.db.artist_blocks()
+                 if b["match_key"] == normalize_title("Portishead")][0]
+        self.db.remove_artist_block(block["id"])
+        self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
+
+    def test_wanting_a_blocked_artist_is_a_no_op(self):
+        self._block_the_artist()
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.db.set_album_wanted(self.album, True)
+        self.db.set_albums_wanted_bulk([self.album], True)
+        with self.db._ro() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT wanted FROM albums WHERE id = ?",
+                (self.album,)).fetchone()["wanted"], 0)
+
+    def test_clearing_wanted_still_works_while_blocked(self):
+        """Un-wanting must never be refused: it is the repair action."""
+        self.db.set_wanted_for_artist(self.aid, True)
+        self._block_the_artist()
+        self.db.set_album_wanted(self.album, False)
+        with self.db._ro() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT wanted FROM albums WHERE id = ?",
+                (self.album,)).fetchone()["wanted"], 0)
+
+    def test_owned_only_hides_the_unowned_discography(self):
+        self.assertEqual(len(self.db.get_albums_for_artist(self.aid)), 1)
+        self.assertEqual(
+            self.db.get_albums_for_artist(self.aid, owned_only=True), [])
+
+
+# ---------------------------------------------------------------------------
+# Local placeholder rows (A1)
+# ---------------------------------------------------------------------------
+
+
+class LocalArtistWriterTest(_DBFixture):
+    def test_creates_a_local_row_with_no_identity(self):
+        aid, created = self.db.add_local_artist("Various Artists")
+        self.assertTrue(created)
+        row = self.db.get_artist(aid)
+        self.assertEqual(row["source"], "local")
+        self.assertEqual(row["source_artist_id"],
+                         normalize_title("Various Artists"))
+        self.assertEqual(row["monitor_mode"], "none")
+        self.assertIsNone(row["mb_id"])
+        self.assertIsNone(row["discogs_id"])
+        self.assertIsNone(row["deezer_id"])
+        self.assertIsNone(row["synced_at"])
+        self.assertTrue(row["blocked"])
+
+    def test_is_idempotent_across_display_variants(self):
+        first, created_a = self.db.add_local_artist("Various Artists")
+        second, created_b = self.db.add_local_artist("various  artists")
+        self.assertEqual(first, second)
+        self.assertTrue(created_a)
+        self.assertFalse(created_b)
+
+    def test_refuses_a_name_that_folds_to_nothing(self):
+        with self.assertRaises(ValueError):
+            self.db.add_local_artist("   ")
+
+    def test_albums_land_owned_unmonitored_and_unwanted(self):
+        aid, _ = self.db.add_local_artist("Various Artists")
+        out = self.db.upsert_local_albums(aid, [
+            {"title": "Now 42", "year": 2001,
+             "path": "Various Artists/Now 42 (2001)",
+             "release_type": "Compilation"},
+        ])
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0]["created"])
+        album = self.db.get_albums_for_artist(aid)[0]
+        self.assertEqual(album["owned"], 1)
+        self.assertEqual(album["monitored"], 0)
+        self.assertEqual(album["wanted"], 0)
+        self.assertEqual(album["source"], "local")
+        self.assertEqual(album["release_type"], "Compilation")
+        self.assertEqual(album["path"], "Various Artists/Now 42 (2001)")
+
+    def test_a_rescan_updates_rather_than_duplicates(self):
+        aid, _ = self.db.add_local_artist("Various Artists")
+        self.db.upsert_local_albums(aid, [
+            {"title": "Now 42", "year": None, "path": "old/path",
+             "release_type": "Album"}])
+        out = self.db.upsert_local_albums(aid, [
+            {"title": "Now  42", "year": 2001, "path": "new/path",
+             "release_type": "Compilation"}])
+        self.assertFalse(out[0]["created"])
+        albums = self.db.get_albums_for_artist(aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["year"], 2001)
+        self.assertEqual(albums[0]["path"], "new/path")
+
+    def test_writes_no_provenance(self):
+        """Provenance records which source PROVED an id. A local album has
+        no id and no source; a row here would be a claim about nothing."""
+        aid, _ = self.db.add_local_artist("Various Artists")
+        self.db.upsert_local_albums(aid, [
+            {"title": "Now 42", "year": 2001, "path": "p",
+             "release_type": "Album"}])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.assertEqual(self.db.get_album_provenance(album_id), [])
+
+    def test_an_unknown_release_type_falls_back_to_album(self):
+        aid, _ = self.db.add_local_artist("Various Artists")
+        self.db.upsert_local_albums(aid, [
+            {"title": "X", "year": None, "path": None,
+             "release_type": "Bootleg"}])
+        self.assertEqual(
+            self.db.get_albums_for_artist(aid)[0]["release_type"], "Album")
+
+
+# ---------------------------------------------------------------------------
+# Nothing blocked ever reaches a source
+# ---------------------------------------------------------------------------
+
+
+def _exploding_sources():
+    """A registry whose every source raises. The guards' proof is that
+    nothing here is ever called."""
+    def boom(*_a, **_k):
+        raise AssertionError("a blocked artist reached a source")
+
+    return SimpleNamespace(
+        discogs=SimpleNamespace(fetch_artist_releases=boom,
+                                search_artists=boom, build_catalog=boom),
+        musicbrainz=SimpleNamespace(fetch_artist_release_groups=boom,
+                                    search_artists=boom),
+        deezer=SimpleNamespace(fetch_artist_albums=boom,
+                               search_artists=boom, build_catalog=boom),
+        lastfm=SimpleNamespace(top_tracks=boom),
+        priority=["discogs", "musicbrainz", "deezer"],
+    )
+
+
+class BlockedSyncGuardTest(_DBFixture):
+    def test_sync_artist_returns_empty_and_calls_nothing(self):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz",
+            source_artist_id="89ad4ac3-39f7-470e-963a-56509c546377",
+            name="Various Artists",
+            mb_id="89ad4ac3-39f7-470e-963a-56509c546377",
+        )
+        report = sync.sync_artist(_exploding_sources(), self.db, aid)
+        self.assertEqual(report.albums_synced, 0)
+        self.assertEqual(report.errors, [])
+        self.assertIsNone(self.db.get_artist(aid)["synced_at"])
+
+    def test_sync_all_never_dispatches_a_blocked_artist(self):
+        self.db.add_local_artist("Various Artists")
+        reports = sync.sync_all_artists(_exploding_sources(), self.db)
+        self.assertEqual(reports, [])
+
+    def test_track_fetch_and_popularity_are_skipped(self):
+        aid, _ = self.db.add_local_artist("Various Artists")
+        self.assertEqual(
+            sync.fetch_tracks_only_for_artist(
+                _exploding_sources(), self.db, aid), 0)
+        stats = sync.want_popular_for_artist(
+            _exploding_sources(), self.db, aid)
+        self.assertEqual(stats["top_tracks_found"], 0)
+        self.assertEqual(stats["albums_marked"], 0)
+
+    def test_add_and_sync_holds_a_blocked_name_as_a_placeholder(self):
+        result = sync.add_and_sync_artist(
+            _exploding_sources(), self.db,
+            source="discogs", source_artist_id="123",
+            name="Various Artists",
+        )
+        self.assertEqual(result["status"], "blocked")
+        held = self.db.get_artist(result["artist_id"])
+        self.assertEqual(held["source"], "local")
+        self.assertTrue(held["blocked"])
+
+    def test_add_and_sync_holds_a_blocked_mb_id_under_any_name(self):
+        result = sync.add_and_sync_artist(
+            _exploding_sources(), self.db,
+            source="musicbrainz",
+            source_artist_id="89ad4ac3-39f7-470e-963a-56509c546377",
+            name="Verschillende Artiesten",
+            mb_id="89ad4ac3-39f7-470e-963a-56509c546377",
+        )
+        self.assertEqual(result["status"], "blocked")
+
+    def test_an_ordinary_name_is_untouched_by_the_gate(self):
+        """The gate must not swallow real adds. Portishead is not blocked, so
+        the add proceeds down the normal path (and lands a discogs-anchored
+        row, empty because the fake sources answer nothing) -- never a
+        placeholder."""
+        result = sync.add_and_sync_artist(
+            _exploding_sources(), self.db,
+            source="discogs", source_artist_id="1", name="Portishead",
+        )
+        self.assertNotEqual(result["status"], "blocked")
+        rows = self.db.get_artists(with_genres=False)
+        self.assertEqual([r["source"] for r in rows], ["discogs"])
+
+
+class BlockedImportTest(_DBFixture):
+    def test_a_blocked_entry_is_held_as_a_placeholder(self):
+        summary = sync._import_artist_list(
+            _exploding_sources(), self.db,
+            [{"name": "Various Artists", "mbid": ""}],
+            seed_key="tag", seed_value="test", want_scope="none",
+        )
+        self.assertEqual(summary["blocked"], 1)
+        self.assertEqual(summary["blocked_names"], ["Various Artists"])
+        self.assertEqual(len(summary["blocked_artist_ids"]), 1)
+        held = self.db.get_artist(summary["blocked_artist_ids"][0])
+        self.assertEqual(held["source"], "local")
+        self.assertTrue(held["blocked"])
+
+    def test_holding_is_idempotent_across_imports(self):
+        for _ in range(2):
+            sync._import_artist_list(
+                _exploding_sources(), self.db,
+                [{"name": "Various Artists", "mbid": ""}],
+                seed_key="tag", seed_value="test", want_scope="none",
+            )
+        self.assertEqual(len(self.db.get_artists(with_genres=False)), 1)
 
 
 if __name__ == "__main__":

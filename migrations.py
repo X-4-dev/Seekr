@@ -25,6 +25,7 @@ Schema overview:
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from typing import Callable
@@ -1427,6 +1428,92 @@ def _m032_artist_blocks(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m033_artists_local_source(conn: sqlite3.Connection) -> None:
+    """Admit `source='local'` on artists: a row with no external identity.
+
+    A blocked name is no longer only refused. When it has albums on disk --
+    a "Various Artists" bucket folder -- the scan now holds it as a local
+    placeholder so those albums stay listenable and downloadable, while the
+    row is never resolved, synced or wanted. That row needs a source value
+    that is honestly not one of the three catalogues; giving it a synthetic
+    MusicBrainz id instead would hand a fake UUID to identityproof,
+    artistresolve and the mb_id cross-ref lookups.
+
+    SQLite cannot ALTER a CHECK, so the table is rebuilt. Three things make
+    that more delicate than it looks, and all three are asserted by
+    tests/test_migrations_local_source.py:
+
+      * The new DDL is derived from sqlite_master rather than typed out.
+        Later migrations appended eight columns (image, bio_source,
+        meta_synced_at, normalized_name, priority and the three *_origin
+        columns); a hand-written CREATE TABLE would silently drop whichever
+        the author forgot, and `INSERT INTO new SELECT * FROM old` would
+        still succeed if the count happened to line up.
+      * `ALTER TABLE ... RENAME TO artists` re-parses every trigger in the
+        schema, and album_search_ai (on `albums`) reads FROM artists -- which
+        does not exist at that instant. Without legacy_alter_table=ON the
+        rename fails outright with "error in trigger album_search_ai".
+      * PRAGMA foreign_keys is a no-op INSIDE a transaction, and four tables
+        (albums, artist_genres, album_aliases, artist_similar) cascade-delete
+        from artists. Hence manages_own_tx=True, the commit before the
+        pragmas, and the explicit BEGIN after them: dropping the old table
+        with foreign keys still on would take the library with it.
+    """
+    ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table'"
+        " AND name = 'artists'"
+    ).fetchone()
+    if ddl_row is None:                     # pragma: no cover - no such table
+        return
+    ddl = ddl_row[0]
+    if "'local'" in ddl:                    # pragma: no cover - already wide
+        return
+
+    # Everything attached to the table that the DROP will take with it. Auto
+    # indexes (UNIQUE(source, source_artist_id)) carry sql IS NULL and are
+    # recreated by the new table's own constraint, so they are excluded.
+    extras = [r[0] for r in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = 'artists'"
+        " AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+    )]
+
+    new_ddl, n = re.subn(
+        r"CHECK\s*\(\s*source\s+IN\s*\([^)]*\)\s*\)",
+        "CHECK(source IN ('discogs','musicbrainz','deezer','local'))",
+        ddl,
+    )
+    if n != 1:
+        raise RuntimeError(
+            "m033: expected exactly one source CHECK on artists, found %d" % n
+        )
+    new_ddl = new_ddl.replace(
+        "CREATE TABLE artists", "CREATE TABLE artists_m033_new", 1)
+
+    conn.commit()                       # leave any implicit transaction
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("PRAGMA legacy_alter_table=ON")
+    try:
+        conn.execute("BEGIN")
+        conn.execute(new_ddl)
+        conn.execute("INSERT INTO artists_m033_new SELECT * FROM artists")
+        conn.execute("DROP TABLE artists")
+        conn.execute("ALTER TABLE artists_m033_new RENAME TO artists")
+        for stmt in extras:
+            conn.execute(stmt)
+        _record(conn, "033_artists_local_source")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA legacy_alter_table=OFF")
+        conn.execute("PRAGMA foreign_keys=ON")
+
+    bad = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if bad:
+        raise RuntimeError(f"m033: foreign_key_check failed: {bad!r}")
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1462,6 +1549,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("031_provenance_quarantined_index", _m031_provenance_quarantined_index,
      False),
     ("032_artist_blocks", _m032_artist_blocks, False),
+    ("033_artists_local_source", _m033_artists_local_source, True),
 ]
 
 
