@@ -9,9 +9,12 @@
   bucket folder from an artist.
 </p>
 <p class="lead">
-  A block gates what gets added from here on. It never touches, hides, or
-  deletes an artist you already hold — if one is already in the library the
-  table says so, and removing it stays your call on the artist's own page.
+  A block <em>freezes</em> matching artists as well as gating new ones. One you
+  already hold stays in the library with everything it owns — listenable and
+  downloadable — but it stops syncing, its unowned releases are hidden, and
+  nothing under it can be wanted. Deleting the block restores all of it: no
+  album row is ever removed by blocking, and deleting the artist itself stays
+  your call on its own page.
 </p>
 
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}

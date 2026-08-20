@@ -43,6 +43,10 @@
       <span>{{ "{:,}".format(total_all) }} release{{ '' if total_all == 1 else 's' }}</span>
       <span class="dot">•</span>
       <span>{{ "{:,}".format(owned_all) }} owned</span>
+      {% if is_blocked %}
+      <span class="dot">•</span>
+      <span class="badge" title="Held as a placeholder for the albums you already have">blocked</span>
+      {% endif %}
       {% if artist.synced_at %}
         <span class="dot">•</span>
         <span>synced {{ artist.synced_at[:10] }}</span>
@@ -61,6 +65,17 @@
       </span>
       {% endif %}
     </div>
+    {% if is_blocked %}
+    {# Says what the page is, because the absence of the usual controls is not
+       self-explanatory: an artist with no Sync button and no discography
+       otherwise reads as broken rather than deliberate. #}
+    <p class="lead" role="note">
+      Blocked. This artist is held as a placeholder for the albums already in
+      your collection — they stay listenable and downloadable — but its
+      discography is never fetched, and nothing here can be searched for or
+      queued. <a href="/ui/artist-blocks">Manage blocked artists</a>
+    </p>
+    {% endif %}
     {% if genres %}
     <div class="genre-tags">
       {% for g in genres %}<a class="genre-tag" href="/ui?genres={{ g.id }}"
@@ -98,7 +113,10 @@
   <details class="nav-group actions-menu">
     <summary>Artist actions</summary>
     <div class="nav-group__menu nav-group__menu--wide">
-      {% if is_admin %}
+      {# can_monitor, not is_admin: it is already admin-only in _caps, and a
+         blocked artist withdraws it there (_FROZEN_CAPS) rather than adding a
+         second condition to every control on this page. #}
+      {% if can_monitor %}
       <label class="inline-control">Monitor
         <select name="monitor_mode"
                 hx-post="/ui/artists/{{ artist.id }}/monitor-mode"

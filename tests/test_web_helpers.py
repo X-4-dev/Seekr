@@ -230,8 +230,9 @@ class PrepareAlbumsPagingTest(unittest.TestCase):
         def __init__(self, albums):
             self._albums = albums
 
-        def get_albums_for_artist(self, artist_id):
-            return list(self._albums)
+        def get_albums_for_artist(self, artist_id, *, owned_only=False):
+            albums = list(self._albums)
+            return [a for a in albums if a["owned"]] if owned_only else albums
 
     def _db(self, titles):
         return self._FakeDb([

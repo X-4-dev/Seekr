@@ -64,7 +64,7 @@ import settings as settings_catalog
 import storage
 import webauth
 import zipstream
-from matching import strip_disambiguation
+from matching import normalize_title, strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
@@ -533,6 +533,22 @@ def _caps(request: Request) -> dict:
     }
 
 
+# What a blocked artist's page may offer, on top of whatever the role allows.
+# Withdrawn rather than tested again in each template: one decision covers the
+# sync panel, both want buttons and the monitor-mode control, and a capability
+# that is False can only ever narrow what a role could already do.
+#
+# `can_unwant` is deliberately NOT here. Un-wanting is the repair action for
+# rows wanted before the block landed, and the routes keep honouring it — the
+# button is simply not drawn on a page that shows no unowned releases.
+_FROZEN_CAPS = {
+    "can_want": False,
+    "can_wanted": False,
+    "can_sync": False,
+    "can_monitor": False,
+}
+
+
 def _ctx(request: Request, **extra) -> dict:
     """Template context with the session CSRF token and role/permission flags
     always available (for the <body> hx-headers, hidden form fields, and the
@@ -613,6 +629,7 @@ def _prepare_albums(
     q: str = "",
     offset: int = 0,
     limit: int | None = None,
+    owned_only: bool = False,
 ) -> AlbumPage:
     """Fetch an artist's albums, apply the requested owned / release-type /
     title filters and the column sort, and return one page of the result.
@@ -624,6 +641,12 @@ def _prepare_albums(
     fetch — it is not *rendering* 2,125 rows: unpaged, The Rolling Stones' page
     was 36,245 DOM nodes and 2.4 MB of HTML. If the fetch itself later becomes
     the bottleneck, that is a db.py change, not a change here.
+
+    ``owned_only`` is what a blocked artist's page passes. Its unowned
+    discography is hidden rather than deleted, and ``total_all`` / ``owned_all``
+    are computed from what comes back here — so the filter has to happen at the
+    fetch, not as one more entry in ``_OWNED_FILTERS`` below, or the hero would
+    describe releases the page refuses to show.
     """
     if sort not in _ALBUM_SORTS:
         sort = "year"
@@ -632,7 +655,7 @@ def _prepare_albums(
     if owned not in _OWNED_FILTERS:
         owned = "all"
 
-    albums = db.get_albums_for_artist(artist_id)
+    albums = db.get_albums_for_artist(artist_id, owned_only=owned_only)
     # Release types present on the artist, in canonical order — the options
     # the dropdown offers. Computed before any filtering so the menu is stable
     # regardless of the active owned/type/title filter.
@@ -733,9 +756,15 @@ def _albums_fragment(
     sentinel appending to a table already on the page.
     """
     offset = max(0, offset)
+    # Same freeze as artist_detail — this fragment is the same table, reached
+    # by a sort header or the scroll sentinel, and it must not become the way
+    # back to a hidden release or a want button.
+    blocked = bool(artist.get("blocked"))
+    if blocked:
+        owned = "owned"
     page = _prepare_albums(
         db, artist["id"], sort, direction, owned, rtype,
-        q=q, offset=offset, limit=_ALBUM_PAGE,
+        q=q, offset=offset, limit=_ALBUM_PAGE, owned_only=blocked,
     )
     return templates.TemplateResponse(
         request,
@@ -746,6 +775,7 @@ def _albums_fragment(
             "downloads_enabled": _downloads_enabled(request),
             **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
+            **(_FROZEN_CAPS if blocked else {}),
         },
     )
 
@@ -878,6 +908,9 @@ def _artist_page(db, q: str, genres: list[int], letter: str, offset: int):
         limit=PAGE_SIZE + 1,
         offset=offset,
         slim=True,  # the index renders only id/name; skip bios and URLs
+        # Badged, never hidden: a blocked artist holding albums is still part
+        # of the collection, and the index is the only way to reach it.
+        with_blocked=True,
     )
     has_more = len(rows) > PAGE_SIZE
     page = rows[:PAGE_SIZE]
@@ -1123,6 +1156,14 @@ def partial_artist_search(request: Request, q: str = ""):
                 results = sources.deezer.search_artists(q.strip())
             except Exception:
                 log.exception("Deezer search failed for %r", q)
+    if results:
+        # A blocked name must not be offered as something to add: pressing Add
+        # on it would only mint a placeholder, which is not what the button
+        # means. Folded on both sides (normalize_title), the same comparison
+        # every other door makes.
+        keys, _ = request.app.state.db.blocked_artist_keys()
+        results = [r for r in results
+                   if normalize_title(r.get("name") or "") not in keys]
     return templates.TemplateResponse(
         request, "_artist_results.html", _ctx(request, results=results)
     )
@@ -2902,8 +2943,16 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
+    # A blocked artist is frozen: it is held for the albums the collection
+    # already has, so the unowned discography is hidden (not deleted — a block
+    # deleted on /ui/artist-blocks brings it straight back) and every control
+    # that would spend a source request or queue a download is withdrawn.
+    blocked = bool(artist.get("blocked"))
+    if blocked:
+        owned = "owned"
     page = _prepare_albums(
         db, artist_id, sort, direction, owned, rtype, q=q, limit=_ALBUM_PAGE,
+        owned_only=blocked,
     )
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
@@ -2924,6 +2973,8 @@ def artist_detail(
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
             **_artist_sync_ctx(artist),
+            is_blocked=blocked,
+            **(_FROZEN_CAPS if blocked else {}),
         ),
     )
 
@@ -3145,6 +3196,16 @@ def set_monitor_mode(
     if monitor_mode not in _MONITOR_MODES:
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
     db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if artist["blocked"]:
+        # The control is not drawn on a frozen page; a posted one changes
+        # nothing. Monitoring is the switch that decides what may be wanted,
+        # and a blocked artist may want nothing.
+        return _albums_fragment(
+            request, db, artist, sort, direction, owned, rtype, tracks,
+        )
     if not db.set_monitor_mode(artist_id, monitor_mode):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return _albums_fragment(
@@ -3169,6 +3230,12 @@ def mark_all_wanted(
     artist = db.get_artist(artist_id)
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if artist["blocked"]:
+        # db.set_wanted_for_artist would ignore this anyway; refusing up here
+        # also skips the track fetch below, which is a source request.
+        return _albums_fragment(
+            request, db, artist, sort, direction, owned, rtype, tracks,
+        )
     # Fetch track listings for any missing albums first (mirrors
     # main.mark_artist_wanted) so the wanted view has them.
     if db.artist_needs_track_sync(artist_id):
@@ -3203,6 +3270,13 @@ def mark_popular_wanted(
     artist = db.get_artist(artist_id)
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if artist["blocked"]:
+        # want_popular_for_artist already refuses, but reaching it would still
+        # render a "0 tracks found" status line that reads like a source
+        # answered. Nothing asked it.
+        return _albums_fragment(
+            request, db, artist, sort, direction, owned, rtype, tracks,
+        )
     stats = want_popular_for_artist(
         request.app.state.sources, db, artist_id,
         top_n=_clamp_popular_top_n(popular_top_n),
@@ -4058,6 +4132,13 @@ def artist_sync_start(
     artist = db.get_artist(artist_id)
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if artist["blocked"]:
+        # sync_artist would return an empty report; refusing here keeps the
+        # panel from claiming a sync ran, and keeps the single artist-sync
+        # lock free for work that will actually do something.
+        return templates.TemplateResponse(
+            request, "_artist_sync_status.html", _artist_sync_ctx(artist),
+        )
 
     if _artist_sync_lock.acquire(blocking=False):
         _artist_sync_state = {
@@ -4248,7 +4329,12 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
 
     fetch_failed = False
-    if not album.get("tracks_synced_at"):
+    if db.is_artist_blocked(album["artist_id"]):
+        # No source may be asked about a blocked artist. Its albums are
+        # filesystem rows with no id to fetch a listing against, so this is
+        # not a failure to report — there is simply nothing to fetch.
+        pass
+    elif not album.get("tracks_synced_at"):
         try:
             tracks = fetch_tracks_for_single_album(sources, db, album_id)
         except Exception:
