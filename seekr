@@ -2346,6 +2346,78 @@ class _OwnWrite(NamedTuple):
     mb_release_group_id: Optional[str] = None
 
 
+def _scan_blocked_dir(
+    ctx: "_CollectionCtx", artist_name: str, album_dirs: list[Path],
+    ID3=None, ID3NoHeaderError=None, MutagenFile=None,
+) -> set[Path]:
+    """Hold a blocked bucket folder as a local placeholder on the server.
+
+    These folders used to be dropped whole: "Various Artists" is not one
+    artist, so binding it to a row bound it to the WRONG row, and the albums
+    under it entered the catalogue nowhere. They are still never resolved --
+    that refusal is the point of the blocklist and it is untouched -- but the
+    albums now land under a source='local' row, so the collection can see,
+    play and download what it already has.
+
+    Unlike _scan_mark_owned_for_dir this does NOT skip compilation-tagged
+    albums. A compilation is exactly what is in these folders; skipping them
+    here would empty the placeholder of the only thing it exists to hold.
+
+    Returns the dirs that landed, for the incremental cache. A refused or
+    failed POST returns the empty set so the next run retries the folder.
+    """
+    payload_albums = []
+    for album_dir in album_dirs:
+        raw = album_dir.name.strip()
+        m = YEAR_DIR_RE.match(raw)
+        title = m.group(1).strip() if m else raw
+        year = int(m.group(2)) if m else None
+        sample = _first_audio_file(album_dir)
+        genres = (
+            _read_genres_from_file(sample, ID3, ID3NoHeaderError, MutagenFile)
+            if sample is not None else []
+        )
+        is_comp = (
+            _read_is_compilation(sample, ID3, ID3NoHeaderError, MutagenFile)
+            if sample is not None else False
+        )
+        payload_albums.append({
+            "title": title,
+            "year": year,
+            "path": _album_relpath(ctx.music_root, album_dir),
+            "release_type": "Compilation" if is_comp else "Album",
+            "genres": genres,
+            "files": [{"relpath": rel, "size": size, "mtime": mtime}
+                      for rel, size, mtime in _read_album_files(album_dir)],
+        })
+
+    if not payload_albums:
+        return set()
+
+    if ctx.dry_run:
+        log.info("[DRY] would hold blocked folder %s with %d album(s)",
+                 artist_name, len(payload_albums))
+        _bump(ctx, "artists_held_blocked")
+        return set(album_dirs)
+
+    result = ctx.client.post(
+        "/artists/local",
+        {"name": artist_name, "albums": payload_albums},
+    )
+    if request_failed(result):
+        # 409 means the server does not block this name -- most likely this
+        # CLI is running on its built-in fallback list because the API was
+        # unreachable when the scan started, or the operator deleted the row.
+        # Either way the folder ends up exactly where it was before: skipped.
+        log.warning("could not hold blocked folder %s: HTTP %d %s",
+                    artist_name, result.status_code, result.detail)
+        _bump(ctx, "artists_held_blocked_failed")
+        return set()
+    _bump(ctx, "artists_held_blocked")
+    _bump(ctx, "albums_held_blocked", len(payload_albums))
+    return set(album_dirs)
+
+
 def _post_owned_batch(
     ctx: "_CollectionCtx", artist_name: str, pending: list["_OwnWrite"],
 ) -> set[Path]:
@@ -2546,12 +2618,13 @@ def _scan_one_artist_dir(
     artist_name = artist_dir.name.strip()
 
     # Compilation / various-artists / non-album bucket folders are not a single
-    # artist. Skip the whole folder before name-binding — otherwise it latches
-    # onto a same-named monitored row (e.g. a stray "Compilations" artist) and
-    # every album reads back as not-in-discography.
-    if _is_skippable_collection_dir(artist_name):
-        _bump(ctx, "artists_skipped_compilation")
-        return contributions
+    # artist, and are never name-bound — otherwise the folder latches onto a
+    # same-named monitored row (e.g. a stray "Compilations" artist) and every
+    # album reads back as not-in-discography. They are no longer dropped
+    # outright, though: further down, once the incremental filter has run,
+    # _scan_blocked_dir holds the folder as a local placeholder so the albums
+    # under it have somewhere to live.
+    blocked_dir = _is_skippable_collection_dir(artist_name)
 
     try:
         album_dirs = sorted(
@@ -2582,6 +2655,19 @@ def _scan_one_artist_dir(
     if not changed_dirs:
         if sigs:
             _bump(ctx, "artists_skipped_unchanged")
+        return contributions
+
+    if blocked_dir:
+        # Held, never resolved. Placed after the incremental filter so a
+        # re-scan of an unchanged bucket folder costs nothing, and gated on
+        # add_artists for the same reason every other add is: --no-add-artists
+        # means this run may not create rows.
+        _bump(ctx, "artists_skipped_compilation")
+        if not add_artists:
+            return contributions
+        for d in _scan_blocked_dir(ctx, artist_name, changed_dirs,
+                                   ID3, ID3NoHeaderError, MutagenFile):
+            contributions[str(d)] = list(sigs[d])
         return contributions
 
     # The folder's own evidence (A3), for whichever of the two add paths below
@@ -6578,6 +6664,15 @@ def _process_collection_artist(
                     reason="skipped_bucket",
                     outcome="skipped",
                 ))
+        # Still never resolved -- but held, so the albums the importer just
+        # read off disk land under a local placeholder instead of nowhere.
+        # The AlbumMeta already carries each folder's path; the manifest and
+        # tags are re-read per album by _scan_blocked_dir, which is the same
+        # work the resolution path would have done for a matched album.
+        _scan_blocked_dir(
+            ctx, artist_name,
+            [Path(a.path) for a in albums.values() if a.path],
+        )
         return
 
     albums_by_artist: dict[int, list[dict]] = {}
@@ -6810,6 +6905,13 @@ def _run_import_collection(
                 "artists_add_rejected": 0,
                 "artists_api_failures": 0,
                 "artists_skipped_compilation": 0,
+                # Bucket folders that were held as local placeholders rather
+                # than dropped, and the albums that landed under them. Listed
+                # beside the skip count on purpose: "skipped" alone no longer
+                # tells the operator what became of the folder.
+                "artists_held_blocked": 0,
+                "artists_held_blocked_failed": 0,
+                "albums_held_blocked": 0,
                 "albums_resolved_via_tags": 0,
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,
