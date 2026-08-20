@@ -7290,6 +7290,135 @@ class DownloaderImportActionTest(unittest.TestCase):
         self.assertIn("import", web._DOWNLOADER_ACTIONS)
 
 
+class LocalArtistRouteTest(_RouteFixture):
+    """POST /artists/local -- the door the scan uses for a blocked folder."""
+
+    _FOLDER = {
+        "name": "Various Artists",
+        "albums": [{
+            "title": "Now 42", "year": 2001,
+            "path": "Various Artists/Now 42 (2001)",
+            "release_type": "Compilation",
+            "genres": ["Pop"],
+            "files": [{"relpath": "01 track.flac", "size": 5, "mtime": 1.5}],
+        }],
+    }
+
+    def test_creates_the_placeholder_and_its_albums(self):
+        r = self.client.post("/artists/local", headers=_HEADERS,
+                             json=self._FOLDER)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["created"])
+        self.assertEqual(len(body["albums"]), 1)
+        album_id = body["albums"][0]["id"]
+        album = self.db.get_album(album_id)
+        self.assertEqual(album["owned"], 1)
+        self.assertEqual(album["monitored"], 0)
+        self.assertEqual(album["path"], "Various Artists/Now 42 (2001)")
+        self.assertEqual(
+            [f["relpath"] for f in self.db.get_album_files(album_id)],
+            ["01 track.flac"])
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_album(album_id)],
+            ["Pop"])
+
+    def test_is_idempotent(self):
+        self.client.post("/artists/local", headers=_HEADERS, json=self._FOLDER)
+        r = self.client.post("/artists/local", headers=_HEADERS,
+                             json=self._FOLDER)
+        self.assertFalse(r.json()["created"])
+        self.assertFalse(r.json()["albums"][0]["created"])
+        self.assertEqual(len(self.db.get_artists(with_genres=False)), 1)
+
+    def test_refuses_a_name_that_is_not_blocked(self):
+        r = self.client.post("/artists/local", headers=_HEADERS,
+                             json={"name": "Portishead", "albums": []})
+        self.assertEqual(r.status_code, 409)
+
+    def test_track_fetch_is_refused_for_a_blocked_artist(self):
+        r = self.client.post("/artists/local", headers=_HEADERS,
+                             json=self._FOLDER)
+        album_id = r.json()["albums"][0]["id"]
+        got = self.client.post(f"/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertEqual(got.json()["status"], "blocked")
+
+    def test_wanting_a_blocked_artist_over_the_api_is_refused(self):
+        r = self.client.post("/artists/local", headers=_HEADERS,
+                             json=self._FOLDER)
+        aid = r.json()["artist_id"]
+        got = self.client.post(f"/artists/{aid}/wanted", headers=_HEADERS)
+        self.assertEqual(got.status_code, 409)
+
+
+class BlockedArtistUiTest(_RouteFixture):
+    """A blocked artist is visible in the library, and frozen inside it."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_local_artist("Various Artists")
+        self.db.upsert_local_albums(self.aid, [
+            {"title": "Now 42", "year": 2001, "path": "VA/Now 42",
+             "release_type": "Compilation"}])
+        self.other = self._artist("Portishead", sid="2")
+        self.db.upsert_albums(self.other, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+
+    def test_the_library_index_still_lists_it(self):
+        body = self.client.get("/ui", headers=_HEADERS).text
+        self.assertIn("Various Artists", body)
+
+    def test_the_row_is_badged_blocked(self):
+        body = self.client.get("/ui/partials/artists", headers=_HEADERS).text
+        self.assertIn("blocked", body.lower())
+
+    def test_the_artist_page_offers_no_sync_or_want(self):
+        body = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS).text
+        self.assertNotIn(f"/ui/artists/{self.aid}/sync", body)
+        self.assertNotIn(f"/ui/artists/{self.aid}/wanted", body)
+        self.assertNotIn(f"/ui/artists/{self.aid}/monitor-mode", body)
+        self.assertIn("Now 42", body)
+
+    def test_an_ordinary_artist_still_offers_them(self):
+        body = self.client.get(f"/ui/artists/{self.other}",
+                               headers=_HEADERS).text
+        self.assertIn(f"/ui/artists/{self.other}/sync", body)
+
+    def test_the_page_hides_the_unowned_discography(self):
+        # Plant an unowned row under the blocked artist the way a sync from
+        # before the block was added would have left one.
+        self.db.upsert_albums(self.aid, [{
+            "title": "Ghost Release", "year": 1999, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 5,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        body = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS).text
+        self.assertNotIn("Ghost Release", body)
+        self.assertIn("Now 42", body)
+
+    def test_posting_a_want_anyway_changes_nothing(self):
+        with patch.multiple(web, _csrf_header_ok=lambda request: True,
+                            _csrf_value_ok=lambda request, token: True):
+            self.client.post(f"/ui/artists/{self.aid}/wanted", headers=_HEADERS)
+        self.assertEqual(self.db.get_all_wanted_missing(), [])
+
+    def test_the_add_search_never_offers_a_blocked_name(self):
+        fake = SimpleNamespace(search_artists=lambda q: [
+            {"discogs_id": 5, "name": "Various Artists", "thumb": None},
+            {"discogs_id": 6, "name": "Various Cruelties", "thumb": None},
+        ])
+        with patch.object(main.app.state.sources, "discogs", fake):
+            r = self.client.get("/ui/partials/artist-search?q=various",
+                                headers=_HEADERS)
+        self.assertNotIn("Various Artists", r.text)
+        self.assertIn("Various Cruelties", r.text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

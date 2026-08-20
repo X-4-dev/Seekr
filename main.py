@@ -37,7 +37,7 @@ import referenceset
 import settings as settings_catalog
 import storage
 from db import Database
-from matching import strip_disambiguation
+from matching import normalize_title, strip_disambiguation
 from web import router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
@@ -387,6 +387,28 @@ class ArtistAddRequest(BaseModel):
     # created are shells); the Add page was handed an artist a human picked,
     # and refusing that is a separate decision.
     drop_if_empty: bool = False
+
+
+class LocalAlbumFile(BaseModel):
+    relpath: str
+    size: int = 0
+    mtime: float = 0.0
+
+
+class LocalAlbum(BaseModel):
+    """One album directory found under a blocked folder."""
+    title: str
+    year: Optional[int] = None
+    path: Optional[str] = None
+    release_type: str = "Album"
+    genres: list[str] = []
+    files: list[LocalAlbumFile] = []
+
+
+class LocalArtistRequest(BaseModel):
+    """A blocked folder and everything the scan read out of it."""
+    name: str
+    albums: list[LocalAlbum] = []
 
 
 class MonitorModeRequest(BaseModel):
@@ -1175,6 +1197,18 @@ def add_artist(body: ArtistAddRequest):
             "tracks_fetched": 0,
         }
 
+    if result["status"] == "blocked":
+        # The name is on the operator's blocklist, so the artist is held as a
+        # local placeholder instead of resolved and synced. 200, not 4xx: the
+        # artist IS now held, and the caller gets its id. Returned before
+        # _apply_want_scope — there is nothing under it to want.
+        return {
+            "status": "blocked",
+            "artist_id": result["artist_id"],
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
+
     if result["status"] == "exists":
         # A cross-reference hit is a clean 409 (the collection importer reuses
         # the id from it). A bare re-add by the same (source, source_artist_id)
@@ -1192,6 +1226,58 @@ def add_artist(body: ArtistAddRequest):
             "tracks_fetched": 0,
         }
     return _apply_want_scope(result, body)
+
+
+@app.post("/artists/local")
+def add_local_artist_endpoint(body: LocalArtistRequest):
+    """Hold a blocked name as a local placeholder carrying the folder's albums.
+
+    The scan calls this for a bucket folder it used to skip outright. One call
+    does the whole folder — ensure the row, upsert the albums, store their
+    paths, push their manifests and genres — because the alternative is a
+    generic "create an album from nothing" primitive, which nothing else in
+    the system should have.
+
+    Refused with 409 unless the name really is on the blocklist. The CLI falls
+    back to a built-in list when it cannot reach the server, so without this
+    gate an offline scan run against a list the operator has since edited
+    could mint unresolvable rows for real artists.
+    """
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(400, "name is required")
+    keys, _ = db.blocked_artist_keys()
+    if normalize_title(name) not in keys:
+        raise HTTPException(409, f"{name!r} is not on the block list")
+
+    artist_id, created = db.add_local_artist(name)
+    rows = db.upsert_local_albums(artist_id, [
+        {"title": a.title, "year": a.year, "path": a.path,
+         "release_type": a.release_type}
+        for a in body.albums
+    ])
+    # Manifests and genres reuse the bulk writers the scan already drives, so
+    # a placeholder album is indistinguishable from any other owned album to
+    # the download and audition paths.
+    by_title = {r["title"]: r["id"] for r in rows}
+    manifests = [
+        (by_title[a.title.strip()],
+         [(f.relpath, f.size, f.mtime) for f in a.files])
+        for a in body.albums
+        if a.files and a.title.strip() in by_title
+    ]
+    if manifests:
+        db.set_album_files_bulk(manifests)
+    genres = [
+        (by_title[a.title.strip()], a.genres)
+        for a in body.albums if a.genres and a.title.strip() in by_title
+    ]
+    if genres:
+        db.set_album_genres_bulk(genres)
+    log.info("held blocked folder %s as artist %d (%d album(s))",
+             name, artist_id, len(rows))
+    return {"status": "ok", "artist_id": artist_id, "created": created,
+            "albums": rows}
 
 
 def _apply_want_scope(result: dict, body: ArtistAddRequest) -> dict:
@@ -1433,6 +1519,12 @@ def mark_artist_wanted(artist_id: int):
     artist = db.get_artist(artist_id)
     if not artist:
         raise HTTPException(404, "Artist not found")
+    if artist["blocked"]:
+        # db.set_wanted_for_artist would ignore this anyway; refusing here as
+        # well means the caller is told, rather than reading "ok" off a write
+        # that did nothing.
+        raise HTTPException(
+            409, "This artist is blocked; nothing under it can be wanted.")
 
     # Fetch tracks for any monitored/unowned albums that are missing them,
     # but DO NOT re-sync the discography list — we already have it.
@@ -1888,6 +1980,10 @@ def fetch_album_tracks(album_id: int):
     album = db.get_album(album_id)
     if not album:
         raise HTTPException(404, "Album not found")
+    if db.is_artist_blocked(album["artist_id"]):
+        # A blocked artist is never fetched from any source. Not an error: the
+        # caller asked for tracks and there are none to be had.
+        return {"status": "blocked", "album_id": album_id}
     if album.get("tracks_synced_at"):
         return {"status": "already_synced", "album_id": album_id}
 

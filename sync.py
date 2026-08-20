@@ -534,6 +534,11 @@ def fetch_tracks_only_for_artist(
     artist = db.get_artist(artist_id)
     if not artist:
         raise ValueError(f"artist {artist_id} not found")
+    if artist.get("blocked"):
+        # No source may be asked about a blocked artist -- and its albums are
+        # filesystem rows anyway, with no id to fetch tracks against.
+        log.info("skipping track fetch for blocked artist %s", artist_id)
+        return 0
 
     missing = [
         a for a in db.get_track_candidates(artist_id, track_scope)
@@ -847,6 +852,16 @@ def sync_artist(
 
     report = SyncReport(artist_name=artist["name"])
 
+    if artist.get("blocked"):
+        # The operator blocked this name/id: it has no discography here by
+        # design. An empty report rather than a raise keeps every caller
+        # working unchanged (the per-artist button, the full sync, the empty
+        # sweep, an importer's initial sync), and NOT stamping synced_at keeps
+        # the row honestly "never synced" -- so unblocking it later leaves it
+        # eligible for a real first sync.
+        log.info("skipping blocked artist %s (%s)", artist["name"], artist_id)
+        return report
+
     # ----- Presentation metadata (images, bio) -----
     # Staleness-gated and best-effort: its failures log inside and never
     # reach report.errors, so metadata trouble can't block the synced_at
@@ -1023,6 +1038,10 @@ def sync_all_artists(
     # placeholder per artist — all wasted work for a 15k-artist walk.
     artists = db.get_artists(
         with_genres=False, columns=("id", "name", "synced_at"),
+        # A blocked artist has no discography to pull. Filtered in SQL here as
+        # well as guarded in sync_artist, so a 15k-artist walk does not
+        # dispatch a worker per placeholder just to have it return empty.
+        exclude_blocked=True,
     )
     total = len(artists)
 
@@ -1977,6 +1996,27 @@ def add_and_sync_artist(
 
     With the gate off, none of that runs and no request is spent.
     """
+    blocked_keys, blocked_mb_ids = db.blocked_artist_keys()
+    if (normalize_title(name or "") in blocked_keys and name) or (
+            mb_id and mb_id.strip().lower() in blocked_mb_ids):
+        # Every add door lands here -- the manual Add page, the importers, the
+        # scan's POST /artists. A blocked name is no longer refused outright:
+        # the row is held as a local placeholder so that if the collection has
+        # albums under the name, they have somewhere to live. Nothing is
+        # resolved and nothing is synced, which is the part the block was
+        # always about.
+        held_id, created = db.add_local_artist(name)
+        log.info("holding blocked name %r as local placeholder %d",
+                 name, held_id)
+        return {
+            "status": "blocked",
+            "existed_by": None,
+            "artist_id": held_id,
+            "created": created,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
+
     # Every id present as an argument is 'supplied' unless the caller says
     # otherwise; ids resolved further down add their own origin as they are
     # found. Caller keys are kept verbatim rather than filtered, so db's
@@ -3286,6 +3326,19 @@ def want_popular_for_artist(
     chose a narrow scope; flooding the whole discography would be worse)
     and returns top_tracks_found=0 so callers can surface it.
     """
+    if db.is_artist_blocked(artist_id):
+        # Same shape as the "no popularity data" exit below: nothing was
+        # marked, and the caller reads top_tracks_found to say so.
+        log.info("skipping popularity fetch for blocked artist %s", artist_id)
+        return {
+            "tracks_matched": 0,
+            "tracks_owned": 0,
+            "tracks_unmatched": 0,
+            "albums_marked": 0,
+            "unmatched": [],
+            "top_tracks_found": 0,
+            "popularity_source": None,
+        }
     n = top_n if top_n else (
         settings.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
     )
@@ -4813,6 +4866,11 @@ def _import_artist_list(
         # account for every entry.
         "blocked": 0,
         "blocked_names": [],
+        # The placeholder rows those refusals produced. A blocked entry is no
+        # longer dropped: it is held as a source='local' row so the operator
+        # can see it, and so a scan has somewhere to attach the albums the
+        # collection may already hold under that name.
+        "blocked_artist_ids": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -4867,6 +4925,16 @@ def _import_artist_list(
                 mb_id and mb_id in blocked_mb_ids):
             summary["blocked"] += 1
             summary["blocked_names"].append(name)
+            # Held rather than dropped. Nothing is resolved or synced -- that
+            # refusal is the point of the list and it is untouched -- but the
+            # artist now exists as a container, so a collection scan can put
+            # the albums it finds under that name somewhere.
+            if name:
+                try:
+                    held_id, _ = db.add_local_artist(name)
+                    summary["blocked_artist_ids"].append(held_id)
+                except ValueError:
+                    pass    # a name that folds to nothing anchors no row
         else:
             addable.append(entry)
     # Sorted here, not with the other buckets at the end of the function: a
