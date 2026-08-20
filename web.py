@@ -538,12 +538,15 @@ def _caps(request: Request) -> dict:
 # sync panel, both want buttons and the monitor-mode control, and a capability
 # that is False can only ever narrow what a role could already do.
 #
-# `can_unwant` is deliberately NOT here. Un-wanting is the repair action for
-# rows wanted before the block landed, and the routes keep honouring it — the
-# button is simply not drawn on a page that shows no unowned releases.
+# `can_unwant` is withdrawn too — a frozen page shows no unowned releases, so
+# an "Un-want all" button on it acts on nothing the operator can see. Its ROUTE
+# is deliberately left unguarded, unlike the others: un-wanting is the repair
+# action for rows wanted before the block landed, and it becomes reachable
+# again the moment the block is deleted.
 _FROZEN_CAPS = {
     "can_want": False,
     "can_wanted": False,
+    "can_unwant": False,
     "can_sync": False,
     "can_monitor": False,
 }

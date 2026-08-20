@@ -916,14 +916,27 @@ If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit wi
 A list of names and MusicBrainz ids **no importer may add**, maintained by you on `/ui/artist-blocks` (admin only). It is checked at three doors:
 
 - **Every discovery importer**, *before* the worker pool — Last.fm tags, ListenBrainz charts/feeds, Spotify playlists, similar-from-library. A refused entry lands in the panel's `blocked` bucket and still counts toward `requested`, so the buckets account for every name the source offered.
-- **The collection scan and `import-collection`**, as the folder-level skip that tells a compilation bucket from an artist. This fires *before* name-binding, so a `Compilations` folder can never latch onto an already-monitored same-named row.
+- **The collection scan and `import-collection`**, as the folder-level rule that tells a compilation bucket from an artist. It fires *before* name-binding, so a `Compilations` folder can never latch onto an already-monitored same-named row.
 - **By MusicBrainz id**, for a folder whose tags carry a blocked identity under a name you didn't anticipate.
 
 The list ships seeded with the compilation credits that used to be hardcoded in three separate places (`Various Artists`, `Various`, `VA`, `V.A.`, `Various Artist`, `Verschiedene`, `Compilation(s)`, `#Compilations`, `Non-Album`, `Verschillende artiesten`, plus the MusicBrainz various-artists UUID). **They are ordinary rows — you can delete any of them.** Deleting `Various Artists` re-admits an entity holding 289,533 release groups; syncing it enumerates that catalogue 100 per page on one thread, measured at 1.2–2.1 hours holding an entire import open. The page warns before it lets you.
 
 Matching is on the **whole name after folding** — case, accents and punctuation are ignored, so `V.A.` and `VA` are one entry — never a substring, so `Various Cruelties` and `Various Production` still import. The folding is the same one `artists.normalized_name` stores, which is also what makes the page's "already in your library" count an indexed lookup rather than a scan.
 
-**A block gates future adds only.** It never touches, hides or deletes an artist you already hold; where one matches, the page says so and links to it, and removing it stays your decision on the artist's own page.
+### What a block does to an artist that has albums
+
+A block is not only a refusal. An artist matching the list is **frozen**, whether it was already in your library or arrives during a scan:
+
+- It **stays in the library** and keeps every album it owns — listenable, downloadable, counted in your collection stats. The library index badges the row `blocked` rather than hiding it.
+- It **never syncs**: no discography pull, no track fetch, no popularity or similar-artist lookup, no artwork or bio fetch. Nothing about it costs a source request, and its `synced_at` stays empty so unblocking leaves it eligible for a real first sync.
+- Its **unowned releases are hidden**, and nothing under it can be wanted or handed to the downloader. The rows are hidden, never deleted — **deleting the block restores all of it**, wanted flags included.
+- Its name is **not offered in the Add search**, since adding it could only produce a placeholder.
+
+Un-wanting always keeps working: it is the repair action for albums wanted before the block landed.
+
+When the collection scan meets a blocked folder (`Various Artists`, `Compilations`, …) it **holds it as a local placeholder** — an artist row with `source='local'`, no external identity, and album rows written straight from the folders on disk (owned, unmonitored, never wanted). Before this, those folders were dropped whole and their albums entered the catalogue nowhere. The discovery importers hold a blocked name the same way, so it exists as a container even before a scan fills it in.
+
+Deleting the artist row itself stays your decision on the artist's own page.
 
 ```bash
 # The list, as the `seekr` CLI fetches it once per scan.
@@ -1100,7 +1113,7 @@ For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artis
 - **Multi-value tag** (semicolon-separated, used by beets for collaborations like "Artist A vs Artist B") → each contributing artist is resolved and added separately. The album is marked owned under each artist's discography.
 - **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour).
 
-Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row. Both that id and the bucket **folder names** come from the [blocked-artists list](#blocked-artists) you control on `/ui/artist-blocks`; the scan fetches it once at start-up and falls back to a built-in set if the server is unreachable.
+Various Artists (the MusicBrainz "various artists" UUID) is never resolved — importing it as a single artist would attach tens of thousands of compilations to one row. Both that id and the bucket **folder names** come from the [blocked-artists list](#blocked-artists) you control on `/ui/artist-blocks`; the scan fetches it once at start-up and falls back to a built-in set if the server is unreachable. The folder is not discarded, though: it is [held as a local placeholder](#what-a-block-does-to-an-artist-that-has-albums) carrying its own albums, so a compilation shelf stays playable without any artist row having captured it.
 
 **And then the ids are proved, not assumed.** Everything above decides which artist a folder is *about*; the [identity gate](#artist-identity-proving-a-cross-reference-id) decides which **cross-reference ids** the resulting row is allowed to carry. The tags the importer has already read become that artist's reference set — release-group ids, release ids, ISRCs, barcodes, catalogue numbers, tracklists and durations — and each missing source id is looked up *from a release* rather than from the name. An id two reference releases agree on is attached and trusted; one only a single release names is attached but its catalogue quarantined; one nothing supports is not attached at all. Where a folder's own tags prove an artist id that contradicts the anchor the row was created under, the row is **kept** (it owns files on disk) and the contradiction is recorded in `anchor_disputes`.
 

@@ -109,9 +109,15 @@ class _FakeDb:
         self.wanted_calls = []
         self.monitor_calls = []
         self._blocks = _SEEDED_BLOCKS if blocks is None else blocks
+        self.held: list = []
 
     def blocked_artist_keys(self):
         return self._blocks
+
+    def add_local_artist(self, name):
+        """A blocked entry is HELD as a local placeholder now, not dropped."""
+        self.held.append(name)
+        return (900 + self.held.index(name), True)
 
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync

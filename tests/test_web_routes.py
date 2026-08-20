@@ -7419,6 +7419,50 @@ class BlockedArtistUiTest(_RouteFixture):
         self.assertIn("Various Cruelties", r.text)
 
 
+    def test_the_actions_menu_is_not_rendered_empty(self):
+        """Every capability inside it is withdrawn for a blocked artist, so
+        the menu itself must go. Testing is_admin on the wrapper left an admin
+        opening an empty panel."""
+        body = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS).text
+        self.assertNotIn("Artist actions", body)
+
+    def test_an_ordinary_artist_still_has_the_menu(self):
+        body = self.client.get(f"/ui/artists/{self.other}",
+                               headers=_HEADERS).text
+        self.assertIn("Artist actions", body)
+
+    def test_un_want_all_is_withdrawn_but_its_route_still_works(self):
+        """The button acts on nothing a frozen page shows, so it is not drawn.
+        The route stays unguarded: un-wanting is the repair action for rows
+        wanted before the block landed."""
+        self.db.upsert_albums(self.aid, [{
+            "title": "Stale Want", "year": 1999, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 6,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album = [a for a in self.db.get_albums_for_artist(self.aid)
+                 if a["title"] == "Stale Want"][0]
+        # monitored=1 as well: that is what a row wanted BEFORE the block
+        # looks like, and it is the only shape the wanted queries (and this
+        # route's clear, which touches monitored/unowned rows) act on.
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET wanted = 1, monitored = 1 WHERE id = ?",
+                (album["id"],))
+        body = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS).text
+        self.assertNotIn(f"/ui/artists/{self.aid}/unwanted", body)
+        with patch.multiple(web, _csrf_header_ok=lambda request: True,
+                            _csrf_value_ok=lambda request, token: True):
+            r = self.client.post(f"/ui/artists/{self.aid}/unwanted",
+                                 headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        with self.db._ro() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT wanted FROM albums WHERE id = ?",
+                (album["id"],)).fetchone()["wanted"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

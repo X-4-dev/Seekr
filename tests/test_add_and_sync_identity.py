@@ -70,6 +70,12 @@ class _CapturingDb:
     def find_artist_by_any_cross_ref(self, **kw):
         return None
 
+    def blocked_artist_keys(self):
+        """add_and_sync_artist reads the blocklist before it resolves
+        anything. Empty here: these tests are about identity, and a name on
+        the list never reaches the resolution path at all."""
+        return (frozenset(), frozenset())
+
     def get_artist(self, artist_id):
         # None means "nothing to re-prove", which is what these fakes want:
         # A8's re-proof is exercised against a REAL database in

@@ -59,7 +59,7 @@ def _summary(**kw):
         "added_names": ["Someone"], "already_existing_names": [],
         "no_mbid_names": [], "ambiguous_names": [], "ambiguous_details": [],
         "empty_names": [], "anchor_refused_names": [],
-        "blocked_names": [],
+        "blocked_names": [], "blocked_artist_ids": [],
         "namesakes": 0, "namesake_details": [],
         "genres_albums_tagged": 0, "url": "", "tracks": 0, "skipped": 0,
         "matched": 0, "unmatched_names": [], "unmatched": 0,

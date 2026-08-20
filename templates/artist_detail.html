@@ -109,7 +109,11 @@
    wiring did not, and a closed <details> still holds #popular-top-n in the DOM
    for hx-include to read. #}
 <div class="controls">
-  {% if is_admin or can_want or can_unwant or can_sync %}
+  {# can_monitor rather than is_admin, and for the same reason the control
+     inside it tests can_monitor: an admin viewing a blocked artist has every
+     capability in this menu withdrawn, and testing is_admin here left them
+     opening an empty panel. The menu exists only when it holds something. #}
+  {% if can_monitor or can_want or can_unwant or can_sync %}
   <details class="nav-group actions-menu">
     <summary>Artist actions</summary>
     <div class="nav-group__menu nav-group__menu--wide">
