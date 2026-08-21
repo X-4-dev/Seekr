@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('status','enable','disable','retry','drain','run')]
+    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey')]
     [string]$Command,
 
     [string]$Album,

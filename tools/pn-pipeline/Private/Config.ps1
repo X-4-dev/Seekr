@@ -8,9 +8,9 @@ function Get-PnConfig {
 
     $raw = Import-PowerShellDataFile -LiteralPath $Path
 
-    # One session only: pull and ship both target the Download Server.
+    # One connection only: pull and ship both target the Download Server.
     $required = @(
-        'Root', 'DownloadSession', 'CompletedPath', 'MusicDownloadPath',
+        'Root', 'CompletedPath', 'MusicDownloadPath',
         'PnExePath', 'PnInputDir', 'PnOutputDir', 'NtfyUrl'
     )
     foreach ($key in $required) {
@@ -20,6 +20,9 @@ function Get-PnConfig {
     }
 
     $defaults = @{
+        SshPort              = 22
+        SshProtocol          = 'Sftp'
+        SshTimeoutSeconds    = 30
         PollIntervalSeconds  = 300
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
@@ -35,6 +38,10 @@ function Get-PnConfig {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
     }
 
+    # The connection is NOT validated here: a Local-transfer run has no use for SSH
+    # settings. New-PnWinScpTransfer validates them, which still happens at watcher
+    # startup and so keeps the failure early.
+
     # [IO.Path]::Combine, not Join-Path: Join-Path resolves the drive qualifier through
     # the PowerShell provider and throws DriveNotFoundException when the drive is not
     # mounted -- which is exactly the state a logon-triggered scheduled task can start in.
@@ -44,6 +51,98 @@ function Get-PnConfig {
     $raw['LogDir']     = [System.IO.Path]::Combine($raw.Root, 'logs')
 
     return $raw
+}
+
+function Test-PnUsesSavedSession {
+    <#
+        True when the config names a WinSCP saved session instead of describing the
+        connection itself. Kept as an alternative because a saved session carries its
+        own stored credentials and trusted host key, but it is invisible state that has
+        to be set up by hand on the target machine -- so the explicit form is preferred
+        and is what config.example.psd1 documents.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return (-not [string]::IsNullOrWhiteSpace([string]$Config['DownloadSession']))
+}
+
+function Assert-PnConnectionConfig {
+    <#
+        Validates the Download Server connection. Runs at config load so a bad
+        connection is a startup error rather than a failure discovered halfway through
+        the first batch, with albums already deleted from /completed.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (Test-PnUsesSavedSession -Config $Config) { return }
+
+    foreach ($key in @('SshHost', 'SshUser')) {
+        if ([string]::IsNullOrWhiteSpace([string]$Config[$key])) {
+            throw "Config needs $key (or a DownloadSession naming a WinSCP saved session)."
+        }
+    }
+
+    $hasKey      = -not [string]::IsNullOrWhiteSpace([string]$Config['SshKeyPath'])
+    $hasPassword = -not [string]::IsNullOrWhiteSpace([string]$Config['SshPassword'])
+    if (-not $hasKey -and -not $hasPassword) {
+        throw 'Config needs SshKeyPath (preferred) or SshPassword to authenticate to the Download Server.'
+    }
+    if ($hasKey -and -not (Test-Path -LiteralPath $Config.SshKeyPath)) {
+        throw "SshKeyPath points at '$($Config.SshKeyPath)' but no file is there."
+    }
+
+    # Without a pinned host key, SFTP will accept whatever host answers -- which is the
+    # whole attack. Bypassing it has to be a deliberate, named choice, never a default.
+    $hasFingerprint = -not [string]::IsNullOrWhiteSpace([string]$Config['SshHostKeyFingerprint'])
+    $acceptAny      = [bool]$Config['AcceptAnySshHostKey']
+    if (-not $hasFingerprint -and -not $acceptAny) {
+        throw ("Config needs SshHostKeyFingerprint so the server's identity can be verified. " +
+               "Run '.\pn-pipeline.ps1 scan-hostkey' to read it from the server, then paste it in. " +
+               "Setting AcceptAnySshHostKey = `$true skips the check and accepts any host that answers.")
+    }
+    if ($acceptAny -and $hasFingerprint) {
+        throw 'Set either SshHostKeyFingerprint or AcceptAnySshHostKey, not both.'
+    }
+}
+
+function Get-PnSessionSpec {
+    <#
+        Builds the property bag for WinSCP.SessionOptions as a plain hashtable, so the
+        decisions are unit-testable without the assembly or a server. The thin function
+        that applies it is the only part that needs WinSCP present.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (Test-PnUsesSavedSession -Config $Config) {
+        return @{ SavedSession = [string]$Config.DownloadSession }
+    }
+
+    $spec = @{
+        Protocol              = [string]$Config.SshProtocol
+        HostName              = [string]$Config.SshHost
+        PortNumber            = [int]$Config.SshPort
+        UserName              = [string]$Config.SshUser
+        TimeoutInMilliseconds = ([int]$Config.SshTimeoutSeconds * 1000)
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['SshKeyPath'])) {
+        $spec['SshPrivateKeyPath'] = [string]$Config.SshKeyPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['SshKeyPassphrase'])) {
+        $spec['PrivateKeyPassphrase'] = [string]$Config.SshKeyPassphrase
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['SshPassword'])) {
+        $spec['Password'] = [string]$Config.SshPassword
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['SshHostKeyFingerprint'])) {
+        $spec['SshHostKeyFingerprint'] = [string]$Config.SshHostKeyFingerprint
+    }
+    if ([bool]$Config['AcceptAnySshHostKey']) {
+        $spec['GiveUpSecurityAndAcceptAnySshHostKey'] = $true
+    }
+
+    return $spec
 }
 
 function Initialize-PnDirectories {

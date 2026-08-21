@@ -2,11 +2,39 @@
     # Where the pipeline keeps its batch directories, state and logs.
     Root                 = 'D:\pn-pipeline'
 
-    # The Download Server. One WinSCP saved session serves both directions:
-    # albums are pulled from CompletedPath and shipped back to MusicDownloadPath.
-    DownloadSession      = 'downloadserver'
+    # --- The Download Server -------------------------------------------------
+    # One connection serves both directions: albums are pulled from CompletedPath
+    # and shipped back to MusicDownloadPath, both on this host.
+    SshHost              = 'downloadserver.example.net'
+    SshPort              = 22
+    SshUser              = 'debian'
+    SshProtocol          = 'Sftp'          # Sftp | Scp
+    SshTimeoutSeconds    = 30
+
+    # Absolute paths ON THE SERVER.
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
+
+    # Authentication. A key is strongly preferred over a password, which would sit in
+    # this file in clear text. WinSCP reads PuTTY .ppk natively; OpenSSH private keys
+    # work from WinSCP 5.19 onward. Convert with PuTTYgen if yours is older.
+    SshKeyPath           = 'C:\Users\you\.ssh\downloadserver.ppk'
+    # SshKeyPassphrase   = ''
+    # SshPassword        = ''              # only if you are not using a key
+
+    # The server's host key, so its identity is verified on every connect. Get it with:
+    #     .\pn-pipeline.ps1 scan-hostkey
+    # then check it against the server before pasting it in here.
+    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+
+    # Skips host-key verification entirely and accepts whatever host answers. Only for
+    # a throwaway test on a trusted network -- never leave this on.
+    # AcceptAnySshHostKey = $true
+
+    # Alternative to all of the above: the name of a WinSCP saved session that already
+    # carries its own credentials and trusted host key. Setting this ignores the SSH
+    # settings above.
+    # DownloadSession    = 'downloadserver'
 
     # Optional. The usual install locations are probed automatically; set this only if
     # WinSCPnet.dll lives somewhere else on this machine.

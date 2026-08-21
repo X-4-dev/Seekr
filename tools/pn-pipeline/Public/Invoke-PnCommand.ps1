@@ -2,7 +2,7 @@ function Invoke-PnCommand {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain')][string]$Command,
+        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey')][string]$Command,
         [string]$Album
     )
 
@@ -24,6 +24,16 @@ function Invoke-PnCommand {
         'drain' {
             Set-PnDrainRequested -Config $Config -Requested $true
             Write-Host 'Drain requested; the watcher stops after the current batch.'
+            return
+        }
+        'scan-hostkey' {
+            $fp = Get-PnHostKeyFingerprint -Config $Config
+            Write-Host ''
+            Write-Host "Host key fingerprint for $($Config.SshHost):$($Config.SshPort)"
+            Write-Host "  $fp"
+            Write-Host ''
+            Write-Host 'Verify this against the server itself before trusting it, then put it in'
+            Write-Host "config.psd1 as:  SshHostKeyFingerprint = '$fp'"
             return
         }
         'retry' {

@@ -25,6 +25,65 @@ function Resolve-PnWinScpDll {
     throw ("WinSCPnet.dll not found. Looked in: {0}. Set WinScpDllPath in config.psd1." -f ($candidates -join '; '))
 }
 
+function New-PnSessionOptions {
+    <#
+        Applies the spec from Get-PnSessionSpec to a real WinSCP.SessionOptions. This is
+        the only connection code that needs the assembly loaded, which is why the
+        decisions live in Get-PnSessionSpec where they can be tested.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    Add-Type -Path (Resolve-PnWinScpDll -Config $Config) -ErrorAction Stop
+
+    $spec = Get-PnSessionSpec -Config $Config
+
+    # A saved session still carries its own stored credentials and host key.
+    if ($spec.ContainsKey('SavedSession')) {
+        return [WinSCP.SessionOptions]::Parse($spec.SavedSession)
+    }
+
+    $opts = New-Object WinSCP.SessionOptions
+    foreach ($kv in $spec.GetEnumerator()) {
+        if ($kv.Key -eq 'Protocol') {
+            $opts.Protocol = [WinSCP.Protocol]::$($kv.Value)
+        }
+        else {
+            $opts.$($kv.Key) = $kv.Value
+        }
+    }
+    return $opts
+}
+
+function Get-PnHostKeyFingerprint {
+    <#
+        Reads the server's host key so the operator can pin it in config.psd1.
+        Deliberately a separate, explicitly-invoked command: fetching a fingerprint over
+        an unverified connection is only safe as a one-off on a trusted network, and
+        must never happen silently as part of a normal run.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    Add-Type -Path (Resolve-PnWinScpDll -Config $Config) -ErrorAction Stop
+
+    $probe = @{}
+    foreach ($kv in $Config.GetEnumerator()) { $probe[$kv.Key] = $kv.Value }
+    $probe['SshHostKeyFingerprint'] = $null
+    $probe['AcceptAnySshHostKey']   = $true
+
+    $spec = Get-PnSessionSpec -Config $probe
+    $opts = New-Object WinSCP.SessionOptions
+    foreach ($kv in $spec.GetEnumerator()) {
+        if ($kv.Key -eq 'Protocol') { $opts.Protocol = [WinSCP.Protocol]::$($kv.Value) }
+        else { $opts.$($kv.Key) = $kv.Value }
+    }
+
+    $session = New-Object WinSCP.Session
+    try   { return $session.ScanFingerprint($opts, 'SHA-256') }
+    finally { $session.Dispose() }
+}
+
 function New-PnTransfer {
     [CmdletBinding()]
     param(
@@ -106,14 +165,18 @@ function New-PnLocalTransfer {
 function New-PnWinScpTransfer {
     param([Parameter(Mandatory)][hashtable]$Config)
 
+    # Validate at construction, which the watcher does at startup: a bad connection must
+    # surface before any album has been pulled and deleted from /completed. This is pure
+    # checking -- it does not need the WinSCP assembly or a reachable server.
+    Assert-PnConnectionConfig -Config $Config
+
     $obj = [PSCustomObject]@{ Config = $Config }
 
     # One session serves both directions: the Download Server hosts CompletedPath
     # and MusicDownloadPath alike.
     $obj | Add-Member -MemberType ScriptMethod -Name OpenSession -Value {
-        Add-Type -Path (Resolve-PnWinScpDll -Config $this.Config) -ErrorAction Stop
         $session = New-Object WinSCP.Session
-        $session.Open([WinSCP.SessionOptions]::Parse($this.Config.DownloadSession))
+        $session.Open((New-PnSessionOptions -Config $this.Config))
         return $session
     }
 

@@ -13,9 +13,43 @@ See `docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` for th
   `-SkipPublisherCheck` is required because Windows ships a Microsoft-signed Pester 3.4.0.
   Check with `powershell.exe`, not `pwsh` — the two hosts have separate module paths.
 - WinSCP with the .NET assembly. The usual install locations are probed automatically;
-  set `WinScpDllPath` in `config.psd1` if yours is elsewhere. You also need a saved
-  session for the Download Server whose host key is already trusted.
+  set `WinScpDllPath` in `config.psd1` if yours is elsewhere. No saved session is
+  needed — the connection is described in `config.psd1`, see below.
 - Platinum Notes 10, licensed and opened at least once, configured as below
+
+### The Download Server connection
+
+Everything needed to reach the server lives in `config.psd1`; nothing depends on state
+configured by hand inside WinSCP.
+
+```powershell
+SshHost               = 'downloadserver.example.net'
+SshPort               = 22
+SshUser               = 'debian'
+SshKeyPath            = 'C:\Users\you\.ssh\downloadserver.ppk'
+SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+CompletedPath         = '/completed'          # pulled from
+MusicDownloadPath     = '/music_download'     # shipped to
+```
+
+**Key format.** WinSCP reads PuTTY `.ppk` natively, and OpenSSH private keys from
+version 5.19 onward. If yours is older, convert the key with PuTTYgen.
+
+**Host key.** `SshHostKeyFingerprint` is required, because without it SFTP accepts
+whatever host answers. Read it from the server with:
+
+```powershell
+.\pn-pipeline.ps1 scan-hostkey
+```
+
+Verify that against the server itself before pasting it into the config — a fingerprint
+fetched over an unverified connection only proves what the host you just reached claims
+to be. `AcceptAnySshHostKey = $true` skips the check entirely; it exists for a throwaway
+test on a trusted network and should never be left on.
+
+A password may be used instead of a key (`SshPassword`), but it sits in this file in
+clear text. If you would rather keep using a WinSCP saved session with its own stored
+credentials, set `DownloadSession` and the SSH settings above are ignored.
 
 ### Platinum Notes settings the pipeline depends on
 
@@ -56,8 +90,10 @@ session alive.
 1. Copy `config.example.psd1` to `config.psd1` and edit it. `PnOutputDir` **must equal
    Platinum Notes' own output folder** — see the settings table above. `PnInputDir` is the
    pipeline's own staging directory and can be anywhere.
-2. Create the working directories: `.\pn-pipeline.ps1 status`
-3. Register the watcher to start at logon:
+2. Fill in the Download Server connection, then pin the host key:
+   `.\pn-pipeline.ps1 scan-hostkey`
+3. Create the working directories: `.\pn-pipeline.ps1 status`
+4. Register the watcher to start at logon:
 
 ```powershell
 $action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
@@ -74,6 +110,7 @@ Register-ScheduledTask -TaskName 'PnPipeline' -Action $action -Trigger $trigger 
 .\pn-pipeline.ps1 disable           # stop; the loop then does nothing at all, no network
 .\pn-pipeline.ps1 drain             # finish the current batch, then exit cleanly
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
+.\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
