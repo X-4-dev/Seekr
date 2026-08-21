@@ -1,0 +1,32 @@
+<#
+.SYNOPSIS
+    Control and run the Platinum Notes batch pipeline.
+
+.EXAMPLE
+    .\pn-pipeline.ps1 status
+.EXAMPLE
+    .\pn-pipeline.ps1 enable
+.EXAMPLE
+    .\pn-pipeline.ps1 retry -Album 'Artist\Album'
+.EXAMPLE
+    .\pn-pipeline.ps1 run
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory, Position = 0)]
+    [ValidateSet('status','enable','disable','retry','drain','run')]
+    [string]$Command,
+
+    [string]$Album,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
+)
+
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
+
+if ($Command -eq 'run') {
+    Start-PnPipeline -ConfigPath $ConfigPath
+    return
+}
+
+Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album | Format-List
