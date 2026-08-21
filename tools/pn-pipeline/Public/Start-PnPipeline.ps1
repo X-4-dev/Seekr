@@ -81,6 +81,22 @@ function Start-PnPipeline {
     }
 
     try {
+        # Preflight: Platinum Notes' own settings are load-bearing and every way they
+        # can be wrong fails silently at runtime, a whole batch at a time. Only the
+        # real worker cares -- the mock does not read PN's settings.
+        if ($WorkerKind -eq 'Real') {
+            $check = Test-PnApplicationConfig -Config $Config
+            foreach ($issue in @($check.Issues)) {
+                $level = if ($check.Ok) { 'WARN' } else { 'ERROR' }
+                Write-PnLog -Config $Config -Level $level -Event 'preflight' -Message $issue
+            }
+            if (-not $check.Ok) {
+                Add-PnPendingAlert -Config $Config -Message ("Platinum Notes is misconfigured: " + (@($check.Issues) -join ' '))
+                Send-PnCoalescedAlerts -Config $Config
+                return
+            }
+        }
+
         $transfer = New-PnTransfer -Config $Config -Kind $TransferKind
         $worker   = New-PnWorker   -Config $Config -Kind $WorkerKind
         $ticks    = 0

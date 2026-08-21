@@ -1,3 +1,30 @@
+function Resolve-PnWinScpDll {
+    <#
+        The assembly location is not fixed: WinSCP installs per-machine under
+        Program Files (x86) by default, but a 64-bit or per-user install puts it
+        elsewhere. Hardcoding one path turns a wrong install location into an
+        exception on the first real transfer, which is the worst time to find out.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['WinScpDllPath'])) {
+        if (Test-Path -LiteralPath $Config.WinScpDllPath) { return $Config.WinScpDllPath }
+        throw "WinScpDllPath is set to '$($Config.WinScpDllPath)' but no file is there."
+    }
+
+    $candidates = @(
+        'C:\Program Files (x86)\WinSCP\WinSCPnet.dll',
+        'C:\Program Files\WinSCP\WinSCPnet.dll',
+        [System.IO.Path]::Combine($env:LOCALAPPDATA, 'Programs\WinSCP\WinSCPnet.dll')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+
+    throw ("WinSCPnet.dll not found. Looked in: {0}. Set WinScpDllPath in config.psd1." -f ($candidates -join '; '))
+}
+
 function New-PnTransfer {
     [CmdletBinding()]
     param(
@@ -84,7 +111,7 @@ function New-PnWinScpTransfer {
     # One session serves both directions: the Download Server hosts CompletedPath
     # and MusicDownloadPath alike.
     $obj | Add-Member -MemberType ScriptMethod -Name OpenSession -Value {
-        Add-Type -Path 'C:\Program Files (x86)\WinSCP\WinSCPnet.dll' -ErrorAction Stop
+        Add-Type -Path (Resolve-PnWinScpDll -Config $this.Config) -ErrorAction Stop
         $session = New-Object WinSCP.Session
         $session.Open([WinSCP.SessionOptions]::Parse($this.Config.DownloadSession))
         return $session

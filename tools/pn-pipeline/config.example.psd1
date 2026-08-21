@@ -8,6 +8,10 @@
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
 
+    # Optional. The usual install locations are probed automatically; set this only if
+    # WinSCPnet.dll lives somewhere else on this machine.
+    # WinScpDllPath      = 'C:\Program Files (x86)\WinSCP\WinSCPnet.dll'
+
     # Platinum Notes' own configured folders. PN mirrors PnInputDir into PnOutputDir,
     # so these must match what is set in the application's Personalize tab.
     PnExePath            = 'C:\Users\you\AppData\Local\Programs\Mixed In Key\Platinum Notes 10\Platinum Notes.exe'

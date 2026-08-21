@@ -12,10 +12,26 @@ See `docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` for th
 - Pester 5.x or later (tests only): `Install-Module Pester -Force -SkipPublisherCheck -Scope CurrentUser`.
   `-SkipPublisherCheck` is required because Windows ships a Microsoft-signed Pester 3.4.0.
   Check with `powershell.exe`, not `pwsh` — the two hosts have separate module paths.
-- WinSCP with the .NET assembly at `C:\Program Files (x86)\WinSCP\WinSCPnet.dll`, and a
-  saved session for the Download Server whose host key is already trusted
-- Platinum Notes 10, opened at least once, with its input folder set to `PnInputDir` and its
-  output folder set to `PnOutputDir`
+- WinSCP with the .NET assembly. The usual install locations are probed automatically;
+  set `WinScpDllPath` in `config.psd1` if yours is elsewhere. You also need a saved
+  session for the Download Server whose host key is already trusted.
+- Platinum Notes 10, licensed and opened at least once, configured as below
+
+### Platinum Notes settings the pipeline depends on
+
+Set these in Platinum Notes' own **Personalize** tab. Each one fails silently at runtime
+if it is wrong, so `Start-PnPipeline` checks all three at startup and refuses to run on a
+mismatch rather than losing a batch to it.
+
+| PN setting                    | Required value        | What goes wrong otherwise                                                         |
+| ----------------------------- | --------------------- | --------------------------------------------------------------------------------- |
+| Output folder                 | exactly `PnOutputDir` | Collect looks in an empty directory and reports a systemic stop                   |
+| Mirror input folder structure | **on**                | outputs land flat and identically named tracks across albums overwrite each other |
+| Same folder as input          | **off**               | output is written beside the input and never reaches `PnOutputDir`                |
+
+Note that Platinum Notes has **no input-folder setting**. `PnInputDir` is the pipeline's
+own staging directory and can be any path you like — it is what gets handed to ADD FOLDER.
+Only `PnOutputDir` has to agree with Platinum Notes.
 
 ## Why this needs a logged-on session
 
@@ -37,9 +53,9 @@ session alive.
 
 ## Setup
 
-1. Copy `config.example.psd1` to `config.psd1` and edit it. `PnInputDir` and `PnOutputDir`
-   **must match what Platinum Notes itself is configured to use**, because the pipeline
-   relies on PN mirroring its input tree into its output tree.
+1. Copy `config.example.psd1` to `config.psd1` and edit it. `PnOutputDir` **must equal
+   Platinum Notes' own output folder** — see the settings table above. `PnInputDir` is the
+   pipeline's own staging directory and can be anywhere.
 2. Create the working directories: `.\pn-pipeline.ps1 status`
 3. Register the watcher to start at logon:
 
@@ -82,15 +98,29 @@ tones reliably error in Platinum Notes and would look like a phantom pipeline bu
 
 ## Known behaviour to verify on the first real run
 
-1. **Mirrored output paths.** Confirm PN writes `<PnOutputDir>\Artist\Album\track_pn.mp3`
-   for a nested batch. The whole Collect phase is a deterministic lookup at that path; if PN
-   writes anywhere else, Collect reports a systemic failure and stops the loop rather than
-   quarantining every album.
-2. **Chunked enqueue at scale.** The driver was only ever proven with a handful of paths.
-   `Send-PnPipePaths` splits a batch across several 16KB pipe messages. Check that the queue
-   depth PN shows matches the batch's track count before the click.
+Items 1 and 2 below were **settled on 2026-08-21** by a live run on the dev box (3 albums
+across 3 artists, real audio, real Platinum Notes). They are recorded because both were
+surprises and both are easy to undo by accident.
+
+1. **Mirrored output paths — confirmed, but only via ADD FOLDER.** PN writes
+   `<PnOutputDir>\Artist\Album\track_pn.mp3` and namespaces outputs per album, exactly as
+   Collect assumes. This holds **only** when the batch is handed over with ADD FOLDER.
+   Feeding individual file paths over the `mik-pnpipe` named pipe gives PN no folder to
+   mirror: every output lands flat in `PnOutputDir` and identically named tracks across
+   albums silently overwrite one another (two albums each holding `01 track.flac`
+   produced *one* file). `Invoke-PnAddFolder` is therefore the enqueue path;
+   `Send-PnPipePaths` is kept only for the standalone `Invoke-PlatinumNotes.ps1` driver.
+2. **A file appearing is not a file finished.** PN creates an output at the *start* of
+   writing it, so "the expected number of files exist" does not mean the batch is done.
+   `Wait-PnOutput` requires the output set to stop changing for `SettleSeconds` and
+   Collect waits for every file to be closed. Without that, Ship copies a track PN still
+   holds open — and a truncated file would copy cleanly, verify size-for-size against its
+   own truncated source, ship, and then be deleted by Housekeep.
 3. **The click target.** Verify START is actually pressed rather than some neighbouring
-   control, especially if the display scaling differs from 150%.
+   control, especially if the display scaling differs from 150%. If the watcher runs at a
+   *lower* integrity level than Platinum Notes, Windows blocks the synthetic input
+   entirely and the symptom is identical to a missed click — run both elevated or
+   neither.
 4. **Whether an already-processed file is skipped.** Platinum Notes stamps processed files
    with a `PlatinumNotes` tag, and the standalone driver reports a missing output as
    "errored, skipped as already-processed, or timed out". It is not established whether the
@@ -110,7 +140,7 @@ tones reliably error in Platinum Notes and would look like a phantom pipeline bu
 powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-104 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
+124 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
 
 Two habits the suite depends on, worth keeping when adding tests:
 
@@ -123,11 +153,11 @@ Two habits the suite depends on, worth keeping when adding tests:
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| "Another PnPipeline watcher is already running" | The mutex is held | Check for a second `powershell.exe` running the watcher |
-| Systemic stop: "no outputs found" | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable |
-| Systemic stop: "could not empty ..." | A file in the staging trees is locked | Close Platinum Notes, then re-enable |
-| Orphaned output quarantined at Stage | A previous batch died before Housekeep | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
-| Album in `failed\` with an `input\` folder | Collect found fewer outputs than expected | Inspect, then `retry -Album` to restage it |
-| Nothing happens at all | Pipeline is disabled | `.\pn-pipeline.ps1 enable` |
+| Symptom                                         | Cause                                           | Fix                                                                 |
+| ----------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------- |
+| "Another PnPipeline watcher is already running" | The mutex is held                               | Check for a second `powershell.exe` running the watcher             |
+| Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
+| Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
+| Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
+| Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
+| Nothing happens at all                          | Pipeline is disabled                            | `.\pn-pipeline.ps1 enable`                                          |
