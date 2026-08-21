@@ -1,0 +1,175 @@
+# Win32 plumbing for driving Platinum Notes' GUI.
+#
+# Split out of PnWorker.ps1 because the enqueue mechanism changed: the named pipe can
+# only add individual FILES, and Platinum Notes only mirrors its input tree into its
+# output tree when a FOLDER is added. Measured 2026-08-21 -- pipe-fed batches land flat
+# in the output folder and identically named tracks across albums silently overwrite one
+# another. Everything here exists to drive ADD FOLDER instead.
+
+function Initialize-PnUiType {
+    if ('PnUi' -as [type]) { return }
+
+    Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public class PnUi {
+    // --- DPI ---------------------------------------------------------------
+    [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int v);
+    [DllImport("shcore.dll")] public static extern int GetProcessDpiAwareness(IntPtr h, out int v);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+
+    // --- windows -----------------------------------------------------------
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+
+    // --- synthetic input ---------------------------------------------------
+    [DllImport("user32.dll")] public static extern int  GetSystemMetrics(int i);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] i, int cb);
+
+    // --- cross-process memory (for BFFM_SETSELECTION) ----------------------
+    [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint a, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] public static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr addr, uint size, uint type, uint protect);
+    [DllImport("kernel32.dll")] public static extern bool VirtualFreeEx(IntPtr p, IntPtr addr, uint size, uint type);
+    [DllImport("kernel32.dll")] public static extern bool WriteProcessMemory(IntPtr p, IntPtr addr, byte[] buf, uint n, out UIntPtr written);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
+        public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo;
+    }
+    [StructLayout(LayoutKind.Explicit)] public struct INPUT {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public MOUSEINPUT mi;
+    }
+
+    public static void ClickAt(int x, int y) {
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        var inputs = new INPUT[3];
+        inputs[0].type = 0;
+        inputs[0].mi.dx = (int)(((double)(x - vx) * 65535) / vw);
+        inputs[0].mi.dy = (int)(((double)(y - vy) * 65535) / vh);
+        inputs[0].mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
+        inputs[1].type = 0; inputs[1].mi.dwFlags = 0x0002;
+        inputs[2].type = 0; inputs[2].mi.dwFlags = 0x0004;
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    // FindWindow is deliberately not used: a null class name passed from PowerShell
+    // marshals to an empty string, and the search then matches nothing at all.
+    public static IntPtr FindWindowByTitle(uint pid, string title) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p != pid || !IsWindowVisible(h)) return true;
+            var t = new StringBuilder(512); GetWindowText(h, t, 512);
+            if (t.ToString() == title) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    // The Browse For Folder dialog has no path edit box, and its tree root is the
+    // Desktop, so a typed path is useless. BFFM_SETSELECTIONW (WM_USER+103) takes a
+    // pointer that must be valid in the DIALOG's address space, hence the remote write.
+    public static bool SelectFolder(IntPtr dlg, uint pid, string path) {
+        IntPtr hProc = OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+        if (hProc == IntPtr.Zero) return false;
+        try {
+            byte[] bytes = Encoding.Unicode.GetBytes(path + "\0");
+            IntPtr remote = VirtualAllocEx(hProc, IntPtr.Zero, (uint)bytes.Length, 0x1000 | 0x2000, 0x04);
+            if (remote == IntPtr.Zero) return false;
+            try {
+                UIntPtr written;
+                if (!WriteProcessMemory(hProc, remote, bytes, (uint)bytes.Length, out written)) return false;
+                SendMessage(dlg, 0x0400 + 103, (IntPtr)1, remote);
+                return true;
+            }
+            finally { VirtualFreeEx(hProc, remote, 0, 0x8000); }
+        }
+        finally { CloseHandle(hProc); }
+    }
+
+    public static void ClickOk(IntPtr dlg) {
+        SendMessage(dlg, 0x0111, (IntPtr)1, IntPtr.Zero);   // WM_COMMAND, IDOK
+    }
+}
+"@
+}
+
+function Assert-PnDpiAware {
+    <#
+        Must run before ANY window geometry is read.
+
+        SetProcessDpiAwareness fails with E_ACCESSDENIED once the process has touched a
+        UI API, and it returns an HRESULT rather than throwing -- so a discarded return
+        value leaves the process DPI-UNAWARE, GetWindowRect reports virtualized
+        coordinates (1100x700 instead of the real 1650x1050 at 150% scaling), and every
+        computed click lands on dead space. A missed click is indistinguishable from
+        Platinum Notes failing: the batch just stalls and Collect quarantines all of it.
+        So this verifies rather than hopes.
+    #>
+    [CmdletBinding()]
+    param()
+
+    Initialize-PnUiType
+    [void][PnUi]::SetProcessDpiAwareness(2)
+
+    $level = 0
+    [void][PnUi]::GetProcessDpiAwareness([IntPtr]::Zero, [ref]$level)
+    if ($level -lt 1) {
+        throw "This process is DPI-unaware, so every computed click point would be wrong. Set DPI awareness before any UI call."
+    }
+    return $level
+}
+
+function Get-PnMainWindow {
+    [CmdletBinding()]
+    param()
+
+    $proc = Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $proc) { throw 'Platinum Notes is not running.' }
+    if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Platinum Notes has no main window.' }
+
+    return [PSCustomObject]@{ Process = $proc; Handle = $proc.MainWindowHandle }
+}
+
+function Get-PnWindowGeometry {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][IntPtr]$Handle)
+
+    $r = New-Object PnUi+RECT
+    [void][PnUi]::GetWindowRect($Handle, [ref]$r)
+
+    $dpi = 96
+    try { $dpi = [PnUi]::GetDpiForWindow($Handle) } catch { }
+    if ($dpi -le 0) { $dpi = 96 }
+
+    return [PSCustomObject]@{
+        Left = $r.L; Top = $r.T; Right = $r.R; Bottom = $r.B
+        Width = ($r.R - $r.L); Height = ($r.B - $r.T)
+        Scale = ($dpi / 96.0)
+    }
+}
+
+function Set-PnForeground {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][IntPtr]$Handle)
+
+    if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindow($Handle, 9) }
+    [void][PnUi]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 900
+}

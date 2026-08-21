@@ -112,6 +112,51 @@ Describe 'Split-PnPipeBatch' {
     }
 }
 
+Describe 'Wait-PnProcessingStarted' {
+    It 'reports started as soon as the output count rises above the baseline' {
+        $r = InModuleScope PnPipeline {
+            $script:n = 0
+            Wait-PnProcessingStarted -FirstOutputTimeoutSeconds 30 -CountOutputs {
+                $script:n++
+                if ($script:n -ge 3) { return 5 }
+                return 0
+            }
+        }
+        $r.Started  | Should -BeTrue
+        $r.Attempts | Should -Be 1
+    }
+
+    It 're-clicks once before giving up when nothing ever appears' {
+        $r = InModuleScope PnPipeline {
+            $script:retries = 0
+            $res = Wait-PnProcessingStarted -FirstOutputTimeoutSeconds 6 `
+                -CountOutputs { return 0 } `
+                -Retry { $script:retries++ }
+            [PSCustomObject]@{ Res = $res; Retries = $script:retries }
+        }
+        $r.Res.Started | Should -BeFalse
+        $r.Retries     | Should -Be 1
+    }
+
+    It 'ignores output that was already there before the click' {
+        # The baseline is taken first, so a non-empty output folder cannot be mistaken
+        # for progress -- that would mask a missed click entirely.
+        $r = InModuleScope PnPipeline {
+            Wait-PnProcessingStarted -FirstOutputTimeoutSeconds 6 -CountOutputs { return 7 }
+        }
+        $r.Started | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-PnAddFolder' {
+    It 'refuses a staging root that does not exist' {
+        InModuleScope PnPipeline -Parameters @{ p = (Join-Path $TestDrive 'nope') } {
+            param($p)
+            { Invoke-PnAddFolder -Path $p } | Should -Throw '*does not exist*'
+        }
+    }
+}
+
 Describe 'Mock worker' {
     BeforeEach {
         $script:inRoot  = Join-Path $TestDrive '2process'

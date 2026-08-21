@@ -66,14 +66,24 @@ function Split-PnPipeBatch {
 }
 
 function Send-PnPipePaths {
+    <#
+        Adds individual FILES to the queue over the named pipe.
+
+        NOT used by the pipeline any more, and it must not be: files added this way are
+        not associated with any folder, so Platinum Notes has no input tree to mirror and
+        writes every output loose into the output folder. Measured 2026-08-21 -- two
+        albums each holding '01 track.flac' produced ONE output file. Kept because it is
+        the mechanism the standalone tools/Invoke-PlatinumNotes.ps1 driver uses, where a
+        handful of ad-hoc files with distinct names is exactly the intended case.
+
+        Use Invoke-PnAddFolder for anything that has to preserve album structure.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string[]]$Paths,
         [int]$MaxMessageBytes = 16384
     )
 
-    # Several messages are safe: enqueuing never auto-starts, so every chunk lands in
-    # the paused queue and the later click starts the whole batch at once.
     foreach ($chunk in (Split-PnPipeBatch -Paths $Paths -MaxBytes $MaxMessageBytes)) {
         $payload = ($chunk -join '|')
         $bytes   = [System.Text.Encoding]::Default.GetBytes($payload)
@@ -86,6 +96,117 @@ function Send-PnPipePaths {
         finally { $pipe.Dispose() }
         Start-Sleep -Milliseconds 250
     }
+}
+
+function Invoke-PnAddFolder {
+    <#
+        Drives ADD FOLDER, which is the only entry point that makes Platinum Notes
+        mirror its input tree into its output tree. Everything downstream -- Collect's
+        <PnOutputDir>\<relpath>\ lookup, per-album namespacing, the non-audio ride-along
+        -- depends on this rather than on the pipe.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$DialogTimeoutSeconds = 20
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Staging root does not exist: $Path" }
+
+    [void](Assert-PnDpiAware)
+    $win = Get-PnMainWindow
+    Set-PnForeground -Handle $win.Handle
+
+    $geo = Get-PnWindowGeometry -Handle $win.Handle
+    # Measured against the real window: ADD FOLDER sits 146.7 DIP right of the left
+    # edge and 195.0 DIP below the top -- the mirror image of START PROCESSING.
+    $x = [int]($geo.Left + (146.7 * $geo.Scale))
+    $y = [int]($geo.Top  + (195.0 * $geo.Scale))
+
+    $cursor = New-Object PnUi+POINT
+    [void][PnUi]::GetCursorPos([ref]$cursor)
+    [PnUi]::ClickAt($x, $y)
+
+    # Poll for the dialog; a single fixed sleep races the shell on a cold open.
+    $pid_ = [uint32]$win.Process.Id
+    $dlg  = [IntPtr]::Zero
+    $deadline = (Get-Date).AddSeconds($DialogTimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $dlg = [PnUi]::FindWindowByTitle($pid_, 'Browse For Folder')
+        if ($dlg -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 400
+    }
+    if ($dlg -eq [IntPtr]::Zero) {
+        [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
+        throw 'ADD FOLDER did not open the Browse For Folder dialog.'
+    }
+
+    if (-not [PnUi]::SelectFolder($dlg, $pid_, $Path)) {
+        [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
+        throw "Could not set the folder selection to $Path."
+    }
+    Start-Sleep -Milliseconds 600
+    [PnUi]::ClickOk($dlg)
+
+    # Confirm the dialog actually closed; if it did not, the selection was rejected
+    # and pressing on would enqueue nothing while looking like success.
+    $closed = $false
+    $deadline = (Get-Date).AddSeconds($DialogTimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ([PnUi]::FindWindowByTitle($pid_, 'Browse For Folder') -eq [IntPtr]::Zero) { $closed = $true; break }
+        Start-Sleep -Milliseconds 400
+    }
+    [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
+    if (-not $closed) { throw "The Browse For Folder dialog did not accept $Path." }
+}
+
+function Invoke-PnStartButton {
+    [CmdletBinding()]
+    param()
+
+    [void](Assert-PnDpiAware)
+    $win = Get-PnMainWindow
+    Set-PnForeground -Handle $win.Handle
+
+    $geo = Get-PnWindowGeometry -Handle $win.Handle
+    $x = [int]($geo.Right - (146.7 * $geo.Scale))
+    $y = [int]($geo.Top   + (137.3 * $geo.Scale))
+
+    $cursor = New-Object PnUi+POINT
+    [void][PnUi]::GetCursorPos([ref]$cursor)
+    [PnUi]::ClickAt($x, $y)
+    Start-Sleep -Milliseconds 400
+    [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
+}
+
+function Wait-PnProcessingStarted {
+    <#
+        A missed click is indistinguishable from Platinum Notes failing: both leave the
+        output folder empty. Without this check the batch would sit until the stall
+        timeout and Collect would then quarantine every album in it. So confirm that
+        output actually began appearing, and re-click once before giving up.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$CountOutputs,
+        [int]$FirstOutputTimeoutSeconds = 180,
+        [scriptblock]$Retry = $null
+    )
+
+    $baseline = [int](& $CountOutputs)
+
+    foreach ($attempt in 1..2) {
+        $deadline = (Get-Date).AddSeconds($FirstOutputTimeoutSeconds)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+            if ([int](& $CountOutputs) -gt $baseline) {
+                return [PSCustomObject]@{ Started = $true; Attempts = $attempt }
+            }
+        }
+        if ($attempt -eq 1 -and $null -ne $Retry) { & $Retry }
+    }
+
+    return [PSCustomObject]@{ Started = $false; Attempts = 2 }
 }
 
 function New-PnWorker {
@@ -138,14 +259,34 @@ function New-PnRealWorker {
             return [PSCustomObject]@{ Success = $false; Reason = 'no audio files' }
         }
 
-        Start-PnApplication -Config $this.Config
-        Send-PnPipePaths -Paths $AudioPaths
-        Invoke-PnStartButton
-
-        $expected = $AudioPaths.Count
         $outRoot  = $OutputRoot
+        $countOut = { @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure()
+
+        try {
+            Start-PnApplication -Config $this.Config
+
+            # ADD FOLDER on the staging ROOT, not the individual files: this is what
+            # gives PN an input tree to mirror. AudioPaths is still the expected-count
+            # source, because it is the manifest's view of what should come back.
+            Invoke-PnAddFolder -Path $InputRoot
+            Start-Sleep -Seconds 2
+            Invoke-PnStartButton
+        }
+        catch {
+            return [PSCustomObject]@{ Success = $false; Reason = "pn control failed: $($_.Exception.Message)" }
+        }
+
+        $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
+            Invoke-PnStartButton
+        }
+        if (-not $started.Started) {
+            # Nothing at all appeared, twice. That is a control failure, not a batch of
+            # bad albums, so it must not be allowed to quarantine the whole batch.
+            return [PSCustomObject]@{ Success = $false; Reason = 'processing never started' }
+        }
+
         $result = Wait-PnOutput `
-            -ExpectedCount       $expected `
+            -ExpectedCount       $AudioPaths.Count `
             -StallTimeoutSeconds ([int]$this.Config.StallTimeoutSeconds) `
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `
             -GetNow              { Get-Date } `
@@ -176,84 +317,15 @@ function Start-PnApplication {
     }
     Start-Process -FilePath $Config.PnExePath | Out-Null
 
-    # The pipe is created when the main window first activates.
+    # The pipe is created when the main window first activates, so it doubles as a
+    # readiness signal even though the pipeline no longer enqueues through it.
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         if (@([System.IO.Directory]::GetFiles('\\.\pipe\')) -match '\\mik-pnpipe$') {
-            Start-Sleep -Seconds 2
+            Start-Sleep -Seconds 3
             return
         }
         Start-Sleep -Milliseconds 500
     }
     throw "Timed out waiting for the mik-pnpipe named pipe."
-}
-
-function Invoke-PnStartButton {
-    [CmdletBinding()]
-    param()
-
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class PnClick {
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-    [DllImport("user32.dll")] public static extern int  GetSystemMetrics(int i);
-    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] i, int cb);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
-    [DllImport("shcore.dll")] public static extern int  SetProcessDpiAwareness(int v);
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-    public struct POINT { public int X, Y; }
-    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
-        public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo;
-    }
-    [StructLayout(LayoutKind.Explicit)] public struct INPUT {
-        [FieldOffset(0)] public uint type;
-        [FieldOffset(8)] public MOUSEINPUT mi;
-    }
-    public static void ClickAt(int x, int y) {
-        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
-        int vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
-        var inputs = new INPUT[3];
-        inputs[0].type = 0;
-        inputs[0].mi.dx = (int)(((double)(x - vx) * 65535) / vw);
-        inputs[0].mi.dy = (int)(((double)(y - vy) * 65535) / vh);
-        inputs[0].mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
-        inputs[1].type = 0; inputs[1].mi.dwFlags = 0x0002;
-        inputs[2].type = 0; inputs[2].mi.dwFlags = 0x0004;
-        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
-    }
-}
-"@ -ErrorAction SilentlyContinue
-
-    try { [void][PnClick]::SetProcessDpiAwareness(2) } catch { }
-
-    $proc = Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $proc) { throw "Platinum Notes is not running." }
-    $h = $proc.MainWindowHandle
-    if ($h -eq [IntPtr]::Zero) { throw "Platinum Notes has no main window." }
-
-    if ([PnClick]::IsIconic($h)) { [void][PnClick]::ShowWindow($h, 9) }
-    [void][PnClick]::SetForegroundWindow($h)
-    Start-Sleep -Milliseconds 800
-
-    $r = New-Object PnClick+RECT
-    [void][PnClick]::GetWindowRect($h, [ref]$r)
-    $dpi = 96
-    try { $dpi = [PnClick]::GetDpiForWindow($h) } catch { }
-    if ($dpi -le 0) { $dpi = 96 }
-    $scale = $dpi / 96.0
-
-    $x = [int]($r.R - (146.7 * $scale))
-    $y = [int]($r.T + (137.3 * $scale))
-
-    $old = New-Object PnClick+POINT
-    [void][PnClick]::GetCursorPos([ref]$old)
-    [PnClick]::ClickAt($x, $y)
-    Start-Sleep -Milliseconds 400
-    [void][PnClick]::SetCursorPos($old.X, $old.Y)
 }
