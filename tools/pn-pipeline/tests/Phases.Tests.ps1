@@ -1,0 +1,215 @@
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+}
+
+Describe 'Pipeline phases' {
+    BeforeEach {
+        $script:root      = Join-Path $TestDrive 'pipe'
+        $script:completed = Join-Path $TestDrive 'completed'
+        $script:musicDl   = Join-Path $TestDrive 'music_download'
+
+        # TestDrive is per-Describe: every phase test needs a clean world, or a batch
+        # left behind by the test before it changes what Assemble sees.
+        foreach ($d in @($script:root, $script:completed, $script:musicDl)) {
+            if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+        }
+
+        $script:cfg = @{
+            Root                   = $script:root
+            BatchesDir             = (Join-Path $script:root 'batches')
+            FailedDir              = (Join-Path $script:root 'failed')
+            StateDir               = (Join-Path $script:root 'state')
+            LogDir                 = (Join-Path $script:root 'logs')
+            PnInputDir             = (Join-Path $script:root '2process')
+            PnOutputDir            = (Join-Path $script:root 'processed')
+            LocalCompletedRoot     = $script:completed
+            LocalMusicDownloadRoot = $script:musicDl
+            BatchTargetTracks      = 500
+            BatchMaxGB             = 60
+            QuietPeriodMinutes     = 20
+            MaxTransientAttempts   = 3
+            DiskMarginGB           = 0
+            StallTimeoutSeconds    = 5
+            PnBatchCeilingHours    = 1
+            LogRetentionDays       = 30
+            NtfyUrl                = 'https://ntfy.sh/x'
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+            New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null
+        }
+        New-Item -ItemType Directory -Path $script:musicDl -Force | Out-Null
+
+        # Two albums by one artist, plus artwork that must ride along.
+        foreach ($name in @('One', 'Two')) {
+            $dir = Join-Path $script:completed "Artist\$name"
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            'a' | Set-Content (Join-Path $dir '01.flac') -NoNewline
+            'b' | Set-Content (Join-Path $dir '02.flac') -NoNewline
+        }
+        'art' | Set-Content (Join-Path $script:completed 'Artist\One\cover.jpg') -NoNewline
+
+        # An old timestamp so the quiet period counts as elapsed.
+        Get-ChildItem -LiteralPath $script:completed -Recurse | ForEach-Object {
+            $_.LastWriteTime = (Get-Date).AddHours(-3)
+        }
+    }
+
+    It 'assembles a batch holding the whole artist' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+        }
+        $r.Success | Should -BeTrue
+        @($r.Manifest.Albums).Count | Should -Be 2
+        $r.Manifest.Phase | Should -Be 'assembled'
+    }
+
+    It 'waits instead of assembling while the quiet period is still running' {
+        Get-ChildItem -LiteralPath $script:completed -Recurse | ForEach-Object {
+            $_.LastWriteTime = (Get-Date)
+        }
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+        }
+        $r.Outcome | Should -Be 'idle'
+    }
+
+    It 'pulls the batch and deletes each album from completed' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest
+        }
+        $r.Success | Should -BeTrue
+        Test-Path (Join-Path $script:cfg.PnInputDir 'Artist\One\01.flac') | Should -BeTrue
+        Test-Path (Join-Path $script:completed 'Artist\One')              | Should -BeFalse
+    }
+
+    It 'refuses to stage when the output folder is dirty and quarantines the orphan' {
+        'junk' | Set-Content (Join-Path $script:cfg.PnOutputDir 'stray_pn.mp3')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnStagePhase -Config $c -Manifest $a.Manifest
+        }
+        $r.Success | Should -BeTrue      # recovered, not fatal
+        (Get-ChildItem $script:cfg.PnOutputDir -File).Count | Should -Be 0
+        (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter 'stray_pn.mp3').Count | Should -Be 1
+    }
+
+    It 'collects complete albums and carries their artwork across' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest
+        }
+        $r.Success | Should -BeTrue
+        Test-Path (Join-Path $script:cfg.PnOutputDir 'Artist\One\01_pn.mp3') | Should -BeTrue
+        Test-Path (Join-Path $script:cfg.PnOutputDir 'Artist\One\cover.jpg') | Should -BeTrue
+    }
+
+    It 'quarantines only the short album and keeps both of its halves' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $w.DropRelPaths = @('Artist\Two')
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+        }
+        # The input survives in quarantine: /completed no longer has it.
+        (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter '01.flac').Count | Should -BeGreaterThan 0
+    }
+
+    It 'ships only the pending albums and marks them shipped' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $w.DropRelPaths = @('Artist\Two')
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnShipPhase    -Config $c -Transfer $t -Manifest $a.Manifest
+        }
+        $r.Success | Should -BeTrue
+        Test-Path (Join-Path $script:musicDl 'Artist\One\01_pn.mp3') | Should -BeTrue
+        Test-Path (Join-Path $script:musicDl 'Artist\Two')           | Should -BeFalse
+    }
+
+    It 'housekeeps both staging trees empty and leaves quarantine alone' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $w.DropRelPaths = @('Artist\Two')
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase      -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase     -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase   -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnShipPhase      -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnHousekeepPhase -Config $c -Manifest $a.Manifest              | Out-Null
+        }
+        @(Get-ChildItem $script:cfg.PnInputDir  -Recurse -File).Count | Should -Be 0
+        @(Get-ChildItem $script:cfg.PnOutputDir -Recurse -File).Count | Should -Be 0
+        # The quarantined album survives housekeeping.
+        (Get-ChildItem $script:cfg.FailedDir -Recurse -Filter '01.flac').Count | Should -BeGreaterThan 0
+    }
+
+    It 'keeps a resumed pull from transferring the same album twice' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            # /completed is now empty; a re-run must reconcile what is on disk, not fail.
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest
+        }
+        $r.Success | Should -BeTrue
+        @(Get-ChildItem (Join-Path $script:cfg.PnInputDir 'Artist\One') -File).Count | Should -Be 3
+    }
+
+    It 'survives an album whose name contains glob characters end to end' {
+        $odd = Join-Path $script:completed 'Artist\Album [2019] [FLAC]'
+        New-Item -ItemType Directory -Path $odd -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $odd '01.flac') -Value 'a' -NoNewline
+        Get-ChildItem -LiteralPath $odd -Recurse | ForEach-Object {
+            $_.LastWriteTime = (Get-Date).AddHours(-3)
+        }
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnShipPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+        }
+        Test-Path -LiteralPath (Join-Path $script:musicDl 'Artist\Album [2019] [FLAC]\01_pn.mp3') |
+            Should -BeTrue
+    }
+}

@@ -1,0 +1,166 @@
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+}
+
+Describe 'Wait-PnOutput' {
+    It 'completes as soon as the expected number of outputs exist' {
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            $script:calls = 0
+            Wait-PnOutput -ExpectedCount 2 -StallTimeoutSeconds 180 -CeilingMinutes 60 `
+                -GetNow { $script:t = $script:t.AddSeconds(5); return $script:t } `
+                -ListFiles {
+                    $script:calls++
+                    if ($script:calls -ge 3) {
+                        return @(
+                            [PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 },
+                            [PSCustomObject]@{ Name = 'b_pn.mp3'; Length = 10 }
+                        )
+                    }
+                    return @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 })
+                }
+        }
+        $r.Completed | Should -BeTrue
+        $r.Reason    | Should -Be 'complete'
+    }
+
+    It 'declares a stall when nothing changes for the stall timeout' {
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            Wait-PnOutput -ExpectedCount 5 -StallTimeoutSeconds 60 -CeilingMinutes 60 `
+                -GetNow { $script:t = $script:t.AddSeconds(20); return $script:t } `
+                -ListFiles { return @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 }) }
+        }
+        $r.Completed | Should -BeFalse
+        $r.Reason    | Should -Be 'stalled'
+    }
+
+    It 'does not declare a stall while the newest file keeps growing' {
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            $script:len = 0
+            Wait-PnOutput -ExpectedCount 2 -StallTimeoutSeconds 60 -CeilingMinutes 60 `
+                -GetNow { $script:t = $script:t.AddSeconds(20); return $script:t } `
+                -ListFiles {
+                    $script:len += 100
+                    if ($script:len -ge 500) {
+                        return @(
+                            [PSCustomObject]@{ Name = 'a_pn.mp3'; Length = $script:len },
+                            [PSCustomObject]@{ Name = 'b_pn.mp3'; Length = 10 }
+                        )
+                    }
+                    return @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = $script:len })
+                }
+        }
+        $r.Completed | Should -BeTrue
+    }
+
+    It 'gives up at the absolute ceiling even while progressing' {
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            $script:len = 0
+            Wait-PnOutput -ExpectedCount 999 -StallTimeoutSeconds 600 -CeilingMinutes 1 `
+                -GetNow { $script:t = $script:t.AddSeconds(10); return $script:t } `
+                -ListFiles {
+                    $script:len += 10
+                    return @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = $script:len })
+                }
+        }
+        $r.Completed | Should -BeFalse
+        $r.Reason    | Should -Be 'ceiling'
+    }
+}
+
+Describe 'Split-PnPipeBatch' {
+    It 'keeps a small batch in a single message' {
+        $r = InModuleScope PnPipeline {
+            Split-PnPipeBatch -Paths @('C:\a.flac', 'C:\b.flac') -MaxBytes 4096
+        }
+        @($r).Count    | Should -Be 1
+        @($r[0]).Count | Should -Be 2
+    }
+
+    It 'splits a batch that would exceed the message limit' {
+        $r = InModuleScope PnPipeline {
+            $paths = 1..50 | ForEach-Object { "C:\music\track-$_.flac" }
+            Split-PnPipeBatch -Paths $paths -MaxBytes 200
+        }
+        @($r).Count | Should -BeGreaterThan 1
+        # Every path survives the split exactly once.
+        (($r | ForEach-Object { $_ }) | Measure-Object).Count | Should -Be 50
+    }
+
+    It 'never emits an empty chunk even for one oversized path' {
+        $r = InModuleScope PnPipeline {
+            Split-PnPipeBatch -Paths @('C:\a-very-long-path.flac') -MaxBytes 5
+        }
+        @($r).Count    | Should -Be 1
+        @($r[0]).Count | Should -Be 1
+    }
+
+    It 'keeps every chunk within the byte budget once past the first path' {
+        $r = InModuleScope PnPipeline {
+            $paths = 1..40 | ForEach-Object { "C:\music\some-artist\track-$_.flac" }
+            Split-PnPipeBatch -Paths $paths -MaxBytes 300
+        }
+        foreach ($chunk in $r) {
+            if (@($chunk).Count -gt 1) {
+                [System.Text.Encoding]::Default.GetByteCount(($chunk -join '|')) |
+                    Should -BeLessOrEqual 300
+            }
+        }
+    }
+}
+
+Describe 'Mock worker' {
+    BeforeEach {
+        $script:inRoot  = Join-Path $TestDrive '2process'
+        $script:outRoot = Join-Path $TestDrive 'processed'
+        foreach ($d in @($script:inRoot, $script:outRoot)) {
+            if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+        }
+        $a = Join-Path $script:inRoot 'Artist\One'
+        $b = Join-Path $script:inRoot 'Artist\Two'
+        New-Item -ItemType Directory -Path $a -Force | Out-Null
+        New-Item -ItemType Directory -Path $b -Force | Out-Null
+        New-Item -ItemType Directory -Path $script:outRoot -Force | Out-Null
+        'x' | Set-Content (Join-Path $a '01.flac')
+        'x' | Set-Content (Join-Path $a '02.flac')
+        'x' | Set-Content (Join-Path $b '01.flac')
+    }
+
+    It 'mirrors the input tree into the output tree' {
+        $r = InModuleScope PnPipeline -Parameters @{ i = $script:inRoot; o = $script:outRoot } {
+            param($i, $o)
+            $paths = @(Get-ChildItem -LiteralPath $i -File -Recurse | ForEach-Object { $_.FullName })
+            (New-PnWorker -Config @{} -Kind 'Mock').ProcessBatch($i, $o, $paths)
+        }
+        $r.Success | Should -BeTrue
+        Test-Path (Join-Path $script:outRoot 'Artist\One\01_pn.mp3') | Should -BeTrue
+        Test-Path (Join-Path $script:outRoot 'Artist\One\02_pn.mp3') | Should -BeTrue
+        Test-Path (Join-Path $script:outRoot 'Artist\Two\01_pn.mp3') | Should -BeTrue
+    }
+
+    It 'produces identically named tracks in different albums without collision' {
+        $r = InModuleScope PnPipeline -Parameters @{ i = $script:inRoot; o = $script:outRoot } {
+            param($i, $o)
+            $paths = @(Get-ChildItem -LiteralPath $i -File -Recurse | ForEach-Object { $_.FullName })
+            (New-PnWorker -Config @{} -Kind 'Mock').ProcessBatch($i, $o, $paths)
+        }
+        $r.Success | Should -BeTrue
+        # 'Artist\One\01.flac' and 'Artist\Two\01.flac' both produce '01_pn.mp3'.
+        (Get-ChildItem $script:outRoot -Recurse -Filter '01_pn.mp3').Count | Should -Be 2
+    }
+
+    It 'drops the outputs of an album named in DropRelPaths' {
+        InModuleScope PnPipeline -Parameters @{ i = $script:inRoot; o = $script:outRoot } {
+            param($i, $o)
+            $paths = @(Get-ChildItem -LiteralPath $i -File -Recurse | ForEach-Object { $_.FullName })
+            $w = New-PnWorker -Config @{} -Kind 'Mock'
+            $w.DropRelPaths = @('Artist\Two')
+            $w.ProcessBatch($i, $o, $paths) | Out-Null
+        }
+        Test-Path (Join-Path $script:outRoot 'Artist\One\01_pn.mp3') | Should -BeTrue
+        Test-Path (Join-Path $script:outRoot 'Artist\Two\01_pn.mp3') | Should -BeFalse
+    }
+}

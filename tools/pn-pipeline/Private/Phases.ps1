@@ -1,0 +1,333 @@
+function New-PnPhaseResult {
+    param(
+        [Parameter(Mandatory)][bool]$Success,
+        [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
+        [Parameter(Mandatory)][string]$Message,
+        [object]$Manifest = $null
+    )
+    return [PSCustomObject]@{
+        Success  = $Success
+        Outcome  = $Outcome
+        Message  = $Message
+        Manifest = $Manifest
+    }
+}
+
+function Invoke-PnAssemblePhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Transfer,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+
+    try { $albums = @($Transfer.ListAlbums()) }
+    catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
+
+    # An album that exhausted its pull retries is quarantined by record: skip it here
+    # until `retry` clears its counter.
+    $albums = @($albums | Where-Object {
+        -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+    })
+    if ($albums.Count -eq 0) {
+        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
+    }
+
+    $units = @(Group-PnPackingUnit -Albums $albums)
+    $selected = @(Select-PnBatchUnit -Units $units `
+                    -TargetTracks ([int]$Config.BatchTargetTracks) `
+                    -MaxBytes ([long]$Config.BatchMaxGB * 1GB))
+
+    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    if ($tracks -lt [int]$Config.BatchTargetTracks) {
+        # Short of the target: only close the batch once the burst has finished.
+        if (-not (Test-PnQuietPeriodElapsed -Units $units -QuietPeriodMinutes ([int]$Config.QuietPeriodMinutes) -Now $Now)) {
+            return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message "waiting for quiet period; $tracks track(s) queued")
+        }
+    }
+
+    # Trim to what the disk can actually hold, dropping whole units from the tail.
+    while ($selected.Count -gt 1) {
+        $bytes = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+        if (Test-PnDiskHeadroom -Config $Config -Bytes $bytes) { break }
+        $selected = @($selected[0..($selected.Count - 2)])
+    }
+    $bytes = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+    if (-not (Test-PnDiskHeadroom -Config $Config -Bytes $bytes)) {
+        Add-PnPendingAlert -Config $Config -Message "Disk headroom refuses even one unit ($([math]::Round($bytes/1GB,1))GB)"
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
+    }
+
+    $batchId  = New-PnBatchId -Now $Now
+    $manifest = New-PnManifest -BatchId $batchId -Units $selected -Now $Now
+    Save-PnManifest -Config $Config -Manifest $manifest
+
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Batch $batchId `
+        -Message "$(@($manifest.Albums).Count) album(s), $tracks track(s), $([math]::Round($bytes/1GB,2))GB"
+
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message "assembled $batchId" -Manifest $manifest)
+}
+
+function Invoke-PnPullPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Transfer,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    # Anything in PnInputDir that this batch does not claim is left over from a dead run.
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+
+        $localDir = [System.IO.Path]::Combine($Config.PnInputDir, $a.RelPath)
+
+        # Resume: a verified copy already present is reconciled, never re-pulled.
+        if (Test-Path -LiteralPath $localDir) {
+            $existing = @(Get-ChildItem -LiteralPath $localDir -File -ErrorAction SilentlyContinue)
+            if ($existing.Count -ge $a.TrackCount) {
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+                    -Album $a.RelPath -Message 'already present, reconciled'
+                continue
+            }
+        }
+
+        $ok = $false
+        try { $ok = $Transfer.PullAlbum($a.RelPath, $localDir) }
+        catch { $ok = $false }
+
+        if (-not $ok) {
+            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull'
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "pull failed (attempt $n)"
+            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull') {
+                # Quarantine by record: nothing local to move, and it is still in /completed.
+                Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($a.RelPath)"
+                Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'quarantined'
+                continue
+            }
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($a.RelPath)")
+        }
+
+        # Verified, so the source can go. This is the one delete that does not wait
+        # for Housekeep, because it is what stops Assemble re-discovering the album.
+        $null = $Transfer.RemoveRemoteAlbum($a.RelPath)
+        Clear-PnAttempt -Config $Config -Key $a.RelPath
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+            -Album $a.RelPath -Message 'pulled and verified'
+    }
+
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'pulled'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'pull complete' -Manifest $Manifest)
+}
+
+function Invoke-PnStagePhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    $stray = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -Force -ErrorAction SilentlyContinue)
+    if ($stray.Count -gt 0) {
+        # A previous batch died before Housekeep. Never merge it into this one.
+        $dest = [System.IO.Path]::Combine($Config.FailedDir, ("orphaned-output-{0}" -f (Get-Date).ToString('yyyyMMdd-HHmmss')))
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        foreach ($item in $stray) {
+            Move-Item -LiteralPath $item.FullName -Destination ([System.IO.Path]::Combine($dest, $item.Name)) -Force
+        }
+        Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest"
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'stage' -Batch $Manifest.BatchId `
+            -Message "orphaned output moved to $dest"
+    }
+
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'staged'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'staged' -Manifest $Manifest)
+}
+
+function Invoke-PnProcessPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Worker,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    $exts  = Get-PnAudioExtension
+    $paths = New-Object System.Collections.ArrayList
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        $dir = [System.IO.Path]::Combine($Config.PnInputDir, $a.RelPath)
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -File)) {
+            if ($exts -contains $f.Extension.ToLower()) { [void]$paths.Add($f.FullName) }
+        }
+    }
+
+    if ($paths.Count -eq 0) {
+        Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
+        return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'nothing to process' -Manifest $Manifest)
+    }
+
+    $started = Get-Date
+    try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths)) }
+    catch {
+        return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "PN worker failed: $($_.Exception.Message)")
+    }
+
+    $elapsed = ((Get-Date) - $started).TotalMinutes
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
+        -Message "$($paths.Count) track(s) in $([math]::Round($elapsed,1)) min, reason=$($result.Reason)"
+
+    # A stall is NOT fatal: Collect ships what finished and quarantines the rest.
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message $result.Reason -Manifest $Manifest)
+}
+
+function Invoke-PnCollectPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+    $expected  = [int](@($Manifest.Albums | Where-Object { $_.Status -eq 'pending' } |
+                         Measure-Object -Property TrackCount -Sum).Sum)
+    if ($expected -gt 0 -and $anyOutput.Count -eq 0) {
+        # Not one output anywhere means PN's output folder or mirroring changed.
+        return (New-PnPhaseResult -Success $false -Outcome 'systemic' `
+            -Message "no outputs found under $($Config.PnOutputDir)")
+    }
+
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+
+        # Deterministic lookup: PN mirrors the input tree, so outputs are here or nowhere.
+        $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
+        $found  = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+
+        if ($found.Count -lt $a.TrackCount) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason "expected $($a.TrackCount) output(s), found $($found.Count)"
+            continue
+        }
+
+        # Artwork and sidecars ride along beside the mastered tracks.
+        $inDir = [System.IO.Path]::Combine($Config.PnInputDir, $a.RelPath)
+        if (Test-Path -LiteralPath $inDir) {
+            $exts = Get-PnAudioExtension
+            foreach ($f in (Get-ChildItem -LiteralPath $inDir -File)) {
+                if ($exts -notcontains $f.Extension.ToLower()) {
+                    Copy-Item -LiteralPath $f.FullName `
+                        -Destination ([System.IO.Path]::Combine($outDir, $f.Name)) -Force
+                }
+            }
+        }
+
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'collect' -Batch $Manifest.BatchId `
+            -Album $a.RelPath -Message "$($found.Count) output(s) verified"
+    }
+
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'collected'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'collect complete' -Manifest $Manifest)
+}
+
+function Invoke-PnShipPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Transfer,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+
+        $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
+        if (-not (Test-Path -LiteralPath $outDir)) { continue }
+
+        $ok = $false
+        try { $ok = $Transfer.PushAlbum($outDir, $a.RelPath) }
+        catch { $ok = $false }
+
+        if (-not $ok) {
+            $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "ship failed (attempt $n)"
+            if (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship') {
+                Add-PnPendingAlert -Config $Config -Message "Ship gave up for batch $($Manifest.BatchId)"
+                return (New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'ship retries exhausted')
+            }
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($a.RelPath)")
+        }
+
+        Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'shipped'
+        $bytes = [long]((Get-ChildItem -LiteralPath $outDir -File | Measure-Object -Property Length -Sum).Sum)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
+            -Album $a.RelPath -Message "shipped $([math]::Round($bytes/1GB,3))GB"
+    }
+
+    Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'shipped'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'ship complete' -Manifest $Manifest)
+}
+
+function Invoke-PnHousekeepPhase {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    # Everything worth keeping has already been copied to FailedDir or shipped.
+    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
+        Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
+        $left = @(Get-ChildItem -LiteralPath $dir -Force -Recurse -ErrorAction SilentlyContinue)
+        if ($left.Count -gt 0) {
+            return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "could not empty $dir")
+        }
+    }
+
+    Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'done'
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'housekeep' -Batch $Manifest.BatchId -Message 'batch retired'
+    return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'housekeep complete' -Manifest $Manifest)
+}
+
+function Move-PnAlbumToFailed {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][string]$Reason
+    )
+
+    # BOTH halves. The album is already gone from /completed, so saving only the
+    # outputs would let Housekeep destroy the last copy of the source.
+    $base   = [System.IO.Path]::Combine([System.IO.Path]::Combine($Config.FailedDir, $Manifest.BatchId), $RelPath)
+    $inDst  = [System.IO.Path]::Combine($base, 'input')
+    $outDst = [System.IO.Path]::Combine($base, 'output')
+    New-Item -ItemType Directory -Path $inDst  -Force | Out-Null
+    New-Item -ItemType Directory -Path $outDst -Force | Out-Null
+
+    $inSrc = [System.IO.Path]::Combine($Config.PnInputDir, $RelPath)
+    if (Test-Path -LiteralPath $inSrc) {
+        Copy-PnDirectoryFile -SourcePath $inSrc -DestinationPath $inDst
+    }
+    $outSrc = [System.IO.Path]::Combine($Config.PnOutputDir, $RelPath)
+    if (Test-Path -LiteralPath $outSrc) {
+        Copy-PnDirectoryFile -SourcePath $outSrc -DestinationPath $outDst
+        # Remove the partial outputs so Ship cannot pick them up.
+        Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $RelPath -Status 'quarantined'
+    Add-PnPendingAlert -Config $Config -Message "Quarantined $RelPath - $Reason"
+    Write-PnLog -Config $Config -Level 'ERROR' -Event 'quarantine' -Batch $Manifest.BatchId `
+        -Album $RelPath -Message $Reason
+}
