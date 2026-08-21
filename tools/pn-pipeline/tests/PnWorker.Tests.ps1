@@ -42,7 +42,9 @@ Describe 'Wait-PnOutput' {
             Wait-PnOutput -ExpectedCount 2 -StallTimeoutSeconds 60 -CeilingMinutes 60 `
                 -GetNow { $script:t = $script:t.AddSeconds(20); return $script:t } `
                 -ListFiles {
-                    $script:len += 100
+                    # Grows until both files exist, then stops -- as a real file does
+                    # once it is closed.
+                    if ($script:len -lt 500) { $script:len += 100 }
                     if ($script:len -ge 500) {
                         return @(
                             [PSCustomObject]@{ Name = 'a_pn.mp3'; Length = $script:len },
@@ -53,6 +55,58 @@ Describe 'Wait-PnOutput' {
                 }
         }
         $r.Completed | Should -BeTrue
+    }
+
+    It 'waits for a still-growing final file instead of completing on the count' {
+        # The live-run regression: every expected output exists, but the last one is
+        # still being written. Returning here shipped a file PN still had open.
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            $script:len = 100
+            $script:sawGrowth = 0
+            $res = Wait-PnOutput -ExpectedCount 2 -StallTimeoutSeconds 600 -CeilingMinutes 60 -SettleSeconds 30 `
+                -GetNow { $script:t = $script:t.AddSeconds(10); return $script:t } `
+                -ListFiles {
+                    # Both files present from the first call, but b keeps growing for
+                    # a while before settling.
+                    if ($script:len -lt 900) { $script:len += 100; $script:sawGrowth++ }
+                    return @(
+                        [PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 500 },
+                        [PSCustomObject]@{ Name = 'b_pn.mp3'; Length = $script:len }
+                    )
+                }
+            [PSCustomObject]@{ Res = $res; Growth = $script:sawGrowth; Final = $script:len }
+        }
+        $r.Res.Completed | Should -BeTrue
+        $r.Final         | Should -Be 900   # it waited for the file to stop growing
+        $r.Growth        | Should -BeGreaterThan 1
+    }
+
+    It 'still completes immediately when settling is disabled' {
+        $r = InModuleScope PnPipeline {
+            $script:t = [datetime]'2026-01-01T00:00:00'
+            Wait-PnOutput -ExpectedCount 1 -StallTimeoutSeconds 60 -CeilingMinutes 60 -SettleSeconds 0 `
+                -GetNow { $script:t = $script:t.AddSeconds(5); return $script:t } `
+                -ListFiles { return @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 }) }
+        }
+        $r.Completed | Should -BeTrue
+    }
+}
+
+Describe 'Test-PnFileReady' {
+    It 'is true for a closed file and false for one held open for writing' {
+        $p = Join-Path $TestDrive 'busy.bin'
+        'x' | Set-Content -LiteralPath $p
+        $closed = InModuleScope PnPipeline -Parameters @{ f = $p } { param($f); Test-PnFileReady -Path $f }
+
+        $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try {
+            $open = InModuleScope PnPipeline -Parameters @{ f = $p } { param($f); Test-PnFileReady -Path $f }
+        }
+        finally { $fs.Close() }
+
+        $closed | Should -BeTrue
+        $open   | Should -BeFalse
     }
 
     It 'gives up at the absolute ceiling even while progressing' {

@@ -191,6 +191,13 @@ function Invoke-PnCollectPhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
+    # Nothing may be copied while Platinum Notes still has it open: a half-written file
+    # copies cleanly and then verifies size-for-size against its own truncated source.
+    if (-not (Wait-PnOutputsReady -OutputRoot $Config.PnOutputDir)) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'collect' -Batch $Manifest.BatchId `
+            -Message 'some outputs were still open after the readiness timeout'
+    }
+
     $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
     $expected  = [int](@($Manifest.Albums | Where-Object { $_.Status -eq 'pending' } |
                          Measure-Object -Property TrackCount -Sum).Sum)

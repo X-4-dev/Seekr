@@ -1,39 +1,102 @@
 function Wait-PnOutput {
+    <#
+        SettleSeconds is not a nicety. A file appears in the directory listing the
+        instant Platinum Notes creates it, long before it has finished writing it, so
+        "the expected number of files exist" is NOT the same as "the batch is done".
+
+        Measured 2026-08-21: returning on count alone let Ship run against the last
+        track while PN still held it open. The copy failed and the album needed a retry
+        -- and had it instead landed a moment later, a TRUNCATED file would have copied
+        cleanly, passed size-for-size verification against its own truncated source,
+        shipped, and been deleted by Housekeep. So completion requires the output set to
+        stop changing for a settle window.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][int]$ExpectedCount,
         [Parameter(Mandatory)][int]$StallTimeoutSeconds,
         [Parameter(Mandatory)][int]$CeilingMinutes,
         [Parameter(Mandatory)][scriptblock]$ListFiles,
-        [Parameter(Mandatory)][scriptblock]$GetNow
+        [Parameter(Mandatory)][scriptblock]$GetNow,
+        [int]$SettleSeconds = 15
     )
 
     $start         = & $GetNow
     $lastProgress  = $start
     $lastSignature = ''
+    $stableSince   = $null
 
     while ($true) {
         $files = @(& $ListFiles)
         $now   = & $GetNow
-
-        if ($files.Count -ge $ExpectedCount) {
-            return [PSCustomObject]@{ Completed = $true; Reason = 'complete' }
-        }
 
         # Progress is either a new file appearing or an existing one growing.
         $signature = (($files | Sort-Object Name | ForEach-Object { "$($_.Name):$($_.Length)" }) -join '|')
         if ($signature -ne $lastSignature) {
             $lastSignature = $signature
             $lastProgress  = $now
+            $stableSince   = $null
+        }
+        elseif ($null -eq $stableSince) {
+            $stableSince = $now
         }
 
-        if (($now - $lastProgress).TotalSeconds -ge $StallTimeoutSeconds) {
+        if ($files.Count -ge $ExpectedCount) {
+            if ($SettleSeconds -le 0) {
+                return [PSCustomObject]@{ Completed = $true; Reason = 'complete' }
+            }
+            if ($null -ne $stableSince -and ($now - $stableSince).TotalSeconds -ge $SettleSeconds) {
+                return [PSCustomObject]@{ Completed = $true; Reason = 'complete' }
+            }
+            # Every file is present but at least one is still growing. That is not a
+            # stall, so fall through to the ceiling check only.
+        }
+        elseif (($now - $lastProgress).TotalSeconds -ge $StallTimeoutSeconds) {
             return [PSCustomObject]@{ Completed = $false; Reason = 'stalled' }
         }
+
         if (($now - $start).TotalMinutes -ge $CeilingMinutes) {
             return [PSCustomObject]@{ Completed = $false; Reason = 'ceiling' }
         }
     }
+}
+
+function Test-PnFileReady {
+    <#
+        True when the file can be opened with no sharing, i.e. nothing else still has
+        it open for writing. Belt and braces behind Wait-PnOutput's settle window.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        $fs.Close()
+        return $true
+    }
+    catch { return $false }
+}
+
+function Wait-PnOutputsReady {
+    <#
+        Bounded wait until every produced output is closed. Cheap insurance before
+        Collect and Ship start copying them around.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputRoot,
+        [int]$TimeoutSeconds = 120
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $busy = @(Get-ChildItem -LiteralPath $OutputRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue |
+                  Where-Object { -not (Test-PnFileReady -Path $_.FullName) })
+        if ($busy.Count -eq 0) { return $true }
+        Start-Sleep -Seconds 3
+    }
+    return $false
 }
 
 function Split-PnPipeBatch {
