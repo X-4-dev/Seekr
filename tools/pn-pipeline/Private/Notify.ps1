@@ -66,3 +66,41 @@ function Send-PnDailySummary {
     $msg = "Batches: $Batches`nAlbums shipped: $Albums`nGB moved: $([math]::Round($GBMoved, 2))`nQuarantined: $Quarantined"
     Send-PnNotification -Config $Config -Title 'Platinum Notes pipeline: daily summary' -Message $msg
 }
+
+function Invoke-PnDailySummaryCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+
+    $parts = ([string]$Config.SummaryTime) -split ':'
+    $due   = $Now.Date.AddHours([int]$parts[0]).AddMinutes([int]$parts[1])
+    if ($Now -lt $due) { return }
+
+    $stampPath = [System.IO.Path]::Combine($Config.StateDir, 'last-summary')
+    $today     = $Now.ToString('yyyy-MM-dd')
+    if (Test-Path -LiteralPath $stampPath) {
+        if ((Get-Content -LiteralPath $stampPath -Raw).Trim() -eq $today) { return }
+    }
+
+    $logFile = [System.IO.Path]::Combine($Config.LogDir, ("pipeline-{0}.log" -f $today))
+    $lines   = @()
+    if (Test-Path -LiteralPath $logFile) { $lines = @(Get-Content -LiteralPath $logFile) }
+
+    $batches     = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'housekeep'  }).Count
+    $albums      = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'ship'       }).Count
+    $quarantined = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'quarantine' }).Count
+
+    $gb = 0.0
+    foreach ($l in $lines) {
+        if ($l -match 'shipped ([0-9.]+)GB') { $gb += [double]$Matches[1] }
+    }
+
+    Send-PnDailySummary -Config $Config -Batches $batches -Albums $albums -GBMoved $gb -Quarantined $quarantined
+
+    if (-not (Test-Path -LiteralPath $Config.StateDir)) {
+        New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
+    }
+    Set-Content -LiteralPath $stampPath -Value $today -Encoding UTF8
+}
