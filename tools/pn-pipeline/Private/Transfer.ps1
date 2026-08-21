@@ -1,0 +1,208 @@
+function New-PnTransfer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind
+    )
+
+    if ($Kind -eq 'Local') { return New-PnLocalTransfer -Config $Config }
+    return New-PnWinScpTransfer -Config $Config
+}
+
+function Copy-PnDirectoryFile {
+    # Copies the files (not subdirectories) of one directory into another.
+    #
+    # Deliberately NOT 'Copy-Item -Path <dir>\*': album directories are full of
+    # characters PowerShell's globber treats as wildcards -- '[2019]', '[FLAC]' --
+    # and a bracketed name silently matches nothing. Enumerating and copying each
+    # file by LiteralPath is the only form that is safe for real album names.
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $DestinationPath)) {
+        New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $SourcePath -File -ErrorAction SilentlyContinue)) {
+        Copy-Item -LiteralPath $f.FullName `
+            -Destination ([System.IO.Path]::Combine($DestinationPath, $f.Name)) -Force
+    }
+}
+
+function New-PnLocalTransfer {
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $obj = [PSCustomObject]@{ Config = $Config }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListAlbums -Value {
+        $root = $this.Config.LocalCompletedRoot
+        $out  = New-Object System.Collections.ArrayList
+        foreach ($dir in (Get-PnAlbumDirectory -Root $root)) {
+            $content = Get-PnAlbumContent -Path $dir
+            [void]$out.Add([PSCustomObject]@{
+                RelPath       = (Get-PnAlbumKey -Root $root -Path $dir)
+                TrackCount    = @($content.AudioFiles).Count
+                Bytes         = [long]$content.TotalBytes
+                LastWriteTime = (Get-Item -LiteralPath $dir).LastWriteTime
+            })
+        }
+        return @($out)
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
+        param([string]$RelPath, [string]$LocalDir)
+        $src = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
+        if (-not (Test-Path -LiteralPath $src)) { return $false }
+        Copy-PnDirectoryFile -SourcePath $src -DestinationPath $LocalDir
+        return (Test-PnCopyVerified -SourcePath $src -DestinationPath $LocalDir)
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+        param([string]$RelPath)
+        $src = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
+        if (-not (Test-Path -LiteralPath $src)) { return $true }
+        Remove-Item -LiteralPath $src -Recurse -Force
+        return (-not (Test-Path -LiteralPath $src))
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
+        param([string]$LocalDir, [string]$RelPath)
+        $dst = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
+        Copy-PnDirectoryFile -SourcePath $LocalDir -DestinationPath $dst
+        return (Test-PnCopyVerified -SourcePath $LocalDir -DestinationPath $dst)
+    }
+
+    return $obj
+}
+
+function New-PnWinScpTransfer {
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $obj = [PSCustomObject]@{ Config = $Config }
+
+    # One session serves both directions: the Download Server hosts CompletedPath
+    # and MusicDownloadPath alike.
+    $obj | Add-Member -MemberType ScriptMethod -Name OpenSession -Value {
+        Add-Type -Path 'C:\Program Files (x86)\WinSCP\WinSCPnet.dll' -ErrorAction Stop
+        $session = New-Object WinSCP.Session
+        $session.Open([WinSCP.SessionOptions]::Parse($this.Config.DownloadSession))
+        return $session
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ToRemote -Value {
+        param([string]$Base, [string]$RelPath)
+        return ($Base.TrimEnd('/')) + '/' + ($RelPath -replace '\\', '/')
+    }
+
+    # WinSCP's CreateDirectory does not create intermediate levels, so the first album
+    # by a new artist would fail to push. Enumerate each level below the base instead.
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoteAncestors -Value {
+        param([string]$Base, [string]$RelPath)
+        $parts = @(($RelPath -replace '\\', '/') -split '/' | Where-Object { $_ -ne '' })
+        $out   = New-Object System.Collections.ArrayList
+        $cur   = $Base.TrimEnd('/')
+        foreach ($p in $parts) {
+            $cur = "$cur/$p"
+            [void]$out.Add($cur)
+        }
+        return @($out)
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListAlbums -Value {
+        $s = $this.OpenSession()
+        try {
+            $root  = $this.Config.CompletedPath
+            $exts  = Get-PnAudioExtension
+            $out   = New-Object System.Collections.ArrayList
+            $stack = New-Object System.Collections.Stack
+            $stack.Push($root)
+            while ($stack.Count -gt 0) {
+                $dir     = $stack.Pop()
+                $listing = $s.ListDirectory($dir)
+                $tracks  = 0
+                $bytes   = [long]0
+                $newest  = [datetime]::MinValue
+                foreach ($f in $listing.Files) {
+                    if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
+                    if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                    $bytes += [long]$f.Length
+                    if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
+                    if ($exts -contains ([IO.Path]::GetExtension($f.Name).ToLower())) { $tracks++ }
+                }
+                if ($tracks -gt 0 -and $dir -ne $root) {
+                    [void]$out.Add([PSCustomObject]@{
+                        RelPath       = ($dir.Substring($root.Length).Trim('/') -replace '/', '\')
+                        TrackCount    = $tracks
+                        Bytes         = $bytes
+                        LastWriteTime = $newest
+                    })
+                }
+            }
+            return @($out | Sort-Object LastWriteTime)
+        }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
+        param([string]$RelPath, [string]$LocalDir)
+        $s = $this.OpenSession()
+        try {
+            if (-not (Test-Path -LiteralPath $LocalDir)) {
+                New-Item -ItemType Directory -Path $LocalDir -Force | Out-Null
+            }
+            $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
+            $r = $s.GetFiles("$remote/*", (Join-Path $LocalDir '*'))
+            if (-not $r.IsSuccess) { return $false }
+            # Verify against the remote listing: same names, same sizes.
+            $remoteFiles = @($s.ListDirectory($remote).Files | Where-Object { -not $_.IsDirectory })
+            $localFiles  = @(Get-ChildItem -LiteralPath $LocalDir -File)
+            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            $localByName = @{}
+            foreach ($f in $localFiles) { $localByName[$f.Name] = $f.Length }
+            foreach ($f in $remoteFiles) {
+                if (-not $localByName.ContainsKey($f.Name)) { return $false }
+                if ($localByName[$f.Name] -ne $f.Length)    { return $false }
+            }
+            return $true
+        }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+        param([string]$RelPath)
+        $s = $this.OpenSession()
+        try {
+            $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
+            $s.RemoveFiles($remote) | Out-Null
+            return (-not $s.FileExists($remote))
+        }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
+        param([string]$LocalDir, [string]$RelPath)
+        $s = $this.OpenSession()
+        try {
+            $remote = $this.ToRemote($this.Config.MusicDownloadPath, $RelPath)
+            foreach ($level in $this.RemoteAncestors($this.Config.MusicDownloadPath, $RelPath)) {
+                if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
+            }
+            $r = $s.PutFiles((Join-Path $LocalDir '*'), "$remote/")
+            if (-not $r.IsSuccess) { return $false }
+            $remoteFiles = @($s.ListDirectory($remote).Files | Where-Object { -not $_.IsDirectory })
+            $localFiles  = @(Get-ChildItem -LiteralPath $LocalDir -File)
+            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            $remoteByName = @{}
+            foreach ($f in $remoteFiles) { $remoteByName[$f.Name] = $f.Length }
+            foreach ($f in $localFiles) {
+                if (-not $remoteByName.ContainsKey($f.Name)) { return $false }
+                if ($remoteByName[$f.Name] -ne $f.Length)    { return $false }
+            }
+            return $true
+        }
+        finally { $s.Dispose() }
+    }
+
+    return $obj
+}
