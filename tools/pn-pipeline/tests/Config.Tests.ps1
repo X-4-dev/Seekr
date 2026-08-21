@@ -99,4 +99,19 @@ Describe 'Initialize-PnDirectories' {
             Test-Path (Join-Path $root $d) | Should -BeTrue
         }
     }
+
+    It 'names the unavailable drive instead of leaking a DriveNotFoundException' {
+        InModuleScope PnPipeline {
+            {
+                Initialize-PnDirectories -Config @{
+                    BatchesDir  = 'Q:\pipe\batches'
+                    FailedDir   = 'Q:\pipe\failed'
+                    StateDir    = 'Q:\pipe\state'
+                    LogDir      = 'Q:\pipe\logs'
+                    PnInputDir  = 'Q:\2process'
+                    PnOutputDir = 'Q:\processed'
+                }
+            } | Should -Throw '*not available*'
+        }
+    }
 }
