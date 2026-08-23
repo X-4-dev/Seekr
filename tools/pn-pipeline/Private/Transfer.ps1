@@ -87,6 +87,16 @@ function Get-PnHostKeyFingerprint {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
+    # Before touching the assembly, so a config mistake is reported as a config mistake.
+    # A saved session already carries its own trusted host key and ignores
+    # SshHostKeyFingerprint entirely, so there is nothing here for this command to fill in.
+    if (Test-PnUsesSavedSession -Config $Config) {
+        throw ("This config connects through the WinSCP saved session '$($Config.DownloadSession)', " +
+               "which carries its own trusted host key -- SshHostKeyFingerprint is ignored, and " +
+               "scan-hostkey has nothing to pin. Remove DownloadSession and describe the connection " +
+               "with SshHost/SshUser/SshKeyPath if you want an explicitly pinned fingerprint.")
+    }
+
     Import-PnWinScpAssembly -Config $Config
 
     $probe = @{}
@@ -94,13 +104,7 @@ function Get-PnHostKeyFingerprint {
     $probe['SshHostKeyFingerprint'] = $null
     $probe['AcceptAnySshHostKey']   = $true
 
-    $spec = Get-PnSessionSpec -Config $probe
-    $opts = New-Object WinSCP.SessionOptions
-    foreach ($kv in $spec.GetEnumerator()) {
-        if ($kv.Key -eq 'Protocol') { $opts.Protocol = [WinSCP.Protocol]::$($kv.Value) }
-        else { $opts.$($kv.Key) = $kv.Value }
-    }
-
+    $opts    = New-PnSessionOptions -Config $probe
     $session = New-Object WinSCP.Session
     try   { return $session.ScanFingerprint($opts, 'SHA-256') }
     finally { $session.Dispose() }

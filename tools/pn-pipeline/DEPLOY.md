@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **147
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **148
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -125,7 +125,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 147, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 148, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -150,7 +150,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.1.1
+(Get-Module PnPipeline).Version   # expect 2.1.2
 ```
 
 Three things that bite:
@@ -413,6 +413,18 @@ the host that just answered claims to be. Paste it into `config.psd1` as
 
 Leave `AcceptAnySshHostKey` unset. Setting both it and a fingerprint is a hard error, by
 design.
+
+> **Skip this step entirely if your config sets `DownloadSession`.** A WinSCP saved session
+> carries its own stored credentials and its own trusted host key, so
+> `SshHostKeyFingerprint` is ignored and there is nothing for `scan-hostkey` to pin — it
+> refuses and says so. Two consequences worth knowing before step 15:
+>
+> - **A saved session is per-Windows-user state**, held in that account's WinSCP
+>   configuration. The scheduled task must run as the **same account** that created it, or
+>   the session name will not resolve and every connection fails.
+> - It is invisible to this repo. Nothing in `config.psd1` records the host, the key or the
+>   fingerprint, so the connection cannot be reviewed or reproduced from the config alone.
+>   That is why `config.example.psd1` documents the explicit form instead.
 
 ## Step 8 — Prove the WinSCP seam, read direction
 
@@ -1099,5 +1111,6 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
+| `scan-hostkey` fails with `The property 'SavedSession' cannot be found` | Module older than 2.1.2 **and** the config sets `DownloadSession`. A saved session has nothing to pin | Skip step 7(d) — see the callout there. Update the module for a message that says so |
 | `Cannot find type [WinSCP.Session]` | Module older than 2.1.1. `OpenSession` named the type before anything loaded the assembly, so it only worked in a session that had already run `scan-hostkey` | Update the module. As a one-off unblock, run `.\pn-pipeline.ps1 scan-hostkey` first in that window |
 | A listing runs for 15+ minutes and looks hung | Normal — one SFTP round trip per directory, ~0.83 s each on this deployment. `ListAlbums` itself prints nothing until it finishes | Step 8's walk shows progress; Ctrl+C is safe there (read-only) |

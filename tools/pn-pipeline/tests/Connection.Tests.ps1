@@ -204,3 +204,22 @@ Describe 'Get-PnConfig connection defaults' {
         $c.SshProtocol | Should -Be 'Sftp'    # defaulted
     }
 }
+
+Describe 'scan-hostkey against a saved-session config' {
+    It 'refuses with a message naming DownloadSession, not a property error' {
+        # Get-PnSessionSpec returns @{ SavedSession = ... } for a saved-session config.
+        # New-PnSessionOptions handles that shape; Get-PnHostKeyFingerprint duplicated the
+        # options-building loop and did not, so it tried to assign a SavedSession property
+        # onto WinSCP.SessionOptions and died with a property error that named nothing the
+        # operator could act on.
+        $r = InModuleScope PnPipeline {
+            try {
+                Get-PnHostKeyFingerprint -Config @{ DownloadSession = 'downloadserver' } | Out-Null
+                return 'no error'
+            }
+            catch { return $_.Exception.Message }
+        }
+        $r | Should -Match 'DownloadSession'
+        $r | Should -Not -Match "property 'SavedSession'"
+    }
+}
