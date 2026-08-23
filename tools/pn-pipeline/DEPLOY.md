@@ -322,16 +322,71 @@ design.
 This is the first of the two unexercised things. It only lists — nothing is pulled and
 nothing is deleted.
 
+This walk takes **15–20 minutes** on a real `/completed` (see the timings below), so it
+reports progress as it descends rather than sitting silent. It is `ListAlbums`' own loop
+with a `Write-Host` added, and it keeps the result in `$PnAlbums` so step 8b does not have
+to walk the tree a second time:
+
 ```powershell
 Import-Module .\PnPipeline.psd1 -Force
-& (Get-Module PnPipeline) {
+
+$global:PnAlbums = & (Get-Module PnPipeline) {
     param($p)
-    $t = New-PnTransfer -Config (Get-PnConfig -Path $p) -Kind WinScp
-    $a = @($t.ListAlbums())
-    "albums: $($a.Count)  tracks: $(($a | Measure-Object TrackCount -Sum).Sum)  GB: $([math]::Round((($a | Measure-Object Bytes -Sum).Sum)/1GB,1))"
-    $a | Select-Object -First 15 RelPath, TrackCount, LastWriteTime
+    $c = Get-PnConfig -Path $p
+    $t = New-PnTransfer -Config $c -Kind WinScp
+    $s = $t.OpenSession()
+    try {
+        $exts  = Get-PnAudioExtension
+        $root  = $c.CompletedPath
+        $out   = New-Object System.Collections.ArrayList
+        $stack = New-Object System.Collections.Stack
+        $stack.Push($root)
+        $dirs  = 0
+        $sw    = [System.Diagnostics.Stopwatch]::StartNew()
+
+        while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            $dirs++
+            $listing = $s.ListDirectory($dir)
+            $tracks = 0; $bytes = [long]0; $newest = [datetime]::MinValue
+            foreach ($f in $listing.Files) {
+                if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
+                if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                $bytes += [long]$f.Length
+                if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
+                if ($exts -contains ([System.IO.Path]::GetExtension($f.Name).ToLower())) { $tracks++ }
+            }
+            if ($tracks -gt 0 -and $dir -ne $root) {
+                [void]$out.Add([PSCustomObject]@{
+                    RelPath       = ($dir.Substring($root.Length).Trim('/') -replace '/', '\')
+                    TrackCount    = $tracks
+                    Bytes         = $bytes
+                    LastWriteTime = $newest
+                })
+            }
+            Write-Host ("[{0,4}s] dirs={1,-5} albums={2,-5} queued={3,-5} {4}" -f `
+                [int]$sw.Elapsed.TotalSeconds, $dirs, $out.Count, $stack.Count, $dir)
+        }
+        Write-Host ""
+        Write-Host "DONE in $([int]$sw.Elapsed.TotalSeconds)s: $dirs directories walked"
+        return @($out | Sort-Object LastWriteTime)
+    }
+    finally { $s.Dispose() }
 } "$PWD\config.psd1"
+
+"albums: $($PnAlbums.Count)  tracks: $((($PnAlbums | Measure-Object TrackCount -Sum).Sum))  GB: $([math]::Round((($PnAlbums | Measure-Object Bytes -Sum).Sum)/1GB,1))"
+$PnAlbums | Select-Object -First 15 RelPath, TrackCount, LastWriteTime | Format-Table -AutoSize
 ```
+
+**Watch the `queued=` column** while it runs. Climbing and then falling steadily is a
+healthy walk. Pinned on one path for a long stretch is a genuinely slow listing. Climbing
+without bound, or the same path recurring, is the symlink case described below.
+
+> This reproduces `ListAlbums`' loop rather than calling it, so that progress can be
+> printed — the production method builds its result in one go and returns nothing until it
+> finishes. The traversal, the audio-extension test, the `RelPath` derivation and the
+> oldest-first sort are identical, and `ListAlbums` itself is exercised for real by the
+> first Assemble at step 12.
 
 Three things to read off this, all of which decide what happens next:
 
@@ -381,11 +436,12 @@ ever take is the walk doing its job. Step 8b is what shows you the batch.
    while files are still arriving. Nothing is harmed; a watcher that appears to do nothing
    but talk to the server for a long stretch is doing this.
 
-### If it looks hung
+### How long it takes, and when to abort
 
-It probably is not. `ListAlbums` prints **nothing until the entire walk has finished** —
-the `albums:` line is built after the loop — so silence looks identical to a hang, and on a
-tree of several thousand tracks it will be silent for a while.
+The progress output above exists because the production method has none: `ListAlbums`
+returns nothing until the entire walk has finished, so on a real `/completed` it is silent
+for a quarter of an hour and looks exactly like a hang. If you ever run it directly — or
+watch Assemble do it at step 12 — that silence is normal.
 
 **Expected runtime** is one SFTP round trip per directory, sequentially:
 
@@ -426,65 +482,21 @@ The first number times your round-trip time is the expected runtime. **The secon
 `0`** — the walk keeps no visited-set and no depth limit, so a symlink pointing back up its
 own tree is the one thing that would genuinely never finish.
 
-### Step 8a — The same walk, with progress
-
-Identical logic to `ListAlbums`, printing each directory as it descends, so "hung" and
-"working" stop looking the same:
-
-```powershell
-Import-Module .\PnPipeline.psd1 -Force
-
-& (Get-Module PnPipeline) {
-    param($p)
-    $c = Get-PnConfig -Path $p
-    $t = New-PnTransfer -Config $c -Kind WinScp
-    $s = $t.OpenSession()
-    try {
-        $exts   = Get-PnAudioExtension
-        $root   = $c.CompletedPath
-        $stack  = New-Object System.Collections.Stack
-        $stack.Push($root)
-        $dirs = 0; $albums = 0; $tracks = 0
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-        while ($stack.Count -gt 0) {
-            $dir = $stack.Pop()
-            $dirs++
-            $listing = $s.ListDirectory($dir)
-            $here = 0
-            foreach ($f in $listing.Files) {
-                if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
-                if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
-                if ($exts -contains ([System.IO.Path]::GetExtension($f.Name).ToLower())) { $here++ }
-            }
-            if ($here -gt 0 -and $dir -ne $root) { $albums++; $tracks += $here }
-            Write-Host ("[{0,4}s] dirs={1,-5} albums={2,-5} tracks={3,-6} queued={4,-5} {5}" -f `
-                [int]$sw.Elapsed.TotalSeconds, $dirs, $albums, $tracks, $stack.Count, $dir)
-        }
-        ""
-        "DONE in $([int]$sw.Elapsed.TotalSeconds)s: $dirs dirs walked, $albums albums, $tracks tracks"
-    }
-    finally { $s.Dispose() }
-} "$PWD\config.psd1"
-```
-
-Read the `queued=` column: climbing then falling steadily is a healthy walk; pinned on one
-path for a long stretch is a genuinely slow listing; climbing without bound, or the same
-path recurring, is the symlink case above.
-
 ### Step 8b — Preview the batch Assemble would build
 
-Same connection, still read-only, and it answers the question step 12 depends on: **which
-albums does the first real batch actually take, and will the disk hold them?** This runs
-the real `Group-PnPackingUnit` and `Select-PnBatchUnit` over the real listing without
-writing a manifest or touching a file.
+Answers the question step 12 depends on: **which albums does the first real batch actually
+take, and will the disk hold them?** It runs the real `Group-PnPackingUnit` and
+`Select-PnBatchUnit` without writing a manifest or touching a file.
+
+It reuses `$PnAlbums` from step 8, so it needs **no connection and no second walk** — it
+returns instantly. If you have restarted your PowerShell window since, `$PnAlbums` is gone
+and you must re-run step 8 first.
 
 ```powershell
 & (Get-Module PnPipeline) {
-    param($p)
+    param($p, $albums)
     $c     = Get-PnConfig -Path $p
-    $t     = New-PnTransfer -Config $c -Kind WinScp
-    $units = @(Group-PnPackingUnit -Albums @($t.ListAlbums()))
+    $units = @(Group-PnPackingUnit -Albums $albums)
     "units: $($units.Count)"
     $units | Select-Object -First 10 Name, TrackCount,
         @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}}, OldestWrite | Format-Table -AutoSize
@@ -496,7 +508,7 @@ writing a manifest or touching a file.
         @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}} | Format-Table -AutoSize
     "albums in it: $((@($pick.Albums)).Count)"
     "disk headroom ok: $(Test-PnDiskHeadroom -Config $c -Bytes $bytes)"
-} "$PWD\config.psd1"
+} "$PWD\config.psd1" $PnAlbums
 ```
 
 **A unit is an artist, and an artist is never split.** So "one artist" can be a lot more
@@ -954,4 +966,4 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
-| Step 8 sits silent for minutes and looks hung | Normal — it prints nothing until the whole recursive walk finishes, one round trip per directory | Ctrl+C is safe (read-only); re-run with step 8a to watch progress |
+| A listing runs for 15+ minutes and looks hung | Normal — one SFTP round trip per directory, ~0.83 s each on this deployment. `ListAlbums` itself prints nothing until it finishes | Step 8's walk shows progress; Ctrl+C is safe there (read-only) |
