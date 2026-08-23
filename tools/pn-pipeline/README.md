@@ -178,7 +178,7 @@ surprises and both are easy to undo by accident.
 powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-145 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
+147 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
 
 Two habits the suite depends on, worth keeping when adding tests:
 

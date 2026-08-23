@@ -25,6 +25,28 @@ function Resolve-PnWinScpDll {
     throw ("WinSCPnet.dll not found. Looked in: {0}. Set WinScpDllPath in config.psd1." -f ($candidates -join '; '))
 }
 
+function Import-PnWinScpAssembly {
+    <#
+        Loads WinSCPnet.dll into the current process, once.
+
+        Every place that names a WinSCP type must call this FIRST. `New-Object
+        WinSCP.Session` resolves its type at the moment it runs, so loading the assembly
+        as a side effect of a later argument -- which is what OpenSession used to do --
+        is too late: the type is looked up before the argument is ever evaluated.
+
+        That defect only showed itself in a fresh process. Interactive testing always ran
+        `scan-hostkey` first, which loads the assembly and leaves it loaded for the
+        lifetime of that session, so every subsequent call worked. A scheduled-task `run`
+        starts clean and would have failed on its first tick with "Cannot find type
+        [WinSCP.Session]".
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ('WinSCP.Session' -as [type]) { return }
+    Add-Type -Path (Resolve-PnWinScpDll -Config $Config) -ErrorAction Stop
+}
+
 function New-PnSessionOptions {
     <#
         Applies the spec from Get-PnSessionSpec to a real WinSCP.SessionOptions. This is
@@ -34,7 +56,7 @@ function New-PnSessionOptions {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    Add-Type -Path (Resolve-PnWinScpDll -Config $Config) -ErrorAction Stop
+    Import-PnWinScpAssembly -Config $Config
 
     $spec = Get-PnSessionSpec -Config $Config
 
@@ -65,7 +87,7 @@ function Get-PnHostKeyFingerprint {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    Add-Type -Path (Resolve-PnWinScpDll -Config $Config) -ErrorAction Stop
+    Import-PnWinScpAssembly -Config $Config
 
     $probe = @{}
     foreach ($kv in $Config.GetEnumerator()) { $probe[$kv.Key] = $kv.Value }
@@ -206,8 +228,12 @@ function New-PnWinScpTransfer {
     # One session serves both directions: the Download Server hosts CompletedPath
     # and MusicDownloadPath alike.
     $obj | Add-Member -MemberType ScriptMethod -Name OpenSession -Value {
+        # Load BEFORE naming the type: New-Object resolves WinSCP.Session as it runs,
+        # not after its arguments are evaluated.
+        Import-PnWinScpAssembly -Config $this.Config
+        $opts    = New-PnSessionOptions -Config $this.Config
         $session = New-Object WinSCP.Session
-        $session.Open((New-PnSessionOptions -Config $this.Config))
+        $session.Open($opts)
         return $session
     }
 
