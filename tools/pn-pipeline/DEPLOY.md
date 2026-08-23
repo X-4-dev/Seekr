@@ -1193,8 +1193,18 @@ anyone is connected or not, and let the step 15 logon task start the watcher the
 1. Configure auto-logon for the pipeline account. Use Sysinternals **Autologon**, which
    stores the password as an LSA secret, rather than the `DefaultPassword` registry value,
    which stores it in clear text.
-2. Disable the lock screen and screensaver for that account, and
-   `powercfg /change monitor-timeout-ac 0` / `standby-timeout-ac 0`.
+2. Stop the desktop locking or blanking. `Set-PnUnattendedDesktop.ps1` does all of it --
+   run it AS the pipeline account, ELEVATED (the screensaver settings are per-user, so
+   running it as somebody else leaves that account's screensaver on):
+
+   ```powershell
+   .\Set-PnUnattendedDesktop.ps1 -WhatIf    # see what it would change
+   .\Set-PnUnattendedDesktop.ps1
+   ```
+
+   It sets `InactivityTimeoutSecs` (the machine inactivity limit -- usually the actual
+   culprit on a server), `NoLockScreen`, the screensaver values, `DisableLockWorkstation`,
+   and the `powercfg` AC timeouts, printing the before and after of each.
 3. Reboot. The console session logs on by itself, the logon task starts the watcher, and
    there is a rendering desktop with nobody connected.
 
