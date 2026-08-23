@@ -488,35 +488,109 @@ Ship a throwaway folder into `/music_download`. This exercises `PushAlbum`, the
 intermediate-directory creation that a new artist needs (WinSCP's `CreateDirectory` does
 not create parents), and the size-for-size verification — without touching `/completed`.
 
-The bracketed name is deliberate: `[2026]` is a wildcard to PowerShell's globber and is
-exactly the shape that breaks a naive copy.
+**Both directory names are bracketed on purpose.** Ship calls
+`PutFiles((Join-Path $LocalDir '*'), ...)` where `$LocalDir` is
+`<PnOutputDir>\Artist\Album [2019]` — so the never-exercised bracketed path is the **local**
+one, and a probe with a plain local directory does not reach it. Measured on a bracketed
+path:
+
+```
+what PutFiles is given: C:\...\Temp\pnprobe [2026]\*
+  that string globs to: 0 item(s)          <- PowerShell's globber matches nothing
+files via -LiteralPath: 2
+```
+
+That is the trap that broke `Copy-Item` and got `Copy-PnDirectoryFile` written. It most
+likely does *not* bite here — PowerShell does not glob arguments to .NET methods, so `*`
+reaches WinSCP verbatim, and WinSCP treats only the final component as a mask (Windows
+wildcards are `*` and `?`, not `[`). Proving it costs nothing, so prove it.
 
 ```powershell
 & (Get-Module PnPipeline) {
     param($p)
-    $t   = New-PnTransfer -Config (Get-PnConfig -Path $p) -Kind WinScp
-    $tmp = Join-Path $env:TEMP 'pnprobe'
+    $t = New-PnTransfer -Config (Get-PnConfig -Path $p) -Kind WinScp
+
+    $tmp = Join-Path $env:TEMP 'pnprobe [2026]'
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    Set-Content -LiteralPath (Join-Path $tmp 'probe.txt') -Value 'pn-pipeline deploy probe'
+
+    $bytes = New-Object byte[] 4096
+    (New-Object Random).NextBytes($bytes)
+    [System.IO.File]::WriteAllBytes((Join-Path $tmp '01 track_pn.mp3'), $bytes)
+    Set-Content -LiteralPath (Join-Path $tmp 'cover.jpg') -Value 'ride-along sidecar'
+
+    "local: $(@(Get-ChildItem -LiteralPath $tmp -File).Count) file(s)"
+    Get-ChildItem -LiteralPath $tmp -File | ForEach-Object { "   $($_.Name)  $($_.Length)" }
     "push ok: $($t.PushAlbum($tmp, 'ZZ_PnProbe\Probe Album [2026]'))"
 } "$PWD\config.psd1"
 ```
 
-Expect `push ok: True`, and `/music_download/ZZ_PnProbe/Probe Album [2026]/probe.txt` on
-the server.
+Two files, one binary and one text, mirroring a real shipped album — mastered tracks plus
+the artwork and sidecars Collect makes ride along. The binary file also removes transfer-mode
+doubt: a text-only probe can fail size verification purely from line-ending translation and
+send you chasing a phantom.
 
-`push ok: False` with no exception means the upload ran but verification failed — the
-remote file count or a size did not match. `push ok:` never appearing at all means it threw,
-and the message names which of connect / create-directory / upload failed.
+Expect `local: 2 file(s)` then **`push ok: True`**, and on the server:
 
-**Delete the probe from the server** — the pipeline has no remove for `MusicDownloadPath`,
-so nothing will clean it up, and beets will eventually try to import it:
+```powershell
+ssh <user>@<downloadserver> "find '/music_download/ZZ_PnProbe' -type f -printf '%s\t%p\n'"
+```
+
+`01 track_pn.mp3` must be exactly **4096** bytes, and the nested
+`ZZ_PnProbe/Probe Album [2026]/` existing at all is the parent-creation fix working.
+
+### If `push ok: False`
+
+`PushAlbum` returns a bare `$false` for four different reasons and reports none of them.
+This opens the session directly and surfaces `$r.Failures`, which `PushAlbum` discards:
+
+```powershell
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    $t = New-PnTransfer -Config $c -Kind WinScp
+    $s = $t.OpenSession()
+    try {
+        $rel    = 'ZZ_PnProbe\Probe Album [2026]'
+        $remote = $t.ToRemote($c.MusicDownloadPath, $rel)
+        $tmp    = Join-Path $env:TEMP 'pnprobe [2026]'
+        "remote target: $remote"
+        foreach ($level in $t.RemoteAncestors($c.MusicDownloadPath, $rel)) {
+            $exists = $s.FileExists($level)
+            "ancestor: $level  exists=$exists"
+            if (-not $exists) { $s.CreateDirectory($level) | Out-Null; "   created" }
+        }
+        $r = $s.PutFiles((Join-Path $tmp '*'), "$remote/")
+        "IsSuccess: $($r.IsSuccess)"
+        foreach ($x in $r.Transfers) { "   uploaded: $($x.FileName)" }
+        foreach ($e in $r.Failures)  { "   FAILURE : $($e.Message)" }
+        "remote listing:"
+        $s.ListDirectory($remote).Files |
+            Where-Object { -not $_.IsDirectory } |
+            ForEach-Object { "   $($_.Name)  $($_.Length)" }
+    }
+    finally { $s.Dispose() }
+} "$PWD\config.psd1"
+```
+
+| What you see | Cause |
+| --- | --- |
+| Throws on `CreateDirectory` | The SSH user cannot create directories in `MusicDownloadPath` — the write half of step 6's permissions table |
+| `IsSuccess: False` with failures listed | Per-file upload errors: permissions, quota, or the server out of disk |
+| `IsSuccess: True` but `push ok: False` | Verification failed — remote count or a size did not match. **Zero files uploaded with `IsSuccess: True` is the bracket case**: the mask matched nothing |
+| Files present but sizes differ | Transfer-mode translation — compare the 4096-byte binary specifically |
+
+### Clean up, both ends
 
 ```powershell
 ssh <user>@<downloadserver> "rm -rf '/music_download/ZZ_PnProbe'"
+Remove-Item -LiteralPath (Join-Path $env:TEMP 'pnprobe [2026]') -Recurse -Force
 ```
 
-Do it now rather than after step 12, when a real batch is also landing in that directory.
+The remote half is **not optional**: the pipeline has no remove for `MusicDownloadPath`, so
+nothing will ever clean it up and beets will eventually try to import a 4KB file of random
+bytes named `01 track_pn.mp3`. Do it now, not after step 12 when real albums are also
+landing there.
 
 ## Step 10 — Prove ADD FOLDER against your real `PnInputDir`
 
