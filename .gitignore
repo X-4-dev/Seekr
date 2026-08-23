@@ -27,6 +27,7 @@ soularr/data/
 .env
 .env.local
 .seekr_session_secret
+tools/pn-pipeline/config.psd1
 
 # Test/IDE noise
 .pytest_cache/

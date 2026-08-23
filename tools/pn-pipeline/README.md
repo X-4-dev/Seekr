@@ -4,7 +4,8 @@ Pulls finished albums from the Download Server's `/completed`, masters them thro
 Platinum Notes 10 in batches of roughly 500 tracks, and ships them back to the same
 server's `/music_download`, where beets imports them separately.
 
-See `docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` for the design.
+See `docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` for the design,
+and `DEPLOY.md` for the step-by-step first deployment onto a new machine.
 
 ## Requirements
 
@@ -177,7 +178,7 @@ surprises and both are easy to undo by accident.
 powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-124 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
+140 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
 
 Two habits the suite depends on, worth keeping when adding tests:
 
