@@ -39,6 +39,27 @@ What remains unproven is only the Platinum Notes half:
 | **This machine's window geometry** | The START and ADD FOLDER click points are computed from the window edges and DPI. A missed click looks exactly like Platinum Notes failing. | Steps 10 and 12 |
 | **The real PN worker end to end** | The server run used the mock worker. Platinum Notes itself has only ever run on the dev box. | Steps 10 and 12 |
 
+### What still needs running
+
+Because the WinSCP seam is proven, three checks have been dropped or downgraded. They are
+marked in place; this is the summary.
+
+| Step | | Cost |
+| --- | --- | --- |
+| 1–6 | Code, PowerShell/Pester, Platinum Notes, its settings, directories, WinSCP + config | your machine only |
+| 7(a) (b) (c) | `status`, PN-settings preflight, ntfy | seconds each |
+| 7(d) `scan-hostkey` | **Skip** with a `DownloadSession` config | — |
+| 8 census | Replaced by one `ssh` command; the full walk is now optional | seconds |
+| 8b | **Keep** — the only exercise of *your* server with the current code | ~3 min |
+| 9 | **Keep** — your SSH user's write and mkdir rights on `/music_download` | ~30 s |
+| 10 | **Keep — the one to take care over.** Nothing about your desktop is proven | ~10 min |
+| 11 rehearsal | **Skip** — superseded by the real-server run | — |
+| 12–16 | First batch, verification, throttle, session | the point of all this |
+
+The code is proven; **your environment is not**. Connectivity, credentials, permissions and
+window geometry are exactly what steps 7 to 10 exist to establish, and none of them transfer
+from anyone else's machine.
+
 > **The one irreversible thing.** Pull deletes each album from `/completed` as soon as the
 > copy verifies, and that delete is what stops Assemble re-discovering it. There is no
 > undo and no server-side copy. You have chosen to run straight at the real `/completed`,
@@ -408,7 +429,10 @@ you are not watching for.
 A notification should arrive on your phone. A failure only warns — it never takes the
 pipeline down — so a silent topic stays silent forever if you skip this.
 
-**(d) Pin the server's host key.**
+**(d) Pin the server's host key.** — **SKIP if your config sets `DownloadSession`.** A saved
+session carries its own trusted host key, `SshHostKeyFingerprint` is ignored, and this
+command has nothing to pin; from 2.1.3 it refuses and says so. Read the callout at the end
+of this step anyway — it has two consequences that matter at step 15.
 
 ```powershell
 .\pn-pipeline.ps1 scan-hostkey
@@ -435,10 +459,34 @@ design.
 >   fingerprint, so the connection cannot be reviewed or reproduced from the config alone.
 >   That is why `config.example.psd1` documents the explicit form instead.
 
-## Step 8 — Prove the WinSCP seam, read direction
+## Step 8 — Census `/completed`
 
-This is the first of the two unexercised things. It only lists — nothing is pulled and
-nothing is deleted.
+**The full SFTP walk below is now OPTIONAL.** The transfer methods it exercises were proven
+against a real server on 2026-08-23, and step 8b reaches the same server far more cheaply.
+What is *not* covered elsewhere is the census — how much is queued, and whether anything is
+stranded — and that does not need twenty minutes of SFTP.
+
+### The cheap census (do this one)
+
+```powershell
+ssh <user>@<downloadserver> "cd /mnt/data/soularr_downloads/completed; find . -maxdepth 1 -type f | wc -l; find . -type f | wc -l; find . -type d | wc -l; find . -type l | wc -l"
+```
+
+Four numbers, in order:
+
+| Number | Meaning | Wanted |
+| --- | --- | --- |
+| 1st | audio **loose at the root** | **`0`** — the traversal excludes the root itself, so files sitting directly in `/completed` are invisible to the pipeline: never assembled, never processed, never complained about |
+| 2nd | total files | Sanity-check against what you gathered; divide by ~500 tracks for the batch count |
+| 3rd | directories | Times your round-trip time is what a full walk would cost |
+| 4th | symlinks | **`0`** — the walk keeps no visited-set, so a symlink pointing up its own tree never finishes |
+
+That answers everything step 8 was for, in seconds. Run the full walk below only if you want
+the per-album breakdown, or `$PnAlbums` for ad-hoc inspection.
+
+### The full walk (optional)
+
+It only lists — nothing is pulled and nothing is deleted.
 
 This walk takes **15–20 minutes** on a real `/completed` (see the timings below), so it
 reports progress as it descends rather than sitting silent. It is `ListAlbums`' own loop
@@ -591,15 +639,10 @@ but they do add work, they contend for server I/O, and a listing taken mid-copy 
 wrong track counts and sizes into step 8b, and wrong `LastWriteTime` into the quiet-period
 logic. Finish copying first.
 
-Get the real numbers from the server before re-running:
-
-```powershell
-ssh <user>@<downloadserver> "find /completed -type d | wc -l; find /completed -type l | wc -l; find /completed -type f | wc -l"
-```
-
-The first number times your round-trip time is the expected runtime. **The second should be
-`0`** — the walk keeps no visited-set and no depth limit, so a symlink pointing back up its
-own tree is the one thing that would genuinely never finish.
+The census at the top of this step gives you the directory and symlink counts. Directories ×
+round-trip time is the expected runtime, and **symlinks must be `0`** — the walk keeps no
+visited-set and no depth limit, so a symlink pointing back up its own tree is the one thing
+that would genuinely never finish.
 
 ### Step 8b — Preview the batch Assemble would build
 
@@ -860,7 +903,23 @@ Watch the screen while it runs. What you are checking:
 Clean up both `ProbeArtist` trees from `PnInputDir` **and** `PnOutputDir` before moving on.
 Anything left in `PnOutputDir` gets quarantined as orphaned output by the next Stage.
 
-## Step 11 — One end-to-end rehearsal on the mock seams
+## Step 11 — One end-to-end rehearsal on the mock seams — **SKIP**
+
+**Superseded on 2026-08-23.** This rehearses the phase machine over the *Local* transfer
+seam with fake local folders. The same machine has since been run over the **real WinSCP
+seam against a real SFTP server**, twice, with a multi-album artist, a bracketed album name,
+a flat album and a ride-along `cover.jpg` — which proves strictly more than this does.
+
+Doing it now costs you two config edits, a fake tree, and a batch directory to clean up
+afterwards, in exchange for weaker evidence. It also leaves exactly the leftovers the survey
+in step 2 warns about: a stale manifest here is resumed against the *real* server and every
+pull in it fails.
+
+Run it only if you have changed `config.psd1` in a way you want checked end to end without
+touching the real server. Otherwise go straight to step 12.
+
+<details>
+<summary>The rehearsal, if you want it anyway</summary>
 
 Everything above tested one seam at a time. This runs the whole phase machine — Assemble
 through Housekeep — with no server and no Platinum Notes, which is the cheapest way to
@@ -909,6 +968,8 @@ with their structure intact, `PnInputDir` and `PnOutputDir` empty, `Root\failed`
 `config.psd1`, empty `PnInputDir` and `PnOutputDir` of anything the rehearsal left, and
 `.\pn-pipeline.ps1 disable` so nothing runs while you edit the config for step 12. The
 retired manifests under `Root\batches` can stay — Assemble ignores anything marked `done`.
+
+</details>
 
 ## Step 12 — The first real batch: one artist only
 
