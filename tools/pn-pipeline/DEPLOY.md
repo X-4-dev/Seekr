@@ -351,6 +351,36 @@ If this throws, fix it here. Every failure mode at this point is free.
 > never processed, and never complained about. Compare the `tracks:` figure against what
 > you believe you gathered.
 
+### It lists everything, not just the batch
+
+Expected, and unavoidable. `ListAlbums` is the **inventory**, not the batch:
+
+```
+$albums = @($Transfer.ListAlbums())     # the whole of CompletedPath
+   |  filter out albums whose pull attempts are exhausted
+$units  = Group-PnPackingUnit           # albums -> artist units
+$sel    = Select-PnBatchUnit            # take units until the target is hit
+```
+
+Every one of those decisions is **client-side, after the listing**. There is no server-side
+filter and no way to ask for "the oldest 500 tracks": selection is oldest-first
+(`ListAlbums` ends with `Sort-Object LastWriteTime`), and which albums are oldest is not
+knowable without seeing them all. So an `albums=` counter climbing past what a batch would
+ever take is the walk doing its job. Step 8b is what shows you the batch.
+
+**Two consequences worth knowing before they surprise you:**
+
+1. **The walk runs on every Assemble, not once.** Each new batch pays the full listing again
+   before it starts. Against hours of Platinum Notes time per 500-track batch that is
+   acceptable, but it is not free, and it explains sustained SSH activity between batches.
+2. **An idle Assemble re-walks the whole tree every `PollIntervalSeconds`.** When Assemble
+   returns idle — queue empty, or the quiet period not yet elapsed — the watcher sleeps 300
+   seconds and lists everything again. If a full walk takes longer than the poll interval,
+   that is effectively continuous listing. You will meet this on the last batch, when the
+   remainder drops under `BatchTargetTracks` and the quiet-period check starts applying
+   while files are still arriving. Nothing is harmed; a watcher that appears to do nothing
+   but talk to the server for a long stretch is doing this.
+
 ### If it looks hung
 
 It probably is not. `ListAlbums` prints **nothing until the entire walk has finished** —
@@ -363,10 +393,13 @@ tree of several thousand tracks it will be silent for a while.
 directories under CompletedPath  ×  round-trip time
 ```
 
-For an `Artist\Album` layout that is `1 + artists + albums` listings. Say 300 artists and
-600 albums: ~900 round trips, so **45 seconds to several minutes** depending on latency,
-plus the server's own listing time. A single directory holding very many entries is slow on
-its own.
+For an `Artist\Album` layout that is `1 + artists + albums` listings.
+
+**Measured on this deployment (2026-08-23): ~0.83 s per directory**, over roughly 1,100
+directories — so about **15–20 minutes** for a full walk. That time is round-trip latency,
+not tree size; on a fast local link the same walk is an order of magnitude quicker. Take the
+rate from the progress output itself: divide the change in `dirs=` by the change in the
+elapsed seconds, then multiply by `queued=` for a floor on the remaining time.
 
 **It is already past connecting.** `SshTimeoutSeconds` becomes WinSCP's response timeout and
 WinSCP's own process timeout is about a minute, so a bad host key, a refused key or an
@@ -471,6 +504,13 @@ than one album — a discography of six albums in `/completed` is one unit and t
 thing goes in the first batch. `albums in it:` is the number that tells you the real blast
 radius of step 12, and `disk headroom ok:` tells you whether Assemble would accept it
 (it needs `2 x bytes + DiskMarginGB` free on **`Root`'s** drive).
+
+> **A singles-heavy `/completed` makes this sharper.** Measured on this deployment,
+> 489 albums held 1,695 tracks — **3.5 tracks per album**, because Soularr delivers a lot of
+> one-track singles, each in its own folder. An artist with forty singles is forty albums and
+> forty tracks in a single unsplittable unit. Do not assume `BatchTargetTracks = 1` means a
+> small first batch; read `albums in it:` and believe it. At that ratio a full 500-track
+> batch is roughly 140 albums.
 
 If the headroom answer is `False`, fix it now — at step 12 the same condition produces
 "Disk headroom refuses even one unit" and an ntfy alert instead of a batch.
