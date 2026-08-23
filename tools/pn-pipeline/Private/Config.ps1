@@ -26,7 +26,6 @@ function Get-PnConfig {
         PollIntervalSeconds  = 300
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
-        QuietPeriodMinutes   = 20
         MaxTransientAttempts = 5
         DiskMarginGB         = 2
         StallTimeoutSeconds  = 180

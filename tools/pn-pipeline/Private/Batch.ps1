@@ -39,18 +39,72 @@ function Select-PnBatchUnit {
     return @($chosen)
 }
 
-function Test-PnQuietPeriodElapsed {
+function Get-PnBoundedBatchUnit {
+    <#
+        Builds a batch by enumerating top-level entries one at a time and stopping as
+        soon as the next one will not fit -- rather than listing the whole of
+        CompletedPath and then selecting from it.
+
+        The full listing exists only to support oldest-first ordering, which costs one
+        SFTP round trip per directory across the entire backlog: measured at ~0.83s per
+        directory over ~1,100 directories, that is ~16 minutes before EVERY batch, and it
+        grows with the backlog rather than with the batch. Enumeration order is whatever
+        the server returns; nothing starves, because Pull deletes what it takes and the
+        head of the list is therefore always consumed.
+
+        The one invariant that constrains stopping early: a packing unit is a top-level
+        entry (Get-PnUnitName takes $parts[0]) and is never split, so a unit must be
+        enumerated in full before it can be accepted. Descending one top-level entry at
+        a time satisfies that by construction.
+
+        Selection semantics match Select-PnBatchUnit exactly: always take at least one
+        unit even if it alone is oversized, and STOP at the first unit that does not fit
+        rather than skipping it for a smaller one.
+    #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Units,
-        [Parameter(Mandatory)][int]$QuietPeriodMinutes,
-        [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Transfer
     )
 
-    if ($Units.Count -eq 0) { return $false }
+    $targetTracks = [int]$Config.BatchTargetTracks
+    $maxBytes     = [long]$Config.BatchMaxGB * 1GB
 
-    $newest = ($Units | Sort-Object OldestWrite -Descending | Select-Object -First 1).OldestWrite
-    return (($Now - $newest).TotalMinutes -ge $QuietPeriodMinutes)
+    $chosen = New-Object System.Collections.ArrayList
+    $tracks = 0
+    $bytes  = [long]0
+
+    foreach ($name in @($Transfer.ListUnitNames())) {
+        $albums = @($Transfer.ListUnitAlbums($name))
+
+        # The attempt filter has to run HERE, not over a finished listing: a unit
+        # quarantined by record would otherwise sit at the head of the enumeration and
+        # consume batch slots on every cycle.
+        $albums = @($albums | Where-Object {
+            -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+        })
+        if ($albums.Count -eq 0) { continue }
+
+        # Reuse the real aggregation so OldestWrite and the sums cannot drift from
+        # what the full-listing path produces. All albums share one top-level entry,
+        # so this is always exactly one unit.
+        $unit = @(Group-PnPackingUnit -Albums $albums)[0]
+
+        if ($chosen.Count -eq 0) {
+            [void]$chosen.Add($unit)
+            $tracks = [int]$unit.TrackCount
+            $bytes  = [long]$unit.Bytes
+            continue
+        }
+        if (($tracks + [int]$unit.TrackCount) -gt $targetTracks) { break }
+        if (($bytes  + [long]$unit.Bytes)     -gt $maxBytes)     { break }
+
+        [void]$chosen.Add($unit)
+        $tracks += [int]$unit.TrackCount
+        $bytes  += [long]$unit.Bytes
+    }
+
+    return @($chosen)
 }
 
 function New-PnManifest {

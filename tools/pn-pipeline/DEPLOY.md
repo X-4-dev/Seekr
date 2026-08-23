@@ -12,9 +12,14 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **140
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **145
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
+
+Assemble has since been changed to bounded enumeration — it descends one artist at a time
+and stops when the batch is full, instead of walking the whole of `/completed` first — and
+the quiet period was removed with it. That is covered by tests but has **not** run against a
+real server, so add it to the list below.
 
 Three things have **never run**, and all three are on this deployment's path:
 
@@ -23,6 +28,7 @@ Three things have **never run**, and all three are on this deployment's path:
 | **The WinSCP transfer** | `New-PnWinScpTransfer` has never touched a real server. Pull deletes the album from `/completed` the moment it verifies. | Steps 8 and 9 |
 | **ADD FOLDER on a non-C: path** | `BFFM_SETSELECTION` is verified for a deep temp path, but only on C:. `D:\2process` is expected to work, not known to. | Step 10 |
 | **This machine's window geometry** | The START and ADD FOLDER click points are computed from the window edges and DPI. A missed click looks exactly like Platinum Notes failing. | Steps 10 and 12 |
+| **Bounded assemble over SFTP** | `ListUnitNames` / `ListUnitAlbums` on the WinSCP seam are tested only against the Local seam and a spy. | Steps 8b and 12 |
 
 > **The one irreversible thing.** Pull deletes each album from `/completed` as soon as the
 > copy verifies, and that delete is what stops Assemble re-discovering it. There is no
@@ -119,7 +125,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 140, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 145, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ## Step 3 — Install and open Platinum Notes 10
@@ -423,18 +429,18 @@ filter and no way to ask for "the oldest 500 tracks": selection is oldest-first
 knowable without seeing them all. So an `albums=` counter climbing past what a batch would
 ever take is the walk doing its job. Step 8b is what shows you the batch.
 
-**Two consequences worth knowing before they surprise you:**
-
-1. **The walk runs on every Assemble, not once.** Each new batch pays the full listing again
-   before it starts. Against hours of Platinum Notes time per 500-track batch that is
-   acceptable, but it is not free, and it explains sustained SSH activity between batches.
-2. **An idle Assemble re-walks the whole tree every `PollIntervalSeconds`.** When Assemble
-   returns idle — queue empty, or the quiet period not yet elapsed — the watcher sleeps 300
-   seconds and lists everything again. If a full walk takes longer than the poll interval,
-   that is effectively continuous listing. You will meet this on the last batch, when the
-   remainder drops under `BatchTargetTracks` and the quiet-period check starts applying
-   while files are still arriving. Nothing is harmed; a watcher that appears to do nothing
-   but talk to the server for a long stretch is doing this.
+> **Assemble itself no longer does this.** The full walk above is the *diagnostic*. Since
+> the bounded-assemble change, `Invoke-PnAssemblePhase` calls `Get-PnBoundedBatchUnit`,
+> which lists the top-level entries once and then descends one artist at a time, stopping
+> as soon as the next unit will not fit. It enumerates roughly one unit more than it takes,
+> not the whole backlog — so **before every batch it costs ~3 minutes, not ~16**, and that
+> cost stops growing with your backlog. `ListAlbums` remains for exactly this diagnostic and
+> is no longer on the production path.
+>
+> The invariant that makes early exit safe: a packing unit is a top-level entry and is never
+> split, so a unit is enumerated in full before it is accepted. Ordering becomes whatever
+> the server returns rather than oldest-first; nothing starves, because Pull deletes what it
+> takes and the head of the list is always consumed.
 
 ### How long it takes, and when to abort
 
@@ -527,12 +533,15 @@ radius of step 12, and `disk headroom ok:` tells you whether Assemble would acce
 If the headroom answer is `False`, fix it now — at step 12 the same condition produces
 "Disk headroom refuses even one unit" and an ntfy alert instead of a batch.
 
-The `OldestWrite` column is what the quiet period is measured against. It only matters
-once the real target is restored at step 15: when the selection comes in **under**
-`BatchTargetTracks`, Assemble waits until the newest unit in the queue — including units
-the batch would not even take — has been quiet for `QuietPeriodMinutes`. At
-`BatchTargetTracks = 1` the check is skipped entirely, which is why step 12 starts
-immediately.
+`OldestWrite` is shown for information only — there is **no quiet period**. It was removed
+with the bounded-assemble change: it existed to avoid taking an album that was still
+arriving, and beets only moves an album into `/completed` once it is complete, so a recent
+timestamp carries no such meaning. Waiting on it only stalled the pipeline whenever the
+queue fell below `BatchTargetTracks`.
+
+This preview still selects oldest-first, because it sorts the inventory it was given.
+Assemble no longer does — it takes units in server-enumeration order. So treat
+`albums in it:` as *how big a first batch is*, not as a prediction of *which* artist.
 
 ## Step 9 — Prove the WinSCP seam, write direction
 
@@ -557,39 +566,53 @@ likely does *not* bite here — PowerShell does not glob arguments to .NET metho
 reaches WinSCP verbatim, and WinSCP treats only the final component as a mask (Windows
 wildcards are `*` and `?`, not `[`). Proving it costs nothing, so prove it.
 
+It pushes **two albums under the same artist**, which is the case that matters in steady
+state: an artist's albums do not all travel in one batch, so `Artist1/Album2` routinely
+ships into a `/music_download/Artist1` that already exists from an earlier batch.
+
 ```powershell
 & (Get-Module PnPipeline) {
     param($p)
     $t = New-PnTransfer -Config (Get-PnConfig -Path $p) -Kind WinScp
 
-    $tmp = Join-Path $env:TEMP 'pnprobe [2026]'
-    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    foreach ($album in @('Album One [2026]', 'Album Two [2026]')) {
+        $tmp = Join-Path $env:TEMP "pnprobe $album"
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
-    $bytes = New-Object byte[] 4096
-    (New-Object Random).NextBytes($bytes)
-    [System.IO.File]::WriteAllBytes((Join-Path $tmp '01 track_pn.mp3'), $bytes)
-    Set-Content -LiteralPath (Join-Path $tmp 'cover.jpg') -Value 'ride-along sidecar'
+        $bytes = New-Object byte[] 4096
+        (New-Object Random).NextBytes($bytes)
+        [System.IO.File]::WriteAllBytes((Join-Path $tmp '01 track_pn.mp3'), $bytes)
+        Set-Content -LiteralPath (Join-Path $tmp 'cover.jpg') -Value 'ride-along sidecar'
 
-    "local: $(@(Get-ChildItem -LiteralPath $tmp -File).Count) file(s)"
-    Get-ChildItem -LiteralPath $tmp -File | ForEach-Object { "   $($_.Name)  $($_.Length)" }
-    "push ok: $($t.PushAlbum($tmp, 'ZZ_PnProbe\Probe Album [2026]'))"
+        "push '$album': $($t.PushAlbum($tmp, "ZZ_PnProbe\$album"))"
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
 } "$PWD\config.psd1"
 ```
 
-Two files, one binary and one text, mirroring a real shipped album — mastered tracks plus
-the artwork and sidecars Collect makes ride along. The binary file also removes transfer-mode
-doubt: a text-only probe can fail size verification purely from line-ending translation and
-send you chasing a phantom.
+Two files per album, one binary and one text, mirroring a real shipped album — mastered
+tracks plus the artwork and sidecars Collect makes ride along. The binary file also removes
+transfer-mode doubt: a text-only probe can fail size verification purely from line-ending
+translation and send you chasing a phantom.
 
-Expect `local: 2 file(s)` then **`push ok: True`**, and on the server:
+Both must report **`True`**. The **second** push is the one that proves the steady-state
+case: `RemoteAncestors` yields `/music_download/ZZ_PnProbe` and then the album directory,
+and each level is guarded by `if (-not $s.FileExists($level))` — so the artist directory is
+reused rather than re-created or clobbered. Verification then lists the *album* directory
+and filters out subdirectories, so a sibling album cannot inflate the count.
 
 ```powershell
-ssh <user>@<downloadserver> "find '/music_download/ZZ_PnProbe' -type f -printf '%s\t%p\n'"
+ssh <user>@<downloadserver> "find '/music_download/ZZ_PnProbe' | sort"
 ```
 
-`01 track_pn.mp3` must be exactly **4096** bytes, and the nested
-`ZZ_PnProbe/Probe Album [2026]/` existing at all is the parent-creation fix working.
+Expect one artist directory holding **both** album directories, four files in total, and
+each `01 track_pn.mp3` exactly **4096** bytes.
+
+> The only way an album directory is not clean is shipping the *same* `Artist\Album` path
+> twice — a re-delivery, or a repeat after a failed remote delete. `PutFiles` overwrites by
+> filename; if the stale copy had a different track count, verification fails and Ship gives
+> up after 5 attempts with an alert. Splitting an artist across batches cannot cause this.
 
 ### If `push ok: False`
 
@@ -636,8 +659,9 @@ This opens the session directly and surfaces `$r.Failures`, which `PushAlbum` di
 
 ```powershell
 ssh <user>@<downloadserver> "rm -rf '/music_download/ZZ_PnProbe'"
-Remove-Item -LiteralPath (Join-Path $env:TEMP 'pnprobe [2026]') -Recurse -Force
 ```
+
+The local probe directories are removed by the loop itself.
 
 The remote half is **not optional**: the pipeline has no remove for `MusicDownloadPath`, so
 nothing will ever clean it up and beets will eventually try to import a 4KB file of random
@@ -785,11 +809,12 @@ Start-PnPipeline -ConfigPath "$PWD\config.psd1" -MaxTicks 1 -Verbose
 `-MaxTicks 1` runs Assemble plus one full batch cycle and then stops, so a problem cannot
 roll straight on into a second batch. Real transfer, real Platinum Notes, real deletes.
 
-The quiet period is **not** consulted here. Assemble only checks it when the selected batch
-comes in *under* `BatchTargetTracks`, and with the target at 1 any artist meets it
-immediately. Once you restore the real target at step 15, the check applies again whenever a
-selection lands under 500 tracks — and it then waits on the newest unit anywhere in the
-queue, including units the batch would not take.
+Assemble stops as soon as one unit is taken and the next will not fit, so with the target
+at 1 it enumerates two artists and takes the first — the whole of it, however many albums
+that is. **Which** artist is whichever the server lists first, not the oldest; if you want
+to know before you commit, run step 8b, which prints the units it enumerated.
+
+There is no quiet period to wait for and nothing to make it hesitate: it starts immediately.
 
 **If it stops partway,** the manifest at `Root\batches\<id>\manifest.json` records the last
 completed phase, and re-running resumes from there rather than starting over. That is the

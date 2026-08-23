@@ -25,7 +25,6 @@ Describe 'Invoke-PnBatchCycle' {
             LocalMusicDownloadRoot = $script:musicDl
             BatchTargetTracks      = 500
             BatchMaxGB             = 60
-            QuietPeriodMinutes     = 0
             MaxTransientAttempts   = 2
             DiskMarginGB           = 0
             StallTimeoutSeconds    = 5

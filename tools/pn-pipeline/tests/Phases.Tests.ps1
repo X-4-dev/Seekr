@@ -26,7 +26,6 @@ Describe 'Pipeline phases' {
             LocalMusicDownloadRoot = $script:musicDl
             BatchTargetTracks      = 500
             BatchMaxGB             = 60
-            QuietPeriodMinutes     = 20
             MaxTransientAttempts   = 3
             DiskMarginGB           = 0
             StallTimeoutSeconds    = 5
@@ -48,7 +47,6 @@ Describe 'Pipeline phases' {
         }
         'art' | Set-Content (Join-Path $script:completed 'Artist\One\cover.jpg') -NoNewline
 
-        # An old timestamp so the quiet period counts as elapsed.
         Get-ChildItem -LiteralPath $script:completed -Recurse | ForEach-Object {
             $_.LastWriteTime = (Get-Date).AddHours(-3)
         }
@@ -65,7 +63,10 @@ Describe 'Pipeline phases' {
         $r.Manifest.Phase | Should -Be 'assembled'
     }
 
-    It 'waits instead of assembling while the quiet period is still running' {
+    It 'assembles immediately even when every album was written a moment ago' {
+        # There is no quiet period any more: beets only moves an album into /completed
+        # once it is finished, so a fresh timestamp carries no information about whether
+        # the album is still arriving.
         Get-ChildItem -LiteralPath $script:completed -Recurse | ForEach-Object {
             $_.LastWriteTime = (Get-Date)
         }
@@ -74,7 +75,8 @@ Describe 'Pipeline phases' {
             $t = New-PnTransfer -Config $c -Kind 'Local'
             Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
         }
-        $r.Outcome | Should -Be 'idle'
+        $r.Success | Should -BeTrue
+        $r.Outcome | Should -Be 'ok'
     }
 
     It 'pulls the batch and deletes each album from completed' {

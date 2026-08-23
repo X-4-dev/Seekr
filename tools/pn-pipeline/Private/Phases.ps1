@@ -21,30 +21,24 @@ function Invoke-PnAssemblePhase {
         [Parameter(Mandatory)][datetime]$Now
     )
 
-    try { $albums = @($Transfer.ListAlbums()) }
+    # Bounded: enumerate top-level entries only until the batch is full, rather than
+    # walking the whole of CompletedPath and selecting from the result. The full listing
+    # cost one round trip per directory across the entire backlog -- ~16 minutes before
+    # every batch on the deployment this was measured on -- and bought nothing but
+    # oldest-first ordering, which is not required.
+    #
+    # There is no quiet period. It existed to avoid taking an album that was still
+    # arriving; albums are moved into CompletedPath by beets only once complete, so a
+    # recent timestamp carries no such meaning, and waiting on it merely stalled the
+    # pipeline whenever the queue fell below BatchTargetTracks.
+    try { $selected = @(Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer) }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
 
-    # An album that exhausted its pull retries is quarantined by record: skip it here
-    # until `retry` clears its counter.
-    $albums = @($albums | Where-Object {
-        -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
-    })
-    if ($albums.Count -eq 0) {
+    if ($selected.Count -eq 0) {
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
     }
 
-    $units = @(Group-PnPackingUnit -Albums $albums)
-    $selected = @(Select-PnBatchUnit -Units $units `
-                    -TargetTracks ([int]$Config.BatchTargetTracks) `
-                    -MaxBytes ([long]$Config.BatchMaxGB * 1GB))
-
     $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
-    if ($tracks -lt [int]$Config.BatchTargetTracks) {
-        # Short of the target: only close the batch once the burst has finished.
-        if (-not (Test-PnQuietPeriodElapsed -Units $units -QuietPeriodMinutes ([int]$Config.QuietPeriodMinutes) -Now $Now)) {
-            return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message "waiting for quiet period; $tracks track(s) queued")
-        }
-    }
 
     # Trim to what the disk can actually hold, dropping whole units from the tail.
     while ($selected.Count -gt 1) {

@@ -136,6 +136,37 @@ function New-PnLocalTransfer {
         return @($out)
     }
 
+    $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
+        $root = $this.Config.LocalCompletedRoot
+        if (-not (Test-Path -LiteralPath $root)) { return @() }
+        return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                 ForEach-Object { $_.Name })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListUnitAlbums -Value {
+        param([string]$Name)
+        $root  = $this.Config.LocalCompletedRoot
+        $entry = [System.IO.Path]::Combine($root, $Name)
+        $out   = New-Object System.Collections.ArrayList
+
+        # Get-PnAlbumDirectory never returns its own root, so a flat album -- audio
+        # sitting directly in the top-level entry -- would otherwise vanish.
+        $dirs = New-Object System.Collections.ArrayList
+        if (@((Get-PnAlbumContent -Path $entry).AudioFiles).Count -gt 0) { [void]$dirs.Add($entry) }
+        foreach ($d in (Get-PnAlbumDirectory -Root $entry)) { [void]$dirs.Add($d) }
+
+        foreach ($dir in $dirs) {
+            $content = Get-PnAlbumContent -Path $dir
+            [void]$out.Add([PSCustomObject]@{
+                RelPath       = (Get-PnAlbumKey -Root $root -Path $dir)
+                TrackCount    = @($content.AudioFiles).Count
+                Bytes         = [long]$content.TotalBytes
+                LastWriteTime = (Get-Item -LiteralPath $dir).LastWriteTime
+            })
+        }
+        return @($out)
+    }
+
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
         param([string]$RelPath, [string]$LocalDir)
         $src = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
@@ -230,6 +261,60 @@ function New-PnWinScpTransfer {
                 }
             }
             return @($out | Sort-Object LastWriteTime)
+        }
+        finally { $s.Dispose() }
+    }
+
+    # --- bounded enumeration -------------------------------------------------
+    # One round trip for the top-level listing, then one subtree at a time, so
+    # Assemble's cost scales with the batch instead of with the backlog.
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
+        $s = $this.OpenSession()
+        try {
+            return @($s.ListDirectory($this.Config.CompletedPath).Files |
+                     Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' } |
+                     ForEach-Object { $_.Name })
+        }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListUnitAlbums -Value {
+        param([string]$Name)
+        $s = $this.OpenSession()
+        try {
+            $root  = $this.Config.CompletedPath
+            $entry = ($root.TrimEnd('/')) + '/' + $Name
+            $exts  = Get-PnAudioExtension
+            $out   = New-Object System.Collections.ArrayList
+            $stack = New-Object System.Collections.Stack
+            $stack.Push($entry)
+            while ($stack.Count -gt 0) {
+                $dir     = $stack.Pop()
+                $listing = $s.ListDirectory($dir)
+                $tracks  = 0
+                $bytes   = [long]0
+                $newest  = [datetime]::MinValue
+                foreach ($f in $listing.Files) {
+                    if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
+                    if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                    $bytes += [long]$f.Length
+                    if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
+                    if ($exts -contains ([IO.Path]::GetExtension($f.Name).ToLower())) { $tracks++ }
+                }
+                # Unlike ListAlbums there is no "-and $dir -ne $root" guard here: the
+                # walk starts at the ENTRY, and an entry that directly holds audio is
+                # a flat album that must not be dropped.
+                if ($tracks -gt 0) {
+                    [void]$out.Add([PSCustomObject]@{
+                        RelPath       = ($dir.Substring($root.Length).Trim('/') -replace '/', '\')
+                        TrackCount    = $tracks
+                        Bytes         = $bytes
+                        LastWriteTime = $newest
+                    })
+                }
+            }
+            return @($out)
         }
         finally { $s.Dispose() }
     }

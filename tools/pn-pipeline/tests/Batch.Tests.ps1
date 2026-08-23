@@ -55,35 +55,6 @@ Describe 'Select-PnBatchUnit' {
     }
 }
 
-Describe 'Test-PnQuietPeriodElapsed' {
-    It 'is false while a unit is still arriving' {
-        $r = InModuleScope PnPipeline {
-            Test-PnQuietPeriodElapsed -QuietPeriodMinutes 20 `
-                -Now ([datetime]'2026-01-01T12:00:00') `
-                -Units @([PSCustomObject]@{ Name='A'; OldestWrite=[datetime]'2026-01-01T11:55:00' })
-        }
-        $r | Should -BeFalse
-    }
-
-    It 'is true once the newest unit is older than the quiet period' {
-        $r = InModuleScope PnPipeline {
-            Test-PnQuietPeriodElapsed -QuietPeriodMinutes 20 `
-                -Now ([datetime]'2026-01-01T12:00:00') `
-                -Units @(
-                    [PSCustomObject]@{ Name='A'; OldestWrite=[datetime]'2026-01-01T10:00:00' },
-                    [PSCustomObject]@{ Name='B'; OldestWrite=[datetime]'2026-01-01T11:30:00' }
-                )
-        }
-        $r | Should -BeTrue
-    }
-
-    It 'is false when there are no units at all' {
-        $r = InModuleScope PnPipeline {
-            Test-PnQuietPeriodElapsed -Units @() -QuietPeriodMinutes 20 -Now ([datetime]'2026-01-01T12:00:00')
-        }
-        $r | Should -BeFalse
-    }
-}
 
 Describe 'Manifest round-trip' {
     BeforeEach {

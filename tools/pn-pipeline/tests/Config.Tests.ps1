@@ -28,7 +28,6 @@ Describe 'Get-PnConfig' {
         $c.PollIntervalSeconds   | Should -Be 300
         $c.BatchTargetTracks     | Should -Be 500
         $c.BatchMaxGB            | Should -Be 60
-        $c.QuietPeriodMinutes    | Should -Be 20
         $c.MaxTransientAttempts  | Should -Be 5
         $c.DiskMarginGB          | Should -Be 2
         $c.StallTimeoutSeconds   | Should -Be 180
