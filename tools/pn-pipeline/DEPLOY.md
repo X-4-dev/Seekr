@@ -12,13 +12,24 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **156
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **159
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
 Assemble has since been changed to bounded enumeration — it descends one artist at a time
 and stops when the batch is full, instead of walking the whole of `/completed` first — and
 the quiet period was removed with it.
+
+**Pull and Ship transfer in parallel** since 2.4.0 — `TransferWorkers` SFTP sessions at a
+time, default 8. WinSCP's .NET assembly has no parallel-transfer option and a `Session` is
+not thread-safe, so concurrency means several Sessions. Measured on the deployment link:
+200MB took **40.0s through one session (5.0 MB/s) and 8.5s through eight (23.4 MB/s)** — a
+single stream simply does not fill that pipe. `Measure-PnTransfer.ps1` is the probe; on a
+link that a single stream already saturates it buys nothing, so measure before tuning.
+
+Only the byte movement is concurrent. Attempt counters, quarantine, the remote delete,
+manifest status and the log all stay sequential — they append to shared files and rewrite
+`manifest.json`, which concurrent writers would corrupt.
 
 **The WinSCP transfer is no longer unproven.** On 2026-08-23 the whole phase machine ran
 against a real SFTP server (an isolated fixture on `store5`) with the mock worker: Assemble,
@@ -156,7 +167,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 156, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 159, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -181,7 +192,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.3.0
+(Get-Module PnPipeline).Version   # expect 2.4.0
 ```
 
 Three things that bite:

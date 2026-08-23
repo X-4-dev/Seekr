@@ -54,6 +54,7 @@
     BatchTargetTracks    = 500
     BatchMaxGB           = 60
     MaxTransientAttempts = 5
+    TransferWorkers      = 8      # parallel SFTP sessions for Pull and Ship
     NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
     StallTimeoutSeconds  = 180

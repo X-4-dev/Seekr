@@ -70,7 +70,11 @@ function Invoke-PnPullPhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
-    # Anything in PnInputDir that this batch does not claim is left over from a dead run.
+    # Work out what actually needs transferring, THEN move it all at once. The transfer
+    # runs concurrently on the WinSCP seam; everything below -- counters, quarantine, the
+    # delete, the log -- stays on this thread, because those append to shared files and
+    # rewrite manifest.json.
+    $wanted = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
 
@@ -85,12 +89,32 @@ function Invoke-PnPullPhase {
                 continue
             }
         }
+        [void]$wanted.Add([PSCustomObject]@{ RelPath = $a.RelPath; LocalDir = $localDir })
+    }
 
-        $ok = $false
-        try { $ok = $Transfer.PullAlbum($a.RelPath, $localDir) }
-        catch { $ok = $false }
+    $pulled = @{}
+    if ($wanted.Count -gt 0) {
+        $started = Get-Date
+        try { $results = @($Transfer.PullAlbums(@($wanted))) }
+        catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($_.Exception.Message)") }
+        foreach ($r in $results) { $pulled[$r.RelPath] = [bool]$r.Success }
 
-        if (-not $ok) {
+        # Only what this phase actually moved: PnInputDir may also hold albums that were
+        # reconciled from a previous attempt, and counting those would flatter the rate.
+        $bytes = [long]((@($wanted) | ForEach-Object {
+                     Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
+                     Measure-Object -Property Length -Sum).Sum)
+        $secs  = [math]::Max(((Get-Date) - $started).TotalSeconds, 0.001)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+            -Message ("$($wanted.Count) album(s), $([math]::Round($bytes/1MB,1))MB in " +
+                      "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
+    }
+
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        if (-not $pulled.ContainsKey($a.RelPath)) { continue }   # reconciled above
+
+        if (-not $pulled[$a.RelPath]) {
             $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull'
             Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message "pull failed (attempt $n)"
@@ -276,17 +300,38 @@ function Invoke-PnShipPhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
+    # Same shape as Pull: move the bytes concurrently, then do all the bookkeeping here.
+    $wanted = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
-
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
         if (-not (Test-Path -LiteralPath $outDir)) { continue }
+        [void]$wanted.Add([PSCustomObject]@{ RelPath = $a.RelPath; LocalDir = $outDir })
+    }
 
-        $ok = $false
-        try { $ok = $Transfer.PushAlbum($outDir, $a.RelPath) }
-        catch { $ok = $false }
+    $shipped = @{}
+    if ($wanted.Count -gt 0) {
+        $started = Get-Date
+        try { $results = @($Transfer.PushAlbums(@($wanted))) }
+        catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($_.Exception.Message)") }
+        foreach ($r in $results) { $shipped[$r.RelPath] = [bool]$r.Success }
 
-        if (-not $ok) {
+        $bytes = [long]((@($wanted) | ForEach-Object {
+                     Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
+                     Measure-Object -Property Length -Sum).Sum)
+        $secs = [math]::Max(((Get-Date) - $started).TotalSeconds, 0.001)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
+            -Message ("$($wanted.Count) album(s), $([math]::Round($bytes/1MB,1))MB in " +
+                      "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
+    }
+
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        if (-not $shipped.ContainsKey($a.RelPath)) { continue }
+
+        $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
+
+        if (-not $shipped[$a.RelPath]) {
             $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
             Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message "ship failed (attempt $n)"

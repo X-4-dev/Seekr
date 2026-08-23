@@ -201,6 +201,31 @@ function New-PnLocalTransfer {
         return (Test-PnCopyVerified -SourcePath $src -DestinationPath $LocalDir)
     }
 
+    # Batch forms. The Local seam stays deliberately SEQUENTIAL: it is the seam the phase
+    # tests run against, so keeping it simple means those tests still prove the phase
+    # logic rather than the concurrency.
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
+        param([object[]]$Items)
+        $out = New-Object System.Collections.ArrayList
+        foreach ($i in @($Items)) {
+            $ok = $false
+            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) } catch { $ok = $false }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+        }
+        return @($out)
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
+        param([object[]]$Items)
+        $out = New-Object System.Collections.ArrayList
+        foreach ($i in @($Items)) {
+            $ok = $false
+            try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) } catch { $ok = $false }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+        }
+        return @($out)
+    }
+
     $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
         param([string]$RelPath)
         $src = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
@@ -217,6 +242,60 @@ function New-PnLocalTransfer {
     }
 
     return $obj
+}
+
+function Invoke-PnParallelTransfer {
+    <#
+        Runs one WinSCP Session per worker, in its own runspace, over a list of items.
+
+        WinSCP's .NET assembly has no parallel-transfer option and a Session is not
+        thread-safe, so concurrency means several Sessions. Measured on the deployment
+        link 2026-08-23: 200MB took 40.0s through one session (5.0 MB/s) and 8.5s through
+        eight (23.4 MB/s) -- 4.7x, because a single stream does not fill the pipe. On a
+        slower link it buys nothing; the probe is Measure-PnTransfer.ps1.
+
+        Only the byte movement runs here. Attempt counters, quarantine, the remote delete,
+        manifest status and the log all stay on the caller's thread -- they append to
+        shared files and rewrite manifest.json, and concurrent writers would interleave or
+        corrupt them.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][scriptblock]$Work
+    )
+
+    if (@($Items).Count -eq 0) { return @() }
+
+    $workers = [int]$Config['TransferWorkers']
+    if ($workers -le 0) { $workers = 8 }
+
+    $dll  = Resolve-PnWinScpDll -Config $Config
+    $spec = Get-PnSessionSpec   -Config $Config
+
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $workers)
+    $pool.Open()
+    try {
+        $running = @()
+        foreach ($item in @($Items)) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($Work).AddArgument($dll).AddArgument($spec).AddArgument($item)
+            $running += [PSCustomObject]@{ Item = $item; Ps = $ps; Handle = $ps.BeginInvoke() }
+        }
+
+        $out = New-Object System.Collections.ArrayList
+        foreach ($r in $running) {
+            $ok = $false
+            try   { $ok = [bool](@($r.Ps.EndInvoke($r.Handle)) | Select-Object -Last 1) }
+            catch { $ok = $false }
+            finally { $r.Ps.Dispose() }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $r.Item.RelPath; Success = $ok })
+        }
+        return @($out)
+    }
+    finally { $pool.Close(); $pool.Dispose() }
 }
 
 function New-PnWinScpTransfer {
@@ -372,6 +451,96 @@ function New-PnWinScpTransfer {
             return $true
         }
         finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
+        param([object[]]$Items)
+        $base = $this.Config.CompletedPath
+        foreach ($i in @($Items)) {
+            $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
+        }
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -Work {
+            param($Dll, $Spec, $Item)
+            Add-Type -Path $Dll
+            if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }
+            else {
+                $o = New-Object WinSCP.SessionOptions
+                foreach ($kv in $Spec.GetEnumerator()) {
+                    if ($kv.Key -eq 'Protocol') { $o.Protocol = [WinSCP.Protocol]::$($kv.Value) }
+                    else { $o.$($kv.Key) = $kv.Value }
+                }
+            }
+            $s = New-Object WinSCP.Session
+            try {
+                $s.Open($o)
+                if (-not (Test-Path -LiteralPath $Item.LocalDir)) {
+                    New-Item -ItemType Directory -Path $Item.LocalDir -Force | Out-Null
+                }
+                $r = $s.GetFiles("$($Item.Remote)/*", (Join-Path $Item.LocalDir '*'))
+                if (-not $r.IsSuccess) { return $false }
+
+                $remoteFiles = @($s.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
+                $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
+                if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+                $byName = @{}
+                foreach ($f in $localFiles) { $byName[$f.Name] = $f.Length }
+                foreach ($f in $remoteFiles) {
+                    if (-not $byName.ContainsKey($f.Name)) { return $false }
+                    if ($byName[$f.Name] -ne $f.Length)    { return $false }
+                }
+                return $true
+            }
+            catch { return $false }
+            finally { $s.Dispose() }
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
+        param([object[]]$Items)
+        $base = $this.Config.MusicDownloadPath
+        foreach ($i in @($Items)) {
+            $i | Add-Member -NotePropertyName Remote    -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
+            $i | Add-Member -NotePropertyName Ancestors -NotePropertyValue ($this.RemoteAncestors($base, $i.RelPath)) -Force
+        }
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -Work {
+            param($Dll, $Spec, $Item)
+            Add-Type -Path $Dll
+            if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }
+            else {
+                $o = New-Object WinSCP.SessionOptions
+                foreach ($kv in $Spec.GetEnumerator()) {
+                    if ($kv.Key -eq 'Protocol') { $o.Protocol = [WinSCP.Protocol]::$($kv.Value) }
+                    else { $o.$($kv.Key) = $kv.Value }
+                }
+            }
+            $s = New-Object WinSCP.Session
+            try {
+                $s.Open($o)
+                # Two workers shipping siblings both see the artist directory missing and
+                # both try to create it; the loser throws. Tolerate it and re-check.
+                foreach ($level in @($Item.Ancestors)) {
+                    if (-not $s.FileExists($level)) {
+                        try { $s.CreateDirectory($level) | Out-Null } catch { }
+                        if (-not $s.FileExists($level)) { return $false }
+                    }
+                }
+                $r = $s.PutFiles((Join-Path $Item.LocalDir '*'), "$($Item.Remote)/")
+                if (-not $r.IsSuccess) { return $false }
+
+                $remoteFiles = @($s.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
+                $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
+                if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+                $byName = @{}
+                foreach ($f in $remoteFiles) { $byName[$f.Name] = $f.Length }
+                foreach ($f in $localFiles) {
+                    if (-not $byName.ContainsKey($f.Name)) { return $false }
+                    if ($byName[$f.Name] -ne $f.Length)    { return $false }
+                }
+                return $true
+            }
+            catch { return $false }
+            finally { $s.Dispose() }
+        }
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {

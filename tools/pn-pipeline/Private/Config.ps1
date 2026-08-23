@@ -27,6 +27,7 @@ function Get-PnConfig {
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
         MaxTransientAttempts = 5
+        TransferWorkers      = 8
         NtfyTimeoutSeconds   = 10
         DiskMarginGB         = 2
         StallTimeoutSeconds  = 180

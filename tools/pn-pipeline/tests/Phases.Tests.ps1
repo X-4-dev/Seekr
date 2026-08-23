@@ -247,11 +247,15 @@ Describe 'Pull when the remote delete fails' {
             Mock Invoke-RestMethod { }
 
             $t = [PSCustomObject]@{}
-            $t | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
-                param([string]$RelPath, [string]$LocalDir)
-                New-Item -ItemType Directory -Path $LocalDir -Force | Out-Null
-                Set-Content -LiteralPath ([IO.Path]::Combine($LocalDir, '01.flac')) -Value 'a'
-                return $true
+            $t | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
+                param([object[]]$Items)
+                $out = @()
+                foreach ($i in @($Items)) {
+                    New-Item -ItemType Directory -Path $i.LocalDir -Force | Out-Null
+                    Set-Content -LiteralPath ([IO.Path]::Combine($i.LocalDir, '01.flac')) -Value 'a'
+                    $out += [PSCustomObject]@{ RelPath = $i.RelPath; Success = $true }
+                }
+                return $out
             }
             $t | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
                 param([string]$RelPath)
