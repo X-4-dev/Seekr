@@ -330,8 +330,9 @@ nothing is deleted.
 
 This walk takes **15–20 minutes** on a real `/completed` (see the timings below), so it
 reports progress as it descends rather than sitting silent. It is `ListAlbums`' own loop
-with a `Write-Host` added, and it keeps the result in `$PnAlbums` so step 8b does not have
-to walk the tree a second time:
+with a `Write-Host` added, and it keeps the result in `$PnAlbums` so you can inspect the
+inventory afterwards without walking again. Step 8b does its own, much shorter, bounded
+enumeration and does not depend on it:
 
 ```powershell
 Import-Module .\PnPipeline.psd1 -Force
@@ -491,31 +492,46 @@ own tree is the one thing that would genuinely never finish.
 ### Step 8b — Preview the batch Assemble would build
 
 Answers the question step 12 depends on: **which albums does the first real batch actually
-take, and will the disk hold them?** It runs the real `Group-PnPackingUnit` and
-`Select-PnBatchUnit` without writing a manifest or touching a file.
+take, and will the disk hold them?**
 
-It reuses `$PnAlbums` from step 8, so it needs **no connection and no second walk** — it
-returns instantly. If you have restarted your PowerShell window since, `$PnAlbums` is gone
-and you must re-run step 8 first.
+This calls `Get-PnBoundedBatchUnit` — the exact function Assemble uses — against the real
+transfer, without writing a manifest or touching a file. So it is a true dry run of step 12's
+selection, not an approximation of it. It is also the **only pre-flight exercise of
+`ListUnitNames` and `ListUnitAlbums` over real SFTP**, which nothing else in this guide
+reaches.
+
+Because it is bounded it enumerates only as far as it needs — expect roughly **3 minutes**,
+not the 15–20 of step 8's full inventory.
 
 ```powershell
-& (Get-Module PnPipeline) {
-    param($p, $albums)
-    $c     = Get-PnConfig -Path $p
-    $units = @(Group-PnPackingUnit -Albums $albums)
-    "units: $($units.Count)"
-    $units | Select-Object -First 10 Name, TrackCount,
-        @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}}, OldestWrite | Format-Table -AutoSize
+Import-Module .\PnPipeline.psd1 -Force
 
-    "--- what a BatchTargetTracks = 1 batch takes ---"
-    $pick  = @(Select-PnBatchUnit -Units $units -TargetTracks 1 -MaxBytes ([long]$c.BatchMaxGB * 1GB))
-    $bytes = [long](($pick | Measure-Object Bytes -Sum).Sum)
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    $c.BatchTargetTracks = 1        # preview step 12's deliberately small first batch
+    $t = New-PnTransfer -Config $c -Kind WinScp
+
+    $sw   = [System.Diagnostics.Stopwatch]::StartNew()
+    $pick = @(Get-PnBoundedBatchUnit -Config $c -Transfer $t)
+    "enumerated in $([int]$sw.Elapsed.TotalSeconds)s"
+
     $pick | Select-Object Name, TrackCount,
         @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}} | Format-Table -AutoSize
+    $bytes = [long](($pick | Measure-Object Bytes -Sum).Sum)
     "albums in it: $((@($pick.Albums)).Count)"
     "disk headroom ok: $(Test-PnDiskHeadroom -Config $c -Bytes $bytes)"
-} "$PWD\config.psd1" $PnAlbums
+    @($pick.Albums) | Select-Object RelPath, TrackCount | Format-Table -AutoSize
+} "$PWD\config.psd1"
 ```
+
+Setting `$c.BatchTargetTracks = 1` here changes the in-memory copy only — `config.psd1` is
+untouched, and step 12 still needs its own edit.
+
+**What must be true before you go on:** exactly one unit listed, `albums in it:` matching
+the `RelPath` rows printed underneath, and `disk headroom ok: True`. An empty result or a
+throw means the bounded methods do not agree with your `/completed` layout — which is
+precisely what this step exists to catch, while nothing has moved yet.
 
 **A unit is an artist, and an artist is never split.** So "one artist" can be a lot more
 than one album — a discography of six albums in `/completed` is one unit and the whole
@@ -533,15 +549,16 @@ radius of step 12, and `disk headroom ok:` tells you whether Assemble would acce
 If the headroom answer is `False`, fix it now — at step 12 the same condition produces
 "Disk headroom refuses even one unit" and an ntfy alert instead of a batch.
 
-`OldestWrite` is shown for information only — there is **no quiet period**. It was removed
-with the bounded-assemble change: it existed to avoid taking an album that was still
-arriving, and beets only moves an album into `/completed` once it is complete, so a recent
-timestamp carries no such meaning. Waiting on it only stalled the pipeline whenever the
-queue fell below `BatchTargetTracks`.
+**Which artist you get is server-enumeration order, not oldest-first.** Assemble takes units
+in the order `ListUnitNames` returns them, so this preview naming a particular artist is a
+real prediction — it runs the same selector against the same server — but do not expect it
+to be the oldest thing in `/completed`. Nothing starves: Pull deletes what it takes, so the
+head of the enumeration is consumed every batch and everything reaches it.
 
-This preview still selects oldest-first, because it sorts the inventory it was given.
-Assemble no longer does — it takes units in server-enumeration order. So treat
-`albums in it:` as *how big a first batch is*, not as a prediction of *which* artist.
+There is **no quiet period**. It was removed with the bounded-assemble change: it existed to
+avoid taking an album that was still arriving, and beets only moves an album into
+`/completed` once it is complete, so a recent timestamp carries no such meaning. All it did
+was stall the pipeline whenever the queue fell below `BatchTargetTracks`.
 
 ## Step 9 — Prove the WinSCP seam, write direction
 
