@@ -263,3 +263,42 @@ Describe 'Mock worker' {
         Test-Path (Join-Path $script:outRoot 'Artist\Two\01_pn.mp3') | Should -BeFalse
     }
 }
+
+Describe 'Wait-PnDialogOpen' {
+    It 'returns as soon as the dialog appears, without clicking again' {
+        $r = InModuleScope PnPipeline {
+            $script:clicks = 0
+            $script:tick   = 0
+            Wait-PnDialogOpen `
+                -Click      { $script:clicks++ } `
+                -FindDialog { [IntPtr]4242 } `
+                -GetNow     { $script:tick++; ([datetime]'2026-01-01').AddSeconds($script:tick) } `
+                -TimeoutSeconds 3 -Attempts 2 |
+                Select-Object @{n='Handle';e={$_.Handle}}, @{n='Attempts';e={$_.Attempts}},
+                              @{n='Clicks';e={$script:clicks}}
+        }
+        $r.Attempts | Should -Be 1
+        $r.Clicks   | Should -Be 1
+    }
+
+    It 'clicks a second time when the first attempt produces no dialog' {
+        # A missed ADD FOLDER click and a slow-to-open dialog look identical, and the
+        # first is what a cold Platinum Notes produces. START has always re-clicked once
+        # via Wait-PnProcessingStarted; ADD FOLDER threw on the first miss and, with the
+        # batch already pulled, that cost a whole batch.
+        $r = InModuleScope PnPipeline {
+            $script:clicks = 0
+            $script:tick   = 0
+            Wait-PnDialogOpen `
+                -Click      { $script:clicks++ } `
+                -FindDialog { if ($script:clicks -ge 2) { [IntPtr]4242 } else { [IntPtr]::Zero } } `
+                -GetNow     { $script:tick++; ([datetime]'2026-01-01').AddSeconds($script:tick) } `
+                -TimeoutSeconds 3 -Attempts 2 |
+                Select-Object @{n='Handle';e={$_.Handle}}, @{n='Attempts';e={$_.Attempts}},
+                              @{n='Clicks';e={$script:clicks}}
+        }
+        $r.Attempts | Should -Be 2
+        $r.Clicks   | Should -Be 2
+        $r.Handle   | Should -Not -Be ([IntPtr]::Zero)
+    }
+}

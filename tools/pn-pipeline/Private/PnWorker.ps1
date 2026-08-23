@@ -161,6 +161,42 @@ function Send-PnPipePaths {
     }
 }
 
+function Wait-PnDialogOpen {
+    <#
+        Clicks, waits for a dialog, and clicks again if it never appeared.
+
+        A missed click and a slow-to-open dialog are indistinguishable from outside, and a
+        cold Platinum Notes produces the first: the window exists and the named pipe is up
+        before the UI is actually ready to take input. START has always re-clicked once via
+        Wait-PnProcessingStarted; ADD FOLDER threw on the first miss, and because the batch
+        has already been pulled by then -- and its source deleted -- that cost a whole
+        batch on the first real run (2026-08-23).
+
+        FindDialog is expected to do its own waiting between polls, the same convention
+        Wait-PnOutput uses for ListFiles, so this stays testable with a fake clock.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$Click,
+        [Parameter(Mandatory)][scriptblock]$FindDialog,
+        [Parameter(Mandatory)][scriptblock]$GetNow,
+        [int]$TimeoutSeconds = 20,
+        [int]$Attempts = 2
+    )
+
+    foreach ($attempt in 1..$Attempts) {
+        & $Click
+        $start = & $GetNow
+        while (((& $GetNow) - $start).TotalSeconds -lt $TimeoutSeconds) {
+            $h = & $FindDialog
+            if ($null -ne $h -and $h -ne [IntPtr]::Zero) {
+                return [PSCustomObject]@{ Handle = $h; Attempts = $attempt }
+            }
+        }
+    }
+    return [PSCustomObject]@{ Handle = [IntPtr]::Zero; Attempts = $Attempts }
+}
+
 function Invoke-PnAddFolder {
     <#
         Drives ADD FOLDER, which is the only entry point that makes Platinum Notes
@@ -188,17 +224,25 @@ function Invoke-PnAddFolder {
 
     $cursor = New-Object PnUi+POINT
     [void][PnUi]::GetCursorPos([ref]$cursor)
-    [PnUi]::ClickAt($x, $y)
 
-    # Poll for the dialog; a single fixed sleep races the shell on a cold open.
-    $pid_ = [uint32]$win.Process.Id
-    $dlg  = [IntPtr]::Zero
-    $deadline = (Get-Date).AddSeconds($DialogTimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
-        $dlg = [PnUi]::FindWindowByTitle($pid_, 'Browse For Folder')
-        if ($dlg -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 400
-    }
+    # Click, poll for the dialog, and click once more if it never opened. A cold
+    # Platinum Notes can have its window and its named pipe up before the UI will take
+    # input, and the first click is then simply lost.
+    $pid_   = [uint32]$win.Process.Id
+    $handle = $win.Handle
+    $opened = Wait-PnDialogOpen `
+        -TimeoutSeconds $DialogTimeoutSeconds -Attempts 2 `
+        -GetNow { Get-Date } `
+        -Click {
+            Set-PnForeground -Handle $handle
+            [PnUi]::ClickAt($x, $y)
+        }.GetNewClosure() `
+        -FindDialog {
+            Start-Sleep -Milliseconds 400
+            return [PnUi]::FindWindowByTitle($pid_, 'Browse For Folder')
+        }.GetNewClosure()
+
+    $dlg = $opened.Handle
     if ($dlg -eq [IntPtr]::Zero) {
         [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
         throw 'ADD FOLDER did not open the Browse For Folder dialog.'
@@ -381,13 +425,21 @@ function Start-PnApplication {
     if (-not (Test-Path -LiteralPath $Config.PnExePath)) {
         throw "Platinum Notes not found at $($Config.PnExePath)"
     }
-    Start-Process -FilePath $Config.PnExePath | Out-Null
+    $proc = Start-Process -FilePath $Config.PnExePath -PassThru
 
     # The pipe is created when the main window first activates, so it doubles as a
     # readiness signal even though the pipeline no longer enqueues through it.
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         if (@([System.IO.Directory]::GetFiles('\\.\pipe\')) -match '\\mik-pnpipe$') {
+            # The pipe being up is NOT the same as the UI being ready to take input, and
+            # a fixed sleep is a guess about how much slower a cold start is. Measured on
+            # the server 2026-08-23: a cold launch lost the first ADD FOLDER click, while
+            # the same code against an already-open Platinum Notes worked. WaitForInputIdle
+            # is the API for precisely this -- it returns once the process is pumping
+            # messages. Best effort: it throws for a process with no message loop, and a
+            # false return only means we fall back to the sleep we already had.
+            try { [void]$proc.WaitForInputIdle(30000) } catch { }
             Start-Sleep -Seconds 3
             return
         }

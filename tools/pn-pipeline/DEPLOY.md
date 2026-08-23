@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **151
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **153
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -155,7 +155,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 151, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 153, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -180,7 +180,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.2.0
+(Get-Module PnPipeline).Version   # expect 2.2.1
 ```
 
 Three things that bite:
@@ -876,8 +876,23 @@ foreach ($rel in @('ProbeArtist A\Album One [2026]', 'ProbeArtist B\Album Two [2
     Invoke-PnAddFolder -Path $c.PnInputDir
     Start-Sleep -Seconds 2
     Invoke-PnStartButton
+
+    # Exactly what the real worker does after clicking START. Without it this snippet is
+    # LESS robust than the pipeline: a START that does not take is normal on a cold
+    # Platinum Notes, and production re-clicks once rather than giving up.
+    $out = $c.PnOutputDir
+    $started = Wait-PnProcessingStarted -FirstOutputTimeoutSeconds 120 `
+        -CountOutputs {
+            @(Get-ChildItem -LiteralPath $out -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+        }.GetNewClosure() `
+        -Retry { Invoke-PnStartButton }
+    "processing started: $($started.Started)  (after $($started.Attempts) attempt(s))"
 } "$PWD\config.psd1"
 ```
+
+`after 2 attempt(s)` is a **pass**, not a warning: the first START click being lost is
+ordinary on a cold Platinum Notes, and re-clicking once is what the pipeline does too.
+`processing started: False` after two attempts is the real failure.
 
 **Use real audio of 30 seconds or longer.** Very short synthetic tones reliably error in
 Platinum Notes and would read as a phantom pipeline bug.
@@ -1225,7 +1240,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
-| `ADD FOLDER did not open the Browse For Folder dialog.` | The computed click point missed, or UIPI blocked the synthetic input | Run step 10's geometry probe and watch where the cursor parks. From 2.2.0 the batch is **held**, not advanced, so fixing the click and re-running is all that is needed |
+| `ADD FOLDER did not open the Browse For Folder dialog.` | Most often a **cold Platinum Notes**: the window and the named pipe come up before the UI will take input, and the first click is lost. Otherwise the computed point missed, or UIPI blocked the synthetic input | 2.2.1 waits for `WaitForInputIdle` on a cold launch and re-clicks ADD FOLDER once. If it still fails, run step 10's geometry probe and watch where the cursor parks. The batch is **held**, not advanced |
+| Tracks are queued in Platinum Notes but never start | The START click was lost — ordinary on a cold start | Nothing to fix: the worker re-clicks once via `Wait-PnProcessingStarted`. Only two failed attempts is a real failure. If you saw this in step 10, that snippet was missing the retry before 2.2.1 |
 | Systemic stop `no outputs found`, immediately after a `pn control failed` or `processing never started` line | Module older than 2.2.0. Process advanced to `processed` even though nothing was ever enqueued, so Collect looked for outputs that could not exist — and a resume re-entered Collect and did it again | Update to 2.2.0, then rewind the parked batch — see **Recovering a batch parked at `processed`** below |
 | **Everything stops right after an ntfy warning** | Two different things look identical here. **(1)** Module older than 2.1.4: `Invoke-RestMethod` had no timeout, so an ntfy host that drops packets costs ~22s per call and one that accepts but never answers blocks forever. **(2)** The PN preflight failed, so `Start-PnPipeline` alerted and **returned by design** | Update to 2.1.4 (bounded by `NtfyTimeoutSeconds`, default 10). Then check the log for `preflight` lines — see below |
 | **The same album is pulled, shipped, then found again next tick — forever** | Module older than 2.1.3 and the album name contains `[` or `]`. `RemoveFiles` takes a file **mask**, so `Album One [2019]` is a character set that matches nothing and the source is never deleted. The result was discarded, so nothing said so | Update the module. 2.1.3 escapes the mask and logs `ERROR` plus an alert when a delete fails |
