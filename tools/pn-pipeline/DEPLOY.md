@@ -63,6 +63,7 @@ marked in place; this is the summary.
 | 8 census | Replaced by one `ssh` command; the full walk is now optional | seconds |
 | 8b | **Keep** — the only exercise of *your* server with the current code | ~3 min |
 | 9 | **Keep** — your SSH user's write and mkdir rights on `/music_download` | ~30 s |
+| 16 first | **Do the session work BEFORE step 10.** A disconnected or minimised RDP session has no rendering desktop and every click lands nowhere | — |
 | 10 | **Keep — the one to take care over.** Nothing about your desktop is proven | ~10 min |
 | 11 rehearsal | **Skip** — superseded by the real-server run | — |
 | 14 | **Skip** — settled: PN tags the output only, so `retry` is safe | — |
@@ -1171,10 +1172,60 @@ Only after step 13 is clean.
    *next* logon, not now — it does not start the watcher for you today. Add
    `-ExecutionPolicy Bypass` to the `-Argument` string if machine policy overrode step 1.
 
-## Step 16 — Keep the session rendering
+## Step 16 — Keep the session rendering — **do this BEFORE step 10**
 
 **This cannot run as a Windows service.** START PROCESSING is not reachable through UI
 Automation, so it is clicked synthetically, and that needs a real rendering desktop.
+
+> **A disconnected RDP session has no rendering desktop.** Windows stops rendering a
+> session the moment its client disconnects — or merely minimises — and every synthetic
+> click then lands nowhere. The symptom is the warning
+> `Foreground is: no foreground window at all`, followed by
+> `ADD FOLDER did not open the Browse For Folder dialog`. Nothing in the code can work
+> around it; there is no desktop to click on. Settle this before step 10, not after step 15.
+
+### The durable answer: auto-logon to the console session
+
+If nobody is going to keep a client open, do not run the pipeline in an RDP session at all.
+Have the machine log itself on to the **console** session at boot, which renders whether
+anyone is connected or not, and let the step 15 logon task start the watcher there.
+
+1. Configure auto-logon for the pipeline account. Use Sysinternals **Autologon**, which
+   stores the password as an LSA secret, rather than the `DefaultPassword` registry value,
+   which stores it in clear text.
+2. Disable the lock screen and screensaver for that account, and
+   `powercfg /change monitor-timeout-ac 0` / `standby-timeout-ac 0`.
+3. Reboot. The console session logs on by itself, the logon task starts the watcher, and
+   there is a rendering desktop with nobody connected.
+
+> **Name the trade-off before you take it:** this leaves an interactive session
+> permanently logged on, and anyone with physical or hypervisor console access lands in it.
+> Give the pipeline its own account rather than a domain admin, and remember that account
+> must be the one that owns the WinSCP saved session and installed Platinum Notes.
+
+### If you do connect over RDP
+
+Connecting takes the session **off** the console and onto your client, so it stops
+rendering again when you leave. Put it back before you disconnect — from an **elevated**
+prompt:
+
+```powershell
+query session                      # find your session id
+tscon <sessionid> /dest:console
+```
+
+`tscon` drops your RDP connection immediately. That is expected: the session has moved to
+the console and keeps rendering there. Reconnecting later moves it back, so this has to be
+repeated every time you leave.
+
+To stop that being a thing you must remember, trigger it automatically: a scheduled task
+**running as SYSTEM**, triggered on event **24** in
+`Microsoft-Windows-TerminalServices-LocalSessionManager/Operational` (session disconnected),
+running `tscon` for the disconnected session with `/dest:console`.
+
+**Closing the RDP window with the X, or signing out, are not the same thing.** Signing out
+ends the session and kills the pipeline mid-batch. The X disconnects, which without one of
+the arrangements above stops the desktop rendering.
 
 First make sure the desktop will not lock or blank itself. A locked session has no
 rendering desktop, so every click lands nowhere and each batch dies at the stall timeout
@@ -1188,20 +1239,6 @@ powercfg /change standby-timeout-ac 0
 Then turn off the screen saver and its "on resume, display logon screen" option, and make
 sure no Group Policy inactivity limit locks the machine. This applies during steps 10 and
 12 as well, not only to unattended running.
-
-Redirect your RDP session to the console so it survives disconnect — **run this from an
-elevated PowerShell**:
-
-```powershell
-query session                 # find your session id
-tscon <sessionid> /dest:console
-```
-
-`tscon` disconnects the RDP window immediately; that is expected, and the session keeps
-rendering on the console. Reconnect over RDP and it moves back.
-
-Disconnecting with the RDP window's X (rather than signing out) also keeps the session
-alive. **Signing out kills the pipeline mid-batch.**
 
 ---
 
