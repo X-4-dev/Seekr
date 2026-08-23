@@ -28,6 +28,7 @@ public class PnUi {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
@@ -197,10 +198,33 @@ function Assert-PnForegroundWindow {
     )
 
     foreach ($i in 1..$Attempts) {
-        & $SetForeground
+        & $SetForeground $i
         if ((& $GetForeground) -eq $Handle) { return $true }
     }
     return $false
+}
+
+function Get-PnForegroundInfo {
+    <#
+        Describes whatever currently owns the foreground, for diagnostics. A failure to
+        activate is not reproducible on every machine -- a disconnected or locked RDP
+        session has no foreground window at all and returns zero -- so when it happens the
+        message must say what was actually in front rather than leave it to guesswork.
+    #>
+    [CmdletBinding()]
+    param()
+
+    Initialize-PnUiType
+    $h = [PnUi]::GetForegroundWindow()
+    if ($h -eq [IntPtr]::Zero) {
+        return 'no foreground window at all (a locked, disconnected or non-rendering session looks like this)'
+    }
+    $p = [uint32]0
+    [void][PnUi]::GetWindowThreadProcessId($h, [ref]$p)
+    $t = New-Object System.Text.StringBuilder 512
+    [void][PnUi]::GetWindowText($h, $t, 512)
+    $name = try { (Get-Process -Id $p -ErrorAction Stop).ProcessName } catch { 'unknown' }
+    return "hwnd=$h pid=$p ($name) title='$($t.ToString())'"
 }
 
 function Set-PnForeground {
@@ -211,15 +235,27 @@ function Set-PnForeground {
     [CmdletBinding()]
     param([Parameter(Mandatory)][IntPtr]$Handle)
 
+    # Escalating, because no single technique is reliable from a console process. Measured
+    # on the deployment server 2026-08-23: AttachThreadInput alone did NOT win the
+    # foreground back from a focused PowerShell terminal.
     $ok = Assert-PnForegroundWindow -Handle $Handle -Attempts 3 `
         -GetForeground { [PnUi]::GetForegroundWindow() } `
         -SetForeground {
+            param($Attempt)
+
             if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindow($Handle, 9) }
+
+            # A synthetic ALT tap makes Windows count this process as having just received
+            # user input, which is one of the conditions that lifts the foreground lock.
+            if ($Attempt -ge 2) {
+                [PnUi]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+                [PnUi]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)   # KEYEVENTF_KEYUP
+            }
+
             [void][PnUi]::SetForegroundWindow($Handle)
 
-            # The documented way past the foreground lock: attach our input queue to the
-            # thread that currently owns the foreground, so we count as "the" foreground
-            # process for the duration of the call.
+            # Attach our input queue to the thread that owns the foreground, so we count
+            # as the foreground process for the duration of the call.
             $target = [PnUi]::GetForegroundWindow()
             if ($target -ne [IntPtr]::Zero -and $target -ne $Handle) {
                 $me = [PnUi]::GetCurrentThreadId()
@@ -231,6 +267,15 @@ function Set-PnForeground {
                     [void][PnUi]::AttachThreadInput($me, $owner, $false)
                 }
             }
+
+            # Last resort: a restore out of minimised implies activation, and Windows
+            # grants that where it refuses a bare SetForegroundWindow.
+            if ($Attempt -ge 3 -and [PnUi]::GetForegroundWindow() -ne $Handle) {
+                [void][PnUi]::ShowWindow($Handle, 6)   # SW_MINIMIZE
+                Start-Sleep -Milliseconds 250
+                [void][PnUi]::ShowWindow($Handle, 9)   # SW_RESTORE
+            }
+
             Start-Sleep -Milliseconds 400
         }.GetNewClosure()
 

@@ -345,3 +345,20 @@ Describe 'Assert-PnForegroundWindow' {
         $r.Tries | Should -Be 2
     }
 }
+
+Describe 'Assert-PnForegroundWindow escalation' {
+    It 'passes the attempt number so the caller can escalate its technique' {
+        # No single method reliably wins the foreground from a console process, so
+        # Set-PnForeground adds an ALT tap on attempt 2 and a minimise/restore on 3.
+        # It can only do that if it is told which attempt it is on.
+        $r = InModuleScope PnPipeline {
+            $script:seen = @()
+            $null = Assert-PnForegroundWindow -Handle ([IntPtr]99) `
+                -SetForeground { param($n) $script:seen += $n } `
+                -GetForeground { [IntPtr]7 } `
+                -Attempts 3
+            ,$script:seen
+        }
+        @($r) | Should -Be @(1, 2, 3)
+    }
+}

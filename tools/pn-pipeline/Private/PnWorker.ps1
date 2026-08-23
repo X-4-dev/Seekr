@@ -215,10 +215,13 @@ function Invoke-PnAddFolder {
     [void](Assert-PnDpiAware)
     $win = Get-PnMainWindow
     if (-not (Set-PnForeground -Handle $win.Handle)) {
-        throw ("Could not bring Platinum Notes to the foreground, so no click can be trusted. " +
-               "Windows refuses SetForegroundWindow to a process that does not own the current " +
-               "foreground window -- close or click away from any window you are working in " +
-               "(the PowerShell terminal counts) and leave Platinum Notes visible.")
+        # Warn and click ANYWAY. Refusing here was wrong: the check has a false-negative
+        # mode -- reported 2026-08-23 with Platinum Notes demonstrably in front -- and
+        # turning that into a hard failure is worse than a click that would have worked.
+        # A genuinely missed click is still caught below, because the Browse For Folder
+        # dialog will not appear and Wait-PnDialogOpen retries and then throws.
+        Write-Warning ("Could not confirm Platinum Notes is in the foreground; clicking anyway. " +
+                       "Foreground is: $(Get-PnForegroundInfo)")
     }
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle
@@ -239,9 +242,15 @@ function Invoke-PnAddFolder {
         -TimeoutSeconds $DialogTimeoutSeconds -Attempts 2 `
         -GetNow { Get-Date } `
         -Click {
-            # Never click blind: an obscured Platinum Notes has correct coordinates and
-            # the click would land on whatever is on top instead.
-            if (Set-PnForeground -Handle $handle) { [PnUi]::ClickAt($x, $y) }
+            # ONLY interop and captured variables in here. GetNewClosure binds this
+            # scriptblock to a fresh dynamic module, where the module's own PRIVATE
+            # functions are not visible -- calling Set-PnForeground here failed with
+            # "The term 'Set-PnForeground' is not recognized", surfacing as a bogus
+            # "pn control failed". [PnUi] is a .NET type, so it resolves fine.
+            # The real foreground work is done by Set-PnForeground above, outside.
+            [void][PnUi]::SetForegroundWindow($handle)
+            Start-Sleep -Milliseconds 300
+            [PnUi]::ClickAt($x, $y)
         }.GetNewClosure() `
         -FindDialog {
             Start-Sleep -Milliseconds 400
@@ -280,10 +289,10 @@ function Invoke-PnStartButton {
     [void](Assert-PnDpiAware)
     $win = Get-PnMainWindow
     if (-not (Set-PnForeground -Handle $win.Handle)) {
-        # Not fatal here: Wait-PnProcessingStarted re-clicks, and by then the Browse
-        # dialog has closed so the foreground usually settles back onto Platinum Notes.
-        Write-Warning 'Platinum Notes is not in the foreground; the START click may be lost.'
-        return
+        # Click anyway, for the same reason as ADD FOLDER, and because
+        # Wait-PnProcessingStarted re-clicks if no output appears.
+        Write-Warning ("Could not confirm Platinum Notes is in the foreground; clicking START anyway. " +
+                       "Foreground is: $(Get-PnForegroundInfo)")
     }
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle

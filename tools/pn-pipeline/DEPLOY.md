@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **159
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **160
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -167,7 +167,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 159, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 160, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -192,7 +192,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.4.0
+(Get-Module PnPipeline).Version   # expect 2.4.1
 ```
 
 Three things that bite:
@@ -1266,7 +1266,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
-| `Could not bring Platinum Notes to the foreground, so no click can be trusted.` | **The most likely cause of a missed click.** Windows refuses `SetForegroundWindow` to a process that does not own the current foreground window — so watching or clicking the PowerShell terminal is enough. `GetWindowRect` still returns PN's true coordinates while obscured, so the click was correct and landed on the terminal | Leave Platinum Notes visible and click away from other windows. From 2.3.0 this is detected and refused rather than clicked blind |
+| `Could not confirm Platinum Notes is in the foreground; clicking anyway.` | A **warning**, not a failure. Windows refuses `SetForegroundWindow` to a process that does not own the foreground, and `GetWindowRect` still returns PN's true coordinates while obscured — so a click would land on whatever is on top. But the check has a false-negative mode, reported with PN demonstrably in front, so from 2.4.1 it warns, names what *is* in front, and clicks anyway. A genuinely missed click is still caught: the dialog will not open and `Wait-PnDialogOpen` retries then throws | Read the foreground it names. If that is your terminal, click Platinum Notes. `no foreground window at all` means the session is locked or disconnected — step 16 |
+| `pn control failed: The term 'Set-PnForeground' is not recognized` | Module 2.2.1–2.4.0. `GetNewClosure()` binds a scriptblock to a fresh dynamic module where the module's own **private** functions are invisible, and ADD FOLDER's click closure called one | Update to 2.4.1. Verified against real Platinum Notes on the dev box |
 | `ADD FOLDER did not open the Browse For Folder dialog.` | Before 2.3.0, usually the foreground problem above. Otherwise a **cold Platinum Notes**: the window and the named pipe come up before the UI will take input, and the first click is lost. Otherwise the computed point missed, or UIPI blocked the synthetic input | 2.2.1 waits for `WaitForInputIdle` on a cold launch and re-clicks ADD FOLDER once. If it still fails, run step 10's geometry probe and watch where the cursor parks. The batch is **held**, not advanced |
 | Tracks are queued in Platinum Notes but never start | The START click was lost — ordinary on a cold start | Nothing to fix: the worker re-clicks once via `Wait-PnProcessingStarted`. Only two failed attempts is a real failure. If you saw this in step 10, that snippet was missing the retry before 2.2.1 |
 | Systemic stop `no outputs found`, immediately after a `pn control failed` or `processing never started` line | Module older than 2.2.0. Process advanced to `processed` even though nothing was ever enqueued, so Collect looked for outputs that could not exist — and a resume re-entered Collect and did it again | Update to 2.2.0, then rewind the parked batch — see **Recovering a batch parked at `processed`** below |
