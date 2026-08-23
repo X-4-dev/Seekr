@@ -34,17 +34,27 @@ Three things have **never run**, and all three are on this deployment's path:
 
 ## Step 1 — Get the code onto the server
 
-The pipeline is on `main` and pushed (`718df7e`), so a clone or pull is enough.
+The module is self-contained — it needs `PnPipeline.psd1`, `PnPipeline.psm1`, `Private\`,
+`Public\`, `tests\`, `pn-pipeline.ps1` and `config.example.psd1`, and nothing else from the
+seekr repo. Copy the `tools\pn-pipeline` folder across to:
 
-```powershell
-git clone <your-seekr-remote> C:\seekr
-# or, if it is already there:
-cd C:\seekr; git pull
-cd C:\seekr\tools\pn-pipeline
+```
+C:\Users\Administrator\Desktop\pn-pipeline
 ```
 
-Every command below assumes `C:\seekr\tools\pn-pipeline` is the working directory.
-Adjust the paths in the scheduled-task registration at step 15 if you put it elsewhere.
+**Every command in this guide assumes that is the working directory:**
+
+```powershell
+cd C:\Users\Administrator\Desktop\pn-pipeline
+```
+
+You should see `PnPipeline.psd1` and `pn-pipeline.ps1` sitting directly in it. If you would
+rather clone the whole repo so updates are a `git pull`, clone it and then `cd` into its
+`tools\pn-pipeline` — everything below works unchanged from there.
+
+> The `Root` you set at step 5 is the pipeline's **state** directory (`batches\`, `failed\`,
+> `state\`, `logs\`) and must be a different path from this one. Pointing `Root` at the code
+> folder buries the working directories in among the module files.
 
 ## Step 2 — PowerShell and Pester
 
@@ -62,7 +72,7 @@ install is refused without it.
 Then confirm the code is intact on this box:
 
 ```powershell
-powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
+powershell.exe -NoProfile -Command "Invoke-Pester .\tests"
 ```
 
 **Expect `Tests Passed: 140, Failed: 0`.** These need no Platinum Notes, no desktop and no
@@ -228,6 +238,55 @@ Three things to read off this, all of which decide what happens next:
    the free space from step 5.
 
 If this throws, fix it here. Every failure mode at this point is free.
+
+> **If `albums:` is lower than you expect, check for loose files at the top of
+> `/completed`.** The traversal excludes the root itself, so audio sitting *directly* in
+> `/completed` rather than inside a folder is invisible to the pipeline — never assembled,
+> never processed, and never complained about. Compare the `tracks:` figure against what
+> you believe you gathered.
+
+### Step 8b — Preview the batch Assemble would build
+
+Same connection, still read-only, and it answers the question step 12 depends on: **which
+albums does the first real batch actually take, and will the disk hold them?** This runs
+the real `Group-PnPackingUnit` and `Select-PnBatchUnit` over the real listing without
+writing a manifest or touching a file.
+
+```powershell
+& (Get-Module PnPipeline) {
+    param($p)
+    $c     = Get-PnConfig -Path $p
+    $t     = New-PnTransfer -Config $c -Kind WinScp
+    $units = @(Group-PnPackingUnit -Albums @($t.ListAlbums()))
+    "units: $($units.Count)"
+    $units | Select-Object -First 10 Name, TrackCount,
+        @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}}, OldestWrite | Format-Table -AutoSize
+
+    "--- what a BatchTargetTracks = 1 batch takes ---"
+    $pick  = @(Select-PnBatchUnit -Units $units -TargetTracks 1 -MaxBytes ([long]$c.BatchMaxGB * 1GB))
+    $bytes = [long](($pick | Measure-Object Bytes -Sum).Sum)
+    $pick | Select-Object Name, TrackCount,
+        @{n='GB';e={[math]::Round($_.Bytes/1GB,2)}} | Format-Table -AutoSize
+    "albums in it: $((@($pick.Albums)).Count)"
+    "disk headroom ok: $(Test-PnDiskHeadroom -Config $c -Bytes $bytes)"
+} "$PWD\config.psd1"
+```
+
+**A unit is an artist, and an artist is never split.** So "one artist" can be a lot more
+than one album — a discography of six albums in `/completed` is one unit and the whole
+thing goes in the first batch. `albums in it:` is the number that tells you the real blast
+radius of step 12, and `disk headroom ok:` tells you whether Assemble would accept it
+(it needs `2 x bytes + DiskMarginGB` free on **`Root`'s** drive).
+
+If the headroom answer is `False`, fix it now — at step 12 the same condition produces
+"Disk headroom refuses even one unit" and an ntfy alert instead of a batch.
+
+The `OldestWrite` column is what the quiet period is measured against. It only matters
+once the real target is restored at step 15: when the selection comes in **under**
+`BatchTargetTracks`, Assemble waits until the newest unit in the queue — including units
+the batch would not even take — has been quiet for `QuietPeriodMinutes`. At
+`BatchTargetTracks = 1` the check is skipped entirely, which is why step 12 starts
+immediately.
 
 ## Step 9 — Prove the WinSCP seam, write direction
 
@@ -406,9 +465,10 @@ quarantine loop that looks like a pipeline bug and is not one.
 Take one input file that PN has already processed (from a `failed\...\input\` copy, or
 re-pull one by hand), feed it to PN again, and see whether an output appears.
 
-Record the answer in
-`docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md` either way. If inputs
-are tagged in place, `retry` must strip the tag before restaging.
+Note the answer down on the server and record it back in the seekr repo either way — in
+`docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md`, which is not in the
+folder you copied across. If inputs are tagged in place, `retry` must strip the tag before
+restaging.
 
 ## Step 15 — Open the throttle
 
@@ -437,7 +497,7 @@ Only after step 13 is clean.
 
    ```powershell
    $action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
-       -Argument '-NoProfile -WindowStyle Hidden -File "C:\seekr\tools\pn-pipeline\pn-pipeline.ps1" run'
+       -Argument '-NoProfile -WindowStyle Hidden -File "C:\Users\Administrator\Desktop\pn-pipeline\pn-pipeline.ps1" run'
    $trigger = New-ScheduledTaskTrigger -AtLogOn
    Register-ScheduledTask -TaskName 'PnPipeline' -Action $action -Trigger $trigger -RunLevel Highest
    ```
