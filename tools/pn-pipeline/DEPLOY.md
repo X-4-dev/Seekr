@@ -351,6 +351,94 @@ If this throws, fix it here. Every failure mode at this point is free.
 > never processed, and never complained about. Compare the `tracks:` figure against what
 > you believe you gathered.
 
+### If it looks hung
+
+It probably is not. `ListAlbums` prints **nothing until the entire walk has finished** —
+the `albums:` line is built after the loop — so silence looks identical to a hang, and on a
+tree of several thousand tracks it will be silent for a while.
+
+**Expected runtime** is one SFTP round trip per directory, sequentially:
+
+```
+directories under CompletedPath  ×  round-trip time
+```
+
+For an `Artist\Album` layout that is `1 + artists + albums` listings. Say 300 artists and
+600 albums: ~900 round trips, so **45 seconds to several minutes** depending on latency,
+plus the server's own listing time. A single directory holding very many entries is slow on
+its own.
+
+**It is already past connecting.** `SshTimeoutSeconds` becomes WinSCP's response timeout and
+WinSCP's own process timeout is about a minute, so a bad host key, a refused key or an
+unreachable host throws within roughly 30–60 seconds. Minutes of quiet means it connected
+and is walking.
+
+**Ctrl+C is safe.** This step only calls `ListDirectory` — nothing is pulled, nothing is
+deleted, no state is written, and the session is disposed in a `finally`. Aborting costs
+only the elapsed time.
+
+**Do not run it while you are still adding files to `/completed`.** The walk lists each
+directory once and never revisits it, so concurrent additions cannot make it loop forever —
+but they do add work, they contend for server I/O, and a listing taken mid-copy reports
+wrong track counts and sizes into step 8b, and wrong `LastWriteTime` into the quiet-period
+logic. Finish copying first.
+
+Get the real numbers from the server before re-running:
+
+```powershell
+ssh <user>@<downloadserver> "find /completed -type d | wc -l; find /completed -type l | wc -l; find /completed -type f | wc -l"
+```
+
+The first number times your round-trip time is the expected runtime. **The second should be
+`0`** — the walk keeps no visited-set and no depth limit, so a symlink pointing back up its
+own tree is the one thing that would genuinely never finish.
+
+### Step 8a — The same walk, with progress
+
+Identical logic to `ListAlbums`, printing each directory as it descends, so "hung" and
+"working" stop looking the same:
+
+```powershell
+Import-Module .\PnPipeline.psd1 -Force
+
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    $t = New-PnTransfer -Config $c -Kind WinScp
+    $s = $t.OpenSession()
+    try {
+        $exts   = Get-PnAudioExtension
+        $root   = $c.CompletedPath
+        $stack  = New-Object System.Collections.Stack
+        $stack.Push($root)
+        $dirs = 0; $albums = 0; $tracks = 0
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+        while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            $dirs++
+            $listing = $s.ListDirectory($dir)
+            $here = 0
+            foreach ($f in $listing.Files) {
+                if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
+                if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                if ($exts -contains ([System.IO.Path]::GetExtension($f.Name).ToLower())) { $here++ }
+            }
+            if ($here -gt 0 -and $dir -ne $root) { $albums++; $tracks += $here }
+            Write-Host ("[{0,4}s] dirs={1,-5} albums={2,-5} tracks={3,-6} queued={4,-5} {5}" -f `
+                [int]$sw.Elapsed.TotalSeconds, $dirs, $albums, $tracks, $stack.Count, $dir)
+        }
+        ""
+        "DONE in $([int]$sw.Elapsed.TotalSeconds)s: $dirs dirs walked, $albums albums, $tracks tracks"
+    }
+    finally { $s.Dispose() }
+} "$PWD\config.psd1"
+```
+
+Read the `queued=` column: climbing then falling steadily is a healthy walk; pinned on one
+path for a long stretch is a genuinely slow listing; climbing without bound, or the same
+path recurring, is the symlink case above.
+
 ### Step 8b — Preview the batch Assemble would build
 
 Same connection, still read-only, and it answers the question step 12 depends on: **which
@@ -752,3 +840,4 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
+| Step 8 sits silent for minutes and looks hung | Normal — it prints nothing until the whole recursive walk finishes, one round trip per directory | Ctrl+C is safe (read-only); re-run with step 8a to watch progress |
