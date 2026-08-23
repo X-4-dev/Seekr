@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **149
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **150
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -155,7 +155,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 149, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 150, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -180,7 +180,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.1.3
+(Get-Module PnPipeline).Version   # expect 2.1.4
 ```
 
 Three things that bite:
@@ -1006,6 +1006,20 @@ to know before you commit, run step 8b, which prints the units it enumerated.
 
 There is no quiet period to wait for and nothing to make it hesitate: it starts immediately.
 
+> **If it goes quiet after an ntfy warning, read the log before assuming it hung.** Three
+> outcomes look the same from the console, and the log tells them apart:
+>
+> - a `preflight` line at **ERROR** — Platinum Notes' settings are wrong, so
+>   `Start-PnPipeline` raised an alert and **returned deliberately**. Nothing is wrong with
+>   the pipeline; go back to step 4, and remember to close PN so `user.config` flushes.
+> - an `assemble` line — it got past preflight and is working. Pull follows, several seconds
+>   per album, and Process then hands over to Platinum Notes.
+> - **neither** — it is still inside the ntfy call. Before 2.1.4 that is unbounded.
+>
+> An unreachable ntfy host is never a reason for the pipeline to stop, and from 2.1.4 it
+> cannot be: the call is bounded by `NtfyTimeoutSeconds` (default 10) and a failure only
+> warns. You do not need the ACL open to run the pipeline — only to hear from it.
+
 **If it stops partway,** the manifest at `Root\batches\<id>\manifest.json` records the last
 completed phase, and re-running resumes from there rather than starting over. That is the
 designed behaviour, not a stuck batch — check the phase before assuming anything is wrong.
@@ -1181,6 +1195,7 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
+| **Everything stops right after an ntfy warning** | Two different things look identical here. **(1)** Module older than 2.1.4: `Invoke-RestMethod` had no timeout, so an ntfy host that drops packets costs ~22s per call and one that accepts but never answers blocks forever. **(2)** The PN preflight failed, so `Start-PnPipeline` alerted and **returned by design** | Update to 2.1.4 (bounded by `NtfyTimeoutSeconds`, default 10). Then check the log for `preflight` lines — see below |
 | **The same album is pulled, shipped, then found again next tick — forever** | Module older than 2.1.3 and the album name contains `[` or `]`. `RemoveFiles` takes a file **mask**, so `Album One [2019]` is a character set that matches nothing and the source is never deleted. The result was discarded, so nothing said so | Update the module. 2.1.3 escapes the mask and logs `ERROR` plus an alert when a delete fails |
 | `scan-hostkey` fails with `The property 'SavedSession' cannot be found` | Module older than 2.1.2 **and** the config sets `DownloadSession`. A saved session has nothing to pin | Skip step 7(d) — see the callout there. Update the module for a message that says so |
 | `Cannot find type [WinSCP.Session]` | Module older than 2.1.1. `OpenSession` named the type before anything loaded the assembly, so it only worked in a session that had already run `scan-hostkey` | Update the module. As a one-off unblock, run `.\pn-pipeline.ps1 scan-hostkey` first in that window |

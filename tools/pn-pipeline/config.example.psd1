@@ -54,6 +54,7 @@
     BatchTargetTracks    = 500
     BatchMaxGB           = 60
     MaxTransientAttempts = 5
+    NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12

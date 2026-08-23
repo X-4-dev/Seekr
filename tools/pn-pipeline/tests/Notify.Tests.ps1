@@ -83,3 +83,28 @@ Describe 'Send-PnDailySummary' {
         }
     }
 }
+
+Describe 'Notification timeouts' {
+    It 'gives up on an unreachable ntfy host instead of stalling the pipeline' {
+        # Invoke-RestMethod has no default -TimeoutSec, so an ntfy host that drops
+        # packets costs ~22s per call and one that accepts but never answers blocks
+        # forever. Alerts are raised on the watcher's main path, so that stalls the
+        # pipeline -- the exact opposite of "an alert failing must never take the
+        # pipeline down with it".
+        #
+        # 192.0.2.1 is RFC5737 TEST-NET-1: routed nowhere, so SYNs are dropped rather
+        # than refused, which is the shape of a firewall or ACL silently discarding it.
+        $elapsed = InModuleScope PnPipeline -Parameters @{ d = $TestDrive } {
+            param($d)
+            $c = @{
+                NtfyUrl            = 'http://192.0.2.1/topic'
+                NtfyTimeoutSeconds = 2
+                StateDir           = $d
+            }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Send-PnNotification -Config $c -Title 't' -Message 'm' -WarningAction SilentlyContinue
+            return [int]$sw.Elapsed.TotalSeconds
+        }
+        $elapsed | Should -BeLessThan 10
+    }
+}

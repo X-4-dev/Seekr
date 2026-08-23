@@ -7,9 +7,17 @@ function Send-PnNotification {
         [string]$Priority = 'default'
     )
 
-    # An alert failing must never take the pipeline down with it.
+    # An alert failing must never take the pipeline down with it -- and neither must an
+    # alert HANGING, which is the harder half. Invoke-RestMethod has no default timeout:
+    # a host that drops packets costs ~22s per call, and one that accepts the connection
+    # but never answers blocks forever. Alerts are raised on the watcher's main path and
+    # the daily-summary check runs at the top of every tick, so an unreachable ntfy host
+    # stalls the whole pipeline. Bound it.
+    $timeout = [int]$Config['NtfyTimeoutSeconds']
+    if ($timeout -le 0) { $timeout = 10 }
+
     try {
-        Invoke-RestMethod -Uri $Config.NtfyUrl -Method Post -Body $Message -Headers @{
+        Invoke-RestMethod -Uri $Config.NtfyUrl -Method Post -Body $Message -TimeoutSec $timeout -Headers @{
             Title    = $Title
             Priority = $Priority
         } | Out-Null
