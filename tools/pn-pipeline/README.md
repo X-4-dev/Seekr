@@ -159,18 +159,12 @@ surprises and both are easy to undo by accident.
    *lower* integrity level than Platinum Notes, Windows blocks the synthetic input
    entirely and the symptom is identical to a missed click — run both elevated or
    neither.
-4. **Whether an already-processed file is skipped.** Platinum Notes stamps processed files
-   with a `PlatinumNotes` tag, and the standalone driver reports a missing output as
-   "errored, skipped as already-processed, or timed out". It is not established whether the
-   tag lands on the input in place or only on the output. Process one track, then feed the
-   **input** file to PN again and see whether an output appears.
-
-   This only affects `retry`, since the normal path feeds each track exactly once. But if
-   inputs are tagged in place, a restaged album produces no outputs, Collect quarantines it
-   again, and you get a quarantine loop that looks like a pipeline bug and is not one. If
-   that turns out to be the behaviour, `retry` must strip the tag from the restored files
-   before restaging, and the `failed\...\input\` copy is the authoritative original.
-   Record the answer in the spec either way.
+4. **Whether an already-processed file is skipped — SETTLED 2026-08-23.** Platinum Notes
+   writes the `PlatinumNotes` tag to the **output only**; inputs are left untouched. So a
+   restaged album looks brand new to PN and `retry` produces a full set of outputs. There is
+   no quarantine loop of this shape, and no tag-stripping is needed on the retry path — the
+   contingency once planned for it is withdrawn. An album that quarantines twice has a real
+   cause.
 
 ## Tests
 

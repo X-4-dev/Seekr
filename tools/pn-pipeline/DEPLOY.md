@@ -54,7 +54,8 @@ marked in place; this is the summary.
 | 9 | **Keep** — your SSH user's write and mkdir rights on `/music_download` | ~30 s |
 | 10 | **Keep — the one to take care over.** Nothing about your desktop is proven | ~10 min |
 | 11 rehearsal | **Skip** — superseded by the real-server run | — |
-| 12–16 | First batch, verification, throttle, session | the point of all this |
+| 14 | **Skip** — settled: PN tags the output only, so `retry` is safe | — |
+| 12, 13, 15, 16 | First batch, verification, throttle, session | the point of all this |
 
 The code is proven; **your environment is not**. Connectivity, credentials, permissions and
 window geometry are exactly what steps 7 to 10 exist to establish, and none of them transfer
@@ -1085,21 +1086,26 @@ its duration.
 — because it is already gone from `/completed` and the saved input is now the only copy.
 Inspect, then `.\pn-pipeline.ps1 retry -Album 'Artist\Album'` to restage it.
 
-## Step 14 — Answer the one open question, while the evidence is cheap
+## Step 14 — Already answered: `retry` is safe — **SKIP**
 
-Platinum Notes stamps processed files with a `PlatinumNotes` tag. **It is not established
-whether the tag lands on the input in place or only on the output.** This only affects
-`retry` — the normal path feeds each track exactly once — but if inputs are tagged in
-place, a restaged album produces no outputs, Collect quarantines it again, and you get a
-quarantine loop that looks like a pipeline bug and is not one.
+**Settled on the deployment server, 2026-08-23: Platinum Notes writes the `PlatinumNotes`
+tag to the OUTPUT file only. Inputs are left untouched.**
 
-Take one input file that PN has already processed (from a `failed\...\input\` copy, or
-re-pull one by hand), feed it to PN again, and see whether an output appears.
+The worry was that PN skips files it has already seen — the standalone driver reports a
+missing output as "errored, skipped as already-processed, or timed out" — which would have
+meant a restaged album producing no outputs, Collect quarantining it again, and a quarantine
+loop that reads like a pipeline defect and is not one.
 
-Note the answer down on the server and record it back in the seekr repo either way — in
-`docs/superpowers/specs/2026-07-27-platinum-notes-pipeline-design.md`, which is not in the
-folder you copied across. If inputs are tagged in place, `retry` must strip the tag before
-restaging.
+It cannot happen. Because inputs are never stamped, a restaged album looks brand new to
+Platinum Notes:
+
+- `retry -Album` can restage the saved `failed\...\input\` copy and expect a full set of
+  outputs.
+- An album that quarantines twice has a **real** cause. Do not write it off as tagging.
+- No tag-stripping is needed anywhere, and the contingency once planned for `retry` is
+  withdrawn.
+
+Nothing to run here.
 
 ## Step 15 — Open the throttle
 
