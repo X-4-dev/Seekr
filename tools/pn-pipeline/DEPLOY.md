@@ -128,6 +128,42 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
 **Expect `Tests Passed: 145, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
+### Replacing an existing copy
+
+Only `config.psd1` is yours — everything else in the folder is replaceable, and all pipeline
+state lives under `Root`, on a different path entirely, so it is untouched by a code swap.
+Nothing needs migrating: the required config keys are unchanged, and `State.ps1` — the
+attempt counters and the `enabled` / `drain` flags — did not change.
+
+```powershell
+.\pn-pipeline.ps1 status          # Enabled False, and no active BatchId, before you swap
+.\pn-pipeline.ps1 disable
+```
+
+Then, from a **fresh PowerShell window** (an old one still holds the previously imported
+module):
+
+```powershell
+Rename-Item C:\Users\Administrator\Desktop\pn-pipeline pn-pipeline.old
+# copy the new folder into place, then:
+cd C:\Users\Administrator\Desktop\pn-pipeline
+Copy-Item ..\pn-pipeline.old\config.psd1 .
+Get-ChildItem -Recurse | Unblock-File
+Import-Module .\PnPipeline.psd1 -Force
+(Get-Module PnPipeline).Version   # expect 2.1.0
+```
+
+Three things that bite:
+
+- **`Unblock-File` again.** Execution policy is per-user and already set, but the Mark of
+  the Web is per *file* — every newly copied file carries it.
+- **Replace the folder, do not merge into it.** `PnPipeline.psm1` dot-sources *every*
+  `.ps1` under `Private\` and `Public\`, so any stale file left behind is still loaded.
+- **Do not swap mid-batch.** `status` must show no active `BatchId`. The manifest format is
+  unchanged so a resume would work, but there is no reason to find out during a live batch.
+
+Keep `pn-pipeline.old` until the first batch on the new code completes, then delete it.
+
 ## Step 3 — Install and open Platinum Notes 10
 
 1. Install it **as the same account** that will run the pipeline, and **launch it once by
