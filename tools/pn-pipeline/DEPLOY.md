@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **150
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **151
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -155,7 +155,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 150, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 151, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -180,7 +180,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.1.4
+(Get-Module PnPipeline).Version   # expect 2.2.0
 ```
 
 Three things that bite:
@@ -1177,6 +1177,36 @@ alive. **Signing out kills the pipeline mid-batch.**
 Logs: `Root\logs\pipeline-<date>.log`, one event per line, six tab-separated fields, pruned
 after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 
+## Recovering a batch parked at `processed`
+
+Only needed for a batch created **before 2.2.0**. If the handover to Platinum Notes failed
+back then, Process advanced the phase anyway, so the batch is stuck: every resume enters
+Collect, finds nothing, and stops systemically — while the albums are already deleted from
+the source and sitting in `PnInputDir`.
+
+Nothing is lost. The staged tracks are still there because Housekeep never ran; the batch
+just needs winding back to before Process:
+
+```powershell
+Import-Module .\PnPipeline.psd1 -Force
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    $m = Get-PnActiveManifest -Config $c
+    if ($null -eq $m) { "no active batch"; return }
+    "batch $($m.BatchId) is at '$($m.Phase)'"
+    "staged tracks present: $(@(Get-ChildItem -LiteralPath $c.PnInputDir -Recurse -File -ErrorAction SilentlyContinue).Count)"
+    if ($m.Phase -eq 'processed') {
+        Set-PnManifestPhase -Config $c -Manifest $m -Phase 'pulled'
+        "rewound to 'pulled' - Stage then Process will run again on the next tick"
+    }
+} "$PWD\config.psd1"
+```
+
+`pulled` rather than `staged`, so Stage runs too and sweeps anything stray out of
+`PnOutputDir` first. Fix the ADD FOLDER problem before re-running, or it will simply hold
+the batch again — which from 2.2.0 is what it is supposed to do.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -1195,6 +1225,8 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
+| `ADD FOLDER did not open the Browse For Folder dialog.` | The computed click point missed, or UIPI blocked the synthetic input | Run step 10's geometry probe and watch where the cursor parks. From 2.2.0 the batch is **held**, not advanced, so fixing the click and re-running is all that is needed |
+| Systemic stop `no outputs found`, immediately after a `pn control failed` or `processing never started` line | Module older than 2.2.0. Process advanced to `processed` even though nothing was ever enqueued, so Collect looked for outputs that could not exist — and a resume re-entered Collect and did it again | Update to 2.2.0, then rewind the parked batch — see **Recovering a batch parked at `processed`** below |
 | **Everything stops right after an ntfy warning** | Two different things look identical here. **(1)** Module older than 2.1.4: `Invoke-RestMethod` had no timeout, so an ntfy host that drops packets costs ~22s per call and one that accepts but never answers blocks forever. **(2)** The PN preflight failed, so `Start-PnPipeline` alerted and **returned by design** | Update to 2.1.4 (bounded by `NtfyTimeoutSeconds`, default 10). Then check the log for `preflight` lines — see below |
 | **The same album is pulled, shipped, then found again next tick — forever** | Module older than 2.1.3 and the album name contains `[` or `]`. `RemoveFiles` takes a file **mask**, so `Album One [2019]` is a character set that matches nothing and the source is never deleted. The result was discarded, so nothing said so | Update the module. 2.1.3 escapes the mask and logs `ERROR` plus an alert when a delete fails |
 | `scan-hostkey` fails with `The property 'SavedSession' cannot be found` | Module older than 2.1.2 **and** the config sets `DownloadSession`. A saved session has nothing to pin | Skip step 7(d) — see the callout there. Update the module for a message that says so |

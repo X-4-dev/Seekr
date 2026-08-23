@@ -189,7 +189,25 @@ function Invoke-PnProcessPhase {
     Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
         -Message "$($paths.Count) track(s) in $([math]::Round($elapsed,1)) min, reason=$($result.Reason)"
 
-    # A stall is NOT fatal: Collect ships what finished and quarantines the rest.
+    # The worker separates "processing never began" from "processing began and did not
+    # finish", and that distinction is load-bearing here.
+    #
+    # If the handover failed -- ADD FOLDER never opened, START was never pressed -- then
+    # NOTHING was enqueued and no output can ever exist. Advancing to 'processed' sends
+    # Collect looking for outputs that cannot be there, which stops the pipeline
+    # systemically; and because the phase has moved, a resume re-enters Collect and does
+    # it again, forever, with the albums already deleted from the source. Hold the batch
+    # at its current phase instead so the enqueue can simply be retried.
+    if ($result.PSObject.Properties['Started'] -and -not $result.Started) {
+        Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
+            -Message "handover to Platinum Notes failed, batch held: $($result.Reason)"
+        Add-PnPendingAlert -Config $Config `
+            -Message "Platinum Notes never started for batch $($Manifest.BatchId): $($result.Reason)"
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
+    }
+
+    # A stall is NOT fatal: processing began, so Collect ships what finished and
+    # quarantines the rest.
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message $result.Reason -Manifest $Manifest)
 }

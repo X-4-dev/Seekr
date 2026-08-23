@@ -276,3 +276,58 @@ Describe 'Pull when the remote delete fails' {
         Test-Path -LiteralPath $alerts | Should -BeTrue
     }
 }
+
+Describe 'Process when Platinum Notes never started' {
+    BeforeEach {
+        $script:root3 = Join-Path $TestDrive 'nostart'
+        if (Test-Path $script:root3) { Remove-Item $script:root3 -Recurse -Force }
+        $script:cfg3 = @{
+            Root        = $script:root3
+            BatchesDir  = (Join-Path $script:root3 'batches')
+            FailedDir   = (Join-Path $script:root3 'failed')
+            StateDir    = (Join-Path $script:root3 'state')
+            LogDir      = (Join-Path $script:root3 'logs')
+            PnInputDir  = (Join-Path $script:root3 '2process')
+            PnOutputDir = (Join-Path $script:root3 'processed')
+            NtfyUrl     = 'https://ntfy.sh/x'
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+            New-Item -ItemType Directory -Path $script:cfg3[$k] -Force | Out-Null
+        }
+        $d = Join-Path $script:cfg3.PnInputDir 'Artist\Album'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d '01.flac') -Value 'a'
+    }
+
+    It 'holds the batch at staged instead of advancing to processed' {
+        # ADD FOLDER never opening means NOTHING was enqueued. Advancing to 'processed'
+        # sends Collect looking for outputs that cannot exist, which stops the pipeline
+        # systemically -- and a resume re-enters Collect and does it again, forever, with
+        # the albums already deleted from the source. The batch must stay where it is so
+        # the enqueue can simply be retried.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg3 } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $w = [PSCustomObject]@{}
+            $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                return [PSCustomObject]@{
+                    Success = $false
+                    Started = $false
+                    Reason  = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.'
+                }
+            }
+            $m = New-PnManifest -BatchId 'B9' -Now (Get-Date) -Units @(
+                [PSCustomObject]@{
+                    Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 })
+                })
+            $m.Phase = 'staged'
+            Save-PnManifest -Config $c -Manifest $m
+            $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+            return [PSCustomObject]@{ Success = $res.Success; Outcome = $res.Outcome; Phase = $m.Phase }
+        }
+        $r.Success | Should -BeFalse
+        $r.Phase   | Should -Be 'staged'      # NOT advanced
+    }
+}

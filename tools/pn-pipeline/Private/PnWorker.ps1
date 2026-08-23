@@ -304,7 +304,7 @@ function New-PnMockWorker {
             Set-Content -LiteralPath ([System.IO.Path]::Combine($destDir, "$base`_pn.mp3")) -Value 'mock' -Encoding UTF8
         }
 
-        return [PSCustomObject]@{ Success = $true; Reason = 'mock' }
+        return [PSCustomObject]@{ Success = $true; Started = $true; Reason = 'mock' }
     }
 
     return $obj
@@ -319,7 +319,7 @@ function New-PnRealWorker {
         param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
 
         if ($AudioPaths.Count -eq 0) {
-            return [PSCustomObject]@{ Success = $false; Reason = 'no audio files' }
+            return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'no audio files' }
         }
 
         $outRoot  = $OutputRoot
@@ -336,7 +336,8 @@ function New-PnRealWorker {
             Invoke-PnStartButton
         }
         catch {
-            return [PSCustomObject]@{ Success = $false; Reason = "pn control failed: $($_.Exception.Message)" }
+            # Nothing was enqueued: the handover itself failed.
+            return [PSCustomObject]@{ Success = $false; Started = $false; Reason = "pn control failed: $($_.Exception.Message)" }
         }
 
         $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
@@ -345,7 +346,7 @@ function New-PnRealWorker {
         if (-not $started.Started) {
             # Nothing at all appeared, twice. That is a control failure, not a batch of
             # bad albums, so it must not be allowed to quarantine the whole batch.
-            return [PSCustomObject]@{ Success = $false; Reason = 'processing never started' }
+            return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
         }
 
         $result = Wait-PnOutput `
@@ -360,11 +361,13 @@ function New-PnRealWorker {
             }.GetNewClosure()
 
         if ($result.Completed) {
-            return [PSCustomObject]@{ Success = $true; Reason = 'complete' }
+            return [PSCustomObject]@{ Success = $true; Started = $true; Reason = 'complete' }
         }
         # A stall is not fatal to the batch: Collect ships whatever completed and
         # quarantines the remainder.
-        return [PSCustomObject]@{ Success = $false; Reason = $result.Reason }
+        # Started = true: output did begin appearing, so 'stalled' and 'ceiling' leave
+        # real work behind. Collect ships what finished and quarantines the remainder.
+        return [PSCustomObject]@{ Success = $false; Started = $true; Reason = $result.Reason }
     }
 
     return $obj
