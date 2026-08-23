@@ -164,6 +164,61 @@ Three things that bite:
 
 Keep `pn-pipeline.old` until the first batch on the new code completes, then delete it.
 
+### Survey what the earlier steps left behind
+
+No diagnostic in this guide caches anything **in the module folder** — step 8 keeps its
+inventory in `$PnAlbums`, which is a variable in your PowerShell session and dies with the
+window. But steps 7 through 11 do leave state in four other places, and a swapped code folder
+does not clear any of it:
+
+```powershell
+Import-Module .\PnPipeline.psd1 -Force
+"module version   : $((Get-Module PnPipeline).Version)"
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    "enabled flag     : $(Test-Path -LiteralPath ([IO.Path]::Combine($c.StateDir,'enabled')))"
+    "drain flag       : $(Test-Path -LiteralPath ([IO.Path]::Combine($c.StateDir,'drain')))"
+
+    $att = @(Get-ChildItem -LiteralPath $c.StateDir -Filter 'attempts-*.psd1' -ErrorAction SilentlyContinue)
+    "attempt counters : $($att.Count)"
+    $att | ForEach-Object { "     $($_.Name)" }
+
+    $m = Get-PnActiveManifest -Config $c
+    if ($null -eq $m) { "active batch     : none" }
+    else { "active batch     : $($m.BatchId) at phase '$($m.Phase)'   <-- WOULD BE RESUMED" }
+
+    "PnInputDir       : $(@(Get-ChildItem -LiteralPath $c.PnInputDir  -Force -ErrorAction SilentlyContinue).Count) item(s)   <-- must be 0"
+    "PnOutputDir      : $(@(Get-ChildItem -LiteralPath $c.PnOutputDir -Force -ErrorAction SilentlyContinue).Count) item(s)   <-- must be 0"
+    "failed entries   : $(@(Get-ChildItem -LiteralPath $c.FailedDir -Directory -ErrorAction SilentlyContinue).Count)"
+    "BatchTargetTracks: $($c.BatchTargetTracks)"
+    foreach ($k in @('LocalCompletedRoot','LocalMusicDownloadRoot')) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$c[$k])) { "leftover key     : $k = $($c[$k])" }
+    }
+} "$PWD\config.psd1"
+```
+
+| Line | Wanted | If not |
+| --- | --- | --- |
+| `module version` | `2.1.0` | Stale folder, or an old session still holding the previous import |
+| `active batch` | `none` | **The serious one — see below** |
+| `attempt counters` | `0` | A stale counter silently excludes that album from every Assemble. Delete the file, or clear it with `retry -Album` |
+| `PnInputDir` / `PnOutputDir` | `0` items | Step 10's `ProbeArtist` trees or step 11's rehearsal. Leftovers in `PnInputDir` join the first real batch via ADD FOLDER; leftovers in `PnOutputDir` get quarantined as orphaned output |
+| `enabled flag` | `False` until you mean it | Step 11 enabled it and never disabled it |
+| `leftover key` | absent | Harmless with the WinSCP transfer, which ignores them, but step 11 said to remove them |
+
+> **An active batch left at a non-`done` phase is resumed, not replaced.** If step 11's
+> rehearsal left a manifest behind, the watcher picks it up on the next tick and tries to Pull
+> `Rehearsal A\Album One` — **through the WinSCP transfer, from the real server**, where that
+> path does not exist. Every pull fails, the attempt counters climb, and the albums are
+> quarantined by record. It looks exactly like a broken pipeline and is not one. Delete the
+> stale batch directory under `Root\batches\` before going near step 12.
+
+Two more places nothing on this machine will clean up for you:
+
+- `/music_download/ZZ_PnProbe` **on the server**, from step 9. Delete it or beets imports it.
+- `C:\pn-rehearsal` and `%TEMP%\pnprobe *`, from steps 11 and 9.
+
 ## Step 3 — Install and open Platinum Notes 10
 
 1. Install it **as the same account** that will run the pipeline, and **launch it once by
