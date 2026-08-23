@@ -379,7 +379,19 @@ function New-PnWinScpTransfer {
         $s = $this.OpenSession()
         try {
             $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
-            $s.RemoveFiles($remote) | Out-Null
+
+            # RemoveFiles takes a file MASK, not a literal path, and '[2019]' is a
+            # character set in WinSCP's mask syntax. An unescaped bracketed album name
+            # therefore matches nothing and the delete silently removes NOTHING -- while
+            # GetFiles("$remote/*") works, because there the mask component is '*' and the
+            # directory part is literal. Measured against a real server 2026-08-23: the
+            # album stayed in CompletedPath and was reprocessed on the next tick.
+            #
+            # EscapeFileMask escapes only the final component, which is exactly the part
+            # treated as a mask -- verified for a bracketed parent directory too.
+            $s.RemoveFiles([WinSCP.RemotePath]::EscapeFileMask($remote)) | Out-Null
+
+            # FileExists takes a literal path, so the unescaped form is correct here.
             return (-not $s.FileExists($remote))
         }
         finally { $s.Dispose() }

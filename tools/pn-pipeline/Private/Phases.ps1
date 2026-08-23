@@ -105,10 +105,26 @@ function Invoke-PnPullPhase {
 
         # Verified, so the source can go. This is the one delete that does not wait
         # for Housekeep, because it is what stops Assemble re-discovering the album.
-        $null = $Transfer.RemoveRemoteAlbum($a.RelPath)
+        #
+        # Its result must NOT be discarded. A delete that fails leaves the album in
+        # CompletedPath, so the next Assemble finds it again: pulled, mastered, shipped,
+        # rediscovered, forever, re-shipping over itself each cycle. Measured against a
+        # real server -- an unescaped bracketed name deleted nothing at all -- and the
+        # discarded return value made it completely silent.
+        $removed = $false
+        try { $removed = $Transfer.RemoveRemoteAlbum($a.RelPath) } catch { $removed = $false }
+
         Clear-PnAttempt -Config $Config -Key $a.RelPath
-        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-            -Album $a.RelPath -Message 'pulled and verified'
+        if ($removed) {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message 'pulled and verified'
+        }
+        else {
+            Write-PnLog -Config $Config -Level 'ERROR' -Event 'pull' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message 'pulled, but the source could NOT be deleted; it will be assembled again'
+            Add-PnPendingAlert -Config $Config `
+                -Message "Pulled $($a.RelPath) but could not delete it from the source; it will be processed again until that is fixed."
+        }
     }
 
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'pulled'

@@ -215,3 +215,64 @@ Describe 'Pipeline phases' {
             Should -BeTrue
     }
 }
+
+Describe 'Pull when the remote delete fails' {
+    BeforeEach {
+        $script:root2 = Join-Path $TestDrive 'delfail'
+        if (Test-Path $script:root2) { Remove-Item $script:root2 -Recurse -Force }
+        $script:cfg2 = @{
+            Root                 = $script:root2
+            BatchesDir           = (Join-Path $script:root2 'batches')
+            FailedDir            = (Join-Path $script:root2 'failed')
+            StateDir             = (Join-Path $script:root2 'state')
+            LogDir               = (Join-Path $script:root2 'logs')
+            PnInputDir           = (Join-Path $script:root2 '2process')
+            PnOutputDir          = (Join-Path $script:root2 'processed')
+            MaxTransientAttempts = 3
+            NtfyUrl              = 'https://ntfy.sh/x'
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+            New-Item -ItemType Directory -Path $script:cfg2[$k] -Force | Out-Null
+        }
+    }
+
+    It 'records the failure instead of ignoring it' {
+        # A delete that fails leaves the album in /completed, so the very next Assemble
+        # finds it again: the album is pulled, mastered, shipped and then rediscovered,
+        # forever, re-shipping over itself each time. Measured against a real server --
+        # RemoveFiles takes a MASK, so a bracketed album name deleted nothing at all.
+        # Discarding the result made that completely silent.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg2 } {
+            param($c)
+            Mock Invoke-RestMethod { }
+
+            $t = [PSCustomObject]@{}
+            $t | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
+                param([string]$RelPath, [string]$LocalDir)
+                New-Item -ItemType Directory -Path $LocalDir -Force | Out-Null
+                Set-Content -LiteralPath ([IO.Path]::Combine($LocalDir, '01.flac')) -Value 'a'
+                return $true
+            }
+            $t | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+                param([string]$RelPath)
+                return $false          # the delete did not take
+            }
+
+            $m = New-PnManifest -BatchId 'B1' -Now (Get-Date) -Units @(
+                [PSCustomObject]@{
+                    Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album [2019]'; TrackCount = 1; Bytes = [long]1 })
+                })
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m | Out-Null
+        }
+
+        $log = @(Get-ChildItem -LiteralPath $script:cfg2.LogDir -Filter '*.log' |
+                 ForEach-Object { Get-Content -LiteralPath $_.FullName })
+        ($log -join "`n") | Should -Match 'ERROR'
+        ($log -join "`n") | Should -Match 'Album \[2019\]'
+
+        $alerts = Join-Path $script:cfg2.StateDir 'pending-alerts.txt'
+        Test-Path -LiteralPath $alerts | Should -BeTrue
+    }
+}

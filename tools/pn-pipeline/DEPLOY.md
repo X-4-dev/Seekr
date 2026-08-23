@@ -12,23 +12,32 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **148
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **149
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
 Assemble has since been changed to bounded enumeration — it descends one artist at a time
 and stops when the batch is full, instead of walking the whole of `/completed` first — and
-the quiet period was removed with it. That is covered by tests but has **not** run against a
-real server, so add it to the list below.
+the quiet period was removed with it.
 
-Three things have **never run**, and all three are on this deployment's path:
+**The WinSCP transfer is no longer unproven.** On 2026-08-23 the whole phase machine ran
+against a real SFTP server (an isolated fixture on `store5`) with the mock worker: Assemble,
+Pull, Stage, Process, Collect, Ship and Housekeep, twice over. It exercised a multi-album
+artist, an album named `Album One [2019]`, a flat album with audio directly in the top-level
+entry, and a non-audio `cover.jpg` riding along. `/completed` drained; `/music_download`
+received every album with its structure intact. `scan-hostkey`, `ListUnitNames`,
+`ListUnitAlbums`, `ListAlbums`, `PullAlbum`, `PushAlbum`, `RemoveRemoteAlbum` and
+`Get-PnBoundedBatchUnit` all ran against that server.
+
+That run found two real defects, both now fixed — see **2.1.3** in the troubleshooting table.
+
+What remains unproven is only the Platinum Notes half:
 
 | Unproven | Why it matters | Closed by |
 | --- | --- | --- |
-| **The WinSCP transfer** | `New-PnWinScpTransfer` has never touched a real server. Pull deletes the album from `/completed` the moment it verifies. | Steps 8 and 9 |
 | **ADD FOLDER on a non-C: path** | `BFFM_SETSELECTION` is verified for a deep temp path, but only on C:. `D:\2process` is expected to work, not known to. | Step 10 |
 | **This machine's window geometry** | The START and ADD FOLDER click points are computed from the window edges and DPI. A missed click looks exactly like Platinum Notes failing. | Steps 10 and 12 |
-| **Bounded assemble over SFTP** | `ListUnitNames` / `ListUnitAlbums` on the WinSCP seam are tested only against the Local seam and a spy. | Steps 8b and 12 |
+| **The real PN worker end to end** | The server run used the mock worker. Platinum Notes itself has only ever run on the dev box. | Steps 10 and 12 |
 
 > **The one irreversible thing.** Pull deletes each album from `/completed` as soon as the
 > copy verifies, and that delete is what stops Assemble re-discovering it. There is no
@@ -125,7 +134,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 148, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 149, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -150,7 +159,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.1.2
+(Get-Module PnPipeline).Version   # expect 2.1.3
 ```
 
 Three things that bite:
@@ -1111,6 +1120,7 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
+| **The same album is pulled, shipped, then found again next tick — forever** | Module older than 2.1.3 and the album name contains `[` or `]`. `RemoveFiles` takes a file **mask**, so `Album One [2019]` is a character set that matches nothing and the source is never deleted. The result was discarded, so nothing said so | Update the module. 2.1.3 escapes the mask and logs `ERROR` plus an alert when a delete fails |
 | `scan-hostkey` fails with `The property 'SavedSession' cannot be found` | Module older than 2.1.2 **and** the config sets `DownloadSession`. A saved session has nothing to pin | Skip step 7(d) — see the callout there. Update the module for a message that says so |
 | `Cannot find type [WinSCP.Session]` | Module older than 2.1.1. `OpenSession` named the type before anything loaded the assembly, so it only worked in a session that had already run `scan-hostkey` | Update the module. As a one-off unblock, run `.\pn-pipeline.ps1 scan-hostkey` first in that window |
 | A listing runs for 15+ minutes and looks hung | Normal — one SFTP round trip per directory, ~0.83 s each on this deployment. `ListAlbums` itself prints nothing until it finishes | Step 8's walk shows progress; Ctrl+C is safe there (read-only) |
