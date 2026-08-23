@@ -12,7 +12,7 @@ command with an expected result, or a decision.
 ## What is already proven, and what this run is testing
 
 The pipeline had a full live run on the dev box on 2026-08-21 — 3 albums, 3 artists, real
-audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **153
+audio, real Platinum Notes — and every phase from Assemble to Housekeep behaved. **156
 Pester tests pass.** So the phase machine, the manifest resume, the ADD FOLDER enqueue and
 the output-settling logic are not what you are testing here.
 
@@ -156,7 +156,7 @@ broken code:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Tests Passed: 153, Failed: 0`.** These need no Platinum Notes, no desktop and no
+**Expect `Tests Passed: 156, Failed: 0`.** These need no Platinum Notes, no desktop and no
 network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ### Replacing an existing copy
@@ -181,7 +181,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.2.1
+(Get-Module PnPipeline).Version   # expect 2.3.0
 ```
 
 Three things that bite:
@@ -854,9 +854,18 @@ gets right — then drive the dialog.
 2. **Platinum Notes' own queue is empty.** If a previous manual run left items in the list,
    START processes those as well and the output you inspect is not the output you staged.
    Clear the queue in the UI first.
-3. **The session is rendering and will not lock.** Synthetic clicks land on a real desktop
-   or nowhere. Turn off the screen saver and the lock timeout *before* you start — see
-   step 16, which applies here too, not only to unattended running.
+3. **The session is rendering, will not lock, and Platinum Notes is the window in front.**
+   Synthetic clicks land on a real desktop or nowhere. Turn off the screen saver and the
+   lock timeout *before* you start — see step 16, which applies here too, not only to
+   unattended running.
+
+   **Do not sit watching the PowerShell terminal while it runs.** Windows refuses
+   `SetForegroundWindow` to a process that does not own the current foreground window, so
+   a focused terminal keeps Platinum Notes behind it — and because `GetWindowRect` reports
+   PN's true coordinates even when obscured, the click is computed correctly and lands on
+   the terminal instead. From 2.3.0 that is detected and refused with a named error rather
+   than clicked blind, but the run still fails. Start it, then click on Platinum Notes or
+   leave the desktop alone.
 4. **You have a real audio file to copy in** — 30 seconds or longer. Pull one off the
    Download Server, or use any track already on the box.
 
@@ -1246,7 +1255,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
-| `ADD FOLDER did not open the Browse For Folder dialog.` | Most often a **cold Platinum Notes**: the window and the named pipe come up before the UI will take input, and the first click is lost. Otherwise the computed point missed, or UIPI blocked the synthetic input | 2.2.1 waits for `WaitForInputIdle` on a cold launch and re-clicks ADD FOLDER once. If it still fails, run step 10's geometry probe and watch where the cursor parks. The batch is **held**, not advanced |
+| `Could not bring Platinum Notes to the foreground, so no click can be trusted.` | **The most likely cause of a missed click.** Windows refuses `SetForegroundWindow` to a process that does not own the current foreground window — so watching or clicking the PowerShell terminal is enough. `GetWindowRect` still returns PN's true coordinates while obscured, so the click was correct and landed on the terminal | Leave Platinum Notes visible and click away from other windows. From 2.3.0 this is detected and refused rather than clicked blind |
+| `ADD FOLDER did not open the Browse For Folder dialog.` | Before 2.3.0, usually the foreground problem above. Otherwise a **cold Platinum Notes**: the window and the named pipe come up before the UI will take input, and the first click is lost. Otherwise the computed point missed, or UIPI blocked the synthetic input | 2.2.1 waits for `WaitForInputIdle` on a cold launch and re-clicks ADD FOLDER once. If it still fails, run step 10's geometry probe and watch where the cursor parks. The batch is **held**, not advanced |
 | Tracks are queued in Platinum Notes but never start | The START click was lost — ordinary on a cold start | Nothing to fix: the worker re-clicks once via `Wait-PnProcessingStarted`. Only two failed attempts is a real failure. If you saw this in step 10, that snippet was missing the retry before 2.2.1 |
 | Systemic stop `no outputs found`, immediately after a `pn control failed` or `processing never started` line | Module older than 2.2.0. Process advanced to `processed` even though nothing was ever enqueued, so Collect looked for outputs that could not exist — and a resume re-entered Collect and did it again | Update to 2.2.0, then rewind the parked batch — see **Recovering a batch parked at `processed`** below |
 | **Everything stops right after an ntfy warning** | Two different things look identical here. **(1)** Module older than 2.1.4: `Invoke-RestMethod` had no timeout, so an ntfy host that drops packets costs ~22s per call and one that accepts but never answers blocks forever. **(2)** The PN preflight failed, so `Start-PnPipeline` alerted and **returned by design** | Update to 2.1.4 (bounded by `NtfyTimeoutSeconds`, default 10). Then check the log for `preflight` lines — see below |

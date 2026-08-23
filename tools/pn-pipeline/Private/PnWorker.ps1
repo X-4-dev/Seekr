@@ -214,7 +214,12 @@ function Invoke-PnAddFolder {
 
     [void](Assert-PnDpiAware)
     $win = Get-PnMainWindow
-    Set-PnForeground -Handle $win.Handle
+    if (-not (Set-PnForeground -Handle $win.Handle)) {
+        throw ("Could not bring Platinum Notes to the foreground, so no click can be trusted. " +
+               "Windows refuses SetForegroundWindow to a process that does not own the current " +
+               "foreground window -- close or click away from any window you are working in " +
+               "(the PowerShell terminal counts) and leave Platinum Notes visible.")
+    }
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle
     # Measured against the real window: ADD FOLDER sits 146.7 DIP right of the left
@@ -234,8 +239,9 @@ function Invoke-PnAddFolder {
         -TimeoutSeconds $DialogTimeoutSeconds -Attempts 2 `
         -GetNow { Get-Date } `
         -Click {
-            Set-PnForeground -Handle $handle
-            [PnUi]::ClickAt($x, $y)
+            # Never click blind: an obscured Platinum Notes has correct coordinates and
+            # the click would land on whatever is on top instead.
+            if (Set-PnForeground -Handle $handle) { [PnUi]::ClickAt($x, $y) }
         }.GetNewClosure() `
         -FindDialog {
             Start-Sleep -Milliseconds 400
@@ -273,7 +279,12 @@ function Invoke-PnStartButton {
 
     [void](Assert-PnDpiAware)
     $win = Get-PnMainWindow
-    Set-PnForeground -Handle $win.Handle
+    if (-not (Set-PnForeground -Handle $win.Handle)) {
+        # Not fatal here: Wait-PnProcessingStarted re-clicks, and by then the Browse
+        # dialog has closed so the foreground usually settles back onto Platinum Notes.
+        Write-Warning 'Platinum Notes is not in the foreground; the START click may be lost.'
+        return
+    }
 
     $geo = Get-PnWindowGeometry -Handle $win.Handle
     $x = [int]($geo.Right - (146.7 * $geo.Scale))

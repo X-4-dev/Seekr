@@ -27,6 +27,9 @@ public class PnUi {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -165,11 +168,72 @@ function Get-PnWindowGeometry {
     }
 }
 
+function Assert-PnForegroundWindow {
+    <#
+        Brings a window forward and VERIFIES it got there, retrying a few times.
+
+        SetForegroundWindow is refused by Windows for a process that does not own the
+        current foreground window and has had no recent user input -- which is exactly the
+        state when the operator is watching or clicking the PowerShell terminal. The call
+        returns FALSE and the old code discarded it.
+
+        That is not a cosmetic omission. GetWindowRect returns Platinum Notes' true screen
+        coordinates even while it is completely obscured, so the computed click point stays
+        correct and ClickAt fires a real click at it -- onto whatever window is on top,
+        usually the terminal. The symptom is "ADD FOLDER did not open the Browse For Folder
+        dialog", indistinguishable from a wrong coordinate or a broken install. Diagnosed
+        on the deployment server 2026-08-23; restarting Platinum Notes appeared to "fix" it
+        only because that made PN the foreground window.
+
+        Same family as SetProcessDpiAwareness, whose discarded HRESULT Assert-PnDpiAware
+        already guards. The lesson was learned once and not applied here.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][scriptblock]$SetForeground,
+        [Parameter(Mandatory)][scriptblock]$GetForeground,
+        [int]$Attempts = 3
+    )
+
+    foreach ($i in 1..$Attempts) {
+        & $SetForeground
+        if ((& $GetForeground) -eq $Handle) { return $true }
+    }
+    return $false
+}
+
 function Set-PnForeground {
+    <#
+        Returns whether the window actually reached the foreground. Callers must not
+        click if it did not.
+    #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][IntPtr]$Handle)
 
-    if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindow($Handle, 9) }
-    [void][PnUi]::SetForegroundWindow($Handle)
-    Start-Sleep -Milliseconds 900
+    $ok = Assert-PnForegroundWindow -Handle $Handle -Attempts 3 `
+        -GetForeground { [PnUi]::GetForegroundWindow() } `
+        -SetForeground {
+            if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindow($Handle, 9) }
+            [void][PnUi]::SetForegroundWindow($Handle)
+
+            # The documented way past the foreground lock: attach our input queue to the
+            # thread that currently owns the foreground, so we count as "the" foreground
+            # process for the duration of the call.
+            $target = [PnUi]::GetForegroundWindow()
+            if ($target -ne [IntPtr]::Zero -and $target -ne $Handle) {
+                $me = [PnUi]::GetCurrentThreadId()
+                $ownerPid = [uint32]0
+                $owner = [PnUi]::GetWindowThreadProcessId($target, [ref]$ownerPid)
+                if ($owner -ne 0 -and $owner -ne $me) {
+                    [void][PnUi]::AttachThreadInput($me, $owner, $true)
+                    [void][PnUi]::SetForegroundWindow($Handle)
+                    [void][PnUi]::AttachThreadInput($me, $owner, $false)
+                }
+            }
+            Start-Sleep -Milliseconds 400
+        }.GetNewClosure()
+
+    Start-Sleep -Milliseconds 500
+    return $ok
 }

@@ -302,3 +302,46 @@ Describe 'Wait-PnDialogOpen' {
         $r.Handle   | Should -Not -Be ([IntPtr]::Zero)
     }
 }
+
+Describe 'Assert-PnForegroundWindow' {
+    It 'reports success once the window really is in the foreground' {
+        $r = InModuleScope PnPipeline {
+            $script:tries = 0
+            Assert-PnForegroundWindow -Handle ([IntPtr]99) `
+                -SetForeground { $script:tries++ } `
+                -GetForeground { [IntPtr]99 } `
+                -Attempts 3
+        }
+        $r | Should -BeTrue
+    }
+
+    It 'reports failure when the foreground lock keeps the window behind' {
+        # SetForegroundWindow is REFUSED for a process that does not own the current
+        # foreground window -- which is the case whenever the operator is clicking around
+        # in the PowerShell terminal. GetWindowRect still returns Platinum Notes' true
+        # screen coordinates even while it is obscured, so the computed point is right and
+        # the synthetic click lands on whatever is on top instead. Discarding the BOOL made
+        # that indistinguishable from a wrong coordinate.
+        $r = InModuleScope PnPipeline {
+            $script:tries = 0
+            Assert-PnForegroundWindow -Handle ([IntPtr]99) `
+                -SetForeground { $script:tries++ } `
+                -GetForeground { [IntPtr]7 } `
+                -Attempts 3
+        }
+        $r | Should -BeFalse
+    }
+
+    It 'retries before giving up' {
+        $r = InModuleScope PnPipeline {
+            $script:tries = 0
+            $ok = Assert-PnForegroundWindow -Handle ([IntPtr]99) `
+                -SetForeground { $script:tries++ } `
+                -GetForeground { if ($script:tries -ge 2) { [IntPtr]99 } else { [IntPtr]7 } } `
+                -Attempts 3
+            [PSCustomObject]@{ Ok = $ok; Tries = $script:tries }
+        }
+        $r.Ok    | Should -BeTrue
+        $r.Tries | Should -Be 2
+    }
+}
