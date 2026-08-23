@@ -52,9 +52,40 @@ You should see `PnPipeline.psd1` and `pn-pipeline.ps1` sitting directly in it. I
 rather clone the whole repo so updates are a `git pull`, clone it and then `cd` into its
 `tools\pn-pipeline` — everything below works unchanged from there.
 
+Copy it however you like — RDP clipboard drag-and-drop, a mapped drive, `scp`, or a clone.
+The path above is the Administrator profile's Desktop, so **log on as the account that will
+run the pipeline** and put it there as that account. Whichever account this is, it is the
+one that must be logged on for step 16.
+
+**Unblock the files and allow scripts to run.** A folder that arrived over RDP, a share or a
+browser carries the Mark of the Web on every file, and a fresh Windows Server refuses to run
+unsigned scripts at all. Both failures happen at the *first* `.\pn-pipeline.ps1` call and
+neither error mentions the real cause:
+
+```powershell
+Get-ChildItem -Recurse | Unblock-File
+Get-ExecutionPolicy -Scope CurrentUser
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force
+```
+
+`RemoteSigned` is enough — the scripts are local and now unblocked. If Group Policy pins the
+machine policy and `Set-ExecutionPolicy` is overridden, run everything through
+`powershell.exe -ExecutionPolicy Bypass -File .\pn-pipeline.ps1 <command>` instead, and add
+`-ExecutionPolicy Bypass` to the scheduled task at step 15.
+
 > The `Root` you set at step 5 is the pipeline's **state** directory (`batches\`, `failed\`,
 > `state\`, `logs\`) and must be a different path from this one. Pointing `Root` at the code
 > folder buries the working directories in among the module files.
+
+### A convention used throughout
+
+Any block below that starts `& (Get-Module PnPipeline)` reaches inside the module, because
+only `Start-PnPipeline` and `Invoke-PnCommand` are exported. **That requires
+`Import-Module .\PnPipeline.psd1 -Force` to have run in the current session** — it is shown
+where a step first needs it, but if you open a new PowerShell window, run it again. The
+`"$PWD\config.psd1"` argument likewise assumes you are still in the base directory.
+
+`.\pn-pipeline.ps1` needs neither — it imports the module itself.
 
 ## Step 2 — PowerShell and Pester
 
@@ -63,16 +94,29 @@ the module targets 5.1.
 
 ```powershell
 $PSVersionTable.PSVersion          # expect 5.1.x
+```
+
+Installing Pester needs the PowerShell Gallery, and a stock Windows Server reaches it over
+TLS 1.0 by default, which the Gallery refuses. The symptom is an unhelpful
+"Unable to resolve package source". Set the protocol for this session, and accept the NuGet
+provider prompt when it appears:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Install-Module Pester -Force -SkipPublisherCheck -Scope CurrentUser
 ```
 
 `-SkipPublisherCheck` is required — Windows ships a Microsoft-signed Pester 3.4.0 and the
-install is refused without it.
+install is refused without it. **This step is the only one that needs internet access from
+the server**; if the box has none, skip the tests and rely on the dev-box run, but know that
+you are then trusting the copy arrived intact.
 
-Then confirm the code is intact on this box:
+Then confirm the code is intact on this box. Import Pester 5 explicitly — the bundled 3.4.0
+also answers to `Invoke-Pester` and would fail every test with syntax errors that look like
+broken code:
 
 ```powershell
-powershell.exe -NoProfile -Command "Invoke-Pester .\tests"
+powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
 **Expect `Tests Passed: 140, Failed: 0`.** These need no Platinum Notes, no desktop and no
@@ -80,11 +124,22 @@ network. A failure here means stop and fix; nothing downstream is worth doing.
 
 ## Step 3 — Install and open Platinum Notes 10
 
-1. Install it, and **launch it once by hand and license it.** The pipeline never enters a
-   licence key or dismisses a first-run dialog; a modal on top of the main window is a
-   guaranteed missed click.
-2. Leave it running and note the exact path to `Platinum Notes.exe` — it goes in the
-   config as `PnExePath`.
+1. Install it **as the same account** that will run the pipeline, and **launch it once by
+   hand and license it.** The pipeline never enters a licence key or dismisses a first-run
+   dialog; a modal sitting on top of the main window is a guaranteed missed click, and the
+   pipeline cannot tell that from Platinum Notes failing.
+2. Find the executable — it installs per-user, so the path contains the account name and
+   will not match the dev box's:
+
+   ```powershell
+   Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'Platinum Notes.exe' |
+       Select-Object -ExpandProperty FullName
+   ```
+
+   Expect something like
+   `C:\Users\Administrator\AppData\Local\Programs\Mixed In Key\Platinum Notes 10\Platinum Notes.exe`.
+   That exact string goes in the config as `PnExePath`. If it returns nothing, check
+   `C:\Program Files` and `C:\Program Files (x86)` too.
 
 ## Step 4 — Set the three load-bearing Platinum Notes settings
 
@@ -102,9 +157,24 @@ checks them before anything moves.
 Platinum Notes has **no input-folder setting**. `PnInputDir` is the pipeline's own staging
 directory and can be any path. Only `PnOutputDir` has to agree with the application.
 
+**Close Platinum Notes after changing them.** These live in a .NET `user.config` that is
+written when the application exits, and step 7(b) reads that file. Checking before PN has
+flushed it reports the *old* values, or `Checked: False` if the file does not exist yet.
+
 ## Step 5 — Choose the working directories, and understand what owns them
 
-Pick three paths and put them in the config as `Root`, `PnInputDir`, `PnOutputDir`.
+Pick three paths and put them in the config as `Root`, `PnInputDir`, `PnOutputDir`. Unless
+you have a reason to differ, use the values `config.example.psd1` already carries — they are
+all on `D:`, which keeps the headroom check honest (see below):
+
+| Key | Value | What it is |
+| --- | --- | --- |
+| `Root` | `D:\pn-pipeline` | State: `batches\`, `failed\`, `state\`, `logs\`. **Not** the code folder from step 1 |
+| `PnInputDir` | `D:\2process` | The pipeline's staging tree; handed to ADD FOLDER |
+| `PnOutputDir` | `D:\processed` | Must equal Platinum Notes' own output folder from step 4 |
+
+If this server has no `D:`, put all three on `C:` — but change all three, not one, and
+re-read the headroom note below.
 
 > **`PnInputDir` and `PnOutputDir` must be dedicated to this pipeline and nothing else.**
 > Housekeep deletes *everything* under both at the end of every batch — it does not delete
@@ -118,8 +188,14 @@ Pick three paths and put them in the config as `Root`, `PnInputDir`, `PnOutputDi
 drive only**, not `PnInputDir`'s or `PnOutputDir`'s. Keep all three on the same volume, or
 the check is measuring the wrong disk.
 
-With the default `BatchMaxGB = 60` that is **122 GB free** before a batch will assemble.
-For a first run, size `BatchMaxGB` to what the volume actually has.
+With the defaults `BatchMaxGB = 60` and `DiskMarginGB = 2`, a full-size batch therefore needs
+`(60 x 2) + 2` = **122 GB free** on `Root`'s drive before it will assemble. Size `BatchMaxGB`
+to the volume: whatever free space you have, `BatchMaxGB` must be no more than
+`(free - DiskMarginGB) / 2`.
+
+Assemble degrades rather than failing — it drops whole units off the tail of the batch until
+what remains fits, and only refuses outright when a single unit will not fit. Step 8b reports
+this answer for your real data before you rely on it.
 
 ## Step 6 — Install WinSCP and write `config.psd1`
 
@@ -145,6 +221,36 @@ Fill in every key. Notes on the ones that bite:
 
 `config.psd1` is gitignored, so your credentials will not follow a `git add .` into the
 repo. Do not move it somewhere that is not.
+
+**Confirm the file still parses before going further.** It is a PowerShell data file, and a
+stray quote or a Windows path with an unescaped character gives an error at step 7 that
+points at the loader rather than at your typo:
+
+```powershell
+Import-PowerShellDataFile .\config.psd1
+```
+
+It should echo back every key you set.
+
+### What the SSH user must be allowed to do
+
+Read access is not enough, and the pipeline will **not** tell you if it is all you have:
+
+| Path | Needs | If missing |
+| --- | --- | --- |
+| `CompletedPath` | list, read, **and delete** | see below |
+| `MusicDownloadPath` | list, read, write, **and create directories** | Ship fails, retries 5 times, then gives up with an alert — noisy but safe |
+
+> **The delete is the dangerous one.** After a verified pull, Pull calls
+> `RemoveRemoteAlbum` and **discards the result** — that delete is what stops Assemble
+> re-discovering the album. If the SSH user cannot delete from `/completed`, the album is
+> pulled, mastered, shipped, housekept, and then found again by the very next Assemble.
+> It processes forever, re-shipping over the top of itself each time, and nothing in the
+> log says why. Confirm the account can delete in `/completed` before step 12 — step 13's
+> "the artist's folder **gone**" check is what catches it if you do not.
+
+Ship also needs to create intermediate directories, because WinSCP's `CreateDirectory` does
+not create parents — that is what step 9 exercises with a brand-new artist folder.
 
 ## Step 7 — Preflight: four checks before anything moves
 
@@ -309,17 +415,42 @@ exactly the shape that breaks a naive copy.
 ```
 
 Expect `push ok: True`, and `/music_download/ZZ_PnProbe/Probe Album [2026]/probe.txt` on
-the server. **Delete it from the server by hand** before beets sees it — the pipeline has
-no remove for `MusicDownloadPath`.
+the server.
+
+`push ok: False` with no exception means the upload ran but verification failed — the
+remote file count or a size did not match. `push ok:` never appearing at all means it threw,
+and the message names which of connect / create-directory / upload failed.
+
+**Delete the probe from the server** — the pipeline has no remove for `MusicDownloadPath`,
+so nothing will clean it up, and beets will eventually try to import it:
+
+```powershell
+ssh <user>@<downloadserver> "rm -rf '/music_download/ZZ_PnProbe'"
+```
+
+Do it now rather than after step 12, when a real batch is also landing in that directory.
 
 ## Step 10 — Prove ADD FOLDER against your real `PnInputDir`
 
 The second unexercised thing, and the one most likely to bite on a new box. Stage two fake
 albums with a same-named track in each — that is the case the pipe got wrong and ADD FOLDER
-gets right — then drive the dialog with nothing else running.
+gets right — then drive the dialog.
+
+**Four preconditions, all of which fail as a "missed click" if you skip them:**
+
+1. **`PnInputDir` is empty** apart from the two probe albums. ADD FOLDER is pointed at the
+   whole staging root, so anything else sitting there gets processed too.
+2. **Platinum Notes' own queue is empty.** If a previous manual run left items in the list,
+   START processes those as well and the output you inspect is not the output you staged.
+   Clear the queue in the UI first.
+3. **The session is rendering and will not lock.** Synthetic clicks land on a real desktop
+   or nowhere. Turn off the screen saver and the lock timeout *before* you start — see
+   step 16, which applies here too, not only to unattended running.
+4. **You have a real audio file to copy in** — 30 seconds or longer. Pull one off the
+   Download Server, or use any track already on the box.
 
 ```powershell
-# Two albums, same track name in both.
+# Two albums, same track name in both. Point this at a real track of 30s or more.
 $in = (& (Get-Module PnPipeline) { param($p) (Get-PnConfig -Path $p).PnInputDir } "$PWD\config.psd1")
 foreach ($rel in @('ProbeArtist A\Album One [2026]', 'ProbeArtist B\Album Two [2026]')) {
     $d = [IO.Path]::Combine($in, $rel)
@@ -376,21 +507,41 @@ LocalCompletedRoot     = 'C:\pn-rehearsal\completed'
 LocalMusicDownloadRoot = 'C:\pn-rehearsal\music_download'
 ```
 
-Put two or three folders of throwaway audio under `LocalCompletedRoot` in the same shape
-step 8 showed you (`Artist\Album\...`), then:
+Build a fake `/completed` in the same shape step 8 showed you. **The mock worker never opens
+these files** — it just writes a `_pn.mp3` stub per input — so empty files with audio
+extensions are enough, and there is no need to find real audio:
 
 ```powershell
+foreach ($rel in @('Rehearsal A\Album One [2020]', 'Rehearsal A\Album Two', 'Rehearsal B\Solo')) {
+    $d = [IO.Path]::Combine('C:\pn-rehearsal\completed', $rel)
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    1..3 | ForEach-Object { Set-Content -LiteralPath ([IO.Path]::Combine($d, "0$_ track.flac")) -Value 'x' }
+}
+New-Item -ItemType Directory -Force -Path 'C:\pn-rehearsal\music_download' | Out-Null
+```
+
+Two artists and a multi-album unit are deliberate: that is what exercises the mirrored
+paths and the never-split packing unit. Then:
+
+```powershell
+Import-Module .\PnPipeline.psd1 -Force
 .\pn-pipeline.ps1 enable
 Start-PnPipeline -ConfigPath "$PWD\config.psd1" -TransferKind Local -WorkerKind Mock -MaxTicks 3
 ```
 
-Note `-WorkerKind Mock` skips the Platinum Notes preflight — the mock does not read PN's
-settings — so this does not re-check step 7(b).
+`-MaxTicks 3` is enough for the queue above — one tick assembles and runs a batch to
+completion, and the spare ticks let a second batch form. `-WorkerKind Mock` **skips the
+Platinum Notes preflight** — the mock does not read PN's settings — so this does not
+re-check step 7(b), and a green rehearsal says nothing about PN being configured correctly.
 
 Expect afterwards: `LocalCompletedRoot` empty, the albums under `LocalMusicDownloadRoot`
 with their structure intact, `PnInputDir` and `PnOutputDir` empty, `Root\failed` empty, and
-`.\pn-pipeline.ps1 status` reporting no active batch. Then delete the rehearsal trees and
-the two `Local*` keys.
+`.\pn-pipeline.ps1 status` reporting no active batch.
+
+**Then clean up, all four:** delete `C:\pn-rehearsal`, remove the two `Local*` keys from
+`config.psd1`, empty `PnInputDir` and `PnOutputDir` of anything the rehearsal left, and
+`.\pn-pipeline.ps1 disable` so nothing runs while you edit the config for step 12. The
+retired manifests under `Root\batches` can stay — Assemble ignores anything marked `done`.
 
 ## Step 12 — The first real batch: one artist only
 
@@ -404,9 +555,15 @@ In `config.psd1`:
 BatchTargetTracks = 1        # temporary: one artist unit for the first real batch
 ```
 
-Then run exactly one tick, in the foreground, watching it:
+Run step 8b again first, now that the target is 1 — it prints exactly which artist and how
+many albums this is about to take, and whether the disk will hold them.
+
+Then run exactly one tick, in the foreground, watching it. Platinum Notes should be
+**closed** — the worker launches it itself and waits for its named pipe as a readiness
+signal:
 
 ```powershell
+Import-Module .\PnPipeline.psd1 -Force
 .\pn-pipeline.ps1 enable
 Start-PnPipeline -ConfigPath "$PWD\config.psd1" -MaxTicks 1 -Verbose
 ```
@@ -414,9 +571,15 @@ Start-PnPipeline -ConfigPath "$PWD\config.psd1" -MaxTicks 1 -Verbose
 `-MaxTicks 1` runs Assemble plus one full batch cycle and then stops, so a problem cannot
 roll straight on into a second batch. Real transfer, real Platinum Notes, real deletes.
 
-Because the queue is short of the target it does **not** wait for the quiet period —
-`BatchTargetTracks = 1` is met immediately. Once you restore the real target at step 15,
-the 20-minute quiet period applies again whenever the queue is under 500 tracks.
+The quiet period is **not** consulted here. Assemble only checks it when the selected batch
+comes in *under* `BatchTargetTracks`, and with the target at 1 any artist meets it
+immediately. Once you restore the real target at step 15, the check applies again whenever a
+selection lands under 500 tracks — and it then waits on the newest unit anywhere in the
+queue, including units the batch would not take.
+
+**If it stops partway,** the manifest at `Root\batches\<id>\manifest.json` records the last
+completed phase, and re-running resumes from there rather than starting over. That is the
+designed behaviour, not a stuck batch — check the phase before assuming anything is wrong.
 
 ## Step 13 — Verify the first batch, before anything else runs
 
@@ -443,6 +606,16 @@ Check all of these:
 | `PnInputDir`, `PnOutputDir` | **empty** |
 | `Root\failed` | empty |
 | One output file | plays, and its ID3 tags survived |
+
+The two server-side rows, concretely — substitute the artist the batch actually took:
+
+```powershell
+ssh <user>@<downloadserver> "ls -la '/completed' && find '/music_download/<Artist>' -type f | head -50"
+```
+
+The artist must be **absent** from the first listing and **present** in the second. An
+artist still sitting in `/completed` after a clean `housekeep: batch retired` is the delete
+permission problem from step 6, and it will reprocess on the next tick.
 
 The subtle failure to look for is a **truncated file**: `Wait-PnOutput` requires the output
 set to stop changing for a settle window and Collect waits for every file to be closed,
@@ -490,8 +663,15 @@ Only after step 13 is clean.
    ```
 
    With several thousand tracks queued it will run batch after batch without stopping —
-   assemble, pull, process, collect, ship, housekeep, repeat. `.\pn-pipeline.ps1 drain`
-   finishes the current batch and then exits cleanly; `disable` stops it taking new work.
+   assemble, pull, process, collect, ship, housekeep, repeat. It does not return on its own.
+
+   **To stop it**, run `.\pn-pipeline.ps1 drain` **from a second PowerShell window**: it
+   finishes the current batch and exits cleanly. `disable` likewise stops it taking new
+   work. Both write a flag file that the loop reads at the top of its next tick, so neither
+   takes effect instantly — a batch in Process will finish first. Ctrl+C works and loses
+   nothing permanent (the manifest resumes at the last completed phase), but it can leave
+   Platinum Notes mid-batch with files in the staging trees, which Stage will then quarantine
+   as orphaned output. Prefer `drain`.
 
 3. Once a full-size batch has completed unattended, register it at logon:
 
@@ -503,18 +683,38 @@ Only after step 13 is clean.
    ```
 
    `-RunLevel Highest` must match the integrity level Platinum Notes runs at — see step 10.
+   Register it as the account from step 1, and note that an **At logon** trigger fires at the
+   *next* logon, not now — it does not start the watcher for you today. Add
+   `-ExecutionPolicy Bypass` to the `-Argument` string if machine policy overrode step 1.
 
 ## Step 16 — Keep the session rendering
 
 **This cannot run as a Windows service.** START PROCESSING is not reachable through UI
 Automation, so it is clicked synthetically, and that needs a real rendering desktop.
 
-Redirect your RDP session to the console so it survives disconnect:
+First make sure the desktop will not lock or blank itself. A locked session has no
+rendering desktop, so every click lands nowhere and each batch dies at the stall timeout
+with all of its albums quarantined:
+
+```powershell
+powercfg /change monitor-timeout-ac 0
+powercfg /change standby-timeout-ac 0
+```
+
+Then turn off the screen saver and its "on resume, display logon screen" option, and make
+sure no Group Policy inactivity limit locks the machine. This applies during steps 10 and
+12 as well, not only to unattended running.
+
+Redirect your RDP session to the console so it survives disconnect — **run this from an
+elevated PowerShell**:
 
 ```powershell
 query session                 # find your session id
 tscon <sessionid> /dest:console
 ```
+
+`tscon` disconnects the RDP window immediately; that is expected, and the session keeps
+rendering on the console. Reconnect over RDP and it moves back.
 
 Disconnecting with the RDP window's X (rather than signing out) also keeps the session
 alive. **Signing out kills the pipeline mid-batch.**
@@ -546,3 +746,9 @@ after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
 | Batch stalls, everything quarantines | START was never actually clicked | Re-run step 10 by hand and watch the screen |
 | Nothing happens at all | Disabled | `.\pn-pipeline.ps1 enable` |
 | "Disk headroom refuses even one unit" | `Root`'s drive lacks `2 x bytes + DiskMarginGB` | Free space, or lower `BatchMaxGB` |
+| **The same artist is processed batch after batch, and is still in `/completed` after a clean run** | The SSH user cannot delete from `CompletedPath`. Pull discards the delete's result, so nothing logs it | Fix the permission on the server — step 6 |
+| "running scripts is disabled on this system", or a script "is not digitally signed" | Execution policy, or Mark of the Web on the copied files | `Unblock-File` + `Set-ExecutionPolicy` — step 1 |
+| Every Pester test fails with syntax errors | Pester 3.4.0 loaded instead of 5.x | `Import-Module Pester -MinimumVersion 5.0` first — step 2 |
+| "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
+| Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
+| `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
