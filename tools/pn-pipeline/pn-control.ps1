@@ -159,6 +159,19 @@ switch ($Action) {
     'start' {
         if ($Now -or $Wait) { Write-Warning '-Now and -Wait apply to stop only; ignored.' }
 
+        # Enable FIRST -- this must happen BEFORE the task is started.
+        #
+        # MEASURED: a completed `stop` leaves the drain flag SET (only `enable` ever clears
+        # it, and the watcher does not consume it when it acts on it). Starting the task
+        # while it is still set means the new watcher reads it on its first tick, logs
+        # "drained, stopping" and exits within a second -- long before a trailing enable
+        # could clear it. `start` then reported a clean exit and left nothing running, so
+        # the operator had to run `start` twice after every `stop`.
+        if ($PSCmdlet.ShouldProcess('pipeline', 'enable')) {
+            Invoke-PnCommand -ConfigPath $configPath -Command 'enable' | Out-Null
+            Write-Host 'enabled (drain flag cleared)'
+        }
+
         $proc = Get-PnWatcherProcess
         if ($proc.Count -gt 0) {
             Write-Host "watcher already running (pid $($proc[0].ProcessId))"
@@ -240,12 +253,6 @@ switch ($Action) {
             }
         }
 
-        if ($PSCmdlet.ShouldProcess('pipeline', 'enable')) {
-            # enable also clears the drain flag, so a previous stop cannot make the
-            # freshly started watcher exit again on its first tick.
-            Invoke-PnCommand -ConfigPath $configPath -Command 'enable' | Out-Null
-            Write-Host 'enabled (drain flag cleared)'
-        }
         [void](Show-PnState)
         break
     }
