@@ -7,4 +7,8 @@ foreach ($folder in @('Private', 'Public')) {
     }
 }
 
+# How often Assemble reports progress while enumerating. Module-scoped so the tests can
+# drop it to 0 and observe the lines without waiting.
+$script:PnAssembleProgressSeconds = 30
+
 Export-ModuleMember -Function 'Start-PnPipeline', 'Invoke-PnCommand'

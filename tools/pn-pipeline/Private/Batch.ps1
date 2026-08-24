@@ -64,7 +64,10 @@ function Get-PnBoundedBatchUnit {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][object]$Transfer
+        [Parameter(Mandatory)][object]$Transfer,
+        # Called once per top-level entry with (scanned, units, tracks, bytes). Optional so
+        # this stays a pure function for the tests; Assemble supplies the throttled logger.
+        [scriptblock]$OnProgress
     )
 
     $targetTracks = [int]$Config.BatchTargetTracks
@@ -74,7 +77,10 @@ function Get-PnBoundedBatchUnit {
     $tracks = 0
     $bytes  = [long]0
 
+    $scanned = 0
     foreach ($name in @($Transfer.ListUnitNames())) {
+        $scanned++
+        if ($OnProgress) { & $OnProgress $scanned $chosen.Count $tracks $bytes }
         $albums = @($Transfer.ListUnitAlbums($name))
 
         # The attempt filter has to run HERE, not over a finished listing: a unit

@@ -31,7 +31,31 @@ function Invoke-PnAssemblePhase {
     # arriving; albums are moved into CompletedPath by beets only once complete, so a
     # recent timestamp carries no such meaning, and waiting on it merely stalled the
     # pipeline whenever the queue fell below BatchTargetTracks.
-    try { $selected = @(Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer) }
+    # Assemble is the ONE long phase that used to be entirely silent. Enumerating the
+    # backlog over SFTP costs a round trip per top-level entry -- measured at ~0.83s, so a
+    # large source can take many minutes -- and until it finished there was no log line, no
+    # manifest and no batch. `status` showed "Enabled, BatchId (none)" the whole time,
+    # which is indistinguishable from doing nothing at all.
+    #
+    # A line on entry timestamps the start; progress is throttled so a fast enumeration
+    # stays quiet and a slow one reports every 30s.
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' `
+        -Message "enumerating $($Config.CompletedPath) - target $($Config.BatchTargetTracks) track(s) / $($Config.BatchMaxGB)GB"
+
+    # A plain scriptblock, NOT .GetNewClosure(): a closure is rebound to a fresh dynamic
+    # module where the module's own private functions -- Write-PnLog here -- are invisible.
+    # The hashtable carries the mutable throttle state without needing one.
+    $prog = @{ Last = Get-Date; Started = Get-Date }
+    $onProgress = {
+        param($scanned, $units, $tracks, $bytes)
+        if (((Get-Date) - $prog.Last).TotalSeconds -lt $script:PnAssembleProgressSeconds) { return }
+        $prog.Last = Get-Date
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message (
+            "scanning: {0} entr(ies) checked, {1} selected, {2} track(s), {3}GB, {4:n0}s elapsed" -f `
+            $scanned, $units, $tracks, [math]::Round($bytes/1GB, 2), ((Get-Date) - $prog.Started).TotalSeconds)
+    }
+
+    try { $selected = @(Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -OnProgress $onProgress) }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
 
     if ($selected.Count -eq 0) {
@@ -94,6 +118,13 @@ function Invoke-PnPullPhase {
 
     $pulled = @{}
     if ($wanted.Count -gt 0) {
+        # Entry lines matter because each of these phases is a single blocking call that
+        # can run for many minutes with nothing to show. Without them the log jumps
+        # straight from one completion to the next and `status` is the only hint.
+        $todoGB = [math]::Round(([long](@($Manifest.Albums | Where-Object {
+            $_.Status -eq 'pending' }) | Measure-Object -Property Bytes -Sum).Sum) / 1GB, 2)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+            -Message "starting: $($wanted.Count) album(s), about ${todoGB}GB down from $($Config.CompletedPath)"
         $started = Get-Date
         try { $results = @($Transfer.PullAlbums(@($wanted))) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($_.Exception.Message)") }
@@ -203,6 +234,12 @@ function Invoke-PnProcessPhase {
         return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'nothing to process' -Manifest $Manifest)
     }
 
+    # THE line to watch for: from here until the completion line, Platinum Notes is being
+    # driven -- ADD FOLDER and START are clicked synthetically, so the desktop must be
+    # rendering and PN must not be behind a focused window.
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
+        -Message "starting: handing $($paths.Count) track(s) to Platinum Notes - it must stay in the foreground"
+
     $started = Get-Date
     try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths)) }
     catch {
@@ -245,6 +282,9 @@ function Invoke-PnCollectPhase {
 
     # Nothing may be copied while Platinum Notes still has it open: a half-written file
     # copies cleanly and then verifies size-for-size against its own truncated source.
+    Write-PnLog -Config $Config -Level 'INFO' -Event 'collect' -Batch $Manifest.BatchId `
+        -Message 'starting: waiting for Platinum Notes to release every output file'
+
     if (-not (Wait-PnOutputsReady -OutputRoot $Config.PnOutputDir)) {
         Write-PnLog -Config $Config -Level 'WARN' -Event 'collect' -Batch $Manifest.BatchId `
             -Message 'some outputs were still open after the readiness timeout'
@@ -311,6 +351,11 @@ function Invoke-PnShipPhase {
 
     $shipped = @{}
     if ($wanted.Count -gt 0) {
+        $upGB = [math]::Round(([long](@($wanted) | ForEach-Object {
+            Get-ChildItem -LiteralPath $_.LocalDir -File -Recurse -ErrorAction SilentlyContinue } |
+            Measure-Object -Property Length -Sum).Sum) / 1GB, 2)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
+            -Message "starting: $($wanted.Count) album(s), about ${upGB}GB up to $($Config.MusicDownloadPath)"
         $started = Get-Date
         try { $results = @($Transfer.PushAlbums(@($wanted))) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($_.Exception.Message)") }
