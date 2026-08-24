@@ -1138,35 +1138,35 @@ Nothing to run here.
 
 Only after step 13 is clean.
 
-1. Restore the real batch size in `config.psd1`:
+> **Do not run the first full-size batch in a foreground terminal.** Earlier revisions of
+> this step said to, and it is the wrong advice on this machine. Windows refuses
+> `SetForegroundWindow` to a process that does not own the current foreground window, and a
+> visible `pn-pipeline.ps1 run` terminal is exactly such a window — measured on this server
+> on 2026-08-23, where `AttachThreadInput` alone did not win the foreground back from one.
+> The scheduled task runs `-WindowStyle Hidden`, which sidesteps the whole problem, and it
+> is also what production will actually use. Watch the log instead of a console; the
+> tail-follow command is at the end of this step.
+
+1. **Stop it taking work, then restore the real batch size** — edit `config.psd1` while
+   nothing is running, so no batch is assembled against half-applied settings:
+
+   ```powershell
+   .\pn-pipeline.ps1 disable
+   ```
 
    ```powershell
    BatchTargetTracks = 500
    BatchMaxGB        = 60      # or whatever the volume from step 5 supports
    ```
 
-2. Run the watcher in the foreground for the first full-size batch, and stay near it. A
-   500-track batch is hours of Platinum Notes time; `PnBatchCeilingHours = 12` is the
-   backstop, and `StallTimeoutSeconds = 180` is what decides a batch has died.
+   A 500-track batch is hours of Platinum Notes time. `PnBatchCeilingHours = 12` is the
+   backstop and `StallTimeoutSeconds = 180` is what decides a batch has died. As a rough
+   sanity check, the one-album proving run on this box managed 2 tracks in 0.9 min
+   *including* Platinum Notes startup — naively ~3.75h for 500 tracks, well inside the
+   ceiling.
 
-   ```powershell
-   .\pn-pipeline.ps1 run
-   ```
-
-   With several thousand tracks queued it will run batch after batch without stopping —
-   assemble, pull, process, collect, ship, housekeep, repeat. It does not return on its own.
-
-   **To stop it**, run `.\pn-pipeline.ps1 drain` **from a second PowerShell window**: it
-   finishes the current batch and exits cleanly. `disable` likewise stops it taking new
-   work. Both write a flag file that the loop reads at the top of its next tick, so neither
-   takes effect instantly — a batch in Process will finish first. Ctrl+C works and loses
-   nothing permanent (the manifest resumes at the last completed phase), but it can leave
-   Platinum Notes mid-batch with files in the staging trees, which Stage will then quarantine
-   as orphaned output. Prefer `drain`.
-
-3. Once a full-size batch has completed unattended, register the watcher at logon.
-   `Register-PnScheduledTask.ps1` does it with the settings an unattended watcher actually
-   needs — run it **elevated, as the pipeline account**:
+2. Register the watcher at logon. `Register-PnScheduledTask.ps1` does it with the settings
+   an unattended watcher actually needs — run it **elevated, as the pipeline account**:
 
    ```powershell
    .\Register-PnScheduledTask.ps1 -WhatIf     # what it would register
@@ -1201,7 +1201,8 @@ Only after step 13 is clean.
    > expect restart-on-failure to paper over a misconfigured Platinum Notes.
 
    **An At-logon trigger fires at the *next* logon, not now.** It does not start the watcher
-   for you today.
+   for you today — see *Starting the watcher without waiting for a logon* below.
+
 
 ### Verifying the registration
 
@@ -1257,6 +1258,85 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
 
 `LastTaskResult 267009` means **still running** — that is the pass, not an error. Stop it
 again with `Stop-ScheduledTask -TaskName PnPipeline`, or `drain` from another window.
+
+### Starting the watcher without waiting for a logon
+
+`Start-ScheduledTask` runs the task **on demand, immediately** — it does not wait for the
+`AtLogOn` trigger. The watcher starts hidden, in whatever session is currently active, and
+stays in that session: disconnect afterwards and `PnReconnectConsole` moves the session (and
+the running watcher with it) back to the console.
+
+With `disable` still set from step 15.1, it will come up and simply sleep, which is what you
+want before a full-size batch:
+
+```powershell
+# Nothing must already hold the Global\PnPipelineWatcher mutex
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object CommandLine -like '*pn-pipeline.ps1*'        # expect nothing
+
+Start-ScheduledTask -TaskName PnPipeline
+Start-Sleep 10
+
+Get-ScheduledTaskInfo -TaskName PnPipeline | Select-Object LastRunTime, LastTaskResult
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object CommandLine -like '*pn-pipeline.ps1*' | Select-Object ProcessId, CommandLine
+```
+
+| Result | Meaning |
+| --- | --- |
+| `LastTaskResult 267009` + one matching process | Running. This is the pass |
+| `LastTaskResult 0` + no process | It started and exited. Almost always the mutex — something else is already watching |
+| `LastTaskResult 267011` | Never ran |
+
+**There is no window to look for.** The task runs `-WindowStyle Hidden` deliberately, so the
+process list is the only evidence.
+
+### The first full-size batch
+
+Only when you are ready to walk away:
+
+```powershell
+.\pn-pipeline.ps1 enable
+```
+
+Then close the RDP window with the **X** — not Sign out — and leave it alone. With several
+thousand tracks queued it runs batch after batch: assemble, pull, process, collect, ship,
+housekeep, repeat. **There is no pause between batches** — the loop only sleeps on failure
+or when disabled, so on success it goes straight back to Assemble.
+
+Watch it through the log rather than a console. This follows the file live and can be run
+from a reconnected session without disturbing the watcher:
+
+```powershell
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    Get-Content -LiteralPath ([IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -f yyyy-MM-dd).log")) -Tail 20 -Wait
+} "$PWD\config.psd1"
+```
+
+Ctrl+C stops the tail, not the pipeline.
+
+**To stop it:**
+
+```powershell
+.\pn-pipeline.ps1 drain      # finish the current batch, then exit cleanly
+.\pn-pipeline.ps1 disable    # stop taking new work
+```
+
+Both write a flag file the loop reads at the top of its next tick, so neither takes effect
+instantly — a batch in Process finishes first.
+
+> **`drain` is checked only when there is no active batch, and before Assemble.** Setting it
+> while nothing is running makes the very next tick exit having done nothing at all. It is a
+> "finish what you started" switch, not a "run one batch" switch. For exactly one batch, use
+> `-MaxTicks 1` — see step 12.
+
+`Stop-ScheduledTask -TaskName PnPipeline` kills the process outright. Nothing permanent is
+lost, because the manifest resumes at the last completed phase, but it can leave Platinum
+Notes mid-batch with files in the staging trees, which Stage then quarantines as orphaned
+output. Prefer `drain`.
+
 
 ## Step 16 — Keep the session rendering — **do this BEFORE step 10**
 
@@ -1510,6 +1590,48 @@ this has to be repeated every time you leave.
 **Closing the RDP window with the X, or signing out, are not the same thing.** Signing out
 ends the session and kills the pipeline mid-batch. The X disconnects, which without one of
 the arrangements here stops the desktop rendering.
+
+#### Connecting and disconnecting while a batch is running
+
+Once `PnReconnectConsole` is registered you can come and go, but three of the four ways to
+leave behave differently and only one of them is safe:
+
+| Action | Fires event 24? | Result |
+| --- | --- | --- |
+| Close with the **X** | yes | `tscon` puts the session back on the console in ~1s. **Safe** |
+| `tscon <id> /dest:console` by hand | n/a | Safe, and immediate |
+| **Minimise** the RDP window | **no** | **Rendering stops and nothing rescues it.** Worse than closing |
+| **Sign out** | no (event 23) | Ends the session and kills the batch mid-flight |
+
+**Minimising is the trap.** It stops the session rendering exactly like a disconnect, but
+Windows does not raise a disconnect event, so the reconnect task never fires and the desktop
+stays dark until you come back. If you are going to step away from the window, close it.
+
+Connecting is safe too, though not obviously: RDP-ing in to a console session raises an
+event 24 of its own, because Windows detaches the session from the console before attaching
+it to your client. `PnReconnectConsole` therefore fires on *connects* as well, finds the
+session already `Active`, and no-ops. Measured on the deployment server: event 24 at
+15:59:47, task ran 15:59:59, result 0, nothing touched.
+
+> That ~12s trigger latency is load-bearing. It is why the task does not catch the session
+> in its transient `Disc` state mid-connect and yank it back to the console under you. **Do
+> not add a retry or poll loop to `Reconnect-PnConsole.ps1`** — widening that window would
+> introduce exactly the spurious-disconnect bug it looks like it would prevent.
+
+**What is genuinely risky is what you leave focused.** Windows refuses `SetForegroundWindow`
+to a process that does not own the foreground, so a focused terminal or Explorer window can
+keep Platinum Notes behind it. From 2.4.1 that is a warning rather than a refusal and the
+click goes ahead, with `Wait-PnDialogOpen` catching a genuinely missed one — but it is still
+the most likely way to break a running batch by hand.
+
+The exposure is narrower than it sounds. Clicks only happen in **Process**, at the start of
+each batch — ADD FOLDER, then START. Once Platinum Notes is grinding, nothing is clicked
+until the next batch reaches Process. So browsing mid-batch is low risk; being connected with
+a focused window at a batch boundary is not. With no pause between batches, those boundaries
+recur, so do not leave a focused terminal sitting there for hours.
+
+In practice: connect, read the log, disconnect with the X. If you need to leave a window
+open, leave Platinum Notes itself in front.
 
 #### Automating it
 
