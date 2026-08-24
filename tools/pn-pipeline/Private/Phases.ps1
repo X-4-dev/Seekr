@@ -125,8 +125,26 @@ function Invoke-PnPullPhase {
             $_.Status -eq 'pending' }) | Measure-Object -Property Bytes -Sum).Sum) / 1GB, 2)
         Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
             -Message "starting: $($wanted.Count) album(s), about ${todoGB}GB down from $($Config.CompletedPath)"
+        # In-flight progress. The callback runs on THIS thread (see Invoke-PnParallelTransfer),
+        # so writing the progress file from it is safe. Throttled to ~1/s, with the final
+        # item always written so the display ends on 100% rather than whatever the last
+        # tick happened to catch.
+        $byRel = @{}
+        foreach ($mA in @($Manifest.Albums)) { $byRel[[string]$mA.RelPath] = [long]$mA.Bytes }
+        $totalBytes = [long](@(@($wanted) | ForEach-Object { $byRel[[string]$_.RelPath] } |
+                              Measure-Object -Sum).Sum)
+        $pp = @{ Bytes = [long]0; Last = [datetime]::MinValue }
+        $onPulled = {
+            param($done, $total, $item, $ok)
+            $pp.Bytes += [long]$byRel[[string]$item.RelPath]
+            if ($done -lt $total -and ((Get-Date) - $pp.Last).TotalMilliseconds -lt 1000) { return }
+            $pp.Last = Get-Date
+            Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'pull' `
+                -Done $done -Total $total -BytesDone $pp.Bytes -BytesTotal $totalBytes
+        }
+
         $started = Get-Date
-        try { $results = @($Transfer.PullAlbums(@($wanted))) }
+        try { $results = @($Transfer.PullAlbums(@($wanted), $onPulled)) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($_.Exception.Message)") }
         foreach ($r in $results) { $pulled[$r.RelPath] = [bool]$r.Success }
 
@@ -356,8 +374,24 @@ function Invoke-PnShipPhase {
             Measure-Object -Property Length -Sum).Sum) / 1GB, 2)
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Message "starting: $($wanted.Count) album(s), about ${upGB}GB up to $($Config.MusicDownloadPath)"
+        $shipBytes = @{}
+        foreach ($w in @($wanted)) {
+            $shipBytes[[string]$w.RelPath] = [long](@(Get-ChildItem -LiteralPath $w.LocalDir -File -Recurse -ErrorAction SilentlyContinue) |
+                Measure-Object -Property Length -Sum).Sum
+        }
+        $shipTotal = [long](@($shipBytes.Values) | Measure-Object -Sum).Sum
+        $sp = @{ Bytes = [long]0; Last = [datetime]::MinValue }
+        $onShipped = {
+            param($done, $total, $item, $ok)
+            $sp.Bytes += [long]$shipBytes[[string]$item.RelPath]
+            if ($done -lt $total -and ((Get-Date) - $sp.Last).TotalMilliseconds -lt 1000) { return }
+            $sp.Last = Get-Date
+            Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'ship' `
+                -Done $done -Total $total -BytesDone $sp.Bytes -BytesTotal $shipTotal
+        }
+
         $started = Get-Date
-        try { $results = @($Transfer.PushAlbums(@($wanted))) }
+        try { $results = @($Transfer.PushAlbums(@($wanted), $onShipped)) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($_.Exception.Message)") }
         foreach ($r in $results) { $shipped[$r.RelPath] = [bool]$r.Success }
 
@@ -417,6 +451,10 @@ function Invoke-PnHousekeepPhase {
             return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "could not empty $dir")
         }
     }
+
+    # A retired batch must not leave a progress file behind, or `watch` shows a stale bar
+    # from the batch before while the next one is still assembling.
+    Clear-PnProgress -Config $Config
 
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'done'
     Write-PnLog -Config $Config -Level 'INFO' -Event 'housekeep' -Batch $Manifest.BatchId -Message 'batch retired'

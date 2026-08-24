@@ -205,23 +205,29 @@ function New-PnLocalTransfer {
     # tests run against, so keeping it simple means those tests still prove the phase
     # logic rather than the concurrency.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items)
+        param([object[]]$Items, [scriptblock]$OnItemDone)
         $out = New-Object System.Collections.ArrayList
+        $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
             $ok = $false
             try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) } catch { $ok = $false }
             [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $n++
+            if ($OnItemDone) { try { & $OnItemDone $n $total $i $ok } catch { } }
         }
         return @($out)
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
-        param([object[]]$Items)
+        param([object[]]$Items, [scriptblock]$OnItemDone)
         $out = New-Object System.Collections.ArrayList
+        $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
             $ok = $false
             try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) } catch { $ok = $false }
             [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $n++
+            if ($OnItemDone) { try { & $OnItemDone $n $total $i $ok } catch { } }
         }
         return @($out)
     }
@@ -263,7 +269,13 @@ function Invoke-PnParallelTransfer {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
-        [Parameter(Mandatory)][scriptblock]$Work
+        [Parameter(Mandatory)][scriptblock]$Work,
+        # Called on THIS thread as each item lands, with (done, total, item, success).
+        # Optional, so callers that only want the results are unaffected. It runs on the
+        # calling thread deliberately: all bookkeeping in this pipeline stays off the
+        # workers, because the log and manifest.json are shared files that concurrent
+        # writers corrupt.
+        [scriptblock]$OnItemDone
     )
 
     if (@($Items).Count -eq 0) { return @() }
@@ -285,13 +297,41 @@ function Invoke-PnParallelTransfer {
             $running += [PSCustomObject]@{ Item = $item; Ps = $ps; Handle = $ps.BeginInvoke() }
         }
 
-        $out = New-Object System.Collections.ArrayList
-        foreach ($r in $running) {
-            $ok = $false
-            try   { $ok = [bool](@($r.Ps.EndInvoke($r.Handle)) | Select-Object -Last 1) }
-            catch { $ok = $false }
-            finally { $r.Ps.Dispose() }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $r.Item.RelPath; Success = $ok })
+        # Collect by POLLING for completion rather than EndInvoke-ing in submission order.
+        #
+        # The in-order wait was correct but blind: EndInvoke on a slow first item blocks
+        # until it returns, so every fast item queued behind it is invisible until then
+        # and they all appear at once. Polling reports each item at the moment it
+        # actually lands, which is what makes in-flight progress possible at all.
+        #
+        # Results are still one per item. Order is completion order now, not submission
+        # order, which is safe: both callers index them by RelPath into a hashtable.
+        $out     = New-Object System.Collections.ArrayList
+        $pending = [System.Collections.ArrayList]@($running)
+        $total   = @($running).Count
+        $done    = 0
+
+        while ($pending.Count -gt 0) {
+            $landed = @($pending | Where-Object { $_.Handle.IsCompleted })
+
+            foreach ($r in $landed) {
+                $ok = $false
+                try   { $ok = [bool](@($r.Ps.EndInvoke($r.Handle)) | Select-Object -Last 1) }
+                catch { $ok = $false }
+                finally { $r.Ps.Dispose() }
+
+                [void]$out.Add([PSCustomObject]@{ RelPath = $r.Item.RelPath; Success = $ok })
+                $pending.Remove($r)
+                $done++
+
+                if ($OnItemDone) {
+                    # A reporting fault must never sink a transfer that is working.
+                    try { & $OnItemDone $done $total $r.Item $ok }
+                    catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
+                }
+            }
+
+            if ($pending.Count -gt 0 -and $landed.Count -eq 0) { Start-Sleep -Milliseconds 200 }
         }
         return @($out)
     }
@@ -454,12 +494,12 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items)
+        param([object[]]$Items, [scriptblock]$OnItemDone)
         $base = $this.Config.CompletedPath
         foreach ($i in @($Items)) {
             $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
         }
-        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -Work {
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -OnItemDone $OnItemDone -Work {
             param($Dll, $Spec, $Item)
             Add-Type -Path $Dll
             if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }
@@ -496,13 +536,13 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
-        param([object[]]$Items)
+        param([object[]]$Items, [scriptblock]$OnItemDone)
         $base = $this.Config.MusicDownloadPath
         foreach ($i in @($Items)) {
             $i | Add-Member -NotePropertyName Remote    -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
             $i | Add-Member -NotePropertyName Ancestors -NotePropertyValue ($this.RemoteAncestors($base, $i.RelPath)) -Force
         }
-        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -Work {
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -OnItemDone $OnItemDone -Work {
             param($Dll, $Spec, $Item)
             Add-Type -Path $Dll
             if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }

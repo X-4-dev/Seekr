@@ -1722,7 +1722,37 @@ the flags together, which `enable`/`disable` do not:
 .\pn-control.ps1 stop -Wait     # ...and block until it actually exits (-TimeoutMinutes)
 .\pn-control.ps1 stop -Now      # disable + kill, immediately
 .\pn-control.ps1 status         # the flags AND whether a watcher is actually alive
+.\pn-control.ps1 watch          # live view: phase, progress bar, rate, ETA
 ```
+
+### Watching a batch as it runs
+
+The watcher runs `-WindowStyle Hidden` and has no terminal, so it writes progress down and
+`watch` reads it back in yours. It refreshes every 2s (`-RefreshSeconds`), touches nothing,
+and **Ctrl+C stops the watching, not the pipeline**.
+
+```
+batch 2026-08-24T2130   activity: pull   (180 album(s), 1495 track(s))
+
+  pull     [#############-------]  112/180 albums   7.5/11.5 GB
+           22.1 MB/s   ~3m05s remaining
+
+  next: process - Platinum Notes will be driven (keep it in front)
+```
+
+The `next:` line is the warning that Platinum Notes is about to be clicked; during Process
+it becomes **Platinum Notes is being driven NOW - keep it in the foreground**, with a bar
+counting mastered tracks.
+
+Two things worth knowing about what it shows:
+
+- **`activity` is what is happening now, not the stored phase.** A manifest's `Phase`
+  names what *completed*, so `staged` means Platinum Notes is running. `watch` maps it;
+  `status` and `pn-report.ps1` still show the raw stored value.
+- **Process progress needs no cooperation from the watcher** — it counts `*_pn.*` files
+  appearing under `PnOutputDir` — so it works even against an older watcher. Pull and Ship
+  progress comes from `state\progress.json`, which only a 2.5.0+ watcher writes; without
+  it `watch` says so rather than showing a frozen bar.
 
 > **`disable` + `drain` together means the watcher NEVER exits.** The loop tests the enabled
 > flag at the top of a tick and `continue`s, so a disabled watcher never reaches the drain

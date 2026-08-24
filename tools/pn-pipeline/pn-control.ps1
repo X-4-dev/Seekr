@@ -50,11 +50,12 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('start', 'stop', 'status')]
+    [ValidateSet('start', 'stop', 'status', 'watch')]
     [string]$Action,
 
     [switch]$Now,
     [switch]$Wait,
+    [ValidateRange(1, 60)][int]$RefreshSeconds = 2,
     [ValidateRange(1, 1440)][int]$TimeoutMinutes = 60,
 
     [string]$TaskName   = 'PnPipeline',
@@ -265,6 +266,64 @@ function Wait-PnWatcherGone {
 switch ($Action) {
 
     'status' { [void](Show-PnState); break }
+
+    'watch' {
+        # A live view for a watcher that has no terminal of its own. Everything shown is
+        # READ -- the manifest, the progress file, the output directory, the log tail --
+        # so this never touches the pipeline and Ctrl+C only stops the watching.
+        $cfg = & $script:pnModule { param($p) Get-PnConfig -Path $p } $configPath
+        Write-Host "watching (refresh ${RefreshSeconds}s). Ctrl+C stops watching; the pipeline keeps running." -ForegroundColor DarkGray
+        Start-Sleep -Milliseconds 700
+
+        while ($true) {
+            $st   = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
+            $prog = & $script:pnModule { param($c) Read-PnProgress -Config $c } $cfg
+
+            # Process progress needs no cooperation from the watcher: the outputs landing
+            # under PnOutputDir ARE the progress, so this works even against an older
+            # watcher that writes no progress file at all.
+            $pDone = -1; $pTotal = -1
+            if ($st.BatchId -and [string]$st.Phase -eq 'staged') {
+                $pTotal = [int]$st.Tracks
+                $pDone  = @(Get-ChildItem -LiteralPath $cfg.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+            }
+
+            $last = ''
+            $lp = Get-PnLogPath -Config $cfg
+            if ($lp) {
+                $tailLine = @(Get-Content -LiteralPath $lp -Tail 1 -ErrorAction SilentlyContinue)
+                if ($tailLine.Count -gt 0) {
+                    $lf = $tailLine[0] -split "`t"
+                    if ($lf.Count -ge 6) {
+                        $last = ('{0}  {1} {2} {3}' -f ([datetime]$lf[0]).ToString('HH:mm:ss'), $lf[2], $lf[4], $lf[5])
+                    } else { $last = $tailLine[0] }
+                }
+            }
+
+            $lines = & $script:pnModule {
+                param($s, $pr, $pd, $pt, $ll, $n)
+                Format-PnWatchView -Status $s -Progress $pr -ProcessDone $pd -ProcessTotal $pt -LastLog $ll -Now $n
+            } $st $prog $pDone $pTotal $last (Get-Date)
+
+            try { Clear-Host } catch { }
+            Write-Host ("pn-pipeline   {0}   refresh {1}s   Ctrl+C to stop watching" -f (Get-Date -Format 'HH:mm:ss'), $RefreshSeconds) -ForegroundColor DarkGray
+            Write-Host ''
+            foreach ($l in $lines) {
+                if     ($l -match 'Platinum Notes is being driven NOW') { Write-Host $l -ForegroundColor Yellow }
+                elseif ($l -match 'next: process')                      { Write-Host $l -ForegroundColor Cyan }
+                elseif ($l -match 'no recent progress|DISABLED')        { Write-Host $l -ForegroundColor DarkYellow }
+                else                                                    { Write-Host $l }
+            }
+
+            $w = Get-PnWatcherProcess
+            if ($w.Count -eq 0) {
+                Write-Host ''
+                Write-Host '  WATCHER NOT RUNNING - nothing will progress.' -ForegroundColor Red
+            }
+            Start-Sleep -Seconds $RefreshSeconds
+        }
+        break
+    }
 
     'start' {
         if ($Now -or $Wait) { Write-Warning '-Now and -Wait apply to stop only; ignored.' }
