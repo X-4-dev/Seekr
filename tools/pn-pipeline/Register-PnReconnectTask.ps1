@@ -1,0 +1,109 @@
+# ============================================================================
+#  Register PnReconnectConsole -- move a disconnected RDP session back to the
+#  console so its desktop keeps rendering. Idempotent: safe to re-run.
+#  RUN ELEVATED.
+# ============================================================================
+
+$ErrorActionPreference = 'Stop'
+
+# ---- settings -------------------------------------------------------------
+$dir      = 'C:\Users\Administrator\Desktop\pn-pipeline'
+$user     = 'Administrator'          # bare name: query user never prints a domain
+$taskName = 'PnReconnectConsole'
+# ---------------------------------------------------------------------------
+
+$exe    = [IO.Path]::Combine($env:SystemRoot, 'System32\WindowsPowerShell\v1.0\powershell.exe')
+$script = [IO.Path]::Combine($dir, 'Reconnect-PnConsole.ps1')
+
+# ---- preconditions --------------------------------------------------------
+$isAdmin = ([Security.Principal.WindowsPrincipal] `
+    [Security.Principal.WindowsIdentity]::GetCurrent()
+).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { throw 'Run this elevated: registering a SYSTEM task needs elevation.' }
+
+# The task registers happily against a file that does not exist, then fails silently on
+# every disconnect. Check before, not after.
+if (-not (Test-Path -LiteralPath $script)) {
+    throw "Reconnect-PnConsole.ps1 not found at '$script'. Copy it across and Unblock-File it first."
+}
+if ((Get-Item -LiteralPath $script).Length -lt 200) {
+    throw "'$script' is suspiciously small -- did the copy truncate?"
+}
+
+# Mark of the Web on a freshly copied file blocks execution even with the policy set.
+Unblock-File -LiteralPath $script -ErrorAction SilentlyContinue
+
+Write-Host "task   : $taskName"
+Write-Host "script : $script"
+Write-Host "for    : $user"
+Write-Host ''
+
+# ---- build ----------------------------------------------------------------
+# Single-line, single-quoted: no here-string, so this survives being pasted into a console.
+$subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"><Select Path="Microsoft-Windows-TerminalServices-LocalSessionManager/Operational">*[System[EventID=24]]</Select></Query></QueryList>'
+
+$cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+$trigger = New-CimInstance -CimClass $cls -ClientOnly
+$trigger.Enabled      = $true
+$trigger.Subscription = $subscription
+
+# Built by concatenation, NOT '...{0}...' + '...' -f $x -- the format operator binds tighter
+# than +, so that form leaves a literal {0} in the path and registers without complaint.
+$argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -User ' + $user
+
+$action = New-ScheduledTaskAction -Execute $exe -Argument $argument -WorkingDirectory $dir
+
+# SYSTEM is required, not a convenience: an ordinary administrator cannot reassign a
+# session and tscon fails with "Access is denied".
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+
+# The battery flags matter on a VM with a virtual battery, or a box with a UPS exposed as an
+# HID battery: without them a power blip makes Task Scheduler refuse to start this task.
+$settings = New-ScheduledTaskSettingsSet `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+    -MultipleInstances IgnoreNew `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
+
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+    -Principal $principal -Settings $settings -Force | Out-Null
+
+# ---- verify from what was actually registered -----------------------------
+$x = [xml](Export-ScheduledTask -TaskName $taskName)
+$pass = 0; $fail = 0
+function Check { param([string]$Name, $Got, $Want)
+    if ([string]$Got -eq [string]$Want) { $script:pass++; Write-Host ("  [PASS] {0,-22} {1}" -f $Name, $Got) }
+    else { $script:fail++; Write-Host ("  [FAIL] {0,-22} '{1}'  want '{2}'" -f $Name, $Got, $Want) }
+}
+
+Write-Host 'registered definition:'
+Check 'principal'      $x.Task.Principals.Principal.UserId              'S-1-5-18'
+Check 'RunLevel'       $x.Task.Principals.Principal.RunLevel            'HighestAvailable'
+Check 'ExecutionLimit' $x.Task.Settings.ExecutionTimeLimit              'PT5M'
+Check 'MultipleInst'   $x.Task.Settings.MultipleInstancesPolicy         'IgnoreNew'
+Check 'onBatteries'    $x.Task.Settings.DisallowStartIfOnBatteries      'false'
+Check 'stopOnBattery'  $x.Task.Settings.StopIfGoingOnBatteries          'false'
+Check 'arguments'      $x.Task.Actions.Exec.Arguments                   $argument
+Check 'workingdir'     $x.Task.Actions.Exec.WorkingDirectory            $dir
+
+$sub = [string]$x.Task.Triggers.EventTrigger.Subscription
+if ($sub -match 'EventID=24' -and $sub -match 'LocalSessionManager/Operational') {
+    $pass++; Write-Host '  [PASS] trigger               event 24, LocalSessionManager/Operational'
+} else {
+    $fail++; Write-Host "  [FAIL] trigger               '$sub'"
+}
+
+# <LogonType> is correctly ABSENT for the well-known SYSTEM SID, and <Enabled> is absent
+# from the trigger because true is the default. Neither is a fault.
+
+Write-Host ''
+Write-Host "=== $pass passed, $fail failed ==="
+if ($fail -gt 0) { Write-Warning 'Do not rely on this task until the failures above are resolved.'; exit 1 }
+
+Write-Host 'Registered. To test:'
+Write-Host '  1. RDP in, then close the window with the X (NOT Sign out).'
+Write-Host '  2. From another machine, within ~10 seconds:'
+Write-Host "       query session /server:$env:COMPUTERNAME"
+Write-Host "     -- '$user' should be back on console, State Active."
+Write-Host '  3. Confirm the trigger actually fired, not just that the session looks right:'
+Write-Host "       Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult"
+Write-Host '     -- LastTaskResult 0, LastRunTime just after your disconnect.'
