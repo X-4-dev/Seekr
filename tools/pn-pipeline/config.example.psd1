@@ -57,6 +57,13 @@
     TransferWorkers      = 8      # parallel SFTP sessions for Pull and Ship
     NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
+    # How long `pn-control.ps1 stop -Wait` blocks watching for the watcher to exit.
+    # NOT a timeout on the drain itself: nothing is cancelled when this expires. The
+    # drain flag stays set and the watcher still exits when the current batch ends --
+    # you just stop being told about it. Raise it for large batches so `-Wait` actually
+    # waits. Explicit -TimeoutMinutes on the command line overrides this.
+    DrainWaitMinutes     = 60
+
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
     LogRetentionDays     = 30

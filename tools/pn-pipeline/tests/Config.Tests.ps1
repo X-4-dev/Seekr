@@ -114,3 +114,50 @@ Describe 'Initialize-PnDirectories' {
         }
     }
 }
+
+Describe 'DrainWaitMinutes' {
+    BeforeEach {
+        $script:cfgPath = Join-Path $TestDrive 'dw.psd1'
+    }
+
+    It 'defaults to 60 when the config does not mention it' {
+        @'
+@{
+    Root              = 'D:\pn-pipeline'
+    DownloadSession   = 'x'
+    CompletedPath     = '/completed'
+    MusicDownloadPath = '/music_download'
+    PnExePath         = 'C:\PN\Platinum Notes.exe'
+    PnInputDir        = 'D:\2process'
+    PnOutputDir       = 'D:\processed'
+    NtfyUrl           = 'https://ntfy.sh/x'
+}
+'@ | Set-Content -Path $script:cfgPath -Encoding UTF8
+
+        $c = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p); Get-PnConfig -Path $p
+        }
+        $c.DrainWaitMinutes | Should -Be 60
+    }
+
+    It 'takes the configured value when one is given' {
+        @'
+@{
+    Root              = 'D:\pn-pipeline'
+    DownloadSession   = 'x'
+    CompletedPath     = '/completed'
+    MusicDownloadPath = '/music_download'
+    PnExePath         = 'C:\PN\Platinum Notes.exe'
+    PnInputDir        = 'D:\2process'
+    PnOutputDir       = 'D:\processed'
+    NtfyUrl           = 'https://ntfy.sh/x'
+    DrainWaitMinutes  = 480
+}
+'@ | Set-Content -Path $script:cfgPath -Encoding UTF8
+
+        $c = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p); Get-PnConfig -Path $p
+        }
+        $c.DrainWaitMinutes | Should -Be 480
+    }
+}

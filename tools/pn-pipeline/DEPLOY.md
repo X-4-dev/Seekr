@@ -1719,7 +1719,7 @@ the flags together, which `enable`/`disable` do not:
 ```powershell
 .\pn-control.ps1 start          # ensure a watcher is running, then enable
 .\pn-control.ps1 stop           # drain: finish the current batch, then the process exits
-.\pn-control.ps1 stop -Wait     # ...and block until it actually exits (-TimeoutMinutes)
+.\pn-control.ps1 stop -Wait     # ...and block until it actually exits (DrainWaitMinutes)
 .\pn-control.ps1 stop -Now      # disable + kill, immediately
 .\pn-control.ps1 status         # the flags AND whether a watcher is actually alive
 .\pn-control.ps1 watch          # live view: phase, progress bar, rate, ETA
@@ -1759,6 +1759,12 @@ Two things worth knowing about what it shows:
 > check below it and sleeps forever instead of stopping. **A drain only completes while the
 > pipeline is ENABLED.** `stop` therefore does not disable, and refuses to request a drain on
 > an already-disabled pipeline rather than leaving you waiting for an exit that cannot come.
+
+> **`DrainWaitMinutes` is not a timeout on the drain.** It bounds only how long
+> `stop -Wait` WATCHES. When it expires nothing is cancelled: the drain flag stays set and
+> the watcher still exits when the current batch ends -- you just stop being told about it.
+> Default 60; raise it in `config.psd1` for large batches, or pass `-TimeoutMinutes` for a
+> one-off, which wins over the config.
 
 The three things that make the raw commands misleading, and why the wrapper exists:
 

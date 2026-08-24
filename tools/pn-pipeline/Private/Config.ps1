@@ -31,6 +31,7 @@ function Get-PnConfig {
         NtfyTimeoutSeconds   = 10
         DiskMarginGB         = 2
         StallTimeoutSeconds  = 180
+        DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12
         LogRetentionDays     = 30
         SummaryTime          = '08:00'

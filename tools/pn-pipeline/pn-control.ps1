@@ -34,7 +34,12 @@
     output. Prefer a plain `stop`.
 
 .PARAMETER Wait
-    stop only. Block until the watcher process actually exits, up to -TimeoutMinutes.
+    stop only. Block until the watcher process actually exits, up to -TimeoutMinutes
+    (default: DrainWaitMinutes from config.psd1, itself defaulting to 60).
+
+    This bounds only how long this command WATCHES. It is not a timeout on the drain:
+    when it expires nothing is cancelled, the drain flag stays set, and the watcher
+    still exits when the current batch ends.
 
 .EXAMPLE
     .\pn-control.ps1 start
@@ -56,7 +61,9 @@ param(
     [switch]$Now,
     [switch]$Wait,
     [ValidateRange(1, 60)][int]$RefreshSeconds = 2,
-    [ValidateRange(1, 1440)][int]$TimeoutMinutes = 60,
+    # 0 = unset: take DrainWaitMinutes from config.psd1. An explicit value wins, so a
+    # one-off long wait needs no config edit. Up to 7 days for a very large batch.
+    [ValidateRange(0, 10080)][int]$TimeoutMinutes = 0,
 
     [string]$TaskName   = 'PnPipeline',
     [string]$ScriptRoot,
@@ -449,6 +456,7 @@ switch ($Action) {
     }
 
     'stop' {
+        $cfgForWait = & $script:pnModule { param($p) Get-PnConfig -Path $p } $configPath
         $st = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
         $proc = Get-PnWatcherProcess
 
@@ -501,9 +509,16 @@ switch ($Action) {
         }
 
         if ($Wait) {
-            Write-Host "waiting up to $TimeoutMinutes min for the watcher to exit..."
-            if (Wait-PnWatcherGone -Minutes $TimeoutMinutes) { Write-Host 'watcher exited.' }
-            else { Write-Warning "still running after $TimeoutMinutes min. The drain flag stays set; it will exit when the batch ends." }
+            $waitMin = $TimeoutMinutes
+            $waitSrc = '-TimeoutMinutes'
+            if ($waitMin -le 0) {
+                $waitMin = [int]$cfgForWait.DrainWaitMinutes
+                $waitSrc = 'DrainWaitMinutes'
+                if ($waitMin -le 0) { $waitMin = 60; $waitSrc = 'built-in default' }
+            }
+            Write-Host "waiting up to $waitMin min for the watcher to exit (from $waitSrc)..."
+            if (Wait-PnWatcherGone -Minutes $waitMin) { Write-Host 'watcher exited.' }
+            else { Write-Warning "still watching stopped after $waitMin min. NOTHING WAS CANCELLED: the drain flag stays set and the watcher still exits when the batch ends. Raise DrainWaitMinutes, or check back with: .\pn-control.ps1 status" }
         }
         [void](Show-PnState)
         break
