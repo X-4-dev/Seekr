@@ -74,6 +74,10 @@ foreach ($p in @($manifestPath, $configPath)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "Not found: '$p'. Pass -ScriptRoot pointing at the pipeline folder." }
 }
 Import-Module $manifestPath -Force
+# MEASURED: Get-Module can return SEVERAL modules named PnPipeline when one has been
+# imported from more than one path, and `& <array> {...}` then stringifies them into a
+# command name -- "The term 'PnPipeline PnPipeline' is not recognized". Pin one.
+$script:pnModule = @(Get-Module PnPipeline)[-1]
 
 function Get-PnWatcherProcess {
     # The watcher is `powershell.exe ... -File "...\pn-pipeline.ps1" run`, so match that
@@ -88,8 +92,15 @@ function Get-PnWatcherProcess {
     # A watcher started by calling Start-PnPipeline directly will NOT match; that is a
     # deliberate manual mode, not something this script manages.
     $shape = '-File\s+"?[^"]*pn-pipeline\.ps1"?\s+run(\s|$)'
-    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    $found = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $shape })
+
+    # `return ,@(...)`, NOT `return @(...)`. MEASURED: returning a one-element array
+    # unrolls it to a bare CimInstance, and `.Count` on a CimInstance is $null -- the CIM
+    # property adapter answers for unknown names -- not 1. So `(Get-PnWatcherProcess).Count
+    # -gt 0` was FALSE with exactly one watcher running, and `start` could never see it.
+    # Same trap the pipeline itself hit with Get-PnAlbumChunk.
+    return ,$found
 }
 
 function Get-PnTaskInfo {
@@ -161,17 +172,27 @@ switch ($Action) {
                 Start-ScheduledTask -TaskName $TaskName
 
                 # It runs -WindowStyle Hidden, so the process list is the only evidence.
+                # MEASURED: a cold start can take well over 30s -- dot-sourcing the module,
+                # loading the WinSCP assembly and reading Platinum Notes' settings all happen
+                # before the loop. A 30s budget reported a false failure while the watcher was
+                # still coming up, so this waits 90s.
                 $ok = $false
-                foreach ($i in 1..15) {
+                foreach ($i in 1..45) {
                     Start-Sleep -Seconds 2
                     if ((Get-PnWatcherProcess).Count -gt 0) { $ok = $true; break }
                 }
                 if (-not $ok) {
                     $ti = Get-PnTaskInfo
                     $rc = $ti.LastTaskResult
-                    Write-Warning ("no watcher appeared within 30s (task LastTaskResult {0})." -f $rc)
 
-                    if ($rc -eq 0) {
+                    if ($rc -eq 267009) {
+                        # 267009 = SCHED_S_TASK_RUNNING. Not an error -- the task is up, the
+                        # process just has not matched yet. Never diagnose this as a failure.
+                        Write-Host 'task reports STILL RUNNING (267009); the watcher just has not'
+                        Write-Host 'matched the process query yet. Re-check with:  .\pn-control.ps1 status'
+                    }
+                    elseif ($rc -eq 0) {
+                        Write-Warning ("no watcher appeared within 90s (task LastTaskResult {0})." -f $rc)
                         # A CLEAN exit. Start-PnPipeline returns 0 in exactly two cases.
                         Write-Warning 'It started and exited CLEANLY. That is one of two things:'
                         Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher, or'
@@ -179,14 +200,16 @@ switch ($Action) {
                         Write-Warning 'Check the log for a `preflight` line to tell them apart.'
                     }
                     else {
-                        # Non-zero means a TERMINATING error, which the hidden window swallowed.
+                        Write-Warning ("no watcher appeared within 90s (task LastTaskResult {0})." -f $rc)
+                        # Non-zero and not 267009 means a TERMINATING error, which the hidden
+                        # window swallowed.
                         # Config validation is the usual culprit, so try it here where the
                         # message is visible instead of leaving the operator guessing.
                         Write-Warning "LastTaskResult $rc is a TERMINATING error, not a clean exit."
                         Write-Host ''
                         Write-Host 'checking the config, the usual cause:'
                         try {
-                            $probe = & (Get-Module PnPipeline) { param($p) Get-PnConfig -Path $p } $configPath
+                            $probe = & $script:pnModule { param($p) Get-PnConfig -Path $p } $configPath
                             Write-Host "  config loads OK (Root $($probe.Root))"
                             Write-Host '  So the failure is later. Run the watcher command in the foreground to see it:'
                             Write-Host "    powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$ScriptRoot\pn-pipeline.ps1`" run"
@@ -197,9 +220,10 @@ switch ($Action) {
                         }
                     }
 
-                    # Whatever it was, show whether it got far enough to log.
+                    # When it did not simply come up slowly, show whether it got far enough to log.
                     try {
-                        $c   = & (Get-Module PnPipeline) { param($p) Get-PnConfig -Path $p } $configPath
+                        if ($rc -eq 267009) { throw 'skip' }
+                        $c   = & $script:pnModule { param($p) Get-PnConfig -Path $p } $configPath
                         $log = [IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -Format 'yyyy-MM-dd').log")
                         if (Test-Path -LiteralPath $log) {
                             Write-Host ''
