@@ -85,11 +85,11 @@ from anyone else's machine.
 
 The module is self-contained — it needs `PnPipeline.psd1`, `PnPipeline.psm1`, `Private\`,
 `Public\`, `tests\`, `pn-pipeline.ps1` and `config.example.psd1`, and nothing else from the
-seekr repo. Seven standalone helper scripts sit alongside them and are used by the steps
+seekr repo. Eight standalone helper scripts sit alongside them and are used by the steps
 below — `Register-PnScheduledTask.ps1` (step 15), `Set-PnUnattendedDesktop.ps1`,
 `Test-PnUnattendedDesktop.ps1`, `Reconnect-PnConsole.ps1` and
-`Register-PnReconnectTask.ps1` (step 16), `pn-control.ps1` (day-to-day start/stop)
-and `Measure-PnTransfer.ps1`. None of them is dot-sourced by the module; only `Private\` and
+`Register-PnReconnectTask.ps1` (step 16), `pn-control.ps1` (day-to-day start/stop),
+`pn-report.ps1` (what has been retired) and `Measure-PnTransfer.ps1`. None of them is dot-sourced by the module; only `Private\` and
 `Public\` are. Copy the `tools\pn-pipeline`
 folder across to:
 
@@ -1748,8 +1748,37 @@ One edge case worth recognising: if a batch hit a **transient** failure and is w
 retry, `disable` parks it mid-batch, because the enabled check runs before the manifest is
 read. It resumes on `enable`. That is what a batch frozen at a phase usually is.
 
-Logs: `Root\logs\pipeline-<date>.log`, one event per line, six tab-separated fields, pruned
-after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
+### What has been retired, and whether it worked
+
+`status` describes only the CURRENT batch — once Housekeep retires one there is nothing
+left to ask it. But Housekeep does **not** delete the batch directory, so
+`Rootatches\<id>\manifest.json` is a permanent per-album record (`RelPath`,
+`TrackCount`, `Bytes`, and a `Status` of `shipped` or `quarantined`). That is the
+authoritative history: it survives reboots and outlives the logs, which are pruned.
+
+```powershell
+.\pn-report.ps1               # every batch, with shipped/quarantined counts
+.\pn-report.ps1 -Last 10
+.\pn-report.ps1 -AsObject | Export-Csv batches.csv -NoTypeInformation
+```
+
+**`Phase` is the retirement test.** `done` means the batch completed and both staging trees
+were emptied. Anything else — `pulled`, `staged`, `collected` — is a batch that never
+finished: either in flight right now, or stopped part-way.
+
+The report names any album that did not ship. Its files are under
+`Rootailed\<BatchId>\<Artist\Album>\{input,output}`, and the `input` half is the ONLY
+remaining copy of the source — Pull deletes from `/completed` as soon as a copy verifies.
+Restage one with `.\pn-pipeline.ps1 retry -Album 'Artist\Album'`.
+
+Logs: `Root\logs\pipeline-<date>.log`, one event per line, six tab-separated fields
+(stamp, level, event, batch, album, message), pruned after `LogRetentionDays`. A daily
+summary goes to ntfy at `SummaryTime`.
+
+> Ship writes **two** kinds of log line per batch: one rollup with an empty album field
+> (`3 album(s), 0.4MB in 0.1s`) and then one per album (`shipped 0.03GB`). Anything
+> counting `ship` lines must require a non-empty album field or it over-reports by one per
+> batch — which the daily summary did until 2026-08-24.
 
 
 ## Recovering a batch parked at `processed`

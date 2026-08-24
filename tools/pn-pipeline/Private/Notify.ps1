@@ -96,8 +96,18 @@ function Invoke-PnDailySummaryCheck {
     $lines   = @()
     if (Test-Path -LiteralPath $logFile) { $lines = @(Get-Content -LiteralPath $logFile) }
 
+    # Fields are: stamp, level, event, batch, album, message.
+    #
+    # Ship writes TWO kinds of line per batch -- one rollup with an EMPTY album field
+    # ("3 album(s), 0.4MB in 0.1s"), then one per album ("shipped 0.03GB"). Counting every
+    # `ship` line therefore over-reported albums by exactly one per batch. Require a
+    # non-empty album field so only the per-album lines count. Housekeep and quarantine
+    # write one line each, so they need no such guard.
     $batches     = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'housekeep'  }).Count
-    $albums      = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'ship'       }).Count
+    $albums      = @($lines | Where-Object {
+                        $f = $_ -split "`t"
+                        $f[2] -eq 'ship' -and -not [string]::IsNullOrWhiteSpace($f[4])
+                    }).Count
     $quarantined = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'quarantine' }).Count
 
     $gb = 0.0

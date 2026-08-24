@@ -48,7 +48,11 @@ Describe 'Invoke-PnDailySummaryCheck' {
 
     It 'counts batches, shipped albums and quarantines from the day log' {
         $log = Join-Path $script:cfg.LogDir ("pipeline-{0}.log" -f (Get-Date).ToString('yyyy-MM-dd'))
+        # A REAL batch writes a ship ROLLUP line with an empty album field before the
+        # per-album ones. Leaving it out of this fixture is what let the summary
+        # over-count albums by one per batch go unnoticed.
         @(
+            "t`tINFO`tship`tB1`t`t2 album(s), 0.2MB in 0.1s = 2 MB/s",
             "t`tINFO`tship`tB1`tA\One`tshipped 0.1GB",
             "t`tINFO`tship`tB1`tA\Two`tshipped 0.1GB",
             "t`tERROR`tquarantine`tB1`tA\Three`tshort",
