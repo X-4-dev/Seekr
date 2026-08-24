@@ -85,10 +85,11 @@ from anyone else's machine.
 
 The module is self-contained — it needs `PnPipeline.psd1`, `PnPipeline.psm1`, `Private\`,
 `Public\`, `tests\`, `pn-pipeline.ps1` and `config.example.psd1`, and nothing else from the
-seekr repo. Five standalone helper scripts sit alongside them and are used by the steps
+seekr repo. Seven standalone helper scripts sit alongside them and are used by the steps
 below — `Register-PnScheduledTask.ps1` (step 15), `Set-PnUnattendedDesktop.ps1`,
-`Test-PnUnattendedDesktop.ps1` and `Reconnect-PnConsole.ps1` (step 16), and
-`Measure-PnTransfer.ps1`. None of them is dot-sourced by the module; only `Private\` and
+`Test-PnUnattendedDesktop.ps1`, `Reconnect-PnConsole.ps1` and
+`Register-PnReconnectTask.ps1` (step 16), `pn-control.ps1` (day-to-day start/stop)
+and `Measure-PnTransfer.ps1`. None of them is dot-sourced by the module; only `Private\` and
 `Public\` are. Copy the `tools\pn-pipeline`
 folder across to:
 
@@ -1705,6 +1706,36 @@ powercfg /change standby-timeout-ac 0
 
 ## Day-to-day
 
+**Use `pn-control.ps1` for starting and stopping.** It manages the watcher **process** and
+the flags together, which `enable`/`disable` do not:
+
+```powershell
+.\pn-control.ps1 start          # ensure a watcher is running, then enable
+.\pn-control.ps1 stop           # drain: finish the current batch, then the process exits
+.\pn-control.ps1 stop -Wait     # ...and block until it actually exits (-TimeoutMinutes)
+.\pn-control.ps1 stop -Now      # disable + kill, immediately
+.\pn-control.ps1 status         # the flags AND whether a watcher is actually alive
+```
+
+> **`disable` + `drain` together means the watcher NEVER exits.** The loop tests the enabled
+> flag at the top of a tick and `continue`s, so a disabled watcher never reaches the drain
+> check below it and sleeps forever instead of stopping. **A drain only completes while the
+> pipeline is ENABLED.** `stop` therefore does not disable, and refuses to request a drain on
+> an already-disabled pipeline rather than leaving you waiting for an exit that cannot come.
+
+The three things that make the raw commands misleading, and why the wrapper exists:
+
+| | What it actually does |
+| --- | --- |
+| `enable` | Sets a flag. **Does not start the watcher.** If no process is running, nothing happens — and the watcher exits on its own after a systemic failure, a preflight failure, a completed drain, or a stopped task |
+| `disable` | Sets a flag. **Does not stop the process** (it keeps running and sleeping, by design) and **does not abort the current batch** — the flag is only read at the top of a tick, so a 500-track batch finishes first, which is hours |
+| `status` | Reports `Enabled`/`Draining`/`BatchId`/`Phase`/counts — and **nothing about whether a watcher is alive**. `Enabled True` with a dead watcher looks exactly like a healthy idle pipeline |
+
+`enable` does clear the drain flag, so a stop cannot make a freshly started watcher exit
+again on its first tick.
+
+The underlying commands, still available and used by the wrapper:
+
 ```powershell
 .\pn-pipeline.ps1 status                      # enabled? which batch, which phase, how many albums
 .\pn-pipeline.ps1 enable
@@ -1713,8 +1744,13 @@ powercfg /change standby-timeout-ac 0
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
 ```
 
+One edge case worth recognising: if a batch hit a **transient** failure and is waiting to
+retry, `disable` parks it mid-batch, because the enabled check runs before the manifest is
+read. It resumes on `enable`. That is what a batch frozen at a phase usually is.
+
 Logs: `Root\logs\pipeline-<date>.log`, one event per line, six tab-separated fields, pruned
 after `LogRetentionDays`. A daily summary goes to ntfy at `SummaryTime`.
+
 
 ## Recovering a batch parked at `processed`
 

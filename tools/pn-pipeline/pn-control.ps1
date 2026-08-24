@@ -1,0 +1,244 @@
+<#
+.SYNOPSIS
+    Start or stop the pipeline cleanly -- the watcher PROCESS and the enabled flag
+    together, which `pn-pipeline.ps1 enable`/`disable` do not do.
+
+.DESCRIPTION
+    `enable` and `disable` only write a flag file. Neither starts nor stops the watcher
+    process, and `status` reports nothing about whether one is alive -- so `Enabled True`
+    with a dead watcher looks exactly like a healthy idle pipeline. This wraps both halves.
+
+    start   Make sure a watcher is running (starting the scheduled task if not), then
+            enable. `enable` also clears any stale drain flag.
+
+    stop    Request a drain: the watcher finishes the current batch and the process exits.
+            Returns immediately unless -Wait. Use -Now to kill it instead.
+
+    status  Everything `pn-pipeline.ps1 status` reports, plus whether a watcher is
+            actually running and what the scheduled task thinks.
+
+    ONE INTERACTION MATTERS MORE THAN ANY OTHER, and it is why this script exists:
+
+        DISABLED + DRAIN = THE WATCHER NEVER EXITS.
+
+    The loop tests the enabled flag at the top of a tick and `continue`s when it is unset,
+    so a disabled watcher never reaches the drain check below it and sleeps forever. A
+    drain therefore only completes while the pipeline is ENABLED. `stop` refuses to
+    pretend otherwise and tells you to use -Now.
+
+.PARAMETER Now
+    stop only. Kill the watcher instead of draining: disable first (so a restart does not
+    pick work straight back up), then stop the scheduled task. Nothing permanent is lost --
+    the manifest resumes at the last completed phase -- but it can leave Platinum Notes
+    mid-batch with files in the staging trees, which the next Stage quarantines as orphaned
+    output. Prefer a plain `stop`.
+
+.PARAMETER Wait
+    stop only. Block until the watcher process actually exits, up to -TimeoutMinutes.
+
+.EXAMPLE
+    .\pn-control.ps1 start
+.EXAMPLE
+    .\pn-control.ps1 stop
+.EXAMPLE
+    .\pn-control.ps1 stop -Wait -TimeoutMinutes 240
+.EXAMPLE
+    .\pn-control.ps1 stop -Now
+.EXAMPLE
+    .\pn-control.ps1 status
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [Parameter(Mandatory, Position = 0)]
+    [ValidateSet('start', 'stop', 'status')]
+    [string]$Action,
+
+    [switch]$Now,
+    [switch]$Wait,
+    [ValidateRange(1, 1440)][int]$TimeoutMinutes = 60,
+
+    [string]$TaskName   = 'PnPipeline',
+    [string]$ScriptRoot = $PSScriptRoot
+)
+
+$ErrorActionPreference = 'Stop'
+
+$manifestPath = [IO.Path]::Combine($ScriptRoot, 'PnPipeline.psd1')
+$configPath   = [IO.Path]::Combine($ScriptRoot, 'config.psd1')
+foreach ($p in @($manifestPath, $configPath)) {
+    if (-not (Test-Path -LiteralPath $p)) { throw "Not found: '$p'. Pass -ScriptRoot pointing at the pipeline folder." }
+}
+Import-Module $manifestPath -Force
+
+function Get-PnWatcherProcess {
+    # The watcher is `powershell.exe ... -File "...\pn-pipeline.ps1" run`, so match that
+    # SHAPE, not the bare string.
+    #
+    # MEASURED: a loose `-like '*pn-pipeline.ps1*'` also matches any shell whose own
+    # command line merely mentions the script -- including the one running THIS script,
+    # which reported a watcher that did not exist. Hence both guards:
+    #   - $PID excluded, because `.\pn-control.ps1` runs inside the caller's shell
+    #   - `-File <path> run` adjacency, so a -Command block quoting the name does not match
+    #
+    # A watcher started by calling Start-PnPipeline directly will NOT match; that is a
+    # deliberate manual mode, not something this script manages.
+    $shape = '-File\s+"?[^"]*pn-pipeline\.ps1"?\s+run(\s|$)'
+    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $shape })
+}
+
+function Get-PnTaskInfo {
+    try { Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop } catch { $null }
+}
+
+function Show-PnState {
+    $st   = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
+    $proc = Get-PnWatcherProcess
+    $ti   = Get-PnTaskInfo
+
+    Write-Host ''
+    Write-Host 'pipeline:'
+    Write-Host ("  {0,-12} {1}" -f 'Enabled',  $st.Enabled)
+    Write-Host ("  {0,-12} {1}" -f 'Draining', $st.Draining)
+    Write-Host ("  {0,-12} {1}" -f 'BatchId',  $(if ($st.BatchId) { $st.BatchId } else { '(none)' }))
+    Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
+    Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
+    Write-Host ("  {0,-12} {1}" -f 'Failed',   $st.Failed)
+    Write-Host 'watcher:'
+    if ($proc.Count -eq 0) {
+        Write-Host '  NOT RUNNING  <- nothing will happen regardless of the Enabled flag'
+    } else {
+        foreach ($p in $proc) { Write-Host ("  running, pid {0}" -f $p.ProcessId) }
+        if ($proc.Count -gt 1) { Write-Warning '  more than one watcher matched; only one can hold the mutex' }
+    }
+    if ($null -ne $ti) {
+        Write-Host ("  task         LastRun {0}, LastResult {1}" -f $ti.LastRunTime, $ti.LastTaskResult)
+    } else {
+        Write-Host "  task         '$TaskName' is not registered"
+    }
+    Write-Host ''
+    return $st
+}
+
+function Wait-PnWatcherGone {
+    param([int]$Minutes)
+    $deadline = (Get-Date).AddMinutes($Minutes)
+    $spin = 0
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-PnWatcherProcess).Count -eq 0) { return $true }
+        Start-Sleep -Seconds 10
+        $spin += 10
+        if ($spin % 60 -eq 0) {
+            $st = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
+            Write-Host ("  still running after {0:n0} min - phase '{1}'" -f ($spin / 60), $(if ($st.Phase) { $st.Phase } else { 'idle' }))
+        }
+    }
+    return $false
+}
+
+switch ($Action) {
+
+    'status' { [void](Show-PnState); break }
+
+    'start' {
+        if ($Now -or $Wait) { Write-Warning '-Now and -Wait apply to stop only; ignored.' }
+
+        $proc = Get-PnWatcherProcess
+        if ($proc.Count -gt 0) {
+            Write-Host "watcher already running (pid $($proc[0].ProcessId))"
+        }
+        else {
+            if ($null -eq (Get-PnTaskInfo)) {
+                throw "Scheduled task '$TaskName' is not registered. Run .\Register-PnScheduledTask.ps1 first."
+            }
+            if ($PSCmdlet.ShouldProcess($TaskName, 'start scheduled task')) {
+                Write-Host "starting the watcher via scheduled task '$TaskName'..."
+                Start-ScheduledTask -TaskName $TaskName
+
+                # It runs -WindowStyle Hidden, so the process list is the only evidence.
+                $ok = $false
+                foreach ($i in 1..15) {
+                    Start-Sleep -Seconds 2
+                    if ((Get-PnWatcherProcess).Count -gt 0) { $ok = $true; break }
+                }
+                if (-not $ok) {
+                    $ti = Get-PnTaskInfo
+                    Write-Warning ("no watcher appeared within 30s (task LastResult {0})." -f $ti.LastTaskResult)
+                    Write-Warning 'LastResult 0 with no process usually means the Global\PnPipelineWatcher mutex is already held.'
+                } else {
+                    Write-Host "watcher started (pid $((Get-PnWatcherProcess)[0].ProcessId))"
+                }
+            }
+        }
+
+        if ($PSCmdlet.ShouldProcess('pipeline', 'enable')) {
+            # enable also clears the drain flag, so a previous stop cannot make the
+            # freshly started watcher exit again on its first tick.
+            Invoke-PnCommand -ConfigPath $configPath -Command 'enable' | Out-Null
+            Write-Host 'enabled (drain flag cleared)'
+        }
+        [void](Show-PnState)
+        break
+    }
+
+    'stop' {
+        $st = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
+        $proc = Get-PnWatcherProcess
+
+        if ($Now) {
+            if ($PSCmdlet.ShouldProcess('pipeline', 'disable and kill the watcher')) {
+                Invoke-PnCommand -ConfigPath $configPath -Command 'disable' | Out-Null
+                Write-Host 'disabled'
+                if ($null -ne (Get-PnTaskInfo)) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+                foreach ($p in $proc) {
+                    try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; Write-Host "killed pid $($p.ProcessId)" }
+                    catch { Write-Warning "could not stop pid $($p.ProcessId): $($_.Exception.Message)" }
+                }
+                if ($st.BatchId) {
+                    Write-Warning "Batch $($st.BatchId) was at phase '$($st.Phase)'. Nothing permanent is lost - the manifest"
+                    Write-Warning 'resumes at the last completed phase - but Platinum Notes may have been left mid-batch,'
+                    Write-Warning 'and the next Stage will quarantine anything stranded in the staging trees as orphaned output.'
+                }
+            }
+            [void](Show-PnState)
+            break
+        }
+
+        if ($proc.Count -eq 0) {
+            Write-Host 'no watcher is running; nothing to stop.'
+            if ($st.Enabled -and $PSCmdlet.ShouldProcess('pipeline', 'disable')) {
+                Invoke-PnCommand -ConfigPath $configPath -Command 'disable' | Out-Null
+                Write-Host 'disabled, so a restart does not pick work straight back up.'
+            }
+            [void](Show-PnState)
+            break
+        }
+
+        if (-not $st.Enabled) {
+            Write-Warning 'The pipeline is DISABLED, so a drain can never complete: the loop tests the'
+            Write-Warning 'enabled flag first and never reaches the drain check, so the watcher sleeps'
+            Write-Warning 'forever instead of exiting. Either re-enable it so the drain can run, or use:'
+            Write-Warning '    .\pn-control.ps1 stop -Now'
+            [void](Show-PnState)
+            break
+        }
+
+        if ($PSCmdlet.ShouldProcess('pipeline', 'request drain')) {
+            Invoke-PnCommand -ConfigPath $configPath -Command 'drain' | Out-Null
+            if ($st.BatchId) {
+                Write-Host "drain requested - batch $($st.BatchId) is at phase '$($st.Phase)' and will finish first."
+                Write-Host 'A full-size batch is hours of Platinum Notes time.'
+            } else {
+                Write-Host 'drain requested - no active batch, so the watcher exits on its next tick.'
+            }
+        }
+
+        if ($Wait) {
+            Write-Host "waiting up to $TimeoutMinutes min for the watcher to exit..."
+            if (Wait-PnWatcherGone -Minutes $TimeoutMinutes) { Write-Host 'watcher exited.' }
+            else { Write-Warning "still running after $TimeoutMinutes min. The drain flag stays set; it will exit when the batch ends." }
+        }
+        [void](Show-PnState)
+        break
+    }
+}
