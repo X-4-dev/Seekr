@@ -1718,8 +1718,8 @@ the flags together, which `enable`/`disable` do not:
 
 ```powershell
 .\pn-control.ps1 start          # ensure a watcher is running, then enable
-.\pn-control.ps1 stop           # drain: finish the current batch, then the process exits
-.\pn-control.ps1 stop -Wait     # ...and block until it actually exits (DrainWaitMinutes)
+.\pn-control.ps1 stop           # drain, and WAIT until the watcher actually exits
+.\pn-control.ps1 stop -NoWait   # ...or return at once and check back later
 .\pn-control.ps1 stop -Now      # disable + kill, immediately
 .\pn-control.ps1 status         # the flags AND whether a watcher is actually alive
 .\pn-control.ps1 watch          # live view: phase, progress bar, rate, ETA
@@ -1760,6 +1760,11 @@ Two things worth knowing about what it shows:
 > pipeline is ENABLED.** `stop` therefore does not disable, and refuses to request a drain on
 > an already-disabled pipeline rather than leaving you waiting for an exit that cannot come.
 
+> **`stop` WAITS by default.** It holds the terminal until the watcher exits, reporting the
+> phase as it goes, because the common mistake is assuming a drain finished when it had not
+> — a batch in Process can run for the rest of the hour. `-NoWait` returns as soon as the
+> drain is requested. `-Wait` is still accepted and does nothing, so older notes keep working.
+>
 > **`DrainWaitMinutes` is not a timeout on the drain.** It bounds only how long
 > `stop -Wait` WATCHES. When it expires nothing is cancelled: the drain flag stays set and
 > the watcher still exits when the current batch ends -- you just stop being told about it.

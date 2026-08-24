@@ -33,20 +33,27 @@
     mid-batch with files in the staging trees, which the next Stage quarantines as orphaned
     output. Prefer a plain `stop`.
 
-.PARAMETER Wait
-    stop only. Block until the watcher process actually exits, up to -TimeoutMinutes
-    (default: DrainWaitMinutes from config.psd1, itself defaulting to 60).
+.PARAMETER NoWait
+    stop only. Request the drain and return immediately, instead of waiting for the
+    watcher to exit. The drain still happens; you just are not told when it finishes.
 
-    This bounds only how long this command WATCHES. It is not a timeout on the drain:
-    when it expires nothing is cancelled, the drain flag stays set, and the watcher
-    still exits when the current batch ends.
+.PARAMETER Wait
+    Accepted and ignored: waiting is the default. Kept so existing notes and scripts
+    do not break.
+
+    How long stop waits is -TimeoutMinutes, defaulting to DrainWaitMinutes from
+    config.psd1, itself defaulting to 60. That bounds only how long this command
+    WATCHES. It is not a timeout on the drain: when it expires nothing is cancelled,
+    the drain flag stays set, and the watcher still exits when the batch ends.
 
 .EXAMPLE
     .\pn-control.ps1 start
 .EXAMPLE
     .\pn-control.ps1 stop
 .EXAMPLE
-    .\pn-control.ps1 stop -Wait -TimeoutMinutes 240
+    .\pn-control.ps1 stop -NoWait
+.EXAMPLE
+    .\pn-control.ps1 stop -TimeoutMinutes 240
 .EXAMPLE
     .\pn-control.ps1 stop -Now
 .EXAMPLE
@@ -59,7 +66,10 @@ param(
     [string]$Action,
 
     [switch]$Now,
+    # Waiting is the DEFAULT for stop. -Wait is still accepted so existing notes and
+    # scripts keep working; it is now a no-op. -NoWait is the opt-out.
     [switch]$Wait,
+    [switch]$NoWait,
     [ValidateRange(1, 60)][int]$RefreshSeconds = 2,
     # 0 = unset: take DrainWaitMinutes from config.psd1. An explicit value wins, so a
     # one-off long wait needs no config edit. Up to 7 days for a very large batch.
@@ -355,7 +365,7 @@ switch ($Action) {
     }
 
     'start' {
-        if ($Now -or $Wait) { Write-Warning '-Now and -Wait apply to stop only; ignored.' }
+        if ($Now -or $Wait -or $NoWait) { Write-Warning '-Now, -Wait and -NoWait apply to stop only; ignored.' }
 
         # Enable FIRST -- this must happen BEFORE the task is started.
         #
@@ -508,7 +518,14 @@ switch ($Action) {
             }
         }
 
-        if ($Wait) {
+        if ($Wait -and $NoWait) {
+            Write-Warning '-Wait and -NoWait are contradictory; -NoWait wins.'
+        }
+
+        if ($NoWait) {
+            Write-Host 'not waiting (-NoWait). The drain proceeds; check back with:  .\pn-control.ps1 status'
+        }
+        else {
             $waitMin = $TimeoutMinutes
             $waitSrc = '-TimeoutMinutes'
             if ($waitMin -le 0) {
