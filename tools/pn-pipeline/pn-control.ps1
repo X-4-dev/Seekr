@@ -58,7 +58,8 @@ param(
     [ValidateRange(1, 1440)][int]$TimeoutMinutes = 60,
 
     [string]$TaskName   = 'PnPipeline',
-    [string]$ScriptRoot
+    [string]$ScriptRoot,
+    [string]$ConfigPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,7 +70,8 @@ $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot = $PSScriptRoot }
 
 $manifestPath = [IO.Path]::Combine($ScriptRoot, 'PnPipeline.psd1')
-$configPath   = [IO.Path]::Combine($ScriptRoot, 'config.psd1')
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $ConfigPath = [IO.Path]::Combine($ScriptRoot, 'config.psd1') }
+$configPath   = $ConfigPath
 foreach ($p in @($manifestPath, $configPath)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "Not found: '$p'. Pass -ScriptRoot pointing at the pipeline folder." }
 }
@@ -107,12 +109,40 @@ function Get-PnTaskInfo {
     try { Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop } catch { $null }
 }
 
+function Get-PnLogPath {
+    param($Config)
+    # Today's log, or the newest one if the day has just rolled over and nothing has
+    # been written yet -- otherwise a restart at 00:01 looks like total silence.
+    $today = [IO.Path]::Combine($Config.LogDir, "pipeline-$(Get-Date -Format 'yyyy-MM-dd').log")
+    if (Test-Path -LiteralPath $today) { return $today }
+    $recent = @(Get-ChildItem -LiteralPath $Config.LogDir -Filter 'pipeline-*.log' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending)
+    if ($recent.Count -gt 0) { return $recent[0].FullName }
+    return $null
+}
+
+function Format-PnAge {
+    param([TimeSpan]$Span)
+    if ($Span.TotalSeconds -lt 90)   { return ('{0:n0}s ago'  -f $Span.TotalSeconds) }
+    if ($Span.TotalMinutes -lt 90)   { return ('{0:n1} min ago' -f $Span.TotalMinutes) }
+    return ('{0:n1} h ago' -f $Span.TotalHours)
+}
+
 function Show-PnState {
+    param([int]$Lines = 6)
+
     $st   = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
     $proc = Get-PnWatcherProcess
     $ti   = Get-PnTaskInfo
+    $cfg  = & $script:pnModule { param($p) Get-PnConfig -Path $p } $configPath
 
     Write-Host ''
+    Write-Host 'config:'
+    Write-Host ("  {0,-12} {1}" -f 'File',  $configPath)
+    Write-Host ("  {0,-12} {1}" -f 'Root',  $cfg.Root)
+    Write-Host ("  {0,-12} every {1}s, batch target {2} tracks / {3} GB" -f `
+        'Cadence', $cfg.PollIntervalSeconds, $cfg.BatchTargetTracks, $cfg.BatchMaxGB)
+
     Write-Host 'pipeline:'
     Write-Host ("  {0,-12} {1}" -f 'Enabled',  $st.Enabled)
     Write-Host ("  {0,-12} {1}" -f 'Draining', $st.Draining)
@@ -120,17 +150,97 @@ function Show-PnState {
     Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
     Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
     Write-Host ("  {0,-12} {1}" -f 'Failed',   $st.Failed)
+
     Write-Host 'watcher:'
+    $upFor = $null
     if ($proc.Count -eq 0) {
         Write-Host '  NOT RUNNING  <- nothing will happen regardless of the Enabled flag'
     } else {
-        foreach ($p in $proc) { Write-Host ("  running, pid {0}" -f $p.ProcessId) }
+        foreach ($p in $proc) {
+            $up = ''
+            if ($p.CreationDate) {
+                $upFor = (Get-Date) - $p.CreationDate
+                $up = ', up ' + (Format-PnAge -Span $upFor) -replace ' ago', ''
+            }
+            Write-Host ("  running, pid {0}{1}" -f $p.ProcessId, $up)
+        }
         if ($proc.Count -gt 1) { Write-Warning '  more than one watcher matched; only one can hold the mutex' }
     }
     if ($null -ne $ti) {
-        Write-Host ("  task         LastRun {0}, LastResult {1}" -f $ti.LastRunTime, $ti.LastTaskResult)
+        Write-Host ("  {0,-12} LastRun {1}, LastResult {2}" -f 'task', $ti.LastRunTime, $ti.LastTaskResult)
     } else {
-        Write-Host "  task         '$TaskName' is not registered"
+        Write-Host ("  {0,-12} '{1}' is not registered" -f 'task', $TaskName)
+    }
+
+    # ---- activity: the part that actually says whether anything is happening ----
+    $log     = Get-PnLogPath -Config $cfg
+    $lastAge = $null
+    $script:lastLevel = ''; $script:lastMsg = ''; $script:lastEvent = ''
+    Write-Host 'activity:'
+    if (-not $log) {
+        Write-Host '  no log file at all -- nothing has ever run against this Root'
+    } else {
+        $tail = @(Get-Content -LiteralPath $log -Tail $Lines -ErrorAction SilentlyContinue)
+        if ($tail.Count -eq 0) {
+            Write-Host "  log is empty: $log"
+        } else {
+            $lastStamp = $null
+            $f = $tail[-1] -split "`t"
+            if ($f.Count -ge 1) { try { $lastStamp = [datetime]$f[0] } catch { } }
+            if ($f.Count -ge 6) { $script:lastLevel = $f[1]; $script:lastMsg = $f[5]; $script:lastEvent = $f[2] }
+            if ($lastStamp) {
+                $lastAge = (Get-Date) - $lastStamp
+                Write-Host ("  last event   {0}  ({1})" -f $lastStamp.ToString('HH:mm:ss'), (Format-PnAge -Span $lastAge))
+            }
+            Write-Host ("  last {0} line(s) of {1}:" -f $tail.Count, (Split-Path -Leaf $log))
+            foreach ($l in $tail) {
+                $p2 = $l -split "`t"
+                if ($p2.Count -ge 6) {
+                    Write-Host ("    {0}  {1,-5} {2,-10} {3} {4}" -f `
+                        ([datetime]$p2[0]).ToString('HH:mm:ss'), $p2[1], $p2[2], $p2[4], $p2[5])
+                } else { Write-Host "    $l" }
+            }
+        }
+    }
+
+    # ---- verdict: one line an operator can act on ----
+    Write-Host 'verdict:'
+    if ($proc.Count -eq 0 -and $st.Enabled) {
+        Write-Host '  STOPPED - enabled but no watcher. Run: .\pn-control.ps1 start'
+    }
+    elseif ($proc.Count -eq 0) {
+        Write-Host '  STOPPED - disabled and no watcher.'
+    }
+    elseif (-not $st.Enabled) {
+        Write-Host '  IDLE - watcher up but disabled; it is sleeping and doing nothing.'
+    }
+    elseif ($st.BatchId) {
+        Write-Host ("  WORKING - batch {0} at phase '{1}'." -f $st.BatchId, $st.Phase)
+        if ($lastAge -and $lastAge.TotalSeconds -gt [int]$cfg.StallTimeoutSeconds) {
+            Write-Warning ("  No log activity for {0} - past StallTimeoutSeconds ({1}s). Check Platinum Notes." -f `
+                (Format-PnAge -Span $lastAge), $cfg.StallTimeoutSeconds)
+        }
+    }
+    else {
+        # Enabled, watcher up, no batch. Either idle-with-no-work, or not ticking.
+        $grace = [int]$cfg.PollIntervalSeconds * 2
+        if ($null -ne $upFor -and $upFor.TotalSeconds -gt $grace -and
+            ($null -eq $lastAge -or $lastAge.TotalSeconds -gt $grace)) {
+            Write-Warning ("  NO ACTIVITY - watcher has been up {0} with no batch and no log line" -f ((Format-PnAge -Span $upFor) -replace ' ago', ''))
+            Write-Warning ("  in over {0}s (two poll intervals). Either /completed is empty, or Assemble" -f $grace)
+            Write-Warning '  is failing silently. Check the log above and the source path.'
+        } elseif ($script:lastLevel -eq 'WARN' -or $script:lastLevel -eq 'ERROR') {
+            # Recent log activity is not the same as progress. A watcher retrying a failing
+            # Assemble every tick looks busy in the log and achieves nothing.
+            Write-Warning ("  FAILING - newest log line is {0} ({1}): {2}" -f `
+                $script:lastLevel, $script:lastEvent, $script:lastMsg)
+            Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
+        } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'nothing to assemble') {
+            Write-Host ("  IDLE - nothing to assemble at the source as of {0}. Waiting." -f `
+                $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }))
+        } else {
+            Write-Host ("  ENABLED, no batch yet - next tick within {0}s." -f $cfg.PollIntervalSeconds)
+        }
     }
     Write-Host ''
     return $st

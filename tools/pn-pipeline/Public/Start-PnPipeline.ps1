@@ -100,6 +100,7 @@ function Start-PnPipeline {
         $transfer = New-PnTransfer -Config $Config -Kind $TransferKind
         $worker   = New-PnWorker   -Config $Config -Kind $WorkerKind
         $ticks    = 0
+        $lastAssemble = ''
 
         while ($true) {
             $ticks++
@@ -123,10 +124,31 @@ function Start-PnPipeline {
                 }
                 $a = Invoke-PnAssemblePhase -Config $Config -Transfer $transfer -Now (Get-Date)
                 if (-not $a.Success) {
+                    # A failing Assemble used to write NOTHING to the log, so a watcher that
+                    # could not reach the source looked exactly like one with no work to do,
+                    # and like one that was not ticking at all. That is the single biggest
+                    # blind spot an operator hits: `status` says Enabled with a live pid, and
+                    # there is no evidence anywhere of what it is doing.
+                    #
+                    # 'idle' is logged only on TRANSITION, so an empty queue records the fact
+                    # once instead of every PollIntervalSeconds forever. Anything else --
+                    # a failed listing, insufficient disk -- is logged every tick, because
+                    # repetition is exactly what tells you it is stuck rather than resting.
+                    if ($a.Outcome -eq 'idle') {
+                        if ($lastAssemble -ne 'idle') {
+                            Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message $a.Message
+                        }
+                    }
+                    else {
+                        Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message $a.Message
+                    }
+                    $lastAssemble = [string]$a.Outcome
+
                     Send-PnCoalescedAlerts -Config $Config
                     if ($MaxTicks -le 0) { Start-Sleep -Seconds ([int]$Config.PollIntervalSeconds) }
                     continue
                 }
+                $lastAssemble = 'ok'
                 $manifest = $a.Manifest
             }
 
