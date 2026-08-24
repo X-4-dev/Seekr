@@ -148,11 +148,19 @@ function Format-PnWatchView {
         [int]$ProcessDone = -1,
         [int]$ProcessTotal = -1,
         [string]$LastLog = '',
+        # Just the phase/bar/rate lines, for a one-shot snapshot inside `status`. It
+        # omits what status already prints for itself -- the batch header and the log
+        # tail -- and the forward-looking "next:" hint, which belongs to a live view.
+        # It NEVER omits the "Platinum Notes is being driven" warning.
+        [switch]$Compact,
         [Parameter(Mandatory)][datetime]$Now
     )
 
     $out = New-Object System.Collections.ArrayList
     function Add { param([string]$s) [void]$out.Add($s) }
+
+    # Compact has nothing useful to say without a batch, and status already says so.
+    if ($Compact -and -not $Status.BatchId) { return @() }
 
     if (-not $Status.BatchId) {
         Add ('pipeline: {0}' -f $(if ($Status.Enabled) { 'enabled' } else { 'DISABLED' }))
@@ -164,9 +172,11 @@ function Format-PnWatchView {
     }
 
     $activity = Get-PnCurrentActivity -ManifestPhase ([string]$Status.Phase)
-    Add ('batch {0}   activity: {1}   ({2} album(s), {3} track(s))' -f `
-        $Status.BatchId, $activity, $Status.Albums, $Status.Tracks)
-    Add ''
+    if (-not $Compact) {
+        Add ('batch {0}   activity: {1}   ({2} album(s), {3} track(s))' -f `
+            $Status.BatchId, $activity, $Status.Albums, $Status.Tracks)
+        Add ''
+    }
 
     # ---- transfer phases, from the progress file --------------------------------------
     $usable = $false
@@ -223,6 +233,8 @@ function Format-PnWatchView {
     else {
         Add ('  {0}  in progress.' -f $activity)
     }
+
+    if ($Compact) { return @($out) }
 
     # ---- what is coming, so PN never surprises anyone ---------------------------------
     if ($activity -eq 'pull' -or $activity -eq 'stage') {

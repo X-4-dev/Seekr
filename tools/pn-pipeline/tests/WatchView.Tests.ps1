@@ -130,3 +130,57 @@ Describe 'Format-PnWatchView' {
         ($lines -join "`n") | Should -Match 'no recent progress|stale'
     }
 }
+
+Describe 'Format-PnWatchView -Compact (the one-shot bar in status)' {
+
+    $script:pullProgress = {
+        [PSCustomObject]@{
+            BatchId = 'B1'; Phase = 'pull'; Done = 112; Total = 180
+            BytesDone = 8100000000; BytesTotal = 12400000000
+            StartedUtc = (Get-Date).ToUniversalTime().AddSeconds(-350).ToString('o')
+            UpdatedUtc = (Get-Date).ToUniversalTime().ToString('o')
+        }
+    }
+
+    It 'keeps the bar but drops the header, the next-hint and the log tail' {
+        $r = InModuleScope PnPipeline {
+            $st = [PSCustomObject]@{ Enabled = $true; BatchId = 'B1'; Phase = 'assembled'; Albums = 180; Tracks = 1495 }
+            $pr = [PSCustomObject]@{
+                BatchId = 'B1'; Phase = 'pull'; Done = 112; Total = 180
+                BytesDone = 8100000000; BytesTotal = 12400000000
+                StartedUtc = (Get-Date).ToUniversalTime().AddSeconds(-350).ToString('o')
+                UpdatedUtc = (Get-Date).ToUniversalTime().ToString('o')
+            }
+            [PSCustomObject]@{
+                Full    = @(Format-PnWatchView -Status $st -Progress $pr -LastLog 'some log line' -Now (Get-Date))
+                Compact = @(Format-PnWatchView -Compact -Status $st -Progress $pr -LastLog 'some log line' -Now (Get-Date))
+            }
+        }
+        $ct = $r.Compact -join "`n"
+        $ct | Should -Match '112/180'
+        $ct | Should -Match '\['
+        $ct | Should -Not -Match 'some log line'
+        $ct | Should -Not -Match 'next: process'
+        $ct | Should -Not -Match 'batch B1'
+        @($r.Compact).Count | Should -BeLessThan @($r.Full).Count
+    }
+
+    It 'still shouts that Platinum Notes is being driven' {
+        # The one thing status must never omit, however compact it is.
+        $compact = InModuleScope PnPipeline {
+            Format-PnWatchView -Compact -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = 'B1'; Phase = 'staged'; Albums = 180; Tracks = 1495 }) `
+                -Progress $null -ProcessDone 1102 -ProcessTotal 1495 -Now (Get-Date)
+        }
+        ($compact -join "`n") | Should -Match 'Platinum Notes'
+        ($compact -join "`n") | Should -Match '1102/1495'
+    }
+
+    It 'returns nothing at all when there is no active batch' {
+        $compact = InModuleScope PnPipeline {
+            Format-PnWatchView -Compact -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = $null; Phase = $null }) -Progress $null -Now (Get-Date)
+        }
+        @($compact).Count | Should -Be 0 -Because 'status already says there is no batch; do not repeat it'
+    }
+}

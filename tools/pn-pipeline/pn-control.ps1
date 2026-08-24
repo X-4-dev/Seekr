@@ -173,6 +173,28 @@ function Show-PnState {
         Write-Host ("  {0,-12} '{1}' is not registered" -f 'task', $TaskName)
     }
 
+    # ---- a one-shot bar, so a snapshot answers "how far along" too ----
+    # Same renderer as `watch`, in compact form: no header (printed above), no log tail
+    # (printed below), no forward hint. Returns nothing when there is no active batch.
+    $prog = & $script:pnModule { param($c) Read-PnProgress -Config $c } $cfg
+    $pDone = -1; $pTotal = -1
+    if ($st.BatchId -and [string]$st.Phase -eq 'staged') {
+        $pTotal = [int]$st.Tracks
+        $pDone  = @(Get-ChildItem -LiteralPath $cfg.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+    }
+    $bar = & $script:pnModule {
+        param($s, $pr, $pd, $pt, $n)
+        Format-PnWatchView -Compact -Status $s -Progress $pr -ProcessDone $pd -ProcessTotal $pt -Now $n
+    } $st $prog $pDone $pTotal (Get-Date)
+
+    if (@($bar).Count -gt 0) {
+        Write-Host 'progress:'
+        foreach ($b in @($bar)) {
+            if ($b -match 'Platinum Notes is being driven NOW') { Write-Host $b -ForegroundColor Yellow }
+            else { Write-Host $b }
+        }
+    }
+
     # ---- activity: the part that actually says whether anything is happening ----
     $log     = Get-PnLogPath -Config $cfg
     $lastAge = $null
