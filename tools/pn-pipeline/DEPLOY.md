@@ -85,7 +85,12 @@ from anyone else's machine.
 
 The module is self-contained — it needs `PnPipeline.psd1`, `PnPipeline.psm1`, `Private\`,
 `Public\`, `tests\`, `pn-pipeline.ps1` and `config.example.psd1`, and nothing else from the
-seekr repo. Copy the `tools\pn-pipeline` folder across to:
+seekr repo. Five standalone helper scripts sit alongside them and are used by the steps
+below — `Register-PnScheduledTask.ps1` (step 15), `Set-PnUnattendedDesktop.ps1`,
+`Test-PnUnattendedDesktop.ps1` and `Reconnect-PnConsole.ps1` (step 16), and
+`Measure-PnTransfer.ps1`. None of them is dot-sourced by the module; only `Private\` and
+`Public\` are. Copy the `tools\pn-pipeline`
+folder across to:
 
 ```
 C:\Users\Administrator\Desktop\pn-pipeline
@@ -119,8 +124,9 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force
 
 `RemoteSigned` is enough — the scripts are local and now unblocked. If Group Policy pins the
 machine policy and `Set-ExecutionPolicy` is overridden, run everything through
-`powershell.exe -ExecutionPolicy Bypass -File .\pn-pipeline.ps1 <command>` instead, and add
-`-ExecutionPolicy Bypass` to the scheduled task at step 15.
+`powershell.exe -ExecutionPolicy Bypass -File .\pn-pipeline.ps1 <command>` instead. The
+step 15 scheduled task already carries `-ExecutionPolicy Bypass` unconditionally, so it
+needs nothing extra either way.
 
 > The `Root` you set at step 5 is the pipeline's **state** directory (`batches\`, `failed\`,
 > `state\`, `logs\`) and must be a different path from this one. Pointing `Root` at the code
@@ -1158,19 +1164,99 @@ Only after step 13 is clean.
    Platinum Notes mid-batch with files in the staging trees, which Stage will then quarantine
    as orphaned output. Prefer `drain`.
 
-3. Once a full-size batch has completed unattended, register it at logon:
+3. Once a full-size batch has completed unattended, register the watcher at logon.
+   `Register-PnScheduledTask.ps1` does it with the settings an unattended watcher actually
+   needs — run it **elevated, as the pipeline account**:
 
    ```powershell
-   $action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
-       -Argument '-NoProfile -WindowStyle Hidden -File "C:\Users\Administrator\Desktop\pn-pipeline\pn-pipeline.ps1" run'
-   $trigger = New-ScheduledTaskTrigger -AtLogOn
-   Register-ScheduledTask -TaskName 'PnPipeline' -Action $action -Trigger $trigger -RunLevel Highest
+   .\Register-PnScheduledTask.ps1 -WhatIf     # what it would register
+   .\Register-PnScheduledTask.ps1
    ```
 
+   It prints the registered definition back field by field and cross-checks the trigger
+   against auto-logon, so a mismatch surfaces here rather than as a silent no-op after the
+   reboot.
+
+   The obvious `Register-ScheduledTask` one-liner registers a task that looks correct and
+   fails hours later. Three defaults are wrong for this workload; the script overrides all
+   three:
+
+   | Setting | Stock default | Why it is wrong here |
+   | --- | --- | --- |
+   | `ExecutionTimeLimit` | **3 days** | Task Scheduler kills the watcher mid-batch at 72 hours. It reads as a pipeline hang, and nothing in the pipeline log explains it. Must be `PT0S`. |
+   | `LogonType` | — | Must be `Interactive`. `S4U` or `Password` — the "Run whether user is logged on or not" checkbox — runs the task in **session 0, which has no desktop**. That is precisely the failure step 16 exists to prevent. |
+   | `MultipleInstancesPolicy` | start a parallel instance | `IgnoreNew`. `Start-PnPipeline` already holds a `Global\PnPipelineWatcher` mutex so a second copy warns and exits, but this stops it starting at all. |
+
+   It also sets `Priority 5`, because Task Scheduler's default is 7 — *below normal* — and
+   Platinum Notes inherits it as a child of the watcher. On a dedicated box nothing is
+   competing and it makes no measurable difference; normal priority just costs nothing.
+
    `-RunLevel Highest` must match the integrity level Platinum Notes runs at — see step 10.
-   Register it as the account from step 1, and note that an **At logon** trigger fires at the
-   *next* logon, not now — it does not start the watcher for you today. Add
-   `-ExecutionPolicy Bypass` to the `-Argument` string if machine policy overrode step 1.
+   `-ExecutionPolicy Bypass` is in the argument string unconditionally: harmless if step 1's
+   `RemoteSigned` took, and the whole difference if machine policy overrode it.
+
+   > **`RestartCount` will not save you from a preflight failure.** It fires only when the
+   > process exits with an error. `Start-PnPipeline` returns *cleanly* when
+   > `Test-PnApplicationConfig` fails — it ntfys you and stops. That is intended. Do not
+   > expect restart-on-failure to paper over a misconfigured Platinum Notes.
+
+   **An At-logon trigger fires at the *next* logon, not now.** It does not start the watcher
+   for you today.
+
+### Verifying the registration
+
+`(Get-ScheduledTask -TaskName PnPipeline).Principal` prints **nothing** in the console — it
+is a CIM object whose default format view is empty. That is a display quirk, not a missing
+principal. Dump the real definition instead:
+
+```powershell
+Export-ScheduledTask -TaskName PnPipeline
+```
+
+| Element | Expected |
+| --- | --- |
+| `<LogonType>` | `InteractiveToken` |
+| `<RunLevel>` | `HighestAvailable` |
+| `<UserId>` (in `<Principal>`) | an `S-1-5-21-…` SID — see below |
+| `<UserId>` (in `<LogonTrigger>`) | `SERVERNAME\account`, by **name** |
+| `<LogonTrigger><Delay>` | `PT1M` |
+| `<ExecutionTimeLimit>` | `PT0S` |
+| `<MultipleInstancesPolicy>` | `IgnoreNew` |
+| `<DisallowStartIfOnBatteries>` / `<StopIfGoingOnBatteries>` | `false` / `false` |
+| `<Arguments>` | the **full path** to `pn-pipeline.ps1`, quoted |
+| `<WorkingDirectory>` | the pipeline folder |
+
+Two entries look wrong and are not:
+
+- **The principal is a SID, not a name.** Task Scheduler resolves the account at
+  registration; on a stock box `…-500` is the built-in Administrator. This is the more
+  robust form — it survives a machine rename.
+- **`<IdleSettings><StopOnIdleEnd>true`.** Inert. Idle settings apply only when
+  `<RunOnlyIfIdle>` is true, and that element is absent (so false). The watcher will not be
+  stopped when the machine ceases to be idle. `Register-PnScheduledTask.ps1` passes
+  `-DontStopOnIdleEnd` anyway so the question does not come up.
+
+The one to check by eye is **`<Arguments>`**. If `$dir` was empty when a hand-rolled
+registration ran — you opened a fresh window between setting the variables and calling
+`Register-ScheduledTask` — the argument string is built with a blank path and registers
+without complaint. It fails at the first logon, hours later.
+
+> **The trigger matches on a *name*, so renaming the machine silently breaks it.** The
+> principal SID survives a rename; `<LogonTrigger><UserId>` does not. Re-run
+> `Register-PnScheduledTask.ps1` if you ever rename the box.
+
+To smoke-test the definition without waiting for a logon:
+
+```powershell
+Start-ScheduledTask -TaskName PnPipeline
+Start-Sleep 20
+Get-ScheduledTaskInfo -TaskName PnPipeline | Select-Object LastRunTime, LastTaskResult
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object CommandLine -like '*pn-pipeline.ps1*' | Select-Object ProcessId, CommandLine
+```
+
+`LastTaskResult 267009` means **still running** — that is the pass, not an error. Stop it
+again with `Stop-ScheduledTask -TaskName PnPipeline`, or `drain` from another window.
 
 ## Step 16 — Keep the session rendering — **do this BEFORE step 10**
 
@@ -1190,65 +1276,308 @@ If nobody is going to keep a client open, do not run the pipeline in an RDP sess
 Have the machine log itself on to the **console** session at boot, which renders whether
 anyone is connected or not, and let the step 15 logon task start the watcher there.
 
-1. Configure auto-logon for the pipeline account. Use Sysinternals **Autologon**, which
-   stores the password as an LSA secret, rather than the `DefaultPassword` registry value,
-   which stores it in clear text.
-2. Stop the desktop locking or blanking. `Set-PnUnattendedDesktop.ps1` does all of it --
-   run it AS the pipeline account, ELEVATED (the screensaver settings are per-user, so
-   running it as somebody else leaves that account's screensaver on):
+Everything below runs **elevated, as the pipeline account**.
 
-   ```powershell
-   .\Set-PnUnattendedDesktop.ps1 -WhatIf    # see what it would change
-   .\Set-PnUnattendedDesktop.ps1
-   ```
+#### 16a. Clear any logon banner first
 
-   It sets `InactivityTimeoutSecs` (the machine inactivity limit -- usually the actual
-   culprit on a server), `NoLockScreen`, the screensaver values, `DisableLockWorkstation`,
-   and the `powercfg` AC timeouts, printing the before and after of each.
-3. Reboot. The console session logs on by itself, the logon task starts the watcher, and
-   there is a rendering desktop with nobody connected.
+A legal notice halts auto-logon at a dialog nobody is there to click. This is the single
+most common reason auto-logon "does not work", and it produces no error anywhere:
+
+```powershell
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' |
+    Select-Object LegalNoticeCaption, LegalNoticeText
+```
+
+Both must be empty or absent. If they are set and not pinned by Group Policy:
+
+```powershell
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name LegalNoticeCaption -Value ''
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name LegalNoticeText   -Value ''
+```
+
+#### 16b. Get Sysinternals Autologon
+
+Use **Autologon**, which stores the password as an LSA secret, rather than the
+`DefaultPassword` registry value, which stores it in clear text.
+
+A stock Windows Server negotiates TLS 1.0 and the download fails with a vague error — the
+same trap as the Gallery in step 2:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$zip = "$env:TEMP\AutoLogon.zip"
+Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/AutoLogon.zip' -OutFile $zip
+Expand-Archive -LiteralPath $zip -DestinationPath "$env:TEMP\AutoLogon" -Force
+Get-ChildItem "$env:TEMP\AutoLogon" | Unblock-File
+```
+
+#### 16c. Set auto-logon
+
+**Use the GUI form.** It prompts for the password in a dialog instead of putting it on the
+command line:
+
+```powershell
+& "$env:TEMP\AutoLogon\Autologon64.exe"
+```
+
+Username = the pipeline account, Domain = `$env:COMPUTERNAME` (or the AD domain), Password,
+then **Enable**.
+
+The CLI form works but the password lands in your PowerShell history file on disk
+(`(Get-PSReadLineOption).HistorySavePath`) — clear that file afterwards if you use it:
+
+```powershell
+& "$env:TEMP\AutoLogon\Autologon64.exe" -accepteula <user> <domain-or-COMPUTERNAME> <password>
+```
+
+Then confirm it took, and that nothing left a clear-text password behind:
+
+```powershell
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' |
+    Select-Object AutoAdminLogon, DefaultUserName, DefaultDomainName, DefaultPassword
+```
+
+Want `AutoAdminLogon = 1`, `DefaultUserName` = the pipeline account, and **`DefaultPassword`
+absent**. If it has a value, something other than Autologon set it:
+
+```powershell
+Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name DefaultPassword
+```
+
+`DefaultDomainName\DefaultUserName` must match the step 15 trigger's
+`<LogonTrigger><UserId>` **exactly**, or the console logs on with no watcher on it.
+`Register-PnScheduledTask.ps1` checks this for you and warns.
+
+#### 16d. Stop the desktop locking or blanking
+
+`Set-PnUnattendedDesktop.ps1` does all of it — run it **as the pipeline account, elevated**
+(the screensaver settings are per-user, so running it as somebody else leaves that account's
+screensaver on):
+
+```powershell
+.\Set-PnUnattendedDesktop.ps1 -WhatIf    # see what it would change
+.\Set-PnUnattendedDesktop.ps1
+```
+
+It sets `InactivityTimeoutSecs` (the machine inactivity limit — usually the actual culprit
+on a server), `NoLockScreen`, the screensaver values, `DisableLockWorkstation`, and the
+`powercfg` AC timeouts, printing the before and after of each.
+
+If a value reads back unchanged after a real (non-`-WhatIf`) run, Group Policy is pinning
+it. Find out which policy with `gpresult /h $env:TEMP\gp.html` and fix it there, not in the
+registry — a GPO refresh will simply put it back.
+
+#### 16e. Decide enable-or-disable, then reboot
+
+The watcher starts a minute after logon. Decide now whether you want it *working*:
+
+```powershell
+.\pn-pipeline.ps1 disable      # starts, finds no flag, sleeps at PollIntervalSeconds. No SSH at all.
+.\pn-pipeline.ps1 enable       # starts assembling a batch a minute after logon
+```
+
+Then:
+
+```powershell
+Restart-Computer
+```
+
+#### 16f. Confirm, ideally without connecting
+
+Connecting over RDP takes the session **off** the console, which is the thing you are trying
+to avoid. Check from another machine if you can:
+
+```powershell
+query session
+```
+
+The pipeline account must show on **`console`**, State **`Active`**. `Disc`, or no session
+at all, means auto-logon did not complete — back to 16a/16c.
+
+Then confirm the watcher came up:
+
+```powershell
+.\pn-pipeline.ps1 status
+Get-ScheduledTaskInfo -TaskName PnPipeline | Select-Object LastRunTime, LastTaskResult
+```
+
+`LastTaskResult 267009` — still running — is the pass.
 
 > **Name the trade-off before you take it:** this leaves an interactive session
 > permanently logged on, and anyone with physical or hypervisor console access lands in it.
-> Give the pipeline its own account rather than a domain admin, and remember that account
-> must be the one that owns the WinSCP saved session and installed Platinum Notes.
+> Give the pipeline its own account rather than a domain admin — but remember that account
+> must then be the one that owns the WinSCP saved session and installed Platinum Notes, so
+> switching accounts after the fact is a re-do of steps 3 through 6.
+
+#### 16g. Prove the desktop is really rendering — the test that actually matters
+
+**`query session` showing `console` / `Active` does not prove step 16 works.** A session can
+be on the console and still be locked, blanked or behind a screensaver, and every synthetic
+click lands nowhere just the same. The thing to prove is that the desktop *renders* with
+nobody connected.
+
+`Test-PnUnattendedDesktop.ps1` reports the five signals that decide it: which session it is
+in, whether `OpenInputDesktop` succeeds (the workstation-locked test), whether
+`GetForegroundWindow` returns a real window or the `no foreground window at all` zero, a
+screen capture (a non-rendering session captures black), and a readback of everything
+`Set-PnUnattendedDesktop.ps1` set — in case a Group Policy refresh has since put it back.
+
+Running it interactively tells you about the session **you are sitting in**, which is not
+the question. Run it with nobody connected, from a scheduled task:
+
+```powershell
+$dir  = 'C:\Users\Administrator\Desktop\pn-pipeline'
+$exe  = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$user = "$env:COMPUTERNAME\Administrator"
+
+# Build the path first. Do NOT concatenate with + and then apply -f: the format
+# operator binds tighter than +, so it formats only the right-hand string and leaves
+# a literal {0} in the path. MEASURED -- it registers without complaint and fails later.
+$probe = [IO.Path]::Combine($dir, 'Test-PnUnattendedDesktop.ps1')
+$arg   = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $probe +
+         '" -ReportPath C:\pn-desktop-probe.txt -SaveScreenshot -Append'
+
+$a = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $dir -Argument $arg
+$t = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(3))
+$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName 'PnDesktopProbe' -Action $a -Trigger $t -Principal $p -Force
+```
+
+`LogonType Interactive` is not optional here. **A task running as SYSTEM cannot see the
+user's desktop and reports a locked one no matter what** — it would tell you step 16 had
+failed when it had not.
+
+Now **disconnect** (the X, or `tscon` back to console — not sign out) and wait for it to
+fire. Then read the report, from another machine or after reconnecting:
+
+```powershell
+Get-Content C:\pn-desktop-probe.txt
+```
+
+Every section must say `[PASS]`, and the last line must read *"This session has a real
+rendering desktop."* The two that carry the weight:
+
+| Line | Meaning if it fails |
+| --- | --- |
+| `OpenInputDesktop succeeded` | The session is locked, or Winlogon's secure desktop is in front. `Set-PnUnattendedDesktop.ps1` did not take, or a GPO undid it |
+| `GetForegroundWindow returned 0` | **The exact failure step 16 exists to prevent.** Auto-logon did not land on the console, or the session is not rendering. Do not run a batch |
+
+`-SaveScreenshot` drops a PNG next to the report. Open it: it should show the actual
+desktop. An all-black or all-grey image with the checks passing means something is covering
+the screen — look for a screensaver that a GPO re-enabled.
+
+Clean up when you are satisfied:
+
+```powershell
+Unregister-ScheduledTask -TaskName PnDesktopProbe -Confirm:$false
+```
+
+#### 16h. The end-to-end proof: one album, nobody connected
+
+The probe proves the desktop renders. Only a real batch proves a click *lands*. With the
+console logged on and **nobody connected**, set `BatchTargetTracks = 1`, `enable`, and let
+the watcher take one album. Then read the log from another machine:
+
+```powershell
+& (Get-Module PnPipeline) {
+    param($p)
+    $c = Get-PnConfig -Path $p
+    Get-Content -LiteralPath ([IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -f yyyy-MM-dd).log")) -Tail 40
+} "$PWD\config.psd1"
+```
+
+A clean `assemble` → `pull` → `process` → `collect` → `ship` → `housekeep: batch retired`
+with nobody connected for the whole run is the only complete proof of step 16. Anything
+containing `no foreground window at all` or `ADD FOLDER did not open the Browse For Folder
+dialog` means the desktop stopped rendering partway — which is what an unnoticed
+screensaver or a GPO-driven lock does.
 
 ### If you do connect over RDP
 
 Connecting takes the session **off** the console and onto your client, so it stops
 rendering again when you leave. Put it back before you disconnect — from an **elevated**
-prompt:
+prompt inside that session:
 
 ```powershell
 query session                      # find your session id
 tscon <sessionid> /dest:console
 ```
 
-`tscon` drops your RDP connection immediately. That is expected: the session has moved to
-the console and keeps rendering there. Reconnecting later moves it back, so this has to be
-repeated every time you leave.
-
-To stop that being a thing you must remember, trigger it automatically: a scheduled task
-**running as SYSTEM**, triggered on event **24** in
-`Microsoft-Windows-TerminalServices-LocalSessionManager/Operational` (session disconnected),
-running `tscon` for the disconnected session with `/dest:console`.
+`tscon` drops your RDP connection immediately. That is expected, not an error: the session
+has moved to the console and keeps rendering there. Reconnecting later moves it back, so
+this has to be repeated every time you leave.
 
 **Closing the RDP window with the X, or signing out, are not the same thing.** Signing out
 ends the session and kills the pipeline mid-batch. The X disconnects, which without one of
-the arrangements above stops the desktop rendering.
+the arrangements here stops the desktop rendering.
 
-First make sure the desktop will not lock or blank itself. A locked session has no
-rendering desktop, so every click lands nowhere and each batch dies at the stall timeout
-with all of its albums quarantined:
+#### Automating it
+
+`Reconnect-PnConsole.ps1` finds the disconnected session and `tscon`s it back. Register it
+against **event 24** (session disconnected) in
+`Microsoft-Windows-TerminalServices-LocalSessionManager/Operational`, running as **SYSTEM** —
+an ordinary administrator cannot reassign a session and `tscon` fails with "Access is
+denied". The `ScheduledTasks` cmdlets have no event-trigger parameter, so the trigger is
+built from its CIM class:
+
+```powershell
+$dir  = 'C:\Users\Administrator\Desktop\pn-pipeline'
+$exe  = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$user = 'Administrator'                    # the pipeline account, bare name
+
+$cls = Get-CimClass MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+$t   = New-CimInstance -CimClass $cls -ClientOnly
+$t.Enabled      = $true
+$t.Subscription = @'
+<QueryList><Query Id="0" Path="Microsoft-Windows-TerminalServices-LocalSessionManager/Operational">
+<Select Path="Microsoft-Windows-TerminalServices-LocalSessionManager/Operational">*[System[EventID=24]]</Select>
+</Query></QueryList>
+'@
+
+$a = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $dir `
+    -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}\Reconnect-PnConsole.ps1" -User {1}' -f $dir, $user)
+$p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+# The battery flags matter on a VM with a virtual battery or a box with a UPS exposed as
+# an HID battery: without them a power blip flips the machine to "on batteries" and Task
+# Scheduler then refuses to start this task -- losing console reconnection exactly when
+# nobody is watching. Inert on a physical server with no battery.
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+    -MultipleInstances IgnoreNew `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
+
+Register-ScheduledTask -TaskName 'PnReconnectConsole' -Action $a -Trigger $t `
+    -Principal $p -Settings $s -Force
+```
+
+Verify the registration with `Export-ScheduledTask -TaskName PnReconnectConsole`. Want
+`<UserId>S-1-5-18</UserId>` (SYSTEM), `<RunLevel>HighestAvailable</RunLevel>`, an
+`<EventTrigger>` whose `<Subscription>` contains `EventID=24`, and the **full path** in
+`<Arguments>`. Two absences are correct and not faults: **`<LogonType>` is omitted**, because
+for the well-known SYSTEM SID it is implied, and `<Enabled>` is omitted from the trigger
+because true is the default.
+
+> **The XML proves the task is registered, not that the script exists.** Confirm
+> `Test-Path .\Reconnect-PnConsole.ps1` first. If it is missing, the task runs, PowerShell
+> cannot find the file, and nothing says so anywhere you would think to look — every
+> disconnect just silently stops rendering. This file is newer than the rest of the folder,
+> so a copy made before 2026-08-24 will not have it.
+
+Test it by connecting over RDP and closing the window with the X; a few seconds later
+`query session` from elsewhere should show the account back on `console`, Active. Doing
+nothing is a normal outcome — the event fires for disconnects with no session left to move.
+
+### During steps 10 and 12 as well
+
+All of this applies while you are hand-driving the probes, not only to unattended running.
+A locked session has no rendering desktop, so every click lands nowhere and each batch dies
+at the stall timeout with all of its albums quarantined. At minimum:
 
 ```powershell
 powercfg /change monitor-timeout-ac 0
 powercfg /change standby-timeout-ac 0
 ```
 
-Then turn off the screen saver and its "on resume, display logon screen" option, and make
-sure no Group Policy inactivity limit locks the machine. This applies during steps 10 and
-12 as well, not only to unattended running.
+— but `Set-PnUnattendedDesktop.ps1` covers this and the four things `powercfg` does not.
 
 ---
 
@@ -1312,6 +1641,10 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | Every Pester test fails with syntax errors | Pester 3.4.0 loaded instead of 5.x | `Import-Module Pester -MinimumVersion 5.0` first — step 2 |
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
 | Batches die at the stall timeout with everything quarantined, having worked before | The session locked or the display blanked, so clicks landed nowhere | Disable lock/screensaver/monitor timeout — step 16 |
+| **The watcher dies after about three days, mid-batch, with nothing in the pipeline log** | The scheduled task's `ExecutionTimeLimit`. `New-ScheduledTaskSettingsSet` defaults it to **3 days** and Task Scheduler then terminates the process. It reads exactly like a hang | `Export-ScheduledTask -TaskName PnPipeline` — `<ExecutionTimeLimit>` must be `PT0S`. Re-register with `Register-PnScheduledTask.ps1` — step 15 |
+| **The task runs but every batch quarantines, and the log says `no foreground window at all`** | The task is registered with logon type `Password` or `S4U` — the "Run whether user is logged on or not" checkbox — so it runs in session 0, which has no desktop | `<LogonType>` must be `InteractiveToken`. Re-register with `Register-PnScheduledTask.ps1` — step 15 |
+| **The console logs on by itself, but the watcher never starts** | The logon trigger matches on a **name**. Auto-logon's `DefaultDomainName\DefaultUserName` does not match `<LogonTrigger><UserId>` — a blank or `.` domain in the Autologon dialog does it, and so does renaming the machine after registering | Compare the two; `Register-PnScheduledTask.ps1` prints both and warns — step 16c |
+| **Nothing logs on at boot at all, despite `AutoAdminLogon = 1`** | A logon banner (`LegalNoticeCaption`/`LegalNoticeText`) halts auto-logon at a dialog nobody is there to click. No error is written anywhere | Clear both values — step 16a |
 | `Checked: False` at step 7(b), PN is installed | `user.config` not written yet | Change a Personalize setting and **close** PN — step 4 |
 | `Could not confirm Platinum Notes is in the foreground; clicking anyway.` | A **warning**, not a failure. Windows refuses `SetForegroundWindow` to a process that does not own the foreground, and `GetWindowRect` still returns PN's true coordinates while obscured — so a click would land on whatever is on top. But the check has a false-negative mode, reported with PN demonstrably in front, so from 2.4.1 it warns, names what *is* in front, and clicks anyway. A genuinely missed click is still caught: the dialog will not open and `Wait-PnDialogOpen` retries then throws | Read the foreground it names. If that is your terminal, click Platinum Notes. `no foreground window at all` means the session is locked or disconnected — step 16 |
 | `pn control failed: The term 'Set-PnForeground' is not recognized` | Module 2.2.1–2.4.0. `GetNewClosure()` binds a scriptblock to a fresh dynamic module where the module's own **private** functions are invisible, and ADD FOLDER's click closure called one | Update to 2.4.1. Verified against real Platinum Notes on the dev box |

@@ -72,8 +72,22 @@ Only `PnOutputDir` has to agree with Platinum Notes.
 
 Platinum Notes' START PROCESSING button is not reachable through UI Automation, so the
 pipeline clicks it synthetically. That needs a real rendering desktop, which means **this
-cannot run as a Windows service**. Keep an interactive session alive across RDP
-disconnects by redirecting it to the console:
+cannot run as a Windows service**.
+
+A session that is merely *alive* is not enough — it has to be **rendering**. Windows stops
+rendering a session the moment its RDP client disconnects or minimises, and every click
+then lands nowhere: the log shows `Foreground is: no foreground window at all` followed by
+`ADD FOLDER did not open the Browse For Folder dialog`. Nothing in the code can work around
+that; there is no desktop to click on.
+
+**The durable answer is auto-logon to the console session**, which renders whether anyone
+is connected or not. `Set-PnUnattendedDesktop.ps1` stops the desktop locking or blanking
+(the machine inactivity limit is usually the real culprit on a server), and `DEPLOY.md`
+step 16 is the full procedure, including setting auto-logon with Sysinternals Autologon so
+the password is an LSA secret rather than clear text in the registry.
+
+If you do connect over RDP, that takes the session off the console, so put it back from an
+**elevated** prompt before you leave:
 
 ```powershell
 # Find your session id
@@ -83,8 +97,12 @@ query session
 tscon <sessionid> /dest:console
 ```
 
-Disconnecting with the RDP window's X button (rather than signing out) also keeps the
-session alive.
+`tscon` drops your connection immediately — that is the success case. `Reconnect-PnConsole.ps1`
+does this automatically when registered as a SYSTEM task against session-disconnect event 24;
+`DEPLOY.md` step 16 has that registration block.
+
+Disconnecting with the RDP window's X button keeps the session alive; **signing out ends it
+and kills the pipeline mid-batch**. The two are not the same thing.
 
 ## Setup
 
@@ -94,14 +112,23 @@ session alive.
 2. Fill in the Download Server connection, then pin the host key:
    `.\pn-pipeline.ps1 scan-hostkey`
 3. Create the working directories: `.\pn-pipeline.ps1 status`
-4. Register the watcher to start at logon:
+4. Register the watcher to start at logon, **elevated, as the pipeline account**:
 
 ```powershell
-$action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument '-NoProfile -WindowStyle Hidden -File "D:\seekr\tools\pn-pipeline\pn-pipeline.ps1" run'
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-Register-ScheduledTask -TaskName 'PnPipeline' -Action $action -Trigger $trigger -RunLevel Highest
+.\Register-PnScheduledTask.ps1 -WhatIf    # what it would register
+.\Register-PnScheduledTask.ps1
 ```
+
+   Do not hand-roll this with a bare `Register-ScheduledTask`. Three of the cmdlet's
+   defaults are wrong for a long-running watcher and each one fails hours later:
+   `ExecutionTimeLimit` defaults to **3 days**, so Task Scheduler kills the watcher
+   mid-batch at 72 hours; the logon type must be `Interactive`, because "run whether the
+   user is logged on or not" puts the task in session 0 where there is no desktop to
+   click on; and `MultipleInstancesPolicy` should be `IgnoreNew`. The script sets all
+   three, then prints the registered definition back and cross-checks it against
+   auto-logon. `DEPLOY.md` step 15 has the full reasoning and the verification table.
+
+   An **At logon** trigger fires at the *next* logon — it does not start the watcher now.
 
 ## Daily use
 
