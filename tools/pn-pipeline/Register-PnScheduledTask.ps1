@@ -48,13 +48,18 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$TaskName     = 'PnPipeline',
-    [string]$ScriptRoot   = $PSScriptRoot,
+    [string]$ScriptRoot,
     [string]$User         = [Security.Principal.WindowsIdentity]::GetCurrent().Name,
     [ValidateRange(0, 60)][int]$DelayMinutes = 1,
     [ValidateRange(0, 10)][int]$Priority     = 5
 )
 
 $ErrorActionPreference = 'Stop'
+
+# See the note in pn-pipeline.ps1: in an ADVANCED script, $PSScriptRoot is EMPTY while
+# param() defaults are evaluated under `powershell.exe -File`. Resolve it here in the
+# body instead, so this keeps working if it is ever run from a scheduled task.
+if ([string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot = $PSScriptRoot }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] `
     [Security.Principal.WindowsIdentity]::GetCurrent()

@@ -58,10 +58,15 @@ param(
     [ValidateRange(1, 1440)][int]$TimeoutMinutes = 60,
 
     [string]$TaskName   = 'PnPipeline',
-    [string]$ScriptRoot = $PSScriptRoot
+    [string]$ScriptRoot
 )
 
 $ErrorActionPreference = 'Stop'
+
+# See the note in pn-pipeline.ps1: in an ADVANCED script, $PSScriptRoot is EMPTY while
+# param() defaults are evaluated under `powershell.exe -File`. Resolve it here in the
+# body instead, so this keeps working if it is ever run from a scheduled task.
+if ([string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot = $PSScriptRoot }
 
 $manifestPath = [IO.Path]::Combine($ScriptRoot, 'PnPipeline.psd1')
 $configPath   = [IO.Path]::Combine($ScriptRoot, 'config.psd1')
@@ -163,8 +168,48 @@ switch ($Action) {
                 }
                 if (-not $ok) {
                     $ti = Get-PnTaskInfo
-                    Write-Warning ("no watcher appeared within 30s (task LastResult {0})." -f $ti.LastTaskResult)
-                    Write-Warning 'LastResult 0 with no process usually means the Global\PnPipelineWatcher mutex is already held.'
+                    $rc = $ti.LastTaskResult
+                    Write-Warning ("no watcher appeared within 30s (task LastTaskResult {0})." -f $rc)
+
+                    if ($rc -eq 0) {
+                        # A CLEAN exit. Start-PnPipeline returns 0 in exactly two cases.
+                        Write-Warning 'It started and exited CLEANLY. That is one of two things:'
+                        Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher, or'
+                        Write-Warning '  - Platinum Notes failed preflight, which alerts and returns by design.'
+                        Write-Warning 'Check the log for a `preflight` line to tell them apart.'
+                    }
+                    else {
+                        # Non-zero means a TERMINATING error, which the hidden window swallowed.
+                        # Config validation is the usual culprit, so try it here where the
+                        # message is visible instead of leaving the operator guessing.
+                        Write-Warning "LastTaskResult $rc is a TERMINATING error, not a clean exit."
+                        Write-Host ''
+                        Write-Host 'checking the config, the usual cause:'
+                        try {
+                            $probe = & (Get-Module PnPipeline) { param($p) Get-PnConfig -Path $p } $configPath
+                            Write-Host "  config loads OK (Root $($probe.Root))"
+                            Write-Host '  So the failure is later. Run the watcher command in the foreground to see it:'
+                            Write-Host "    powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$ScriptRoot\pn-pipeline.ps1`" run"
+                        }
+                        catch {
+                            Write-Warning "  CONFIG FAILED TO LOAD -- this is the failure:"
+                            Write-Warning "  $($_.Exception.Message)"
+                        }
+                    }
+
+                    # Whatever it was, show whether it got far enough to log.
+                    try {
+                        $c   = & (Get-Module PnPipeline) { param($p) Get-PnConfig -Path $p } $configPath
+                        $log = [IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -Format 'yyyy-MM-dd').log")
+                        if (Test-Path -LiteralPath $log) {
+                            Write-Host ''
+                            Write-Host "last 10 log lines ($log):"
+                            Get-Content -LiteralPath $log -Tail 10 | ForEach-Object { Write-Host "  $_" }
+                        } else {
+                            Write-Host ''
+                            Write-Host '  no log file for today -- it died before logging started.'
+                        }
+                    } catch { }
                 } else {
                     Write-Host "watcher started (pid $((Get-PnWatcherProcess)[0].ProcessId))"
                 }

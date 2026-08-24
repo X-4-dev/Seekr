@@ -23,7 +23,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1'),
+    [string]$ConfigPath,
     [int]$CountFiles    = 8,
     [int]$SizeMB        = 12,
     [int]$Workers       = 8,
@@ -32,6 +32,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# See the note in pn-pipeline.ps1: in an ADVANCED script, $PSScriptRoot is EMPTY while
+# param() defaults are evaluated under `powershell.exe -File`. Resolve it in the body.
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
+
 Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
 
 $cfg     = & (Get-Module PnPipeline) { param($p) Get-PnConfig -Path $p } $ConfigPath
