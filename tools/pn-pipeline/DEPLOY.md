@@ -1160,11 +1160,18 @@ Only after step 13 is clean.
    BatchMaxGB        = 60      # or whatever the volume from step 5 supports
    ```
 
-   A 500-track batch is hours of Platinum Notes time. `PnBatchCeilingHours = 12` is the
-   backstop and `StallTimeoutSeconds = 180` is what decides a batch has died. As a rough
-   sanity check, the one-album proving run on this box managed 2 tracks in 0.9 min
-   *including* Platinum Notes startup — naively ~3.75h for 500 tracks, well inside the
-   ceiling.
+   **MEASURED IN PRODUCTION: a 500-track batch runs end to end in about 45 minutes**
+   (~5.4s/track, ~11 tracks/min). `PnBatchCeilingHours = 12` is the backstop and
+   `StallTimeoutSeconds = 180` is what decides a batch has died.
+
+   > **Do not extrapolate throughput from a small batch.** The one-album proving run did
+   > 2 tracks in 0.9 min, which reads as 27s/track and projects to ~3.75h for 500 — five
+   > times the truth. That 0.9 min was almost entirely FIXED cost: launching Platinum
+   > Notes, ADD FOLDER, START and the settle window, all of which amortise to nothing
+   > across a full batch. A tiny batch measures startup, not throughput.
+
+   At that rate a backlog of several thousand tracks is roughly: 5,000 tracks ~7.5h,
+   10,000 ~15h, running back to back with no pause between batches.
 
 2. Register the watcher at logon. `Register-PnScheduledTask.ps1` does it with the settings
    an unattended watcher actually needs — run it **elevated, as the pipeline account**:
