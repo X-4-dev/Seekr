@@ -116,6 +116,27 @@ Describe 'Format-PnWatchView' {
         ($lines -join "`n") | Should -Not -Match '3/4'
     }
 
+    It 'drops a progress record belonging to a phase that has already finished' {
+        # Observed 2026-08-25: mid-process, status led with
+        #   pull: no recent progress (2h11m old) - the phase may have moved on.
+        # The phase HAS moved on -- the manifest says so -- and speculating about it in
+        # front of the live process bar is noise on the one screen that has to be read
+        # quickly. Only a record for the phase that is supposedly running now is news.
+        $lines = InModuleScope PnPipeline {
+            Format-PnWatchView -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = 'B1'; Phase = 'staged'; Albums = 584; Tracks = 2345 }) `
+                -Progress ([PSCustomObject]@{
+                    BatchId = 'B1'; Phase = 'pull'; Done = 584; Total = 584
+                    BytesDone = 100; BytesTotal = 100
+                    StartedUtc = (Get-Date).ToUniversalTime().AddMinutes(-180).ToString('o')
+                    UpdatedUtc = (Get-Date).ToUniversalTime().AddMinutes(-131).ToString('o') }) `
+                -ProcessDone 1556 -ProcessTotal 2345 -Now (Get-Date)
+        }
+        $text = $lines -join "`n"
+        $text | Should -Not -Match 'no recent progress'
+        $text | Should -Match '1556/2345'
+    }
+
     It 'says so when progress information is stale rather than showing a frozen bar' {
         $lines = InModuleScope PnPipeline {
             Format-PnWatchView -Status ([PSCustomObject]@{

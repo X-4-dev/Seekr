@@ -8,10 +8,10 @@
     that matter. A single small file that is overwritten instead answers "where is it
     right now" without polluting the history.
 
-    The write is atomic -- temp file, then move into place -- because `pn-control.ps1
-    watch` re-reads this every couple of seconds and must never catch a half-written
-    file. Every read is defensive for the same reason: a reader that throws on a torn or
-    absent file would be worse than no progress display at all.
+    The write is atomic -- Write-PnFileAtomic, see Private/Atomic.ps1 -- because
+    `pn-control.ps1 watch` re-reads this every couple of seconds and must never catch a
+    half-written file. Every read is defensive for the same reason: a reader that throws
+    on a torn or absent file would be worse than no progress display at all.
 #>
 
 function Get-PnProgressPath {
@@ -61,13 +61,12 @@ function Write-PnProgress {
         UpdatedUtc = (Get-Date).ToUniversalTime().ToString('o')
     } | ConvertTo-Json -Depth 3
 
-    $path = Get-PnProgressPath -Config $Config
-    $tmp  = "$path.tmp"
-    Set-Content -LiteralPath $tmp -Value $body -Encoding UTF8
-
-    # Move, not copy: on the same volume this is a rename, which is atomic, so a reader
-    # sees either the old complete file or the new one. -Force overwrites the target.
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    # Measured 2026-08-25: the Move-Item -Force this used to do is NOT an atomic replace.
+    # It unlinks the destination and then renames, so a reader polling every couple of
+    # seconds could catch the gap and see no progress file at all, and the move itself
+    # failed outright whenever a reader had the file open. Write-PnFileAtomic replaces in
+    # one step and has neither failure. See Private/Atomic.ps1.
+    Write-PnFileAtomic -Path (Get-PnProgressPath -Config $Config) -Content $body
 }
 
 function Read-PnProgress {
@@ -80,9 +79,8 @@ function Read-PnProgress {
     param([Parameter(Mandatory)][hashtable]$Config)
 
     $path = Get-PnProgressPath -Config $Config
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
-        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        $raw = Read-PnFileWithRetry -Path $path
         if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
         return ($raw | ConvertFrom-Json -ErrorAction Stop)
     }
@@ -120,6 +118,69 @@ function Get-PnCurrentActivity {
         'done'      { 'done' }
         default     { 'assemble' }
     }
+}
+
+function Get-PnLivenessVerdict {
+    <#
+        Is the pipeline stuck? Pure: ages in, verdict out.
+
+        The process phase must NOT be judged by the log. It writes one line when Platinum
+        Notes is handed the batch and the next when PN is done; in between it is silent
+        for as long as PnBatchCeilingHours permits, and judging that silence against
+        StallTimeoutSeconds put a stall warning next to a healthy progress bar on
+        2026-08-25 ("No log activity for 88.2 min ago", 1556 of 2345 tracks mastered).
+
+        Wait-PnOutput -- the worker's own stall detector, the one that actually decides
+        whether to abandon the batch -- watches the output files instead. So does this,
+        so an operator and the watcher cannot disagree about whether PN is working.
+
+        $LastOutputAge is the age of the newest mastered file; $null means none exists
+        yet, and then the log line that says PN was started is the only clock available.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Activity,
+        [AllowNull()][object]$LastLogAge,
+        [AllowNull()][object]$LastOutputAge,
+        [Parameter(Mandatory)][int]$StallTimeoutSeconds
+    )
+
+    $logAge = $null; $outAge = $null
+    if ($null -ne $LastLogAge)    { $logAge = ([timespan]$LastLogAge).TotalSeconds }
+    if ($null -ne $LastOutputAge) { $outAge = ([timespan]$LastOutputAge).TotalSeconds }
+
+    $stalled = $false
+    $reason  = ''
+    $note    = ''
+
+    if ($Activity -eq 'process') {
+        if ($null -ne $outAge) {
+            if ($outAge -gt $StallTimeoutSeconds) {
+                $stalled = $true
+                $reason  = ('Platinum Notes has produced no new track for {0} - past StallTimeoutSeconds ({1}s). Check that it is running and in the foreground.' -f `
+                    (Format-PnDuration -Seconds $outAge), $StallTimeoutSeconds)
+            }
+            else {
+                # Worth saying out loud: an operator looking at a log that has not moved
+                # in an hour needs to be told that this is what a healthy run looks like.
+                $note = ('quiet by design - the process phase writes no log line until Platinum Notes finishes; newest mastered track {0} ago.' -f `
+                    (Format-PnDuration -Seconds $outAge))
+            }
+        }
+        elseif ($null -ne $logAge -and $logAge -gt $StallTimeoutSeconds) {
+            $stalled = $true
+            $reason  = ('Platinum Notes has produced nothing at all in the {0} since it was handed the batch - past StallTimeoutSeconds ({1}s). Check that it started.' -f `
+                (Format-PnDuration -Seconds $logAge), $StallTimeoutSeconds)
+        }
+    }
+    elseif ($null -ne $logAge -and $logAge -gt $StallTimeoutSeconds) {
+        # Every other phase logs per album, so a quiet log really is a quiet phase.
+        $stalled = $true
+        $reason  = ('No log activity in {0} - past StallTimeoutSeconds ({1}s). The {2} phase logs as it goes, so it is not progressing.' -f `
+            (Format-PnDuration -Seconds $logAge), $StallTimeoutSeconds, $Activity)
+    }
+
+    return [PSCustomObject]@{ Stalled = $stalled; Reason = $reason; Note = $note }
 }
 
 function Format-PnBar {
@@ -179,8 +240,13 @@ function Format-PnWatchView {
     }
 
     # ---- transfer phases, from the progress file --------------------------------------
+    # The record has to be for this batch AND for the phase that is running now. A pull
+    # record left behind by a batch that has reached 'process' is not stale information,
+    # it is finished information -- and reporting it as "the phase may have moved on"
+    # speculates about something the manifest has already settled.
     $usable = $false
-    if ($null -ne $Progress -and [string]$Progress.BatchId -eq [string]$Status.BatchId) {
+    if ($null -ne $Progress -and [string]$Progress.BatchId -eq [string]$Status.BatchId -and
+        [string]$Progress.Phase -eq $activity) {
         $age = $null
         # [datetime]'...Z' parses to a LOCAL DateTime holding the right instant, so it must
         # be converted before subtracting from a UTC one. Skipping that silently offsets
@@ -189,7 +255,7 @@ function Format-PnWatchView {
         try { $age = ($Now.ToUniversalTime() - ([datetime]$Progress.UpdatedUtc).ToUniversalTime()).TotalSeconds } catch { }
         if ($null -ne $age -and $age -le 90) { $usable = $true }
         elseif ($null -ne $age) {
-            Add ('  {0}: no recent progress ({1} old) - the phase may have moved on.' -f `
+            Add ('  {0}: no recent progress ({1} old) - it reports as it goes, so it may be stuck.' -f `
                 $Progress.Phase, (Format-PnDuration -Seconds $age))
             Add ''
         }

@@ -56,9 +56,15 @@ $manifests = & $pnModule {
     $c   = Get-PnConfig -Path $p
     $out = New-Object System.Collections.ArrayList
     foreach ($d in (Get-ChildItem -LiteralPath $c.BatchesDir -Directory -ErrorAction SilentlyContinue)) {
+        # Read-PnFileWithRetry, not Get-Content: the watcher rewrites these while the
+        # report runs, and a plain read is refused outright in that window -- which here
+        # meant a live batch silently missing from the report. See Private/Atomic.ps1.
         $f = [IO.Path]::Combine($d.FullName, 'manifest.json')
-        if (-not (Test-Path -LiteralPath $f)) { continue }
-        try { [void]$out.Add((Get-Content -LiteralPath $f -Raw | ConvertFrom-Json)) }
+        try {
+            $raw = Read-PnFileWithRetry -Path $f
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            [void]$out.Add(($raw | ConvertFrom-Json))
+        }
         catch { Write-Warning "unreadable manifest: $f" }
     }
     # ,@() so a single manifest is not unrolled to a bare object on return.

@@ -179,8 +179,14 @@ function Save-PnManifest {
     }
 
     # Depth 5 is enough for manifest -> Albums -> properties and keeps the file readable.
-    $shaped | ConvertTo-Json -Depth 5 |
-        Set-Content -LiteralPath (Get-PnManifestPath -Config $Config -BatchId $Manifest.BatchId) -Encoding UTF8
+    #
+    # Atomic, not Set-Content: `status`, `watch` and `pn-report` all read this file from
+    # another process while the watcher writes it. An in-place write refused those readers
+    # outright ("used by another process") and, worse, handed some of them a half-written
+    # album list that parsed cleanly. See Private/Atomic.ps1.
+    Write-PnFileAtomic `
+        -Path    (Get-PnManifestPath -Config $Config -BatchId $Manifest.BatchId) `
+        -Content ($shaped | ConvertTo-Json -Depth 5)
 }
 
 function Get-PnManifest {
@@ -190,8 +196,14 @@ function Get-PnManifest {
         [Parameter(Mandatory)][string]$BatchId
     )
     $path = Get-PnManifestPath -Config $Config -BatchId $BatchId
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    $m = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $raw  = Read-PnFileWithRetry -Path $path
+    if ($null -eq $raw) { return $null }
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        # Absent means "no such batch"; empty means the file is corrupt. Returning $null
+        # for the second would tell Get-PnActiveManifest the batch is not running.
+        throw "Manifest is empty: $path"
+    }
+    $m = $raw | ConvertFrom-Json
 
     # ConvertFrom-Json yields $null for an empty array and a bare object for a
     # one-element one; normalise so callers can always enumerate .Albums.

@@ -194,10 +194,20 @@ function Show-PnState {
     # Same renderer as `watch`, in compact form: no header (printed above), no log tail
     # (printed below), no forward hint. Returns nothing when there is no active batch.
     $prog = & $script:pnModule { param($c) Read-PnProgress -Config $c } $cfg
-    $pDone = -1; $pTotal = -1
-    if ($st.BatchId -and [string]$st.Phase -eq 'staged') {
+    $activity = & $script:pnModule { param($p) Get-PnCurrentActivity -ManifestPhase $p } ([string]$st.Phase)
+
+    # One directory scan answers two questions: how many tracks are done, and when the
+    # last one landed. The second is what says whether PN is working -- see the verdict
+    # below, and Get-PnLivenessVerdict for why the log cannot answer it.
+    $pDone = -1; $pTotal = -1; $outAge = $null
+    if ($st.BatchId -and $activity -eq 'process') {
+        $outs   = @(Get-ChildItem -LiteralPath $cfg.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
         $pTotal = [int]$st.Tracks
-        $pDone  = @(Get-ChildItem -LiteralPath $cfg.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+        $pDone  = $outs.Count
+        if ($outs.Count -gt 0) {
+            $newest = ($outs | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+            $outAge = (Get-Date) - $newest.LastWriteTime
+        }
     }
     $bar = & $script:pnModule {
         param($s, $pr, $pd, $pt, $n)
@@ -255,11 +265,17 @@ function Show-PnState {
         Write-Host '  IDLE - watcher up but disabled; it is sleeping and doing nothing.'
     }
     elseif ($st.BatchId) {
-        Write-Host ("  WORKING - batch {0} at phase '{1}'." -f $st.BatchId, $st.Phase)
-        if ($lastAge -and $lastAge.TotalSeconds -gt [int]$cfg.StallTimeoutSeconds) {
-            Write-Warning ("  No log activity for {0} - past StallTimeoutSeconds ({1}s). Check Platinum Notes." -f `
-                (Format-PnAge -Span $lastAge), $cfg.StallTimeoutSeconds)
-        }
+        # A manifest Phase names what COMPLETED, so say what is happening too -- 'staged'
+        # on its own reads as "PN is finished" at the moment PN is being driven.
+        Write-Host ("  WORKING - batch {0} at phase '{1}' ({2} running)." -f $st.BatchId, $st.Phase, $activity)
+
+        $live = & $script:pnModule {
+            param($a, $l, $o, $s)
+            Get-PnLivenessVerdict -Activity $a -LastLogAge $l -LastOutputAge $o -StallTimeoutSeconds $s
+        } $activity $lastAge $outAge ([int]$cfg.StallTimeoutSeconds)
+
+        if ($live.Stalled)  { Write-Warning ('  ' + $live.Reason) }
+        elseif ($live.Note) { Write-Host    ('  ' + $live.Note) -ForegroundColor DarkGray }
     }
     else {
         # Enabled, watcher up, no batch. Either idle-with-no-work, or not ticking.
