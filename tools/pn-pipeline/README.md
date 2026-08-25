@@ -31,7 +31,22 @@ SshKeyPath            = 'C:\Users\you\.ssh\downloadserver.ppk'
 SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
 CompletedPath         = '/completed'          # pulled from
 MusicDownloadPath     = '/music_download'     # shipped to
+CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
 ```
+
+**Emptied source directories.** Pull deletes the album it took but not the artist
+directory above it, so a consumed unit would otherwise stay in `/completed` forever as an
+empty shell — and every later Assemble pays a round trip to list it. After each pull the
+pipeline removes directories that hold nothing at all, at any depth, including skeletons
+left by earlier batches. Anything containing a file is left alone, and the sweep never
+deletes a file. It is best-effort: a failure is logged as a `cleanup` line and never fails
+the pull. Set `CleanEmptySourceDirs = $false` to leave the source completely untouched.
+
+It stays cheap by not walking the tree. The units the batch just consumed get a full
+descent (they are empty), and every other top-level entry is followed only while it
+contains no files — a live artist stops it on the second listing. The one thing it misses:
+an empty directory sitting next to a populated one, in an entry this batch did not touch.
+That is reclaimed as soon as the entry empties.
 
 **Key format.** WinSCP reads PuTTY `.ppk` natively, and OpenSSH private keys from
 version 5.19 onward. If yours is older, convert the key with PuTTYgen.

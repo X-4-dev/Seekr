@@ -240,6 +240,36 @@ function New-PnLocalTransfer {
         return (-not (Test-Path -LiteralPath $src))
     }
 
+    # No sessions to pin locally; the sweep calls these on both transfer kinds.
+    $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { }
+    $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListRemoteChildren -Value {
+        param([string]$RelPath)
+        $p = $this.Config.LocalCompletedRoot
+        if (-not [string]::IsNullOrEmpty($RelPath)) { $p = [System.IO.Path]::Combine($p, $RelPath) }
+        if (-not (Test-Path -LiteralPath $p)) { return @() }
+
+        # -Force so hidden entries count. A directory holding nothing but a hidden .nfo is
+        # not empty, and reporting it as empty would delete the file.
+        return @(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue |
+                 ForEach-Object { [PSCustomObject]@{ Name = $_.Name; IsDirectory = $_.PSIsContainer } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteDirectory -Value {
+        param([string]$RelPath)
+        if ([string]::IsNullOrEmpty($RelPath)) { return $false }
+        $p = [System.IO.Path]::Combine($this.Config.LocalCompletedRoot, $RelPath)
+        if (-not (Test-Path -LiteralPath $p)) { return $true }
+
+        # Directory.Delete with recursive:$false, NOT Remove-Item: the OS itself refuses a
+        # non-empty directory, so a download that lands between the caller's emptiness
+        # check and this line cannot be deleted by it. Remove-Item -Recurse would have no
+        # such guarantee, and without -Recurse it prompts.
+        try { [System.IO.Directory]::Delete($p, $false) } catch { return $false }
+        return (-not (Test-Path -LiteralPath $p))
+    }
+
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
         param([string]$LocalDir, [string]$RelPath)
         $dst = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
@@ -604,6 +634,64 @@ function New-PnWinScpTransfer {
             return (-not $s.FileExists($remote))
         }
         finally { $s.Dispose() }
+    }
+
+    # The sweep makes one small call per directory, and OpenSession builds a whole new SSH
+    # session each time. Pinning one for the duration turns a handshake per directory into
+    # a handshake per sweep.
+    $obj | Add-Member -MemberType NoteProperty -Name ScanSession -Value $null
+
+    $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value {
+        if ($null -eq $this.ScanSession) { $this.ScanSession = $this.OpenSession() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan -Value {
+        if ($null -ne $this.ScanSession) {
+            $this.ScanSession.Dispose()
+            $this.ScanSession = $null
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListRemoteChildren -Value {
+        param([string]$RelPath)
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try {
+            $remote = $this.Config.CompletedPath
+            if (-not [string]::IsNullOrEmpty($RelPath)) {
+                $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
+            }
+            return @($s.ListDirectory($remote).Files |
+                     Where-Object { $_.Name -ne '.' -and $_.Name -ne '..' } |
+                     ForEach-Object { [PSCustomObject]@{ Name = $_.Name; IsDirectory = $_.IsDirectory } })
+        }
+        finally { if ($own) { $s.Dispose() } }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteDirectory -Value {
+        param([string]$RelPath)
+        if ([string]::IsNullOrEmpty($RelPath)) { return $false }
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try {
+            $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
+
+            # RemoveFiles, and it is RECURSIVE. That is not the primitive this wants -- the
+            # local side gets an OS-level refusal from Directory.Delete -- but the WinSCP
+            # .NET API offers nothing better: RemoveFile takes a literal path and THROWS
+            # when that path is a directory ("The method removes files only"), and there is
+            # no non-recursive rmdir. So the caller's emptiness check is the only guard, and
+            # it is re-done immediately before this call for that reason.
+            #
+            # EscapeFileMask because RemoveFiles takes a MASK: a bracketed name is a
+            # character set that matches nothing. Same trap as RemoveRemoteAlbum.
+            $s.RemoveFiles([WinSCP.RemotePath]::EscapeFileMask($remote)) | Out-Null
+            return (-not $s.FileExists($remote))
+        }
+        catch { return $false }
+        finally { if ($own) { $s.Dispose() } }
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {

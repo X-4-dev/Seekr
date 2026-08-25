@@ -200,6 +200,29 @@ function Invoke-PnPullPhase {
         }
     }
 
+    # The source is now missing everything this batch took, which leaves the artist
+    # directories above those albums empty. Sweeping them here rather than in Housekeep
+    # means it still happens for a batch that later dies in Process, and it means an
+    # operator looking at CompletedPath mid-batch sees only what is actually queued.
+    #
+    # Strictly best-effort: a sweep that fails costs tidiness and a round trip per tick,
+    # never correctness, so it must not turn a good pull into a failed phase.
+    if ($Config.CleanEmptySourceDirs) {
+        try {
+            $roots = @(@($Manifest.Albums) | ForEach-Object { Get-PnUnitName -AlbumKey $_.RelPath } |
+                       Sort-Object -Unique)
+            $swept = Remove-PnEmptySourceDirectory -Transfer $Transfer -DeepRoots $roots
+            if ($swept.Removed -gt 0 -or $swept.Failed -gt 0) {
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId `
+                    -Message "removed $($swept.Removed) empty source directory(ies), $($swept.Failed) could not be removed"
+            }
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
+                -Message "empty-directory sweep failed: $($_.Exception.Message)"
+        }
+    }
+
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'pulled'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'pull complete' -Manifest $Manifest)
 }

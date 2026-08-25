@@ -32,6 +32,7 @@ Describe 'Pipeline phases' {
             PnBatchCeilingHours    = 1
             LogRetentionDays       = 30
             NtfyUrl                = 'https://ntfy.sh/x'
+            CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null
@@ -89,6 +90,46 @@ Describe 'Pipeline phases' {
         $r.Success | Should -BeTrue
         Test-Path (Join-Path $script:cfg.PnInputDir 'Artist\One\01.flac') | Should -BeTrue
         Test-Path (Join-Path $script:completed 'Artist\One')              | Should -BeFalse
+    }
+
+    It 'leaves no empty artist directory behind in the source' {
+        # Pull deletes the album it took, not the artist directory above it, so a consumed
+        # unit used to stay in CompletedPath forever as an empty shell -- and every later
+        # Assemble paid a round trip to list it.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest
+        } | Out-Null
+        Test-Path (Join-Path $script:completed 'Artist') | Should -BeFalse
+    }
+
+    It 'keeps a source directory that holds files the pipeline never takes' {
+        # No audio, so Assemble never selects it -- and the sweep must still leave it
+        # alone, because it is not empty. Only empty directories go.
+        $keep = Join-Path $script:completed 'Other\Album'
+        New-Item -ItemType Directory -Path $keep -Force | Out-Null
+        'art' | Set-Content (Join-Path $keep 'cover.jpg') -NoNewline
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest
+        } | Out-Null
+        Test-Path (Join-Path $keep 'cover.jpg') | Should -BeTrue
+    }
+
+    It 'leaves the source alone when CleanEmptySourceDirs is off' {
+        $script:cfg.CleanEmptySourceDirs = $false
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $a.Manifest
+        } | Out-Null
+        Test-Path (Join-Path $script:completed 'Artist') | Should -BeTrue
     }
 
     It 'refuses to stage when the output folder is dirty and quarantines the orphan' {

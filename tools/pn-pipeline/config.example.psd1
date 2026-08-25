@@ -64,6 +64,11 @@
     # waits. Explicit -TimeoutMinutes on the command line overrides this.
     DrainWaitMinutes     = 60
 
+    # After a pull, remove the directory shells the batch leaves behind in CompletedPath --
+    # the artist directory whose albums have all been taken. Empty directories only:
+    # anything holding a file is left alone. Set to $false to leave the source untouched.
+    CleanEmptySourceDirs = $true
+
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
     LogRetentionDays     = 30

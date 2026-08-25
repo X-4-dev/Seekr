@@ -34,6 +34,7 @@ Describe 'Get-PnConfig' {
         $c.PnBatchCeilingHours   | Should -Be 12
         $c.LogRetentionDays      | Should -Be 30
         $c.SummaryTime           | Should -Be '08:00'
+        $c.CleanEmptySourceDirs  | Should -BeTrue
     }
 
     It 'derives the working directories from Root' {

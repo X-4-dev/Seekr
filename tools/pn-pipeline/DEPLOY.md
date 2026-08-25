@@ -200,7 +200,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.5.0
+(Get-Module PnPipeline).Version   # expect 2.6.0
 ```
 
 Three things that bite:
@@ -1872,6 +1872,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | Nothing happens at all | Disabled | `.\pn-pipeline.ps1 enable` |
 | "Disk headroom refuses even one unit" | `Root`'s drive lacks `2 x bytes + DiskMarginGB` | Free space, or lower `BatchMaxGB` |
 | **The same artist is processed batch after batch, and is still in `/completed` after a clean run** | The SSH user cannot delete from `CompletedPath`. Pull discards the delete's result, so nothing logs it | Fix the permission on the server — step 6 |
+| **`/completed` fills with empty artist directories, so it no longer shows what is actually queued** | Before 2.6.0, Pull deleted the album it took but never the directory above it, so every consumed unit left a shell behind. They also cost: Assemble lists every top-level entry each tick, ~0.83s of round trip apiece, forever | Update to 2.6.0 — Pull now sweeps empty directories after each batch and logs a `cleanup` line. The backlog of existing shells, `Artist\Album\` skeletons included, goes on the next batch. `CleanEmptySourceDirs = $false` disables it |
+| A `cleanup` line saying some directories `could not be removed` | The SSH user can delete files in `CompletedPath` but not the directories themselves — the same permission problem as the row above, one level up. Harmless to the pipeline: the sweep is best-effort and never fails a pull | Fix the permission on the server — step 6 |
 | "running scripts is disabled on this system", or a script "is not digitally signed" | Execution policy, or Mark of the Web on the copied files | `Unblock-File` + `Set-ExecutionPolicy` — step 1 |
 | Every Pester test fails with syntax errors | Pester 3.4.0 loaded instead of 5.x | `Import-Module Pester -MinimumVersion 5.0` first — step 2 |
 | "Unable to resolve package source" installing Pester | PSGallery needs TLS 1.2 | Set `SecurityProtocol` — step 2 |
