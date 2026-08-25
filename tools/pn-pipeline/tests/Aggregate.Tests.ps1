@@ -1,0 +1,180 @@
+<#
+    The inventory asks the server for the whole source in one command. It used to ask for
+    one line per FILE and do the per-album summing on this side -- which meant carrying
+    every filename across the wire to compute a few thousand totals.
+
+    MEASURED on a real server, 3,000 albums / 30,000 files:
+
+        find on the server, output discarded    2.5s
+        the same find, output carried back     79.7s   (2.05 MB)
+        aggregated server-side with awk         1.4s   (0.19 MB, 3,000 lines)
+
+    WinSCP's ExecuteCommand moves output at roughly 27 KB/s, so the transport WAS the cost:
+    the server did the work in 2.5s and spent 77s posting it. Summing per directory on the
+    far side sends one line per album instead of one per file.
+
+    Two things the format has to survive, and both are why the directory is the LAST field:
+      * an album or artist name containing the separator -- 'AC|DC' is a real name;
+      * find, not awk, deciding what counts as audio, using the same extension list this
+        module uses, so the two cannot drift.
+#>
+
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+}
+
+Describe 'Get-PnSourceInventoryCommand' {
+
+    It 'asks find to tag audio files, using this module''s own extension list' {
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        foreach ($e in (InModuleScope PnPipeline { Get-PnAudioExtension })) {
+            $cmd | Should -Match ([regex]::Escape("-iname '*$e'"))
+        }
+    }
+
+    It 'puts the directory last, so a name containing the separator cannot shift the fields' {
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match ([regex]::Escape('%h\n'))
+        $cmd | Should -Not -Match ([regex]::Escape('%h|'))
+    }
+
+    It 'quotes the root and escapes an apostrophe in it' {
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root "/srv/it's here" }
+        $cmd | Should -Match ([regex]::Escape("'/srv/it'\''s here'"))
+    }
+
+    It 'pipes into awk so the summing happens on the server' {
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match '\|\s*awk'
+    }
+
+    It 'reports a missing root with a sentinel rather than an exit code' {
+        # Two things make exit codes useless here, both measured against a real server:
+        # a pipeline exits with the status of its LAST command, so awk masks a find that
+        # failed because the source was not mounted -- and WinSCP reported 0 even for an
+        # explicit `exit 9`. An empty inventory then reads downstream as "the source is
+        # empty" and Assemble sits IDLE against an unreachable source.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match 'PN_NO_ROOT'
+        $cmd | Should -Match "\[ -d '/completed' \]"
+    }
+
+    It 'never uses `exit`, which closes the session WinSCP is holding open' {
+        # `exit` inside ExecuteCommand terminates the shell channel: the NEXT call on that
+        # session throws "Session has unexpectedly closed". The pinned scan session would
+        # take the delete loop down with it.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Not -Match '\bexit\b'
+    }
+
+    It 'marks the end of its own output, so a truncated reply is detectable' {
+        # ExecuteCommand buffers the whole reply; a listing that arrives cut short would
+        # otherwise look like a smaller but perfectly healthy source.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match 'PN_OK'
+    }
+}
+
+Describe 'ConvertFrom-PnFindAggregate' {
+
+    It 'builds an album from one aggregate line' {
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '9|123456|1755000000|/completed/Artist/Album' -Root '/completed'
+        }
+        @($r).Count      | Should -Be 1
+        $r[0].RelPath    | Should -Be 'Artist\Album'
+        $r[0].TrackCount | Should -Be 9
+        $r[0].Bytes      | Should -Be 123456
+        $r[0].LastWriteTime | Should -Be ([DateTimeOffset]::FromUnixTimeSeconds(1755000000).LocalDateTime)
+    }
+
+    It 'keeps a directory containing the separator, because it is the last field' {
+        # 'AC|DC' is a real artist name and would otherwise shift every column.
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '2|100|1755000000|/completed/AC|DC/Back in Black' -Root '/completed'
+        }
+        @($r).Count   | Should -Be 1
+        $r[0].RelPath | Should -Be 'AC|DC\Back in Black'
+    }
+
+    It 'keeps a bracketed album name intact' {
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '2|100|1755000000|/completed/A/Album One [2019]' -Root '/completed'
+        }
+        $r[0].RelPath | Should -Be 'A\Album One [2019]'
+    }
+
+    It 'treats a top-level entry holding audio directly as its own album' {
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '1|10|1755000000|/completed/Flat Single' -Root '/completed'
+        }
+        $r[0].RelPath | Should -Be 'Flat Single'
+    }
+
+    It 'ignores the source root itself' {
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '1|10|1755000000|/completed' -Root '/completed'
+        }
+        @($r).Count | Should -Be 0
+    }
+
+    It 'ignores a directory the server reported with no tracks' {
+        $r = InModuleScope PnPipeline {
+            $o = @('0|500|1755000000|/completed/A/Scans', '2|100|1755000000|/completed/A/Album') -join "`n"
+            ConvertFrom-PnFindAggregate -Output $o -Root '/completed'
+        }
+        @($r).Count   | Should -Be 1
+        $r[0].RelPath | Should -Be 'A\Album'
+    }
+
+    It 'skips a malformed line rather than losing the batch' {
+        $r = InModuleScope PnPipeline {
+            $o = @('not a line at all', 'x|y|z|/completed/A/Bad', '2|100|1755000000|/completed/A/Good') -join "`n"
+            ConvertFrom-PnFindAggregate -Output $o -Root '/completed'
+        }
+        @($r).Count   | Should -Be 1
+        $r[0].RelPath | Should -Be 'A\Good'
+    }
+
+    It 'parses nothing from space-separated output, which is why the separator is a pipe' {
+        # A tab does not survive WinSCP's ExecuteCommand -- it arrives as a space, and the
+        # result is a healthy-looking inventory of zero albums that reads downstream as "the
+        # source is empty". Found against a real server; pinned here so a change back fails.
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '2 100 1755000000 /completed/A/Album' -Root '/completed'
+        }
+        @($r).Count | Should -Be 0
+    }
+
+    It 'returns nothing for empty output' {
+        $r = InModuleScope PnPipeline { ConvertFrom-PnFindAggregate -Output '' -Root '/completed' }
+        @($r).Count | Should -Be 0
+    }
+
+    It 'tolerates a root written with a trailing slash' {
+        $r = InModuleScope PnPipeline {
+            ConvertFrom-PnFindAggregate -Output '2|100|1755000000|/completed/A/Album' -Root '/completed/'
+        }
+        $r[0].RelPath | Should -Be 'A\Album'
+    }
+
+    It 'returns albums oldest first' {
+        $r = InModuleScope PnPipeline {
+            $o = @('1|10|1755000000|/completed/New/Album',
+                   '1|10|1700000000|/completed/Old/Album') -join "`n"
+            ConvertFrom-PnFindAggregate -Output $o -Root '/completed'
+        }
+        @($r.RelPath) | Should -Be @('Old\Album', 'New\Album')
+    }
+
+    It 'handles a large listing without falling over' {
+        $n = InModuleScope PnPipeline {
+            $sb = New-Object System.Text.StringBuilder
+            for ($i = 1; $i -le 5000; $i++) {
+                [void]$sb.AppendLine("10|1000|1755000000|/completed/Artist $i/Album")
+            }
+            @(ConvertFrom-PnFindAggregate -Output $sb.ToString() -Root '/completed').Count
+        }
+        $n | Should -Be 5000
+    }
+}

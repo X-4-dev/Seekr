@@ -3,15 +3,20 @@
     Measures SFTP download throughput one session at a time versus several in parallel.
 
 .DESCRIPTION
-    The pipeline transfers with ONE WinSCP session at a time, and WinSCP's .NET assembly
-    has no parallel-transfer option -- concurrency means several Session objects. Whether
-    that would help depends entirely on the link:
+    WinSCP's .NET assembly has no parallel-transfer option, so concurrency means several
+    Session objects -- which is what the pipeline's worker pool does. Whether it is worth
+    anything depends entirely on the link:
 
-      B much faster than A   the single stream is the limit; parallel pulls would pay
+      B much faster than A   the single stream is the limit; parallel pulls pay
       B about the same as A   the link or the local disk is the limit; concurrency is wasted
 
     Measured on a 10 MB/s link 2026-08-23, 8 parallel sessions gained 1.1x -- nothing,
     because the link was already saturated. Run it where the slowness actually is.
+
+    This probe deliberately opens a session PER FILE in leg B, which is what the pipeline
+    itself did before 2.8.0. It is measuring the ceiling of the link, not the pipeline: the
+    real pool now opens one session per WORKER and keeps it for the whole batch, so leg B
+    here carries a per-file handshake that production no longer pays. Read B as a floor.
 
     Creates a scratch payload on the server, downloads it, and removes it. Nothing outside
     the payload directory is touched.

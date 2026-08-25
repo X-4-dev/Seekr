@@ -31,6 +31,152 @@ Only the byte movement is concurrent. Attempt counters, quarantine, the remote d
 manifest status and the log all stay sequential — they append to shared files and rewrite
 `manifest.json`, which concurrent writers would corrupt.
 
+### One session per loop, not per call
+
+A single number is the point of everything in 2.7.0 and 2.8.0. A 180-album batch across
+~120 artists used to open roughly **660 SSH sessions**; it now opens about **18**. Every one
+of those was a `winscp.com` process here and a fresh `sshd` child, an authentication and a
+log line on the Download Server.
+
+| Where | Sessions before | Now | Since |
+|---|---|---|---|
+| Assemble's enumeration — `ListUnitAlbums` per top-level entry scanned | ~120 | 1 (or **0** on the fast path, which shares Pull's) | 2.7.0 |
+| Pull's transfer — one per album inside the worker pool | 180 | `TransferWorkers` (8) | 2.8.0 |
+| Pull's delete — `RemoveRemoteAlbum` per album, sequential, on the watcher's thread | 180 | 1 | 2.7.0 |
+| Ship — one per album inside the worker pool | 180 | `TransferWorkers` (8) | 2.8.0 |
+| The empty-directory sweep | 1 | 1 | 2.6.0 |
+
+**Measured against a real server** (store5, 2026-08-26, an isolated `/tmp` fixture of 82
+albums in 41 top-level entries, 404 files). Session open on that link cost **1.93s**, a
+directory listing **0.23s**:
+
+| | Old | Now | |
+|---|---|---|---|
+| Assemble | 42 sessions, **113.5s** | 1 session, **3.8s** | **30x**, via `find` |
+| Assemble, walk fallback only | 42 sessions, 113.5s | 1 session, **32.6s** | 3.5x, from the pin alone |
+| Pull transfer | 82 sessions, **52.6s** | 8 sessions, **20.2s** | 2.6x |
+| Pull delete | 82 sessions, ~235s | 1 session, **2.2s** | **34x**, via one `rm -rf` per 40 |
+
+Both enumeration routes were checked album for album: 82 albums, identical track counts and
+byte sizes, the bracketed name and the flat album intact, the audio-free directory correctly
+excluded. A full batch — assemble, pull, delete, sweep, ship — ran end to end in **87s**
+(from 125s before the batch delete) with every file arriving intact at the far end.
+
+> **What is left is the empty-directory sweep**, ~32s of the 85. It is one round trip per
+> top-level entry plus the removals, on one session, so it no longer costs the server
+> connections — but on the production link, where a round trip is ~0.83s rather than 0.23s,
+> it will be the slowest non-transfer thing a batch does. The same one-command treatment
+> would apply to it.
+
+### Album names Windows cannot represent
+
+The source is Linux; `PnInputDir` is Windows. `:` and `?` are ordinary in album titles and
+`|` turns up in artist names, and Windows can represent none of them — there is simply no
+local path for such an album. **Selection drops them** (`Test-PnStageableRelPath`), so they
+never enter a manifest, and Assemble logs a WARN naming them plus one alert, on change
+rather than every poll. The only real fix is renaming at the source, which is a human
+decision. Watch for:
+
+```
+WARN  assemble  1 album(s) cannot be staged on Windows and were skipped: AC|DC\Back in Black
+```
+
+Three separate places used `[IO.Path]` on these **remote** keys and threw *"Illegal
+characters in path"* on them: the remote walk, `ListAlbums`, and the empty-directory sweep.
+The sweep's was the nastiest — the phase's best-effort `catch` swallowed it, so the whole
+sweep was silently lost and the source refilled with the empty artist directories the sweep
+exists to remove. Remote keys join with `Join-PnRelPath`; `[IO.Path]` is for local paths
+only, and every one of these was found by running a real batch rather than by reading code.
+
+Three mechanisms, in the order they run:
+
+1. **The scan pin.** Every seam method that gets called in a loop uses the session pinned by
+   `BeginSourceScan`/`EndSourceScan` when there is one, and opens its own when there is not.
+   Assemble's enumeration, Pull's delete loop and the sweep each bracket themselves.
+   **Do not nest the brackets** — the inner `EndSourceScan` closes the session the outer scope
+   is still holding.
+
+2. **One command instead of the walk.** Assemble asks the source for a whole-source
+   inventory in a single command — `find` tags each file audio or not and `awk` sums per
+   directory, so one line comes back **per album, not per file** (`Get-PnSourceInventoryCommand`).
+   That replaces a walk that cost ~0.83s per directory, and because it returns the whole
+   picture rather than a prefix of it, **batches go back to oldest-first** — the ordering the
+   bounded walk had to trade away in 2.6.0.
+
+   The summing is server-side because the transport, not the server, was the cost. Measured
+   at 3,000 albums / 30,000 files: the server did the find in **2.5s** and WinSCP then spent
+   **77s** posting 2.05 MB back, because `ExecuteCommand` moves output at roughly 27 KB/s.
+   Aggregated the same answer is 0.19 MB and 2.0s, and the whole selection went from 94s
+   to 11s.
+
+   It answers with **sentinels, never exit codes** — `PN_OK` last (so a truncated reply is
+   detectable), `PN_NO_ROOT` if the source directory is not there. Both were forced by
+   measurement: a pipeline exits with the status of its *last* command so `awk` masks a
+   failed `find`, and WinSCP reported `ExitCode 0` even for an explicit `exit 9`. Without
+   that, an unmounted source reads as an *empty* one and Assemble sits idle against it.
+   **Never put `exit` in one of these commands** — it closes the shell channel, and the next
+   `ExecuteCommand` on that session throws "Session has unexpectedly closed", which on the
+   pinned scan session would take Pull's delete loop with it.
+
+   It is not always possible: an SFTP-only chroot has no shell and a non-GNU `find` has no
+   `-printf`. So the walk is still there underneath, and Assemble logs which route it took —
+   `read the source in one command (find)` or `walked the source directory by directory`.
+   **Check that line after any change to the server.** A silent fall back to the walk is
+   worth minutes a batch and hundreds of round trips, and nothing else would tell you.
+
+   A `find` that ran and failed is remembered for the life of the watcher so it is not
+   re-attempted every poll. Two things it is careful to distinguish, both found by running
+   this against a real server rather than by reading it:
+
+   - **A missing `CompletedPath` looks identical to an incapable server** — both exit
+     non-zero with no output. Before blaming the server it runs one capability probe
+     (`find /dev/null -maxdepth 0 -printf …`); if `find` itself is fine, the verdict is not
+     cached and the next tick tries again, so an unmounted volume cannot permanently demote
+     a healthy server to the walk.
+   - **A connection error is never cached**, because an outage and a missing exec channel
+     are indistinguishable from here.
+
+   The separator in that `-printf` is a `|` and **not a tab**. A tab does not survive
+   `ExecuteCommand` — it arrives as a space, every line fails to parse, and the result is a
+   healthy-looking inventory of zero albums, which reads downstream as "the source is empty"
+   and sends Assemble idle for ever. Unit tests cannot see this: they feed the parser text
+   directly and never cross the transport.
+
+3. **One command deletes the batch.** Pull removes each album from the source once its
+   bytes are safely local. That was one `RemoveFiles` plus one `FileExists` per album —
+   0.93s each, 76.6s for 82 albums against 20.2s of actual transfer, and the slowest thing
+   Pull did. It is now one `rm -rf` per 40 albums, with a verification loop in the same
+   command: **2.2s for the same 82**.
+
+   This one is `rm -rf` on a remote server built from manifest paths, so read
+   `Test-PnSafeRelPath` before touching it. Quoting is not the protection — a correctly
+   quoted `../../etc` is still `../../etc`. Every key is checked *before* any command is
+   composed and **one bad key sends the whole batch down the per-album path**; an empty key
+   is rejected outright because it would name the source root itself. Verdicts come back by
+   **index**, never by parsing the path out of the reply, because an album name can contain
+   the separator or a newline. Anything the reply does not cover is re-checked one album at
+   a time: a missing verdict counts as *not deleted*, which costs a redundant cycle, where
+   the opposite loses the album silently.
+
+   The delete also now runs **before** the bookkeeping loop rather than inside it. That loop
+   returns early when an album failed to pull, and anything not yet deleted when it did was
+   stranded for good — the next attempt found it already in `PnInputDir`, reconciled it, and
+   so never considered it for deletion again. With the failure on the *first* album the old
+   code deleted nothing at all.
+
+4. **Workers hold their session.** The pool used to submit one runspace job per album, each
+   opening and closing its own session. It now starts `TransferWorkers` long-lived workers
+   over a shared queue, one session each, for the whole batch. Eight workers move eight
+   albums or eight hundred on eight sessions — so raising `TransferWorkers` now costs
+   sessions in proportion to the *pool*, not to the batch.
+
+   Two consequences worth knowing. A worker holding one session for a whole batch makes a
+   *dead* session expensive, so a worker rebuilds its session after any failure and steps
+   aside if it cannot, leaving its items for a worker that still has one; anything nobody
+   could take comes back as a failed result rather than as no result at all. And items are
+   now taken **largest first**, because the tail of a batch was otherwise one big album
+   transferring alone at 5.0 MB/s while seven workers sat idle.
+
 **The WinSCP transfer is no longer unproven.** On 2026-08-23 the whole phase machine ran
 against a real SFTP server (an isolated fixture on `store5`) with the mock worker: Assemble,
 Pull, Stage, Process, Collect, Ship and Housekeep, twice over. It exercised a multi-album
@@ -200,7 +346,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.6.0
+(Get-Module PnPipeline).Version   # expect 2.10.0
 ```
 
 Three things that bite:
@@ -630,7 +776,15 @@ returns nothing until the entire walk has finished, so on a real `/completed` it
 for a quarter of an hour and looks exactly like a hang. If you ever run it directly — or
 watch Assemble do it at step 12 — that silence is normal.
 
-**Expected runtime** is one SFTP round trip per directory, sequentially:
+**Expected runtime**, when the walk is what runs at all: one SFTP round trip per directory,
+sequentially — and since 2.7.0 *only* that, because the enumeration holds a single session
+open for its whole run rather than building and tearing one down per top-level entry.
+
+> Since 2.8.0 the walk is the **fallback**, not the normal path. Assemble asks for the
+> one-command `find` inventory first and only walks if the server cannot answer it, so on
+> this deployment none of the timings below should be what you actually see. If they are,
+> the `assemble` log line will say `walked the source directory by directory` and that is
+> the thing to investigate.
 
 ```
 directories under CompletedPath  ×  round-trip time
@@ -1896,3 +2050,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | `scan-hostkey` fails with `The property 'SavedSession' cannot be found` | Module older than 2.1.2 **and** the config sets `DownloadSession`. A saved session has nothing to pin | Skip step 7(d) — see the callout there. Update the module for a message that says so |
 | `Cannot find type [WinSCP.Session]` | Module older than 2.1.1. `OpenSession` named the type before anything loaded the assembly, so it only worked in a session that had already run `scan-hostkey` | Update the module. As a one-off unblock, run `.\pn-pipeline.ps1 scan-hostkey` first in that window |
 | A listing runs for 15+ minutes and looks hung | Normal — one SFTP round trip per directory, ~0.83 s each on this deployment. `ListAlbums` itself prints nothing until it finishes | Step 8's walk shows progress; Ctrl+C is safe there (read-only) |
+| **A long quiet gap between the `pull: N album(s), …MB/s` line and the next phase** | Module older than 2.7.0. Pull deletes each album from `/completed` one at a time on the watcher's thread once the transfer is done, and `RemoveRemoteAlbum` opened a fresh SSH session per album — minutes of handshakes for a large batch, with no progress bar, because the bar belongs to the transfer that already finished | Update to 2.7.0; the delete loop now runs on one pinned session. Same fix applies to Assemble, which was opening one per artist scanned |
+| **The Download Server's auth log fills with hundreds of connections per batch** | Module older than 2.8.0. Every album opened its own SSH session to be pulled and another to be shipped, on top of one per artist scanned during Assemble — ~660 for a 180-album batch | Update to 2.8.0. Workers now hold one session each for the whole batch and Assemble reads the source in a single command: ~18 sessions for the same batch |
+| **`assemble` logs `walked the source directory by directory - no remote shell for the one-command listing`** | The `find` fast path is unavailable: no exec channel on the SFTP connection (an `internal-sftp` chroot), no `find` on `PATH`, or a non-GNU `find` with no `-printf`. Not a fault — the walk is correct, just hundreds of round trips slower, and batches lose oldest-first ordering | Confirm by hand: `ssh <user>@<host> "find '/completed' -mindepth 1 -type f -printf '%s\|%T@\|%p\n' \| head"`. If that works but the pipeline still walks, the SFTP subsystem is refusing exec. The verdict is cached for the life of the watcher, so restart it after fixing the server |
+| **Assemble goes idle for ever against a source that plainly has albums in it** | The inventory came back empty and an empty inventory reads as an empty source. Two known causes, both now guarded: the field separator (a tab does not survive `ExecuteCommand` — it arrives as a space and every line fails to parse), and a missing `CompletedPath` (an unmounted volume, which `awk` used to mask into a clean exit) | Since 2.10.0 a missing root answers `PN_NO_ROOT` and a completed listing ends with `PN_OK`, so neither can masquerade as "empty". If it recurs, run `Get-PnSourceInventoryCommand` by hand and check both sentinels arrive. `ConvertFrom-PnFindAggregate` skips any line it cannot parse, so a wholly unparseable listing is silently empty rather than an error |
+| **`assemble` logs `N album(s) cannot be staged on Windows and were skipped`** | Those album names contain a character Windows cannot put in a path — `:`, `?`, `\|`, `*`, `<`, `>`, `"` — or end in a dot or space, or are a reserved device name. There is no local directory to stage them in, so they can never process | Rename them at the source. They are skipped, not lost, and the alert repeats only when the set changes. Before 2.10.0 one such album crashed the whole Pull phase on `Path.Combine` |

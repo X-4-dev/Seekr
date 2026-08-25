@@ -240,6 +240,22 @@ function New-PnLocalTransfer {
         return (-not (Test-Path -LiteralPath $src))
     }
 
+    # There is nothing to batch locally -- no round trip to save -- but the seam has to
+    # answer the same contract as the WinSCP one, or the phase tests would exercise a code
+    # path production never takes. Same guard, so a bad key is refused on both seams.
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+        param([string[]]$RelPaths)
+        $out = @{}
+        foreach ($r in @($RelPaths)) {
+            if ([string]::IsNullOrWhiteSpace($r)) { continue }
+            if (-not (Test-PnSafeRelPath -RelPath $r)) { $out[$r] = $false; continue }
+            $v = $false
+            try { $v = $this.RemoveRemoteAlbum($r) } catch { $v = $false }
+            $out[$r] = $v
+        }
+        return $out
+    }
+
     # No sessions to pin locally; the sweep calls these on both transfer kinds.
     $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { }
     $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { }
@@ -282,13 +298,30 @@ function New-PnLocalTransfer {
 
 function Invoke-PnParallelTransfer {
     <#
-        Runs one WinSCP Session per worker, in its own runspace, over a list of items.
+        Runs N long-lived workers over a shared queue of items, one WinSCP Session each.
 
         WinSCP's .NET assembly has no parallel-transfer option and a Session is not
         thread-safe, so concurrency means several Sessions. Measured on the deployment
         link 2026-08-23: 200MB took 40.0s through one session (5.0 MB/s) and 8.5s through
         eight (23.4 MB/s) -- 4.7x, because a single stream does not fill the pipe. On a
         slower link it buys nothing; the probe is Measure-PnTransfer.ps1.
+
+        The session count is a property of the POOL, not of the batch. This used to submit
+        one runspace job PER ITEM and let each work block open its own session, so a
+        180-album batch opened 180 sessions to move 180 albums and Ship opened 180 more --
+        a process spawn, a connect, a key exchange and an authentication apiece. Eight
+        workers now move eight albums or eight hundred on eight sessions. That is a real
+        cost at the far end too: every one of those was a fresh sshd child and an auth line
+        in the server's log.
+
+        A worker holds its session for the whole batch, which makes a DEAD session
+        expensive: every item that worker takes afterwards fails, and the failures look
+        like bad albums rather than a bad connection. So a worker rebuilds its session
+        after any failure, and steps aside if it cannot -- leaving its remaining items in
+        the queue for a worker that still has one. Items nobody could take are reported as
+        failures by the caller's thread, because Pull decides what to delete from
+        /completed on the strength of these results and a missing one must never read as
+        success.
 
         Only the byte movement runs here. Attempt counters, quarantine, the remote delete,
         manifest status and the log all stay on the caller's thread -- they append to
@@ -299,13 +332,20 @@ function Invoke-PnParallelTransfer {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        # Called in a worker runspace as ($Session, $Item). It is HANDED a live session and
+        # must not open or dispose one.
         [Parameter(Mandatory)][scriptblock]$Work,
         # Called on THIS thread as each item lands, with (done, total, item, success).
         # Optional, so callers that only want the results are unaffected. It runs on the
         # calling thread deliberately: all bookkeeping in this pipeline stays off the
         # workers, because the log and manifest.json are shared files that concurrent
         # writers corrupt.
-        [scriptblock]$OnItemDone
+        [scriptblock]$OnItemDone,
+        # Builds one session, called as ($SessionContext) inside a worker runspace. The
+        # default opens a real WinSCP session; the tests inject their own, which is what
+        # lets the pool be exercised with no WinSCP and no server.
+        [scriptblock]$NewSession,
+        [object]$SessionContext
     )
 
     if (@($Items).Count -eq 0) { return @() }
@@ -313,59 +353,226 @@ function Invoke-PnParallelTransfer {
     $workers = [int]$Config['TransferWorkers']
     if ($workers -le 0) { $workers = 8 }
 
-    $dll  = Resolve-PnWinScpDll -Config $Config
-    $spec = Get-PnSessionSpec   -Config $Config
+    if (-not $NewSession) {
+        # Resolved only for the real factory: an injected one must not need WinSCP present.
+        $SessionContext = @{
+            Dll  = (Resolve-PnWinScpDll -Config $Config)
+            Spec = (Get-PnSessionSpec   -Config $Config)
+        }
+        $NewSession = {
+            param($ctx)
+            Add-Type -Path $ctx.Dll
+            if ($ctx.Spec.ContainsKey('SavedSession')) {
+                $o = [WinSCP.SessionOptions]::Parse($ctx.Spec.SavedSession)
+            }
+            else {
+                $o = New-Object WinSCP.SessionOptions
+                foreach ($kv in $ctx.Spec.GetEnumerator()) {
+                    if ($kv.Key -eq 'Protocol') { $o.Protocol = [WinSCP.Protocol]::$($kv.Value) }
+                    else { $o.$($kv.Key) = $kv.Value }
+                }
+            }
+            $s = New-Object WinSCP.Session
+            $s.Open($o)
+            return $s
+        }
+    }
 
-    $pool = [RunspaceFactory]::CreateRunspacePool(1, $workers)
+    # Largest first. The tail of a batch is otherwise one big album transferring alone at
+    # single-stream speed while every other worker sits idle -- 5.0 MB/s against 23.4
+    # aggregate on this link. Starting the big ones first lets the small ones fill in
+    # around them. Only when the items actually carry a size: Sort-Object is not stable,
+    # so sorting a set that compares equal throughout would shuffle it for nothing.
+    $ordered = @($Items)
+    if (@($ordered | Where-Object {
+            $_.PSObject.Properties['Bytes'] -and [long]$_.Bytes -gt 0 }).Count -gt 0) {
+        $ordered = @($ordered | Sort-Object -Property @{ Expression = { [long]$_.Bytes } } -Descending)
+    }
+
+    $queue   = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+    foreach ($i in $ordered) { $queue.Enqueue($i) }
+    $results = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+
+    # The callback is handed the original item, so results have to map back to it.
+    $byRel = @{}
+    foreach ($i in $ordered) { $byRel[[string]$i.RelPath] = $i }
+
+    $total = @($ordered).Count
+    $count = [Math]::Min($workers, $total)
+
+    # Scriptblocks do not cross a runspace boundary as scriptblocks -- they carry their
+    # origin's session state -- so both are passed as text and rebuilt on the far side.
+    $body = {
+        param($MkText, $WorkText, $Queue, $Results, $Ctx)
+
+        $mk   = [scriptblock]::Create($MkText)
+        $work = [scriptblock]::Create($WorkText)
+
+        $sess = $null
+        try { $sess = & $mk $Ctx } catch { $sess = $null }
+
+        # A dead session and a genuinely bad album are indistinguishable from here, so a
+        # rebuild after a failure is the only way to recover -- but it must be BOUNDED. A
+        # batch of albums that all legitimately fail would otherwise pay one full handshake
+        # each, which is exactly the cost this pool exists to remove. Three is enough to
+        # ride out a dropped connection and few enough that 8 workers cost at most 24.
+        $rebuilds    = 0
+        $maxRebuilds = 3
+
+        try {
+            $item = $null
+            while ($Queue.TryDequeue([ref]$item)) {
+                $ok = $false
+                if ($null -ne $sess) {
+                    try { $ok = [bool](@(& $work $sess $item) | Select-Object -Last 1) }
+                    catch { $ok = $false }
+                }
+
+                # Exactly one result per item taken, whatever happened.
+                $Results.Enqueue([PSCustomObject]@{ RelPath = $item.RelPath; Success = $ok })
+
+                if (-not $ok) {
+                    if ($rebuilds -ge $maxRebuilds) { continue }   # keep going on this one
+                    $rebuilds++
+                    try { if ($null -ne $sess) { $sess.Dispose() } } catch { }
+                    $sess = $null
+                    try { $sess = & $mk $Ctx } catch { $sess = $null }
+                    # Cannot reconnect: leave the rest of the queue to a worker that can.
+                    if ($null -eq $sess) { break }
+                }
+            }
+        }
+        finally { if ($null -ne $sess) { try { $sess.Dispose() } catch { } } }
+    }
+
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $count)
     $pool.Open()
     try {
         $running = @()
-        foreach ($item in @($Items)) {
+        for ($w = 0; $w -lt $count; $w++) {
             $ps = [PowerShell]::Create()
             $ps.RunspacePool = $pool
-            [void]$ps.AddScript($Work).AddArgument($dll).AddArgument($spec).AddArgument($item)
-            $running += [PSCustomObject]@{ Item = $item; Ps = $ps; Handle = $ps.BeginInvoke() }
+            [void]$ps.AddScript($body).
+                AddArgument($NewSession.ToString()).
+                AddArgument($Work.ToString()).
+                AddArgument($queue).
+                AddArgument($results).
+                AddArgument($SessionContext)
+            $running += [PSCustomObject]@{ Ps = $ps; Handle = $ps.BeginInvoke() }
         }
 
-        # Collect by POLLING for completion rather than EndInvoke-ing in submission order.
-        #
-        # The in-order wait was correct but blind: EndInvoke on a slow first item blocks
-        # until it returns, so every fast item queued behind it is invisible until then
-        # and they all appear at once. Polling reports each item at the moment it
-        # actually lands, which is what makes in-flight progress possible at all.
-        #
-        # Results are still one per item. Order is completion order now, not submission
-        # order, which is safe: both callers index them by RelPath into a hashtable.
-        $out     = New-Object System.Collections.ArrayList
-        $pending = [System.Collections.ArrayList]@($running)
-        $total   = @($running).Count
-        $done    = 0
+        # Drain results as they land rather than waiting on the workers, so progress is
+        # reported at the moment an item finishes instead of when its worker runs dry.
+        $out  = New-Object System.Collections.ArrayList
+        $done = 0
 
-        while ($pending.Count -gt 0) {
-            $landed = @($pending | Where-Object { $_.Handle.IsCompleted })
-
-            foreach ($r in $landed) {
-                $ok = $false
-                try   { $ok = [bool](@($r.Ps.EndInvoke($r.Handle)) | Select-Object -Last 1) }
-                catch { $ok = $false }
-                finally { $r.Ps.Dispose() }
-
-                [void]$out.Add([PSCustomObject]@{ RelPath = $r.Item.RelPath; Success = $ok })
-                $pending.Remove($r)
+        while ($true) {
+            $landed = $false
+            $r = $null
+            while ($results.TryDequeue([ref]$r)) {
+                $landed = $true
+                [void]$out.Add($r)
                 $done++
-
                 if ($OnItemDone) {
                     # A reporting fault must never sink a transfer that is working.
-                    try { & $OnItemDone $done $total $r.Item $ok }
+                    try { & $OnItemDone $done $total $byRel[[string]$r.RelPath] $r.Success }
                     catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
                 }
             }
 
-            if ($pending.Count -gt 0 -and $landed.Count -eq 0) { Start-Sleep -Milliseconds 200 }
+            # Only safe to stop when every worker has exited AND nothing is left waiting:
+            # a worker enqueues its last result before it completes, so checking the queue
+            # after the handles closes that window.
+            $alive = @($running | Where-Object { -not $_.Handle.IsCompleted }).Count
+            if ($alive -eq 0 -and $results.IsEmpty) { break }
+            if (-not $landed) { Start-Sleep -Milliseconds 100 }
         }
+
+        foreach ($h in $running) {
+            try { [void]$h.Ps.EndInvoke($h.Handle) } catch { }
+            $h.Ps.Dispose()
+        }
+
+        # Anything no worker could take -- every session refused, say. One result per item
+        # is the contract Pull's delete decision rests on.
+        $seen = @{}
+        foreach ($r in $out) { $seen[[string]$r.RelPath] = $true }
+        foreach ($i in $ordered) {
+            if ($seen.ContainsKey([string]$i.RelPath)) { continue }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false })
+            $done++
+            if ($OnItemDone) {
+                try { & $OnItemDone $done $total $i $false }
+                catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
+            }
+        }
+
         return @($out)
     }
     finally { $pool.Close(); $pool.Dispose() }
+}
+
+function Get-PnPullWork {
+    <#
+        What one worker does with one album, given a live session it does not own.
+
+        A named function rather than a scriptblock buried in the method body, so it can be
+        driven directly against a fake session: this is the half that talks to WinSCP and
+        it was previously unreachable without a server.
+    #>
+    return {
+        param($Session, $Item)
+        try {
+            if (-not (Test-Path -LiteralPath $Item.LocalDir)) {
+                New-Item -ItemType Directory -Path $Item.LocalDir -Force | Out-Null
+            }
+            $r = $Session.GetFiles("$($Item.Remote)/*", (Join-Path $Item.LocalDir '*'))
+            if (-not $r.IsSuccess) { return $false }
+
+            # Verify against the remote listing: same names, same sizes.
+            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
+            $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
+            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            $byName = @{}
+            foreach ($f in $localFiles) { $byName[$f.Name] = $f.Length }
+            foreach ($f in $remoteFiles) {
+                if (-not $byName.ContainsKey($f.Name)) { return $false }
+                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+            }
+            return $true
+        }
+        catch { return $false }
+    }
+}
+
+function Get-PnPushWork {
+    return {
+        param($Session, $Item)
+        try {
+            # Two workers shipping siblings both see the artist directory missing and
+            # both try to create it; the loser throws. Tolerate it and re-check.
+            foreach ($level in @($Item.Ancestors)) {
+                if (-not $Session.FileExists($level)) {
+                    try { $Session.CreateDirectory($level) | Out-Null } catch { }
+                    if (-not $Session.FileExists($level)) { return $false }
+                }
+            }
+            $r = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$($Item.Remote)/")
+            if (-not $r.IsSuccess) { return $false }
+
+            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
+            $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
+            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            $byName = @{}
+            foreach ($f in $remoteFiles) { $byName[$f.Name] = $f.Length }
+            foreach ($f in $localFiles) {
+                if (-not $byName.ContainsKey($f.Name)) { return $false }
+                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+            }
+            return $true
+        }
+        catch { return $false }
+    }
 }
 
 function New-PnWinScpTransfer {
@@ -377,6 +584,20 @@ function New-PnWinScpTransfer {
     Assert-PnConnectionConfig -Config $Config
 
     $obj = [PSCustomObject]@{ Config = $Config }
+
+    # --- the scan pin --------------------------------------------------------
+    # OpenSession builds a WHOLE new SSH session -- a winscp.com process, a connect, a key
+    # exchange, an authentication -- and disposes it on the way out. That is right for a
+    # one-off call and wrong for a loop, and five of the methods below are called in loops:
+    # ListUnitNames and ListUnitAlbums per top-level entry Assemble scans, RemoveRemoteAlbum
+    # per album Pull takes, ListRemoteChildren and RemoveRemoteDirectory per directory the
+    # sweep visits. Each of them uses this session when one is pinned and opens its own when
+    # none is, so a caller that loops brackets itself in BeginSourceScan/EndSourceScan and a
+    # caller that does not is unaffected.
+    #
+    # Do not nest the brackets. EndSourceScan disposes unconditionally, so an inner End
+    # would close the session the outer scope is still holding.
+    $obj | Add-Member -MemberType NoteProperty -Name ScanSession -Value $null
 
     # One session serves both directions: the Download Server hosts CompletedPath
     # and MusicDownloadPath alike.
@@ -428,7 +649,12 @@ function New-PnWinScpTransfer {
                     if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
                     $bytes += [long]$f.Length
                     if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
-                    if ($exts -contains ([IO.Path]::GetExtension($f.Name).ToLower())) { $tracks++ }
+
+                    # By hand, not [IO.Path]: see ListUnitAlbums below.
+                    $dot = $f.Name.LastIndexOf('.')
+                    $ext = ''
+                    if ($dot -ge 0) { $ext = $f.Name.Substring($dot).ToLower() }
+                    if ($exts -contains $ext) { $tracks++ }
                 }
                 if ($tracks -gt 0 -and $dir -ne $root) {
                     [void]$out.Add([PSCustomObject]@{
@@ -447,20 +673,94 @@ function New-PnWinScpTransfer {
     # --- bounded enumeration -------------------------------------------------
     # One round trip for the top-level listing, then one subtree at a time, so
     # Assemble's cost scales with the batch instead of with the backlog.
+    #
+    # Get-PnBoundedBatchUnit pins the scan session around this pair. A directory round trip
+    # is ~0.83s on the deployment link and a handshake is several of those, so unpinned a
+    # batch spanning 120 artists paid 120 handshakes before a byte moved.
+
+    # --- the whole source in one round trip ----------------------------------
+    # A shell can answer in one command what the walk below needs hundreds of round trips
+    # for. Returns $null when that is not possible -- an SFTP-only chroot has no shell, and
+    # a non-GNU find has no -printf -- so Get-PnBatchSelection can fall back to the walk.
+    #
+    # $null and "no albums" are deliberately different answers: an empty source is a
+    # complete answer and must not send the caller off to walk it again.
+    # Set once the command has RUN and failed, which is a verdict about the server rather
+    # than about this attempt. Assemble runs every poll interval; without this, a server
+    # that cannot answer collects a connect and an exec from us for ever, to say the same
+    # thing each time. A throw is deliberately NOT remembered -- an unreachable server and
+    # a server with no exec channel look identical from here, and treating an outage as a
+    # permanent verdict would demote the pipeline to the slow walk until the watcher was
+    # restarted.
+    $obj | Add-Member -MemberType NoteProperty -Name NoRemoteShell -Value $false
+
+    $obj | Add-Member -MemberType ScriptMethod -Name TryGetSourceInventory -Value {
+        if ($this.NoRemoteShell) { return $null }
+
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try {
+            $root = ([string]$this.Config.CompletedPath).TrimEnd('/')
+            $cmd  = Get-PnSourceInventoryCommand -Root $root
+
+            $r   = $s.ExecuteCommand($cmd)
+            $out = [string]$r.Output
+
+            # Sentinels, not ExitCode -- see Get-PnSourceInventoryCommand for why that is
+            # not usable. Three distinct answers:
+            #
+            #   PN_NO_ROOT  the source directory is not there. A PATH fault, not a server
+            #               one: fall back, report, and never cache a verdict about find.
+            #   PN_OK       the command ran to completion. Zero albums then genuinely
+            #               means an empty source.
+            #   neither     nothing usable came back -- no shell, no find, no awk, or a
+            #               reply truncated in transit. Fall back, and let the capability
+            #               probe below decide whether it is worth asking again.
+            if ($out -match '(^|\r?\n)PN_NO_ROOT\s*($|\r?\n)') {
+                return $null
+            }
+            if ($out -match '(^|\r?\n)PN_OK\s*($|\r?\n)') {
+                return [PSCustomObject]@{
+                    Albums = @(ConvertFrom-PnFindAggregate -Output $out -Root $root)
+                }
+            }
+
+            # Neither sentinel came back. Before blaming the server, ask whether find can
+            # do the job at all -- a capable server whose reply was merely garbled must not
+            # be written off permanently, or one bad tick demotes it to the walk until the
+            # watcher restarts. One extra round trip, only on a path that already failed.
+            $capable = $false
+            try {
+                $probe   = $s.ExecuteCommand("find /dev/null -maxdepth 0 -printf 'PN_CAP_OK\n'")
+                $capable = ([string]$probe.Output -match 'PN_CAP_OK')
+            }
+            catch { $capable = $false }
+
+            if (-not $capable) { $this.NoRemoteShell = $true }
+            return $null
+        }
+        catch { return $null }
+        finally { if ($own) { $s.Dispose() } }
+    }
 
     $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
-        $s = $this.OpenSession()
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
         try {
             return @($s.ListDirectory($this.Config.CompletedPath).Files |
                      Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' } |
                      ForEach-Object { $_.Name })
         }
-        finally { $s.Dispose() }
+        finally { if ($own) { $s.Dispose() } }
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name ListUnitAlbums -Value {
         param([string]$Name)
-        $s = $this.OpenSession()
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
         try {
             $root  = $this.Config.CompletedPath
             $entry = ($root.TrimEnd('/')) + '/' + $Name
@@ -479,7 +779,16 @@ function New-PnWinScpTransfer {
                     if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
                     $bytes += [long]$f.Length
                     if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
-                    if ($exts -contains ([IO.Path]::GetExtension($f.Name).ToLower())) { $tracks++ }
+
+                    # Split the extension by hand. These are REMOTE, POSIX names, and
+                    # [IO.Path] applies WINDOWS rules: it throws "Illegal characters in
+                    # path" for a name holding a colon, a tab or a '?', all of which are
+                    # legal on the server -- taking the entire enumeration down over one
+                    # file. Same reason as ConvertFrom-PnFindAggregate.
+                    $dot = $f.Name.LastIndexOf('.')
+                    $ext = ''
+                    if ($dot -ge 0) { $ext = $f.Name.Substring($dot).ToLower() }
+                    if ($exts -contains $ext) { $tracks++ }
                 }
                 # Unlike ListAlbums there is no "-and $dir -ne $root" guard here: the
                 # walk starts at the ENTRY, and an entry that directly holds audio is
@@ -495,7 +804,7 @@ function New-PnWinScpTransfer {
             }
             return @($out)
         }
-        finally { $s.Dispose() }
+        finally { if ($own) { $s.Dispose() } }
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
@@ -529,40 +838,8 @@ function New-PnWinScpTransfer {
         foreach ($i in @($Items)) {
             $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
         }
-        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -OnItemDone $OnItemDone -Work {
-            param($Dll, $Spec, $Item)
-            Add-Type -Path $Dll
-            if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }
-            else {
-                $o = New-Object WinSCP.SessionOptions
-                foreach ($kv in $Spec.GetEnumerator()) {
-                    if ($kv.Key -eq 'Protocol') { $o.Protocol = [WinSCP.Protocol]::$($kv.Value) }
-                    else { $o.$($kv.Key) = $kv.Value }
-                }
-            }
-            $s = New-Object WinSCP.Session
-            try {
-                $s.Open($o)
-                if (-not (Test-Path -LiteralPath $Item.LocalDir)) {
-                    New-Item -ItemType Directory -Path $Item.LocalDir -Force | Out-Null
-                }
-                $r = $s.GetFiles("$($Item.Remote)/*", (Join-Path $Item.LocalDir '*'))
-                if (-not $r.IsSuccess) { return $false }
-
-                $remoteFiles = @($s.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
-                $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-                if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
-                $byName = @{}
-                foreach ($f in $localFiles) { $byName[$f.Name] = $f.Length }
-                foreach ($f in $remoteFiles) {
-                    if (-not $byName.ContainsKey($f.Name)) { return $false }
-                    if ($byName[$f.Name] -ne $f.Length)    { return $false }
-                }
-                return $true
-            }
-            catch { return $false }
-            finally { $s.Dispose() }
-        }
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
+                   -OnItemDone $OnItemDone -Work (Get-PnPullWork)
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
@@ -572,50 +849,97 @@ function New-PnWinScpTransfer {
             $i | Add-Member -NotePropertyName Remote    -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
             $i | Add-Member -NotePropertyName Ancestors -NotePropertyValue ($this.RemoteAncestors($base, $i.RelPath)) -Force
         }
-        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items -OnItemDone $OnItemDone -Work {
-            param($Dll, $Spec, $Item)
-            Add-Type -Path $Dll
-            if ($Spec.ContainsKey('SavedSession')) { $o = [WinSCP.SessionOptions]::Parse($Spec.SavedSession) }
-            else {
-                $o = New-Object WinSCP.SessionOptions
-                foreach ($kv in $Spec.GetEnumerator()) {
-                    if ($kv.Key -eq 'Protocol') { $o.Protocol = [WinSCP.Protocol]::$($kv.Value) }
-                    else { $o.$($kv.Key) = $kv.Value }
-                }
-            }
-            $s = New-Object WinSCP.Session
-            try {
-                $s.Open($o)
-                # Two workers shipping siblings both see the artist directory missing and
-                # both try to create it; the loser throws. Tolerate it and re-check.
-                foreach ($level in @($Item.Ancestors)) {
-                    if (-not $s.FileExists($level)) {
-                        try { $s.CreateDirectory($level) | Out-Null } catch { }
-                        if (-not $s.FileExists($level)) { return $false }
-                    }
-                }
-                $r = $s.PutFiles((Join-Path $Item.LocalDir '*'), "$($Item.Remote)/")
-                if (-not $r.IsSuccess) { return $false }
-
-                $remoteFiles = @($s.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
-                $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-                if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
-                $byName = @{}
-                foreach ($f in $remoteFiles) { $byName[$f.Name] = $f.Length }
-                foreach ($f in $localFiles) {
-                    if (-not $byName.ContainsKey($f.Name)) { return $false }
-                    if ($byName[$f.Name] -ne $f.Length)    { return $false }
-                }
-                return $true
-            }
-            catch { return $false }
-            finally { $s.Dispose() }
-        }
+        return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
+                   -OnItemDone $OnItemDone -Work (Get-PnPushWork)
     }
 
+    # Deletes a whole batch of albums in one shell command, and reports per album.
+    #
+    # The per-album method below is one RemoveFiles plus one FileExists -- two round trips
+    # each, measured against a real server at 0.93s per album, 76.6s for an 82-album batch
+    # against 20.2s of actual transfer. It was the slowest thing Pull did.
+    #
+    # `rm -rf` on a remote server, built from manifest paths, so the ORDER here matters:
+    # every key is checked before any command is composed, and one bad key sends the whole
+    # batch down the per-album path rather than composing a command around it. Quoting
+    # alone would not save us -- a correctly quoted '../../etc' is still '../../etc'.
+    #
+    # Verdicts come back BY INDEX. Parsing the path out of the reply would break on an
+    # album name containing the separator or a newline, and this is the one place where
+    # misreading "still there" as "deleted" loses the album silently.
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+        param([string[]]$RelPaths)
+
+        $out  = @{}
+        $rels = @(@($RelPaths) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($rels.Count -eq 0) { return $out }
+
+        $fallback = {
+            param($keys)
+            foreach ($k in @($keys)) {
+                $v = $false
+                try { $v = $this.RemoveRemoteAlbum($k) } catch { $v = $false }
+                $out[$k] = $v
+            }
+        }
+
+        # No shell here, or a key that must never be composed into one.
+        $unsafe = @($rels | Where-Object { -not (Test-PnSafeRelPath -RelPath $_) })
+        if ($this.NoRemoteShell -or $unsafe.Count -gt 0) {
+            & $fallback $rels
+            return $out
+        }
+
+        $base = ([string]$this.Config.CompletedPath).TrimEnd('/')
+        $s    = $this.ScanSession
+        $own  = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try {
+            # 40 at a time keeps the command a few KB rather than tens of KB.
+            foreach ($chunk in (Split-PnBatch -Items $rels -Size 40)) {
+                $quoted = @(@($chunk) | ForEach-Object {
+                    $p = $base + '/' + ($_ -replace '\\', '/')
+                    "'" + ($p -replace "'", "'\''") + "'"
+                })
+                $list = $quoted -join ' '
+
+                # Single-quoted on the PowerShell side so $p and $((i+1)) reach the shell
+                # intact rather than being interpolated here.
+                $cmd = "rm -rf -- $list 2>/dev/null; i=0; for p in $list" +
+                       '; do i=$((i+1)); if [ -e "$p" ]; then echo "LEFT|$i"; else echo "GONE|$i"; fi; done'
+
+                $seen = @{}
+                try {
+                    $r = $s.ExecuteCommand($cmd)
+                    foreach ($line in ([string]$r.Output -split "`r?`n")) {
+                        if ($line -notmatch '^(GONE|LEFT)\|(\d+)$') { continue }
+                        $idx = [int]$Matches[2] - 1
+                        if ($idx -lt 0 -or $idx -ge @($chunk).Count) { continue }
+                        $seen[@($chunk)[$idx]] = ($Matches[1] -eq 'GONE')
+                    }
+                }
+                catch { $seen = @{} }
+
+                foreach ($k in @($chunk)) {
+                    if ($seen.ContainsKey($k)) { $out[$k] = $seen[$k]; continue }
+                    # Never assume. Anything the reply did not cover is re-checked the slow
+                    # way, because a missing verdict read as success loses the album.
+                    & $fallback @($k)
+                }
+            }
+            return $out
+        }
+        finally { if ($own) { $s.Dispose() } }
+    }
+
+    # The per-album delete, still used on its own and as the batch method's fallback.
+    # Pull pins the scan session around its delete loop, so unpinned a 180-album batch
+    # spent 180 handshakes here with nothing on the progress bar.
     $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
         param([string]$RelPath)
-        $s = $this.OpenSession()
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
         try {
             $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
 
@@ -633,13 +957,8 @@ function New-PnWinScpTransfer {
             # FileExists takes a literal path, so the unescaped form is correct here.
             return (-not $s.FileExists($remote))
         }
-        finally { $s.Dispose() }
+        finally { if ($own) { $s.Dispose() } }
     }
-
-    # The sweep makes one small call per directory, and OpenSession builds a whole new SSH
-    # session each time. Pinning one for the duration turns a handshake per directory into
-    # a handshake per sweep.
-    $obj | Add-Member -MemberType NoteProperty -Name ScanSession -Value $null
 
     $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value {
         if ($null -eq $this.ScanSession) { $this.ScanSession = $this.OpenSession() }

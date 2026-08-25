@@ -109,6 +109,26 @@ function Clear-PnAttempt {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 
+function Test-PnAnyAttemptRecorded {
+    <#
+        Has ANYTHING ever failed enough to be counted? One directory listing answers for
+        every album at once.
+
+        Test-PnAttemptExceeded costs an MD5 and a Test-Path per album, and the inventory
+        path applies it to the WHOLE source rather than to the handful of units a walk
+        would have scanned -- 3,000 hashes and stats on every poll to answer "no" 3,000
+        times. The state directory is empty on a healthy pipeline, which is the answer for
+        all of them.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ([string]::IsNullOrWhiteSpace([string]$Config['StateDir']))  { return $false }
+    if (-not (Test-Path -LiteralPath $Config.StateDir))             { return $false }
+    return (@(Get-ChildItem -LiteralPath $Config.StateDir -Filter 'attempts-*.psd1' -File `
+                            -ErrorAction SilentlyContinue).Count -gt 0)
+}
+
 function Test-PnAttemptExceeded {
     [CmdletBinding()]
     param(

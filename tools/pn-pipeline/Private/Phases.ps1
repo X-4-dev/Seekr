@@ -55,8 +55,49 @@ function Invoke-PnAssemblePhase {
             $scanned, $units, $tracks, [math]::Round($bytes/1GB, 2), ((Get-Date) - $prog.Started).TotalSeconds)
     }
 
-    try { $selected = @(Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -OnProgress $onProgress) }
+    try { $picked = Get-PnBatchSelection -Config $Config -Transfer $Transfer -OnProgress $onProgress }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
+
+    $selected = @($picked.Units)
+
+    # Which route ran is worth saying: 'inventory' is one command for the whole source,
+    # 'walk' is a round trip per directory, and a source that quietly stops answering the
+    # first would otherwise go back to costing minutes a batch with nothing to show for it.
+    #
+    # On TRANSITION only. Assemble runs every poll interval and on an empty source that is
+    # forever, which is why the loop already logs 'idle' just once; a route line every tick
+    # would put that noise straight back.
+    #
+    # Assigned, not inlined into the argument: `if` is not an expression in Windows
+    # PowerShell 5.1, and using it as one is a PARSE error -- so the whole module fails to
+    # import and every test in the suite fails with "No modules named 'PnPipeline'".
+    if ($picked.Source -ne $script:PnLastAssembleRoute) {
+        $script:PnLastAssembleRoute = $picked.Source
+        $routeNote = 'walked the source directory by directory - no remote shell for the one-command listing'
+        if ($picked.Source -eq 'inventory') { $routeNote = 'read the source in one command (find)' }
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message $routeNote
+    }
+
+    # Albums whose names Windows cannot represent were dropped by selection -- they can
+    # never be staged, so leaving them in would kill the batch on Path.Combine. Say so, but
+    # ONLY when the set changes: this condition persists until somebody renames them at the
+    # source, and Assemble runs every poll.
+    $bad = @($picked.Unstageable)
+    $badKey = ($bad -join '|')
+    if ($badKey -ne $script:PnLastUnstageable) {
+        $script:PnLastUnstageable = $badKey
+        if ($bad.Count -gt 0) {
+            $shown = ($bad | Select-Object -First 3) -join ', '
+            $more  = ''
+            if ($bad.Count -gt 3) { $more = " (and $($bad.Count - 3) more)" }
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message (
+                "$($bad.Count) album(s) cannot be staged on Windows and were skipped: $shown$more")
+            Add-PnPendingAlert -Config $Config -Message (
+                "$($bad.Count) album(s) in $($Config.CompletedPath) have names Windows cannot " +
+                "represent (a ':', '?', '|' or '*') and will never process. Rename them at the " +
+                "source. First: $shown")
+        }
+    }
 
     if ($selected.Count -eq 0) {
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
@@ -113,7 +154,10 @@ function Invoke-PnPullPhase {
                 continue
             }
         }
-        [void]$wanted.Add([PSCustomObject]@{ RelPath = $a.RelPath; LocalDir = $localDir })
+        # Bytes rides along so the pool can start the big albums first; without it the
+        # tail of the batch is one large album transferring alone.
+        [void]$wanted.Add([PSCustomObject]@{
+            RelPath = $a.RelPath; LocalDir = $localDir; Bytes = [long]$a.Bytes })
     }
 
     $pulled = @{}
@@ -159,6 +203,44 @@ function Invoke-PnPullPhase {
                       "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
     }
 
+    # Delete everything that landed, in ONE call, BEFORE any of the bookkeeping below.
+    #
+    # Order is deliberate. The bookkeeping loop can return early on a pull failure, and
+    # anything not yet deleted when it does is stranded: the next attempt finds it already
+    # in PnInputDir, reconciles it, and therefore never adds it to $pulled -- so it is never
+    # considered for deletion again, and Assemble rediscovers it for ever. Deleting first
+    # means a later album's failure cannot strand the albums that succeeded.
+    #
+    # One session for the lot, and on a server with a shell, one command per 40 albums
+    # rather than two round trips each. Closed in the finally BEFORE the empty-directory
+    # sweep below, which pins its own -- nesting them would have the inner EndSourceScan
+    # dispose the outer's session.
+    $removed = @{}
+    $Transfer.BeginSourceScan()
+    try {
+    $toDelete = @(@($Manifest.Albums) | Where-Object {
+        $_.Status -eq 'pending' -and $pulled.ContainsKey($_.RelPath) -and $pulled[$_.RelPath]
+    } | ForEach-Object { [string]$_.RelPath })
+
+    if ($toDelete.Count -gt 0) {
+        $delStart = Get-Date
+        try { $removed = $Transfer.RemoveRemoteAlbums([string[]]$toDelete) }
+        catch {
+            # A batch delete that blew up must not be read as "nothing was deleted": fall
+            # back to asking one album at a time rather than guessing.
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
+                -Message "batch delete failed, falling back to one at a time: $($_.Exception.Message)"
+            $removed = @{}
+            foreach ($k in $toDelete) {
+                try { $removed[$k] = $Transfer.RemoveRemoteAlbum($k) } catch { $removed[$k] = $false }
+            }
+        }
+        $delSecs = [math]::Max(((Get-Date) - $delStart).TotalSeconds, 0.001)
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+            -Message ("deleted $(@($removed.Values | Where-Object { $_ }).Count) of " +
+                      "$($toDelete.Count) source album(s) in $([math]::Round($delSecs,1))s")
+    }
+
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         if (-not $pulled.ContainsKey($a.RelPath)) { continue }   # reconciled above
@@ -176,19 +258,19 @@ function Invoke-PnPullPhase {
             return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($a.RelPath)")
         }
 
-        # Verified, so the source can go. This is the one delete that does not wait
-        # for Housekeep, because it is what stops Assemble re-discovering the album.
+        # The delete already happened, above, for everything that pulled. What is left here
+        # is reading its verdict -- and that verdict must NOT be assumed. A delete that
+        # failed leaves the album in CompletedPath, so the next Assemble finds it again:
+        # pulled, mastered, shipped, rediscovered, forever, re-shipping over itself each
+        # cycle. Measured against a real server -- an unescaped bracketed name deleted
+        # nothing at all -- and a discarded return value made it completely silent.
         #
-        # Its result must NOT be discarded. A delete that fails leaves the album in
-        # CompletedPath, so the next Assemble finds it again: pulled, mastered, shipped,
-        # rediscovered, forever, re-shipping over itself each cycle. Measured against a
-        # real server -- an unescaped bracketed name deleted nothing at all -- and the
-        # discarded return value made it completely silent.
-        $removed = $false
-        try { $removed = $Transfer.RemoveRemoteAlbum($a.RelPath) } catch { $removed = $false }
+        # An album with no verdict at all counts as NOT deleted, which is the safe reading:
+        # it costs a redundant cycle, where the opposite loses the album.
+        $wentAway = ($removed.ContainsKey([string]$a.RelPath) -and $removed[[string]$a.RelPath])
 
         Clear-PnAttempt -Config $Config -Key $a.RelPath
-        if ($removed) {
+        if ($wentAway) {
             Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message 'pulled and verified'
         }
@@ -199,6 +281,8 @@ function Invoke-PnPullPhase {
                 -Message "Pulled $($a.RelPath) but could not delete it from the source; it will be processed again until that is fixed."
         }
     }
+    }
+    finally { $Transfer.EndSourceScan() }
 
     # The source is now missing everything this batch took, which leaves the artist
     # directories above those albums empty. Sweeping them here rather than in Housekeep
@@ -387,22 +471,23 @@ function Invoke-PnShipPhase {
         if ($a.Status -ne 'pending') { continue }
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
         if (-not (Test-Path -LiteralPath $outDir)) { continue }
-        [void]$wanted.Add([PSCustomObject]@{ RelPath = $a.RelPath; LocalDir = $outDir })
+
+        # Measured once, here, and carried on the item: the pool sorts on it to start the
+        # big albums first, and the progress callback reads it back to count bytes shipped.
+        $size = [long](@(Get-ChildItem -LiteralPath $outDir -File -Recurse -ErrorAction SilentlyContinue) |
+                Measure-Object -Property Length -Sum).Sum
+        [void]$wanted.Add([PSCustomObject]@{
+            RelPath = $a.RelPath; LocalDir = $outDir; Bytes = $size })
     }
 
     $shipped = @{}
     if ($wanted.Count -gt 0) {
-        $upGB = [math]::Round(([long](@($wanted) | ForEach-Object {
-            Get-ChildItem -LiteralPath $_.LocalDir -File -Recurse -ErrorAction SilentlyContinue } |
-            Measure-Object -Property Length -Sum).Sum) / 1GB, 2)
+        $shipBytes = @{}
+        foreach ($w in @($wanted)) { $shipBytes[[string]$w.RelPath] = [long]$w.Bytes }
+        $shipTotal = [long](@($shipBytes.Values) | Measure-Object -Sum).Sum
+        $upGB      = [math]::Round($shipTotal / 1GB, 2)
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Message "starting: $($wanted.Count) album(s), about ${upGB}GB up to $($Config.MusicDownloadPath)"
-        $shipBytes = @{}
-        foreach ($w in @($wanted)) {
-            $shipBytes[[string]$w.RelPath] = [long](@(Get-ChildItem -LiteralPath $w.LocalDir -File -Recurse -ErrorAction SilentlyContinue) |
-                Measure-Object -Property Length -Sum).Sum
-        }
-        $shipTotal = [long](@($shipBytes.Values) | Measure-Object -Sum).Sum
         $sp = @{ Bytes = [long]0; Last = [datetime]::MinValue }
         $onShipped = {
             param($done, $total, $item, $ok)

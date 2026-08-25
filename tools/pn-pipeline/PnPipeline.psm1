@@ -11,4 +11,16 @@ foreach ($folder in @('Private', 'Public')) {
 # drop it to 0 and observe the lines without waiting.
 $script:PnAssembleProgressSeconds = 30
 
+# The enumeration route Assemble last reported ('inventory' or 'walk'), so it can log the
+# change rather than the state. Empty until the first tick, which is what makes that first
+# tick say which route it took.
+$script:PnLastAssembleRoute = ''
+
+# The set of unstageable album names Assemble last reported. That condition persists until
+# somebody renames them at the source, so it is logged on change rather than every poll.
+$script:PnLastUnstageable = ''
+
+# Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
+$script:PnWalkUnstageable = New-Object System.Collections.ArrayList
+
 Export-ModuleMember -Function 'Start-PnPipeline', 'Invoke-PnCommand'

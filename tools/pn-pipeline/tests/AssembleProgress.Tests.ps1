@@ -43,6 +43,8 @@ Describe 'Assemble reports what it is doing' {
 
             # A transfer that yields nothing: Assemble must STILL have announced itself.
             $t = [PSCustomObject]@{}
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan   { }
             $t | Add-Member ScriptMethod ListUnitNames  { @() }
             $t | Add-Member ScriptMethod ListUnitAlbums { param($n) @() }
 
@@ -66,6 +68,8 @@ Describe 'Assemble reports what it is doing' {
 
             $names = 1..5 | ForEach-Object { "Artist $_" }
             $t = [PSCustomObject]@{}
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan   { }
             $t | Add-Member ScriptMethod ListUnitNames { $names }.GetNewClosure()
             $t | Add-Member ScriptMethod ListUnitAlbums {
                 param($n)
@@ -85,6 +89,60 @@ Describe 'Assemble reports what it is doing' {
         }
     }
 
+    It 'names the enumeration route once, not on every tick' {
+        # Assemble runs every poll interval, and on an empty source that is forever. The
+        # loop already logs 'idle' only on TRANSITION for exactly this reason; a route line
+        # on every tick would put the noise straight back.
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $script:PnLastAssembleRoute = ''
+
+            $t = [PSCustomObject]@{}
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan   { }
+            $t | Add-Member ScriptMethod TryGetSourceInventory { [PSCustomObject]@{ Albums = @() } }
+            $t | Add-Member ScriptMethod ListUnitNames  { @() }
+            $t | Add-Member ScriptMethod ListUnitAlbums { param($n) @() }
+
+            1..3 | ForEach-Object { [void](Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)) }
+
+            $log = @(Get-Content -LiteralPath ([IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -f yyyy-MM-dd).log")))
+            @($log | Where-Object { $_ -match 'one command' }).Count | Should -Be 1
+        }
+    }
+
+    It 'says so when the source stops answering the one-command listing' {
+        # The regression that would otherwise hide: the fast path quietly stops working and
+        # every batch goes back to hundreds of round trips with nothing to show for it.
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $script:PnLastAssembleRoute = ''
+
+            $t = [PSCustomObject]@{ Ok = $true }
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan   { }
+            $t | Add-Member ScriptMethod TryGetSourceInventory {
+                if (-not $this.Ok) { return $null }
+                return [PSCustomObject]@{ Albums = @() }
+            }
+            $t | Add-Member ScriptMethod ListUnitNames  { @() }
+            $t | Add-Member ScriptMethod ListUnitAlbums { param($n) @() }
+
+            [void](Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date))
+            $t.Ok = $false
+            [void](Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date))
+            [void](Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date))
+
+            $log = @(Get-Content -LiteralPath ([IO.Path]::Combine($c.LogDir, "pipeline-$(Get-Date -f yyyy-MM-dd).log")))
+            @($log | Where-Object { $_ -match 'one command' }).Count      | Should -Be 1
+            @($log | Where-Object { $_ -match 'directory by directory' }).Count | Should -Be 1
+        }
+    }
+
     It 'stays quiet when enumeration is fast enough not to need progress' {
         InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
             param($p)
@@ -94,6 +152,8 @@ Describe 'Assemble reports what it is doing' {
             # Default 30s throttle: a handful of instant entries must not spam the log.
             $names = 1..5 | ForEach-Object { "Artist $_" }
             $t = [PSCustomObject]@{}
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan   { }
             $t | Add-Member ScriptMethod ListUnitNames { $names }.GetNewClosure()
             $t | Add-Member ScriptMethod ListUnitAlbums {
                 param($n)

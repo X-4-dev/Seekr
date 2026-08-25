@@ -42,6 +42,35 @@ left by earlier batches. Anything containing a file is left alone, and the sweep
 deletes a file. It is best-effort: a failure is logged as a `cleanup` line and never fails
 the pull. Set `CleanEmptySourceDirs = $false` to leave the source completely untouched.
 
+**One SSH session per loop, not per call.** Opening a session is expensive at both ends — a
+`winscp.com` process here, a fresh `sshd` child and an auth line on the server — so nothing
+opens one in a loop. A 180-album batch went from ~660 sessions to ~18. Three mechanisms:
+
+- **The scan pin.** Every seam method called in a loop uses the session pinned by
+  `BeginSourceScan`/`EndSourceScan` when there is one and opens its own when there is not, so
+  a one-off call is unchanged. Assemble's enumeration, Pull's per-album delete and the sweep
+  above each bracket themselves. **Do not nest the brackets** — the inner `EndSourceScan`
+  would close the session the outer scope is still using.
+- **One command instead of the walk.** Assemble asks the source for its whole inventory in a
+  single command — `find` tags the audio and `awk` sums per directory, so one line comes back
+  per *album*, not per file. It falls back to the walk when the server has no shell, and logs
+  which route it took; a silent fall back is worth minutes a batch. Because the inventory is
+  the whole picture rather than a prefix of it, batches are selected **oldest first** again.
+- **Album names Windows cannot represent are skipped, not fatal.** `:`, `?` and `|` are
+  ordinary on Linux and impossible in a Windows path, so there is nowhere to stage such an
+  album; selection drops them and Assemble names them once. Remote keys join with
+  `Join-PnRelPath` — `[IO.Path]` applies Windows rules and throws on them.
+- **One command deletes the batch.** Pull removes the albums it took with one `rm -rf` per
+  40 rather than two round trips each — 76.6s to 2.2s for 82 albums, measured. Because that
+  is `rm -rf` built from manifest paths, every key goes through `Test-PnSafeRelPath` first
+  and one bad key sends the whole batch down the per-album path; an empty key is rejected
+  outright, since it would name the source root. Verdicts come back by index, and anything
+  unreported counts as *not deleted*.
+- **Workers hold their session.** Pull and Ship run `TransferWorkers` long-lived workers over
+  a shared queue, one session each for the whole batch, taking the largest albums first so
+  the tail is not one big album transferring alone. A worker rebuilds its session after a
+  failure and steps aside if it cannot, leaving its items for a worker that still has one.
+
 It stays cheap by not walking the tree. The units the batch just consumed get a full
 descent (they are empty), and every other top-level entry is followed only while it
 contains no files — a live artist stops it on the second listing. The one thing it misses:

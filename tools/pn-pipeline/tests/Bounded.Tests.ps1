@@ -95,7 +95,9 @@ Describe 'Get-PnBoundedBatchUnit' {
                 LastWriteTime = (Get-Date).AddDays(-1)
             })
         }
-        $script:spy = [PSCustomObject]@{ Data = $data; Asked = $script:asked }
+        $script:spy = [PSCustomObject]@{ Data = $data; Asked = $script:asked; Began = 0; Ended = 0 }
+        $script:spy | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { $this.Began++ }
+        $script:spy | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { $this.Ended++ }
         $script:spy | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
             return @($this.Data.Keys)
         }
@@ -133,6 +135,29 @@ Describe 'Get-PnBoundedBatchUnit' {
             param($c, $t); Get-PnBoundedBatchUnit -Config $c -Transfer $t
         }
         @($r).Count | Should -Be 2      # 2GB fits, 3GB does not
+    }
+
+    It 'opens one scan session for the whole enumeration' {
+        # ListUnitAlbums used to open and dispose a session per call, and this loop calls
+        # it once per top-level entry scanned. On the deployment link a directory round
+        # trip is ~0.83s and an SSH handshake is several of those, so a batch that touched
+        # 120 artists paid 120 handshakes before a single byte moved. Same reasoning, and
+        # the same Begin/EndSourceScan pin, as the empty-directory sweep in Prune.ps1.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:spy } {
+            param($c, $t); Get-PnBoundedBatchUnit -Config $c -Transfer $t
+        } | Out-Null
+        $script:spy.Began | Should -Be 1
+        $script:spy.Ended | Should -Be 1
+    }
+
+    It 'closes the scan session even when a listing throws' {
+        $script:spy | Add-Member -MemberType ScriptMethod -Name ListUnitAlbums -Value {
+            param([string]$Name); throw 'listing failed'
+        } -Force
+        { InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:spy } {
+            param($c, $t); Get-PnBoundedBatchUnit -Config $c -Transfer $t
+        } } | Should -Throw
+        $script:spy.Ended | Should -Be 1
     }
 
     It 'skips a unit quarantined by record and keeps going, rather than stopping' {

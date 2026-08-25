@@ -172,6 +172,28 @@ Describe 'Remove-PnEmptySourceDirectory' {
         $t.Removed | Should -Be @('Artist\Shell\CD1', 'Artist\Shell')
     }
 
+    It 'sweeps past a name that is legal on the server and illegal on Windows' {
+        # These are REMOTE keys, not local paths, and the source is Linux: 'AC|DC' and
+        # 'Album: Live?' are ordinary there. Joining them with [IO.Path]::Combine threw
+        # "Illegal characters in path", the phase's best-effort catch swallowed it, and the
+        # ENTIRE sweep was silently lost -- so /completed refilled with empty artist
+        # directories, which is the exact fault the sweep was added to fix. Reproduced
+        # against a real server.
+        $t = New-FakeSourceTransfer -Tree @{
+            '' = @('AC|DC/', 'Artist 1/')
+            'AC|DC'          = @('Album: Live?/')
+            'AC|DC\Album: Live?' = @()
+            'Artist 1'       = @()
+        }
+        $r = InModuleScope PnPipeline -Parameters @{ tt = $t } {
+            param($tt); Remove-PnEmptySourceDirectory -Transfer $tt -DeepRoots @('AC|DC')
+        }
+        $r.Removed | Should -Be 3
+        $t.Removed | Should -Contain 'AC|DC\Album: Live?'
+        $t.Removed | Should -Contain 'AC|DC'
+        $t.Removed | Should -Contain 'Artist 1'
+    }
+
     It 'opens one scan session for the whole sweep' {
         # Not a detail: the WinSCP transfer's OpenSession builds a NEW SSH session every
         # call and disposes it, so a per-directory primitive would pay a full handshake per

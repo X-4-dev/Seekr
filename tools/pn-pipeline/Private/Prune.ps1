@@ -57,7 +57,7 @@ function Remove-PnEmptyShellTree {
     if (@($children | Where-Object { -not $_.IsDirectory }).Count -gt 0) { return $false }
 
     foreach ($c in @($children)) {
-        $child = [System.IO.Path]::Combine($RelPath, $c.Name)
+        $child = Join-PnRelPath -Parent $RelPath -Child $c.Name
         if (-not (Remove-PnEmptyShellTree -Transfer $Transfer -RelPath $child -Tally $Tally)) {
             # A child survived, so this directory cannot go and nothing below it is worth
             # following: the file that stopped the child stops the whole entry.
@@ -91,7 +91,7 @@ function Remove-PnEmptySourceTree {
     $removedAny = $false
 
     foreach ($c in @($children | Where-Object { $_.IsDirectory })) {
-        $child = [System.IO.Path]::Combine($RelPath, $c.Name)
+        $child = Join-PnRelPath -Parent $RelPath -Child $c.Name
         if (Remove-PnEmptySourceTree -Transfer $Transfer -RelPath $child -Tally $Tally) {
             $removedAny = $true
         }

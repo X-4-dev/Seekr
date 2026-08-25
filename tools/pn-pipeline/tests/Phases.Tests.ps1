@@ -287,7 +287,11 @@ Describe 'Pull when the remote delete fails' {
             param($c)
             Mock Invoke-RestMethod { }
 
+            # Pull pins a scan session for its delete loop, so a stand-in transfer has to
+            # answer the same four-method contract the sweep already relies on.
             $t = [PSCustomObject]@{}
+            $t | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { }
+            $t | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { }
             $t | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
                 param([object[]]$Items)
                 $out = @()
@@ -319,6 +323,211 @@ Describe 'Pull when the remote delete fails' {
 
         $alerts = Join-Path $script:cfg2.StateDir 'pending-alerts.txt'
         Test-Path -LiteralPath $alerts | Should -BeTrue
+    }
+}
+
+Describe 'Pull pins one session for the deletes it makes' {
+    BeforeEach {
+        $script:root3 = Join-Path $TestDrive 'delpin'
+        if (Test-Path $script:root3) { Remove-Item $script:root3 -Recurse -Force }
+        $script:cfg3 = @{
+            Root                 = $script:root3
+            BatchesDir           = (Join-Path $script:root3 'batches')
+            FailedDir            = (Join-Path $script:root3 'failed')
+            StateDir             = (Join-Path $script:root3 'state')
+            LogDir               = (Join-Path $script:root3 'logs')
+            PnInputDir           = (Join-Path $script:root3 '2process')
+            PnOutputDir          = (Join-Path $script:root3 'processed')
+            MaxTransientAttempts = 3
+            NtfyUrl              = 'https://ntfy.sh/x'
+            CleanEmptySourceDirs = $false     # the sweep pins its own session; not under test
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+            New-Item -ItemType Directory -Path $script:cfg3[$k] -Force | Out-Null
+        }
+
+        # A transfer that counts the pin rather than the bytes.
+        $script:delSpy = [PSCustomObject]@{
+            Began = 0; Ended = 0; Deleted = (New-Object System.Collections.ArrayList)
+        }
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { $this.Began++ }
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { $this.Ended++ }
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
+            param([object[]]$Items, [scriptblock]$OnItemDone)
+            $out = @()
+            foreach ($i in @($Items)) {
+                New-Item -ItemType Directory -Path $i.LocalDir -Force | Out-Null
+                Set-Content -LiteralPath ([IO.Path]::Combine($i.LocalDir, '01.flac')) -Value 'a' -NoNewline
+                $out += [PSCustomObject]@{ RelPath = $i.RelPath; Success = $true }
+            }
+            return $out
+        }
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+            param([string]$RelPath)
+            [void]$this.Deleted.Add($RelPath)
+            return $true
+        }
+
+        $script:delUnits = @([PSCustomObject]@{
+            Name = 'Artist'; TrackCount = 3; Bytes = [long]3; OldestWrite = (Get-Date)
+            Albums = @(
+                [PSCustomObject]@{ RelPath = 'Artist\One';   TrackCount = 1; Bytes = [long]1 },
+                [PSCustomObject]@{ RelPath = 'Artist\Two';   TrackCount = 1; Bytes = [long]1 },
+                [PSCustomObject]@{ RelPath = 'Artist\Three'; TrackCount = 1; Bytes = [long]1 }
+            )
+        })
+    }
+
+    It 'opens one scan session for the whole delete loop, not one per album' {
+        # RemoveRemoteAlbum opened its own session, and Pull calls it once per album,
+        # sequentially, on this thread -- after the bytes have already landed. A 180-album
+        # batch therefore paid 180 full SSH handshakes with nothing on the progress bar.
+        # A directory round trip is ~0.83s on the deployment link and a handshake is
+        # several of those, so this is minutes per batch for no work at all.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $script:delSpy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B1' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        } | Out-Null
+
+        @($script:delSpy.Deleted).Count | Should -Be 3
+        $script:delSpy.Began | Should -Be 1
+        $script:delSpy.Ended | Should -Be 1
+    }
+
+    It 'deletes the whole batch in one call, not one call per album' {
+        # The measured cost this replaces: 0.93s per album against a real server, 76.6s for
+        # an 82-album batch, against 20.2s of actual transfer.
+        $script:delSpy | Add-Member -MemberType NoteProperty -Name BatchCalls -Value 0 -Force
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+            param([string[]]$RelPaths)
+            $this.BatchCalls++
+            $o = @{}
+            foreach ($r in @($RelPaths)) { [void]$this.Deleted.Add($r); $o[$r] = $true }
+            return $o
+        } -Force
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $script:delSpy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B3' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        } | Out-Null
+
+        $script:delSpy.BatchCalls      | Should -Be 1
+        @($script:delSpy.Deleted).Count | Should -Be 3
+        $script:delSpy.Began           | Should -Be 1
+    }
+
+    It 'falls back to deleting one at a time when the batch call fails' {
+        # A batch delete that blew up must never be read as "nothing was deleted", because
+        # the albums it did remove would then be re-pulled for ever.
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+            param([string[]]$RelPaths); throw 'exec channel died'
+        } -Force
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $script:delSpy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B4' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        } | Out-Null
+
+        # RemoveRemoteAlbum, one per album, picked up the work.
+        @($script:delSpy.Deleted).Count | Should -Be 3
+        $log = @(Get-ChildItem -LiteralPath $script:cfg3.LogDir -Filter '*.log' |
+                 ForEach-Object { Get-Content -LiteralPath $_.FullName })
+        ($log -join "`n") | Should -Match 'falling back to one at a time'
+    }
+
+    It 'treats an album the delete never reported on as NOT deleted' {
+        # The safe reading. A missing verdict costs one redundant cycle; assuming success
+        # loses the album from the source silently.
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+            param([string[]]$RelPaths)
+            $o = @{}
+            $o[@($RelPaths)[0]] = $true       # says nothing about the other two
+            return $o
+        } -Force
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $script:delSpy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B5' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        } | Out-Null
+
+        $log = @(Get-ChildItem -LiteralPath $script:cfg3.LogDir -Filter '*.log' |
+                 ForEach-Object { Get-Content -LiteralPath $_.FullName })
+        @($log | Where-Object { $_ -match 'could NOT be deleted' }).Count | Should -Be 2
+    }
+
+    It 'deletes what pulled before any later failure can end the phase' {
+        # Ordering that matters: the bookkeeping loop returns early on a pull failure, and
+        # anything not yet deleted when it does is stranded for ever -- the next attempt
+        # finds it already in PnInputDir, reconciles it, and never considers it for deletion
+        # again. Deleting first means one album's failure cannot strand the others.
+        $spy = [PSCustomObject]@{ Began = 0; Ended = 0; Deleted = (New-Object System.Collections.ArrayList) }
+        $spy | Add-Member ScriptMethod BeginSourceScan { $this.Began++ }
+        $spy | Add-Member ScriptMethod EndSourceScan   { $this.Ended++ }
+        $spy | Add-Member ScriptMethod PullAlbums {
+            param([object[]]$Items, [scriptblock]$OnItemDone)
+            $out = @()
+            foreach ($i in @($Items)) {
+                # The FIRST album fails, and that is the whole point: the bookkeeping loop
+                # reaches it before it would ever have reached the other two, and returns.
+                # Anything deleted only inside that loop is therefore never deleted at all.
+                $good = ($i.RelPath -ne 'Artist\One')
+                if ($good) {
+                    New-Item -ItemType Directory -Path $i.LocalDir -Force | Out-Null
+                    Set-Content -LiteralPath ([IO.Path]::Combine($i.LocalDir, '01.flac')) -Value 'a' -NoNewline
+                }
+                $out += [PSCustomObject]@{ RelPath = $i.RelPath; Success = $good }
+            }
+            return $out
+        }
+        $spy | Add-Member ScriptMethod RemoveRemoteAlbums {
+            param([string[]]$RelPaths)
+            $o = @{}
+            foreach ($r in @($RelPaths)) { [void]$this.Deleted.Add($r); $o[$r] = $true }
+            return $o
+        }
+        $spy | Add-Member ScriptMethod RemoveRemoteAlbum { param($r) [void]$this.Deleted.Add($r); return $true }
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $spy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B6' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        }
+
+        $r.Success | Should -BeFalse -Because 'one album could not be pulled'
+        (@($spy.Deleted) | Sort-Object) | Should -Be @('Artist\Three', 'Artist\Two') `
+            -Because 'both successful albums were deleted even though the phase ended on the first one'
+        $spy.Ended | Should -Be 1
+    }
+
+    It 'closes the scan session even when a delete throws' {
+        $script:delSpy | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+            param([string]$RelPath); throw 'session died'
+        } -Force
+
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg3; t = $script:delSpy; u = $script:delUnits } {
+            param($c, $t, $u)
+            Mock Invoke-RestMethod { }
+            $m = New-PnManifest -BatchId 'B2' -Units $u -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Invoke-PnPullPhase -Config $c -Transfer $t -Manifest $m
+        } | Out-Null
+
+        # The throw is already caught per album -- what must not leak is the session.
+        $script:delSpy.Ended | Should -Be 1
     }
 }
 

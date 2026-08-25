@@ -69,6 +69,240 @@ function Get-PnUnitName {
     return $parts[0]
 }
 
+function Get-PnSourceInventoryCommand {
+    <#
+        Builds the one command that describes the whole source.
+
+        find tags each file A (audio) or F (anything else) and prints size, mtime and its
+        DIRECTORY; awk sums per directory and prints one line per album:
+
+            tracks|bytes|mtime|/absolute/album/directory
+
+        The summing is on the SERVER on purpose. Asking for one line per file and totalling
+        them here meant carrying every filename across the wire: measured at 3,000 albums /
+        30,000 files, the server did the work in 2.5s and WinSCP then spent 77s posting
+        2.05MB back, because ExecuteCommand moves output at roughly 27 KB/s. Aggregated, the
+        same answer is 0.19MB and 1.4s.
+
+        The directory is the LAST field and awk strips exactly three fields off the front to
+        recover it, so a name containing the separator -- 'AC|DC' is a real one -- cannot
+        shift the columns. find, not awk, decides what counts as audio, using this module's
+        own extension list, so the two cannot drift apart.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root)
+
+    $root   = $Root.TrimEnd('/')
+    $quoted = "'" + ($root -replace "'", "'\''") + "'"
+
+    # -iname so an upper-case .FLAC counts, exactly as the walk's ToLower() comparison does.
+    $names = @(Get-PnAudioExtension | ForEach-Object { "-iname '*$_'" }) -join ' -o '
+
+    # Single-quoted in PowerShell so $1..$3, $0 and the braces reach awk untouched.
+    $awk = 'awk -F''|'' ''{ d = $0; sub(/^[^|]*\|[^|]*\|[^|]*\|/, "", d); b[d] += $2; ' +
+           'if ($3 > m[d]) m[d] = $3; if ($1 == "A") t[d]++ } ' +
+           'END { for (d in b) if (t[d] > 0) print t[d] "|" b[d] "|" m[d] "|" d }'''
+
+    # Sentinels, NOT exit codes. Two measurements forced this:
+    #
+    #   * a pipeline exits with the status of its LAST command, so awk masks a find that
+    #     failed because the source was not mounted -- and WinSCP reported ExitCode 0 even
+    #     for an explicit `exit 9`. An empty inventory then reads downstream as "the source
+    #     is empty", and Assemble sits IDLE against an unreachable source instead of
+    #     falling back to the walk and reporting the fault.
+    #
+    #   * `exit` must never appear here at all: it closes the shell channel, and the NEXT
+    #     ExecuteCommand on that session throws "Session has unexpectedly closed" -- which
+    #     on the pinned scan session would take Pull's delete loop down with it.
+    #
+    # PN_OK is written last, so a reply that arrives truncated is detectable rather than
+    # looking like a smaller but perfectly healthy source.
+    $find = ("find $quoted -mindepth 1 -type f " +
+             "\( $names \) -printf 'A|%s|%T@|%h\n' -o " +
+             "-type f -printf 'F|%s|%T@|%h\n'")
+
+    return "if [ -d $quoted ]; then $find | $awk; echo PN_OK; else echo PN_NO_ROOT; fi"
+}
+
+function ConvertFrom-PnFindAggregate {
+    <#
+        Parses what Get-PnSourceInventoryCommand returns -- one line per album directory,
+        `tracks|bytes|mtime|dir` -- into the album records the walk produces.
+
+        Tolerant by design: a line that does not parse costs that album, not the batch. The
+        directory is taken as everything after the third separator, so a name containing a
+        '|' survives; the first three fields are numeric and cannot contain one.
+
+        The separator is a '|' and NOT a tab. A tab does not survive WinSCP's
+        ExecuteCommand -- it arrives as a space, every line fails to parse, and the result
+        is a healthy-looking inventory of ZERO albums, which reads downstream as "the source
+        is empty" rather than as an error. Found against a real server; unit tests cannot
+        see it because they feed this function text directly.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Output,
+        [Parameter(Mandatory)][string]$Root
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Output)) { return @() }
+
+    $root = $Root.TrimEnd('/')
+    $out  = New-Object System.Collections.ArrayList
+
+    foreach ($line in ($Output -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        $parts = $line.Split('|', 4)
+        if ($parts.Count -lt 4) { continue }
+
+        $tracks = 0; $bytes = [long]0; $epoch = [double]0
+        if (-not [int]::TryParse($parts[0], [ref]$tracks))  { continue }
+        if (-not [long]::TryParse($parts[1], [ref]$bytes))  { continue }
+        if (-not [double]::TryParse($parts[2], [Globalization.NumberStyles]::Float,
+                                    [Globalization.CultureInfo]::InvariantCulture, [ref]$epoch)) { continue }
+        if ($tracks -le 0) { continue }
+
+        $dir = $parts[3]
+        if (-not $dir.StartsWith("$root/")) { continue }   # also excludes the root itself
+
+        [void]$out.Add([PSCustomObject]@{
+            RelPath       = ($dir.Substring($root.Length).Trim('/') -replace '/', '\')
+            TrackCount    = $tracks
+            Bytes         = $bytes
+            LastWriteTime = [DateTimeOffset]::FromUnixTimeSeconds([long]$epoch).LocalDateTime
+        })
+    }
+
+    return @($out | Sort-Object LastWriteTime)
+}
+
+function Test-PnSafeRelPath {
+    <#
+        Is this album key safe to compose into a remote shell command?
+
+        The one caller is the batch delete, which builds `rm -rf` arguments out of manifest
+        paths. Quoting alone is not enough: a correctly quoted '../../etc' is still
+        '../../etc'. This decides whether the key can name anything other than a directory
+        beneath the source root.
+
+        Rejected:
+          * empty or whitespace -- it would name the SOURCE ROOT ITSELF, and rm -rf on that
+            is the worst thing this codebase could do;
+          * any '..' SEGMENT, which climbs out of the root;
+          * anything absolute, which ignores the root;
+          * anything with no real segments at all.
+
+        Deliberately NOT rejected: dots inside a name. '..' is a path segment, not a
+        substring -- 'Vol..2', 'Mr. Bungle' and '...And Justice For All' are real album and
+        artist names, and a substring check would refuse to ever delete them.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$RelPath)
+
+    if ([string]::IsNullOrWhiteSpace($RelPath)) { return $false }
+    if ($RelPath.StartsWith('/') -or $RelPath.StartsWith('\')) { return $false }
+
+    $segments = @($RelPath -split '[\\/]' | Where-Object { $_ -ne '' })
+    if ($segments.Count -eq 0) { return $false }
+    foreach ($s in $segments) {
+        if ($s.Trim() -eq '..') { return $false }
+    }
+    return $true
+}
+
+function Join-PnRelPath {
+    <#
+        Joins two components of a REMOTE album key.
+
+        Deliberately NOT [IO.Path]::Combine. These keys describe directories on a Linux
+        server, where ':', '?' and '|' are ordinary characters -- and Combine applies
+        WINDOWS rules and throws "Illegal characters in path" for every one of them. In the
+        empty-directory sweep that exception was caught by a best-effort handler and the
+        ENTIRE sweep was silently lost, so the source refilled with the empty artist
+        directories the sweep exists to remove. Reproduced against a real server.
+
+        The separator is '\' because that is the convention every RelPath in this module
+        uses; ToRemote converts it back on the way out.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Parent,
+        [Parameter(Mandatory)][string]$Child
+    )
+
+    if ([string]::IsNullOrEmpty($Parent)) { return $Child }
+    return ($Parent.TrimEnd('\', '/') + '\' + $Child)
+}
+
+function Test-PnStageableRelPath {
+    <#
+        Can this album key become a real directory under PnInputDir?
+
+        The source is Linux and the staging directory is Windows, and Linux allows
+        characters Windows cannot represent at all: ':' and '?' are ordinary in album
+        titles and '|' turns up in artist names. There is no local path for such an album,
+        so it can never be pulled, mastered or shipped.
+
+        Found by running a real batch. With the walk's [IO.Path] bug fixed the enumeration
+        correctly returned 'AC|DC\Back in Black', and Pull then died on Path.Combine with
+        "Illegal characters in path" -- taking the WHOLE BATCH down rather than the one
+        album. Selection drops these instead, and Assemble names them once.
+
+        Also rejected: a segment Windows would silently REWRITE. A trailing dot or space is
+        stripped on creation, so the directory would not be the one we asked for and Ship
+        would push the wrong path back. And the reserved device names, which cannot be
+        directories at all.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$RelPath)
+
+    if ([string]::IsNullOrWhiteSpace($RelPath)) { return $false }
+
+    $reserved = @('CON','PRN','AUX','NUL',
+                  'COM1','COM2','COM3','COM4','COM5','COM6','COM7','COM8','COM9',
+                  'LPT1','LPT2','LPT3','LPT4','LPT5','LPT6','LPT7','LPT8','LPT9')
+
+    foreach ($seg in @($RelPath -split '[\\/]' | Where-Object { $_ -ne '' })) {
+        # < > : " | ? * and the control characters. '/' and '\' are separators and have
+        # already been split on, so they are structural rather than part of a name.
+        if ($seg -match '[<>:"|?*]') { return $false }
+        if ($seg -match '[\x00-\x1f]') { return $false }
+        if ($seg.EndsWith(' ') -or $seg.EndsWith('.')) { return $false }
+
+        # 'CON' is reserved; 'Console' is not. The device name is the part before the
+        # first dot, so 'aux.flac' is reserved too.
+        $stem = ($seg -split '\.')[0]
+        if ($reserved -contains $stem.ToUpperInvariant()) { return $false }
+    }
+    return $true
+}
+
+function Split-PnBatch {
+    <#
+        Splits a list into chunks of at most $Size, so a command line built from it stays a
+        sane length.
+
+        `return ,$out` and NOT `return @($out)`. PowerShell enumerates a collection on
+        output: a one-chunk result is a list holding a single array, and returning it the
+        obvious way hands the caller that array's ITEMS instead of one chunk. Measured
+        consequence -- a 30-album batch became 30 separate shell commands and the
+        optimisation silently did nothing at all. The leading comma wraps it so exactly one
+        level is unrolled on the way out.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][ValidateRange(1, 10000)][int]$Size
+    )
+    $out = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $Items.Count; $i += $Size) {
+        $end = [Math]::Min($i + $Size, $Items.Count) - 1
+        [void]$out.Add(@($Items[$i..$end]))
+    }
+    return ,$out
+}
+
 function Group-PnPackingUnit {
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Albums)

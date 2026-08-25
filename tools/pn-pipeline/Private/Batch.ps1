@@ -39,6 +39,95 @@ function Select-PnBatchUnit {
     return @($chosen)
 }
 
+function Get-PnBatchSelection {
+    <#
+        Picks the units for the next batch, by whichever route the source supports, and
+        says which one it took.
+
+        The fast path asks the transfer for a whole-source inventory -- one shell command
+        over the existing connection, sizes and times for everything under CompletedPath.
+        It replaces the entire walk, and because it returns the whole picture rather than
+        a prefix of it, selection goes back to OLDEST FIRST: the property the bounded walk
+        had to trade away to bound its cost.
+
+        The slow path is that bounded walk, unchanged. It is not dead code -- an SFTP-only
+        chroot has no shell to run find in, and a non-GNU find has no -printf -- so the
+        fast path must be able to say "not available" and the caller must be told which
+        route ran. A silent fall back to hundreds of round trips per batch is precisely the
+        regression that would otherwise hide until someone went looking.
+
+        Source is 'inventory' or 'walk'.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Transfer,
+        [scriptblock]$OnProgress
+    )
+
+    # PSObject.Methods rather than a required method: the Local seam does not implement
+    # this, and neither does any test fake written before it existed.
+    $inv = $null
+    if ($Transfer.PSObject.Methods['TryGetSourceInventory']) {
+        try { $inv = $Transfer.TryGetSourceInventory() }
+        catch { $inv = $null }
+    }
+
+    if ($null -ne $inv) {
+        $albums = @($inv.Albums)
+
+        # Albums Windows cannot represent are dropped before anything else looks at them.
+        # Left in, Path.Combine throws in Pull and the whole batch dies over one name.
+        $unstageable = @($albums | Where-Object { -not (Test-PnStageableRelPath -RelPath $_.RelPath) } |
+                         ForEach-Object { [string]$_.RelPath })
+        if ($unstageable.Count -gt 0) {
+            $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
+        }
+
+        # Filter BEFORE grouping: a quarantined album must not carry its unit into the
+        # batch, and a unit left with no albums must not appear at all.
+        #
+        # Gated on there being any attempt records at all. The per-album check is an MD5
+        # and a Test-Path, and this path applies it to the WHOLE source rather than to the
+        # few units a walk would have scanned -- thousands of hashes per poll to answer
+        # "no" every time. One directory listing answers for all of them.
+        if (Test-PnAnyAttemptRecorded -Config $Config) {
+            $albums = @($albums | Where-Object {
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+            })
+        }
+
+        # Group-PnPackingUnit already returns units sorted by OldestWrite.
+        $units = @(Group-PnPackingUnit -Albums $albums)
+
+        # Say what was read. One command is fast on a small source and distinctly not on a
+        # large one -- 79.7s measured before the summing moved server-side -- and Assemble
+        # being silent for that long is the exact fault its progress reporting was added to
+        # fix. The caller throttles, so a quick inventory stays quiet.
+        if ($OnProgress) {
+            $tracks = [int](@($albums) | Measure-Object -Property TrackCount -Sum).Sum
+            $bytes  = [long](@($albums) | Measure-Object -Property Bytes -Sum).Sum
+            try { & $OnProgress @($albums).Count @($units).Count $tracks $bytes }
+            catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
+        }
+
+        return [PSCustomObject]@{
+            Source      = 'inventory'
+            Unstageable = @($unstageable)
+            Units       = @(Select-PnBatchUnit -Units $units `
+                               -TargetTracks ([int]$Config.BatchTargetTracks) `
+                               -MaxBytes ([long]$Config.BatchMaxGB * 1GB))
+        }
+    }
+
+    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -OnProgress $OnProgress
+    return [PSCustomObject]@{
+        Source      = 'walk'
+        Unstageable = @($script:PnWalkUnstageable)
+        Units       = @($walk)
+    }
+}
+
 function Get-PnBoundedBatchUnit {
     <#
         Builds a batch by enumerating top-level entries one at a time and stopping as
@@ -78,17 +167,43 @@ function Get-PnBoundedBatchUnit {
     $bytes  = [long]0
 
     $scanned = 0
+
+    # Asked once, not once per album. See Test-PnAnyAttemptRecorded.
+    $anyAttempts = Test-PnAnyAttemptRecorded -Config $Config
+
+    # Collected as the walk descends, so Get-PnBatchSelection can report them the same way
+    # the inventory path does. Reset per call: this is a report of THIS enumeration.
+    $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
+
+    # One session for the whole enumeration. The WinSCP seam's OpenSession builds a NEW
+    # SSH session per call and disposes it, so without this the loop below pays a full
+    # handshake -- process spawn, connect, key exchange, authentication -- for every
+    # top-level entry it scans, on top of the round trip it is actually here for. Same
+    # pin the empty-directory sweep uses; the Local seam's pair are no-ops.
+    $Transfer.BeginSourceScan()
+    try {
     foreach ($name in @($Transfer.ListUnitNames())) {
         $scanned++
         if ($OnProgress) { & $OnProgress $scanned $chosen.Count $tracks $bytes }
         $albums = @($Transfer.ListUnitAlbums($name))
 
+        # Same rule as the inventory path: an album Windows cannot represent must never
+        # reach a manifest, or Pull dies on Path.Combine and takes the batch with it.
+        foreach ($bad in @($albums | Where-Object { -not (Test-PnStageableRelPath -RelPath $_.RelPath) })) {
+            [void]$script:PnWalkUnstageable.Add([string]$bad.RelPath)
+        }
+        $albums = @($albums | Where-Object { Test-PnStageableRelPath -RelPath $_.RelPath })
+        if ($albums.Count -eq 0) { continue }
+
         # The attempt filter has to run HERE, not over a finished listing: a unit
         # quarantined by record would otherwise sit at the head of the enumeration and
-        # consume batch slots on every cycle.
-        $albums = @($albums | Where-Object {
-            -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
-        })
+        # consume batch slots on every cycle. Skipped wholesale when nothing has ever
+        # failed, which is one listing instead of a hash and a stat per album.
+        if ($anyAttempts) {
+            $albums = @($albums | Where-Object {
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+            })
+        }
         if ($albums.Count -eq 0) { continue }
 
         # Reuse the real aggregation so OldestWrite and the sums cannot drift from
@@ -109,6 +224,8 @@ function Get-PnBoundedBatchUnit {
         $tracks += [int]$unit.TrackCount
         $bytes  += [long]$unit.Bytes
     }
+    }
+    finally { $Transfer.EndSourceScan() }
 
     return @($chosen)
 }

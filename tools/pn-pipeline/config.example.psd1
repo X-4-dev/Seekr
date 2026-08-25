@@ -54,7 +54,11 @@
     BatchTargetTracks    = 500
     BatchMaxGB           = 60
     MaxTransientAttempts = 5
-    TransferWorkers      = 8      # parallel SFTP sessions for Pull and Ship
+    # Parallel SFTP sessions for Pull and Ship. This is the TOTAL session count for a
+    # phase, not a session per album: each worker opens one and keeps it for the whole
+    # batch. Raising it costs the Download Server that many concurrent connections and
+    # nothing more. Measure-PnTransfer.ps1 says whether the link has room for more.
+    TransferWorkers      = 8
     NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
     # How long `pn-control.ps1 stop -Wait` blocks watching for the watcher to exit.
