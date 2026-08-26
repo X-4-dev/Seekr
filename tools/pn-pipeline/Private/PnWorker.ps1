@@ -30,8 +30,27 @@
     $lastSignature = ''
     $stableSince   = $null
 
+    $polls = 0
     while ($true) {
-        if ($OnPoll) { try { & $OnPoll } catch { } }
+        if ($OnPoll) {
+            # The FIRST call is unguarded, every later one is not, and the asymmetry is the
+            # point.
+            #
+            # Swallowing every failure is what hid the defect this callback was added for:
+            # the heartbeat scriptblock was a closure that could not see the module's own
+            # private Write-PnHeartbeat, so it threw CommandNotFoundException on every poll,
+            # the catch ate it, and the process phase simply never beat -- which would have
+            # had the watchdog kill a healthy watcher half an hour into every batch.
+            #
+            # A structural fault like that fails on the first call and every call after it.
+            # A transient one -- a state file mid-replace, a directory briefly locked -- does
+            # not, and Write-PnHeartbeat swallows those internally anyway. So letting the
+            # first call speak turns a silent catastrophe into a loud startup failure, and
+            # guarding the rest keeps reporting from ever sinking a batch that is working.
+            $polls++
+            if ($polls -eq 1) { & $OnPoll }
+            else { try { & $OnPoll } catch { } }
+        }
 
         $files = @(& $ListFiles)
         $now   = & $GetNow
@@ -213,19 +232,21 @@ function Invoke-PnAddFolder {
     }
     Start-Sleep -Milliseconds 600
 
-    # ClickOk returns a verdict now, and it is READ. Both it and SelectFolder above go
-    # through SendMessageTimeout: a dialog that has stopped answering reports failure in
-    # seconds instead of parking this thread inside a Win32 call for ever. That hang was
-    # the one unbounded wait in this file -- see the note on SendMessageTimeout in PnUi.ps1
-    # -- and it survived the operator clicking by hand and PN mastering the entire batch,
-    # because nothing here was polling anything.
+    # ClickOk goes through SendMessageTimeout, so a dialog that has stopped answering
+    # reports failure in seconds instead of parking this thread inside a Win32 call for
+    # ever -- see the note on SendMessageTimeout in PnUi.ps1.
     #
-    # A throw, like every other handover failure: it is caught in ProcessBatch and reported
-    # as Started=false, which holds the batch at 'staged' rather than sending Collect
-    # looking for outputs that were never enqueued.
+    # It is deliberately NOT fatal on its own. A false here means "OK was not acknowledged
+    # within 5s", which is not the same as "OK did not happen": a busy Platinum Notes can
+    # act on the message and ack late. Throwing on that would turn a slow acknowledgement
+    # into a failed handover and hold the whole batch at 'staged' -- a new failure mode
+    # invented by the fix, on a path that cannot be tested without PN.
+    #
+    # The evidence that settles it is already below and always was: did the dialog CLOSE?
+    # That check is bounded by DialogTimeoutSeconds and throws with a better message. A
+    # genuinely dead dialog fails there; a slow one passes, correctly.
     if (-not [PnUi]::ClickOk($dlg)) {
-        [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
-        throw 'The Browse For Folder dialog stopped responding when OK was pressed.'
+        Write-Verbose 'ClickOk was not acknowledged within its timeout; falling through to the dialog-closed check.'
     }
 
     # Confirm the dialog actually closed; if it did not, the selection was rejected
@@ -371,13 +392,26 @@ function New-PnRealWorker {
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
         }
 
+        # A PLAIN scriptblock for -OnPoll, NOT .GetNewClosure(), and this is not a style
+        # choice -- see the same warning in Phases.ps1. A closure is rebound to a fresh
+        # dynamic module where the module's own PRIVATE functions are invisible, and
+        # Write-PnHeartbeat is private. Wait-PnOutput calls the poll callback inside
+        # `try { & $OnPoll } catch { }` so the CommandNotFoundException vanishes silently:
+        # the process phase would simply never beat, the heartbeat would go stale after
+        # HeartbeatStaleMinutes, and the watchdog would kill a perfectly healthy watcher in
+        # the middle of every Platinum Notes batch. Strictly worse than the hang it exists
+        # to catch.
+        #
+        # A plain scriptblock keeps module scope, and $cfgForBeat resolves up the runtime
+        # call stack from here -- the same dynamic scoping that caused the $byRel collision
+        # is what makes this work.
         $cfgForBeat = $this.Config
         $result = Wait-PnOutput `
             -ExpectedCount       $AudioPaths.Count `
             -StallTimeoutSeconds ([int]$this.Config.StallTimeoutSeconds) `
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `
             -GetNow              { Get-Date } `
-            -OnPoll              { Write-PnHeartbeat -Config $cfgForBeat -Activity 'process' }.GetNewClosure() `
+            -OnPoll              { Write-PnHeartbeat -Config $cfgForBeat -Activity 'process' } `
             -ListFiles           {
                 Start-Sleep -Seconds 5
                 # Recursive: PN mirrors the input tree, so outputs sit under <relpath>.

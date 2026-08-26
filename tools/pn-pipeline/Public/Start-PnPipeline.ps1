@@ -188,11 +188,34 @@ function Start-PnPipeline {
             return
         }
 
-        # The mutex is abandoned when its owner dies; WaitOne throws AbandonedMutexException
-        # to tell the next taker exactly that, and the handle IS acquired. Catching it is
-        # how ownership transfers, not an error to report.
-        try { [void]$mutex.WaitOne(5000) }
-        catch [System.Threading.AbandonedMutexException] { }
+        # Wait for it to actually be gone. Stop-Process returns before the process has
+        # finished dying, and the mutex is not released until its owning thread does.
+        try {
+            $dying = Get-Process -Id $t.Pid -ErrorAction SilentlyContinue
+            if ($dying) { [void]$dying.WaitForExit(30000) }
+        }
+        catch { }
+
+        # Two ways this can go, and BOTH results matter.
+        #
+        # AbandonedMutexException means the previous owner died holding it -- the handle IS
+        # acquired, and catching it is how ownership transfers rather than an error.
+        #
+        # A plain FALSE means somebody else got there first: a manual `pn-control start`
+        # racing the watchdog tick, most likely. That must never be ignored. The original
+        # form of this code discarded the result with [void] and carried on, which would
+        # have put a second watcher on the same Platinum Notes -- the single thing this
+        # mutex exists to prevent, reached by the code that was supposed to protect it.
+        $owned = $false
+        try { $owned = $mutex.WaitOne(10000) }
+        catch [System.Threading.AbandonedMutexException] { $owned = $true }
+
+        if (-not $owned) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'watcher' `
+                -Message "killed hung watcher $($t.Pid), but another watcher claimed the mutex first; standing aside."
+            Send-PnCoalescedAlerts -Config $Config
+            return
+        }
         Send-PnCoalescedAlerts -Config $Config
     }
 

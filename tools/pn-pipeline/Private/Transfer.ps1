@@ -213,7 +213,16 @@ function New-PnLocalTransfer {
             try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) } catch { $ok = $false }
             [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
             $n++
-            if ($OnItemDone) { try { & $OnItemDone $n $total $i $ok } catch { } }
+            # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
+            # and for the same reason. This seam is what every phase test runs against, so
+            # a progress callback that is structurally broken (a closure that cannot see a
+            # module-private function, say) must fail HERE, loudly, in the tests. Swallowing
+            # it would let the tests pass over exactly the class of defect this seam exists
+            # to catch. A transient fault on a later item still must not sink a transfer.
+            if ($OnItemDone) {
+                if ($n -eq 1) { & $OnItemDone $n $total $i $ok }
+                else { try { & $OnItemDone $n $total $i $ok } catch { } }
+            }
         }
         return @($out)
     }
@@ -227,7 +236,16 @@ function New-PnLocalTransfer {
             try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) } catch { $ok = $false }
             [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
             $n++
-            if ($OnItemDone) { try { & $OnItemDone $n $total $i $ok } catch { } }
+            # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
+            # and for the same reason. This seam is what every phase test runs against, so
+            # a progress callback that is structurally broken (a closure that cannot see a
+            # module-private function, say) must fail HERE, loudly, in the tests. Swallowing
+            # it would let the tests pass over exactly the class of defect this seam exists
+            # to catch. A transient fault on a later item still must not sink a transfer.
+            if ($OnItemDone) {
+                if ($n -eq 1) { & $OnItemDone $n $total $i $ok }
+                else { try { & $OnItemDone $n $total $i $ok } catch { } }
+            }
         }
         return @($out)
     }

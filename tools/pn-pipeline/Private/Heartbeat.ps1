@@ -194,5 +194,38 @@ function Test-PnWatcherTakeover {
         return (& $no "pid $($v.Pid) is not a watcher, or is no longer running")
     }
 
+    # A SECOND, INDEPENDENT SIGNAL before killing anything, and it exists because of the
+    # costliest way this can be wrong.
+    #
+    # The heartbeat is written by code; a bug in that code -- one was found and fixed on
+    # 2026-08-26, a closure that could not see the module's own private Write-PnHeartbeat
+    # and failed silently -- makes a working watcher look dead. During `process` that
+    # working watcher is Platinum Notes mastering a batch for hours, and killing it costs
+    # all of it.
+    #
+    # Mastered output landing under PnOutputDir is produced by PN itself, not by us, so it
+    # cannot be faked by a bug in our reporting. Get-PnLivenessVerdict already trusts it
+    # for exactly this reason: it judges the process phase on output files rather than on
+    # anything the watcher writes down. If output has appeared inside the staleness window,
+    # something is very much alive -- stand aside, whatever the heartbeat says.
+    $outDir = [string]$Config['PnOutputDir']
+    if (-not [string]::IsNullOrWhiteSpace($outDir)) {
+        try {
+            $newest = @(Get-ChildItem -LiteralPath $outDir -File -Recurse -Filter '*_pn.*' `
+                                      -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+            if ($newest.Count -gt 0) {
+                $outAge = $Now - $newest[0].LastWriteTime
+                if ($outAge.TotalMinutes -lt $stale) {
+                    # One -f over one string. Written as "a" + "b" -f $x it silently binds
+                    # the format operator to "b" alone -- it binds tighter than + -- and the
+                    # placeholder in "a" reaches the operator's eyes as literal {0:n1}.
+                    return (& $no ('Platinum Notes produced output {0:n1} min ago, so the watcher is working despite a stale heartbeat' -f $outAge.TotalMinutes))
+                }
+            }
+        }
+        catch { }   # Unreadable output tells us nothing either way; fall through to the beat.
+    }
+
     return [PSCustomObject]@{ Takeover = $true; Pid = $v.Pid; Reason = $v.Reason }
 }

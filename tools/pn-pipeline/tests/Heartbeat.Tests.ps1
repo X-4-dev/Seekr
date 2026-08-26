@@ -176,6 +176,29 @@ Describe 'A hung watcher is taken over, a working one is not' {
         $r.Reason   | Should -Match 'our own'
     }
 
+    It 'stands aside when Platinum Notes is visibly still producing output' {
+        # The costliest false positive: a bug in OUR heartbeat code makes a watcher that is
+        # mastering a batch look dead, and killing it throws away hours of Platinum Notes
+        # work. Output files are produced by PN, not by us, so they cannot be faked by a
+        # reporting bug -- exactly why Get-PnLivenessVerdict judges `process` on them too.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $stale = (Get-Date).AddHours(-3).ToUniversalTime().ToString('o')
+            Write-PnFileAtomic -Path (Get-PnHeartbeatPath -Config $c) `
+                -Content ([PSCustomObject]@{ Pid = 4242; Activity = 'process'; UpdatedUtc = $stale } | ConvertTo-Json)
+
+            $alb = [System.IO.Path]::Combine($c.PnOutputDir, 'Artist\Album')
+            New-Item -ItemType Directory -Path $alb -Force | Out-Null
+            Set-Content -LiteralPath ([System.IO.Path]::Combine($alb, '01_pn.mp3')) -Value 'just mastered'
+
+            Test-PnWatcherTakeover -Config $c -Now (Get-Date) -IsWatcher { param($id) $true }
+        }
+        $r.Takeover | Should -BeFalse
+        $r.Reason   | Should -Match 'Platinum Notes produced output'
+    }
+
     It 'reports a takeover for a stale beat from a real watcher-shaped process' {
         $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
             param($p)
