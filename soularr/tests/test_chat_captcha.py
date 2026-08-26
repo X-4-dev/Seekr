@@ -615,3 +615,45 @@ def test_only_the_answered_message_is_acknowledged(wired):
     chat_captcha.poll_conversations_once()
     wired.conversations.acknowledge_all.assert_not_called()
     wired.conversations.acknowledge.assert_called_once_with("bob", 42)
+
+
+def test_the_hosts_reply_after_we_verify_is_not_answered(wired):
+    """
+    The full realistic exchange: host challenges, we answer, host confirms.
+
+    ProveIt's shipped success and failure messages extract nothing. But the
+    operator can rewrite them, and a customised confirmation that quotes the
+    word back ('no need to type "rockstar" again') DOES re-extract - so the
+    matcher alone would answer it. What stops the loop is the state layer:
+    same peer, same word, inside the cooldown.
+    """
+    wired.conversations.get_messages.return_value = [_msg("bob", CHALLENGE, mid=1)]
+    assert chat_captcha.poll_conversations_once() == 1
+    assert wired.conversations.send.call_args[0] == ("bob", "waffles")
+
+    followups = [
+        # ProveIt's shipped success / failure text, verbatim from the plugin.
+        "ProveIt: You are verified. I will now retry your queued downloads "
+        "automatically. If they do not auto-restart, please retry manually.",
+        "ProveIt: Your share counts do not meet this host's minimum "
+        "files/folders requirement. You cannot be whitelisted until you share enough.",
+        # A customised confirmation that echoes the codeword back at us.
+        'You are now on my whitelist, no need to type "waffles" again.',
+        "Thanks - the word: waffles was correct, you are whitelisted now.",
+    ]
+    for i, text in enumerate(followups, start=2):
+        wired.conversations.get_messages.return_value = [_msg("bob", text, mid=i)]
+        assert chat_captcha.poll_conversations_once() == 0, f"answered: {text[:40]}"
+
+    assert wired.conversations.send.call_count == 1, "sent more than the one codeword"
+
+
+def test_the_plugins_own_replies_are_never_answered():
+    """
+    Verbatim from the ProveIt source: what a host sends us after we answer.
+    These arrive on every single successful verification, so a false positive
+    here would fire constantly rather than rarely.
+    """
+    for text in _corpus()["plugin_responses"]:
+        word, reason = chat_captcha.extract_codeword(text)
+        assert word is None, f"would answer the plugin's own reply: {word!r} ({reason})"
