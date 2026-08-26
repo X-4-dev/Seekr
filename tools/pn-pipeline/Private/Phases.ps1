@@ -473,12 +473,49 @@ function Invoke-PnShipPhase {
         [Parameter(Mandatory)][object]$Manifest
     )
 
+    # An empty output tree is one fault, not one fault per album. Quarantining 530 albums
+    # individually would copy nothing anywhere -- the input half those copies come from
+    # lives on the same tree -- and bury the real cause under 530 alerts. Collect draws
+    # this line for exactly the same reason; Ship now draws it in the same place.
+    $stillPending = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' })
+    if ($stillPending.Count -gt 0) {
+        $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse `
+                                     -ErrorAction SilentlyContinue)
+        if ($anyOutput.Count -eq 0) {
+            return (New-PnPhaseResult -Success $false -Outcome 'systemic' `
+                -Message "no outputs left under $($Config.PnOutputDir) with $($stillPending.Count) album(s) still to ship")
+        }
+    }
+
     # Same shape as Pull: move the bytes concurrently, then do all the bookkeeping here.
     $wanted = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
-        if (-not (Test-Path -LiteralPath $outDir)) { continue }
+
+        # A `continue` here used to DESTROY this album, silently.
+        #
+        # It dropped out of the work list, the bookkeeping loop below then skipped it for
+        # want of a verdict, and the phase still returned success -- so Housekeep emptied
+        # both staging trees and the batch retired 'done' with the album still 'pending'.
+        # Pull deletes from /completed the moment an album lands, so those trees held the
+        # LAST copy. Measured 2026-08-26: gone from every location, no alert, no ERROR,
+        # not one log line naming it.
+        #
+        # Collect verified this directory minutes ago, so its absence now is an anomaly
+        # and never routine. Test-Path also answers false for a directory that exists but
+        # cannot be READ -- the same fault that stopped the watcher later in this very
+        # batch, which would have landed here as destruction rather than a halt.
+        #
+        # Quarantine saves the input half, which is still on disk and is what makes the
+        # album recoverable with `retry`. It is deliberately eager: a momentary blip costs
+        # one needless quarantine and an operator one command, where the old reading cost
+        # the album.
+        if (-not (Test-Path -LiteralPath $outDir)) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason 'its mastered output was gone or unreadable when Ship came to send it'
+            continue
+        }
 
         # Measured once, here, and carried on the item: the pool sorts on it to start the
         # big albums first, and the progress callback reads it back to count bytes shipped.
