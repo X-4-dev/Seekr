@@ -183,6 +183,26 @@ function Show-PnState {
             Write-Host ("  running, pid {0}{1}" -f $p.ProcessId, $up)
         }
         if ($proc.Count -gt 1) { Write-Warning '  more than one watcher matched; only one can hold the mutex' }
+
+        # A live pid is not the same as a watcher that is DOING anything. Two hangs in this
+        # codebase looked exactly like a healthy `running, pid NNNN` line.
+        $hb = & $script:pnModule { param($c) Read-PnHeartbeat -Config $c } $cfg
+        if ($null -eq $hb) {
+            Write-Host '  heartbeat    none yet (or a watcher older than 2.16.0)'
+        }
+        else {
+            $v = & $script:pnModule {
+                param($h, $n, $m) Get-PnHeartbeatVerdict -Heartbeat $h -Now $n -StaleMinutes $m
+            } $hb (Get-Date) ([int]$cfg.HeartbeatStaleMinutes)
+            $age = if ($v.Age) { Format-PnAge -Span $v.Age } else { 'unknown' }
+            if ($v.Stale) {
+                Write-Host ("  heartbeat    HUNG - last beat {0}, in '{1}'" -f $age, $hb.Activity) -ForegroundColor Red
+                Write-Host  '               the next watchdog tick will kill it and take over.'
+            }
+            else {
+                Write-Host ("  heartbeat    beating, last {0}, in '{1}'" -f $age, $hb.Activity)
+            }
+        }
     }
     if ($null -ne $ti) {
         Write-Host ("  {0,-12} LastRun {1}, LastResult {2}" -f 'task', $ti.LastRunTime, $ti.LastTaskResult)

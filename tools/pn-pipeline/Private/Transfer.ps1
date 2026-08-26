@@ -501,6 +501,11 @@ function Invoke-PnParallelTransfer {
         $poolDeadline = (Get-Date).AddMinutes($ceilingMin)
 
         while ($true) {
+            # This loop can legitimately run for the whole of a long transfer, so it has to
+            # beat -- otherwise a healthy Pull or Ship would read as a hung watcher.
+            # Write-PnHeartbeat throttles itself, so calling it every 100ms costs nothing.
+            Write-PnHeartbeat -Config $Config -Activity 'transfer'
+
             $landed = $false
             $r = $null
             while ($results.TryDequeue([ref]$r)) {

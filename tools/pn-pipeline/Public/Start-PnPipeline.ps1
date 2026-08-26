@@ -161,8 +161,39 @@ function Start-PnPipeline {
     # One watcher only. Platinum Notes cannot serve two.
     $mutex = New-Object System.Threading.Mutex($false, 'Global\PnPipelineWatcher')
     if (-not $mutex.WaitOne(0)) {
-        Write-Warning 'Another PnPipeline watcher is already running.'
-        return
+        # Held. That is normally correct and this instance should stand aside -- but a
+        # HUNG watcher holds it too, for ever, and it is the one failure nothing else
+        # recovers: the watchdog trigger's tick is discarded by MultipleInstances=IgnoreNew
+        # precisely because the hung process is still alive.
+        #
+        # Test-PnWatcherTakeover only says yes when everything lines up: staleness checking
+        # on, a heartbeat present, older than HeartbeatStaleMinutes, naming somebody else,
+        # and a pid that still looks like a watcher. Absent is never stale -- killing on a
+        # missing heartbeat would be killing on ignorance.
+        $t = Test-PnWatcherTakeover -Config $Config -HolderPid 0 -Now (Get-Date)
+        if (-not $t.Takeover) {
+            Write-Warning "Another PnPipeline watcher is already running ($($t.Reason))."
+            return
+        }
+
+        Write-PnLog -Config $Config -Level 'ERROR' -Event 'watcher' `
+            -Message "watcher $($t.Pid) is hung -- $($t.Reason). Killing it and taking over."
+        Add-PnPendingAlert -Config $Config `
+            -Message "Hung watcher $($t.Pid) killed and replaced: $($t.Reason)"
+        try { Stop-Process -Id $t.Pid -Force -ErrorAction Stop }
+        catch {
+            Write-PnLog -Config $Config -Level 'ERROR' -Event 'watcher' `
+                -Message "could not kill hung watcher $($t.Pid): $($_.Exception.Message)"
+            Send-PnCoalescedAlerts -Config $Config
+            return
+        }
+
+        # The mutex is abandoned when its owner dies; WaitOne throws AbandonedMutexException
+        # to tell the next taker exactly that, and the handle IS acquired. Catching it is
+        # how ownership transfers, not an error to report.
+        try { [void]$mutex.WaitOne(5000) }
+        catch [System.Threading.AbandonedMutexException] { }
+        Send-PnCoalescedAlerts -Config $Config
     }
 
     try {
@@ -209,6 +240,11 @@ function Start-PnPipeline {
             # `break` and `continue` cross a try boundary intact in PowerShell, so the loop
             # control below reads exactly as it did before this wrapper.
             try {
+
+            # The tick is alive. Every long-running loop beats too -- the transfer pool's
+            # drain loop and Wait-PnOutput -- so a beat that stops means the watcher has
+            # stopped, not that it is busy.
+            Write-PnHeartbeat -Config $Config -Activity 'tick' -Force
 
             Invoke-PnLogPrune -Config $Config
             Invoke-PnDailySummaryCheck -Config $Config -Now (Get-Date)
@@ -343,7 +379,10 @@ function Start-PnPipeline {
         }
     }
     finally {
-        $mutex.ReleaseMutex()
+        # A watcher that stopped is not a watcher that hung, and the next instance decides
+        # whether to kill on exactly this file.
+        Clear-PnHeartbeat -Config $Config
+        try { $mutex.ReleaseMutex() } catch { }
         $mutex.Dispose()
     }
 }

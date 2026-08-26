@@ -91,6 +91,18 @@
     # 11.2 min (ship, 26.99GB), so 12 hours is ~25x the worst observed. Raise it if you
     # ever move a genuinely enormous batch; do not lower it to "tighten" anything.
     TransferCeilingMinutes = 720
+
+    # How long without a heartbeat before a watcher is judged HUNG rather than busy, at
+    # which point the next watchdog tick kills it and takes over. A hang is the one failure
+    # nothing else recovers: the watchdog only restarts a watcher that DIED, and
+    # MultipleInstances=IgnoreNew discards its tick while a hung one is still alive.
+    #
+    # Every long loop beats -- the tick top, the transfer pool, and Wait-PnOutput while PN
+    # masters a batch -- so the only gaps are whole-phase operations with no loop of their
+    # own: Assemble's enumeration and Housekeep deleting tens of GB. 30 minutes clears
+    # those by a wide margin. Set to 0 to disable the judgement entirely; nothing will then
+    # ever be killed, and a hung watcher stays hung until somebody looks.
+    HeartbeatStaleMinutes = 30
     LogRetentionDays     = 30
 
     # How long Ship waits before looking a second time at a mastered output directory that

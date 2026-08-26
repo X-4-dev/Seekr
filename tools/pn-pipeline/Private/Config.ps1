@@ -38,6 +38,7 @@ function Get-PnConfig {
         CleanEmptySourceDirs = $true
         OutputRecheckMs      = 750
         TransferCeilingMinutes = 720
+        HeartbeatStaleMinutes  = 30
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }

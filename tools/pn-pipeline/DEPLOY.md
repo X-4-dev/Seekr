@@ -359,7 +359,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.15.0
+(Get-Module PnPipeline).Version   # expect 2.16.0
 ```
 
 Three things that bite:
@@ -372,7 +372,7 @@ Three things that bite:
   unchanged so a resume would work, but there is no reason to find out during a live batch.
 
 **The one exception to that last rule** is a swap whose whole purpose is to unstick a
-stalled batch — 2.15.0 over the batch it stopped, on 2026-08-26, is the case it was
+stalled batch — 2.16.0 over the batch it stopped, on 2026-08-26, is the case it was
 written for. It is safe when the watcher is not running (`status` shows `NOT RUNNING`,
 which a crashed watcher does) and the manifest format has not changed between the two
 versions. Nothing in `Root` is touched by the swap, so the batch resumes at the phase it
@@ -1945,7 +1945,24 @@ the flags together, which `enable`/`disable` do not:
 
 ### When the watcher is gone and the log says nothing
 
-Three places, in this order — and the first did not exist before 2.15.0:
+**First, is it stopped or is it stuck?** `status` answers this since 2.16.0:
+
+```
+watcher:
+  running, pid 8324, up 2h14m
+  heartbeat    beating, last 3s ago, in 'transfer'      <- working
+  heartbeat    HUNG - last beat 47.2 min ago, in 'process'   <- alive, doing nothing
+```
+
+A live pid is not the same as a watcher that is doing anything — both hangs found on
+2026-08-26 looked exactly like a healthy `running, pid NNNN` line. Every long loop beats
+(the tick, the transfer pool, and `Wait-PnOutput` while PN masters a batch), so a beat that
+has stopped means the watcher has. A hung one is killed and replaced by the next watchdog
+tick; `HeartbeatStaleMinutes = 0` disables that if you would rather it never killed
+anything.
+
+If it is genuinely gone, three places, in this order — and the first did not exist before
+2.13.0:
 
 ```powershell
 Get-Content D:\pn-pipeline\logs\crash.log -Tail 40   # an error that escaped the script

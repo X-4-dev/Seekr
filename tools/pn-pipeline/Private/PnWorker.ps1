@@ -18,7 +18,11 @@
         [Parameter(Mandatory)][int]$CeilingMinutes,
         [Parameter(Mandatory)][scriptblock]$ListFiles,
         [Parameter(Mandatory)][scriptblock]$GetNow,
-        [int]$SettleSeconds = 15
+        [int]$SettleSeconds = 15,
+        # Called once per poll. The process phase is silent for as long as
+        # PnBatchCeilingHours allows, so without this a healthy Platinum Notes run would
+        # look exactly like a hung watcher to anything watching the heartbeat.
+        [scriptblock]$OnPoll
     )
 
     $start         = & $GetNow
@@ -27,6 +31,8 @@
     $stableSince   = $null
 
     while ($true) {
+        if ($OnPoll) { try { & $OnPoll } catch { } }
+
         $files = @(& $ListFiles)
         $now   = & $GetNow
 
@@ -365,11 +371,13 @@ function New-PnRealWorker {
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
         }
 
+        $cfgForBeat = $this.Config
         $result = Wait-PnOutput `
             -ExpectedCount       $AudioPaths.Count `
             -StallTimeoutSeconds ([int]$this.Config.StallTimeoutSeconds) `
             -CeilingMinutes      ([int]$this.Config.PnBatchCeilingHours * 60) `
             -GetNow              { Get-Date } `
+            -OnPoll              { Write-PnHeartbeat -Config $cfgForBeat -Activity 'process' }.GetNewClosure() `
             -ListFiles           {
                 Start-Sleep -Seconds 5
                 # Recursive: PN mirrors the input tree, so outputs sit under <relpath>.
