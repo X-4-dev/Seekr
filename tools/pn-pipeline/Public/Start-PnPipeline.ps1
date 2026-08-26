@@ -38,6 +38,28 @@ function Invoke-PnBatchCycle {
 
     # The manifest's phase names what COMPLETED, so each entry runs the phase after it.
     while ($Manifest.Phase -ne 'done') {
+        # A PHASE BOUNDARY is where a drain gets to take effect, and this check is the
+        # whole reason `stop` can stop at all.
+        #
+        # Drain used to be tested in exactly one place -- Start-PnPipeline's
+        # `if ($null -eq $manifest)` branch -- so it was only ever consulted BETWEEN
+        # batches. This function runs every remaining phase in a single call and returns
+        # only when the batch is done, so a batch that could not finish made drain
+        # unreachable for ever. Reported 2026-08-26: a missed Platinum Notes click hung the
+        # process phase, and `stop` then sat for DrainWaitMinutes on a batch parked at
+        # 'staged' that was never going to reach 'done'.
+        #
+        # Stopping here loses nothing. Set-PnManifestPhase has already persisted whatever
+        # the last phase completed, so the watcher exits on a boundary the manifest can
+        # resume from exactly. It is also the finest granularity that exists: nothing can
+        # interrupt Platinum Notes mid-batch, which is what `stop -Now` is for.
+        if (Get-PnDrainRequested -Config $Config) {
+            return [PSCustomObject]@{
+                Success = $false; Outcome = 'drained'
+                Message = "drained at '$($Manifest.Phase)' in batch $($Manifest.BatchId)"
+            }
+        }
+
         # Named before the call, so the catch below can say WHICH phase threw.
         $activity = Get-PnCurrentActivity -ManifestPhase ([string]$Manifest.Phase)
 
@@ -235,6 +257,16 @@ function Start-PnPipeline {
             }
 
             $r = Invoke-PnBatchCycle -Config $Config -Transfer $transfer -Worker $worker -Manifest $manifest
+
+            # A drain that came due mid-batch. Same exit as the between-batches one below,
+            # and deliberately the same log line, because to an operator it is the same
+            # event: the watcher stopped because it was asked to.
+            if (-not $r.Success -and $r.Outcome -eq 'drained') {
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Batch $manifest.BatchId `
+                    -Message "drained, stopping - $($r.Message); it resumes from there on the next start"
+                Send-PnCoalescedAlerts -Config $Config
+                break
+            }
 
             # 'terminal' stops the loop as surely as 'systemic' does, and it did not used
             # to. Ship returns it when its retries are exhausted, and the loop simply slept

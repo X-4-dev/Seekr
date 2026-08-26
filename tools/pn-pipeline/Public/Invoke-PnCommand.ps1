@@ -23,7 +23,9 @@ function Invoke-PnCommand {
         }
         'drain' {
             Set-PnDrainRequested -Config $Config -Requested $true
-            Write-Host 'Drain requested; the watcher stops after the current batch.'
+            # Since 2.15.0 this lands on the next PHASE boundary, not the end of the batch:
+            # a batch that cannot finish used to make a drain impossible.
+            Write-Host 'Drain requested; the watcher stops when the current phase returns, and resumes there.'
             return
         }
         'scan-hostkey' {

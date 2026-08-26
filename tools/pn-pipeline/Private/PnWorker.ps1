@@ -268,7 +268,21 @@ function Invoke-PnAddFolder {
         throw "Could not set the folder selection to $Path."
     }
     Start-Sleep -Milliseconds 600
-    [PnUi]::ClickOk($dlg)
+
+    # ClickOk returns a verdict now, and it is READ. Both it and SelectFolder above go
+    # through SendMessageTimeout: a dialog that has stopped answering reports failure in
+    # seconds instead of parking this thread inside a Win32 call for ever. That hang was
+    # the one unbounded wait in this file -- see the note on SendMessageTimeout in PnUi.ps1
+    # -- and it survived the operator clicking by hand and PN mastering the entire batch,
+    # because nothing here was polling anything.
+    #
+    # A throw, like every other handover failure: it is caught in ProcessBatch and reported
+    # as Started=false, which holds the batch at 'staged' rather than sending Collect
+    # looking for outputs that were never enqueued.
+    if (-not [PnUi]::ClickOk($dlg)) {
+        [void][PnUi]::SetCursorPos($cursor.X, $cursor.Y)
+        throw 'The Browse For Folder dialog stopped responding when OK was pressed.'
+    }
 
     # Confirm the dialog actually closed; if it did not, the selection was rejected
     # and pressing on would enqueue nothing while looking like success.

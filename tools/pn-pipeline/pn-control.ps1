@@ -527,8 +527,17 @@ switch ($Action) {
         if ($PSCmdlet.ShouldProcess('pipeline', 'request drain')) {
             Invoke-PnCommand -ConfigPath $configPath -Command 'drain' | Out-Null
             if ($st.BatchId) {
-                Write-Host "drain requested - batch $($st.BatchId) is at phase '$($st.Phase)' and will finish first."
-                Write-Host 'A full-size batch is hours of Platinum Notes time.'
+                # Since 2.15.0 a drain lands on the next PHASE boundary, not the end of the
+                # batch. It used to be checked only between batches, so a batch that could
+                # not finish -- a hung Platinum Notes handover, say -- made a drain
+                # impossible and this command waited DrainWaitMinutes for nothing.
+                $act = & $script:pnModule { param($p) Get-PnCurrentActivity -ManifestPhase $p } ([string]$st.Phase)
+                Write-Host "drain requested - batch $($st.BatchId) has completed '$($st.Phase)' and is in '$act'."
+                Write-Host "The watcher stops when '$act' returns, and resumes there on the next start."
+                if ($act -eq 'process') {
+                    Write-Host 'That phase is Platinum Notes mastering the batch, which can be hours.'
+                    Write-Host 'Use  .\pn-control.ps1 stop -Now  if you need it down before then.'
+                }
             } else {
                 Write-Host 'drain requested - no active batch, so the watcher exits on its next tick.'
             }
@@ -539,7 +548,13 @@ switch ($Action) {
         }
 
         if ($NoWait) {
-            Write-Host 'not waiting (-NoWait). The drain proceeds; check back with:  .\pn-control.ps1 status'
+            # Said plainly, because it has been read as "force stop": -NoWait stops this
+            # command waiting. It does not stop the watcher any sooner, and on 2026-08-26
+            # an operator reached for it to break out of a drain that could never complete
+            # and was left with the watcher still running.
+            Write-Host 'not waiting (-NoWait). The watcher is STILL RUNNING and stops on its own at the'
+            Write-Host 'next phase boundary. This flag only ends the wait, not the watcher.'
+            Write-Host 'Check:  .\pn-control.ps1 status      Force it down:  .\pn-control.ps1 stop -Now'
         }
         else {
             $waitMin = $TimeoutMinutes
@@ -551,7 +566,11 @@ switch ($Action) {
             }
             Write-Host "waiting up to $waitMin min for the watcher to exit (from $waitSrc)..."
             if (Wait-PnWatcherGone -Minutes $waitMin) { Write-Host 'watcher exited.' }
-            else { Write-Warning "still watching stopped after $waitMin min. NOTHING WAS CANCELLED: the drain flag stays set and the watcher still exits when the batch ends. Raise DrainWaitMinutes, or check back with: .\pn-control.ps1 status" }
+            else {
+                Write-Warning "gave up watching after $waitMin min. NOTHING WAS CANCELLED: the drain flag stays set and the watcher still exits at the next phase boundary."
+                Write-Warning "Waiting this long means the current phase has not returned. If that is 'process', Platinum Notes is still mastering and this is normal."
+                Write-Warning "If it is anything else, the phase is stuck: .\pn-control.ps1 status, then stop -Now."
+            }
         }
         [void](Show-PnState)
         break

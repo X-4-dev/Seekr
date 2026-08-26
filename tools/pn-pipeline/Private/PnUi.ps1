@@ -34,7 +34,26 @@ public class PnUi {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    // SendMessageTIMEOUT, and never plain SendMessage. SendMessage blocks the CALLING
+    // thread until the TARGET window's thread dispatches the message, and a window that
+    // has stopped pumping never does -- there is no timeout and no way out.
+    //
+    // MEASURED 2026-08-26 against a window whose UI thread was deliberately blocked:
+    //     plain SendMessage         : still blocked after 10s (the hang)
+    //     SendMessageTimeout(2000ms): returned failure after 2058ms
+    //     the same, against a live window: succeeded in 2ms
+    //
+    // Reported the same day: a Platinum Notes click missed, and the watcher hung inside
+    // this call. The operator clicked by hand, PN mastered the whole batch, and the
+    // pipeline stayed stuck -- because it was not polling for anything, it was parked
+    // inside a Win32 call that was never coming back. Every other wait in PnWorker.ps1
+    // is bounded; this was the one hole.
+    //
+    // SMTO_ABORTIFHUNG (0x0002) returns immediately if the target is already known-hung
+    // rather than serving out the full timeout.
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l,
+                                                   uint flags, uint timeoutMs, out IntPtr result);
 
     // --- synthetic input ---------------------------------------------------
     [DllImport("user32.dll")] public static extern int  GetSystemMetrics(int i);
@@ -99,16 +118,26 @@ public class PnUi {
             try {
                 UIntPtr written;
                 if (!WriteProcessMemory(hProc, remote, bytes, (uint)bytes.Length, out written)) return false;
-                SendMessage(dlg, 0x0400 + 103, (IntPtr)1, remote);
-                return true;
+                // BFFM_SETSELECTION. False when the dialog will not answer, so the caller
+                // fails the handover instead of waiting on it for ever.
+                return SendTimed(dlg, 0x0400 + 103, (IntPtr)1, remote);
             }
             finally { VirtualFreeEx(hProc, remote, 0, 0x8000); }
         }
         finally { CloseHandle(hProc); }
     }
 
-    public static void ClickOk(IntPtr dlg) {
-        SendMessage(dlg, 0x0111, (IntPtr)1, IntPtr.Zero);   // WM_COMMAND, IDOK
+    // Every message this class sends goes through here. 5s is generous for a dialog that
+    // is answering at all -- a live window replies in single-digit milliseconds -- and
+    // short enough that a dead one is reported rather than waited on.
+    static bool SendTimed(IntPtr h, uint msg, IntPtr w, IntPtr l) {
+        IntPtr result;
+        const uint SMTO_ABORTIFHUNG = 0x0002;
+        return SendMessageTimeout(h, msg, w, l, SMTO_ABORTIFHUNG, 5000, out result) != IntPtr.Zero;
+    }
+
+    public static bool ClickOk(IntPtr dlg) {
+        return SendTimed(dlg, 0x0111, (IntPtr)1, IntPtr.Zero);   // WM_COMMAND, IDOK
     }
 }
 "@

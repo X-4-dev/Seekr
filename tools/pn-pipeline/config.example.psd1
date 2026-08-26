@@ -61,11 +61,15 @@
     TransferWorkers      = 8
     NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
-    # How long `pn-control.ps1 stop -Wait` blocks watching for the watcher to exit.
+    # How long `pn-control.ps1 stop` blocks watching for the watcher to exit.
     # NOT a timeout on the drain itself: nothing is cancelled when this expires. The
-    # drain flag stays set and the watcher still exits when the current batch ends --
-    # you just stop being told about it. Raise it for large batches so `-Wait` actually
-    # waits. Explicit -TimeoutMinutes on the command line overrides this.
+    # drain flag stays set and the watcher still exits at the next PHASE boundary --
+    # you just stop being told about it. Explicit -TimeoutMinutes overrides this.
+    #
+    # 60 is sized for one phase, not one batch. Since 2.15.0 a drain lands between phases
+    # rather than at the end of the batch, so every phase except `process` returns in
+    # minutes; `process` is Platinum Notes mastering the whole batch and can be hours, and
+    # `stop -Now` is the answer there rather than a larger number here.
     DrainWaitMinutes     = 60
 
     # After a pull, remove the directory shells the batch leaves behind in CompletedPath --
