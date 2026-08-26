@@ -162,9 +162,28 @@ function Start-PnPipeline {
         $ticks    = 0
         $lastAssemble = ''
 
+        # Consecutive ticks that threw somewhere the per-phase catch does not reach. Reset
+        # by any tick that completes, so an intermittent fault never accumulates its way to
+        # a stop; only an unbroken run of them does. See the catch at the bottom.
+        $tickFaults = 0
+        $maxTickFaults = [int]$Config['MaxTransientAttempts']
+        if ($maxTickFaults -le 0) { $maxTickFaults = 5 }
+
         while ($true) {
             $ticks++
             if ($MaxTicks -gt 0 -and $ticks -gt $MaxTicks) { break }
+
+            # Everything from here to the catch is inside the tick's own guard. The
+            # per-phase catch in Invoke-PnBatchCycle covers the phases and nothing else --
+            # Invoke-PnLogPrune, Invoke-PnDailySummaryCheck, Get-PnActiveManifest,
+            # Invoke-PnAssemblePhase, Send-PnCoalescedAlerts and Write-PnLog itself all ran
+            # bare, under the $ErrorActionPreference = 'Stop' pn-pipeline.ps1 sets, on a
+            # process whose stderr -WindowStyle Hidden discards. Any one of them throwing
+            # was the same silent death as 2026-08-26, reached from a different line.
+            #
+            # `break` and `continue` cross a try boundary intact in PowerShell, so the loop
+            # control below reads exactly as it did before this wrapper.
+            try {
 
             Invoke-PnLogPrune -Config $Config
             Invoke-PnDailySummaryCheck -Config $Config -Now (Get-Date)
@@ -214,9 +233,16 @@ function Start-PnPipeline {
 
             $r = Invoke-PnBatchCycle -Config $Config -Transfer $transfer -Worker $worker -Manifest $manifest
 
-            if (-not $r.Success -and $r.Outcome -eq 'systemic') {
-                Write-PnLog -Config $Config -Level 'ERROR' -Event 'systemic' -Batch $manifest.BatchId -Message $r.Message
-                Add-PnPendingAlert -Config $Config -Message "Systemic failure, pipeline stopped: $($r.Message)"
+            # 'terminal' stops the loop as surely as 'systemic' does, and it did not used
+            # to. Ship returns it when its retries are exhausted, and the loop simply slept
+            # and ran the batch again -- Get-PnActiveManifest hands back the same batch on
+            # every tick, so it re-exhausted and re-raised "Ship gave up for batch X" every
+            # PollIntervalSeconds, 288 times a day, for ever. Nothing moved either way. The
+            # only question was whether ntfy was told about it once or endlessly.
+            if (-not $r.Success -and ($r.Outcome -eq 'systemic' -or $r.Outcome -eq 'terminal')) {
+                $what = if ($r.Outcome -eq 'terminal') { 'Batch abandoned' } else { 'Systemic failure' }
+                Write-PnLog -Config $Config -Level 'ERROR' -Event $r.Outcome -Batch $manifest.BatchId -Message $r.Message
+                Add-PnPendingAlert -Config $Config -Message "$what, pipeline stopped: $($r.Message)"
                 Send-PnCoalescedAlerts -Config $Config
                 break
             }
@@ -227,6 +253,58 @@ function Start-PnPipeline {
                 # Transient: hold this batch and try again on the next tick.
                 if ($MaxTicks -le 0) { Start-Sleep -Seconds ([int]$Config.PollIntervalSeconds) }
             }
+
+            }
+            catch {
+                # The tick threw somewhere no phase guard covers. Log it, because the whole
+                # point is that it is never silent again, and carry on -- most of what can
+                # throw up here is momentary: a state file mid-replace, a log file a
+                # `status` is holding, a directory that will list on the next attempt.
+                #
+                # BOUNDED, because the failure mode this replaces is a watcher that stops
+                # without saying why, and an unbounded retry loop is that same watcher
+                # writing an ERROR line every PollIntervalSeconds instead. An unbroken run
+                # of MaxTransientAttempts faults is not momentary; it stops, loudly.
+                $tickFaults++
+                $where = ''
+                if ($_.InvocationInfo -and $_.InvocationInfo.ScriptName) {
+                    $where = " at $([System.IO.Path]::GetFileName($_.InvocationInfo.ScriptName)):$($_.InvocationInfo.ScriptLineNumber)"
+                }
+                $detail = "$($_.Exception.GetType().Name): $($_.Exception.Message)$where"
+
+                # Write-PnLog is itself inside the guarded region, so it is the one call
+                # here that cannot be trusted to work. A tick that failed BECAUSE the log
+                # is unwritable must still be able to stop and alert.
+                try {
+                    Write-PnLog -Config $Config -Level 'ERROR' -Event 'watcher' `
+                        -Message "unhandled fault in tick $ticks (${tickFaults}/${maxTickFaults}): $detail"
+                }
+                catch { Write-Warning "watcher fault (log unwritable): $detail" }
+
+                if ($tickFaults -ge $maxTickFaults) {
+                    try {
+                        Add-PnPendingAlert -Config $Config `
+                            -Message "Watcher stopped after $tickFaults consecutive unhandled faults: $detail"
+                        Send-PnCoalescedAlerts -Config $Config
+                    }
+                    catch { Write-Warning "could not alert on watcher stop: $detail" }
+                    break
+                }
+
+                if ($tickFaults -eq 1) {
+                    try {
+                        Add-PnPendingAlert -Config $Config -Message "Unhandled fault in the watcher, retrying: $detail"
+                        Send-PnCoalescedAlerts -Config $Config
+                    }
+                    catch { }
+                }
+
+                if ($MaxTicks -le 0) { Start-Sleep -Seconds ([int]$Config.PollIntervalSeconds) }
+                continue
+            }
+
+            # The tick finished. Whatever threw earlier was momentary after all.
+            $tickFaults = 0
         }
     }
     finally {
