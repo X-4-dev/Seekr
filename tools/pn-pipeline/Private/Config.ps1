@@ -37,6 +37,7 @@ function Get-PnConfig {
         SummaryTime          = '08:00'
         CleanEmptySourceDirs = $true
         OutputRecheckMs      = 750
+        TransferCeilingMinutes = 720
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }

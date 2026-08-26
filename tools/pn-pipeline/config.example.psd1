@@ -79,6 +79,18 @@
 
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
+
+    # Last resort for Pull and Ship: how long the transfer pool may run before it gives up
+    # on workers that have not returned, records their albums as failed and lets the phase
+    # retry them. Nothing is expected to reach it -- every call in a worker is WinSCP and
+    # WinSCP bounds its own waits -- but a HANG is the one failure the watchdog cannot
+    # recover, because it only restarts a watcher that DIED.
+    #
+    # A wall clock, not a stall detector: one large album on a degraded link can run for
+    # hours with no result landing. Measured real phases are 28.2 min (pull, 74.85GB) and
+    # 11.2 min (ship, 26.99GB), so 12 hours is ~25x the worst observed. Raise it if you
+    # ever move a genuinely enormous batch; do not lower it to "tighten" anything.
+    TransferCeilingMinutes = 720
     LogRetentionDays     = 30
 
     # How long Ship waits before looking a second time at a mastered output directory that

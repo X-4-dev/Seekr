@@ -1,4 +1,4 @@
-function Resolve-PnWinScpDll {
+﻿function Resolve-PnWinScpDll {
     <#
         The assembly location is not fixed: WinSCP installs per-machine under
         Program Files (x86) by default, but a 64-bit or per-user install puts it
@@ -454,6 +454,9 @@ function Invoke-PnParallelTransfer {
         finally { if ($null -ne $sess) { try { $sess.Dispose() } catch { } } }
     }
 
+    # Declared BEFORE the try so the finally can always read it, whatever went wrong.
+    $abandoned = $false
+
     $pool = [RunspaceFactory]::CreateRunspacePool(1, $count)
     $pool.Open()
     try {
@@ -475,6 +478,28 @@ function Invoke-PnParallelTransfer {
         $out  = New-Object System.Collections.ArrayList
         $done = 0
 
+        # A LAST-RESORT ceiling. This loop exits only when every worker runspace completes,
+        # so before this a worker that never returned parked Pull or Ship for ever.
+        #
+        # Nothing here is known to wedge: every call in the work block is WinSCP, and
+        # WinSCP bounds its own waits -- read off the assembly the pipeline loads,
+        # SessionOptions.Timeout 15s (the pipeline sets 30s from SshTimeoutSeconds),
+        # Session.Timeout 60s, Session.ReconnectTime 2 min. The reason to bound it anyway
+        # is that a HANG is the one failure with no recovery at all: 2.14.0's watchdog
+        # restarts a watcher that died, and MultipleInstances=IgnoreNew means it can do
+        # nothing for one that is hung but alive.
+        #
+        # A wall clock, and deliberately NOT a no-progress detector: one large album on a
+        # degraded link can legitimately run for hours with no result landing, and no
+        # per-file progress reaches this loop to tell that apart from a wedge. Measured
+        # real phases are 28.2 min (pull, 74.85GB) and 11.2 min (ship, 26.99GB), so the
+        # 12-hour default sits about 25x above the worst observed and cannot plausibly
+        # fire on work that is merely slow.
+        $ceilingMin = [double]$Config['TransferCeilingMinutes']
+        if ($ceilingMin -le 0) { $ceilingMin = [double]([int]$Config['PnBatchCeilingHours'] * 60) }
+        if ($ceilingMin -le 0) { $ceilingMin = 720 }
+        $poolDeadline = (Get-Date).AddMinutes($ceilingMin)
+
         while ($true) {
             $landed = $false
             $r = $null
@@ -494,12 +519,34 @@ function Invoke-PnParallelTransfer {
             # after the handles closes that window.
             $alive = @($running | Where-Object { -not $_.Handle.IsCompleted }).Count
             if ($alive -eq 0 -and $results.IsEmpty) { break }
+
+            if ((Get-Date) -gt $poolDeadline) {
+                $abandoned = $true
+                Write-PnLog -Config $Config -Level 'ERROR' -Event 'transfer' `
+                    -Message ("abandoned the transfer pool after $ceilingMin min: $alive of $($running.Count) " +
+                              "worker(s) never returned, $done of $total item(s) reported. " +
+                              'Unreported items are recorded as failed and will be retried.')
+                break
+            }
+
             if (-not $landed) { Start-Sleep -Milliseconds 100 }
         }
 
+        # Teardown, and the order matters. MEASURED against a runspace blocked in a native
+        # call: PowerShell.Stop() was STILL BLOCKED after 6013ms, because it waits for the
+        # runspace to reach a stoppable point that a native block never reaches;
+        # RunspacePool.Close() returned in 48ms. So a straggler gets BeginStop and is left
+        # undisposed -- disposing a running PowerShell blocks for the same reason -- and
+        # EndInvoke is called ONLY on handles that actually completed. Leaking one runspace
+        # and its winscp.com child is the price of getting out at all.
         foreach ($h in $running) {
-            try { [void]$h.Ps.EndInvoke($h.Handle) } catch { }
-            $h.Ps.Dispose()
+            if ($h.Handle.IsCompleted) {
+                try { [void]$h.Ps.EndInvoke($h.Handle) } catch { }
+                $h.Ps.Dispose()
+            }
+            elseif ($abandoned) {
+                try { [void]$h.Ps.BeginStop($null, $null) } catch { }
+            }
         }
 
         # Anything no worker could take -- every session refused, say. One result per item
@@ -518,7 +565,26 @@ function Invoke-PnParallelTransfer {
 
         return @($out)
     }
-    finally { $pool.Close(); $pool.Dispose() }
+    finally {
+        # An abandoned pool is LEAKED, deliberately, and this is the whole difficulty of
+        # escaping a wedged runspace.
+        #
+        # Both teardown calls wait for the runspaces to return, and the abandoned one never
+        # does. Measured against the real function with the ceiling firing at 3s: the
+        # abandon was logged on time and the call still took 90.3s -- the full length of the
+        # blocked work -- entirely inside teardown. Close() and Dispose() each do it, so
+        # either one reintroduces the hang the ceiling exists to escape, immediately after
+        # escaping it. (An early API-level probe suggested Close() returned in 48ms; it had
+        # been preceded by a Stop() attempt on the same pool, which changed the state it
+        # saw. The function is the measurement that counts.)
+        #
+        # So: BeginStop the stragglers -- asynchronous, 27ms, and they unwind on their own
+        # if they ever become stoppable -- and then simply let go. The cost is one
+        # RunspacePool and its winscp.com children held until the watcher process exits.
+        # Those children are wedged anyway, which is what got us here, and the ceiling is
+        # 12 hours: if this ever fires, a leaked pool is not the problem worth solving.
+        if (-not $abandoned) { $pool.Close(); $pool.Dispose() }
+    }
 }
 
 function Get-PnPullWork {
