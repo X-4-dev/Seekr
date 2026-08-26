@@ -173,9 +173,21 @@ function Invoke-PnPullPhase {
         # so writing the progress file from it is safe. Throttled to ~1/s, with the final
         # item always written so the display ends on 100% rather than whatever the last
         # tick happened to catch.
-        $byRel = @{}
-        foreach ($mA in @($Manifest.Albums)) { $byRel[[string]$mA.RelPath] = [long]$mA.Bytes }
-        $totalBytes = [long](@(@($wanted) | ForEach-Object { $byRel[[string]$_.RelPath] } |
+        # $pullBytes, NOT $byRel, and the name is the fix.
+        #
+        # This map was called $byRel, and so is a DIFFERENT map inside
+        # Invoke-PnParallelTransfer -- the function that invokes the callback below, where
+        # it holds RelPath -> the ITEM object rather than RelPath -> bytes. A scriptblock
+        # resolves a variable it does not define by walking the RUNTIME call stack, not the
+        # scope it was written in, so the callback read the pool's map and threw casting an
+        # object to a long. The pool swallows callback faults by design, so Write-PnProgress
+        # was simply never reached and Pull's progress bar never worked once in production.
+        # Found by running a real batch and reading the error stack; no test saw it, because
+        # New-PnLocalTransfer calls the callback directly and never puts the pool on the
+        # stack. Ship was correct only because it happened to name its map $shipBytes.
+        $pullBytes = @{}
+        foreach ($mA in @($Manifest.Albums)) { $pullBytes[[string]$mA.RelPath] = [long]$mA.Bytes }
+        $totalBytes = [long](@(@($wanted) | ForEach-Object { $pullBytes[[string]$_.RelPath] } |
                               Measure-Object -Sum).Sum)
         # $ok is READ, and that is the whole point. See the note on Ship's callback below:
         # a failed album used to advance this bar by its full size, so the display could
@@ -185,7 +197,7 @@ function Invoke-PnPullPhase {
             param($done, $total, $item, $ok)
             if ($ok) {
                 $pp.Moved++
-                $pp.Bytes += [long]$byRel[[string]$item.RelPath]
+                $pp.Bytes += [long]$pullBytes[[string]$item.RelPath]
             }
             # The THROTTLE still keys off $done -- items retired, successful or not -- so
             # the last one always forces a write and the display never ends mid-second.

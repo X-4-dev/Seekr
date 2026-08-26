@@ -394,8 +394,17 @@ function Invoke-PnParallelTransfer {
     $results = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
 
     # The callback is handed the original item, so results have to map back to it.
-    $byRel = @{}
-    foreach ($i in $ordered) { $byRel[[string]$i.RelPath] = $i }
+    #
+    # $pnItemByRel, and the prefix is deliberate. $OnItemDone is a scriptblock written in
+    # the CALLER's function and invoked from here, and PowerShell resolves a variable it
+    # does not define by walking the runtime call stack -- so every local name in this
+    # function is visible inside somebody else's callback, and shadows theirs. This map was
+    # $byRel, Pull's byte map was also $byRel, and Pull's progress bar therefore never
+    # worked: the callback read THIS map and threw casting an item object to a long.
+    # Anything declared here that a callback might also name needs a name a caller would
+    # never pick.
+    $pnItemByRel = @{}
+    foreach ($i in $ordered) { $pnItemByRel[[string]$i.RelPath] = $i }
 
     $total = @($ordered).Count
     $count = [Math]::Min($workers, $total)
@@ -475,7 +484,7 @@ function Invoke-PnParallelTransfer {
                 $done++
                 if ($OnItemDone) {
                     # A reporting fault must never sink a transfer that is working.
-                    try { & $OnItemDone $done $total $byRel[[string]$r.RelPath] $r.Success }
+                    try { & $OnItemDone $done $total $pnItemByRel[[string]$r.RelPath] $r.Success }
                     catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
                 }
             }
