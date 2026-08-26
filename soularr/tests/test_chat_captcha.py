@@ -265,3 +265,122 @@ def test_clear_peer_bans_survives_a_broken_store(s, monkeypatch):
 
     assert "bob" not in s.user_rejections
     assert "rejections" in changed
+
+
+CHALLENGE = ('ProveIt: To prove you are a human downloading these files, please '
+             'type "waffles" in this chat to be added to my whitelist.')
+
+
+def _msg(username, message, direction="In", mid=1):
+    return {"timestamp": "2026-08-19T14:58:06Z", "id": mid, "username": username,
+            "direction": direction, "message": message,
+            "isAcknowledged": False, "wasReplayed": False}
+
+
+@pytest.fixture
+def wired(s, mock_slskd, monkeypatch):
+    """slskd mock with one challenging peer, and the responder enabled."""
+    monkeypatch.setattr(s, "enable_chat_captcha", True)
+    monkeypatch.setattr(chat_captcha, "_own_username", "me")
+    mock_slskd.options.get.return_value = {"soulseek": {"username": "me"}}
+    mock_slskd.conversations.get_all.return_value = [
+        {"username": "bob", "isActive": True, "unAcknowledgedMessageCount": 1,
+         "hasUnAcknowledgedMessages": True}]
+    mock_slskd.conversations.get_messages.return_value = [_msg("bob", CHALLENGE)]
+    return mock_slskd
+
+
+def test_replies_with_the_bare_codeword(wired):
+    assert chat_captcha.poll_conversations_once() == 1
+    wired.conversations.send.assert_called_once_with("bob", "waffles")
+
+
+def test_acknowledges_only_after_a_successful_send(wired):
+    chat_captcha.poll_conversations_once()
+    wired.conversations.acknowledge_all.assert_called_once_with("bob")
+
+
+def test_does_not_acknowledge_when_the_send_fails(wired):
+    wired.conversations.send.side_effect = RuntimeError("network down")
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.acknowledge_all.assert_not_called()
+
+
+def test_does_not_acknowledge_a_message_we_chose_not_to_answer(wired):
+    """Unanswered messages stay unread so the operator still sees them."""
+    wired.conversations.get_messages.return_value = [_msg("bob", "thanks for the files!")]
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.acknowledge_all.assert_not_called()
+    wired.conversations.send.assert_not_called()
+
+
+def test_ignores_outgoing_messages(wired):
+    """
+    Our own replies come back in the same listing with direction "Out" (and
+    id 0). Answering one would be the responder talking to itself.
+    """
+    wired.conversations.get_messages.return_value = [
+        _msg("bob", CHALLENGE, direction="Out", mid=0)]
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.send.assert_not_called()
+
+
+def test_skips_our_own_conversation(wired):
+    """A PM sent to our own username round-trips back to us as an In message."""
+    wired.conversations.get_all.return_value = [
+        {"username": "me", "isActive": True, "unAcknowledgedMessageCount": 1,
+         "hasUnAcknowledgedMessages": True}]
+    wired.conversations.get_messages.return_value = [_msg("me", CHALLENGE)]
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.send.assert_not_called()
+
+
+def test_does_not_reply_twice_to_the_same_word(wired):
+    assert chat_captcha.poll_conversations_once() == 1
+    assert chat_captcha.poll_conversations_once() == 0
+    assert wired.conversations.send.call_count == 1
+
+
+def test_replies_again_when_the_host_rotates_the_word(wired):
+    chat_captcha.poll_conversations_once()
+    rotated = CHALLENGE.replace("waffles", "overdrive")
+    wired.conversations.get_messages.return_value = [_msg("bob", rotated, mid=2)]
+    assert chat_captcha.poll_conversations_once() == 1
+    assert wired.conversations.send.call_args[0] == ("bob", "overdrive")
+
+
+def test_one_broken_peer_does_not_stop_the_others(wired):
+    wired.conversations.get_all.return_value = [
+        {"username": "broken", "hasUnAcknowledgedMessages": True},
+        {"username": "bob", "hasUnAcknowledgedMessages": True}]
+
+    def messages(username, **_kw):
+        if username == "broken":
+            raise RuntimeError("peer exploded")
+        return [_msg("bob", CHALLENGE)]
+
+    wired.conversations.get_messages.side_effect = messages
+    assert chat_captcha.poll_conversations_once() == 1
+    wired.conversations.send.assert_called_once_with("bob", "waffles")
+
+
+def test_clears_bans_on_success(wired, s, monkeypatch):
+    called = []
+    monkeypatch.setattr(chat_captcha, "clear_peer_bans", lambda u: called.append(u) or [])
+    chat_captcha.poll_conversations_once()
+    assert called == ["bob"]
+
+
+def test_ban_clearing_can_be_turned_off(wired, s, monkeypatch):
+    monkeypatch.setattr(s, "chat_clear_bans_on_verify", False)
+    called = []
+    monkeypatch.setattr(chat_captcha, "clear_peer_bans", lambda u: called.append(u) or [])
+    chat_captcha.poll_conversations_once()
+    assert called == []
+    wired.conversations.send.assert_called_once()
+
+
+def test_disabled_responder_does_nothing(wired, s, monkeypatch):
+    monkeypatch.setattr(s, "enable_chat_captcha", False)
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.get_all.assert_not_called()

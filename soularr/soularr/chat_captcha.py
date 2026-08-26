@@ -191,3 +191,110 @@ def clear_peer_bans(username):
     if changed:
         logger.info(f"Captcha verified with {username}; cleared {', '.join(changed)}")
     return changed
+
+
+# Our own Soulseek username, resolved once. Cached because it never changes for
+# the life of the process and the lookup is an HTTP call.
+_own_username = None
+
+
+def own_username():
+    """
+    Our own Soulseek username, or None if slskd will not tell us.
+
+    Needed because a private message addressed to ourselves comes back from the
+    server as an ordinary incoming message - so without this the responder can
+    end up answering itself.
+
+    NOTE: the options payload also contains the Soulseek password. Read only the
+    username from it and never log the whole thing.
+    """
+    global _own_username
+    if _own_username is None:
+        try:
+            _own_username = soularr.slskd.options.get()["soulseek"]["username"]
+        except Exception:
+            logger.warning(
+                "Could not read our own Soulseek username from slskd; the captcha "
+                "responder will skip this poll rather than risk answering itself.",
+                exc_info=True)
+            return None
+    return _own_username
+
+
+def _handle_peer(username, state):
+    """
+    Answer at most one challenge from `username`. Returns True if we replied.
+    """
+    messages = soularr.slskd.conversations.get_messages(
+        username, unAcknowledgedOnly=True)
+    for message in reversed(messages or []):
+        # Our own replies appear in this same listing as "Out". Answering one
+        # would be the responder talking to itself.
+        if (message.get("direction") or "").lower() != "in":
+            continue
+        word, reason = extract_codeword(
+            message.get("message"), extra_cues=soularr.chat_extra_cues)
+        if not word:
+            # Log the two "suspicious but unanswered" cases loudly enough that
+            # new host wording can be collected the way the current corpus was:
+            # a cue with no pattern is probably a template we do not know yet,
+            # and a pattern whose word failed the guard is a possible attempt to
+            # make the account send something it should not.
+            if reason == "no pattern" or reason.startswith("unsafe word"):
+                logger.warning(
+                    f"Not answering {username} ({reason}). Full message: "
+                    f"{normalize_message(message.get('message'))!r}")
+            continue
+        if not should_reply(state, username, word, soularr.chat_reply_cooldown_hours):
+            logger.debug(f"Already answered {username} with {word!r}; skipping.")
+            continue
+
+        soularr.slskd.conversations.send(username, word)
+        logger.info(f"Answered {username}'s chat captcha with {word!r} ({reason})")
+        record_reply(state, username, word, message.get("id"))
+
+        # Only now: acknowledging is visible in the operator's slskd UI, so a
+        # message we did not answer stays unread for them to see.
+        try:
+            soularr.slskd.conversations.acknowledge_all(username)
+        except Exception:
+            logger.debug(f"Could not acknowledge messages from {username}", exc_info=True)
+
+        if soularr.chat_clear_bans_on_verify:
+            clear_peer_bans(username)
+        return True
+    return False
+
+
+def poll_conversations_once():
+    """
+    One pass over slskd's unacknowledged conversations. Returns how many
+    challenges were answered.
+
+    Three guards stand between this and a reply loop: the direction filter, the
+    self-username skip, and the persisted state.
+    """
+    if not soularr.enable_chat_captcha:
+        return 0
+    me = own_username()
+    if me is None:
+        return 0
+
+    state = soularr.load_chat_captcha_state(soularr.chat_captcha_path)
+    replied = 0
+    conversations = soularr.slskd.conversations.get_all(unAcknowledgedOnly=True) or []
+    for conversation in conversations:
+        username = conversation.get("username")
+        if not username or username == me:
+            continue
+        try:
+            if _handle_peer(username, state):
+                replied += 1
+        except Exception:
+            logger.warning(
+                f"Chat captcha check failed for {username}", exc_info=True)
+
+    if replied:
+        soularr.save_chat_captcha_state(soularr.chat_captcha_path, state)
+    return replied
