@@ -1,4 +1,4 @@
-function Wait-PnOutput {
+﻿function Wait-PnOutput {
     <#
         SettleSeconds is not a nicety. A file appears in the directory listing the
         instant Platinum Notes creates it, long before it has finished writing it, so
@@ -97,68 +97,6 @@ function Wait-PnOutputsReady {
         Start-Sleep -Seconds 3
     }
     return $false
-}
-
-function Split-PnPipeBatch {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string[]]$Paths,
-        [int]$MaxBytes = 16384
-    )
-
-    $chunks  = New-Object System.Collections.ArrayList
-    $current = New-Object System.Collections.ArrayList
-    $size    = 0
-
-    foreach ($p in $Paths) {
-        $cost = [System.Text.Encoding]::Default.GetByteCount($p) + 1   # +1 for the '|'
-        if ($current.Count -gt 0 -and ($size + $cost) -gt $MaxBytes) {
-            [void]$chunks.Add([string[]]@($current))
-            $current = New-Object System.Collections.ArrayList
-            $size    = 0
-        }
-        [void]$current.Add($p)
-        $size += $cost
-    }
-    if ($current.Count -gt 0) { [void]$chunks.Add([string[]]@($current)) }
-
-    # The leading comma stops PowerShell unrolling the outer collection on return.
-    # Without it a single-chunk result comes back as that chunk's paths and the caller
-    # cannot tell one chunk of two paths from two chunks.
-    return ,@($chunks)
-}
-
-function Send-PnPipePaths {
-    <#
-        Adds individual FILES to the queue over the named pipe.
-
-        NOT used by the pipeline any more, and it must not be: files added this way are
-        not associated with any folder, so Platinum Notes has no input tree to mirror and
-        writes every output loose into the output folder. Measured 2026-08-21 -- two
-        albums each holding '01 track.flac' produced ONE output file. Kept because it is
-        the mechanism the standalone tools/Invoke-PlatinumNotes.ps1 driver uses, where a
-        handful of ad-hoc files with distinct names is exactly the intended case.
-
-        Use Invoke-PnAddFolder for anything that has to preserve album structure.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string[]]$Paths,
-        [int]$MaxMessageBytes = 16384
-    )
-
-    foreach ($chunk in (Split-PnPipeBatch -Paths $Paths -MaxBytes $MaxMessageBytes)) {
-        $payload = ($chunk -join '|')
-        $bytes   = [System.Text.Encoding]::Default.GetBytes($payload)
-        $pipe    = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'mik-pnpipe', [System.IO.Pipes.PipeDirection]::Out)
-        try {
-            $pipe.Connect(5000)
-            $pipe.Write($bytes, 0, $bytes.Length)
-            $pipe.Flush()
-        }
-        finally { $pipe.Dispose() }
-        Start-Sleep -Milliseconds 250
-    }
 }
 
 function Wait-PnDialogOpen {

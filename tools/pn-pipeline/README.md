@@ -223,8 +223,13 @@ surprises and both are easy to undo by accident.
    Feeding individual file paths over the `mik-pnpipe` named pipe gives PN no folder to
    mirror: every output lands flat in `PnOutputDir` and identically named tracks across
    albums silently overwrite one another (two albums each holding `01 track.flac`
-   produced *one* file). `Invoke-PnAddFolder` is therefore the enqueue path;
-   `Send-PnPipePaths` is kept only for the standalone `Invoke-PlatinumNotes.ps1` driver.
+   produced *one* file). `Invoke-PnAddFolder` is therefore the only enqueue path here.
+
+   The module's pipe-feeding helpers were deleted in 2.15.0: they had been kept "for the
+   standalone `tools/Invoke-PlatinumNotes.ps1` driver", which turned out not to use them —
+   that script is self-contained and carries its own `Send-PnPaths`. Nothing called them.
+   The pipe itself is still used, for one thing only: `Start-PnApplication` waits for
+   `\\.\pipe\mik-pnpipe` to appear as the signal that PN's main window has activated.
 2. **A file appearing is not a file finished.** PN creates an output at the *start* of
    writing it, so "the expected number of files exist" does not mean the batch is done.
    `Wait-PnOutput` requires the output set to stop changing for `SettleSeconds` and

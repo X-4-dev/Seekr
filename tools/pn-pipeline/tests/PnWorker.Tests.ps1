@@ -1,4 +1,4 @@
-BeforeAll {
+﻿BeforeAll {
     Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
 }
 
@@ -122,47 +122,6 @@ Describe 'Test-PnFileReady' {
         }
         $r.Completed | Should -BeFalse
         $r.Reason    | Should -Be 'ceiling'
-    }
-}
-
-Describe 'Split-PnPipeBatch' {
-    It 'keeps a small batch in a single message' {
-        $r = InModuleScope PnPipeline {
-            Split-PnPipeBatch -Paths @('C:\a.flac', 'C:\b.flac') -MaxBytes 4096
-        }
-        @($r).Count    | Should -Be 1
-        @($r[0]).Count | Should -Be 2
-    }
-
-    It 'splits a batch that would exceed the message limit' {
-        $r = InModuleScope PnPipeline {
-            $paths = 1..50 | ForEach-Object { "C:\music\track-$_.flac" }
-            Split-PnPipeBatch -Paths $paths -MaxBytes 200
-        }
-        @($r).Count | Should -BeGreaterThan 1
-        # Every path survives the split exactly once.
-        (($r | ForEach-Object { $_ }) | Measure-Object).Count | Should -Be 50
-    }
-
-    It 'never emits an empty chunk even for one oversized path' {
-        $r = InModuleScope PnPipeline {
-            Split-PnPipeBatch -Paths @('C:\a-very-long-path.flac') -MaxBytes 5
-        }
-        @($r).Count    | Should -Be 1
-        @($r[0]).Count | Should -Be 1
-    }
-
-    It 'keeps every chunk within the byte budget once past the first path' {
-        $r = InModuleScope PnPipeline {
-            $paths = 1..40 | ForEach-Object { "C:\music\some-artist\track-$_.flac" }
-            Split-PnPipeBatch -Paths $paths -MaxBytes 300
-        }
-        foreach ($chunk in $r) {
-            if (@($chunk).Count -gt 1) {
-                [System.Text.Encoding]::Default.GetByteCount(($chunk -join '|')) |
-                    Should -BeLessOrEqual 300
-            }
-        }
     }
 }
 
