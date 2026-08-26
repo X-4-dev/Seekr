@@ -1,4 +1,4 @@
-function New-PnPhaseResult {
+﻿function New-PnPhaseResult {
     param(
         [Parameter(Mandatory)][bool]$Success,
         [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
@@ -48,6 +48,9 @@ function Invoke-PnAssemblePhase {
     $prog = @{ Last = Get-Date; Started = Get-Date }
     $onProgress = {
         param($scanned, $units, $tracks, $bytes)
+        # Beat first, and unconditionally: enumerating a large source is the longest thing
+        # Assemble does and the throttle below would otherwise let it run silent.
+        Write-PnHeartbeat -Config $Config -Activity 'assemble'
         if (((Get-Date) - $prog.Last).TotalSeconds -lt $script:PnAssembleProgressSeconds) { return }
         $prog.Last = Get-Date
         Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message (
@@ -344,6 +347,7 @@ function Invoke-PnStagePhase {
         $dest = [System.IO.Path]::Combine($Config.FailedDir, ("orphaned-output-{0}" -f (Get-Date).ToString('yyyyMMdd-HHmmss')))
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
         foreach ($item in $stray) {
+            Write-PnHeartbeat -Config $Config -Activity 'stage'
             Move-Item -LiteralPath $item.FullName -Destination ([System.IO.Path]::Combine($dest, $item.Name)) -Force
         }
         Add-PnPendingAlert -Config $Config -Message "Orphaned output quarantined to $dest"
@@ -446,6 +450,7 @@ function Invoke-PnCollectPhase {
 
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
+        Write-PnHeartbeat -Config $Config -Activity 'collect'
 
         # Deterministic lookup: PN mirrors the input tree, so outputs are here or nowhere.
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
@@ -641,9 +646,16 @@ function Invoke-PnHousekeepPhase {
     )
 
     # Everything worth keeping has already been copied to FailedDir or shipped.
+    #
+    # This deletes both staging trees -- about 100GB on a full production batch -- with no
+    # loop of its own to report from, so it beats per top-level entry. A watcher that is
+    # deleting is working, and the heartbeat is what stands between "working" and "killed".
     foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {
         Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
-            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+            ForEach-Object {
+                Write-PnHeartbeat -Config $Config -Activity 'housekeep'
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
     }
 
     foreach ($dir in @($Config.PnInputDir, $Config.PnOutputDir)) {

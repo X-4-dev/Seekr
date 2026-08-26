@@ -138,7 +138,7 @@ Describe 'A hung watcher is taken over, a working one is not' {
             Write-PnHeartbeat -Config $c -Activity 'process' -Force
 
             # A live process that is NOT this one, beating normally.
-            Test-PnWatcherTakeover -Config $c -HolderPid 999999 -Now (Get-Date)
+            Test-PnWatcherTakeover -Config $c -Now (Get-Date)
         }
         $r.Takeover | Should -BeFalse
     }
@@ -156,7 +156,7 @@ Describe 'A hung watcher is taken over, a working one is not' {
             Write-PnFileAtomic -Path (Get-PnHeartbeatPath -Config $c) `
                 -Content ([PSCustomObject]@{ Pid = 4; Activity = 'ship'; UpdatedUtc = $stale } | ConvertTo-Json)
 
-            Test-PnWatcherTakeover -Config $c -HolderPid 4 -Now (Get-Date)
+            Test-PnWatcherTakeover -Config $c -Now (Get-Date)
         }
         $r.Takeover | Should -BeFalse
         $r.Reason   | Should -Match 'not a watcher|no longer running'
@@ -170,7 +170,7 @@ Describe 'A hung watcher is taken over, a working one is not' {
             $stale = (Get-Date).AddHours(-3).ToUniversalTime().ToString('o')
             Write-PnFileAtomic -Path (Get-PnHeartbeatPath -Config $c) `
                 -Content ([PSCustomObject]@{ Pid = $PID; Activity = 'ship'; UpdatedUtc = $stale } | ConvertTo-Json)
-            Test-PnWatcherTakeover -Config $c -HolderPid $PID -Now (Get-Date) -IsWatcher { param($id) $true }
+            Test-PnWatcherTakeover -Config $c -Now (Get-Date) -IsWatcher { param($id) $true }
         }
         $r.Takeover | Should -BeFalse
         $r.Reason   | Should -Match 'our own'
@@ -187,7 +187,7 @@ Describe 'A hung watcher is taken over, a working one is not' {
 
             # The shape check is injected so the decision can be tested without starting a
             # real watcher; Start-PnPipeline passes the real one.
-            Test-PnWatcherTakeover -Config $c -HolderPid 4242 -Now (Get-Date) -IsWatcher { param($id) $true }
+            Test-PnWatcherTakeover -Config $c -Now (Get-Date) -IsWatcher { param($id) $true }
         }
         $r.Takeover | Should -BeTrue
         [int]$r.Pid | Should -Be 4242

@@ -1,4 +1,4 @@
-<#
+﻿<#
     Proof that the watcher is still moving.
 
     Everything else in this pipeline recovers now. A crash leaves crash.log and the
@@ -145,7 +145,11 @@ function Test-PnWatcherProcessShape {
     param([Parameter(Mandatory)][int]$ProcessId)
 
     try {
-        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+        # -OperationTimeoutSec, because this whole session has been about calls that block
+        # for ever, and it would be poor form for the hang detector to contain one. WMI can
+        # wedge; a check that cannot answer must answer "no" rather than wait.
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" `
+                             -OperationTimeoutSec 15 -ErrorAction Stop
         if ($null -eq $p) { return $false }
         if ([string]$p.Name -notmatch '^(powershell|pwsh)\.exe$') { return $false }
         return ([string]$p.CommandLine -match 'pn-pipeline\.ps1|Start-PnPipeline')
@@ -166,13 +170,16 @@ function Test-PnWatcherTakeover {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][int]$HolderPid,
         [Parameter(Mandatory)][datetime]$Now,
         # Injected so the decision is testable without starting a real watcher.
         [scriptblock]$IsWatcher
     )
 
-    $no = { param($why) [PSCustomObject]@{ Takeover = $false; Pid = $HolderPid; Reason = $why } }
+    # There is deliberately no -HolderPid. The mutex tells you it is held, not by whom, and
+    # the only pid this may act on is the one in the HEARTBEAT -- the file that also carries
+    # the evidence of being stale. Taking a pid from the caller would let those two disagree,
+    # and the disagreement would be resolved by killing something.
+    $no = { param($why) [PSCustomObject]@{ Takeover = $false; Pid = 0; Reason = $why } }
 
     $stale = [int]$Config['HeartbeatStaleMinutes']
     if ($stale -le 0) { return (& $no 'staleness checking is disabled') }

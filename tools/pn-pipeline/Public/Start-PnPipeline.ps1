@@ -170,7 +170,7 @@ function Start-PnPipeline {
         # on, a heartbeat present, older than HeartbeatStaleMinutes, naming somebody else,
         # and a pid that still looks like a watcher. Absent is never stale -- killing on a
         # missing heartbeat would be killing on ignorance.
-        $t = Test-PnWatcherTakeover -Config $Config -HolderPid 0 -Now (Get-Date)
+        $t = Test-PnWatcherTakeover -Config $Config -Now (Get-Date)
         if (-not $t.Takeover) {
             Write-Warning "Another PnPipeline watcher is already running ($($t.Reason))."
             return
