@@ -38,6 +38,14 @@
     How long after logon to start, letting the desktop finish coming up before Platinum
     Notes is launched into it. 0 to start immediately.
 
+.PARAMETER RepeatMinutes
+    How often a SECOND, repeating trigger re-fires, which is the only thing that brings a
+    CRASHED watcher back. Task Scheduler's "restart if the task fails" does not: measured,
+    it does not fire for an action that exits non-zero, which is exactly how the watcher
+    stopped on 2026-08-26. It costs nothing while a watcher is alive --
+    MultipleInstances=IgnoreNew discards the tick. 0 disables it, which is only sensible
+    if something else is watching the watcher.
+
 .EXAMPLE
     .\Register-PnScheduledTask.ps1 -WhatIf
 .EXAMPLE
@@ -50,8 +58,9 @@ param(
     [string]$TaskName     = 'PnPipeline',
     [string]$ScriptRoot,
     [string]$User         = [Security.Principal.WindowsIdentity]::GetCurrent().Name,
-    [ValidateRange(0, 60)][int]$DelayMinutes = 1,
-    [ValidateRange(0, 10)][int]$Priority     = 5
+    [ValidateRange(0, 60)][int]$DelayMinutes  = 1,
+    [ValidateRange(0, 10)][int]$Priority      = 5,
+    [ValidateRange(0, 1440)][int]$RepeatMinutes = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +114,46 @@ if ($DelayMinutes -gt 0) {
     catch { Write-Warning "could not set the logon delay on this build: $($_.Exception.Message)" }
 }
 
+# THE WATCHDOG, a SECOND trigger, and it is not decoration. RestartCount does NOT do this
+# job and neither does a repetition hung off the logon trigger above.
+#
+# MEASURED 2026-08-26. A task registered exactly as this script registers one, with
+# RestartOnFailure Count=3 Interval=PT1M verified present in the registered XML (at
+# Settings/RestartOnFailure/Count -- NOT Settings/RestartCount, which does not exist and
+# reads back empty), whose action exited 1:
+#
+#     t+0m : 1 run(s)  LastTaskResult=1  State=Ready  NextRun=''
+#     t+4m : 1 run(s)  LastTaskResult=1  State=Ready  NextRun=''
+#
+# It never restarted. "Restart if the task fails" fires when Task Scheduler cannot START
+# the task, not when the program runs and returns failure -- so a watcher that CRASHED,
+# which is the only way it stops without being asked to, is never brought back by it.
+# That is exactly what happened on 2026-08-26: it died mid-batch and stayed dead.
+#
+# The repetition has to hang off a trigger of its OWN. Measured the same day: the same
+# repetition attached to the LOGON trigger registered perfectly and fired not once, because
+# a trigger's repetition begins when that trigger's EVENT happens, and a logon trigger's
+# event is a logon -- not a crash, and not Start-ScheduledTask. A repeating time trigger
+# starts at its boundary and repeats from there, so it keeps ticking for the life of the
+# session; a probe with PT1M ran 5 times in 5 minutes against the same crashing action.
+#
+# It costs nothing while a watcher is alive: MultipleInstances=IgnoreNew discards the tick,
+# and Start-PnPipeline's Global mutex is a second guard. A dead watcher comes back within
+# RepeatMinutes, whatever killed it -- which is the point, because whatever killed it is
+# the thing nobody predicted.
+$triggers = @($trigger)
+if ($RepeatMinutes -gt 0) {
+    try {
+        $triggers += New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+            -RepetitionInterval (New-TimeSpan -Minutes $RepeatMinutes)
+    }
+    catch {
+        Write-Warning ("could not build the repeating watchdog trigger on this build: " +
+                       "$($_.Exception.Message). A CRASHED watcher will NOT restart itself; " +
+                       "check .\pn-control.ps1 status after any unexplained stop.")
+    }
+}
+
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
 
 $settings = New-ScheduledTaskSettingsSet `
@@ -117,7 +166,7 @@ $settings = New-ScheduledTaskSettingsSet `
 
 if (-not $PSCmdlet.ShouldProcess($TaskName, 'register scheduled task')) { return }
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers `
     -Principal $principal -Settings $settings -Force | Out-Null
 
 # ---------------------------------------------------------------------------------------
@@ -140,6 +189,19 @@ $checks = @(
     @{ Name = 'RunOnlyIfIdle';   Got = $(if ($x.Task.Settings.RunOnlyIfIdle) { [string]$x.Task.Settings.RunOnlyIfIdle } else { 'false' }); Want = 'false' }
     @{ Name = 'runs as';         Got = $regUser;                                       Want = $User }
     @{ Name = 'trigger user';    Got = [string]$x.Task.Triggers.LogonTrigger.UserId;   Want = $User }
+
+    # The watchdog, checked because it is the ONLY thing that restarts a crashed watcher
+    # and because a setting that silently fails to register is this script's whole reason
+    # for verifying from the XML rather than from what it asked for.
+    #
+    # Note the PATH. RestartCount is NOT a direct child of <Settings> -- it lives at
+    # Settings/RestartOnFailure/Count, and reading $x.Task.Settings.RestartCount returns an
+    # empty string for a task that has it set perfectly well. That cost an hour and a wrong
+    # diagnosis on 2026-08-26; anything added here must be checked against the raw XML
+    # (Export-ScheduledTask | Select-Object -ExpandProperty ...) and not guessed.
+    @{ Name = 'watchdog repeat'; Got = [string]$x.Task.Triggers.TimeTrigger.Repetition.Interval
+                                 Want = $(if ($RepeatMinutes -gt 0) { "PT${RepeatMinutes}M" } else { '' }) }
+    @{ Name = 'restart-on-fail'; Got = [string]$x.Task.Settings.RestartOnFailure.Count;  Want = '3' }
 )
 
 Write-Host 'registered definition:'
