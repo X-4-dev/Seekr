@@ -25,6 +25,8 @@ import time
 import unicodedata
 import logging
 
+import soularr
+
 logger = logging.getLogger("soularr")
 
 # At least one of these must appear for a message to be considered a challenge.
@@ -123,3 +125,69 @@ def record_reply(state, username, word, message_id, now=None):
         "at": now,
         "message_id": message_id,
     }
+
+
+def clear_peer_bans(username):
+    """
+    Release a peer that has just proved itself, so Soularr will search and
+    download from it again. Returns the names of the stores actually changed.
+
+    A ProveIt host denies the upload while we are unverified, which is
+    indistinguishable from an ordinary rejecting peer - so by the time the
+    captcha is answered our own accounting has usually banned it. Without this
+    the reply is cosmetic.
+
+    Each store is cleared independently and defensively: one failing must not
+    prevent the others, because a partial release still helps and the peer is
+    retried on the next cycle either way.
+
+    Deliberately NOT touched: a username listed by hand in config.ini's
+    ignored_users. refresh_ignored_users re-adds those on every rebuild, and a
+    captcha reply must not override a deliberate operator block.
+    """
+    changed = []
+
+    try:
+        bans = soularr.load_rejected_users(
+            soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+        if username in bans:
+            del bans[username]
+            soularr.save_rejected_users(soularr.rejected_users_path, bans)
+            changed.append("rejected_users")
+    except Exception:
+        logger.warning(f"Could not clear the auto-ban for {username}", exc_info=True)
+
+    try:
+        if username in soularr.user_rejections:
+            del soularr.user_rejections[username]
+            soularr.save_rejections(soularr.rejections_path, soularr.user_rejections)
+            changed.append("rejections")
+    except Exception:
+        logger.warning(f"Could not clear the rejection tally for {username}", exc_info=True)
+
+    try:
+        blocklist = soularr.load_download_blocklist(
+            soularr.download_blocklist_path, soularr.download_block_decay_hours)
+        # Match on the stored username rather than splitting the key: the key is
+        # "{album_id}|{username}" and a '|' inside a username would break a split.
+        doomed = [k for k, v in blocklist.items()
+                  if isinstance(v, dict) and v.get("username") == username]
+        if doomed:
+            with soularr.download_blocklist_lock:
+                for key in doomed:
+                    blocklist.pop(key, None)
+            soularr.save_download_blocklist(soularr.download_blocklist_path, blocklist)
+            changed.append("download_blocklist")
+    except Exception:
+        logger.warning(f"Could not clear download blocks for {username}", exc_info=True)
+
+    # Rebuild the in-memory list last - this is what makes the release visible
+    # to the running daemon without a restart.
+    try:
+        soularr.refresh_ignored_users()
+    except Exception:
+        logger.debug("Could not refresh ignored users", exc_info=True)
+
+    if changed:
+        logger.info(f"Captcha verified with {username}; cleared {', '.join(changed)}")
+    return changed

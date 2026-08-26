@@ -196,3 +196,72 @@ def test_replayed_prompt_after_restart_is_not_reanswered(s):
     s.save_chat_captcha_state(s.chat_captcha_path, state)
     reloaded = s.load_chat_captcha_state(s.chat_captcha_path)
     assert chat_captcha.should_reply(reloaded, "bob", "waffles", 24, now=1100.0) is False
+
+
+def test_clear_peer_bans_removes_from_all_three_stores(s, monkeypatch):
+    s.save_rejected_users(s.rejected_users_path, {"bob": "2026-08-01 00:00:00", "eve": "2026-08-01 00:00:00"})
+    s.user_rejections = {"bob": ["2026-08-01 00:00:00"], "eve": ["2026-08-01 00:00:00"]}
+    s.save_rejections(s.rejections_path, s.user_rejections)
+    s.save_download_blocklist(s.download_blocklist_path, {
+        "10|bob": {"album_id": 10, "username": "bob", "failures": 3, "blocked_at": "2026-08-01 00:00:00"},
+        "11|bob": {"album_id": 11, "username": "bob", "failures": 1, "blocked_at": "2026-08-01 00:00:00"},
+        "10|eve": {"album_id": 10, "username": "eve", "failures": 2, "blocked_at": "2026-08-01 00:00:00"},
+    })
+
+    changed = chat_captcha.clear_peer_bans("bob")
+
+    assert "bob" not in s.load_rejected_users(s.rejected_users_path, 0)
+    assert "eve" in s.load_rejected_users(s.rejected_users_path, 0)
+    assert "bob" not in s.user_rejections
+    assert "eve" in s.user_rejections
+    remaining = s.load_download_blocklist(s.download_blocklist_path, 0)
+    assert set(remaining) == {"10|eve"}
+    assert set(changed) == {"rejected_users", "rejections", "download_blocklist"}
+
+
+def test_clear_peer_bans_is_a_noop_for_an_unbanned_peer(s):
+    assert chat_captcha.clear_peer_bans("nobody") == []
+
+
+def test_clear_peer_bans_releases_the_live_ignored_list(s, monkeypatch):
+    import configparser
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"Search Settings": {"ignored_users": "some_username"}})
+    monkeypatch.setattr(s, "config", cfg)
+    s.save_rejected_users(s.rejected_users_path, {"bob": "2026-08-01 00:00:00"})
+    s.refresh_ignored_users()
+    assert "bob" in s.ignored_users
+
+    chat_captcha.clear_peer_bans("bob")
+
+    assert "bob" not in s.ignored_users
+
+
+def test_clear_peer_bans_never_releases_a_manual_config_block(s, monkeypatch):
+    """
+    A username the operator put in config.ini's ignored_users is a deliberate,
+    permanent block. refresh_ignored_users re-adds it on every rebuild, and a
+    captcha reply must not silently override the operator's decision.
+    """
+    import configparser
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"Search Settings": {"ignored_users": "some_username"}})
+    monkeypatch.setattr(s, "config", cfg)
+
+    chat_captcha.clear_peer_bans("some_username")
+    s.refresh_ignored_users()
+
+    assert "some_username" in s.ignored_users
+
+
+def test_clear_peer_bans_survives_a_broken_store(s, monkeypatch):
+    """A failure in one store must not stop the others being cleared."""
+    def boom(*_a, **_kw):
+        raise OSError("disk on fire")
+    monkeypatch.setattr(s, "load_rejected_users", boom)
+    s.user_rejections = {"bob": ["2026-08-01 00:00:00"]}
+
+    changed = chat_captcha.clear_peer_bans("bob")
+
+    assert "bob" not in s.user_rejections
+    assert "rejections" in changed
