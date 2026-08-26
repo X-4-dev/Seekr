@@ -39,7 +39,34 @@ function Invoke-PnLogPrune {
 
     if (-not (Test-Path -LiteralPath $Config.LogDir)) { return }
     $cutoff = (Get-Date).AddDays(-1 * [int]$Config.LogRetentionDays)
-    Get-ChildItem -LiteralPath $Config.LogDir -Filter 'pipeline-*.log' -File |
+    Get-ChildItem -LiteralPath $Config.LogDir -Filter 'pipeline-*.log' -File `
+                  -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -lt $cutoff } |
-        Remove-Item -Force
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    # crash.log is one FILE, not one per day, so a retention cutoff says nothing about it.
+    # pn-pipeline.ps1 appends to it deliberately -- a repeating crash must not overwrite
+    # its own history -- which left it the only thing in a directory with a retention
+    # policy that had no ceiling at all. A crash loop restarting every five minutes writes
+    # ~10 lines a time, indefinitely.
+    #
+    # Trimmed by SIZE and from the FRONT: the newest records are the ones worth keeping,
+    # and a pruner that kept the oldest would be worse than none. The marker line is left
+    # behind so nobody reads a truncated first entry as the whole story.
+    $crash = [System.IO.Path]::Combine($Config.LogDir, 'crash.log')
+    $cap   = 512KB
+    try {
+        if ([System.IO.File]::Exists($crash) -and (Get-Item -LiteralPath $crash).Length -gt $cap) {
+            $lines = @(Get-Content -LiteralPath $crash -ErrorAction Stop)
+            $keep  = [int][math]::Max(200, [math]::Floor($lines.Count / 2))
+            $tail  = @($lines | Select-Object -Last $keep)
+            Write-PnFileAtomic -Path $crash -Content ((@(
+                "*** trimmed $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'): $($lines.Count - $tail.Count) older line(s) dropped ***"
+            ) + $tail) -join [Environment]::NewLine)
+        }
+    }
+    catch {
+        # Never worth failing a tick over. The next one tries again.
+        Write-Verbose "crash.log prune skipped: $($_.Exception.Message)"
+    }
 }

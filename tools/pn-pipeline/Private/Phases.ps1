@@ -508,12 +508,26 @@ function Invoke-PnShipPhase {
         # batch, which would have landed here as destruction rather than a halt.
         #
         # Quarantine saves the input half, which is still on disk and is what makes the
-        # album recoverable with `retry`. It is deliberately eager: a momentary blip costs
-        # one needless quarantine and an operator one command, where the old reading cost
-        # the album.
+        # album recoverable with `retry`.
+        #
+        # But look TWICE first. The fault that provoked all of this was momentary -- the
+        # directory was still there when the operator counted afterwards, and had merely
+        # been unreadable for an instant. Quarantining on the first refusal turns a blip
+        # into a manual `retry`, and this branch is rare enough that a short pause costs
+        # nothing: it runs only for an album that has already failed once.
+        #
+        # Once, not until it works. A blip is absorbed; a directory that is genuinely gone
+        # still quarantines on this tick instead of holding the phase open.
+        if (-not (Test-Path -LiteralPath $outDir)) {
+            $pause = [int]$Config['OutputRecheckMs']
+            if ($pause -le 0) { $pause = 750 }
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "mastered output did not answer; looking again in ${pause}ms"
+            Start-Sleep -Milliseconds $pause
+        }
         if (-not (Test-Path -LiteralPath $outDir)) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
-                -Reason 'its mastered output was gone or unreadable when Ship came to send it'
+                -Reason 'its mastered output was gone or unreadable when Ship came to send it, and still gone on a second look'
             continue
         }
 

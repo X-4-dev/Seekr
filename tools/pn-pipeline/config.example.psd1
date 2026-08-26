@@ -76,5 +76,12 @@
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
     LogRetentionDays     = 30
+
+    # How long Ship waits before looking a second time at a mastered output directory that
+    # did not answer, before giving up and quarantining the album. The fault this exists
+    # for was momentary -- a directory unreadable for an instant, present again afterwards
+    # -- and this branch only runs for an album that has already failed once, so the pause
+    # costs nothing on a healthy batch. Set it to 0 for the default.
+    OutputRecheckMs      = 750
     SummaryTime          = '08:00'
 }
