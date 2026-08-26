@@ -68,7 +68,12 @@ function Save-PnAttemptTable {
     }
     $lines = foreach ($k in $Table.Keys) { "    $k = $([int]$Table[$k])" }
     $body  = "@{`n" + ($lines -join "`n") + "`n}"
-    Set-Content -LiteralPath (Get-PnAttemptPath -Config $Config -Key $Key) -Value $body -Encoding UTF8
+
+    # Atomic for the same reason manifest.json is. Get-PnAttemptTable reads this back
+    # through Import-PowerShellDataFile inside a try/catch, so a torn one is not fatal --
+    # it is worse than fatal in a quiet way: it parses as nothing, reports zero attempts,
+    # and silently resets a retry budget that was counting up towards a quarantine.
+    Write-PnFileAtomic -Path (Get-PnAttemptPath -Config $Config -Key $Key) -Content $body
 }
 
 function Get-PnAttempt {

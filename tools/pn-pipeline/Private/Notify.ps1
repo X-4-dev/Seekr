@@ -88,13 +88,32 @@ function Invoke-PnDailySummaryCheck {
 
     $stampPath = [System.IO.Path]::Combine($Config.StateDir, 'last-summary')
     $today     = $Now.ToString('yyyy-MM-dd')
-    if (Test-Path -LiteralPath $stampPath) {
-        if ((Get-Content -LiteralPath $stampPath -Raw).Trim() -eq $today) { return }
-    }
 
+    # `(Get-Content -Raw).Trim()` is what stood here, and Get-Content -Raw returns $null
+    # for a ZERO-LENGTH file -- so a stamp torn by a write interrupted between truncate and
+    # content threw "You cannot call a method on a null-valued expression." This runs at the
+    # top of EVERY tick, before anything else, and outside the per-phase catch: an empty
+    # stamp was a watcher that died instantly on every start, for ever, in silence.
+    # [string]$null is '', so the cast is the whole guard.
+    $stamp = ''
+    try { $stamp = [string](Read-PnFileWithRetry -Path $stampPath) } catch { $stamp = '' }
+    if ($stamp.Trim() -eq $today) { return }
+
+    # The summary is counted FROM the log, so a log it cannot read is not a summary of
+    # zero -- it is no summary yet. `watch` and `status` both tail this file and a holder
+    # that shares nothing is ordinary on Windows. Sending "0 batches, 0 albums" and then
+    # stamping the day would make a transient lock the day's final word, and "0 batches"
+    # reads exactly like a quiet day. Defer instead: no send, no stamp, and the next tick
+    # five minutes later sends a true one.
     $logFile = [System.IO.Path]::Combine($Config.LogDir, ("pipeline-{0}.log" -f $today))
     $lines   = @()
-    if (Test-Path -LiteralPath $logFile) { $lines = @(Get-Content -LiteralPath $logFile) }
+    if (Test-Path -LiteralPath $logFile) {
+        try { $lines = @(Get-Content -LiteralPath $logFile -ErrorAction Stop) }
+        catch {
+            Write-Verbose "daily summary deferred; cannot read $logFile : $($_.Exception.Message)"
+            return
+        }
+    }
 
     # Fields are: stamp, level, event, batch, album, message.
     #
@@ -117,8 +136,8 @@ function Invoke-PnDailySummaryCheck {
 
     Send-PnDailySummary -Config $Config -Batches $batches -Albums $albums -GBMoved $gb -Quarantined $quarantined
 
-    if (-not (Test-Path -LiteralPath $Config.StateDir)) {
-        New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
-    }
-    Set-Content -LiteralPath $stampPath -Value $today -Encoding UTF8
+    # Atomic, and paired with the Read-PnFileWithRetry above -- the two only work together.
+    # A plain Set-Content is what produced the zero-length window this function used to die
+    # on, and manifest.json and progress.json were moved off it for the same reason.
+    Write-PnFileAtomic -Path $stampPath -Content $today
 }
