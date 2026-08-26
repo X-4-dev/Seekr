@@ -236,7 +236,19 @@ if ($null -ne $w.DefaultPassword) {
 $lp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
 if (-not [string]::IsNullOrWhiteSpace([string]$lp.LegalNoticeCaption) -or
     -not [string]::IsNullOrWhiteSpace([string]$lp.LegalNoticeText)) {
-    Write-Warning '  A logon banner (LegalNoticeCaption/Text) is set. Auto-logon halts at it and nobody is there to click OK.'
+    # Worth spelling out, because this is the one finding here that survives a REBOOT and
+    # takes the whole pipeline with it. Winlogon shows the banner BEFORE completing
+    # auto-logon and waits for OK, so the machine boots to a banner with no session: the
+    # at-logon trigger never fires. Neither does the watchdog -- the task's principal is
+    # InteractiveToken (S4U would run it in session 0, where Platinum Notes has no
+    # desktop), and Task Scheduler will not run an InteractiveToken task with nobody
+    # logged on. So a rebooted server stays down until a human clicks OK.
+    Write-Warning '  A logon banner (LegalNoticeCaption/Text) is set, and auto-logon HALTS at it.'
+    Write-Warning '  After any reboot this machine sits at the banner with no session: the at-logon'
+    Write-Warning '  trigger never fires, and the watchdog cannot help either (an InteractiveToken'
+    Write-Warning '  task needs somebody logged on). The pipeline stays down until a human clicks OK.'
+    Write-Warning '  Inspect:  Get-ItemProperty ''HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'' | Select LegalNotice*'
+    Write-Warning '  Clear it (only if no policy requires it) with Remove-ItemProperty on those two values.'
 }
 
 Write-Host ''
