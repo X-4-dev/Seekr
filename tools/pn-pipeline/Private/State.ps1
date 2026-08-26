@@ -1,4 +1,4 @@
-function Get-PnEnabledPath {
+﻿function Get-PnEnabledPath {
     param([Parameter(Mandatory)][hashtable]$Config)
     return ([System.IO.Path]::Combine($Config.StateDir, 'enabled'))
 }
@@ -28,9 +28,26 @@ function Set-PnEnabled {
 }
 
 function Get-PnAttemptPath {
+    <#
+        $Kind is a NAMESPACE, and it is load-bearing.
+
+        Two different questions are counted here. 'attempt' counts album retries, and
+        Test-PnAnyAttemptRecorded below gates a whole expensive filter on whether any of
+        them exist -- one directory listing standing in for an MD5 and a Test-Path per
+        album across the entire source, on every poll. 'fault' counts unhandled throws per
+        phase, for the watcher's backstop.
+
+        Fault counters were first written through this same function, so they landed as
+        `attempts-fault_<batch>_<phase>-<hash>.psd1` and matched the `attempts-*.psd1`
+        glob. One fault anywhere then told Assemble that album retry records existed, and
+        it ran thousands of hashes per poll to answer "no" every time. Correctness was
+        never affected -- a fault key cannot match an album key -- which is precisely what
+        made it invisible.
+    #>
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][string]$Key
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
     # Keys contain path separators; flatten them into a single safe file name. The hash
     # suffix keeps two different keys that flatten to the same characters (say
@@ -44,15 +61,20 @@ function Get-PnAttemptPath {
     $md5.Dispose()
     $hash  = [System.BitConverter]::ToString($bytes).Replace('-', '').Substring(0, 8)
 
-    return ([System.IO.Path]::Combine($Config.StateDir, "attempts-$safe-$hash.psd1"))
+    # The hash is over the KEY alone, so the same key in both namespaces differs only by
+    # the prefix -- which is what keeps them apart on disk and legible to a human reading
+    # the state directory.
+    $prefix = if ($Kind -eq 'fault') { 'faults' } else { 'attempts' }
+    return ([System.IO.Path]::Combine($Config.StateDir, "$prefix-$safe-$hash.psd1"))
 }
 
 function Get-PnAttemptTable {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][string]$Key
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
-    $path = Get-PnAttemptPath -Config $Config -Key $Key
+    $path = Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind
     if (-not (Test-Path -LiteralPath $path)) { return @{} }
     try { return (Import-PowerShellDataFile -LiteralPath $path) } catch { return @{} }
 }
@@ -61,7 +83,8 @@ function Save-PnAttemptTable {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
-        [Parameter(Mandatory)][hashtable]$Table
+        [Parameter(Mandatory)][hashtable]$Table,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
     if (-not (Test-Path -LiteralPath $Config.StateDir)) {
         New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
@@ -73,7 +96,7 @@ function Save-PnAttemptTable {
     # through Import-PowerShellDataFile inside a try/catch, so a torn one is not fatal --
     # it is worse than fatal in a quiet way: it parses as nothing, reports zero attempts,
     # and silently resets a retry budget that was counting up towards a quarantine.
-    Write-PnFileAtomic -Path (Get-PnAttemptPath -Config $Config -Key $Key) -Content $body
+    Write-PnFileAtomic -Path (Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind) -Content $body
 }
 
 function Get-PnAttempt {
@@ -81,9 +104,10 @@ function Get-PnAttempt {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
-        [Parameter(Mandatory)][string]$Phase
+        [Parameter(Mandatory)][string]$Phase,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
-    $t = Get-PnAttemptTable -Config $Config -Key $Key
+    $t = Get-PnAttemptTable -Config $Config -Key $Key -Kind $Kind
     if ($t.ContainsKey($Phase)) { return [int]$t[$Phase] }
     return 0
 }
@@ -93,14 +117,15 @@ function Add-PnAttempt {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
-        [Parameter(Mandatory)][string]$Phase
+        [Parameter(Mandatory)][string]$Phase,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
-    $t = Get-PnAttemptTable -Config $Config -Key $Key
+    $t = Get-PnAttemptTable -Config $Config -Key $Key -Kind $Kind
     $n = 0
     if ($t.ContainsKey($Phase)) { $n = [int]$t[$Phase] }
     $n++
     $t[$Phase] = $n
-    Save-PnAttemptTable -Config $Config -Key $Key -Table $t
+    Save-PnAttemptTable -Config $Config -Key $Key -Table $t -Kind $Kind
     return $n
 }
 
@@ -108,9 +133,10 @@ function Clear-PnAttempt {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][string]$Key
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
-    $path = Get-PnAttemptPath -Config $Config -Key $Key
+    $path = Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 
@@ -139,7 +165,8 @@ function Test-PnAttemptExceeded {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
-        [Parameter(Mandatory)][string]$Phase
+        [Parameter(Mandatory)][string]$Phase,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
     )
-    return ((Get-PnAttempt -Config $Config -Key $Key -Phase $Phase) -ge [int]$Config.MaxTransientAttempts)
+    return ((Get-PnAttempt -Config $Config -Key $Key -Phase $Phase -Kind $Kind) -ge [int]$Config.MaxTransientAttempts)
 }

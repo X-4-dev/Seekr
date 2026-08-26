@@ -1,4 +1,4 @@
-function Get-PnDrainPath {
+﻿function Get-PnDrainPath {
     param([Parameter(Mandatory)][hashtable]$Config)
     return ([System.IO.Path]::Combine($Config.StateDir, 'drain'))
 }
@@ -82,14 +82,17 @@ function Invoke-PnBatchCycle {
 
             # Its OWN key, not the batch id every phase already counts against: Ship and
             # Pull clear that key wholesale when they succeed, and a fault counter that a
-            # neighbouring success resets is not a bound on anything.
-            $faultKey = "fault|$($Manifest.BatchId)|$activity"
+            # neighbouring success resets is not a bound on anything. And its own KIND, so
+            # it lands as faults-*.psd1 -- see Get-PnAttemptPath. Sharing the attempts-*
+            # namespace made one fault anywhere tell Assemble that album retry records
+            # existed, which costs an MD5 and a Test-Path per album on every poll.
+            $faultKey = "$($Manifest.BatchId)|$activity"
 
-            $n = Add-PnAttempt -Config $Config -Key $faultKey -Phase 'fault'
+            $n = Add-PnAttempt -Config $Config -Key $faultKey -Phase 'fault' -Kind 'fault'
             Write-PnLog -Config $Config -Level 'ERROR' -Event $activity -Batch $Manifest.BatchId `
                 -Message "unhandled fault in $activity (attempt $n): $detail"
 
-            if (Test-PnAttemptExceeded -Config $Config -Key $faultKey -Phase 'fault') {
+            if (Test-PnAttemptExceeded -Config $Config -Key $faultKey -Phase 'fault' -Kind 'fault') {
                 Add-PnPendingAlert -Config $Config `
                     -Message "Batch $($Manifest.BatchId) gave up in $activity after $n unhandled fault(s): $detail"
                 return [PSCustomObject]@{
@@ -115,7 +118,7 @@ function Invoke-PnBatchCycle {
         }
 
         # The phase came back on its own terms, so any fault it survived earlier is spent.
-        Clear-PnAttempt -Config $Config -Key "fault|$($Manifest.BatchId)|$activity"
+        Clear-PnAttempt -Config $Config -Key "$($Manifest.BatchId)|$activity" -Kind 'fault'
     }
 
     return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = "batch $($Manifest.BatchId) complete" }
