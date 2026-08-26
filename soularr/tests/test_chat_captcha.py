@@ -384,3 +384,51 @@ def test_disabled_responder_does_nothing(wired, s, monkeypatch):
     monkeypatch.setattr(s, "enable_chat_captcha", False)
     assert chat_captcha.poll_conversations_once() == 0
     wired.conversations.get_all.assert_not_called()
+
+
+def test_worker_stops_on_shutdown(s, monkeypatch):
+    monkeypatch.setattr(s, "enable_chat_captcha", True)
+    monkeypatch.setattr(s, "chat_poll_interval", 0)
+    calls = []
+
+    def one_pass():
+        calls.append(1)
+        s.shutdown_event.set()
+        return 0
+
+    monkeypatch.setattr(chat_captcha, "poll_conversations_once", one_pass)
+    chat_captcha.chat_captcha_worker()
+    assert calls == [1]
+
+
+def test_worker_survives_a_failing_pass(s, monkeypatch):
+    monkeypatch.setattr(s, "enable_chat_captcha", True)
+    monkeypatch.setattr(s, "chat_poll_interval", 0)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("slskd went away")
+        s.shutdown_event.set()
+        return 0
+
+    monkeypatch.setattr(chat_captcha, "poll_conversations_once", flaky)
+    chat_captcha.chat_captcha_worker()
+    assert len(calls) == 2
+
+
+def test_thread_not_started_when_disabled(s, monkeypatch):
+    monkeypatch.setattr(s, "enable_chat_captcha", False)
+    assert chat_captcha.start_chat_captcha_thread() is None
+
+
+def test_thread_started_when_enabled(s, monkeypatch):
+    monkeypatch.setattr(s, "enable_chat_captcha", True)
+    monkeypatch.setattr(s, "chat_poll_interval", 0)
+    monkeypatch.setattr(chat_captcha, "poll_conversations_once",
+                        lambda: s.shutdown_event.set() or 0)
+    thread = chat_captcha.start_chat_captcha_thread()
+    assert thread is not None
+    thread.join(timeout=5)
+    assert not thread.is_alive()

@@ -22,6 +22,7 @@ So neither is redundant, but they are not equals: never drop the pattern.
 """
 import re
 import time
+import threading
 import unicodedata
 import logging
 
@@ -298,3 +299,40 @@ def poll_conversations_once():
     if replied:
         soularr.save_chat_captcha_state(soularr.chat_captcha_path, state)
     return replied
+
+
+def chat_captcha_worker():
+    """
+    Poll for captcha challenges until shutdown.
+
+    This is a thread rather than a per-cycle hook for a specific reason:
+    continuous mode enters one long-lived windowed cycle and blocks there until
+    shutdown (see daemon._run_continuous), so anything hung off discrete-cycle
+    work would never run in that configuration - which is the configuration the
+    operator actually runs.
+
+    The wait blocks on shutdown_event, so a stop is honoured immediately rather
+    than at the end of a poll interval.
+    """
+    logger.info(
+        f"Chat captcha responder started (polling every {soularr.chat_poll_interval}s)")
+    while not soularr.shutdown_event.is_set():
+        try:
+            poll_conversations_once()
+        except Exception:
+            # Never let one bad pass end the thread - a transient slskd outage
+            # must not silently disable the responder for the rest of the run.
+            logger.exception("Chat captcha poll failed; will retry next interval.")
+        if soularr.shutdown_event.wait(timeout=max(0, soularr.chat_poll_interval)):
+            break
+    logger.info("Chat captcha responder stopped.")
+
+
+def start_chat_captcha_thread():
+    """Start the responder if it is enabled. Returns the thread, or None."""
+    if not soularr.enable_chat_captcha:
+        return None
+    thread = threading.Thread(
+        target=chat_captcha_worker, name="chat-captcha", daemon=True)
+    thread.start()
+    return thread

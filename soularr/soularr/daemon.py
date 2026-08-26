@@ -318,6 +318,11 @@ def run_daemon():
         return asked_to_stop
     soularr.update_status(state="running", slskd_healthy=True)
 
+    # Captcha responder: started only after slskd is proven healthy, so it never
+    # polls an API that is not answering. Daemon thread - it holds no state that
+    # must be flushed, and shutdown_event stops it within one wait.
+    soularr.start_chat_captcha_thread()
+
     # Phase 4.2: continuous mode — one long-lived windowed stream with a background
     # wanted-list refresher, instead of discrete cycles. Only when a refresh
     # interval is set AND the windowed path is active (continuous refresh has no
