@@ -31,7 +31,22 @@ public class PnUi {
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+    // ShowWindowASYNC, and never plain ShowWindow, for the same reason as
+    // SendMessageTimeout below: this is called on Platinum Notes' window, which belongs to
+    // another process, in the routine that runs immediately before the clicks.
+    //
+    // MEASURED 2026-08-26 against a window whose UI thread was deliberately blocked:
+    //     ShowWindow(SW_RESTORE)   : STILL BLOCKED after 8020 ms
+    //     ShowWindow(SW_MINIMIZE)  : returned after 202 ms
+    //     ShowWindowAsync(RESTORE) : returned after 166 ms
+    //     SetForegroundWindow      : returned after 166 ms
+    //     IsIconic                 : returned after 186 ms
+    //
+    // A restore has to be acknowledged by the owning thread; async posts and returns.
+    // Nothing here reads the result -- every call site is [void] and
+    // Assert-PnForegroundWindow re-checks GetForegroundWindow afterwards with retries --
+    // so the asynchronous form is the better fit as well as the safe one.
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     // SendMessageTIMEOUT, and never plain SendMessage. SendMessage blocks the CALLING
@@ -272,7 +287,7 @@ function Set-PnForeground {
         -SetForeground {
             param($Attempt)
 
-            if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindow($Handle, 9) }
+            if ([PnUi]::IsIconic($Handle)) { [void][PnUi]::ShowWindowAsync($Handle, 9) }
 
             # A synthetic ALT tap makes Windows count this process as having just received
             # user input, which is one of the conditions that lifts the foreground lock.
@@ -300,9 +315,9 @@ function Set-PnForeground {
             # Last resort: a restore out of minimised implies activation, and Windows
             # grants that where it refuses a bare SetForegroundWindow.
             if ($Attempt -ge 3 -and [PnUi]::GetForegroundWindow() -ne $Handle) {
-                [void][PnUi]::ShowWindow($Handle, 6)   # SW_MINIMIZE
+                [void][PnUi]::ShowWindowAsync($Handle, 6)   # SW_MINIMIZE
                 Start-Sleep -Milliseconds 250
-                [void][PnUi]::ShowWindow($Handle, 9)   # SW_RESTORE
+                [void][PnUi]::ShowWindowAsync($Handle, 9)   # SW_RESTORE
             }
 
             Start-Sleep -Milliseconds 400
