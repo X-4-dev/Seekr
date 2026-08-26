@@ -20,9 +20,23 @@
 #>
 
 BeforeAll {
-    $script:root  = Split-Path -Parent $PSScriptRoot
-    $script:entry = Join-Path $script:root 'pn-pipeline.ps1'
+    $script:src   = Split-Path -Parent $PSScriptRoot
     $script:psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+    # Against a COPY, not the working tree. These tests drive the entry script to real
+    # failures on purpose, and since 2.12.0 a failure writes crash.log next to the script
+    # when it cannot resolve a LogDir -- which, run in place, means dropping an untracked
+    # file into the repository on every test run. The copy keeps the process boundary,
+    # which is the only thing these tests are about, and keeps the litter in $TestDrive.
+    $script:root  = Join-Path $TestDrive 'entry'
+    New-Item -ItemType Directory -Path $script:root -Force | Out-Null
+    foreach ($item in @('PnPipeline.psd1', 'PnPipeline.psm1', 'pn-pipeline.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $script:src $item) -Destination $script:root
+    }
+    foreach ($dir in @('Private', 'Public')) {
+        Copy-Item -LiteralPath (Join-Path $script:src $dir) -Destination $script:root -Recurse
+    }
+    $script:entry = Join-Path $script:root 'pn-pipeline.ps1'
 
     # Run a script through a real -File invocation and hand back stdout+stderr and the code.
     function script:Invoke-ViaFile {
