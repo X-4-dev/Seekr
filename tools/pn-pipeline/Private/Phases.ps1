@@ -530,7 +530,20 @@ function Invoke-PnShipPhase {
         }
 
         Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'shipped'
-        $bytes = [long]((Get-ChildItem -LiteralPath $outDir -File | Measure-Object -Property Length -Sum).Sum)
+
+        # -ErrorAction, and it is load-bearing. This was the ONE Get-ChildItem in this file
+        # without it, and on 2026-08-26 it killed the watcher outright at album 229 of 530:
+        # the directory it had listed eleven minutes earlier would not list now, the error
+        # was terminating under the $ErrorActionPreference = 'Stop' pn-pipeline.ps1 sets,
+        # and it unwound past Start-PnPipeline onto a stderr that -WindowStyle Hidden
+        # discards. Nothing was logged and the batch stalled at 'collected'.
+        #
+        # The album is already shipped and VERIFIED at the far end by the time this runs --
+        # Get-PnPushWork compares every remote file against its local original before it
+        # reports success. So this number decorates a log line and nothing else reads it,
+        # which makes any failure to produce it worth exactly one unknown byte count.
+        $bytes = [long](@(Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue) |
+                        Measure-Object -Property Length -Sum).Sum
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Album $a.RelPath -Message "shipped $([math]::Round($bytes/1GB,3))GB"
     }

@@ -38,24 +38,84 @@ function Invoke-PnBatchCycle {
 
     # The manifest's phase names what COMPLETED, so each entry runs the phase after it.
     while ($Manifest.Phase -ne 'done') {
-        switch ($Manifest.Phase) {
-            'assembled' { $r = Invoke-PnPullPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
-            'pulled'    { $r = Invoke-PnStagePhase     -Config $Config -Manifest $Manifest }
-            'staged'    { $r = Invoke-PnProcessPhase   -Config $Config -Worker $Worker -Manifest $Manifest }
-            'processed' { $r = Invoke-PnCollectPhase   -Config $Config -Manifest $Manifest }
-            'collected' { $r = Invoke-PnShipPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
-            'shipped'   { $r = Invoke-PnHousekeepPhase -Config $Config -Manifest $Manifest }
-            default {
+        # Named before the call, so the catch below can say WHICH phase threw.
+        $activity = Get-PnCurrentActivity -ManifestPhase ([string]$Manifest.Phase)
+
+        try {
+            switch ($Manifest.Phase) {
+                'assembled' { $r = Invoke-PnPullPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
+                'pulled'    { $r = Invoke-PnStagePhase     -Config $Config -Manifest $Manifest }
+                'staged'    { $r = Invoke-PnProcessPhase   -Config $Config -Worker $Worker -Manifest $Manifest }
+                'processed' { $r = Invoke-PnCollectPhase   -Config $Config -Manifest $Manifest }
+                'collected' { $r = Invoke-PnShipPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
+                'shipped'   { $r = Invoke-PnHousekeepPhase -Config $Config -Manifest $Manifest }
+                default {
+                    return [PSCustomObject]@{
+                        Success = $false; Outcome = 'systemic'
+                        Message = "unknown phase '$($Manifest.Phase)'"
+                    }
+                }
+            }
+        }
+        catch {
+            # The backstop the 2026-08-26 incident did not have.
+            #
+            # Every phase returns a verdict for the failures it anticipates. Nothing caught
+            # the ones it did not, and the watcher runs with $ErrorActionPreference = 'Stop'
+            # under -WindowStyle Hidden -- so a single unguarded cmdlet error unwound out of
+            # Start-PnPipeline, past its try/finally, and onto a stderr that goes nowhere.
+            # The process vanished mid-batch having written not one word about why, and the
+            # only evidence left was an arithmetic gap between manifest.json and the log.
+            #
+            # A fault here is treated as transient because that is what it usually is -- a
+            # directory momentarily unreadable, a file briefly locked -- and a watcher that
+            # sleeps and tries again recovers from all of those. It is BOUNDED by the same
+            # MaxTransientAttempts as every other retry: a phase that throws identically
+            # five times is not recovering, and looping on it forever would be the silent
+            # stall this fix exists to remove, only slower. Exhaustion returns 'systemic',
+            # the one outcome the watcher's loop actually stops on -- loudly, with an alert.
+            $where = ''
+            if ($_.InvocationInfo -and $_.InvocationInfo.ScriptName) {
+                $where = " at $([System.IO.Path]::GetFileName($_.InvocationInfo.ScriptName)):$($_.InvocationInfo.ScriptLineNumber)"
+            }
+            $detail = "$($_.Exception.GetType().Name): $($_.Exception.Message)$where"
+
+            # Its OWN key, not the batch id every phase already counts against: Ship and
+            # Pull clear that key wholesale when they succeed, and a fault counter that a
+            # neighbouring success resets is not a bound on anything.
+            $faultKey = "fault|$($Manifest.BatchId)|$activity"
+
+            $n = Add-PnAttempt -Config $Config -Key $faultKey -Phase 'fault'
+            Write-PnLog -Config $Config -Level 'ERROR' -Event $activity -Batch $Manifest.BatchId `
+                -Message "unhandled fault in $activity (attempt $n): $detail"
+
+            if (Test-PnAttemptExceeded -Config $Config -Key $faultKey -Phase 'fault') {
+                Add-PnPendingAlert -Config $Config `
+                    -Message "Batch $($Manifest.BatchId) gave up in $activity after $n unhandled fault(s): $detail"
                 return [PSCustomObject]@{
                     Success = $false; Outcome = 'systemic'
-                    Message = "unknown phase '$($Manifest.Phase)'"
+                    Message = "unhandled fault in ${activity}: $detail"
                 }
+            }
+
+            # Alert once, on the first one. The retries are in the log for whoever looks.
+            if ($n -eq 1) {
+                Add-PnPendingAlert -Config $Config `
+                    -Message "Unhandled fault in $activity for batch $($Manifest.BatchId), retrying: $detail"
+            }
+
+            return [PSCustomObject]@{
+                Success = $false; Outcome = 'transient'
+                Message = "unhandled fault in ${activity}: $detail"
             }
         }
 
         if (-not $r.Success) {
             return [PSCustomObject]@{ Success = $false; Outcome = $r.Outcome; Message = $r.Message }
         }
+
+        # The phase came back on its own terms, so any fault it survived earlier is spent.
+        Clear-PnAttempt -Config $Config -Key "fault|$($Manifest.BatchId)|$activity"
     }
 
     return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = "batch $($Manifest.BatchId) complete" }
