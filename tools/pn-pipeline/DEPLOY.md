@@ -1378,10 +1378,18 @@ Only after step 13 is clean.
    `-ExecutionPolicy Bypass` is in the argument string unconditionally: harmless if step 1's
    `RemoteSigned` took, and the whole difference if machine policy overrode it.
 
-   > **`RestartCount` will not save you from a preflight failure.** It fires only when the
-   > process exits with an error. `Start-PnPipeline` returns *cleanly* when
-   > `Test-PnApplicationConfig` fails — it ntfys you and stops. That is intended. Do not
-   > expect restart-on-failure to paper over a misconfigured Platinum Notes.
+   > **`RestartCount` restarts almost nothing. Do not rely on it.** This used to say it
+   > "fires only when the process exits with an error", which is measured to be *false* —
+   > see *The watchdog trigger, and why `RestartOnFailure` is not it* below. A task
+   > registered exactly this way, with `RestartOnFailure` verified present and an action
+   > that exits 1, was never restarted. It fires when Task Scheduler cannot **start** the
+   > task, not when the program runs and returns failure.
+   >
+   > The repeating **watchdog trigger** is what brings a stopped watcher back. It does not
+   > paper over a misconfigured Platinum Notes either: `Start-PnPipeline` returns *cleanly*
+   > when `Test-PnApplicationConfig` fails — it ntfys you and stops — so the watchdog will
+   > restart it every `RepeatMinutes` and it will keep stopping until you fix the config.
+   > That is intended, and the ntfy alert is the signal to act on.
 
    **An At-logon trigger fires at the *next* logon, not now.** It does not start the watcher
    for you today — see *Starting the watcher without waiting for a logon* below.
@@ -1962,7 +1970,7 @@ tick; `HeartbeatStaleMinutes = 0` disables that if you would rather it never kil
 anything.
 
 If it is genuinely gone, three places, in this order — and the first did not exist before
-2.13.0:
+2.12.0:
 
 ```powershell
 Get-Content D:\pn-pipeline\logs\crash.log -Tail 40   # an error that escaped the script
