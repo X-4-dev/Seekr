@@ -443,6 +443,10 @@ refuses is logged at WARNING with the full message text.
 | `chat_clear_bans_on_verify` | `True` | Release the peer from `rejected_users.txt`, the rejection tally and the download blocklist after a successful reply. |
 | `chat_extra_cues` | *(empty)* | Comma-separated extra cue phrases for host wording not yet recognised. |
 
+Replies to any one peer are additionally floored at one per 15 minutes,
+whatever the codeword, so a peer that rotates its word cannot farm messages out
+of your account. That floor is not configurable.
+
 A peer you listed by hand in `ignored_users` is never released this way — that is
 treated as a deliberate, permanent block.
 

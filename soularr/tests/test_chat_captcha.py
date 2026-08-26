@@ -178,11 +178,18 @@ def test_same_word_after_cooldown_replies_again():
     assert chat_captcha.should_reply(state, "bob", "waffles", 24, now=later) is True
 
 
-def test_new_word_from_same_peer_replies_immediately():
-    """Hosts rotate their codeword; a changed word is a fresh challenge."""
+def test_new_word_from_same_peer_is_answered_but_not_instantly():
+    """
+    Hosts rotate their codeword, so a changed word is a fresh challenge and is
+    answered well inside the same-word cooldown - but not within
+    MIN_REPLY_INTERVAL_SECONDS of the last thing we sent this peer, or a peer
+    rotating the word every poll could farm us for a message per poll.
+    """
     state = {"answered": {}}
     chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
-    assert chat_captcha.should_reply(state, "bob", "overdrive", 24, now=1001.0) is True
+    assert chat_captcha.should_reply(state, "bob", "overdrive", 24, now=1001.0) is False
+    after_floor = 1000.0 + chat_captcha.MIN_REPLY_INTERVAL_SECONDS + 1
+    assert chat_captcha.should_reply(state, "bob", "overdrive", 24, now=after_floor) is True
 
 
 def test_replayed_prompt_after_restart_is_not_reanswered(s):
@@ -341,8 +348,15 @@ def test_does_not_reply_twice_to_the_same_word(wired):
     assert wired.conversations.send.call_count == 1
 
 
-def test_replies_again_when_the_host_rotates_the_word(wired):
+def test_replies_again_when_the_host_rotates_the_word(wired, s):
     chat_captcha.poll_conversations_once()
+
+    # Backdate the persisted reply past the anti-relay floor, the way real
+    # elapsed time would, so this exercises rotation rather than the floor.
+    state = s.load_chat_captcha_state(s.chat_captcha_path)
+    state["answered"]["bob"]["at"] -= chat_captcha.MIN_REPLY_INTERVAL_SECONDS + 1
+    s.save_chat_captcha_state(s.chat_captcha_path, state)
+
     rotated = CHALLENGE.replace("waffles", "overdrive")
     wired.conversations.get_messages.return_value = [_msg("bob", rotated, mid=2)]
     assert chat_captcha.poll_conversations_once() == 1
@@ -432,3 +446,55 @@ def test_thread_started_when_enabled(s, monkeypatch):
     assert thread is not None
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_a_sent_reply_is_always_recorded(wired, monkeypatch):
+    """
+    Once the message is out we MUST record it, whatever else fails afterwards.
+    An unrecorded send is a send we repeat on the next poll - which is the
+    reply loop this feature exists to avoid.
+    """
+    real = chat_captcha.record_reply
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        result = real(*a, **kw)
+        if calls["n"] == 1:
+            raise RuntimeError("something after the send exploded")
+        return result
+
+    monkeypatch.setattr(chat_captcha, "record_reply", flaky)
+    chat_captcha.poll_conversations_once()
+    chat_captcha.poll_conversations_once()
+    assert wired.conversations.send.call_count == 1
+
+
+def test_a_peer_rotating_the_word_cannot_use_us_as_a_relay(wired, s):
+    """
+    A changed codeword is answered immediately, which a hostile peer could farm
+    by rotating the word every poll - turning the account into a message relay
+    aimed at itself. The floor bounds that without blocking a genuine rotation.
+    """
+    for i in range(20):
+        wired.conversations.get_messages.return_value = [
+            _msg("bob", CHALLENGE.replace("waffles", f"word{i}"), mid=i)]
+        chat_captcha.poll_conversations_once()
+    assert wired.conversations.send.call_count == 1
+
+
+def test_a_genuine_rotation_is_answered_once_the_floor_has_passed():
+    """The floor delays a changed word; it must not refuse it forever."""
+    state = {"answered": {}}
+    chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
+    just_after = 1000.0 + chat_captcha.MIN_REPLY_INTERVAL_SECONDS + 1
+    assert chat_captcha.should_reply(state, "bob", "overdrive", 24, now=just_after) is True
+
+
+def test_the_floor_does_not_apply_across_different_peers(wired, s):
+    """One peer's reply must not silence another peer's genuine challenge."""
+    wired.conversations.get_all.return_value = [
+        {"username": "bob"}, {"username": "carol"}]
+    wired.conversations.get_messages.side_effect = lambda u, **kw: [
+        _msg(u, CHALLENGE.replace("waffles", f"word-{u}"))]
+    assert chat_captcha.poll_conversations_once() == 2

@@ -99,22 +99,36 @@ def extract_codeword(text, extra_cues=()):
     return None, "no pattern"
 
 
+# Hard floor between two replies to the SAME peer, whatever the codeword.
+#
+# A changed word is normally answered at once, because hosts do rotate their
+# codeword. That rule on its own is farmable: a peer which rotates the word on
+# every poll gets one message per poll out of us forever - measured at 20 sends
+# over 20 polls before this floor existed - which turns the account into a relay
+# aimed at whoever is doing it, and looks exactly like spam to the network.
+#
+# Not configurable on purpose: it is a safety floor, not a preference, and no
+# legitimate host re-issues a different codeword within a quarter of an hour.
+MIN_REPLY_INTERVAL_SECONDS = 15 * 60
+
+
 def should_reply(state, username, word, cooldown_hours, now=None):
     """
     True when this peer's challenge deserves an answer.
 
-    A word we have not sent this peer before is always answered - hosts rotate
-    their codeword, and a changed word is a genuinely new challenge. A repeat of
-    the same word is suppressed until cooldown_hours has passed, which is what
-    keeps a replayed or unacknowledged prompt from being answered on a loop.
+    A word we have not sent this peer before is answered - hosts rotate their
+    codeword, and a changed word is a genuinely new challenge - but never sooner
+    than MIN_REPLY_INTERVAL_SECONDS after the last thing we sent this peer. A
+    repeat of the same word is suppressed for cooldown_hours, which is what keeps
+    a replayed or unacknowledged prompt from being answered on a loop.
     """
     now = time.time() if now is None else now
     previous = state.get("answered", {}).get(username)
     if not previous:
         return True
-    if previous.get("word") != word:
-        return True
     age = now - float(previous.get("at", 0) or 0)
+    if previous.get("word") != word:
+        return age >= MIN_REPLY_INTERVAL_SECONDS
     return age >= cooldown_hours * 3600
 
 
@@ -252,18 +266,36 @@ def _handle_peer(username, state):
             continue
 
         soularr.slskd.conversations.send(username, word)
-        logger.info(f"Answered {username}'s chat captcha with {word!r} ({reason})")
-        record_reply(state, username, word, message.get("id"))
 
-        # Only now: acknowledging is visible in the operator's slskd UI, so a
-        # message we did not answer stays unread for them to see.
+        # The message is out. Everything from here is best-effort, because an
+        # unrecorded send is a send we repeat on the next poll - the exact reply
+        # loop this feature exists to avoid. Record and persist FIRST, then let
+        # anything else fail noisily without costing us the record.
         try:
-            soularr.slskd.conversations.acknowledge_all(username)
-        except Exception:
-            logger.debug(f"Could not acknowledge messages from {username}", exc_info=True)
+            # The save is in a finally so the record survives even a failure
+            # part-way through recording it. Persisting unchanged state costs
+            # nothing; losing a record we already acted on costs a repeat.
+            try:
+                record_reply(state, username, word, message.get("id"))
+            finally:
+                soularr.save_chat_captcha_state(soularr.chat_captcha_path, state)
+            logger.info(
+                f"Answered {username}'s chat captcha with {word!r} ({reason})")
 
-        if soularr.chat_clear_bans_on_verify:
-            clear_peer_bans(username)
+            # Only now: acknowledging is visible in the operator's slskd UI, so
+            # a message we did not answer stays unread for them to see.
+            try:
+                soularr.slskd.conversations.acknowledge_all(username)
+            except Exception:
+                logger.debug(
+                    f"Could not acknowledge messages from {username}", exc_info=True)
+
+            if soularr.chat_clear_bans_on_verify:
+                clear_peer_bans(username)
+        except Exception:
+            logger.exception(
+                f"Replied to {username} but the follow-up failed. The reply was "
+                f"sent; if it was not recorded it may be repeated next poll.")
         return True
     return False
 
@@ -296,8 +328,9 @@ def poll_conversations_once():
             logger.warning(
                 f"Chat captcha check failed for {username}", exc_info=True)
 
-    if replied:
-        soularr.save_chat_captcha_state(soularr.chat_captcha_path, state)
+    # State is persisted by _handle_peer the moment a reply goes out, rather
+    # than here: a crash between the send and the end of the pass would
+    # otherwise lose the record and repeat the message on the next start.
     return replied
 
 
