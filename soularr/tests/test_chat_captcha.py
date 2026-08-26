@@ -101,3 +101,45 @@ def test_word_guard(word, ok):
 def test_normalize_collapses_whitespace_and_nfc():
     assert chat_captcha.normalize_message("  a\t\n b  ") == "a b"
     assert chat_captcha.normalize_message(None) == ""
+
+
+def test_chat_config_defaults_are_conservative(s):
+    """
+    Off by default in code: an instance that pulls this image without opting in
+    must never send a message.
+    """
+    assert s.enable_chat_captcha is False
+    assert s.chat_poll_interval == 60
+    assert s.chat_reply_cooldown_hours == 24
+    assert s.chat_clear_bans_on_verify is True
+    assert tuple(s.chat_extra_cues) == ()
+
+
+def test_chat_section_is_read_from_config(tmp_path, monkeypatch, s):
+    import configparser
+    from soularr import config_loader
+
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"Chat": {
+        "enable_chat_captcha": "True",
+        "chat_poll_interval": "30",
+        "chat_reply_cooldown_hours": "6",
+        "chat_clear_bans_on_verify": "False",
+        "chat_extra_cues": "to be let in, say the magic word",
+    }})
+    config_loader.load_chat_settings(cfg)
+
+    assert s.enable_chat_captcha is True
+    assert s.chat_poll_interval == 30
+    assert s.chat_reply_cooldown_hours == 6
+    assert s.chat_clear_bans_on_verify is False
+    assert tuple(s.chat_extra_cues) == ("to be let in", "say the magic word")
+
+
+def test_chat_section_absent_keeps_defaults(s):
+    import configparser
+    from soularr import config_loader
+
+    config_loader.load_chat_settings(configparser.ConfigParser())
+    assert s.enable_chat_captcha is False
+    assert s.chat_poll_interval == 60

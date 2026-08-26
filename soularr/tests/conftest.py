@@ -101,6 +101,12 @@ _DEFAULT_GLOBALS = {
     # read-time expiry only fires for entries older than a day — never in the
     # suite's short runs (Invariant A).
     "folder_cache_ttl_hours": 24,
+    # [Chat] captcha responder - off in the suite so no existing test can send.
+    "enable_chat_captcha": False,
+    "chat_poll_interval": 60,
+    "chat_reply_cooldown_hours": 24,
+    "chat_clear_bans_on_verify": True,
+    "chat_extra_cues": (),
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
     # Auto-ban decay mirrors production (30 days), so bans recorded during a test
@@ -184,6 +190,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))
     monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
     monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
+    monkeypatch.setattr(soularr, "chat_captcha_path", str(tmp_path / "chat_captcha.json"))
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
     monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))

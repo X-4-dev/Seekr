@@ -182,6 +182,13 @@ broken_user_threshold = None
 folder_fetch_workers = None
 max_concurrent_fetches = None
 directory_fetch_semaphore = None
+# [Chat] - auto-answer host captcha challenges received as private messages.
+# Off by default so an install that has not opted in never sends a message.
+enable_chat_captcha = False
+chat_poll_interval = 60
+chat_reply_cooldown_hours = 24
+chat_clear_bans_on_verify = True
+chat_extra_cues = ()
 max_user_rejections = None
 rejection_decay_hours = None
 # How long (hours) an automatic peer ban lasts before the peer becomes eligible
@@ -364,6 +371,7 @@ download_blocklist_lock = threading.RLock()
 _last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None
+chat_captcha_path = None
 folder_cache_path = None
 grab_list_file_path = None
 # Memoized result of the slskd version check. The slskd version cannot change
@@ -388,6 +396,7 @@ from soularr.beets_import import *  # noqa: E402,F401,F403
 from soularr.staging_guard import *  # noqa: E402,F401,F403
 from soularr.search import *  # noqa: E402,F401,F403
 from soularr.failures import *  # noqa: E402,F401,F403
+from soularr.chat_captcha import *  # noqa: E402,F401,F403
 from soularr.monitor import *  # noqa: E402,F401,F403
 from soularr.config_loader import *  # noqa: E402,F401,F403
 from soularr.cli import *  # noqa: E402,F401,F403
