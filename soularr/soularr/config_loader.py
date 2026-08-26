@@ -531,8 +531,11 @@ def load_chat_settings(cfg):
     """
     soularr.enable_chat_captcha = cfg.getboolean(
         "Chat", "enable_chat_captcha", fallback=False)
-    soularr.chat_poll_interval = cfg.getint(
-        "Chat", "chat_poll_interval", fallback=60)
+    # Floored at 5s like the other intervals in this loader: the worker's wait is
+    # shutdown_event.wait(timeout=interval), so 0 (or a negative) would turn it
+    # into a tight loop hammering conversations.get_all with no sleep at all.
+    soularr.chat_poll_interval = max(
+        5, cfg.getint("Chat", "chat_poll_interval", fallback=60))
     soularr.chat_reply_cooldown_hours = cfg.getint(
         "Chat", "chat_reply_cooldown_hours", fallback=24)
     soularr.chat_clear_bans_on_verify = cfg.getboolean(

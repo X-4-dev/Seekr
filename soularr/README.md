@@ -433,7 +433,7 @@ from its own auto-ban state so it will be searched again.
 ever send a single short alphanumeric token that it extracted from a recognised
 challenge, never free text: a message must contain both a known cue phrase and a
 pattern yielding a safe word before anything is sent. Anything it recognises but
-refuses is logged at WARNING with the full message text.
+refuses is logged at WARNING with the full message text, once per message.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|

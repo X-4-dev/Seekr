@@ -209,11 +209,14 @@ def test_clear_peer_bans_removes_from_all_three_stores(s, monkeypatch):
     s.save_rejected_users(s.rejected_users_path, {"bob": "2026-08-01 00:00:00", "eve": "2026-08-01 00:00:00"})
     s.user_rejections = {"bob": ["2026-08-01 00:00:00"], "eve": ["2026-08-01 00:00:00"]}
     s.save_rejections(s.rejections_path, s.user_rejections)
-    s.save_download_blocklist(s.download_blocklist_path, {
+    # Seed the LIVE blocklist, not just the file: that is what the running
+    # daemon consults, and clearing it is the whole point.
+    s.download_blocklist = {
         "10|bob": {"album_id": 10, "username": "bob", "failures": 3, "blocked_at": "2026-08-01 00:00:00"},
         "11|bob": {"album_id": 11, "username": "bob", "failures": 1, "blocked_at": "2026-08-01 00:00:00"},
         "10|eve": {"album_id": 10, "username": "eve", "failures": 2, "blocked_at": "2026-08-01 00:00:00"},
-    })
+    }
+    s.save_download_blocklist(s.download_blocklist_path, s.download_blocklist)
 
     changed = chat_captcha.clear_peer_bans("bob")
 
@@ -221,6 +224,7 @@ def test_clear_peer_bans_removes_from_all_three_stores(s, monkeypatch):
     assert "eve" in s.load_rejected_users(s.rejected_users_path, 0)
     assert "bob" not in s.user_rejections
     assert "eve" in s.user_rejections
+    assert set(s.download_blocklist) == {"10|eve"}
     remaining = s.load_download_blocklist(s.download_blocklist_path, 0)
     assert set(remaining) == {"10|eve"}
     assert set(changed) == {"rejected_users", "rejections", "download_blocklist"}
@@ -304,12 +308,13 @@ def test_replies_with_the_bare_codeword(wired):
 
 def test_acknowledges_only_after_a_successful_send(wired):
     chat_captcha.poll_conversations_once()
-    wired.conversations.acknowledge_all.assert_called_once_with("bob")
+    wired.conversations.acknowledge.assert_called_once_with("bob", 1)
 
 
 def test_does_not_acknowledge_when_the_send_fails(wired):
     wired.conversations.send.side_effect = RuntimeError("network down")
     assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.acknowledge.assert_not_called()
     wired.conversations.acknowledge_all.assert_not_called()
 
 
@@ -317,6 +322,7 @@ def test_does_not_acknowledge_a_message_we_chose_not_to_answer(wired):
     """Unanswered messages stay unread so the operator still sees them."""
     wired.conversations.get_messages.return_value = [_msg("bob", "thanks for the files!")]
     assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.acknowledge.assert_not_called()
     wired.conversations.acknowledge_all.assert_not_called()
     wired.conversations.send.assert_not_called()
 
@@ -498,3 +504,114 @@ def test_the_floor_does_not_apply_across_different_peers(wired, s):
     wired.conversations.get_messages.side_effect = lambda u, **kw: [
         _msg(u, CHALLENGE.replace("waffles", f"word-{u}"))]
     assert chat_captcha.poll_conversations_once() == 2
+
+
+def test_clearing_the_tally_never_mutates_the_shared_dict(s):
+    """
+    The responder is a SECOND writer to soularr.user_rejections - monitor.py's
+    rejection path is the first, and it hands the live dict straight to
+    json.dump (monitor.py:453). Deleting a key while that dump iterates raises
+    RuntimeError("dictionary changed size during iteration"), which
+    save_rejections does NOT catch (it handles OSError only), so it would
+    escape into the monitor loop.
+
+    So we must rebind a copy rather than mutate in place. Asserting on object
+    identity is the deterministic way to test that; racing threads is not.
+    """
+    original = {"bob": ["2026-08-01 00:00:00"], "eve": ["2026-08-01 00:00:00"]}
+    s.user_rejections = original
+    snapshot = dict(original)
+
+    chat_captcha.clear_peer_bans("bob")
+
+    assert original == snapshot, "mutated the dict another thread may be dumping"
+    assert s.user_rejections is not original, "must rebind a fresh dict"
+    assert "bob" not in s.user_rejections
+    assert "eve" in s.user_rejections
+
+
+def test_clearing_blocks_releases_the_peer_in_the_RUNNING_daemon(s):
+    """
+    search.py:438, failures.py:266 and backlog.py:261 all consult the in-memory
+    soularr.download_blocklist, never the file. Editing a fresh copy loaded from
+    disk leaves the running daemon still skipping the peer until a restart -
+    which defeats the point of clearing the ban at all.
+    """
+    s.download_blocklist = {
+        "10|bob": {"album_id": 10, "username": "bob", "failures": 3,
+                   "blocked_at": "2026-08-01 00:00:00"},
+        "10|eve": {"album_id": 10, "username": "eve", "failures": 2,
+                   "blocked_at": "2026-08-01 00:00:00"},
+    }
+    s.save_download_blocklist(s.download_blocklist_path, s.download_blocklist)
+
+    chat_captcha.clear_peer_bans("bob")
+
+    assert not s.is_album_user_blocked(s.download_blocklist, 10, "bob", 1), \
+        "peer still blocked in memory - the running daemon will keep skipping it"
+    assert s.is_album_user_blocked(s.download_blocklist, 10, "eve", 1), \
+        "cleared the wrong peer"
+    assert set(s.load_download_blocklist(s.download_blocklist_path, 0)) == {"10|eve"}
+
+
+@pytest.mark.parametrize("human", [
+    "can you verify - I couldn't read the word you typed?",
+    "sorry, what was the word you wanted? in this chat I mean",
+    "whats the word on that whitelist thing you mentioned",
+])
+def test_ordinary_human_sentences_are_never_answered(human):
+    """
+    P2 used to capture whatever token followed "the word", with no imperative
+    and no colon required. Combined with the bare cue "verify", the message
+    "can you verify - I couldn't read the word you typed?" yielded 'you' and we
+    replied 'you' to a real person. Requiring the colon is what closes it.
+    """
+    word, reason = chat_captcha.extract_codeword(human)
+    assert word is None, f"would have replied {word!r} to a human ({reason})"
+
+
+def test_the_colon_form_still_extracts_the_real_family_b_message():
+    """The one real non-ProveIt challenge in the corpus must still work."""
+    real = ("Hi example_user! To download from me, reply to this message with "
+            "the word: sparrow. Then retry your download.")
+    assert chat_captcha.extract_codeword(real)[0] == "sparrow"
+
+
+def test_a_refusal_is_only_logged_loudly_once(wired, caplog):
+    """
+    The operator's live slskd holds 3 bot messages that match a cue and yield no
+    word. Logging each at WARNING every poll is ~4,300 duplicate lines a day,
+    which drowns the signal this logging exists to collect.
+    """
+    import logging
+    wired.conversations.get_messages.return_value = [
+        _msg("bob", "if you would like to download from me again, share more", mid=99)]
+    with caplog.at_level(logging.WARNING, logger="soularr"):
+        for _ in range(5):
+            chat_captcha.poll_conversations_once()
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, f"logged {len(warnings)} times, expected once"
+
+
+def test_poll_interval_is_floored(s):
+    import configparser
+    from soularr import config_loader
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"Chat": {"chat_poll_interval": "0"}})
+    config_loader.load_chat_settings(cfg)
+    assert s.chat_poll_interval >= 5, "a 0 interval turns the worker into a busy loop"
+
+
+def test_only_the_answered_message_is_acknowledged(wired):
+    """
+    acknowledge_all marks EVERY unread message from that peer read, including a
+    personal note sent alongside the challenge - which the operator would then
+    never see. Acknowledge just the message we answered.
+    """
+    wired.conversations.get_messages.return_value = [
+        _msg("bob", "hey, love your Bowie collection!", mid=41),
+        _msg("bob", CHALLENGE, mid=42),
+    ]
+    chat_captcha.poll_conversations_once()
+    wired.conversations.acknowledge_all.assert_not_called()
+    wired.conversations.acknowledge.assert_called_once_with("bob", 42)

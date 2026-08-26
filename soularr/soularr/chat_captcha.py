@@ -32,13 +32,17 @@ logger = logging.getLogger("soularr")
 
 # At least one of these must appear for a message to be considered a challenge.
 # Extendable at runtime via the [Chat] chat_extra_cues setting.
+# "verify" was here as a bare substring and is deliberately gone: it is ordinary
+# English, and paired with the old loose P2 it made "can you verify - I couldn't
+# read the word you typed?" yield 'you', which we would have sent to a real
+# person. No message in the corpus needs it, and chat_extra_cues covers a host
+# that does. Every cue here should be a phrase, not a word.
 CAPTCHA_CUES = (
     "whitelist",
     "in this chat",
     "prove you are a human",
     "to download from me",
     "retry your download",
-    "verify",
 )
 
 # P1 is the ProveIt/ProveIt family: the word is always inside quotes, which is
@@ -48,7 +52,11 @@ CAPTCHA_CUES = (
 # so it terminates on whitespace or punctuation.
 _PATTERNS = (
     ("P1", re.compile(r'\btype\s+["“‘\']([^"”’\']{1,40})["”’\']', re.I)),
-    ("P2", re.compile(r'\bthe word[:\s]\s*["“\']?([^\s"”\'.,!?]{1,40})', re.I)),
+    # The colon is REQUIRED. Accepting a bare space after "the word" captured
+    # whatever token came next, so an ordinary sentence like "I couldn't read
+    # the word you typed" yielded 'you'. The real Family B message
+    # ("...with the word: sparrow.") has always carried the colon.
+    ("P2", re.compile(r'\bthe word\s*:\s*["“\']?([^\s"”\'.,!?]{1,40})', re.I)),
 )
 
 # The extracted word is a stranger's text that our account is about to send, so
@@ -173,25 +181,49 @@ def clear_peer_bans(username):
         logger.warning(f"Could not clear the auto-ban for {username}", exc_info=True)
 
     try:
+        # Copy-on-write, NOT an in-place delete. This runs on the responder
+        # thread while monitor.py's rejection path is the other writer, and that
+        # path hands the live dict straight to json.dump (monitor.py:453).
+        # Deleting a key mid-dump raises RuntimeError("dictionary changed size
+        # during iteration") - which save_rejections does not catch, since it
+        # handles OSError only, so it would escape into the monitor loop. The
+        # same trap persistence.py:350 documents for the download blocklist.
+        #
+        # Rebinding instead means we never mutate a dict another thread may be
+        # iterating, and we only ever dump a dict nobody else holds. The residual
+        # race is a lost update - a rejection recorded between the snapshot and
+        # the rebind - which is benign and self-heals on the peer's next refusal.
         if username in soularr.user_rejections:
-            del soularr.user_rejections[username]
-            soularr.save_rejections(soularr.rejections_path, soularr.user_rejections)
+            remaining = {u: v for u, v in soularr.user_rejections.items()
+                         if u != username}
+            soularr.user_rejections = remaining
+            soularr.save_rejections(soularr.rejections_path, remaining)
             changed.append("rejections")
     except Exception:
         logger.warning(f"Could not clear the rejection tally for {username}", exc_info=True)
 
     try:
-        blocklist = soularr.load_download_blocklist(
-            soularr.download_blocklist_path, soularr.download_block_decay_hours)
-        # Match on the stored username rather than splitting the key: the key is
-        # "{album_id}|{username}" and a '|' inside a username would break a split.
-        doomed = [k for k, v in blocklist.items()
-                  if isinstance(v, dict) and v.get("username") == username]
+        # Operate on the LIVE in-memory blocklist, not a fresh copy loaded from
+        # disk. search.py:438, failures.py:266 and backlog.py:261 all consult
+        # soularr.download_blocklist, never the file - so editing a disk copy
+        # would leave the running daemon still skipping this peer until a
+        # restart, and the write would clobber blocks recorded since the read.
+        #
+        # Mutating in place is safe here (unlike the rejection tally above)
+        # because every writer AND save_download_blocklist itself take
+        # download_blocklist_lock. The save is called outside the lock: never
+        # hold a lock across a disk write.
+        with soularr.download_blocklist_lock:
+            # Match on the stored username rather than splitting the key: the
+            # key is "{album_id}|{username}" and a '|' inside a username would
+            # break a split.
+            doomed = [k for k, v in soularr.download_blocklist.items()
+                      if isinstance(v, dict) and v.get("username") == username]
+            for key in doomed:
+                soularr.download_blocklist.pop(key, None)
         if doomed:
-            with soularr.download_blocklist_lock:
-                for key in doomed:
-                    blocklist.pop(key, None)
-            soularr.save_download_blocklist(soularr.download_blocklist_path, blocklist)
+            soularr.save_download_blocklist(
+                soularr.download_blocklist_path, soularr.download_blocklist)
             changed.append("download_blocklist")
     except Exception:
         logger.warning(f"Could not clear download blocks for {username}", exc_info=True)
@@ -237,6 +269,28 @@ def own_username():
     return _own_username
 
 
+# (username, message_id) pairs whose refusal has already been reported at
+# WARNING this run. Process-local and capped: it exists to stop a log flood, so
+# losing it on restart (one more line per message) is harmless, and it must not
+# grow without bound on a daemon that runs for weeks.
+_reported_refusals = set()
+_MAX_REPORTED_REFUSALS = 500
+
+
+def _log_refusal_once(username, message_id, reason, text):
+    """WARN about a message we recognised but refused - once per message."""
+    key = (username, message_id)
+    if key in _reported_refusals:
+        logger.debug(f"Still not answering {username} ({reason}).")
+        return
+    if len(_reported_refusals) >= _MAX_REPORTED_REFUSALS:
+        _reported_refusals.clear()
+    _reported_refusals.add(key)
+    logger.warning(
+        f"Not answering {username} ({reason}). Full message: "
+        f"{normalize_message(text)!r}")
+
+
 def _handle_peer(username, state):
     """
     Answer at most one challenge from `username`. Returns True if we replied.
@@ -256,10 +310,15 @@ def _handle_peer(username, state):
             # a cue with no pattern is probably a template we do not know yet,
             # and a pattern whose word failed the guard is a possible attempt to
             # make the account send something it should not.
+            #
+            # ONCE each, though. We never acknowledge a message we did not
+            # answer, so slskd hands it back on every poll - and the operator's
+            # own slskd already holds three such bot messages, which at a 60s
+            # interval is ~4,300 duplicate WARNING lines a day drowning exactly
+            # the signal this logging exists to surface.
             if reason == "no pattern" or reason.startswith("unsafe word"):
-                logger.warning(
-                    f"Not answering {username} ({reason}). Full message: "
-                    f"{normalize_message(message.get('message'))!r}")
+                _log_refusal_once(username, message.get("id"), reason,
+                                  message.get("message"))
             continue
         if not should_reply(state, username, word, soularr.chat_reply_cooldown_hours):
             logger.debug(f"Already answered {username} with {word!r}; skipping.")
@@ -282,13 +341,15 @@ def _handle_peer(username, state):
             logger.info(
                 f"Answered {username}'s chat captcha with {word!r} ({reason})")
 
-            # Only now: acknowledging is visible in the operator's slskd UI, so
-            # a message we did not answer stays unread for them to see.
+            # Acknowledge ONLY the challenge we answered, never the whole
+            # conversation: acknowledging is visible in the operator's slskd UI,
+            # and acknowledge_all would also mark read a personal note sent
+            # alongside the challenge - which they would then never see.
             try:
-                soularr.slskd.conversations.acknowledge_all(username)
+                soularr.slskd.conversations.acknowledge(username, message.get("id"))
             except Exception:
                 logger.debug(
-                    f"Could not acknowledge messages from {username}", exc_info=True)
+                    f"Could not acknowledge message from {username}", exc_info=True)
 
             if soularr.chat_clear_bans_on_verify:
                 clear_peer_bans(username)
