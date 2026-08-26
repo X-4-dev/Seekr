@@ -234,8 +234,33 @@ if ($null -ne $w.DefaultPassword) {
 }
 
 $lp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
-if (-not [string]::IsNullOrWhiteSpace([string]$lp.LegalNoticeCaption) -or
-    -not [string]::IsNullOrWhiteSpace([string]$lp.LegalNoticeText)) {
+
+function Get-PnBannerText {
+    <#
+        The visible content of a banner value, or empty if there is none.
+
+        `-not [string]::IsNullOrWhiteSpace([string]$v)` stood here and cried wolf on the
+        production registration of 2026-08-26: both values displayed completely blank and
+        it still warned. MEASURED afterwards -- a REG_SZ holding a single NUL has length 1,
+        renders as nothing in a table, and is NOT whitespace to .NET. Nor are a zero-width
+        space or a BOM. Those are exactly how tools and hardening scripts write "empty" to
+        the registry, and Windows, reading REG_SZ as null-terminated, shows no banner for
+        any of them.
+
+        So: join first -- REG_MULTI_SZ arrives as string[] and [string] on an array inserts
+        spaces -- then strip \p{C} (control, format, surrogate, private-use) and trim. A
+        banner nobody can see is not a banner.
+
+        The bias is deliberately toward warning. .NET Framework reports U+00AD SOFT HYPHEN
+        as dash punctuation rather than a format character, so a value made only of those
+        still warns. That is the right way round: a false warning costs somebody a look, and
+        false silence costs a server that never comes back up after a reboot.
+    #>
+    param([object]$Value)
+    return (((@($Value) -join '') -replace '\p{C}', '').Trim())
+}
+
+if ((Get-PnBannerText $lp.LegalNoticeCaption) -or (Get-PnBannerText $lp.LegalNoticeText)) {
     # Worth spelling out, because this is the one finding here that survives a REBOOT and
     # takes the whole pipeline with it. Winlogon shows the banner BEFORE completing
     # auto-logon and waits for OK, so the machine boots to a banner with no session: the
