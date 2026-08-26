@@ -42,6 +42,12 @@ left by earlier batches. Anything containing a file is left alone, and the sweep
 deletes a file. It is best-effort: a failure is logged as a `cleanup` line and never fails
 the pull. Set `CleanEmptySourceDirs = $false` to leave the source completely untouched.
 
+That sweep is one `find -type d -empty -delete` where the server can run it — 32.0s to 3.7s
+measured, and a nested shell collapses bottom-up in a single pass. It reclaims empty
+directories *anywhere* under the source, which is wider than the per-directory walk that
+still runs underneath it on a server with no shell. A directory holding only a hidden file
+is not empty and survives either way.
+
 **One SSH session per loop, not per call.** Opening a session is expensive at both ends — a
 `winscp.com` process here, a fresh `sshd` child and an auth line on the server — so nothing
 opens one in a loop. A 180-album batch went from ~660 sessions to ~18. Three mechanisms:

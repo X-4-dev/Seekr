@@ -56,17 +56,16 @@ directory listing **0.23s**:
 | Assemble, walk fallback only | 42 sessions, 113.5s | 1 session, **32.6s** | 3.5x, from the pin alone |
 | Pull transfer | 82 sessions, **52.6s** | 8 sessions, **20.2s** | 2.6x |
 | Pull delete | 82 sessions, ~235s | 1 session, **2.2s** | **34x**, via one `rm -rf` per 40 |
+| Empty-directory sweep | 1 session, **32.0s** | 1 session, **3.7s** | one `find -empty -delete` |
 
 Both enumeration routes were checked album for album: 82 albums, identical track counts and
 byte sizes, the bracketed name and the flat album intact, the audio-free directory correctly
-excluded. A full batch — assemble, pull, delete, sweep, ship — ran end to end in **87s**
-(from 125s before the batch delete) with every file arriving intact at the far end.
+excluded. A full batch — assemble, pull, delete, sweep, ship — ran end to end in **56s**,
+down from 125s, with every file arriving intact at the far end.
 
-> **What is left is the empty-directory sweep**, ~32s of the 85. It is one round trip per
-> top-level entry plus the removals, on one session, so it no longer costs the server
-> connections — but on the production link, where a round trip is ~0.83s rather than 0.23s,
-> it will be the slowest non-transfer thing a batch does. The same one-command treatment
-> would apply to it.
+> **The transfers are now the batch.** Of that 56s, ~39s is the bytes moving in Pull and
+> Ship and everything else is under 10s put together. What is left to tune is throughput,
+> not round trips — `Measure-PnTransfer.ps1` is the probe, and `TransferWorkers` the dial.
 
 ### Album names Windows cannot represent
 
@@ -164,7 +163,21 @@ Three mechanisms, in the order they run:
    so never considered it for deletion again. With the failure on the *first* album the old
    code deleted nothing at all.
 
-4. **Workers hold their session.** The pool used to submit one runspace job per album, each
+4. **One command sweeps the empty directories too.** `find -type d -empty -delete` reclaims
+   the shells a pull leaves behind: 32.0s to 3.7s. `-delete` implies `-depth`, so children
+   are visited before parents and a nested shell collapses bottom-up in a *single* pass —
+   the album directory goes, the artist directory above it then reads as empty and goes too.
+   Verified three deep against a real server.
+
+   It is deliberately **wider** than the walk it replaces. The walk descended an unconsumed
+   entry only while everything in it was a directory and abandoned at the first file, so an
+   empty directory sitting beside a live album survived until that artist was consumed. That
+   narrowness existed purely to bound round trips and one command has none to bound, so
+   `DeepRoots` is irrelevant on this path. A directory holding only a hidden file is still
+   *not* empty and still survives — checked explicitly, because deleting one would take a
+   real `.nfo` with it.
+
+5. **Workers hold their session.** The pool used to submit one runspace job per album, each
    opening and closing its own session. It now starts `TransferWorkers` long-lived workers
    over a shared queue, one session each, for the whole batch. Eight workers move eight
    albums or eight hundred on eight sessions — so raising `TransferWorkers` now costs
@@ -346,7 +359,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.10.0
+(Get-Module PnPipeline).Version   # expect 2.11.0
 ```
 
 Three things that bite:

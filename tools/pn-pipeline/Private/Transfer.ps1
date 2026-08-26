@@ -744,6 +744,33 @@ function New-PnWinScpTransfer {
         finally { if ($own) { $s.Dispose() } }
     }
 
+    # Reclaims every empty directory under the source in one command. $null when that is
+    # not possible, so Remove-PnEmptySourceDirectory falls back to walking it.
+    $obj | Add-Member -MemberType ScriptMethod -Name TrySweepEmptySourceDirectories -Value {
+        if ($this.NoRemoteShell) { return $null }
+
+        $s   = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try {
+            $root = ([string]$this.Config.CompletedPath).TrimEnd('/')
+            $r    = $s.ExecuteCommand((Get-PnSweepCommand -Root $root))
+            $out  = [string]$r.Output
+
+            if ($out -match '(^|\r?\n)PN_NO_ROOT\s*($|\r?\n)') { return $null }
+            if ($out -notmatch '(^|\r?\n)PN_OK\s*($|\r?\n)')    { return $null }
+
+            # Every line but the sentinel is a directory that was actually removed --
+            # find only prints the ones whose -delete succeeded.
+            $removed = @($out -split "`r?`n" |
+                         Where-Object { $_.Trim() -ne '' -and $_.Trim() -ne 'PN_OK' }).Count
+
+            return [PSCustomObject]@{ Removed = $removed; Failed = 0 }
+        }
+        catch { return $null }
+        finally { if ($own) { $s.Dispose() } }
+    }
+
     $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
         $s   = $this.ScanSession
         $own = ($null -eq $s)

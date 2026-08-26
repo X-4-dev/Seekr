@@ -124,6 +124,35 @@ function Get-PnSourceInventoryCommand {
     return "if [ -d $quoted ]; then $find | $awk; echo PN_OK; else echo PN_NO_ROOT; fi"
 }
 
+function Get-PnSweepCommand {
+    <#
+        Reclaims every empty directory under the source in one command, and prints what it
+        removed so the caller can report a count.
+
+        `-delete` implies `-depth`, so children are visited before their parents: a nested
+        shell collapses bottom-up in ONE pass, the album directory going first and the
+        artist directory above it reading as empty by the time find gets to it. That is the
+        same result the recursive walk produced, at one round trip instead of one per
+        directory -- ~32s of an 85s batch on the dev link, and worse on a slower one.
+
+        `-delete -print` and NOT `-print -delete`: -delete is false when the removal fails,
+        so a directory that gained a file between the emptiness check and the unlink is not
+        counted as removed. `-mindepth 1` keeps the source root itself, which must survive.
+
+        Sentinels rather than exit codes, and no `exit` anywhere -- both for the reasons in
+        Get-PnSourceInventoryCommand.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root)
+
+    $root   = $Root.TrimEnd('/')
+    $quoted = "'" + ($root -replace "'", "'\''") + "'"
+
+    return ("if [ -d $quoted ]; then " +
+            "find $quoted -mindepth 1 -type d -empty -delete -print 2>/dev/null; " +
+            "echo PN_OK; else echo PN_NO_ROOT; fi")
+}
+
 function ConvertFrom-PnFindAggregate {
     <#
         Parses what Get-PnSourceInventoryCommand returns -- one line per album directory,

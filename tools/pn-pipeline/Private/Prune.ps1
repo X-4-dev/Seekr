@@ -139,6 +139,24 @@ function Remove-PnEmptySourceDirectory {
     # primitives reuse; the Local transfer implements it as a no-op.
     $Transfer.BeginSourceScan()
     try {
+        # One command if the server can run it. `find -type d -empty -delete` collapses a
+        # nested shell bottom-up in a single pass, which is what the walk below does at one
+        # round trip per directory -- ~32s of an 85s batch on the dev link, and it scales
+        # with round-trip time.
+        #
+        # It is deliberately WIDER than the walk: it reclaims an empty directory anywhere
+        # under the source, where the walk abandons an unconsumed entry at the first file
+        # it meets. That narrowness only ever existed to bound round trips, and one command
+        # has none to bound. $DeepRoots is therefore not needed on this path -- everything
+        # is descended, consumed or not.
+        if ($Transfer.PSObject.Methods['TrySweepEmptySourceDirectories']) {
+            $fast = $null
+            try { $fast = $Transfer.TrySweepEmptySourceDirectories() } catch { $fast = $null }
+            if ($null -ne $fast) {
+                return [PSCustomObject]@{ Removed = [int]$fast.Removed; Failed = [int]$fast.Failed }
+            }
+        }
+
         foreach ($name in @($Transfer.ListUnitNames())) {
             if ($deep.ContainsKey($name)) {
                 [void](Remove-PnEmptySourceTree -Transfer $Transfer -RelPath $name -Tally $tally)
