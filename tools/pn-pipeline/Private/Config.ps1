@@ -36,6 +36,7 @@ function Get-PnConfig {
         LogRetentionDays     = 30
         SummaryTime          = '08:00'
         CleanEmptySourceDirs = $true
+        OutputRecheckMs      = 750
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }

@@ -531,6 +531,7 @@ function Invoke-PnShipPhase {
         # Once, not until it works. A blip is absorbed; a directory that is genuinely gone
         # still quarantines on this tick instead of holding the phase open.
         if (-not (Test-Path -LiteralPath $outDir)) {
+            # Get-PnConfig supplies the default; this only guards a config that sets it to 0.
             $pause = [int]$Config['OutputRecheckMs']
             if ($pause -le 0) { $pause = 750 }
             Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `

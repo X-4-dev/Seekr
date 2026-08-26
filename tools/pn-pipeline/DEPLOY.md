@@ -359,7 +359,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.12.0
+(Get-Module PnPipeline).Version   # expect 2.13.0
 ```
 
 Three things that bite:
@@ -372,7 +372,7 @@ Three things that bite:
   unchanged so a resume would work, but there is no reason to find out during a live batch.
 
 **The one exception to that last rule** is a swap whose whole purpose is to unstick a
-stalled batch — 2.12.0 over the batch it stopped, on 2026-08-26, is the case it was
+stalled batch — 2.13.0 over the batch it stopped, on 2026-08-26, is the case it was
 written for. It is safe when the watcher is not running (`status` shows `NOT RUNNING`,
 which a crashed watcher does) and the manifest format has not changed between the two
 versions. Nothing in `Root` is touched by the swap, so the batch resumes at the phase it
@@ -1902,7 +1902,7 @@ the flags together, which `enable`/`disable` do not:
 
 ### When the watcher is gone and the log says nothing
 
-Three places, in this order — and the first did not exist before 2.12.0:
+Three places, in this order — and the first did not exist before 2.13.0:
 
 ```powershell
 Get-Content D:\pn-pipeline\logs\crash.log -Tail 40   # an error that escaped the script
