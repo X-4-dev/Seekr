@@ -177,14 +177,22 @@ function Invoke-PnPullPhase {
         foreach ($mA in @($Manifest.Albums)) { $byRel[[string]$mA.RelPath] = [long]$mA.Bytes }
         $totalBytes = [long](@(@($wanted) | ForEach-Object { $byRel[[string]$_.RelPath] } |
                               Measure-Object -Sum).Sum)
-        $pp = @{ Bytes = [long]0; Last = [datetime]::MinValue }
+        # $ok is READ, and that is the whole point. See the note on Ship's callback below:
+        # a failed album used to advance this bar by its full size, so the display could
+        # reach 100% over work that did not happen.
+        $pp = @{ Bytes = [long]0; Moved = 0; Last = [datetime]::MinValue }
         $onPulled = {
             param($done, $total, $item, $ok)
-            $pp.Bytes += [long]$byRel[[string]$item.RelPath]
+            if ($ok) {
+                $pp.Moved++
+                $pp.Bytes += [long]$byRel[[string]$item.RelPath]
+            }
+            # The THROTTLE still keys off $done -- items retired, successful or not -- so
+            # the last one always forces a write and the display never ends mid-second.
             if ($done -lt $total -and ((Get-Date) - $pp.Last).TotalMilliseconds -lt 1000) { return }
             $pp.Last = Get-Date
             Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'pull' `
-                -Done $done -Total $total -BytesDone $pp.Bytes -BytesTotal $totalBytes
+                -Done $pp.Moved -Total $total -BytesDone $pp.Bytes -BytesTotal $totalBytes
         }
 
         $started = Get-Date
@@ -488,14 +496,22 @@ function Invoke-PnShipPhase {
         $upGB      = [math]::Round($shipTotal / 1GB, 2)
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Message "starting: $($wanted.Count) album(s), about ${upGB}GB up to $($Config.MusicDownloadPath)"
-        $sp = @{ Bytes = [long]0; Last = [datetime]::MinValue }
+        # $ok is READ. On 2026-08-26 this callback ignored it, and progress.json recorded
+        # Done 530 / Total 530 and 28301544053 of 28301544053 bytes for a Ship that had
+        # not shipped everything -- so the first read of the incident was "it finished
+        # shipping and then stopped", which is the opposite of what happened. A failed
+        # album must not advance the bar by its full size, or by anything at all.
+        $sp = @{ Bytes = [long]0; Moved = 0; Last = [datetime]::MinValue }
         $onShipped = {
             param($done, $total, $item, $ok)
-            $sp.Bytes += [long]$shipBytes[[string]$item.RelPath]
+            if ($ok) {
+                $sp.Moved++
+                $sp.Bytes += [long]$shipBytes[[string]$item.RelPath]
+            }
             if ($done -lt $total -and ((Get-Date) - $sp.Last).TotalMilliseconds -lt 1000) { return }
             $sp.Last = Get-Date
             Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'ship' `
-                -Done $done -Total $total -BytesDone $sp.Bytes -BytesTotal $shipTotal
+                -Done $sp.Moved -Total $total -BytesDone $sp.Bytes -BytesTotal $shipTotal
         }
 
         $started = Get-Date
