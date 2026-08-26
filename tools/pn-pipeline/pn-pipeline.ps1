@@ -39,11 +39,74 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     $ConfigPath = Join-Path $PSScriptRoot 'config.psd1'
 }
 
-Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
+# ---------------------------------------------------------------------------------------
+# The last resort, and the one the 2026-08-26 stall needed.
+#
+# The scheduled task runs this `-WindowStyle Hidden` with no redirection, so PowerShell's
+# own report of a terminating error is written to a stderr that nothing reads. When the
+# watcher died mid-batch, the ONLY trace left anywhere on the machine was a non-zero
+# LastTaskResult -- the exception type, the message and the line were all discarded, and
+# the fault had to be reconstructed from an arithmetic gap between manifest.json and the
+# log. Everything above this line is now guarded, so this should never fire; that is
+# exactly why it must exist, because what it catches is what nobody predicted.
+#
+# Deliberately NOT a module function. Import-Module is inside the try, and a crash writer
+# that needs the module cannot report the module failing to load. Plain .NET, no
+# dependencies, no config.
+function Write-PnCrashRecord {
+    param([string[]]$Candidates, $ErrorRecord, [string]$Context)
 
-if ($Command -eq 'run') {
-    Start-PnPipeline -ConfigPath $ConfigPath
-    return
+    $text = @(
+        ''
+        '=' * 78
+        "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $Context"
+        "  $($ErrorRecord.Exception.GetType().FullName): $($ErrorRecord.Exception.Message)"
+        "  category   : $($ErrorRecord.CategoryInfo.Category)"
+        "  at         : $($ErrorRecord.InvocationInfo.ScriptName):$($ErrorRecord.InvocationInfo.ScriptLineNumber)"
+        "  line       : $(([string]$ErrorRecord.InvocationInfo.Line).Trim())"
+        '  stack      :'
+        (($ErrorRecord.ScriptStackTrace -split "`r?`n") | ForEach-Object { "    $_" })
+    ) -join [Environment]::NewLine
+
+    # First directory that accepts it wins. A crash whose cause is an unwritable LogDir
+    # must still land somewhere, so the script's own folder is always the last candidate.
+    foreach ($dir in @($Candidates)) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        try {
+            if (-not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+            [System.IO.File]::AppendAllText([System.IO.Path]::Combine($dir, 'crash.log'),
+                $text + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($true)))
+            return
+        }
+        catch { }
+    }
 }
 
-Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album | Format-List
+try {
+    Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
+
+    # Resolved before the work so the catch does not have to reason about a config that
+    # may be the very thing that failed. Get-PnConfig is private -- the module exports two
+    # functions -- so it is reached through the module's own scope, as pn-control.ps1 does.
+    $crashDirs = @()
+    try {
+        $pnModule   = Get-Module PnPipeline
+        $crashDirs += (& $pnModule { param($p) Get-PnConfig -Path $p } $ConfigPath).LogDir
+    }
+    catch { }
+    $crashDirs += $PSScriptRoot
+
+    if ($Command -eq 'run') {
+        Start-PnPipeline -ConfigPath $ConfigPath
+        return
+    }
+
+    Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album | Format-List
+}
+catch {
+    if (-not $crashDirs) { $crashDirs = @($PSScriptRoot) }
+    Write-PnCrashRecord -Candidates $crashDirs -ErrorRecord $_ -Context "pn-pipeline.ps1 $Command"
+    # Rethrow: the exit code is what Task Scheduler's restart policy reads, and swallowing
+    # it here would turn a crash into a silent success.
+    throw
+}

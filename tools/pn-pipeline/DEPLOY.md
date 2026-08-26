@@ -359,7 +359,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.11.1
+(Get-Module PnPipeline).Version   # expect 2.12.0
 ```
 
 Three things that bite:
@@ -372,7 +372,7 @@ Three things that bite:
   unchanged so a resume would work, but there is no reason to find out during a live batch.
 
 **The one exception to that last rule** is a swap whose whole purpose is to unstick a
-stalled batch — 2.11.1 over the batch it stopped, on 2026-08-26, is the case it was
+stalled batch — 2.12.0 over the batch it stopped, on 2026-08-26, is the case it was
 written for. It is safe when the watcher is not running (`status` shows `NOT RUNNING`,
 which a crashed watcher does) and the manifest format has not changed between the two
 versions. Nothing in `Root` is touched by the swap, so the batch resumes at the phase it
@@ -1899,6 +1899,30 @@ the flags together, which `enable`/`disable` do not:
 .\pn-control.ps1 status         # the flags AND whether a watcher is actually alive
 .\pn-control.ps1 watch          # live view: phase, progress bar, rate, ETA
 ```
+
+### When the watcher is gone and the log says nothing
+
+Three places, in this order — and the first did not exist before 2.12.0:
+
+```powershell
+Get-Content D:\pn-pipeline\logs\crash.log -Tail 40   # an error that escaped the script
+.\pn-control.ps1 status                              # prints the log tail, incl. ERROR lines
+Get-ScheduledTaskInfo -TaskName PnPipeline | Format-List LastRunTime, LastTaskResult
+```
+
+`crash.log` is the backstop. The task runs `-WindowStyle Hidden` with no redirection, so
+PowerShell's own report of a terminating error goes to a stderr nothing reads — on
+2026-08-26 a non-zero `LastTaskResult` was the only trace on the entire machine, and the
+fault had to be reconstructed from an arithmetic gap between `manifest.json` and the log.
+The entry script now writes the exception type, message, line and stack there before it
+exits, appending so a repeating crash shows its history. It lands in `LogDir`, or beside
+`pn-pipeline.ps1` if the config is the thing that failed.
+
+**One gap it cannot close:** an error during *parameter binding* happens before the script
+body runs, so nothing inside the script can catch it. That is the `$PSScriptRoot` trap from
+2026-08-24, and `tests\FileInvocation.Tests.ps1` guards the whole folder against it
+instead. If `crash.log` and the pipeline log are both silent and `LastTaskResult` is
+non-zero, suspect binding and run the command by hand in a visible window.
 
 ### Watching a batch as it runs
 
