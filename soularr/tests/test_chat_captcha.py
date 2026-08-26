@@ -143,3 +143,56 @@ def test_chat_section_absent_keeps_defaults(s):
     config_loader.load_chat_settings(configparser.ConfigParser())
     assert s.enable_chat_captcha is False
     assert s.chat_poll_interval == 60
+
+
+def test_state_round_trips(s):
+    state = {"answered": {"bob": {"word": "waffles", "at": 1756200000.0, "message_id": 7}}}
+    s.save_chat_captcha_state(s.chat_captcha_path, state)
+    assert s.load_chat_captcha_state(s.chat_captcha_path) == state
+
+
+def test_state_missing_file_is_empty(s):
+    assert s.load_chat_captcha_state(s.chat_captcha_path) == {"answered": {}}
+
+
+def test_state_corrupt_file_is_empty(s):
+    with open(s.chat_captcha_path, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    assert s.load_chat_captcha_state(s.chat_captcha_path) == {"answered": {}}
+
+
+def test_should_reply_first_time():
+    assert chat_captcha.should_reply({"answered": {}}, "bob", "waffles", 24) is True
+
+
+def test_same_word_inside_cooldown_is_suppressed():
+    state = {"answered": {}}
+    chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
+    assert chat_captcha.should_reply(state, "bob", "waffles", 24, now=1000.0 + 3600) is False
+
+
+def test_same_word_after_cooldown_replies_again():
+    state = {"answered": {}}
+    chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
+    later = 1000.0 + (25 * 3600)
+    assert chat_captcha.should_reply(state, "bob", "waffles", 24, now=later) is True
+
+
+def test_new_word_from_same_peer_replies_immediately():
+    """Hosts rotate their codeword; a changed word is a fresh challenge."""
+    state = {"answered": {}}
+    chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
+    assert chat_captcha.should_reply(state, "bob", "overdrive", 24, now=1001.0) is True
+
+
+def test_replayed_prompt_after_restart_is_not_reanswered(s):
+    """
+    slskd sets wasReplayed on messages it re-presents from its own database
+    after a restart. Without persisted state we would re-answer every
+    historical prompt on every restart.
+    """
+    state = {"answered": {}}
+    chat_captcha.record_reply(state, "bob", "waffles", 7, now=1000.0)
+    s.save_chat_captcha_state(s.chat_captcha_path, state)
+    reloaded = s.load_chat_captcha_state(s.chat_captcha_path)
+    assert chat_captcha.should_reply(reloaded, "bob", "waffles", 24, now=1100.0) is False

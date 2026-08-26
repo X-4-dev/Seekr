@@ -21,6 +21,7 @@ reasons, and the asymmetry is worth knowing before anyone "simplifies" this:
 So neither is redundant, but they are not equals: never drop the pattern.
 """
 import re
+import time
 import unicodedata
 import logging
 
@@ -93,3 +94,32 @@ def extract_codeword(text, extra_cues=()):
             return None, f"unsafe word: {word!r}"
         return word, label
     return None, "no pattern"
+
+
+def should_reply(state, username, word, cooldown_hours, now=None):
+    """
+    True when this peer's challenge deserves an answer.
+
+    A word we have not sent this peer before is always answered - hosts rotate
+    their codeword, and a changed word is a genuinely new challenge. A repeat of
+    the same word is suppressed until cooldown_hours has passed, which is what
+    keeps a replayed or unacknowledged prompt from being answered on a loop.
+    """
+    now = time.time() if now is None else now
+    previous = state.get("answered", {}).get(username)
+    if not previous:
+        return True
+    if previous.get("word") != word:
+        return True
+    age = now - float(previous.get("at", 0) or 0)
+    return age >= cooldown_hours * 3600
+
+
+def record_reply(state, username, word, message_id, now=None):
+    """Remember that we answered `username` with `word`. Mutates state."""
+    now = time.time() if now is None else now
+    state.setdefault("answered", {})[username] = {
+        "word": word,
+        "at": now,
+        "message_id": message_id,
+    }
