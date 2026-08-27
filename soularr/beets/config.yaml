@@ -12,6 +12,14 @@
 
 # Where beets files confidently-matched albums. Must match [Slskd] processed_dir
 # in config.ini and the container's /processed mount.
+#
+# OVERRIDDEN AT RUN TIME when [Import] beets_staging_dir is set: Soularr passes
+# `beet -c` a one-key overlay pointing `directory` at the staging dir, then renames
+# each finished album into processed_dir itself so it appears atomically. The
+# override lives on the command line rather than here because this file is seeded
+# once and never updated by an image rebuild — a setting that has to be right for
+# correctness would be missing on every existing deploy. Editing this key still
+# works and still decides where albums go when beets_staging_dir is unset.
 directory: /processed
 
 # beets' own library database (tracks what it has imported). Persisted on /data so

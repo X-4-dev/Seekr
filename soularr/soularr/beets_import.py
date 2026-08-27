@@ -489,7 +489,16 @@ def _invoke_beets(entries, config_dir, budget=None):
     # drive a manual `beet import`. The CLI flag overrides config.yaml's `log:` so the
     # location is guaranteed even against an already-seeded, unedited config.
     log_path = needs_review_log_path()
-    cmd = ["beet", "import", "-q", "-l", log_path] + folders
+    cmd = ["beet"]
+    # Same reasoning as `-l` above, for the same reason: /data/beets/config.yaml is
+    # seeded once and never updated by a rebuild, so a `directory:` that has to be
+    # right for correctness would be absent on every existing deploy. `-c` layers an
+    # overlay over the seeded config, so Soularr owns the staging path outright and
+    # an operator's edits to the rest of their config are untouched.
+    overlay = _write_directory_overlay(config_dir, soularr.beets_staging_dir)
+    if overlay:
+        cmd += ["-c", overlay]
+    cmd += ["import", "-q", "-l", log_path] + folders
     env = {**os.environ, "BEETSDIR": config_dir}
     timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
     if budget is not None:
@@ -516,6 +525,115 @@ def _log_beets_output(result):
         logger.debug("beets stdout: %s", result.stdout.strip())
     if result.stderr:
         logger.debug("beets stderr: %s", result.stderr.strip())
+
+
+def _write_directory_overlay(config_dir, staging_root):
+    """Write the one-key config overlay that points beets at the staging root.
+
+    Returns its path, or None when no staging root is configured (in which case
+    beets keeps writing wherever the seeded config.yaml says, i.e. the behaviour
+    before this existed).
+    """
+    if not staging_root:
+        return None
+    path = os.path.join(config_dir, "soularr_directory.yaml")
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            # Quoted: an unquoted path containing a colon or leading special
+            # character is not the string it looks like in YAML. Forward slashes
+            # work on every platform beets runs on and dodge escape handling.
+            fh.write('directory: "%s"\n' % staging_root.replace("\\", "/"))
+    except OSError:
+        logger.exception(
+            "beets: could not write the staging overlay at %s; this run would import "
+            "straight into the destination, so it is being left to fail instead.", path,
+        )
+        raise
+    return path
+
+
+def _same_filesystem(a, b):
+    """True when both paths live on one device, so a move is a rename."""
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def publish_staged_albums(staging_root, dest_root):
+    """Move every finished album from the staging root into dest_root. Returns the count.
+
+    beets does NOT publish an album atomically: ImportTask.manipulate_files is a
+    per-item move loop, so the album's directory is created by the first track and
+    stays partially populated until the last one lands. A reader of that directory
+    -- the PN pipeline treats it as a beets inbox, one directory per album -- can
+    therefore collect half an album, and did: two batches three minutes apart each
+    took one track of the same two-track single.
+
+    Importing into a staging root the reader never sees and renaming the finished
+    directory into place removes the window instead of narrowing it: the album
+    appears in one syscall, complete or not at all. Called with _beets_lock held,
+    immediately after the `beet` process exits, so nothing is still writing.
+
+    Same-filesystem is checked ONCE per sweep rather than trusted, because the
+    failure is silent: shutil.move across devices falls back to copy-then-delete,
+    which re-creates exactly the partially-populated window. Refusing leaves the
+    albums in staging, where the next sweep will find them.
+    """
+    if not staging_root or not dest_root or not os.path.isdir(staging_root):
+        return 0
+    try:
+        artists = sorted(os.listdir(staging_root))
+    except OSError:
+        logger.exception("beets: could not read the staging root %s", staging_root)
+        return 0
+    if not artists:
+        return 0
+
+    try:
+        os.makedirs(dest_root, exist_ok=True)
+    except OSError:
+        logger.exception("beets: could not create the destination %s", dest_root)
+        return 0
+    if not _same_filesystem(staging_root, dest_root):
+        logger.error(
+            "beets: %s and %s are on different filesystems, so publishing an album "
+            "there would be a copy rather than a rename -- which is exactly the "
+            "partially-written album this staging step exists to prevent. Leaving "
+            "%d artist folder(s) in staging. Put the staging root on the same mount "
+            "as the destination.",
+            staging_root, dest_root, len(artists),
+        )
+        return 0
+
+    published = 0
+    for artist in artists:
+        artist_dir = os.path.join(staging_root, artist)
+        if not os.path.isdir(artist_dir):
+            continue
+        for album in sorted(os.listdir(artist_dir)):
+            album_dir = os.path.join(artist_dir, album)
+            if not os.path.isdir(album_dir):
+                continue
+            # A destination that already exists is the sanitize collision: a
+            # DIFFERENT release whose name reduces to the same directory. In
+            # staging each album has its own folder, so the clash surfaces here as
+            # a whole-folder condition the relocator already parks as `Album (2)`
+            # -- rather than as two releases' files interleaved in one directory,
+            # which nothing downstream can untangle or even notice.
+            if soularr._relocate_album_folder(album_dir, os.path.join(dest_root, artist),
+                                              "processed"):
+                published += 1
+        # Drop the artist shell once its albums have gone; left behind they
+        # accumulate one empty directory per artist for the life of the deploy.
+        try:
+            os.rmdir(artist_dir)
+        except OSError:
+            pass
+    if published:
+        logger.info("beets: published %d album(s) from staging into %s", published, dest_root)
+    return published
 
 
 def _run_beets_batch(entries, config_dir):
@@ -687,6 +805,13 @@ def beets_import_album(staging_folder):
                 try:
                     _run_beets_batch(batch, config_dir)
                 finally:
+                    # Publish here, not inside _run_beets_batch: this is still
+                    # under _beets_lock (so no other `beet` is writing) and it runs
+                    # on every path, including a failed or aborted batch. beets
+                    # moves albums one at a time and stops at the first error, so a
+                    # failed run can still have finished albums in staging -- they
+                    # are complete and must not be stranded there.
+                    publish_staged_albums(soularr.beets_staging_dir, soularr.processed_dir)
                     # _run_beets_batch resolves every entry itself; this is the
                     # backstop for an unexpected crash inside it. Entries are off
                     # the queue by now, so an unresolved one would leave its owning
