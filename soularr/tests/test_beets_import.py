@@ -75,6 +75,13 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
     return run
 
 
+def _raises(exc):
+    """A stand-in callable that always raises, for patching os.rename/shutil.move."""
+    def fail(*args, **kwargs):
+        raise exc
+    return fail
+
+
 @pytest.fixture(autouse=True)
 def _skip_verdict_preflight(monkeypatch):
     """The preflight is memoized per process, so its one subprocess would land in
@@ -841,14 +848,57 @@ class TestAtomicPublish:
         assert s.publish_staged_albums(str(staging), str(dest)) == 1
         assert self._tree(dest) == ["Album Only/t.flac"]
 
-    def test_it_refuses_to_publish_across_filesystems(self, s, tmp_path, monkeypatch):
-        # A cross-device move is not a rename: shutil falls back to copy-then-
+    def test_it_refuses_when_the_roots_cannot_be_renamed_between(self, s, tmp_path, monkeypatch):
+        # A cross-mount move is not a rename: shutil falls back to copy-then-
         # delete, which re-opens the very window this exists to close. Refusing is
         # correct -- the album stays in staging and nothing ships half-written.
         staging, dest = tmp_path / "staging", tmp_path / "processed"
         self._stage(staging, "1", "Artist/Album", "t.flac")
         dest.mkdir()
-        monkeypatch.setattr(s.beets_import, "_same_filesystem", lambda a, b: False)
+        monkeypatch.setattr(s.beets_import, "_rename_works", lambda a, b: False)
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 0
+        assert self._tree(dest) == []
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
+
+    def test_the_probe_is_a_real_rename_not_a_device_comparison(self, s, tmp_path):
+        # MEASURED, and the reason this is a probe at all: two separate Docker
+        # bind mounts of sibling host directories report the SAME st_dev, and
+        # os.rename between them still fails with EXDEV. A device comparison
+        # therefore says "fine" for a layout where renaming is impossible -- and
+        # the fallback it green-lights is a silent copy. Only attempting the
+        # operation answers the question.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        assert s.beets_import._rename_works(str(staging), str(dest)) is True
+        # It cleans up after itself: no probe residue in either root.
+        assert os.listdir(staging) == []
+        assert os.listdir(dest) == []
+
+    def test_the_probe_says_no_when_rename_raises_exdev(self, s, tmp_path, monkeypatch):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        monkeypatch.setattr(s.beets_import.os, "rename",
+                            _raises(OSError(18, "Cross-device link")))
+        assert s.beets_import._rename_works(str(staging), str(dest)) is False
+        assert os.listdir(staging) == []
+
+    def test_an_album_is_never_copied_only_renamed(self, s, tmp_path, monkeypatch):
+        # If the album move ever fell back to a copy, the window this whole
+        # mechanism exists to close would be back -- silently, since a copy
+        # succeeds. The publish must use os.rename and fail rather than copy.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "t.flac")
+        dest.mkdir()
+        monkeypatch.setattr(s.beets_import, "_rename_works", lambda a, b: True)
+        # Only os.rename is broken. shutil.move is left WORKING on purpose: it
+        # falls back to copytree when rename fails, so if the publish path used it
+        # the album would arrive in the destination and this test would fail. A
+        # raising stand-in would have been swallowed by the relocator's except.
+        monkeypatch.setattr(s.beets_import.os, "rename",
+                            _raises(OSError(18, "Cross-device link")))
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 0
         assert self._tree(dest) == []
@@ -858,7 +908,8 @@ class TestAtomicPublish:
         staging, dest = tmp_path / "staging", tmp_path / "processed"
         self._stage(staging, "1", "Artist/Album", "t.flac")
         dest.mkdir()
-        monkeypatch.setattr(s, "_relocate_album_folder", lambda src, d, purpose: None)
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda src, d, purpose, **kwargs: None)
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 0
         assert self._tree(staging) == ["1/Artist/Album/t.flac"]

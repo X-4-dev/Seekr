@@ -402,7 +402,7 @@ def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
                 logger.warning(f"Skipping removal of {rm_dir} because it's not empty.")
 
 
-def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
+def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose, mover=None):
     """
     Relocate a staged album folder flat into dest_dir/<same folder name>.
 
@@ -426,6 +426,11 @@ def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
     A falsy dest_dir is a configured no-op, NOT a failure: it returns the original
     path, because staying put is the correct outcome and the caller must carry on.
     `purpose` names the destination in the logs ("processed" / "needs-review").
+
+    `mover` defaults to shutil.move, which crosses filesystems by copying. A caller
+    that needs the move to be ATOMIC -- the staged beets publish does, since a copy
+    fills the destination gradually and that is the bug it is avoiding -- passes
+    os.rename instead and gets a failure rather than a copy.
     """
     if not dest_dir:
         return import_folder_fullpath
@@ -450,7 +455,7 @@ def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
                 "instead of replacing it. Both need reconciling by hand.",
                 purpose, folder_name, dst,
             )
-        shutil.move(import_folder_fullpath, dst)
+        (mover or shutil.move)(import_folder_fullpath, dst)
         return dst
     except Exception:
         logger.exception(

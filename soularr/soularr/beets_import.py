@@ -722,12 +722,35 @@ def _follow_publish_in_library(wrapper, album_dir, published_dir, staging_root, 
         )
 
 
-def _same_filesystem(a, b):
-    """True when both paths live on one device, so a move is a rename."""
+def _rename_works(staging_root, dest_root):
+    """Whether a directory can actually be RENAMED from staging to the destination.
+
+    This performs the operation rather than comparing devices, and that is not
+    fussiness. MEASURED on Docker: two bind mounts of sibling host directories
+    report the SAME st_dev, and os.rename between them still fails with EXDEV --
+    rename(2) requires one mount point, not merely one device. A device comparison
+    therefore approves a layout in which renaming is impossible, `shutil.move`
+    quietly falls back to copy-then-delete, and the partially-written album this
+    whole mechanism exists to prevent is back, with nothing to say so.
+
+    The probe directory is hidden and removed immediately; it holds no files, so a
+    reader walking the destination for albums never sees it.
+    """
+    probe = ".soularr-rename-probe-%d" % os.getpid()
+    src = os.path.join(staging_root, probe)
+    dst = os.path.join(dest_root, probe)
     try:
-        return os.stat(a).st_dev == os.stat(b).st_dev
+        os.makedirs(src, exist_ok=True)
     except OSError:
+        logger.exception("beets: could not create a rename probe in %s", staging_root)
         return False
+    try:
+        os.rename(src, dst)
+    except OSError:
+        shutil.rmtree(src, ignore_errors=True)
+        return False
+    shutil.rmtree(dst, ignore_errors=True)
+    return True
 
 
 def _album_root(wrapper_dir):
@@ -797,13 +820,14 @@ def publish_staged_albums(staging_root, dest_root):
     except OSError:
         logger.exception("beets: could not create the destination %s", dest_root)
         return 0
-    if not _same_filesystem(staging_root, dest_root):
+    if not _rename_works(staging_root, dest_root):
         logger.error(
-            "beets: %s and %s are on different filesystems, so publishing an album "
-            "there would be a copy rather than a rename -- which is exactly the "
-            "partially-written album this staging step exists to prevent. Leaving "
-            "%d album(s) in staging. Put the staging root on the same mount as the "
-            "destination.",
+            "beets: a directory cannot be renamed from %s to %s, so publishing an "
+            "album there would be a copy rather than a rename -- which is exactly "
+            "the partially-written album this staging step exists to prevent. "
+            "Leaving %d album(s) in staging. The two must sit under ONE mount: a "
+            "separate bind mount of a sibling host directory is NOT enough, it "
+            "reports the same device and still fails with EXDEV.",
             staging_root, dest_root, len(wrappers),
         )
         return 0
@@ -822,7 +846,10 @@ def publish_staged_albums(staging_root, dest_root):
             continue
         relative = os.path.relpath(album_dir, wrapper_dir)
         dest_parent = os.path.join(dest_root, os.path.dirname(relative))
-        final = soularr._relocate_album_folder(album_dir, dest_parent, "processed")
+        # os.rename, never shutil.move: a fallback copy would publish a directory
+        # that fills up gradually, which is the bug.
+        final = soularr._relocate_album_folder(album_dir, dest_parent, "processed",
+                                               mover=os.rename)
         if final:
             # The files have moved; beets still thinks they are in staging. Tell
             # it before anything else reads the library.
