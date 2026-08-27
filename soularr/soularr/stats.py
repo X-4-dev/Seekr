@@ -4,7 +4,7 @@ Optional SQLite statistics capture served to Seekr via /api/stats.
 Records three grains of data per Soularr run:
   - runs:      one summary row per cycle (timings + counts).
   - albums:    one row per album outcome (imported / search_failed / no_match /
-               download_failed / deferred / needs_review), with quality and peer
+               download_failed / deferred / needs_review / duplicate), with quality and peer
                aggregates.
   - transfers: one row per file (peer, size, bytes, speed, final state, retries).
 
@@ -33,7 +33,7 @@ import soularr
 logger = logging.getLogger("soularr")
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Wall-clock windows the /api/stats read API buckets by (rolling back from now).
 # "all" means no cutoff (lifetime). Unknown windows fall back to DEFAULT_WINDOW.
@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS runs (
     failed_download_count INTEGER,
     deferred_count       INTEGER,
     needs_review_count   INTEGER,
+    duplicate_count      INTEGER,
     bytes_downloaded     INTEGER,
     search_seconds       REAL,
     monitor_seconds      REAL,
@@ -131,7 +132,18 @@ _OUTCOME_COLUMNS = {
     # beets backend: downloaded fine but MusicBrainz couldn't confidently match
     # it, so the album was parked in needs_review_dir for a manual `beet import`.
     "needs_review": "needs_review_count",
+    # beets backend: matched confidently, but the library already had it, so the
+    # import was skipped and the album diverted to duplicates_dir. This is a
+    # download that was paid for and thrown away -- the wasted-bandwidth signal.
+    "duplicate": "duplicate_count",
 }
+
+# EVERY outcome string written by stats_record_grab / stats_record_wanted must be
+# a key above, or it is recorded in albums.outcome and then never rolled up: no
+# runs column, no /api/stats figure, nothing in the UI. `duplicate` sat in that
+# blind spot for months and made the duplicate-divert rate unmeasurable exactly
+# when it was needed. tests/test_stats.py::TestOutcomeCoverage source-scans the
+# call sites and fails if a new outcome appears without a column here.
 
 
 class StatsRecorder:
@@ -358,6 +370,11 @@ def init_stats_db(path):
     existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
     if "needs_review_count" not in existing:
         conn.execute("ALTER TABLE runs ADD COLUMN needs_review_count INTEGER")
+    # v2 -> v3: same treatment for duplicate_count. Rows written before it
+    # existed stay NULL; stats_recent_runs COALESCEs to a count over albums, so
+    # the history reads correctly rather than as a run of zeros.
+    if "duplicate_count" not in existing:
+        conn.execute("ALTER TABLE runs ADD COLUMN duplicate_count INTEGER")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
     return conn
@@ -656,6 +673,9 @@ def stats_recent_runs(db, limit=50):
         "COALESCE(r.needs_review_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'needs_review')"
         ") AS needs_review_count, "
+        "COALESCE(r.duplicate_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'duplicate')"
+        ") AS duplicate_count, "
         "COALESCE(r.bytes_downloaded, "
         "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS bytes_downloaded, "

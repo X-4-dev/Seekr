@@ -167,11 +167,13 @@ class TestCapture:
         assert run["bytes_downloaded"] == 300
 
 
-    def test_duplicate_outcome_is_recorded_without_a_run_column(self, s):
-        # An album beets refused because the library already has it is recorded
-        # under its own outcome so it can be queried, but has no runs rollup
-        # column. finish_run must ignore it rather than fail on the unknown key,
-        # and it must not be counted as anything it isn't.
+    def test_duplicate_outcome_rolls_up_into_the_run(self, s):
+        # An album beets refused because the library already has it is a real
+        # outcome and rolls up like every other one. It used to be written to
+        # albums.outcome with no runs column, which made the duplicate-divert
+        # rate invisible in every run-level stat and in the UI -- the collision
+        # investigation of 2026-08-27 could not measure it for that reason.
+        # It must still not be counted as anything it isn't.
         _recorder(s)
         s.stats_start_run()
         s.stats_record_grab(_imported_album(1), "imported")
@@ -181,6 +183,7 @@ class TestCapture:
 
         run = s.stats_recent_runs(s.stats_db_path)[0]
         assert run["imported_count"] == 1
+        assert run["duplicate_count"] == 1
         assert run["needs_review_count"] == 0
         # Not in the review queue: it needs no review.
         assert s.stats_recent_review(s.stats_db_path) == []
@@ -388,6 +391,23 @@ class TestReadApi:
         assert len(ov["review"]) == 1
         assert ov["failures"] == []
 
+    def test_v2_db_gains_duplicate_column(self, s):
+        # A stats.db created before duplicate_count existed must be migrated in
+        # place on open, exactly as the v1 -> v2 needs_review_count add was.
+        conn = s.init_stats_db(s.stats_db_path)
+        conn.execute("ALTER TABLE runs DROP COLUMN duplicate_count")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        conn.close()
+
+        _recorder(s)  # reopens via create_stats_recorder -> init_stats_db
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "duplicate")
+        s.stats_finish_run()
+        s.stats_close()
+
+        assert s.stats_recent_runs(s.stats_db_path)[0]["duplicate_count"] == 1
+
     def test_v1_db_gains_needs_review_column(self, s):
         # A stats.db created before needs_review_count existed must be migrated
         # in place on open, and the new outcome recorded/counted normally.
@@ -406,6 +426,66 @@ class TestReadApi:
         run = s.stats_recent_runs(s.stats_db_path)[0]
         assert run["needs_review_count"] == 1
         assert s.stats_totals(s.stats_db_path)["needs_review"] == 1
+
+
+class TestOutcomeCoverage:
+    """Every outcome the code writes must have a rollup column.
+
+    `duplicate` was written to albums.outcome for months with no entry in
+    _OUTCOME_COLUMNS, so it never reached the runs summary, the /api/stats
+    payload or the UI -- a whole class of import result was silently
+    unmeasurable, and the 2026-08-27 collision investigation needed exactly that
+    number and could not get it. The bug was not the missing mapping; it was
+    that nothing could notice the mapping was missing. This is that notice.
+    """
+
+    def _outcome_literals(self):
+        """Every string literal handed to the stats outcome recorders.
+
+        Source-scanned rather than collected at runtime: an outcome written on a
+        path no test exercises is exactly the one that goes dark.
+        """
+        import ast
+
+        pkg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "soularr")
+        recorders = {"stats_record_grab", "stats_record_wanted"}
+        found = {}
+        for name in sorted(os.listdir(pkg)):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(pkg, name)
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                fname = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if fname not in recorders:
+                    continue
+                # stats_record_*(album, outcome) -- outcome is the 2nd positional.
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                        and isinstance(node.args[1].value, str):
+                    found.setdefault(node.args[1].value, []).append(f"{name}:{node.lineno}")
+                for kw in node.keywords:
+                    if kw.arg == "outcome" and isinstance(kw.value, ast.Constant) \
+                            and isinstance(kw.value.value, str):
+                        found.setdefault(kw.value.value, []).append(f"{name}:{kw.value.lineno}")
+        return found
+
+    def test_the_scan_finds_the_known_outcomes(self, s):
+        # Guards the guard: if the AST walk silently matched nothing, the
+        # coverage test below would pass vacuously forever.
+        found = self._outcome_literals()
+        assert {"imported", "download_failed", "needs_review", "duplicate"} <= set(found)
+
+    def test_every_recorded_outcome_has_a_rollup_column(self, s):
+        found = self._outcome_literals()
+        missing = {k: v for k, v in found.items() if k not in s.stats._OUTCOME_COLUMNS}
+        assert not missing, (
+            "outcome(s) written but absent from _OUTCOME_COLUMNS, so they will "
+            f"never appear in a run summary or the UI: {missing}"
+        )
 
 
 class TestRunLifecycle:
