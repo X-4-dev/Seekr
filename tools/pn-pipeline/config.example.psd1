@@ -15,6 +15,12 @@
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
 
+    # `Artist/Album` is not a unique key -- two different releases can arrive under one
+    # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
+    # so Ship files the second beside the first as 'Album (2)' rather than into it, and
+    # says so loudly. This caps that search; it is a backstop, not a working range.
+    # MaxAlbumDisambiguation = 20
+
     # Authentication. A key is strongly preferred over a password, which would sit in
     # this file in clear text. WinSCP reads PuTTY .ppk natively; OpenSSH private keys
     # work from WinSCP 5.19 onward. Convert with PuTTYgen if yours is older.
@@ -40,11 +46,23 @@
     # WinSCPnet.dll lives somewhere else on this machine.
     # WinScpDllPath      = 'C:\Program Files (x86)\WinSCP\WinSCPnet.dll'
 
-    # Platinum Notes' own configured folders. PN mirrors PnInputDir into PnOutputDir,
-    # so these must match what is set in the application's Personalize tab.
+    # Platinum Notes' own configured folders. PN mirrors PnInputDir into PnOutputDir, so
+    # PnOutputDir must match what is set in the application's Personalize tab -- the
+    # startup preflight refuses to run if they disagree. PN has no input-folder setting;
+    # PnInputDir is the pipeline's own.
+    #
+    # KEEP THESE SHORT. Platinum Notes silently skips any track whose mastered path
+    # reaches MAX_PATH (260), and the root is the only part of that budget you control:
+    # 'C:\Users\Administrator\Desktop\2process\' spent 40 characters before a single
+    # artist name, and measured against PN's own error log that cost 130 albums. 'C:\pn\in'
+    # spends 9. See the MAX_PATH section of README.md.
+    #
+    # These two also decide which VOLUMES the disk-headroom check measures -- a full batch
+    # stages ~100GB and both trees hold a copy until Housekeep, so put them somewhere that
+    # can take it. Root is not sized by that check.
     PnExePath            = 'C:\Users\you\AppData\Local\Programs\Mixed In Key\Platinum Notes 10\Platinum Notes.exe'
-    PnInputDir           = 'D:\2process'
-    PnOutputDir          = 'D:\processed'
+    PnInputDir           = 'C:\pn\in'
+    PnOutputDir          = 'C:\pn\out'
 
     # Alerts and the daily summary.
     NtfyUrl              = 'https://ntfy.sh/CHANGE-ME'

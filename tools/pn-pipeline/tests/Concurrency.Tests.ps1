@@ -135,6 +135,38 @@ Describe 'Read-PnFileWithRetry' {
         }
     }
 
+    # The three below pin the CLASSIFICATION directly, with no dependence on the OS, on
+    # timing, or on which other test files happen to run first. The real-lock test above
+    # exercises the same contract end to end but proved sensitive to the composition of
+    # the Pester run -- a ship-phase test file sorting earlier was enough to make a
+    # sharing violation classify as "missing" and this function return $null.
+    It 'treats a sharing violation as PRESENT-BUT-BUSY, never as missing' {
+        InModuleScope PnPipeline {
+            $p = Join-Path $TestDrive 'busy.json'
+            Set-Content -LiteralPath $p -Value 'payload'
+            # A sharing violation is a PLAIN IOException -- the BASE class of both
+            # not-found exceptions, not a subclass of either.
+            Mock Open-PnSharedText { throw [System.IO.IOException]::new('used by another process') }
+            { Read-PnFileWithRetry -Path $p -Attempts 3 -DelayMs 1 } | Should -Throw
+        }
+    }
+
+    It 'treats FileNotFoundException as missing' {
+        InModuleScope PnPipeline {
+            $p = Join-Path $TestDrive 'gone.json'
+            Mock Open-PnSharedText { throw [System.IO.FileNotFoundException]::new('no such file') }
+            Read-PnFileWithRetry -Path $p -Attempts 5 -DelayMs 1 -MissingProbes 3 | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'treats DirectoryNotFoundException as missing -- a file mid-replace reports it' {
+        InModuleScope PnPipeline {
+            $p = Join-Path $TestDrive 'gone2.json'
+            Mock Open-PnSharedText { throw [System.IO.DirectoryNotFoundException]::new('no such directory') }
+            Read-PnFileWithRetry -Path $p -Attempts 5 -DelayMs 1 -MissingProbes 3 | Should -BeNullOrEmpty
+        }
+    }
+
     It 'does not block a writer that wants to replace the file' {
         InModuleScope PnPipeline -Parameters @{ p = $script:path } {
             param($p)

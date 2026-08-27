@@ -24,6 +24,17 @@ function Get-PnConfig {
         SshProtocol          = 'Sftp'
         SshTimeoutSeconds    = 30
         PollIntervalSeconds  = 300
+        # How many `Album`, `Album (2)`, `Album (3)`... destinations Ship will consider
+        # before giving up. Only ever consulted when the preferred one is already held by
+        # a DIFFERENT release, which upstream should not produce at all -- 2 of 765 albums
+        # on the day this was written. 20 is a backstop, not a working range.
+        MaxAlbumDisambiguation = 20
+        # Platinum Notes silently skips any track whose mastered path reaches MAX_PATH.
+        # Measured over five months of its error log: 882 of 882 not-found paths were >=
+        # 260, the shortest exactly 260, across 130 albums. Stage quarantines those albums
+        # rather than letting PN drop the tracks without saying so. Set to 0 to disable,
+        # which is what to do if long-path support is ever enabled for PN.
+        MaxOutputPathLength    = 260
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
         MaxTransientAttempts = 5

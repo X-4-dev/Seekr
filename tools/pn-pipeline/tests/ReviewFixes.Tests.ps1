@@ -173,7 +173,11 @@ Describe 'The attempt filter does not stat every album in the source' {
 
         $names = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
             param($c)
-            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'Bad\Album' -Phase 'pull' }
+            # Against the RELEASE the fixture holds (1 track, 1 byte). A counter carrying
+            # no release fingerprint belongs to no album and quarantines nothing, because
+            # `Artist\Album` is not unique over time.
+            $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes ([long]1)
+            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'Bad\Album' -Phase 'pull' -Release $rel }
 
             $t = [PSCustomObject]@{}
             $t | Add-Member ScriptMethod BeginSourceScan { }

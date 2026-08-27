@@ -9,6 +9,10 @@
 .EXAMPLE
     .\pn-pipeline.ps1 retry -Album 'Artist\Album'
 .EXAMPLE
+    # Revive a whole batch the watcher abandoned. -Album cannot do this: Ship counts its
+    # attempts against the BATCH id, and -Album clears only the per-album counter.
+    .\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'
+.EXAMPLE
     .\pn-pipeline.ps1 run
 #>
 [CmdletBinding()]
@@ -18,6 +22,7 @@ param(
     [string]$Command,
 
     [string]$Album,
+    [string]$Batch,
     [string]$ConfigPath
 )
 
@@ -101,7 +106,7 @@ try {
         return
     }
 
-    Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album | Format-List
+    Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album -Batch $Batch | Format-List
 }
 catch {
     if (-not $crashDirs) { $crashDirs = @($PSScriptRoot) }

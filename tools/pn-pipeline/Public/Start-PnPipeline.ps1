@@ -136,6 +136,28 @@ function Invoke-PnBatchCycle {
         }
 
         if (-not $r.Success) {
+            # PERSIST a terminal verdict. Every path that gives up on a batch funnels
+            # through here, so this is the one place that has to remember it.
+            #
+            # 'terminal' means this batch is not going to work, however many times it is
+            # tried; the loop in Start-PnPipeline breaks on it and the process exits. That
+            # was the whole fix once, and it was not enough: the watchdog trigger restarts
+            # the watcher five minutes later and a fresh process has no memory of the
+            # decision. Writing it to manifest.json is what makes the giving-up survive.
+            #
+            # 'systemic' deliberately does NOT abandon. It means the environment is wrong
+            # -- an empty output tree, an unknown phase -- and the batch is very likely
+            # fine once the environment is. Abandoning on it would throw away good work
+            # for an outage.
+            if ($r.Outcome -eq 'terminal') {
+                Set-PnManifestAbandoned -Config $Config -Manifest $Manifest -Reason $r.Message
+                # No backticks in this string: a backtick is PowerShell's escape character
+                # inside "..." and would be eaten, so the command would print mangled.
+                Write-PnLog -Config $Config -Level 'ERROR' -Event 'abandon' -Batch $Manifest.BatchId `
+                    -Message ("batch abandoned at '$($Manifest.Phase)': $($r.Message). " +
+                              "It will NOT be retried. Revive it with: " +
+                              "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
+            }
             return [PSCustomObject]@{ Success = $false; Outcome = $r.Outcome; Message = $r.Message }
         }
 
@@ -206,9 +228,24 @@ function Start-PnPipeline {
         # form of this code discarded the result with [void] and carried on, which would
         # have put a second watcher on the same Platinum Notes -- the single thing this
         # mutex exists to prevent, reached by the code that was supposed to protect it.
+        # Classified by hand for the same reason Read-PnFileWithRetry is: a
+        # `catch [Type]` clause has been OBSERVED matching an exception of an unrelated
+        # type in this codebase's own test runs (see Private/Atomic.ps1). Everywhere else
+        # that would cost a retry; here it would set $owned on an exception that is not an
+        # abandoned mutex, and put a SECOND watcher on the same Platinum Notes -- the one
+        # thing this mutex exists to prevent, reached through the code protecting it.
         $owned = $false
         try { $owned = $mutex.WaitOne(10000) }
-        catch [System.Threading.AbandonedMutexException] { $owned = $true }
+        catch {
+            $mx = $_.Exception
+            while ($mx -is [System.Management.Automation.MethodInvocationException] -and $mx.InnerException) {
+                $mx = $mx.InnerException
+            }
+            # AbandonedMutexException means the previous owner died holding it: the handle
+            # IS acquired and catching it is how ownership transfers. Anything else is not.
+            if ($mx -is [System.Threading.AbandonedMutexException]) { $owned = $true }
+            else { throw }
+        }
 
         if (-not $owned) {
             Write-PnLog -Config $Config -Level 'WARN' -Event 'watcher' `
@@ -333,10 +370,24 @@ function Start-PnPipeline {
             # every tick, so it re-exhausted and re-raised "Ship gave up for batch X" every
             # PollIntervalSeconds, 288 times a day, for ever. Nothing moved either way. The
             # only question was whether ntfy was told about it once or endlessly.
+            #
+            # Stopping here is now the BELT and Invoke-PnBatchCycle's Set-PnManifestAbandoned
+            # is the BRACES, and 2026-08-27 is why both are wanted. Breaking alone did not
+            # help: the watchdog trigger restarted the watcher into the same batch every
+            # five minutes, ten times, re-uploading 699MB each pass. Abandoning alone would
+            # work, but if it ever failed to persist, carrying on would spin inside a single
+            # process instead -- the older bug, reached from the other side.
+            #
+            # So the restart five minutes from now is the recovery: it finds this batch
+            # abandoned, skips it, and assembles the next one.
             if (-not $r.Success -and ($r.Outcome -eq 'systemic' -or $r.Outcome -eq 'terminal')) {
-                $what = if ($r.Outcome -eq 'terminal') { 'Batch abandoned' } else { 'Systemic failure' }
                 Write-PnLog -Config $Config -Level 'ERROR' -Event $r.Outcome -Batch $manifest.BatchId -Message $r.Message
-                Add-PnPendingAlert -Config $Config -Message "$what, pipeline stopped: $($r.Message)"
+                $what = if ($r.Outcome -eq 'terminal') {
+                    "Batch $($manifest.BatchId) abandoned and skipped; the pipeline resumes on the next batch"
+                } else {
+                    'Systemic failure, pipeline stopped'
+                }
+                Add-PnPendingAlert -Config $Config -Message "${what}: $($r.Message)"
                 Send-PnCoalescedAlerts -Config $Config
                 break
             }

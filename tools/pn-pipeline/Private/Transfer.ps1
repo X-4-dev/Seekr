@@ -209,9 +209,11 @@ function New-PnLocalTransfer {
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
-            $ok = $false
-            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) } catch { $ok = $false }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $ok = $false; $why = ''
+            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+            catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $why })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -232,9 +234,17 @@ function New-PnLocalTransfer {
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
-            $ok = $false
-            try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) } catch { $ok = $false }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $ok = $false; $why = ''; $where = ''
+            try {
+                $res   = $this.PushAlbum($i.LocalDir, $i.RelPath)
+                $ok    = [bool]$res.Success
+                $why   = [string]$res.Reason
+                $where = [string]$res.RemotePath
+            }
+            catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            if (-not $ok -and -not $why) { $why = 'the destination copy did not verify against the local original' }
+            [void]$out.Add([PSCustomObject]@{
+                RelPath = $i.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -306,9 +316,41 @@ function New-PnLocalTransfer {
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
         param([string]$LocalDir, [string]$RelPath)
-        $dst = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
-        Copy-PnDirectoryFile -SourcePath $LocalDir -DestinationPath $dst
-        return (Test-PnCopyVerified -SourcePath $LocalDir -DestinationPath $dst)
+
+        # The same destination rule as Get-PnPushWork, over the filesystem instead of a
+        # session. The two are held together by the mirror test in
+        # tests/AlbumPathCollision.Tests.ps1; the WinSCP half cannot share this code
+        # because its work block runs in a runspace with no module loaded.
+        $preferred = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
+        $ownNames  = @(@(Get-ChildItem -LiteralPath $LocalDir -File -ErrorAction SilentlyContinue) |
+                       ForEach-Object { $_.Name })
+        $audio     = Get-PnAudioExtension
+        $cap       = [int]$this.Config['MaxAlbumDisambiguation']
+        if ($cap -lt 1) { $cap = 20 }
+
+        $chosen = ''
+        foreach ($cand in (Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)) {
+            if (-not (Test-Path -LiteralPath $cand)) { $chosen = $cand; break }
+            $present = @(@(Get-ChildItem -LiteralPath $cand -File -ErrorAction SilentlyContinue) |
+                         ForEach-Object { $_.Name })
+            if (Test-PnDestinationFree -PresentNames $present -OwnNames $ownNames -AudioExtensions $audio) {
+                $chosen = $cand; break
+            }
+        }
+        if ($chosen -eq '') {
+            return [PSCustomObject]@{
+                Success = $false; RemotePath = ''
+                Reason  = "all $cap candidate destinations under '$preferred' are held by other release(s)" }
+        }
+
+        Copy-PnDirectoryFile -SourcePath $LocalDir -DestinationPath $chosen
+        # Only what we sent, not the whole directory -- see Get-PnPushWork.
+        $ok = (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $chosen)
+        return [PSCustomObject]@{
+            Success    = $ok
+            RemotePath = $chosen
+            Reason     = $(if ($ok) { '' } else { "the files did not verify at '$chosen'" })
+        }
     }
 
     return $obj
@@ -449,14 +491,43 @@ function Invoke-PnParallelTransfer {
         try {
             $item = $null
             while ($Queue.TryDequeue([ref]$item)) {
-                $ok = $false
+                $ok    = $false
+                $why   = ''
+                $where = ''
                 if ($null -ne $sess) {
-                    try { $ok = [bool](@(& $work $sess $item) | Select-Object -Last 1) }
-                    catch { $ok = $false }
+                    # A work block may answer with a plain bool or with a
+                    # { Success; Reason } object. BOTH shapes are load-bearing: every
+                    # injected work block in the tests returns a bool, and the real
+                    # Get-PnPushWork returns the object so a failure can say why.
+                    #
+                    # The bool test comes FIRST and the cast is never applied to the
+                    # object form, because [bool]$anyObject is $true -- an object saying
+                    # Success=$false would have read as a SUCCESSFUL transfer, which is
+                    # worse than the silence this change removes.
+                    try {
+                        $res = @(& $work $sess $item) | Select-Object -Last 1
+                        if ($res -is [bool])  { $ok = $res }
+                        elseif ($null -eq $res) { $why = 'the work block returned nothing' }
+                        else {
+                            $ok  = [bool]$res.Success
+                            $why = [string]$res.Reason
+                            if ($res.PSObject.Properties['RemotePath']) { $where = [string]$res.RemotePath }
+                        }
+                    }
+                    catch {
+                        # Swallowed entirely before 2.17.0. A work block that threw was
+                        # indistinguishable from an album that simply would not transfer,
+                        # and the exception -- the one thing that named the cause -- was
+                        # discarded inside a runspace nobody could see into.
+                        $ok  = $false
+                        $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)"
+                    }
                 }
+                else { $why = 'no session could be opened for this worker' }
 
                 # Exactly one result per item taken, whatever happened.
-                $Results.Enqueue([PSCustomObject]@{ RelPath = $item.RelPath; Success = $ok })
+                $Results.Enqueue([PSCustomObject]@{
+                    RelPath = $item.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
 
                 if (-not $ok) {
                     if ($rebuilds -ge $maxRebuilds) { continue }   # keep going on this one
@@ -578,7 +649,9 @@ function Invoke-PnParallelTransfer {
         foreach ($r in $out) { $seen[[string]$r.RelPath] = $true }
         foreach ($i in $ordered) {
             if ($seen.ContainsKey([string]$i.RelPath)) { continue }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false })
+            [void]$out.Add([PSCustomObject]@{
+                RelPath = $i.RelPath; Success = $false; RemotePath = ''
+                Reason  = 'no worker ever took this item (every session refused, or the pool was abandoned)' })
             $done++
             if ($OnItemDone) {
                 try { & $OnItemDone $done $total $i $false }
@@ -620,56 +693,163 @@ function Get-PnPullWork {
     #>
     return {
         param($Session, $Item)
+
+        # Same contract as Get-PnPushWork, and for the same reason: a worker runspace
+        # cannot log, so a refusal has to carry its own explanation home.
+        $no = { param($Why) [PSCustomObject]@{ Success = $false; Reason = $Why } }
+
         try {
             if (-not (Test-Path -LiteralPath $Item.LocalDir)) {
                 New-Item -ItemType Directory -Path $Item.LocalDir -Force | Out-Null
             }
             $r = $Session.GetFiles("$($Item.Remote)/*", (Join-Path $Item.LocalDir '*'))
-            if (-not $r.IsSuccess) { return $false }
+            if (-not $r.IsSuccess) {
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                return (& $no "GetFiles failed: $detail")
+            }
 
             # Verify against the remote listing: same names, same sizes.
             $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
             $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            if ($remoteFiles.Count -ne $localFiles.Count) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")
+            }
             $byName = @{}
             foreach ($f in $localFiles) { $byName[$f.Name] = $f.Length }
             foreach ($f in $remoteFiles) {
-                if (-not $byName.ContainsKey($f.Name)) { return $false }
-                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+                if (-not $byName.ContainsKey($f.Name)) {
+                    return (& $no "'$($f.Name)' did not arrive locally")
+                }
+                if ($byName[$f.Name] -ne $f.Length) {
+                    return (& $no "'$($f.Name)' is $($byName[$f.Name]) byte(s) locally, $($f.Length) remotely")
+                }
             }
-            return $true
+            return [PSCustomObject]@{ Success = $true; Reason = '' }
         }
-        catch { return $false }
+        catch { return (& $no "threw $($_.Exception.GetType().Name): $($_.Exception.Message)") }
     }
 }
 
 function Get-PnPushWork {
+    <#
+        Every refusal NAMES ITSELF.
+
+        This block had six bare `return $false` paths, and on 2026-08-27 that cost a
+        50-minute, 6.8GB loop that the log could describe only as "ship failed (attempt
+        N)". The verdict was correct every time -- the destination held a leftover file
+        from an earlier release of the same album, so the whole-directory comparison below
+        could never pass -- and it was impossible to learn that from anything the pipeline
+        wrote down.
+
+        It runs inside a worker runspace, so it CANNOT call Write-PnLog or any other
+        module-private function. Returning the reason is the only way out; the caller's
+        thread does the logging.
+    #>
     return {
         param($Session, $Item)
+
+        $no = { param($Why) [PSCustomObject]@{ Success = $false; Reason = $Why; RemotePath = '' } }
+
+        # Get-PnNameExtension / Test-PnDestinationFree INLINED, deliberately. This block is
+        # serialised to text and rebuilt inside a worker runspace, where module-private
+        # functions do not exist. tests/AlbumPathCollision.Tests.ps1 drives the same
+        # scenarios through here and through the Local seam and demands the same answer --
+        # that mirror test is what stops the two copies drifting.
+        $extOf = {
+            param($n)
+            if ([string]::IsNullOrEmpty($n)) { return '' }
+            $i = $n.LastIndexOf('.')
+            if ($i -lt 1) { return '' }
+            return $n.Substring($i).ToLowerInvariant()
+        }
+
         try {
-            # Two workers shipping siblings both see the artist directory missing and
-            # both try to create it; the loser throws. Tolerate it and re-check.
+            $localFiles = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
+            $ownNames = @{}
+            foreach ($f in $localFiles) { $ownNames[$f.Name.ToLowerInvariant()] = $true }
+            $audio = @($Item.AudioExtensions)
+
+            # The PARENT chain only. The leaf is chosen below, so it cannot be created here.
+            # Two workers shipping siblings both see the artist directory missing and both
+            # try to create it; the loser throws. Tolerate it and re-check.
             foreach ($level in @($Item.Ancestors)) {
                 if (-not $Session.FileExists($level)) {
                     try { $Session.CreateDirectory($level) | Out-Null } catch { }
-                    if (-not $Session.FileExists($level)) { return $false }
+                    if (-not $Session.FileExists($level)) {
+                        return (& $no "could not create the remote directory '$level'")
+                    }
                 }
             }
-            $r = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$($Item.Remote)/")
-            if (-not $r.IsSuccess) { return $false }
 
-            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
-            $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
-            $byName = @{}
-            foreach ($f in $remoteFiles) { $byName[$f.Name] = $f.Length }
-            foreach ($f in $localFiles) {
-                if (-not $byName.ContainsKey($f.Name)) { return $false }
-                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+            # CHOOSE THE DESTINATION. `Artist\Album` is not unique -- Soularr can file two
+            # different releases under one name -- and /music_download is a beets inbox
+            # where one directory means one album. Sharing a directory would hand beets a
+            # single album with mixed tracks.
+            #
+            # Idempotent by construction: our OWN files never make a directory unusable, so
+            # a retry (or a resumed partial ship) re-selects the directory it chose before
+            # instead of inventing (3), (4), (5)...
+            $cap = [int]$Item.MaxDisambiguation
+            if ($cap -lt 1) { $cap = 20 }
+            $chosen = ''
+            $taken  = New-Object System.Collections.ArrayList
+            for ($n = 1; $n -le $cap; $n++) {
+                $cand = if ($n -eq 1) { [string]$Item.Remote } else { "$($Item.Remote) ($n)" }
+                if (-not $Session.FileExists($cand)) { $chosen = $cand; break }
+
+                $present = @($Session.ListDirectory($cand).Files | Where-Object { -not $_.IsDirectory })
+                $foreign = @($present | Where-Object {
+                    $e = & $extOf $_.Name
+                    ($e -ne '') -and ($audio -contains $e) -and (-not $ownNames.ContainsKey($_.Name.ToLowerInvariant()))
+                })
+                if ($foreign.Count -eq 0) { $chosen = $cand; break }
+                if ($taken.Count -lt 3) { [void]$taken.Add("'$($foreign[0].Name)' in $cand") }
             }
-            return $true
+
+            if ($chosen -eq '') {
+                return (& $no ("all $cap candidate destinations under '$($Item.Remote)' are held by other " +
+                               "release(s): $($taken -join '; ')"))
+            }
+
+            if (-not $Session.FileExists($chosen)) {
+                try { $Session.CreateDirectory($chosen) | Out-Null } catch { }
+                if (-not $Session.FileExists($chosen)) {
+                    return (& $no "could not create the remote directory '$chosen'")
+                }
+            }
+
+            $r = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$chosen/")
+            if (-not $r.IsSuccess) {
+                # $r.Failures is the transfer's OWN account of what went wrong and was
+                # thrown away wholesale.
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                return (& $no "PutFiles failed: $detail")
+            }
+
+            # VERIFY ONLY WHAT WE SENT. The old check demanded the remote directory equal
+            # the local one file for file, which is the wrong assertion for a destination
+            # other software writes to and consumes from: a sidecar nobody had cleaned up
+            # failed the transfer, and a leftover release failed it for ever.
+            $remoteFiles = @($Session.ListDirectory($chosen).Files | Where-Object { -not $_.IsDirectory })
+            $byName = @{}
+            foreach ($f in $remoteFiles) { $byName[$f.Name.ToLowerInvariant()] = $f.Length }
+            foreach ($f in $localFiles) {
+                $k = $f.Name.ToLowerInvariant()
+                if (-not $byName.ContainsKey($k)) {
+                    return (& $no "'$($f.Name)' is missing from '$chosen' after the transfer reported success")
+                }
+                if ($byName[$k] -ne $f.Length) {
+                    return (& $no ("'$($f.Name)' is $($byName[$k]) byte(s) at the destination, " +
+                                   "$($f.Length) locally"))
+                }
+            }
+            return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $chosen }
         }
-        catch { return $false }
+        catch { return (& $no "threw $($_.Exception.GetType().Name): $($_.Exception.Message)") }
     }
 }
 
@@ -970,9 +1150,19 @@ function New-PnWinScpTransfer {
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
         param([object[]]$Items, [scriptblock]$OnItemDone)
         $base = $this.Config.MusicDownloadPath
+        $cap  = [int]$this.Config['MaxAlbumDisambiguation']
+        if ($cap -lt 1) { $cap = 20 }
         foreach ($i in @($Items)) {
-            $i | Add-Member -NotePropertyName Remote    -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
-            $i | Add-Member -NotePropertyName Ancestors -NotePropertyValue ($this.RemoteAncestors($base, $i.RelPath)) -Force
+            # PARENTS ONLY -- RemoteAncestors includes the leaf, and the leaf is no longer
+            # ours to assume: Get-PnPushWork picks it, because the preferred one may be
+            # held by a different release under the same Artist\Album.
+            $anc     = @($this.RemoteAncestors($base, $i.RelPath))
+            $parents = if ($anc.Count -gt 1) { @($anc[0..($anc.Count - 2)]) } else { @() }
+
+            $i | Add-Member -NotePropertyName Remote            -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
+            $i | Add-Member -NotePropertyName Ancestors         -NotePropertyValue $parents -Force
+            $i | Add-Member -NotePropertyName AudioExtensions   -NotePropertyValue (Get-PnAudioExtension) -Force
+            $i | Add-Member -NotePropertyName MaxDisambiguation -NotePropertyValue $cap -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
                    -OnItemDone $OnItemDone -Work (Get-PnPushWork)

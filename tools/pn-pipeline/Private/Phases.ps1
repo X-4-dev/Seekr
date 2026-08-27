@@ -269,10 +269,14 @@ function Invoke-PnPullPhase {
         if (-not $pulled.ContainsKey($a.RelPath)) { continue }   # reconciled above
 
         if (-not $pulled[$a.RelPath]) {
-            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull'
+            # Counted against THIS release, not against the path. Two different releases
+            # arrive under one Artist\Album, and the loser's counter used to cap the
+            # winner. See Get-PnAlbumRelease.
+            $rel = Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)
+            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel
             Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message "pull failed (attempt $n)"
-            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull') {
+            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel) {
                 # Quarantine by record: nothing local to move, and it is still in /completed.
                 Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($a.RelPath)"
                 Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'quarantined'
@@ -355,6 +359,41 @@ function Invoke-PnStagePhase {
             -Message "orphaned output moved to $dest"
     }
 
+    # SAY IT NOW, not after an hour of Platinum Notes on an album that cannot finish.
+    #
+    # PN silently skips any track whose path reaches MAX_PATH -- measured across five
+    # months of its error log, 882 of 882 not-found paths were >= 260 characters and the
+    # shortest was exactly 260, over 130 albums. It raises nothing against the album, so
+    # all the pipeline ever saw was Collect counting fewer outputs than tracks: "expected
+    # 8 output(s), found 4", a true statement naming none of the cause, which a
+    # `retry -Album` then reproduces exactly.
+    #
+    # Quarantining here saves the whole processing run and, far more usefully, tells the
+    # operator which track and how long. Get-PnConfig supplies the default; 0 disables the
+    # check, which is what to set if long-path support is ever enabled for PN.
+    $limit = [int]$Config['MaxOutputPathLength']
+    if ($limit -gt 0) {
+        foreach ($a in @($Manifest.Albums)) {
+            if ($a.Status -ne 'pending') { continue }
+            $inDir = [System.IO.Path]::Combine($Config.PnInputDir, $a.RelPath)
+            if (-not (Test-Path -LiteralPath $inDir)) { continue }
+
+            $names = @(@(Get-ChildItem -LiteralPath $inDir -File -ErrorAction SilentlyContinue) |
+                       ForEach-Object { $_.Name })
+            $long  = @(Get-PnOverlongTrack -OutputRoot $Config.PnOutputDir -RelPath $a.RelPath `
+                                           -FileName $names -Limit $limit)
+            if ($long.Count -eq 0) { continue }
+
+            $worst = @($long | Sort-Object Length -Descending)[0]
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason ("$($long.Count) of $($names.Count) track(s) would be written to a path " +
+                         "Platinum Notes cannot open: '$($worst.Name)' reaches $($worst.Length) " +
+                         "characters against a limit of $limit. PN skips those silently, so the " +
+                         "album would come back short with no reason given. Shorten the name, or " +
+                         "stage from a shorter root.")
+        }
+    }
+
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'staged'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'staged' -Manifest $Manifest)
 }
@@ -434,9 +473,25 @@ function Invoke-PnCollectPhase {
     Write-PnLog -Config $Config -Level 'INFO' -Event 'collect' -Batch $Manifest.BatchId `
         -Message 'starting: waiting for Platinum Notes to release every output file'
 
+    # A WARN and carry on was the whole response to this, two lines under a comment saying
+    # a still-open file must never be copied. It is not a warning, it is the fault: the
+    # half-written file copies cleanly and then verifies size-for-size against its own
+    # truncated source, so nothing downstream can tell it was truncated. Name the albums
+    # that are still held and quarantine them.
+    #
+    # Only on TIMEOUT -- the happy path does not pay for this scan at all.
+    $stillOpen = @{}
     if (-not (Wait-PnOutputsReady -OutputRoot $Config.PnOutputDir)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse `
+                                       -Filter '*_pn.*' -ErrorAction SilentlyContinue)) {
+            Write-PnHeartbeat -Config $Config -Activity 'collect'
+            if (-not (Test-PnFileReady -Path $f.FullName)) {
+                $stillOpen[[string]$f.DirectoryName] = [string]$f.Name
+            }
+        }
         Write-PnLog -Config $Config -Level 'WARN' -Event 'collect' -Batch $Manifest.BatchId `
-            -Message 'some outputs were still open after the readiness timeout'
+            -Message ("some outputs were still open after the readiness timeout: " +
+                      "$($stillOpen.Count) album directory(ies) affected")
     }
 
     $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
@@ -459,6 +514,15 @@ function Invoke-PnCollectPhase {
         if ($found.Count -lt $a.TrackCount) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Reason "expected $($a.TrackCount) output(s), found $($found.Count)"
+            continue
+        }
+
+        # Counted, but one of them is still being written. Shipping it would send a
+        # truncated file that verifies perfectly against itself.
+        if ($stillOpen.ContainsKey($outDir)) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason ("Platinum Notes still had '$($stillOpen[$outDir])' open after the readiness " +
+                         "timeout, so this album could not be collected without truncating it")
             continue
         }
 
@@ -549,6 +613,26 @@ function Invoke-PnShipPhase {
             continue
         }
 
+        # COMPLETE, not merely PRESENT -- and those are not the same question.
+        #
+        # Collect counts `*_pn.*` against TrackCount and quarantines an album Platinum
+        # Notes did not fully produce. That is right, and it fires for real: 2026-08-27,
+        # "expected 8 output(s), found 4". But Collect runs ONCE, at its phase boundary,
+        # and Ship runs again on every retry -- and Ship's only per-album question was
+        # whether the directory EXISTS. An album that lost outputs in between (Platinum
+        # Notes still finishing after the readiness wait timed out, a partial re-run, a
+        # file removed) was shipped as though it were whole, and the phase reported
+        # success. Reported by the operator; reproduced in ShipMissingOutput.Tests.ps1.
+        #
+        # Same rule and the same words as Collect, applied at the only moment that can be
+        # trusted: the one where the bytes actually leave.
+        $outputs = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        if ($outputs.Count -lt [int]$a.TrackCount) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason "expected $([int]$a.TrackCount) output(s), found $($outputs.Count)"
+            continue
+        }
+
         # Measured once, here, and carried on the item: the pool sorts on it to start the
         # big albums first, and the progress callback reads it back to count bytes shipped.
         $size = [long](@(Get-ChildItem -LiteralPath $outDir -File -Recurse -ErrorAction SilentlyContinue) |
@@ -557,7 +641,9 @@ function Invoke-PnShipPhase {
             RelPath = $a.RelPath; LocalDir = $outDir; Bytes = $size })
     }
 
-    $shipped = @{}
+    $shipped   = @{}
+    $shipWhy   = @{}
+    $shipWhere = @{}
     if ($wanted.Count -gt 0) {
         $shipBytes = @{}
         foreach ($w in @($wanted)) { $shipBytes[[string]$w.RelPath] = [long]$w.Bytes }
@@ -586,7 +672,16 @@ function Invoke-PnShipPhase {
         $started = Get-Date
         try { $results = @($Transfer.PushAlbums(@($wanted), $onShipped)) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($_.Exception.Message)") }
-        foreach ($r in $results) { $shipped[$r.RelPath] = [bool]$r.Success }
+        foreach ($r in $results) {
+            $shipped[$r.RelPath] = [bool]$r.Success
+            # Absent on a transfer seam that predates 2.17.0, hence the guarded read.
+            $why = ''
+            if ($r.PSObject.Properties['Reason']) { $why = [string]$r.Reason }
+            $shipWhy[$r.RelPath] = $why
+            $where = ''
+            if ($r.PSObject.Properties['RemotePath']) { $where = [string]$r.RemotePath }
+            $shipWhere[$r.RelPath] = $where
+        }
 
         $bytes = [long]((@($wanted) | ForEach-Object {
                      Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
@@ -597,24 +692,56 @@ function Invoke-PnShipPhase {
                       "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
     }
 
+    # RECORD THE SUCCESSES FIRST, then deal with the failures -- and the order is the
+    # whole fix.
+    #
+    # This loop used to `return` the moment it met a failed album, so every album after it
+    # kept Status 'pending' however well its transfer had gone. On 2026-08-27 the failing
+    # album was FIRST in the manifest, so Future Sound of Egypt -- 686MB that shipped
+    # perfectly -- was re-sent on all ten attempts and never once marked. An album marked
+    # 'shipped' is skipped by the `$a.Status -ne 'pending'` test above on the next pass,
+    # so a retry now carries the failures and nothing else.
+    $failedAlbums = New-Object System.Collections.ArrayList
+    $shippedThisPass = 0
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         if (-not $shipped.ContainsKey($a.RelPath)) { continue }
 
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
 
-        if (-not $shipped[$a.RelPath]) {
-            $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
-                -Album $a.RelPath -Message "ship failed (attempt $n)"
-            if (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship') {
-                Add-PnPendingAlert -Config $Config -Message "Ship gave up for batch $($Manifest.BatchId)"
-                return (New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'ship retries exhausted')
-            }
-            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($a.RelPath)")
-        }
+        if (-not $shipped[$a.RelPath]) { [void]$failedAlbums.Add($a); continue }
 
+        $shippedThisPass++
         Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'shipped'
+
+        # A DISAMBIGUATED DESTINATION IS NEVER SILENT. Ship files this album beside the
+        # other release rather than into it, because /music_download is a beets inbox and
+        # one directory there means one album -- but the fact that it had to is evidence
+        # of a real upstream fault: Soularr filed two different releases under one
+        # Artist\Album. Absorbing that quietly would hide the bug that is being fixed
+        # separately, and leave an oddly-named directory nobody could account for.
+        # Compare LEAF NAMES, not whole paths: Ship does not know whether the transfer
+        # seam speaks '/music_download/A/Album' or 'D:\music\A\Album', and the leaf is the
+        # only part the disambiguator touches.
+        $landed   = [string]$shipWhere[$a.RelPath]
+        $wantLeaf = @($a.RelPath -split '[\\/]' | Where-Object { $_ -ne '' })[-1]
+        $gotLeaf  = ''
+        if ($landed) { $gotLeaf = @($landed -split '[\\/]' | Where-Object { $_ -ne '' })[-1] }
+
+        if ($gotLeaf -and ($gotLeaf -ne $wantLeaf)) {
+            # On the ALBUM RECORD, not only in the log. A log line is the only trace of
+            # where a disambiguated album went, and logs are pruned; the manifest is the
+            # thing an operator still has when they come to ask which directory holds it.
+            Add-PnManifestProperty -Manifest $a -Name 'ShippedTo' -Value $landed
+            Save-PnManifest -Config $Config -Manifest $Manifest
+
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message ("destination collision: '$($a.RelPath)' was already held by a " +
+                    "different release, so this one shipped to '$landed' instead. Two releases share one " +
+                    "Artist\Album upstream.")
+            Add-PnPendingAlert -Config $Config `
+                -Message "Album path collision: $($a.RelPath) shipped to '$landed' - two releases share one name upstream"
+        }
 
         # -ErrorAction, and it is load-bearing. This was the ONE Get-ChildItem in this file
         # without it, and on 2026-08-26 it killed the watcher outright at album 229 of 530:
@@ -631,6 +758,69 @@ function Invoke-PnShipPhase {
                         Measure-Object -Property Length -Sum).Sum
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Album $a.RelPath -Message "shipped $([math]::Round($bytes/1GB,3))GB"
+    }
+
+    if ($failedAlbums.Count -gt 0) {
+        # The budget counts CONSECUTIVE FRUITLESS passes, so a pass that shipped something
+        # spends nothing.
+        #
+        # This counter is keyed on the BATCH, and until this change no album was ever
+        # marked mid-batch, so the distinction could not arise. Now that a pass can ship
+        # some albums and fail others, an accumulating counter would abandon a large batch
+        # that was steadily working through itself -- three albums failing on three
+        # different passes would exhaust a budget of three. That would be a new way to
+        # lose a batch, introduced by the fix for losing the albums.
+        if ($shippedThisPass -gt 0) { Clear-PnAttempt -Config $Config -Key $Manifest.BatchId }
+
+        # ONE attempt for the pass, not one per album. Returning on the first failure used
+        # to make that the same thing; now that every failure is reported, counting each
+        # one would spend a retry budget of 3 on a single pass over 3 bad albums.
+        $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
+        foreach ($a in @($failedAlbums)) {
+            $why = [string]$shipWhy[$a.RelPath]
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = 'no reason reported by the transfer' }
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "ship failed (attempt $n): $why"
+        }
+
+        $names = (@($failedAlbums | ForEach-Object { $_.RelPath }) -join ', ')
+        if (-not (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship')) {
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $names")
+        }
+
+        # QUARANTINE THE ALBUMS. Do NOT abandon the batch.
+        #
+        # Returning 'terminal' here was wrong, and the reason is a mechanism interaction
+        # rather than anything visible in this function. Abandoning a batch deliberately
+        # skips Housekeep so the mastered outputs survive for `retry -Batch` -- but the
+        # NEXT batch's Stage finds a non-empty PnOutputDir, correctly refuses to merge a
+        # previous batch into its own, and quarantines the lot to failed/orphaned-output-*.
+        # Measured 2026-08-27: outputs present 1, then 0 after the next Stage, so
+        # `retry -Batch` resumed at 'collected' with nothing to ship and quarantined every
+        # album. The escape hatch worked only until the next batch ran -- minutes, at 26
+        # batches a day.
+        #
+        # Quarantining instead keeps the batch on its normal path: the albums that shipped
+        # stay shipped, the stubborn ones go to failed/<batch>/<album>/ with BOTH halves
+        # saved by Move-PnAlbumToFailed, the batch retires, and Housekeep leaves the trees
+        # clean for the next one. Recovery is `retry -Album`, which already works and is
+        # already tested. The cost is one re-run through Platinum Notes, which is what a
+        # Collect quarantine has always cost.
+        #
+        # Ship was the ONLY producer of 'terminal'. The abandonment machinery stays as the
+        # guard it was written to be -- if any phase ever returns 'terminal' again, the
+        # watchdog must not resurrect that batch every five minutes -- but nothing reaches
+        # it today. See tests/ShipCollision.Tests.ps1.
+        foreach ($a in @($failedAlbums)) {
+            $why = [string]$shipWhy[$a.RelPath]
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = 'no reason reported by the transfer' }
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason "ship failed $n time(s) and gave up: $why"
+        }
+        Add-PnPendingAlert -Config $Config `
+            -Message ("Ship gave up on $($failedAlbums.Count) album(s) in batch $($Manifest.BatchId) " +
+                      "and quarantined them: $names. Recover with: pn-pipeline.ps1 retry -Album '<path>'")
+        Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
     }
 
     Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
@@ -695,11 +885,34 @@ function Move-PnAlbumToFailed {
     if (Test-Path -LiteralPath $inSrc) {
         Copy-PnDirectoryFile -SourcePath $inSrc -DestinationPath $inDst
     }
+    # The output half is BEST EFFORT, and the asymmetry is deliberate.
+    #
+    # One reason an album gets quarantined is that Platinum Notes still has an output file
+    # OPEN -- and that file cannot be copied, so the copy throws and takes the whole
+    # quarantine with it, leaving the album neither shipped nor saved nor recorded. The
+    # input half above is the one recovery actually needs: `retry -Album` restores from
+    # it, and for an album PN did not finish, a fresh run is what you want anyway.
+    #
+    # Never silent about it, though. A failure here means the mastered audio is still
+    # sitting in PnOutputDir where Housekeep will eventually delete it, and the operator
+    # should hear that rather than discover it.
     $outSrc = [System.IO.Path]::Combine($Config.PnOutputDir, $RelPath)
     if (Test-Path -LiteralPath $outSrc) {
-        Copy-PnDirectoryFile -SourcePath $outSrc -DestinationPath $outDst
-        # Remove the partial outputs so Ship cannot pick them up.
-        Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+        $savedOutputs = $false
+        try {
+            Copy-PnDirectoryFile -SourcePath $outSrc -DestinationPath $outDst
+            $savedOutputs = $true
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'ERROR' -Event 'quarantine' -Batch $Manifest.BatchId `
+                -Album $RelPath -Message ("could not save the mastered output alongside the input " +
+                    "(the input half IS saved, so retry -Album still works): $($_.Exception.Message)")
+        }
+        # Remove the partial outputs so Ship cannot pick them up -- but only the ones that
+        # were actually saved. Deleting what could not be copied would destroy it.
+        if ($savedOutputs) {
+            Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $RelPath -Status 'quarantined'

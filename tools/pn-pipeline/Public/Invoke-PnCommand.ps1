@@ -3,7 +3,8 @@ function Invoke-PnCommand {
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
         [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey')][string]$Command,
-        [string]$Album
+        [string]$Album,
+        [string]$Batch
     )
 
     $Config = Get-PnConfig -Path $ConfigPath
@@ -39,8 +40,37 @@ function Invoke-PnCommand {
             return
         }
         'retry' {
+            # -Batch revives a whole batch the watcher gave up on; -Album revives one
+            # album. They were not interchangeable and had to be told apart, because the
+            # attempt counters live in two different namespaces:
+            #
+            #   Pull  counts against the ALBUM   -> attempts-<relpath>-<hash>.psd1
+            #   Ship  counts against the BATCH   -> attempts-<batchid>-<hash>.psd1
+            #
+            # `retry -Album` cleared only the first. On 2026-08-27 a batch whose Ship had
+            # exhausted therefore had NO operator command that could clear it -- the
+            # counter sat at 10 in a file `retry` never names -- and the only way out was
+            # to delete state files by hand and ship the albums manually.
+            if (-not [string]::IsNullOrWhiteSpace($Batch)) {
+                $m = Get-PnManifest -Config $Config -BatchId $Batch
+                if ($null -eq $m) {
+                    throw "No batch '$Batch' under $($Config.BatchesDir)."
+                }
+
+                # Both namespaces: the batch's own ship counter and the per-phase fault
+                # counters Invoke-PnBatchCycle keys as '<batchid>|<activity>'.
+                Clear-PnAttempt -Config $Config -Key $Batch
+                foreach ($act in @('assemble','pull','stage','process','collect','ship','housekeep')) {
+                    Clear-PnAttempt -Config $Config -Key "$Batch|$act" -Kind 'fault'
+                }
+                Clear-PnManifestAbandoned -Config $Config -Manifest $m
+
+                Write-Host "Batch $Batch revived at phase '$($m.Phase)'; the watcher picks it up on the next tick."
+                return
+            }
+
             if ([string]::IsNullOrWhiteSpace($Album)) {
-                throw "The retry command requires -Album <relative path>."
+                throw "The retry command requires -Album <relative path> or -Batch <batch id>."
             }
             Clear-PnAttempt -Config $Config -Key $Album
 
@@ -77,6 +107,11 @@ function Invoke-PnCommand {
                 $quarantined = @($m.Albums | Where-Object { $_.Status -eq 'quarantined' }).Count
             }
 
+            # Abandoned batches are NOT active, so nothing above would mention them. A
+            # batch that quietly stops existing is precisely the blind spot that made
+            # 2026-08-27 expensive, so status names them and their ids.
+            $abandoned = @(Get-PnAbandonedBatch -Config $Config)
+
             return [PSCustomObject]@{
                 Enabled     = (Get-PnEnabled -Config $Config)
                 Draining    = (Get-PnDrainRequested -Config $Config)
@@ -86,6 +121,8 @@ function Invoke-PnCommand {
                 Tracks      = $tracks
                 Quarantined = $quarantined
                 Failed      = $failed.Count
+                Abandoned   = $abandoned.Count
+                AbandonedBatches = $abandoned
             }
         }
     }

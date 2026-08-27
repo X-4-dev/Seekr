@@ -2,6 +2,159 @@ function Get-PnAudioExtension {
     return @('.wav', '.mp3', '.m4a', '.flac', '.aiff', '.aif')
 }
 
+function Get-PnProspectiveOutputLength {
+    <#
+        How long the path of the MASTERED file will be, given the track that produces it.
+
+        The output is the one that matters, not the input: Platinum Notes mirrors the
+        input tree and writes `<name>_pn.<ext>`, three characters longer than it read. An
+        album can therefore stage perfectly and still have outputs PN cannot create.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputRoot,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    $ext  = Get-PnNameExtension -Name $FileName
+    $base = if ($ext) { $FileName.Substring(0, $FileName.Length - $ext.Length) } else { $FileName }
+    return ([System.IO.Path]::Combine($OutputRoot, $RelPath, "${base}_pn$ext")).Length
+}
+
+function Get-PnOverlongTrack {
+    <#
+        The tracks Platinum Notes would silently skip, because their mastered path reaches
+        MAX_PATH.
+
+        MEASURED from PlatinumNotesErrorLog.xml (2026-03-24 to 2026-08-27): 898
+        FileNotFoundException events out of AnalysisStep.AddFilePropertiesToState, over
+        882 distinct paths. 882 of 882 were >= 260 characters and the SHORTEST WAS EXACTLY
+        260. 130 albums affected. PN 10.5.395.0 is a .NET Framework app with no long-path
+        support, so FileInfo.get_Length() throws and the track is dropped -- without PN
+        raising anything against the album.
+
+        All the pipeline ever saw was the consequence: Collect counting fewer outputs than
+        tracks. "expected 8 output(s), found 4" is true, names none of the cause, and a
+        retry reproduces it exactly.
+
+        >= rather than >, because 260 is where it was measured to break, not where it was
+        measured to still work.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputRoot,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$FileName,
+        [int]$Limit = 260
+    )
+    $out = New-Object System.Collections.ArrayList
+    if ($Limit -le 0) { return @() }
+    foreach ($f in $FileName) {
+        $n = Get-PnProspectiveOutputLength -OutputRoot $OutputRoot -RelPath $RelPath -FileName $f
+        if ($n -ge $Limit) { [void]$out.Add([PSCustomObject]@{ Name = $f; Length = $n }) }
+    }
+    return @($out)
+}
+
+function Get-PnAlbumRelease {
+    <#
+        Which RELEASE is sitting at an `Artist\Album` path right now.
+
+        That path is not a unique key -- Soularr can file two different releases under one
+        name -- and the retry counters were keyed on it alone. So the counter release A
+        filled up was read as release B's, and B inherited a budget it never spent. The
+        sharp end is Assemble, not the retry: an exhausted PULL counter excludes an album
+        from every future batch, so a counter left behind by a release that is long gone
+        made the pipeline silently ignore a different album for ever.
+
+        Track count and total bytes, because they are what Assemble already measures for
+        every candidate -- no extra listing, no hashing of audio. Two releases that agree
+        on both are the same release for every purpose this counter serves.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][int]$TrackCount,
+        [Parameter(Mandatory)][long]$Bytes
+    )
+    return ('t{0}b{1}' -f $TrackCount, $Bytes)
+}
+
+function Get-PnNameExtension {
+    <#
+        The extension of a BARE FILENAME, lowercased, or '' if it has none.
+
+        Hand-rolled rather than [System.IO.Path]::GetExtension because these names come
+        off a Linux server: that method throws ArgumentException on characters that are
+        illegal in a Windows path but perfectly legal in a POSIX filename. Same family of
+        trap as the one in the WinSCP ExecuteCommand notes.
+
+        A leading dot is a dotfile, not an extension -- '.nfo' as a whole filename has no
+        extension, hence `-lt 1` rather than `-lt 0`.
+    #>
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return '' }
+    $i = $Name.LastIndexOf('.')
+    if ($i -lt 1) { return '' }
+    return $Name.Substring($i).ToLowerInvariant()
+}
+
+function Get-PnDestinationCandidate {
+    <#
+        The sequence of directories an album may be shipped to, preferred first.
+
+        `Artist\Album` is NOT a unique key -- Soularr can file two different releases
+        under one name (2026-08-27) -- but the destination is a beets inbox, and beets
+        treats one directory as one album candidate. Two releases sharing a directory is
+        a single album with mixed tracks in the library: silent, and worse than stuck.
+
+        The first candidate is the plain path, unchanged, because that is what all but a
+        fraction of a percent of albums use. The suffix is the conventional human-readable
+        form; it never reaches the collection, because beets re-files from the tags.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Preferred,
+        [int]$Cap = 20
+    )
+    if ($Cap -lt 1) { $Cap = 1 }
+    $out = New-Object System.Collections.ArrayList
+    [void]$out.Add($Preferred)
+    for ($i = 2; $i -le $Cap; $i++) { [void]$out.Add("$Preferred ($i)") }
+    return @($out)
+}
+
+function Test-PnDestinationFree {
+    <#
+        May this album be shipped into a directory that already holds $PresentNames?
+
+        Free means: nothing here belongs to a DIFFERENT release. Our own files are fine --
+        that is precisely what makes a retry idempotent, because a partial ship leaves our
+        files behind and the next attempt has to choose the same directory again.
+
+        AUDIO ONLY. A stray .nfo or folder.jpg is not another release, and treating it as
+        one would push a perfectly ordinary album into a suffixed directory for ever. It
+        is also what the old whole-directory count check got wrong in the other direction:
+        it failed the TRANSFER over a leftover sidecar.
+
+        Case-insensitive, because the far end need not agree with us about case.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$PresentNames,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnNames,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$AudioExtensions
+    )
+    $own = @{}
+    foreach ($n in $OwnNames) { $own[$n.ToLowerInvariant()] = $true }
+    foreach ($n in $PresentNames) {
+        $ext = Get-PnNameExtension -Name $n
+        if ($ext -eq '') { continue }
+        if ($AudioExtensions -notcontains $ext) { continue }
+        if (-not $own.ContainsKey($n.ToLowerInvariant())) { return $false }
+    }
+    return $true
+}
+
 function Get-PnAlbumDirectory {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Root)

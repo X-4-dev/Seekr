@@ -93,7 +93,11 @@ function Get-PnBatchSelection {
         # "no" every time. One directory listing answers for all of them.
         if (Test-PnAnyAttemptRecorded -Config $Config) {
             $albums = @($albums | Where-Object {
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+                # Against THIS release. An exhausted counter excludes an album from every
+                # future batch, so keying it on the path alone made a counter left by a
+                # release that is long gone silently hide a different album for ever.
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
 
@@ -201,7 +205,11 @@ function Get-PnBoundedBatchUnit {
         # failed, which is one listing instead of a hash and a stat per album.
         if ($anyAttempts) {
             $albums = @($albums | Where-Object {
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+                # Against THIS release. An exhausted counter excludes an album from every
+                # future batch, so keying it on the path alone made a counter left by a
+                # release that is long gone silently hide a different album for ever.
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
         if ($albums.Count -eq 0) { continue }
@@ -288,11 +296,19 @@ function Save-PnManifest {
     # Force Albums to serialise as a JSON array even when it holds one element or none:
     # ConvertTo-Json emits a bare object for a single-element array, and Get-PnManifest
     # would then hand callers something they cannot index.
+    #
+    # EVERY PROPERTY THAT MUST SURVIVE A RESTART HAS TO BE NAMED HERE. The reshape above
+    # is deliberate, but it also silently discards anything a caller pinned onto the
+    # manifest object -- so Abandoned and AbandonedReason are carried explicitly. They are
+    # the difference between a batch that stays given-up-on and one the watchdog revives
+    # every five minutes.
     $shaped = [PSCustomObject]@{
-        BatchId    = $Manifest.BatchId
-        Phase      = $Manifest.Phase
-        CreatedUtc = $Manifest.CreatedUtc
-        Albums     = [object[]]@($Manifest.Albums)
+        BatchId         = $Manifest.BatchId
+        Phase           = $Manifest.Phase
+        CreatedUtc      = $Manifest.CreatedUtc
+        Abandoned       = [bool]$Manifest.Abandoned
+        AbandonedReason = [string]$Manifest.AbandonedReason
+        Albums          = [object[]]@($Manifest.Albums)
     }
 
     # Depth 5 is enough for manifest -> Albums -> properties and keeps the file readable.
@@ -341,9 +357,104 @@ function Get-PnActiveManifest {
               Sort-Object Name -Descending)
     foreach ($d in $dirs) {
         $m = Get-PnManifest -Config $Config -BatchId $d.Name
-        if ($null -ne $m -and $m.Phase -ne 'done') { return $m }
+        if ($null -eq $m) { continue }
+        if ($m.Phase -eq 'done') { continue }
+
+        # ABANDONED is as final as DONE for the purpose of picking work, and this test is
+        # the whole of the 2026-08-27 fix.
+        #
+        # A 'terminal' verdict used to live only in the watcher's memory: the loop broke,
+        # the process exited, and the 5-minute watchdog TRIGGER -- which exists to revive a
+        # watcher that crashed, and cannot tell that apart from one that stopped on purpose
+        # -- started a fresh one that asked this function for work and got the same
+        # hopeless batch straight back. Ten uploads of 699MB in 50 minutes, the attempt
+        # counter climbing to 10 against a threshold of 3 because each restart added one.
+        #
+        # The PHASE is left exactly where it stopped, so `retry -Batch` only has to clear
+        # this flag for the batch to resume from the phase it gave up in.
+        if ($m.Abandoned) { continue }
+
+        return $m
     }
     return $null
+}
+
+function Get-PnAbandonedBatch {
+    <#
+        Every batch the watcher has given up on and not yet been told to retry.
+
+        Abandonment removes a batch from Get-PnActiveManifest, which is the point -- but
+        that also removes it from `status`, and a batch that silently stops existing is
+        how 2026-08-27 would look next time if nobody reported it. This is what puts it
+        back in front of the operator, with the id `retry -Batch` needs.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (-not (Test-Path -LiteralPath $Config.BatchesDir)) { return @() }
+
+    $out = New-Object System.Collections.ArrayList
+    $dirs = @(Get-ChildItem -LiteralPath $Config.BatchesDir -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending)
+    foreach ($d in $dirs) {
+        $m = Get-PnManifest -Config $Config -BatchId $d.Name
+        if ($null -eq $m -or -not $m.Abandoned) { continue }
+        [void]$out.Add([PSCustomObject]@{
+            BatchId = $m.BatchId
+            Phase   = $m.Phase
+            Reason  = [string]$m.AbandonedReason
+            Pending = @(@($m.Albums) | Where-Object { $_.Status -eq 'pending' }).Count
+        })
+    }
+    return @($out)
+}
+
+function Set-PnManifestAbandoned {
+    <#
+        Give up on a batch, on disk, so that no later process picks it up again.
+
+        Deliberately NOT a Phase value: Phase records what COMPLETED and is what a revived
+        batch resumes from, and overwriting it would mean reconstructing it on retry. A
+        flag beside it needs no restoring at all.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    Add-PnManifestProperty -Manifest $Manifest -Name 'Abandoned'       -Value $true
+    Add-PnManifestProperty -Manifest $Manifest -Name 'AbandonedReason' -Value $Reason
+    Save-PnManifest -Config $Config -Manifest $Manifest
+}
+
+function Clear-PnManifestAbandoned {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+    Add-PnManifestProperty -Manifest $Manifest -Name 'Abandoned'       -Value $false
+    Add-PnManifestProperty -Manifest $Manifest -Name 'AbandonedReason' -Value ''
+    Save-PnManifest -Config $Config -Manifest $Manifest
+}
+
+function Add-PnManifestProperty {
+    <#
+        Set a property on a manifest whether or not it already has one. A manifest read
+        back from JSON written before 2.17.0 has no Abandoned member at all, and assigning
+        to a property a PSCustomObject does not have is a silent no-op -- the value simply
+        does not stick, and the batch would be revived on the next tick as if nothing had
+        been recorded.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter()][AllowNull()][AllowEmptyString()]$Value
+    )
+    if ($Manifest.PSObject.Properties[$Name]) { $Manifest.$Name = $Value }
+    else { $Manifest | Add-Member -MemberType NoteProperty -Name $Name -Value $Value -Force }
 }
 
 function Set-PnManifestPhase {

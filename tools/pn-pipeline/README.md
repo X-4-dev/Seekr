@@ -34,6 +34,40 @@ MusicDownloadPath     = '/music_download'     # shipped to
 CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
 ```
 
+**Two releases under one `Artist/Album`.** That name is not a unique key — Soularr can
+file two different releases under it (measured 2026-08-27: 2 of 765 albums in a day). The
+destination is a beets **inbox**, and beets treats one directory as one album candidate, so
+letting them share a directory would hand beets a single album with mixed tracks. Ship
+instead gives the second one `Artist/Album (2)`, logs a `WARN` naming both paths and raises
+an alert, because needing to do that is evidence of an upstream fault. The choice is
+idempotent — a retry re-selects the same directory rather than inventing `(3)` — and an
+album with no collision is untouched. `MaxAlbumDisambiguation` (default 20) caps the search.
+
+Ship also verifies **only the files it sent**, not that the destination matches it exactly:
+that directory belongs to beets, which adds and removes files on its own schedule.
+
+**MAX_PATH, and why the staging root should be short.** Platinum Notes 10.5.395.0 is a .NET
+Framework app with no long-path support: it **silently skips** any track whose path reaches
+260 characters, raising nothing against the album. Measured across five months of its own
+error log — 882 of 882 not-found paths were ≥ 260, the shortest exactly 260, over **130
+albums**. All the pipeline ever saw was Collect counting short: *"expected 8 output(s),
+found 4"*, which names none of the cause and which `retry -Album` reproduces exactly.
+
+Stage now checks the **output** path (PN writes `<name>_pn.<ext>`, three characters longer
+than it reads) and quarantines the album up front, naming the track and its length.
+`MaxOutputPathLength` (260) tunes it; 0 disables it, which is what to set if long-path
+support is ever enabled for PN.
+
+The check reports the problem — it cannot shorten anything. **The staging root is the one
+part you control:** `C:\Users\Administrator\Desktop\2process\` spends 40 of the 260 budget
+before a single artist name; `C:\pn\in` spends 9. Moving `PnInputDir`/`PnOutputDir` there
+recovers about 31 characters, which measured against that same log would have rescued
+**508 of the 882**. The remaining 289 are irreducible — `Artist\Album\Track` alone exceeds
+257 characters — and need shorter names or long-path support in Platinum Notes itself.
+
+Those two settings also decide **which volumes the disk-headroom check measures**, so a
+full batch needs room on whichever drive you put them on. See step 5 of `DEPLOY.md`.
+
 **Emptied source directories.** Pull deletes the album it took but not the artist
 directory above it, so a consumed unit would otherwise stay in `/completed` forever as an
 empty shell — and every later Assemble pays a round trip to list it. After each pull the
@@ -188,8 +222,28 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 disable           # stop; the loop then does nothing at all, no network
 .\pn-pipeline.ps1 drain             # finish the current batch, then exit cleanly
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
+.\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
+
+**`retry -Album` is the one you want.** When Ship gives up on an album it *quarantines that
+album* — both halves saved under `failed\<batch>\<album>\` — and lets the rest of the batch
+finish normally. `retry -Album` restores it for a later batch.
+
+`retry -Batch` exists for a batch marked **abandoned**, which today nothing produces: Ship
+was the only phase that returned a terminal verdict and it now quarantines instead. The
+machinery stays as a guard — if any phase ever returns one again, the 5-minute watchdog
+must not resurrect that batch for ever, which is exactly what it did ten times over 699MB
+on 2026-08-27.
+
+Know its limit before relying on it: an abandoned batch keeps its mastered outputs in
+`PnOutputDir`, and the **next** batch's Stage correctly refuses to merge them into its own
+and quarantines them to `failed\orphaned-output-*`. So `retry -Batch` only restores
+something useful if it is used before the next batch runs. That is why Ship no longer takes
+this route — measured 2026-08-27, the outputs were gone one Stage later.
+
+The two are not interchangeable in any case, because the attempt counters live in separate
+namespaces: **Pull counts against the album**, **Ship counts against the batch**.
 
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
 is no SSH and no polling.
@@ -274,4 +328,10 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
+| `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
+| `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
+| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. Shorten the name, or stage from a shorter root — see below |
+| `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
+| `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
+| `WARN ... destination collision: ... shipped to 'Artist/Album (2)'` | Two different releases delivered under one `Artist\Album` | Nothing to do here — both shipped, and beets files each from its tags. Fix it upstream in Soularr |
 | Nothing happens at all                          | Pipeline is disabled                            | `.\pn-pipeline.ps1 enable`                                          |
