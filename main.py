@@ -1968,11 +1968,21 @@ def mark_album_wanted(album_id: int):
 
 @app.delete("/albums/{album_id}/wanted")
 def unmark_album_wanted(album_id: int):
-    album = db.get_album(album_id)
-    if not album:
+    # Follows a dedupe merge. A downloader holds an album id for the whole
+    # download and calls this once the import finishes; if a merge collapsed that
+    # row in the meantime the id is gone, and a bare 404 leaves the SURVIVOR
+    # wanted — so it is offered again, downloaded again, and discarded as a
+    # duplicate on arrival, every cycle. The album the caller imported IS the
+    # survivor (a merge means they are the same release), so un-wanting it is
+    # exactly what was asked. An id that never existed still 404s.
+    resolved = db.resolve_album_id(album_id)
+    if resolved is None:
         raise HTTPException(404, "Album not found")
-    db.set_album_wanted(album_id, False)
-    return {"status": "ok", "album_id": album_id}
+    if resolved != album_id:
+        log.info(
+            "Album %s was merged into %s; un-wanting the survivor.", album_id, resolved)
+    db.set_album_wanted(resolved, False)
+    return {"status": "ok", "album_id": resolved}
 
 
 @app.post("/albums/{album_id}/tracks")

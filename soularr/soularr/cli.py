@@ -213,7 +213,13 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
 
 
 def collect_wanted_records():
-    """Fetch the wanted records from Seekr."""
+    """Fetch the wanted records from Seekr.
+
+    Retries earlier failed wanted-list removals FIRST, so an album that is
+    finally removed here is absent from the list this cycle works from and is
+    never re-searched. After the fetch it would already be in hand.
+    """
+    soularr.retry_pending_wanted_deletes()
     return soularr.get_records()
 
 

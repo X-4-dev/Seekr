@@ -233,6 +233,49 @@ class DedupeArtistTest(_DBFixture):
                          normalize_title("Splitting The Atom EP"))
         self.assertEqual(rows[0]["album_id"], survivor_id)
 
+    def test_records_the_merged_away_id_so_it_can_be_redirected(self):
+        # album_aliases keys on (artist_id, normalized_title), NOT on the old id,
+        # so nothing could ever answer "album 123 is gone -- what replaced it?".
+        # A caller holding the victim's id (Soularr, mid-download when the merge
+        # landed) got a permanent 404 from every /albums/<id>/... endpoint, and
+        # the survivor stayed wanted and was downloaded again.
+        self._setup_pair()
+        victim_id = self._id_by_title("Splitting The Atom EP")
+        self.db.dedupe_artist(self.aid)
+        survivor_id = self._albums()[0]["id"]
+
+        self.assertEqual(self.db.resolve_album_id(victim_id), survivor_id)
+        # A live album resolves to itself, and an id nobody has ever seen is None.
+        self.assertEqual(self.db.resolve_album_id(survivor_id), survivor_id)
+        self.assertIsNone(self.db.resolve_album_id(999999))
+
+    def test_a_chained_merge_redirects_all_the_way_to_the_survivor(self):
+        # The victim of a second merge may already be the target of an earlier
+        # one. Left alone, the first redirect would point at a row that has since
+        # been deleted -- a 404 by a longer route.
+        self._setup_pair()
+        first_victim = self._id_by_title("Splitting The Atom EP")
+        self.db.dedupe_artist(self.aid)
+        middle = self._albums()[0]["id"]
+
+        # Merge the survivor away in turn, into a third row.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Splitting The Atom (Remastered)", source="musicbrainz",
+                          source_priority=0),
+        ])
+        final_id = self._id_by_title("Splitting The Atom (Remastered)")
+        with self.db._tx() as conn:
+            survivor = dict(conn.execute(
+                "SELECT * FROM albums WHERE id = ?", (final_id,)).fetchone())
+            victim = dict(conn.execute(
+                "SELECT * FROM albums WHERE id = ?", (middle,)).fetchone())
+            self.db._merge_album_group(conn, survivor, [victim], "2026-08-27T00:00:00")
+
+        self.assertEqual(self.db.resolve_album_id(middle), final_id)
+        # And the ORIGINAL victim follows the chain rather than stopping at a
+        # row that no longer exists.
+        self.assertEqual(self.db.resolve_album_id(first_victim), final_id)
+
     def test_genres_unioned(self):
         self._setup_pair()
         mb_id = self._id_by_title("Splitting The Atom")

@@ -222,6 +222,17 @@ def load_settings(cfg):
     # key), so an existing config.ini keeps working instead of failing validation.
     _duplicates = cfg.get("Import", "duplicates_dir", fallback="").strip()
     soularr.duplicates_dir = _duplicates or None
+    # Where beets is told to file albums, before Soularr renames each finished one
+    # into processed_dir. beets publishes an album a track at a time, so anything
+    # reading processed_dir directly can collect a half-written album; importing
+    # somewhere else and renaming makes it appear in one syscall instead.
+    #
+    # MUST be on the same filesystem as processed_dir or the rename is a copy and
+    # the window re-opens -- publish_staged_albums checks and refuses rather than
+    # shipping a partial album. Unset = off: beets writes straight into whatever
+    # its own config.yaml says, which is the behaviour before this key existed.
+    _beets_staging = cfg.get("Import", "beets_staging_dir", fallback="").strip()
+    soularr.beets_staging_dir = _beets_staging or None
     soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
     # Where the staging guard puts surplus audio it removes before the import runs.
     # Quarantine rather than delete, so a wrong call is always recoverable. Empty =
@@ -253,6 +264,19 @@ def load_settings(cfg):
                 "Beets import enabled: matches -> %s, unmatched -> %s (config dir %s)",
                 soularr.processed_dir, soularr.needs_review_dir, soularr.beets_config_dir,
             )
+            if soularr.beets_staging_dir:
+                logger.info(
+                    "Atomic publish on: beets files into %s, finished albums are renamed "
+                    "into %s. Both must be under ONE mount or the rename is a copy; the "
+                    "publish probes that and refuses rather than shipping a partial album.",
+                    soularr.beets_staging_dir, soularr.processed_dir,
+                )
+            else:
+                logger.info(
+                    "Atomic publish off ([Import] beets_staging_dir unset): beets writes "
+                    "straight into %s, so anything reading it can see an album that is "
+                    "still being written.", soularr.processed_dir,
+                )
             if soularr.duplicates_dir:
                 logger.info(
                     "Albums already in the beets library -> %s", soularr.duplicates_dir)

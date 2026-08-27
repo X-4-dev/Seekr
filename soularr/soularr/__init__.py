@@ -64,6 +64,13 @@ duplicates_dir = None
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
 beets_config_dir = None
+# Where beets files albums before Soularr renames each finished one into
+# processed_dir. beets publishes an album a track at a time, so a reader of
+# processed_dir can collect a half-written album; importing elsewhere and renaming
+# makes it appear in one syscall. MUST share a filesystem with processed_dir --
+# publish_staged_albums checks and refuses rather than shipping a partial album.
+# Unset = off, i.e. beets writes wherever its own config.yaml says.
+beets_staging_dir = None
 # Where the staging guard quarantines surplus audio removed from a staged album
 # before the import runs (quarantine, not delete, so a wrong call is recoverable).
 # Empty = log-only: surplus is detected and reported but nothing is moved.

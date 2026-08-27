@@ -882,6 +882,29 @@ class AlbumEndpointsTest(_MainFixture):
         self.assertEqual(main.mark_album_wanted(self.album_id)["status"], "ok")
         self.assertEqual(main.unmark_album_wanted(self.album_id)["status"], "ok")
 
+    def test_unmark_wanted_follows_a_merged_away_id(self):
+        # A downloader holds an album id for the whole download and calls this
+        # when the import finishes. If a dedupe merge landed in that window the
+        # id no longer exists, and a 404 leaves the SURVIVOR wanted -- so it is
+        # offered again, downloaded again and thrown away as a duplicate, every
+        # cycle. Redirecting un-wants the album the caller actually imported.
+        main.mark_album_wanted(self.album_id)
+        survivor_id = self.album_id
+        old_id = survivor_id + 5000  # an id that no longer exists
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_merges (old_album_id, survivor_album_id, merged_at)"
+                " VALUES (?, ?, ?)", (old_id, survivor_id, "2026-08-27T00:00:00"),
+            )
+
+        self.assertEqual(main.unmark_album_wanted(old_id)["status"], "ok")
+        self.assertEqual(self.db.get_album(survivor_id)["wanted"], 0)
+
+    def test_unmark_wanted_still_404s_for_an_id_that_never_existed(self):
+        with self.assertRaises(main.HTTPException) as cm:
+            main.unmark_album_wanted(self.album_id + 9999)
+        self.assertEqual(cm.exception.status_code, 404)
+
     def test_set_album_genres_ok_and_404(self):
         res = main.set_album_genres(
             self.album_id, main.AlbumGenresRequest(genres=["Trip-Hop"]))

@@ -352,6 +352,95 @@ class TestDefaultImporter:
         assert not os.path.exists(overlay_path)
 
 
+class TestManualImportAlsoStages:
+    """The manual review path must not bypass the atomic publish.
+
+    `import-missing` runs its own `beet import` with its own `-c` overlay (to turn
+    the interactive prompt back on). That overlay carried no `directory`, so a
+    manually re-imported album was written STRAIGHT into processed_dir: visible to
+    a reader while it was still filling up, and with no per-album wrapper, so two
+    releases whose names sanitize together merged silently -- the original bug,
+    reachable by hand long after the automated path was fixed.
+
+    The review run stages into its OWN root, deliberately NOT inside the daemon's.
+    The daemon sweeps every top-level entry of its staging root, so a review
+    directory nested there would look like an album wrapper and could be published
+    mid-write by the other process.
+    """
+
+    def _overlay_from(self, s, monkeypatch, tmp_path):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            overlay = cmd[cmd.index("-c") + 1]
+            with open(overlay, encoding="utf-8") as f:
+                captured["text"] = f.read()
+            captured["cmd"] = cmd
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(s.subprocess, "run", fake_run)
+        review._run_beet_import(str(tmp_path / "A - One (2020)"), "/data/beets")
+        return captured["text"]
+
+    def test_the_overlay_stages_when_staging_is_configured(self, s, monkeypatch, tmp_path):
+        s.beets_staging_dir = "/media/beets_staging"
+        text = self._overlay_from(s, monkeypatch, tmp_path)
+        assert "quiet: no" in text                     # still interactive
+        # Forward slashes: the overlay is YAML consumed by beets, and a Windows
+        # separator would be an escape sequence there.
+        assert review.review_staging_dir().replace("\\", "/") in text
+        assert "$album_id" in text                     # with per-album wrappers
+
+    def test_the_review_root_is_not_inside_the_daemons(self, s):
+        s.beets_staging_dir = "/media/beets_staging"
+        root = review.review_staging_dir()
+        assert root
+        assert not root.startswith("/media/beets_staging" + os.sep)
+        assert root != "/media/beets_staging"
+
+    def test_nothing_changes_when_staging_is_off(self, s, monkeypatch, tmp_path):
+        s.beets_staging_dir = None
+        text = self._overlay_from(s, monkeypatch, tmp_path)
+        assert "quiet: no" in text
+        assert "directory:" not in text
+        assert review.review_staging_dir() is None
+
+    def test_each_album_is_published_after_its_import(self, s, tmp_path, capsys):
+        # End of the chain: what beets wrote into the review staging root has to
+        # reach processed_dir, or a manual import leaves the album nowhere.
+        review_dir = tmp_path / "to_review"
+        parked = review_dir / "A - One (2020)"
+        parked.mkdir(parents=True)
+        (parked / "01 Song.flac").write_text("audio")
+        log = tmp_path / "needs_review.log"
+        # Logged the way beets writes it (POSIX, from the container); candidates
+        # are resolved by basename into needs_review_dir.
+        log.write_text("skip /downloads/.staging/1/A - One (2020)\n", encoding="utf-8")
+
+        s.beets_staging_dir = str(tmp_path / "staging")
+        s.processed_dir = str(tmp_path / "completed")
+        os.makedirs(s.processed_dir, exist_ok=True)
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        os.makedirs(s.beets_config_dir, exist_ok=True)
+
+        def fake_import(folder, config_dir):
+            # What real beets does under the overlay: consume the parked folder and
+            # write the album under a wrapper in the REVIEW staging root.
+            for name in os.listdir(folder):
+                os.remove(os.path.join(folder, name))
+            album = os.path.join(review.review_staging_dir(), "42", "Artist", "Album")
+            os.makedirs(album, exist_ok=True)
+            with open(os.path.join(album, "01 Song.flac"), "w") as fh:
+                fh.write("audio")
+            return SimpleNamespace(returncode=0)
+
+        rc = review.run_review(str(review_dir), s.beets_config_dir, str(log),
+                               import_fn=fake_import)
+        assert rc == 0
+        assert (tmp_path / "completed" / "Artist" / "Album" / "01 Song.flac").exists()
+        assert os.listdir(review.review_staging_dir()) == []
+
+
 def _verdict(folder="A - One (2020)", action="skip", n_candidates=1,
              missing=0, unmatched=0, distance=0.31, data_source="MusicBrainz",
              ts="2026-07-26T10:00:00", read_album="One"):

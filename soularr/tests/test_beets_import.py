@@ -75,6 +75,13 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
     return run
 
 
+def _raises(exc):
+    """A stand-in callable that always raises, for patching os.rename/shutil.move."""
+    def fail(*args, **kwargs):
+        raise exc
+    return fail
+
+
 @pytest.fixture(autouse=True)
 def _skip_verdict_preflight(monkeypatch):
     """The preflight is memoized per process, so its one subprocess would land in
@@ -729,6 +736,572 @@ class TestVerdictPreflight:
         monkeypatch.setattr(s.subprocess, "run", fake)
         s.beets_import_album(str(folder))
         assert ["beet", "config", "-d"] in [cmd for cmd, _kwargs in fake.calls]
+
+
+class TestAtomicPublish:
+    """beets writes into a staging root; finished albums are RENAMED into place.
+
+    beets does not publish an album atomically: ImportTask.manipulate_files is a
+    plain per-item move loop, so the destination directory is created by the first
+    track and stays partially populated until the last one lands. Anything reading
+    that directory -- the PN pipeline walks it as a beets inbox, one directory per
+    album -- can collect half an album, and did: two batches three minutes apart
+    each took one track of the same two-track single.
+
+    Every album is staged under its OWN wrapper directory, named for its beets
+    album id (see TestStagingDirectoryOverride). That is what makes two albums
+    whose names sanitize together separable: without the wrapper they merge inside
+    the staging root exactly as they used to merge in the destination, and no later
+    step can tell whose tracks are whose. With it, the clash surfaces at publish
+    time as "destination exists" -- a whole-folder condition _relocate_album_folder
+    already parks as `Album (2)`.
+
+    The wrapper is discarded on the way out: the path BELOW it is beets' own, and
+    is preserved exactly, so an operator's `paths` template still decides what the
+    published folders are called.
+    """
+
+    def _tree(self, root):
+        return sorted(
+            os.path.relpath(os.path.join(dp, n), root).replace(os.sep, "/")
+            for dp, _d, ns in os.walk(root) for n in ns
+        )
+
+    def _stage(self, staging, wrapper, relpath, *files):
+        d = staging / wrapper
+        for part in relpath.split("/"):
+            d = d / part
+        d.mkdir(parents=True)
+        for name in files:
+            (d / name).write_text(name)
+        return d
+
+    def test_a_finished_album_is_moved_into_the_destination(self, s, tmp_path):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "01 Song.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album/01 Song.flac"]
+        # The wrapper is scaffolding, not content: left behind it accumulates one
+        # dead directory per album imported, forever.
+        assert self._tree(staging) == []
+        assert not (staging / "1").exists()
+
+    def test_several_albums_in_one_run_all_publish(self, s, tmp_path):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "A/One", "t.flac")
+        self._stage(staging, "2", "A/Two", "t.flac")
+        self._stage(staging, "3", "B/Three", "t.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 3
+        assert self._tree(dest) == ["A/One/t.flac", "A/Two/t.flac", "B/Three/t.flac"]
+
+    def test_two_albums_that_sanitize_alike_are_kept_apart(self, s, tmp_path):
+        # THE within-batch collision, and the reason for the wrapper. Two releases
+        # in ONE beets run whose names reduce to the same folder. Before the
+        # wrapper they merged in staging and published as a single directory
+        # holding both releases' tracks, silently. Now the second is parked
+        # beside the first and both survive intact.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "ext.flac", "dub.flac")
+        self._stage(staging, "2", "Artist/Album", "radio.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 2
+        assert self._tree(dest) == [
+            "Artist/Album (2)/radio.flac",
+            "Artist/Album/dub.flac",
+            "Artist/Album/ext.flac",
+        ]
+
+    def test_an_existing_destination_is_parked_alongside_not_merged(self, s, tmp_path):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "new.flac")
+        (dest / "Artist" / "Album").mkdir(parents=True)
+        (dest / "Artist" / "Album" / "old.flac").write_text("old")
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album (2)/new.flac", "Artist/Album/old.flac"]
+
+    def test_the_album_directory_is_moved_whole_not_its_disc_folders(self, s, tmp_path):
+        # A template that puts discs in subdirectories must still publish ONE
+        # album directory. Moving CD1 and CD2 separately would split the release
+        # across two destinations and hand the reader two half-albums.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/CD1", "a.flac")
+        self._stage(staging, "1", "Artist/Album/CD2", "b.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album/CD1/a.flac", "Artist/Album/CD2/b.flac"]
+
+    def test_a_single_disc_under_a_subfolder_moves_the_ALBUM_not_the_disc(self, s, tmp_path):
+        # A template that puts discs below the album ($album/$disc/$track) leaves
+        # the album directory holding exactly one subdirectory and no files. A
+        # descent that only stops at "files or a branch" runs straight past the
+        # album into the disc folder and moves THAT -- which places the files
+        # correctly but makes the unit of atomicity the disc, not the release.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/01", "a.flac", "b.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album/01/a.flac", "Artist/Album/01/b.flac"]
+
+    def test_a_single_disc_album_still_collides_as_a_whole_album(self, s, tmp_path):
+        # And this is why it matters. If the disc folder is the unit, a colliding
+        # release is parked as `Album/01 (2)` -- INSIDE the occupant's album
+        # directory. Two different releases would then share one Artist/Album
+        # folder, which is precisely the bug the wrapper exists to prevent, coming
+        # back through a template shape.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/01", "old.flac")
+        dest.mkdir()
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+
+        self._stage(staging, "2", "Artist/Album/01", "new.flac")
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album (2)/01/new.flac",
+                                    "Artist/Album/01/old.flac"]
+
+    def test_a_flat_template_publishes_at_its_own_depth(self, s, tmp_path):
+        # The path below the wrapper is beets' own and is preserved verbatim, so a
+        # one-level template is published one level deep, not forced into
+        # Artist/Album.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "7", "Album Only", "t.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Album Only/t.flac"]
+
+    def test_it_refuses_when_the_roots_cannot_be_renamed_between(self, s, tmp_path, monkeypatch):
+        # A cross-mount move is not a rename: shutil falls back to copy-then-
+        # delete, which re-opens the very window this exists to close. Refusing is
+        # correct -- the album stays in staging and nothing ships half-written.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "t.flac")
+        dest.mkdir()
+        monkeypatch.setattr(s.beets_import, "_rename_works", lambda a, b: False)
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 0
+        assert self._tree(dest) == []
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
+
+    def test_the_probe_is_a_real_rename_not_a_device_comparison(self, s, tmp_path):
+        # MEASURED, and the reason this is a probe at all: two separate Docker
+        # bind mounts of sibling host directories report the SAME st_dev, and
+        # os.rename between them still fails with EXDEV. A device comparison
+        # therefore says "fine" for a layout where renaming is impossible -- and
+        # the fallback it green-lights is a silent copy. Only attempting the
+        # operation answers the question.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        assert s.beets_import._rename_works(str(staging), str(dest)) is True
+        # It cleans up after itself: no probe residue in either root.
+        assert os.listdir(staging) == []
+        assert os.listdir(dest) == []
+
+    def test_the_probe_says_no_when_rename_raises_exdev(self, s, tmp_path, monkeypatch):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        monkeypatch.setattr(s.beets_import.os, "rename",
+                            _raises(OSError(18, "Cross-device link")))
+        assert s.beets_import._rename_works(str(staging), str(dest)) is False
+        assert os.listdir(staging) == []
+
+    def test_an_album_is_never_copied_only_renamed(self, s, tmp_path, monkeypatch):
+        # If the album move ever fell back to a copy, the window this whole
+        # mechanism exists to close would be back -- silently, since a copy
+        # succeeds. The publish must use os.rename and fail rather than copy.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "t.flac")
+        dest.mkdir()
+        monkeypatch.setattr(s.beets_import, "_rename_works", lambda a, b: True)
+        # Only os.rename is broken. shutil.move is left WORKING on purpose: it
+        # falls back to copytree when rename fails, so if the publish path used it
+        # the album would arrive in the destination and this test would fail. A
+        # raising stand-in would have been swallowed by the relocator's except.
+        monkeypatch.setattr(s.beets_import.os, "rename",
+                            _raises(OSError(18, "Cross-device link")))
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 0
+        assert self._tree(dest) == []
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
+
+    def test_an_album_that_cannot_move_stays_in_staging(self, s, tmp_path, monkeypatch):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "t.flac")
+        dest.mkdir()
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda src, d, purpose, **kwargs: None)
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 0
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
+
+    def test_an_empty_or_missing_staging_root_is_a_no_op(self, s, tmp_path):
+        dest = tmp_path / "processed"
+        dest.mkdir()
+        assert s.publish_staged_albums(str(tmp_path / "absent"), str(dest)) == 0
+        (tmp_path / "empty").mkdir()
+        assert s.publish_staged_albums(str(tmp_path / "empty"), str(dest)) == 0
+
+
+class TestPublishRunsAfterEveryImport:
+    """The sweep has to run on the import path, or nothing ever leaves staging."""
+
+    def _beets_that_files_into_staging(self, s, staging, returncode=0):
+        """A fake `beet` that behaves like the real one: consumes the input folder
+        and writes the album into `directory:` (here, the staging root), beneath
+        the per-album wrapper the overlay's `paths` put in front of the template."""
+        def run(cmd, **kwargs):
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
+            album = os.path.join(str(staging), "1", "Artist", "Album")
+            os.makedirs(album, exist_ok=True)
+            with open(os.path.join(album, "01 Song.flac"), "w") as fh:
+                fh.write("audio")
+            return SimpleNamespace(returncode=returncode, stdout="", stderr="")
+        return run
+
+    def test_an_imported_album_reaches_processed_dir(self, s, tmp_path, monkeypatch):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        s.beets_staging_dir = str(staging)
+        s.processed_dir = str(dest)
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        monkeypatch.setattr(s.subprocess, "run", self._beets_that_files_into_staging(s, staging))
+
+        assert s.beets_import_album(str(_make_staging(tmp_path))) == "imported"
+        assert (dest / "Artist" / "Album" / "01 Song.flac").exists()
+        assert not (staging / "Artist").exists()
+
+    def test_a_failed_run_still_publishes_what_beets_did_finish(self, s, tmp_path, monkeypatch):
+        # `beet` exits non-zero if ANY album in the run errored and stops walking
+        # there, so albums it already moved are complete. Stranding them in staging
+        # would hide finished albums behind one bad one.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        staging.mkdir()
+        dest.mkdir()
+        s.beets_staging_dir = str(staging)
+        s.processed_dir = str(dest)
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        monkeypatch.setattr(s.subprocess, "run",
+                            self._beets_that_files_into_staging(s, staging, returncode=1))
+
+        # The album still fails for its caller -- that is unchanged and correct.
+        # What must NOT happen is the finished work being stranded in staging.
+        with pytest.raises(RuntimeError):
+            s.beets_import_album(str(_make_staging(tmp_path)))
+        assert (dest / "Artist" / "Album" / "01 Song.flac").exists()
+
+
+class TestLibraryFollowsThePublish:
+    """Renaming the album is invisible to beets unless we tell it.
+
+    beets stores each item's path RELATIVE to `directory:` when the file sits
+    under it. During a staged import that is the STAGING root, while every later
+    `beet` invocation resolves the same value against `directory:` in config.yaml
+    -- the destination. So an unfixed row does not merely go stale, it resolves to
+    <destination>/<album id>/..., with the staging wrapper baked in, which is
+    nowhere at all. `beet update` REMOVES items whose files are missing.
+    """
+
+    def _library(self, tmp_path, rows, artpath=None):
+        """A minimal beets-shaped library DB: BLOB paths, one album."""
+        import sqlite3
+
+        db = tmp_path / "lib.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, album_id INTEGER, path BLOB)")
+        conn.execute("CREATE TABLE albums (id INTEGER PRIMARY KEY, artpath BLOB)")
+        for i, (album_id, path) in enumerate(rows, 1):
+            conn.execute("INSERT INTO items (id, album_id, path) VALUES (?, ?, ?)",
+                         (i, album_id, path))
+        conn.execute("INSERT INTO albums (id, artpath) VALUES (?, ?)", (1, artpath))
+        conn.commit()
+        conn.close()
+        (tmp_path / "beetsdir").mkdir(exist_ok=True)
+        (tmp_path / "beetsdir" / "config.yaml").write_text(
+            'library: "%s"\n' % str(db).replace("\\", "/"), encoding="utf-8")
+        return db
+
+    def _paths(self, db):
+        import sqlite3
+
+        conn = sqlite3.connect(str(db))
+        try:
+            return [r[0] for r in conn.execute("SELECT path FROM items ORDER BY id")]
+        finally:
+            conn.close()
+
+    def _publish(self, s, tmp_path, wrapper="1"):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        album = staging / wrapper / "Artist" / "Album"
+        album.mkdir(parents=True)
+        (album / "01 Song.flac").write_text("audio")
+        dest.mkdir(exist_ok=True)
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        return s.publish_staged_albums(str(staging), str(dest))
+
+    def test_a_relative_path_is_rebased_on_the_destination(self, s, tmp_path):
+        # The production shape: stored relative to the staging root, so the
+        # wrapper has to come OUT or it reappears under the destination.
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")])
+        assert self._publish(s, tmp_path) == 1
+        assert self._paths(db) == [b"Artist/Album/01 Song.flac"]
+
+    def test_an_absolute_path_is_rewritten_whole(self, s, tmp_path):
+        old = os.path.join(str(tmp_path), "staging", "1", "Artist", "Album", "01 Song.flac")
+        db = self._library(tmp_path, [(1, os.fsencode(old))])
+        assert self._publish(s, tmp_path) == 1
+        expected = os.fsencode(
+            os.path.join(str(tmp_path), "processed", "Artist", "Album", "01 Song.flac"))
+        assert self._paths(db) == [expected]
+
+    def test_album_art_follows_too(self, s, tmp_path):
+        import sqlite3
+
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")],
+                           artpath=b"1/Artist/Album/cover.jpg")
+        assert self._publish(s, tmp_path) == 1
+        conn = sqlite3.connect(str(db))
+        try:
+            assert conn.execute("SELECT artpath FROM albums WHERE id = 1").fetchone()[0] \
+                == b"Artist/Album/cover.jpg"
+        finally:
+            conn.close()
+
+    def test_another_albums_rows_are_untouched(self, s, tmp_path):
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac"),
+                                      (2, b"2/Other/Thing/01 Other.flac")])
+        assert self._publish(s, tmp_path) == 1
+        assert self._paths(db) == [b"Artist/Album/01 Song.flac",
+                                   b"2/Other/Thing/01 Other.flac"]
+
+    def test_a_wrapper_that_is_not_an_album_id_is_reported(self, s, tmp_path, caplog):
+        # Publishing still happens -- the files are what matter -- but a library
+        # left pointing at nothing must not be silent.
+        self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")])
+        with caplog.at_level("WARNING"):
+            assert self._publish(s, tmp_path, wrapper="not-an-id") == 1
+        assert "not an album id" in caplog.text
+
+    def test_a_broken_library_does_not_fail_the_publish(self, s, tmp_path, caplog):
+        # The files have already moved by this point; refusing to finish would
+        # strand a published album halfway.
+        (tmp_path / "beetsdir").mkdir()
+        (tmp_path / "beetsdir" / "config.yaml").write_text(
+            'library: "%s"\n' % str(tmp_path / "absent.db").replace("\\", "/"),
+            encoding="utf-8")
+        with caplog.at_level("WARNING"):
+            assert self._publish(s, tmp_path) == 1
+        assert (tmp_path / "processed" / "Artist" / "Album" / "01 Song.flac").exists()
+        assert "beet update" in caplog.text
+
+
+class TestStagingDirectoryOverride:
+    """Soularr owns the staging path at invocation time, not via config.yaml.
+
+    /data/beets/config.yaml is seeded once and never updated by a rebuild, so a
+    setting that has to be there for correctness would be absent on every existing
+    deploy. `beet -c` layers an overlay over the seeded config, which is the same
+    reasoning that already puts `-l` on the command line.
+    """
+
+    def test_the_overlay_points_beets_at_the_staging_root(self, s, tmp_path, monkeypatch):
+        s.beets_staging_dir = str(tmp_path / "staging")
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        os.makedirs(s.beets_config_dir, exist_ok=True)
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        folder = _make_staging(tmp_path)
+        s.beets_import_album(str(folder))
+
+        cmd = fake.calls[0][0]
+        assert "-c" in cmd
+        overlay = cmd[cmd.index("-c") + 1]
+        assert str(tmp_path / "staging").replace("\\", "/") in open(overlay, encoding="utf-8").read()
+
+    def test_no_overlay_when_staging_is_not_configured(self, s, tmp_path, monkeypatch):
+        s.beets_staging_dir = None
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(_make_staging(tmp_path)))
+
+        assert "-c" not in fake.calls[0][0]
+
+
+class TestConfigDrift:
+    """/data/beets/config.yaml is seeded ONCE and never updated by an image
+    rebuild, so a long-lived deploy silently runs a config the image stopped
+    shipping years of changes ago. That has already cost two investigations: a
+    stale `plugins:` list meant 0 candidates for every album (a 100% park rate
+    that looked like a matcher bug), and a config predating soularr_verdict
+    recorded no telemetry at all while appearing to work.
+
+    The config is DELIBERATELY operator-editable, so a difference is not by
+    itself a fault. Only drift that breaks something silently is reported:
+    something the image ships that the live config lacks, or a load-bearing
+    setting whose value changed. An operator ADDING a plugin or a key is their
+    business and must stay quiet, or the warning gets ignored."""
+
+    def test_no_drift_when_the_live_config_matches_the_image(self, s):
+        cfg = {"directory": "/processed", "plugins": "scrub musicbrainz",
+               "import": {"move": True, "write": True, "quiet": True,
+                          "quiet_fallback": "skip"}}
+        assert s.compare_beets_config(cfg, dict(cfg)) == []
+
+    def test_reports_a_plugin_the_live_config_never_gained(self, s):
+        image = {"plugins": "scrub musicbrainz duplicates soularr_verdict"}
+        live = {"plugins": "scrub musicbrainz"}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1
+        assert "soularr_verdict" in drift[0] and "duplicates" in drift[0]
+
+    def test_ignores_a_plugin_the_operator_added(self, s):
+        image = {"plugins": "scrub musicbrainz"}
+        live = {"plugins": "scrub musicbrainz lastgenre"}
+        assert s.compare_beets_config(image, live) == []
+
+    def test_reads_a_plugins_list_as_well_as_a_string(self, s):
+        # beets accepts both spellings; drift detection must not depend on which
+        # one the operator's editor left behind.
+        image = {"plugins": ["scrub", "soularr_verdict"]}
+        live = {"plugins": "scrub"}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1 and "soularr_verdict" in drift[0]
+
+    def test_reports_a_changed_load_bearing_import_setting(self, s):
+        image = {"import": {"write": True}}
+        live = {"import": {"write": False}}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1
+        assert "import.write" in drift[0]
+        assert "True" in drift[0] and "False" in drift[0]
+
+    def test_reports_a_load_bearing_setting_the_live_config_lost(self, s):
+        # An absent key does not read as "off" -- it falls back to a beets
+        # default that may differ, which is exactly the silent part.
+        image = {"import": {"quiet_fallback": "skip"}}
+        live = {"import": {}}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1 and "quiet_fallback" in drift[0]
+
+    def test_a_deploy_specific_directory_is_not_drift(self, s):
+        # OBSERVED in the test environment: the image ships /processed and a
+        # perfectly correct deploy uses /media/completed, so comparing `directory`
+        # against the image warns on every install that is set up properly. A
+        # warning that fires when nothing is wrong is one nobody reads -- which is
+        # exactly how the two incidents this check exists for stayed invisible.
+        drift = s.compare_beets_config({"directory": "/processed"},
+                                       {"directory": "/media/completed"},
+                                       processed_dir="/media/completed")
+        assert drift == []
+
+    def test_a_directory_that_disagrees_with_processed_dir_is_reported(self, s):
+        # The invariant that DOES matter, and it is not "same as the image":
+        # beets stores item paths relative to `directory`, so if this disagrees
+        # with processed_dir every published path resolves somewhere that does not
+        # exist -- and Soularr would publish albums beets then cannot find.
+        drift = s.compare_beets_config({"directory": "/processed"},
+                                       {"directory": "/elsewhere"},
+                                       processed_dir="/media/completed")
+        assert len(drift) == 1
+        assert "/elsewhere" in drift[0] and "/media/completed" in drift[0]
+
+    def test_the_directory_check_is_skipped_when_processed_dir_is_unknown(self, s):
+        assert s.compare_beets_config({"directory": "/processed"},
+                                      {"directory": "/elsewhere"},
+                                      processed_dir=None) == []
+
+    def test_ignores_keys_that_are_not_load_bearing(self, s):
+        image = {"library": "/data/musiclibrary.db", "import": {"resume": False}}
+        live = {"library": "/data/other.db", "import": {"resume": True},
+                "discogs": {"user_token": "abc"}}
+        assert s.compare_beets_config(image, live) == []
+
+
+class TestConfigDriftPreflight:
+    def _reset(self, s, monkeypatch):
+        monkeypatch.setattr(s.beets_import, "_config_drift_preflight_done", False)
+
+    def _configs(self, s, tmp_path, monkeypatch, image, live):
+        seed = tmp_path / "image_config.yaml"
+        seed.write_text(image)
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(seed))
+        cfgdir = tmp_path / "beetsdir"
+        cfgdir.mkdir()
+        (cfgdir / "config.yaml").write_text(live)
+        return str(cfgdir)
+
+    def test_warns_naming_the_drifted_setting(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub soularr_verdict\nimport:\n  write: yes\n",
+            live="plugins: scrub\nimport:\n  write: no\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+        assert "soularr_verdict" in caplog.text
+        assert "import.write" in caplog.text
+
+    def test_silent_when_there_is_no_drift(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        same = "plugins: scrub\nimport:\n  write: yes\n"
+        cfgdir = self._configs(s, tmp_path, monkeypatch, image=same, live=same)
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+        assert caplog.text == ""
+
+    def test_runs_at_most_once_per_process(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub soularr_verdict\n", live="plugins: scrub\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+            s.config_drift_preflight(cfgdir)
+        assert caplog.text.count("soularr_verdict") == 1
+
+    def test_says_nothing_when_a_config_is_missing(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(tmp_path / "absent.yaml"))
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(str(tmp_path))  # no live config either
+        assert caplog.text == ""
+
+    def test_the_import_path_runs_the_check(self, s, tmp_path, monkeypatch):
+        # A check nothing calls reports nothing. It rides the same entry point as
+        # the verdict preflight: the first import of the process.
+        self._reset(s, monkeypatch)
+        calls = []
+        # Patched on the package, not the module: `from beets_import import *`
+        # binds a copy into soularr, and that is the name the import path calls.
+        monkeypatch.setattr(s, "config_drift_preflight", lambda d: calls.append(d))
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(folder)) == "imported"
+        assert calls == [str(tmp_path / "beetsdir")]
+
+    def test_swallows_an_unparseable_config(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub\n", live="plugins: [unclosed\n  : :\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)  # must not raise
+        assert "Traceback" not in caplog.text
 
 
 class TestVerdictsLogPath:

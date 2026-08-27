@@ -2526,6 +2526,42 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def resolve_album_id(self, album_id: int) -> Optional[int]:
+        """The id an album is addressable by today: itself, or what it merged into.
+
+        Returns `album_id` unchanged when the row still exists, the surviving id
+        when it was merged away (following a chain of merges to the end), and None
+        when the id is genuinely unknown — so a caller can still tell "gone" from
+        "renumbered", which a bare 404 could not.
+
+        The loop is bounded by the number of hops it has actually taken: a cycle
+        would otherwise spin forever, and while the merge writer re-points old
+        redirects to keep the graph a forest, a corrupted table must not be able
+        to hang a request.
+        """
+        with self._ro() as conn:
+            seen = set()
+            current = album_id
+            while True:
+                if conn.execute(
+                    "SELECT 1 FROM albums WHERE id = ?", (current,)
+                ).fetchone():
+                    return current
+                row = conn.execute(
+                    "SELECT survivor_album_id FROM album_merges WHERE old_album_id = ?",
+                    (current,),
+                ).fetchone()
+                if row is None:
+                    return None
+                seen.add(current)
+                current = row[0]
+                if current in seen:
+                    logger.warning(
+                        "album_merges has a cycle at album %s; treating %s as unknown "
+                        "rather than following it round.", current, album_id,
+                    )
+                    return None
+
     def get_album_art(self, album_id: int) -> Optional[dict]:
         """Just the fields the album-art endpoint needs ({owned, thumb,
         mb_release_group_id}), or None when the album doesn't exist. Skips
@@ -4617,6 +4653,30 @@ class Database:
         conn.execute(
             f"UPDATE album_aliases SET album_id = ? "
             f"WHERE album_id IN ({placeholders})",
+            [survivor["id"], *victim_ids],
+        )
+
+        # Where each victim's ID went, which the alias table cannot say: it keys
+        # on (artist_id, normalized_title), so a caller holding the old id has
+        # nothing to ask. Without this, every endpoint addressed by that id 404s
+        # forever — and Soularr holds an album id for the whole download, so a
+        # merge landing mid-flight leaves the SURVIVOR wanted and re-downloaded.
+        conn.executemany(
+            """
+            INSERT INTO album_merges (old_album_id, survivor_album_id, merged_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(old_album_id)
+                DO UPDATE SET survivor_album_id = excluded.survivor_album_id,
+                              merged_at = excluded.merged_at
+            """,
+            [(vid, survivor["id"], now) for vid in victim_ids],
+        )
+        # A victim may itself have been an earlier merge's survivor. Re-point
+        # those redirects at the new survivor, or they name a row that is about
+        # to be deleted — a 404 by a longer route.
+        conn.execute(
+            f"UPDATE album_merges SET survivor_album_id = ? "
+            f"WHERE survivor_album_id IN ({placeholders})",
             [survivor["id"], *victim_ids],
         )
 

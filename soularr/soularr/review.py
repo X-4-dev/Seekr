@@ -390,6 +390,23 @@ def _folder_stats(folder):
     return audio, total, size
 
 
+def review_staging_dir():
+    """Where a manual review import stages albums, or None when staging is off.
+
+    A SIBLING of the daemon's staging root, never inside it. The daemon sweeps
+    every top-level entry of its own root and publishes it, so a review directory
+    nested there would look like an album wrapper — and could be published by the
+    other process while `beet` was still writing into it, which is the exact bug
+    the staging root exists to prevent.
+
+    Being a sibling also keeps it under the same parent as processed_dir, which is
+    what makes the publishing rename possible.
+    """
+    if not soularr.beets_staging_dir:
+        return None
+    return os.path.normpath(soularr.beets_staging_dir).rstrip(os.sep) + "-review"
+
+
 def _run_beet_import(folder, beets_config_dir):
     """
     Invoke INTERACTIVE `beet import` on `folder` against beets_config_dir's library.
@@ -401,12 +418,26 @@ def _run_beet_import(folder, beets_config_dir):
     weak matches without ever prompting. The overlay is a throwaway temp file removed as
     soon as the run returns. Returns the CompletedProcess. Uses soularr.subprocess so
     tests can patch it.
+
+    The same overlay carries the staging `directory` and per-album `paths` when
+    staging is configured, so a HAND import gets the atomic publish and the
+    collision-proof wrapper too. Without that, re-importing an album by hand wrote
+    it straight into processed_dir — visible to a reader while it was still
+    filling up, and able to merge silently with a same-named release. The bug
+    stayed reachable by hand long after the automated path was fixed.
     """
     env = {**os.environ, "BEETSDIR": beets_config_dir}
     fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
+            staging = review_staging_dir()
+            if staging:
+                f.write('directory: "%s"\n' % staging.replace("\\", "/"))
+                f.write("paths:\n")
+                for key, template in sorted(
+                        soularr.beets_import._staging_paths(beets_config_dir).items()):
+                    f.write('  %s: "%s"\n' % (key, template.replace('"', '\\"')))
         return soularr.subprocess.run(
             ["beet", "-c", overlay, "import", folder], env=env
         )
@@ -509,6 +540,14 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         rc = getattr(result, "returncode", 0)
         if rc != 0:
             print(f"    beets exited {rc}; leaving this album in place.")
+        # Publish whatever that run staged. Per album rather than once at the end,
+        # so an interrupted session leaves nothing stranded in staging, and so the
+        # operator sees each album land as they work through the queue.
+        staging = review_staging_dir()
+        if staging and soularr.processed_dir:
+            published = soularr.publish_staged_albums(staging, soularr.processed_dir)
+            if published:
+                print(f"    published {published} album(s) to {soularr.processed_dir}")
         # beets (move: yes) empties the folder of audio on a confident import and leaves
         # it on a skip, so the folder's post-run state — not the exit code — tells us
         # what happened.
