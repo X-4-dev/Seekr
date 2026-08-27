@@ -495,7 +495,7 @@ def _invoke_beets(entries, config_dir, budget=None):
     # right for correctness would be absent on every existing deploy. `-c` layers an
     # overlay over the seeded config, so Soularr owns the staging path outright and
     # an operator's edits to the rest of their config are untouched.
-    overlay = _write_directory_overlay(config_dir, soularr.beets_staging_dir)
+    overlay = _write_staging_overlay(config_dir, soularr.beets_staging_dir)
     if overlay:
         cmd += ["-c", overlay]
     cmd += ["import", "-q", "-l", log_path] + folders
@@ -527,8 +527,56 @@ def _log_beets_output(result):
         logger.debug("beets stderr: %s", result.stderr.strip())
 
 
-def _write_directory_overlay(config_dir, staging_root):
-    """Write the one-key config overlay that points beets at the staging root.
+# beets' own default templates. Used only when the live config defines no `paths`
+# of its own: an overlay must prefix EVERY template beets might pick, because a key
+# it does not mention keeps the unprefixed default from the layer below, and an
+# album published without its wrapper lands at a depth the sweep cannot read.
+_DEFAULT_BEETS_PATHS = {
+    "default": "$albumartist/$album%aunique{}/$track $title",
+    "singleton": "$artist/Non-Album/$title",
+    "comp": "Various Artists/$album%aunique{}/$track $title",
+}
+
+# Each album is staged under a directory named for its beets album id, so no two
+# albums in one run can share a destination however their names sanitize. A
+# singleton has no album_id (it belongs to no album), so it takes the item id --
+# both are unique per publishable unit, which is all the wrapper needs to be.
+_STAGING_WRAPPER = "$album_id"
+_SINGLETON_WRAPPER = "$id"
+
+
+def _staging_paths(config_dir):
+    """The live config's `paths`, each prefixed with a per-album wrapper directory.
+
+    Derived from the operator's own templates rather than hardcoded: the path
+    BELOW the wrapper is what the album is finally called, so hardcoding it here
+    would silently rename every published folder for anyone who has customised
+    `paths`.
+    """
+    paths = dict(_DEFAULT_BEETS_PATHS)
+    try:
+        import yaml
+
+        with open(os.path.join(config_dir, "config.yaml"), encoding="utf-8") as fh:
+            live = yaml.safe_load(fh) or {}
+        if isinstance(live.get("paths"), dict):
+            paths.update({k: v for k, v in live["paths"].items() if isinstance(v, str)})
+    except Exception:
+        logger.debug("beets: could not read `paths` from the live config; using defaults",
+                     exc_info=True)
+    return {
+        key: "%s/%s" % (_SINGLETON_WRAPPER if key == "singleton" else _STAGING_WRAPPER,
+                        template)
+        for key, template in paths.items()
+    }
+
+
+def _yaml_quote(value):
+    return '"%s"' % str(value).replace("\\", "/").replace('"', '\\"')
+
+
+def _write_staging_overlay(config_dir, staging_root):
+    """Write the config overlay that stages albums under per-album wrappers.
 
     Returns its path, or None when no staging root is configured (in which case
     beets keeps writing wherever the seeded config.yaml says, i.e. the behaviour
@@ -536,14 +584,14 @@ def _write_directory_overlay(config_dir, staging_root):
     """
     if not staging_root:
         return None
-    path = os.path.join(config_dir, "soularr_directory.yaml")
+    path = os.path.join(config_dir, "soularr_staging.yaml")
     try:
         os.makedirs(config_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            # Quoted: an unquoted path containing a colon or leading special
-            # character is not the string it looks like in YAML. Forward slashes
-            # work on every platform beets runs on and dodge escape handling.
-            fh.write('directory: "%s"\n' % staging_root.replace("\\", "/"))
+            fh.write("directory: %s\n" % _yaml_quote(staging_root))
+            fh.write("paths:\n")
+            for key, template in sorted(_staging_paths(config_dir).items()):
+                fh.write("  %s: %s\n" % (key, _yaml_quote(template)))
     except OSError:
         logger.exception(
             "beets: could not write the staging overlay at %s; this run would import "
@@ -561,6 +609,31 @@ def _same_filesystem(a, b):
         return False
 
 
+def _album_root(wrapper_dir):
+    """The one album directory beneath a staging wrapper, or None.
+
+    Descends while there is nothing but a single subdirectory, so it stops at the
+    album rather than at an artist folder above it or a disc folder below it. The
+    album is whatever directory first holds files or branches: `Artist/Album` for
+    the default template, `Artist/Album` again when discs sit in `CD1`/`CD2`
+    beneath it, and `Album` for a one-level template.
+    """
+    current = wrapper_dir
+    while True:
+        try:
+            entries = sorted(os.listdir(current))
+        except OSError:
+            return None
+        files = [e for e in entries if os.path.isfile(os.path.join(current, e))]
+        subdirs = [e for e in entries if os.path.isdir(os.path.join(current, e))]
+        if files or len(subdirs) != 1:
+            break
+        current = os.path.join(current, subdirs[0])
+    if current == wrapper_dir:
+        return None
+    return current
+
+
 def publish_staged_albums(staging_root, dest_root):
     """Move every finished album from the staging root into dest_root. Returns the count.
 
@@ -576,6 +649,13 @@ def publish_staged_albums(staging_root, dest_root):
     appears in one syscall, complete or not at all. Called with _beets_lock held,
     immediately after the `beet` process exits, so nothing is still writing.
 
+    Each album sits under its own wrapper directory (see _staging_paths), which is
+    what keeps two albums whose names sanitize together apart while they are in
+    staging. The wrapper is stripped here; the path below it is beets' own and is
+    preserved exactly, so the operator's `paths` still name the published folder.
+    A destination that already exists is the cross-run form of that same collision
+    and is parked alongside as `Album (2)`.
+
     Same-filesystem is checked ONCE per sweep rather than trusted, because the
     failure is silent: shutil.move across devices falls back to copy-then-delete,
     which re-creates exactly the partially-populated window. Refusing leaves the
@@ -584,11 +664,11 @@ def publish_staged_albums(staging_root, dest_root):
     if not staging_root or not dest_root or not os.path.isdir(staging_root):
         return 0
     try:
-        artists = sorted(os.listdir(staging_root))
+        wrappers = sorted(os.listdir(staging_root))
     except OSError:
         logger.exception("beets: could not read the staging root %s", staging_root)
         return 0
-    if not artists:
+    if not wrappers:
         return 0
 
     try:
@@ -601,39 +681,49 @@ def publish_staged_albums(staging_root, dest_root):
             "beets: %s and %s are on different filesystems, so publishing an album "
             "there would be a copy rather than a rename -- which is exactly the "
             "partially-written album this staging step exists to prevent. Leaving "
-            "%d artist folder(s) in staging. Put the staging root on the same mount "
-            "as the destination.",
-            staging_root, dest_root, len(artists),
+            "%d album(s) in staging. Put the staging root on the same mount as the "
+            "destination.",
+            staging_root, dest_root, len(wrappers),
         )
         return 0
 
     published = 0
-    for artist in artists:
-        artist_dir = os.path.join(staging_root, artist)
-        if not os.path.isdir(artist_dir):
+    for wrapper in wrappers:
+        wrapper_dir = os.path.join(staging_root, wrapper)
+        if not os.path.isdir(wrapper_dir):
             continue
-        for album in sorted(os.listdir(artist_dir)):
-            album_dir = os.path.join(artist_dir, album)
-            if not os.path.isdir(album_dir):
-                continue
-            # A destination that already exists is the sanitize collision: a
-            # DIFFERENT release whose name reduces to the same directory. In
-            # staging each album has its own folder, so the clash surfaces here as
-            # a whole-folder condition the relocator already parks as `Album (2)`
-            # -- rather than as two releases' files interleaved in one directory,
-            # which nothing downstream can untangle or even notice.
-            if soularr._relocate_album_folder(album_dir, os.path.join(dest_root, artist),
-                                              "processed"):
-                published += 1
-        # Drop the artist shell once its albums have gone; left behind they
-        # accumulate one empty directory per artist for the life of the deploy.
-        try:
-            os.rmdir(artist_dir)
-        except OSError:
-            pass
+        album_dir = _album_root(wrapper_dir)
+        if album_dir is None:
+            logger.warning(
+                "beets: nothing publishable under the staging wrapper %s; leaving it "
+                "for the next sweep.", wrapper_dir,
+            )
+            continue
+        relative = os.path.relpath(album_dir, wrapper_dir)
+        dest_parent = os.path.join(dest_root, os.path.dirname(relative))
+        if soularr._relocate_album_folder(album_dir, dest_parent, "processed"):
+            published += 1
+            _discard_empty_wrapper(wrapper_dir)
     if published:
         logger.info("beets: published %d album(s) from staging into %s", published, dest_root)
     return published
+
+
+def _discard_empty_wrapper(wrapper_dir):
+    """Remove a staging wrapper once its album has gone.
+
+    Only when nothing is left in it: the wrapper is scaffolding, but deleting one
+    that still holds files would destroy audio. Left behind they accumulate one
+    dead directory per album imported, for the life of the deploy.
+    """
+    for _root, _dirs, names in os.walk(wrapper_dir):
+        if names:
+            logger.warning(
+                "beets: files remain under %s after publishing its album; leaving it "
+                "in place rather than deleting them.", wrapper_dir,
+            )
+            return
+    shutil.rmtree(wrapper_dir, ignore_errors=True)
 
 
 def _run_beets_batch(entries, config_dir):

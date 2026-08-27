@@ -14,12 +14,19 @@
 # in config.ini and the container's /processed mount.
 #
 # OVERRIDDEN AT RUN TIME when [Import] beets_staging_dir is set: Soularr passes
-# `beet -c` a one-key overlay pointing `directory` at the staging dir, then renames
-# each finished album into processed_dir itself so it appears atomically. The
-# override lives on the command line rather than here because this file is seeded
-# once and never updated by an image rebuild — a setting that has to be right for
+# `beet -c` an overlay pointing `directory` at the staging dir, then renames each
+# finished album into processed_dir itself so it appears atomically. The override
+# lives on the command line rather than here because this file is seeded once and
+# never updated by an image rebuild — a setting that has to be right for
 # correctness would be missing on every existing deploy. Editing this key still
 # works and still decides where albums go when beets_staging_dir is unset.
+#
+# That overlay also prefixes every `paths` template below with a per-album wrapper
+# directory ($album_id, or $id for singletons), so two releases whose names
+# sanitize to the same folder cannot merge while they are in staging. The wrapper
+# is stripped when the album is published, and the prefix is applied to YOUR
+# templates — so edits to `paths` below still decide what published folders are
+# called.
 directory: /processed
 
 # beets' own library database (tracks what it has imported). Persisted on /data so

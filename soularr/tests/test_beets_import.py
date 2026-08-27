@@ -741,15 +741,17 @@ class TestAtomicPublish:
     album -- can collect half an album, and did: two batches three minutes apart
     each took one track of the same two-track single.
 
-    Pointing beets at a staging root the reader never sees, then renaming the
-    finished directory into place, makes the album appear in one syscall. There is
-    no partially-populated window to observe, rather than a smaller one.
+    Every album is staged under its OWN wrapper directory, named for its beets
+    album id (see TestStagingDirectoryOverride). That is what makes two albums
+    whose names sanitize together separable: without the wrapper they merge inside
+    the staging root exactly as they used to merge in the destination, and no later
+    step can tell whose tracks are whose. With it, the clash surfaces at publish
+    time as "destination exists" -- a whole-folder condition _relocate_album_folder
+    already parks as `Album (2)`.
 
-    It also converts the silent same-directory collision into a loud, resolvable
-    one: in staging each album has its own directory, so two releases whose names
-    sanitize together arrive as "destination exists" -- which is a whole-folder
-    condition _relocate_album_folder already resolves as `Album (2)`, instead of
-    two releases' files interleaved in one directory with nothing to notice it.
+    The wrapper is discarded on the way out: the path BELOW it is beets' own, and
+    is preserved exactly, so an operator's `paths` template still decides what the
+    published folders are called.
     """
 
     def _tree(self, root):
@@ -758,65 +760,108 @@ class TestAtomicPublish:
             for dp, _d, ns in os.walk(root) for n in ns
         )
 
+    def _stage(self, staging, wrapper, relpath, *files):
+        d = staging / wrapper
+        for part in relpath.split("/"):
+            d = d / part
+        d.mkdir(parents=True)
+        for name in files:
+            (d / name).write_text(name)
+        return d
+
     def test_a_finished_album_is_moved_into_the_destination(self, s, tmp_path):
         staging, dest = tmp_path / "staging", tmp_path / "processed"
-        (staging / "Artist" / "Album").mkdir(parents=True)
-        (staging / "Artist" / "Album" / "01 Song.flac").write_text("audio")
+        self._stage(staging, "1", "Artist/Album", "01 Song.flac")
         dest.mkdir()
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 1
         assert self._tree(dest) == ["Artist/Album/01 Song.flac"]
-        # Nothing left behind: an empty artist shell in staging would accumulate
-        # one directory per artist forever.
+        # The wrapper is scaffolding, not content: left behind it accumulates one
+        # dead directory per album imported, forever.
         assert self._tree(staging) == []
-        assert not (staging / "Artist").exists()
+        assert not (staging / "1").exists()
 
     def test_several_albums_in_one_run_all_publish(self, s, tmp_path):
         staging, dest = tmp_path / "staging", tmp_path / "processed"
-        for artist, album in (("A", "One"), ("A", "Two"), ("B", "Three")):
-            (staging / artist / album).mkdir(parents=True)
-            (staging / artist / album / "t.flac").write_text("x")
+        self._stage(staging, "1", "A/One", "t.flac")
+        self._stage(staging, "2", "A/Two", "t.flac")
+        self._stage(staging, "3", "B/Three", "t.flac")
         dest.mkdir()
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 3
         assert self._tree(dest) == ["A/One/t.flac", "A/Two/t.flac", "B/Three/t.flac"]
 
-    def test_an_existing_destination_is_parked_alongside_not_merged(self, s, tmp_path):
-        # THE collision, now visible. The occupant is a different release that
-        # sanitized to the same name; merging the two into one directory is what
-        # produced albums with two releases' tracks in them.
+    def test_two_albums_that_sanitize_alike_are_kept_apart(self, s, tmp_path):
+        # THE within-batch collision, and the reason for the wrapper. Two releases
+        # in ONE beets run whose names reduce to the same folder. Before the
+        # wrapper they merged in staging and published as a single directory
+        # holding both releases' tracks, silently. Now the second is parked
+        # beside the first and both survive intact.
         staging, dest = tmp_path / "staging", tmp_path / "processed"
-        (staging / "Artist" / "Album").mkdir(parents=True)
-        (staging / "Artist" / "Album" / "new.flac").write_text("new")
+        self._stage(staging, "1", "Artist/Album", "ext.flac", "dub.flac")
+        self._stage(staging, "2", "Artist/Album", "radio.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 2
+        assert self._tree(dest) == [
+            "Artist/Album (2)/radio.flac",
+            "Artist/Album/dub.flac",
+            "Artist/Album/ext.flac",
+        ]
+
+    def test_an_existing_destination_is_parked_alongside_not_merged(self, s, tmp_path):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album", "new.flac")
         (dest / "Artist" / "Album").mkdir(parents=True)
         (dest / "Artist" / "Album" / "old.flac").write_text("old")
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 1
         assert self._tree(dest) == ["Artist/Album (2)/new.flac", "Artist/Album/old.flac"]
 
+    def test_the_album_directory_is_moved_whole_not_its_disc_folders(self, s, tmp_path):
+        # A template that puts discs in subdirectories must still publish ONE
+        # album directory. Moving CD1 and CD2 separately would split the release
+        # across two destinations and hand the reader two half-albums.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/CD1", "a.flac")
+        self._stage(staging, "1", "Artist/Album/CD2", "b.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album/CD1/a.flac", "Artist/Album/CD2/b.flac"]
+
+    def test_a_flat_template_publishes_at_its_own_depth(self, s, tmp_path):
+        # The path below the wrapper is beets' own and is preserved verbatim, so a
+        # one-level template is published one level deep, not forced into
+        # Artist/Album.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "7", "Album Only", "t.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Album Only/t.flac"]
+
     def test_it_refuses_to_publish_across_filesystems(self, s, tmp_path, monkeypatch):
         # A cross-device move is not a rename: shutil falls back to copy-then-
         # delete, which re-opens the very window this exists to close. Refusing is
         # correct -- the album stays in staging and nothing ships half-written.
         staging, dest = tmp_path / "staging", tmp_path / "processed"
-        (staging / "Artist" / "Album").mkdir(parents=True)
-        (staging / "Artist" / "Album" / "t.flac").write_text("x")
+        self._stage(staging, "1", "Artist/Album", "t.flac")
         dest.mkdir()
         monkeypatch.setattr(s.beets_import, "_same_filesystem", lambda a, b: False)
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 0
         assert self._tree(dest) == []
-        assert self._tree(staging) == ["Artist/Album/t.flac"]
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
 
     def test_an_album_that_cannot_move_stays_in_staging(self, s, tmp_path, monkeypatch):
         staging, dest = tmp_path / "staging", tmp_path / "processed"
-        (staging / "Artist" / "Album").mkdir(parents=True)
-        (staging / "Artist" / "Album" / "t.flac").write_text("x")
+        self._stage(staging, "1", "Artist/Album", "t.flac")
         dest.mkdir()
         monkeypatch.setattr(s, "_relocate_album_folder", lambda src, d, purpose: None)
 
         assert s.publish_staged_albums(str(staging), str(dest)) == 0
-        assert self._tree(staging) == ["Artist/Album/t.flac"]
+        assert self._tree(staging) == ["1/Artist/Album/t.flac"]
 
     def test_an_empty_or_missing_staging_root_is_a_no_op(self, s, tmp_path):
         dest = tmp_path / "processed"
@@ -831,11 +876,12 @@ class TestPublishRunsAfterEveryImport:
 
     def _beets_that_files_into_staging(self, s, staging, returncode=0):
         """A fake `beet` that behaves like the real one: consumes the input folder
-        and writes the album into `directory:` (here, the staging root)."""
+        and writes the album into `directory:` (here, the staging root), beneath
+        the per-album wrapper the overlay's `paths` put in front of the template."""
         def run(cmd, **kwargs):
             for folder in _cmd_folders(cmd):
                 _empty(folder)
-            album = os.path.join(str(staging), "Artist", "Album")
+            album = os.path.join(str(staging), "1", "Artist", "Album")
             os.makedirs(album, exist_ok=True)
             with open(os.path.join(album, "01 Song.flac"), "w") as fh:
                 fh.write("audio")

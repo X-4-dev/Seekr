@@ -253,3 +253,54 @@ class TestDuplicateActionKeep:
         assert b.dirs() == {"Alex M.O.R.P.H_/Phoenix Flying"}
         assert len(b.files()) == 2
         assert len(b.library_albums()) == 2
+
+
+class TestStagedPublishSeparatesThem:
+    """The fix, end to end, against real beets.
+
+    TestSanitizeCollision above proves that two releases whose names sanitize
+    together merge into ONE directory when beets files them straight into the
+    destination -- silently, exit 0. This is the same input through the staging
+    path: each album is filed under a wrapper directory named for its beets album
+    id, so they cannot meet while in staging, and Soularr's sweep publishes them
+    as two directories.
+
+    The pair of tests is the evidence. Same albums, same beets, same run; the only
+    difference is the wrapper, and the outcome changes from one merged directory
+    to two separate ones.
+    """
+
+    def test_two_colliding_albums_in_one_run_publish_separately(self, s, tmp_path):
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        b = _Beets(tmp_path, extra="")
+        dest = b.directory  # the destination _Beets made; beets is redirected below
+        # What the overlay does in production: stage under a per-album wrapper.
+        (b.beetsdir / "config.yaml").write_text(
+            _CONFIG.format(
+                directory=str(staging).replace("\\", "/"),
+                library=str(tmp_path / "lib.db").replace("\\", "/"),
+                extra="",
+            ).replace(
+                "paths: {default: '$albumartist/$album%aunique{}/$track $title'}",
+                "paths: {default: '$album_id/$albumartist/$album%aunique{}/$track $title'}",
+            ),
+            encoding="utf-8",
+        )
+        # ONE beets run, both albums -- the within-batch case the group-commit
+        # batching makes possible.
+        b.import_(b.stage(ALEX, PHOENIX, "Extended Mix"),
+                  b.stage(ALEX, PHOENIX + " ", "Radio Edit"))
+
+        wrappers = sorted(os.listdir(staging))
+        assert len(wrappers) == 2, f"expected one wrapper per album, got {wrappers}"
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 2
+        published = sorted(
+            os.path.relpath(os.path.join(dp, n), dest).replace(os.sep, "/")
+            for dp, _d, ns in os.walk(dest) for n in ns
+        )
+        assert len(published) == 2, published
+        # Two directories, one release each -- not one directory holding both.
+        assert len({os.path.dirname(p) for p in published}) == 2, published
+        assert os.listdir(staging) == []
