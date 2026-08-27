@@ -255,52 +255,78 @@ class TestDuplicateActionKeep:
         assert len(b.library_albums()) == 2
 
 
-class TestStagedPublishSeparatesThem:
-    """The fix, end to end, against real beets.
+class TestStagedPublish:
+    """The fix, end to end, against real beets and Soularr's own overlay.
 
-    TestSanitizeCollision above proves that two releases whose names sanitize
-    together merge into ONE directory when beets files them straight into the
-    destination -- silently, exit 0. This is the same input through the staging
-    path: each album is filed under a wrapper directory named for its beets album
-    id, so they cannot meet while in staging, and Soularr's sweep publishes them
-    as two directories.
-
-    The pair of tests is the evidence. Same albums, same beets, same run; the only
-    difference is the wrapper, and the outcome changes from one merged directory
-    to two separate ones.
+    Faithful to production: config.yaml keeps `directory:` pointing at the
+    DESTINATION, and the staging root arrives only as the `beet -c` overlay
+    Soularr writes for the import. That distinction is not cosmetic -- beets
+    stores each item's path RELATIVE to `directory:` when the file is under it,
+    so what the library ends up holding depends on which `directory:` was in
+    force when, and a test that pins staging permanently would prove nothing
+    about the deployed arrangement.
     """
 
+    def _import_via_overlay(self, s, b, staging, *folders):
+        """Import exactly as Soularr does: overlay for staging, config for the rest."""
+        s.beets_config_dir = str(b.beetsdir)
+        s.beets_staging_dir = str(staging)
+        overlay = s.beets_import._write_staging_overlay(str(b.beetsdir), str(staging))
+        return subprocess.run(
+            [sys.executable, "-m", "beets", "-c", overlay, "import", "-q", "-A",
+             "-l", str(b.root / "import.log")] + [str(f) for f in folders],
+            env={**os.environ, "BEETSDIR": str(b.beetsdir), "PYTHONUTF8": "1"},
+            capture_output=True, text=True, timeout=180,
+        )
+
+    def _beet_paths(self, b):
+        """What beets itself believes, resolved against config.yaml's directory."""
+        out = subprocess.run(
+            [sys.executable, "-m", "beets", "ls", "-f", "$path"],
+            env={**os.environ, "BEETSDIR": str(b.beetsdir), "PYTHONUTF8": "1"},
+            capture_output=True, text=True,
+        )
+        return sorted(line for line in out.stdout.splitlines() if line.strip())
+
+    def _on_disk(self, root):
+        return sorted(os.path.join(dp, n) for dp, _d, ns in os.walk(root) for n in ns)
+
     def test_two_colliding_albums_in_one_run_publish_separately(self, s, tmp_path):
+        # THE within-batch collision: two releases whose names sanitize together,
+        # in ONE beets run, which group-commit batching makes routine. Without the
+        # per-album wrapper they merge in staging exactly as they used to merge in
+        # the destination (see TestSanitizeCollision above, same input).
         staging = tmp_path / "staging"
         staging.mkdir()
-        b = _Beets(tmp_path, extra="")
-        dest = b.directory  # the destination _Beets made; beets is redirected below
-        # What the overlay does in production: stage under a per-album wrapper.
-        (b.beetsdir / "config.yaml").write_text(
-            _CONFIG.format(
-                directory=str(staging).replace("\\", "/"),
-                library=str(tmp_path / "lib.db").replace("\\", "/"),
-                extra="",
-            ).replace(
-                "paths: {default: '$albumartist/$album%aunique{}/$track $title'}",
-                "paths: {default: '$album_id/$albumartist/$album%aunique{}/$track $title'}",
-            ),
-            encoding="utf-8",
-        )
-        # ONE beets run, both albums -- the within-batch case the group-commit
-        # batching makes possible.
-        b.import_(b.stage(ALEX, PHOENIX, "Extended Mix"),
-                  b.stage(ALEX, PHOENIX + " ", "Radio Edit"))
+        b = _Beets(tmp_path)
+        self._import_via_overlay(s, b, staging,
+                                 b.stage(ALEX, PHOENIX, "Extended Mix"),
+                                 b.stage(ALEX, PHOENIX + " ", "Radio Edit"))
 
-        wrappers = sorted(os.listdir(staging))
-        assert len(wrappers) == 2, f"expected one wrapper per album, got {wrappers}"
+        assert len(os.listdir(staging)) == 2, "expected one wrapper per album"
+        assert s.publish_staged_albums(str(staging), str(b.directory)) == 2
 
-        assert s.publish_staged_albums(str(staging), str(dest)) == 2
-        published = sorted(
-            os.path.relpath(os.path.join(dp, n), dest).replace(os.sep, "/")
-            for dp, _d, ns in os.walk(dest) for n in ns
-        )
-        assert len(published) == 2, published
+        published = self._on_disk(b.directory)
+        assert len(published) == 2
         # Two directories, one release each -- not one directory holding both.
         assert len({os.path.dirname(p) for p in published}) == 2, published
         assert os.listdir(staging) == []
+
+    def test_beets_knows_where_the_albums_actually_are(self, s, tmp_path):
+        # Publishing renames directories behind beets' back. If the library is not
+        # corrected, every `beet` command that touches files is wrong -- and
+        # `beet update` REMOVES items whose files are missing, so ordinary
+        # maintenance would prune the library one published album at a time.
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        b = _Beets(tmp_path)
+        self._import_via_overlay(s, b, staging,
+                                 b.stage(ALEX, PHOENIX, "Extended Mix"),
+                                 b.stage(ALEX, PHOENIX + " ", "Radio Edit"))
+        assert s.publish_staged_albums(str(staging), str(b.directory)) == 2
+
+        # beets' own answer, against the real files. Not "close enough" -- equal.
+        assert self._beet_paths(b) == self._on_disk(b.directory)
+        assert not any(str(staging) in p for p in self._beet_paths(b))
+
+

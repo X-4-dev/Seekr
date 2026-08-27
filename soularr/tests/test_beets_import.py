@@ -921,6 +921,110 @@ class TestPublishRunsAfterEveryImport:
         assert (dest / "Artist" / "Album" / "01 Song.flac").exists()
 
 
+class TestLibraryFollowsThePublish:
+    """Renaming the album is invisible to beets unless we tell it.
+
+    beets stores each item's path RELATIVE to `directory:` when the file sits
+    under it. During a staged import that is the STAGING root, while every later
+    `beet` invocation resolves the same value against `directory:` in config.yaml
+    -- the destination. So an unfixed row does not merely go stale, it resolves to
+    <destination>/<album id>/..., with the staging wrapper baked in, which is
+    nowhere at all. `beet update` REMOVES items whose files are missing.
+    """
+
+    def _library(self, tmp_path, rows, artpath=None):
+        """A minimal beets-shaped library DB: BLOB paths, one album."""
+        import sqlite3
+
+        db = tmp_path / "lib.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, album_id INTEGER, path BLOB)")
+        conn.execute("CREATE TABLE albums (id INTEGER PRIMARY KEY, artpath BLOB)")
+        for i, (album_id, path) in enumerate(rows, 1):
+            conn.execute("INSERT INTO items (id, album_id, path) VALUES (?, ?, ?)",
+                         (i, album_id, path))
+        conn.execute("INSERT INTO albums (id, artpath) VALUES (?, ?)", (1, artpath))
+        conn.commit()
+        conn.close()
+        (tmp_path / "beetsdir").mkdir(exist_ok=True)
+        (tmp_path / "beetsdir" / "config.yaml").write_text(
+            'library: "%s"\n' % str(db).replace("\\", "/"), encoding="utf-8")
+        return db
+
+    def _paths(self, db):
+        import sqlite3
+
+        conn = sqlite3.connect(str(db))
+        try:
+            return [r[0] for r in conn.execute("SELECT path FROM items ORDER BY id")]
+        finally:
+            conn.close()
+
+    def _publish(self, s, tmp_path, wrapper="1"):
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        album = staging / wrapper / "Artist" / "Album"
+        album.mkdir(parents=True)
+        (album / "01 Song.flac").write_text("audio")
+        dest.mkdir(exist_ok=True)
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        return s.publish_staged_albums(str(staging), str(dest))
+
+    def test_a_relative_path_is_rebased_on_the_destination(self, s, tmp_path):
+        # The production shape: stored relative to the staging root, so the
+        # wrapper has to come OUT or it reappears under the destination.
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")])
+        assert self._publish(s, tmp_path) == 1
+        assert self._paths(db) == [b"Artist/Album/01 Song.flac"]
+
+    def test_an_absolute_path_is_rewritten_whole(self, s, tmp_path):
+        old = os.path.join(str(tmp_path), "staging", "1", "Artist", "Album", "01 Song.flac")
+        db = self._library(tmp_path, [(1, os.fsencode(old))])
+        assert self._publish(s, tmp_path) == 1
+        expected = os.fsencode(
+            os.path.join(str(tmp_path), "processed", "Artist", "Album", "01 Song.flac"))
+        assert self._paths(db) == [expected]
+
+    def test_album_art_follows_too(self, s, tmp_path):
+        import sqlite3
+
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")],
+                           artpath=b"1/Artist/Album/cover.jpg")
+        assert self._publish(s, tmp_path) == 1
+        conn = sqlite3.connect(str(db))
+        try:
+            assert conn.execute("SELECT artpath FROM albums WHERE id = 1").fetchone()[0] \
+                == b"Artist/Album/cover.jpg"
+        finally:
+            conn.close()
+
+    def test_another_albums_rows_are_untouched(self, s, tmp_path):
+        db = self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac"),
+                                      (2, b"2/Other/Thing/01 Other.flac")])
+        assert self._publish(s, tmp_path) == 1
+        assert self._paths(db) == [b"Artist/Album/01 Song.flac",
+                                   b"2/Other/Thing/01 Other.flac"]
+
+    def test_a_wrapper_that_is_not_an_album_id_is_reported(self, s, tmp_path, caplog):
+        # Publishing still happens -- the files are what matter -- but a library
+        # left pointing at nothing must not be silent.
+        self._library(tmp_path, [(1, b"1/Artist/Album/01 Song.flac")])
+        with caplog.at_level("WARNING"):
+            assert self._publish(s, tmp_path, wrapper="not-an-id") == 1
+        assert "not an album id" in caplog.text
+
+    def test_a_broken_library_does_not_fail_the_publish(self, s, tmp_path, caplog):
+        # The files have already moved by this point; refusing to finish would
+        # strand a published album halfway.
+        (tmp_path / "beetsdir").mkdir()
+        (tmp_path / "beetsdir" / "config.yaml").write_text(
+            'library: "%s"\n' % str(tmp_path / "absent.db").replace("\\", "/"),
+            encoding="utf-8")
+        with caplog.at_level("WARNING"):
+            assert self._publish(s, tmp_path) == 1
+        assert (tmp_path / "processed" / "Artist" / "Album" / "01 Song.flac").exists()
+        assert "beet update" in caplog.text
+
+
 class TestStagingDirectoryOverride:
     """Soularr owns the staging path at invocation time, not via config.yaml.
 

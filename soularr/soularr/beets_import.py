@@ -601,6 +601,127 @@ def _write_staging_overlay(config_dir, staging_root):
     return path
 
 
+def beets_library_path():
+    """The beets library DB, read from the live config (default /data/musiclibrary.db)."""
+    default = "/data/musiclibrary.db"
+    config_dir = soularr.beets_config_dir or "/data/beets"
+    try:
+        import yaml
+
+        with open(os.path.join(config_dir, "config.yaml"), encoding="utf-8") as fh:
+            live = yaml.safe_load(fh) or {}
+        library = live.get("library")
+        return library if isinstance(library, str) and library else default
+    except Exception:
+        logger.debug("beets: could not read `library` from the live config", exc_info=True)
+        return default
+
+
+def _repath_one(stored, old_dir, new_dir, staging_root, dest_root):
+    """The stored path an item should have after its album moved, or None.
+
+    beets stores a path RELATIVE to `directory:` when the file sits under it, and
+    absolute otherwise -- so during a staged import the stored value is relative to
+    the STAGING root, while every later `beet` invocation resolves it against
+    `directory:` in config.yaml, i.e. the destination. Left alone, the wrapper
+    component ends up baked into the resolved path and every file appears to live
+    at <destination>/<album id>/... , which is nowhere.
+
+    Both forms are handled: a relative path is re-based on the destination root, an
+    absolute one is rewritten whole. Relative paths keep beets' forward slashes.
+    """
+    if not isinstance(stored, bytes) or not stored:
+        return None
+    text = os.fsdecode(stored)
+    absolute = os.path.isabs(text)
+    resolved = text if absolute else os.path.join(staging_root, text.replace("/", os.sep))
+    try:
+        rest = os.path.relpath(resolved, old_dir)
+    except ValueError:  # different drives on Windows
+        return None
+    if rest == os.curdir or rest.startswith(os.pardir + os.sep) or rest == os.pardir:
+        return None  # not under the album we just moved
+    moved = os.path.join(new_dir, rest)
+    if absolute:
+        return os.fsencode(moved)
+    return os.fsencode(os.path.relpath(moved, dest_root).replace(os.sep, "/"))
+
+
+def _repath_beets_library(library_db, album_id, old_dir, new_dir, staging_root, dest_root):
+    """Point beets' library at where an album actually is after we renamed it.
+
+    beets is a database with file paths in it. Publishing by renaming the album's
+    directory is invisible to it, so items.path and albums.artpath keep describing
+    the staging layout. Imports still work -- the duplicate check keys on
+    (albumartist, album), not on paths -- which is exactly what makes this quiet.
+    What breaks is every `beet` command that touches files, and `beet update`
+    REMOVES items whose files are missing, so ordinary maintenance would prune the
+    library one published album at a time.
+
+    Runs with _beets_lock held and no `beet` process alive. Paths are BLOBs, so the
+    rewrite is done on bytes.
+
+    Best-effort by design -- the files have already moved, so failing here must not
+    fail the publish. It is logged loudly, because the result is a library that
+    disagrees with the disk.
+    """
+    import sqlite3
+
+    updated = 0
+    conn = sqlite3.connect(library_db)
+    try:
+        with conn:
+            for item_id, path in conn.execute(
+                "SELECT id, path FROM items WHERE album_id = ?", (album_id,)
+            ).fetchall():
+                fixed = _repath_one(path, old_dir, new_dir, staging_root, dest_root)
+                if fixed is None or fixed == path:
+                    continue
+                conn.execute("UPDATE items SET path = ? WHERE id = ?",
+                             (sqlite3.Binary(fixed), item_id))
+                updated += 1
+            art = conn.execute(
+                "SELECT artpath FROM albums WHERE id = ?", (album_id,)
+            ).fetchone()
+            if art:
+                fixed = _repath_one(art[0], old_dir, new_dir, staging_root, dest_root)
+                if fixed is not None and fixed != art[0]:
+                    conn.execute("UPDATE albums SET artpath = ? WHERE id = ?",
+                                 (sqlite3.Binary(fixed), album_id))
+    finally:
+        conn.close()
+    return updated
+
+
+def _follow_publish_in_library(wrapper, album_dir, published_dir, staging_root, dest_root):
+    """Update beets' library for a just-published album. Never raises."""
+    try:
+        album_id = int(wrapper)
+    except (TypeError, ValueError):
+        logger.warning(
+            "beets: staging wrapper %r is not an album id, so beets' library still "
+            "points at %s for this album. `beet update` would drop it.",
+            wrapper, album_dir,
+        )
+        return
+    library_db = beets_library_path()
+    try:
+        if not _repath_beets_library(library_db, album_id, album_dir, published_dir,
+                                     staging_root, dest_root):
+            logger.warning(
+                "beets: no library rows were re-pointed for album %s; its files are at "
+                "%s but beets may still believe they are at %s.",
+                album_id, published_dir, album_dir,
+            )
+    except Exception:
+        logger.exception(
+            "beets: published album %s to %s but could not update %s. beets' library "
+            "now points at a path that no longer exists -- do NOT run `beet update` "
+            "until this is corrected, it removes items whose files are missing.",
+            album_id, published_dir, library_db,
+        )
+
+
 def _same_filesystem(a, b):
     """True when both paths live on one device, so a move is a rename."""
     try:
@@ -701,7 +822,11 @@ def publish_staged_albums(staging_root, dest_root):
             continue
         relative = os.path.relpath(album_dir, wrapper_dir)
         dest_parent = os.path.join(dest_root, os.path.dirname(relative))
-        if soularr._relocate_album_folder(album_dir, dest_parent, "processed"):
+        final = soularr._relocate_album_folder(album_dir, dest_parent, "processed")
+        if final:
+            # The files have moved; beets still thinks they are in staging. Tell
+            # it before anything else reads the library.
+            _follow_publish_in_library(wrapper, album_dir, final, staging_root, dest_root)
             published += 1
             _discard_empty_wrapper(wrapper_dir)
     if published:
