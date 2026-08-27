@@ -46,6 +46,25 @@ album with no collision is untouched. `MaxAlbumDisambiguation` (default 20) caps
 Ship also verifies **only the files it sent**, not that the destination matches it exactly:
 that directory belongs to beets, which adds and removes files on its own schedule.
 
+**MAX_PATH, and why the staging root should be short.** Platinum Notes 10.5.395.0 is a .NET
+Framework app with no long-path support: it **silently skips** any track whose path reaches
+260 characters, raising nothing against the album. Measured across five months of its own
+error log — 882 of 882 not-found paths were ≥ 260, the shortest exactly 260, over **130
+albums**. All the pipeline ever saw was Collect counting short: *"expected 8 output(s),
+found 4"*, which names none of the cause and which `retry -Album` reproduces exactly.
+
+Stage now checks the **output** path (PN writes `<name>_pn.<ext>`, three characters longer
+than it reads) and quarantines the album up front, naming the track and its length.
+`MaxOutputPathLength` (260) tunes it; 0 disables it, which is what to set if long-path
+support is ever enabled for PN.
+
+The check reports the problem — it cannot shorten anything. **The staging root is the one
+part you control:** `C:\Users\Administrator\Desktop\2process\` spends 40 of the 260 budget
+before a single artist name. Moving `PnInputDir`/`PnOutputDir` to something like `D:\pn\in`
+and `D:\pn\out` recovers about 31 characters, which measured against that same log would
+have rescued **508 of the 882**. The remaining 289 are irreducible — `Artist\Album\Track`
+alone exceeds 257 characters — and need shorter names or long-path support.
+
 **Emptied source directories.** Pull deletes the album it took but not the artist
 directory above it, so a consumed unit would otherwise stay in `/completed` forever as an
 empty shell — and every later Assemble pays a round trip to list it. After each pull the
@@ -308,6 +327,7 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
 | `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
 | `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
+| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. Shorten the name, or stage from a shorter root — see below |
 | `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
 | `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
 | `WARN ... destination collision: ... shipped to 'Artist/Album (2)'` | Two different releases delivered under one `Artist\Album` | Nothing to do here — both shipped, and beets files each from its tags. Fix it upstream in Soularr |

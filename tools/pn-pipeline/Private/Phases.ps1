@@ -359,6 +359,41 @@ function Invoke-PnStagePhase {
             -Message "orphaned output moved to $dest"
     }
 
+    # SAY IT NOW, not after an hour of Platinum Notes on an album that cannot finish.
+    #
+    # PN silently skips any track whose path reaches MAX_PATH -- measured across five
+    # months of its error log, 882 of 882 not-found paths were >= 260 characters and the
+    # shortest was exactly 260, over 130 albums. It raises nothing against the album, so
+    # all the pipeline ever saw was Collect counting fewer outputs than tracks: "expected
+    # 8 output(s), found 4", a true statement naming none of the cause, which a
+    # `retry -Album` then reproduces exactly.
+    #
+    # Quarantining here saves the whole processing run and, far more usefully, tells the
+    # operator which track and how long. Get-PnConfig supplies the default; 0 disables the
+    # check, which is what to set if long-path support is ever enabled for PN.
+    $limit = [int]$Config['MaxOutputPathLength']
+    if ($limit -gt 0) {
+        foreach ($a in @($Manifest.Albums)) {
+            if ($a.Status -ne 'pending') { continue }
+            $inDir = [System.IO.Path]::Combine($Config.PnInputDir, $a.RelPath)
+            if (-not (Test-Path -LiteralPath $inDir)) { continue }
+
+            $names = @(@(Get-ChildItem -LiteralPath $inDir -File -ErrorAction SilentlyContinue) |
+                       ForEach-Object { $_.Name })
+            $long  = @(Get-PnOverlongTrack -OutputRoot $Config.PnOutputDir -RelPath $a.RelPath `
+                                           -FileName $names -Limit $limit)
+            if ($long.Count -eq 0) { continue }
+
+            $worst = @($long | Sort-Object Length -Descending)[0]
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason ("$($long.Count) of $($names.Count) track(s) would be written to a path " +
+                         "Platinum Notes cannot open: '$($worst.Name)' reaches $($worst.Length) " +
+                         "characters against a limit of $limit. PN skips those silently, so the " +
+                         "album would come back short with no reason given. Shorten the name, or " +
+                         "stage from a shorter root.")
+        }
+    }
+
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'staged'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'staged' -Manifest $Manifest)
 }

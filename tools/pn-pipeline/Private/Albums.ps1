@@ -2,6 +2,60 @@ function Get-PnAudioExtension {
     return @('.wav', '.mp3', '.m4a', '.flac', '.aiff', '.aif')
 }
 
+function Get-PnProspectiveOutputLength {
+    <#
+        How long the path of the MASTERED file will be, given the track that produces it.
+
+        The output is the one that matters, not the input: Platinum Notes mirrors the
+        input tree and writes `<name>_pn.<ext>`, three characters longer than it read. An
+        album can therefore stage perfectly and still have outputs PN cannot create.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputRoot,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    $ext  = Get-PnNameExtension -Name $FileName
+    $base = if ($ext) { $FileName.Substring(0, $FileName.Length - $ext.Length) } else { $FileName }
+    return ([System.IO.Path]::Combine($OutputRoot, $RelPath, "${base}_pn$ext")).Length
+}
+
+function Get-PnOverlongTrack {
+    <#
+        The tracks Platinum Notes would silently skip, because their mastered path reaches
+        MAX_PATH.
+
+        MEASURED from PlatinumNotesErrorLog.xml (2026-03-24 to 2026-08-27): 898
+        FileNotFoundException events out of AnalysisStep.AddFilePropertiesToState, over
+        882 distinct paths. 882 of 882 were >= 260 characters and the SHORTEST WAS EXACTLY
+        260. 130 albums affected. PN 10.5.395.0 is a .NET Framework app with no long-path
+        support, so FileInfo.get_Length() throws and the track is dropped -- without PN
+        raising anything against the album.
+
+        All the pipeline ever saw was the consequence: Collect counting fewer outputs than
+        tracks. "expected 8 output(s), found 4" is true, names none of the cause, and a
+        retry reproduces it exactly.
+
+        >= rather than >, because 260 is where it was measured to break, not where it was
+        measured to still work.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$OutputRoot,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$FileName,
+        [int]$Limit = 260
+    )
+    $out = New-Object System.Collections.ArrayList
+    if ($Limit -le 0) { return @() }
+    foreach ($f in $FileName) {
+        $n = Get-PnProspectiveOutputLength -OutputRoot $OutputRoot -RelPath $RelPath -FileName $f
+        if ($n -ge $Limit) { [void]$out.Add([PSCustomObject]@{ Name = $f; Length = $n }) }
+    }
+    return @($out)
+}
+
 function Get-PnAlbumRelease {
     <#
         Which RELEASE is sitting at an `Artist\Album` path right now.

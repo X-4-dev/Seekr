@@ -1,0 +1,8 @@
+# Platinum Notes' own error log, when a copy is dropped here for analysis. It is
+# operational data from the server -- artist/album/track paths and the hostname -- not
+# source, and it does not belong in the repo. The findings taken from one go in the docs
+# and in memory; see the MAX_PATH section of README.md.
+PlatinumNotesErrorLog.xml
+
+# Temporary copies of the live logs/batches/state trees, same reasoning.
+production-logs/
