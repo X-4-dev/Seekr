@@ -187,6 +187,127 @@ def verdict_preflight(config_dir):
     )
 
 
+# Settings the IMAGE is the authority on. The live config is deliberately
+# operator-editable, so a difference is not a fault by itself — these are the
+# ones where a difference breaks something without saying so:
+#   directory       must match [Slskd] processed_dir, or albums are filed where
+#                   nothing downstream looks.
+#   import.move     copy-vs-move changes what is left in the staging folder.
+#   import.write    tag writing is what puts the MusicBrainz IDs Seekr's scan
+#                   matches on into the files. Off, imports still "succeed".
+#   import.quiet    off, beets waits on a prompt nobody is there to answer.
+#   quiet_fallback  decides what happens to a weak match: skip (park it) vs
+#                   asis (file it under whatever the tags happened to say).
+_DRIFT_KEYS = (
+    ("directory",),
+    ("import", "move"),
+    ("import", "write"),
+    ("import", "quiet"),
+    ("import", "quiet_fallback"),
+)
+
+_MISSING = object()
+
+# One comparison per process lifetime, like the verdict preflight.
+_config_drift_preflight_done = False
+
+
+def _plugin_names(value):
+    """beets accepts `plugins:` as a space-separated string or a YAML list."""
+    if isinstance(value, str):
+        return set(value.split())
+    if isinstance(value, (list, tuple)):
+        return {str(v) for v in value}
+    return set()
+
+
+def _dig(cfg, path):
+    """cfg[path[0]][path[1]]... or _MISSING."""
+    node = cfg
+    for part in path:
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def compare_beets_config(image_cfg, live_cfg):
+    """Drift messages between the image's beets config and the live one.
+
+    Reports only what breaks silently: a plugin the image ships that the live
+    config never gained, and a load-bearing setting whose value changed or went
+    missing. Anything the operator ADDED is theirs and stays quiet — a warning
+    that fires on every legitimate edit is a warning nobody reads.
+    """
+    drift = []
+    image_cfg = image_cfg if isinstance(image_cfg, dict) else {}
+    live_cfg = live_cfg if isinstance(live_cfg, dict) else {}
+
+    missing_plugins = _plugin_names(image_cfg.get("plugins")) - _plugin_names(live_cfg.get("plugins"))
+    if missing_plugins:
+        drift.append(
+            "plugins the image loads but this config does not: "
+            + " ".join(sorted(missing_plugins))
+        )
+
+    for path in _DRIFT_KEYS:
+        want = _dig(image_cfg, path)
+        if want is _MISSING:
+            continue  # the image does not set it, so there is nothing to drift from
+        got = _dig(live_cfg, path)
+        name = ".".join(path)
+        if got is _MISSING:
+            drift.append(f"{name} is not set here; the image sets it to {want!r}")
+        elif got != want:
+            drift.append(f"{name} is {got!r} here; the image ships {want!r}")
+    return drift
+
+
+def config_drift_preflight(config_dir):
+    """Warn once if the live beets config has drifted from the image's.
+
+    /data/beets/config.yaml is seeded on first boot and NEVER updated by an image
+    rebuild, so a long-lived deploy keeps running whatever it was seeded with.
+    That has cost two investigations already: a stale `plugins:` list produced 0
+    candidates for every album (read as a 100% park rate, i.e. a matcher bug),
+    and a config predating soularr_verdict recorded no telemetry while looking
+    healthy.
+
+    Advisory only, like verdict_preflight: an absent or unparseable config on
+    either side is "can't tell", logged at debug, and never raises.
+    """
+    global _config_drift_preflight_done
+    if _config_drift_preflight_done:
+        return
+    _config_drift_preflight_done = True
+    live_path = os.path.join(config_dir, "config.yaml")
+    try:
+        import yaml  # a beets dependency; only present when the backend is installed
+
+        with open(_IMAGE_BEETS_CONFIG, encoding="utf-8") as fh:
+            image_cfg = yaml.safe_load(fh)
+        with open(live_path, encoding="utf-8") as fh:
+            live_cfg = yaml.safe_load(fh)
+    except Exception:
+        logger.debug(
+            "beets: could not compare %s with the image config at %s",
+            live_path, _IMAGE_BEETS_CONFIG, exc_info=True,
+        )
+        return
+
+    drift = compare_beets_config(image_cfg, live_cfg)
+    if not drift:
+        return
+    logger.warning(
+        "beets: %s has drifted from the config this image ships. It is seeded "
+        "once and never updated by a rebuild, so these differences persist "
+        "silently:\n    %s\n"
+        "Edit that file (or delete it to be re-seeded) if the difference was "
+        "not deliberate; the image copy is at %s.",
+        live_path, "\n    ".join(drift), _IMAGE_BEETS_CONFIG,
+    )
+
+
 def _audio_files_present(folder):
     """True if any audio file (by extension) remains anywhere under `folder`."""
     for _root, _dirs, names in os.walk(folder):
@@ -543,6 +664,7 @@ def beets_import_album(staging_folder):
     config_dir = soularr.beets_config_dir or "/data/beets"
     soularr._ensure_beets_config(config_dir)
     soularr.verdict_preflight(config_dir)
+    soularr.config_drift_preflight(config_dir)
 
     entry = _PendingImport(staging_folder)
     with _batch_lock:

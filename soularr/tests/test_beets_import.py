@@ -731,6 +731,152 @@ class TestVerdictPreflight:
         assert ["beet", "config", "-d"] in [cmd for cmd, _kwargs in fake.calls]
 
 
+class TestConfigDrift:
+    """/data/beets/config.yaml is seeded ONCE and never updated by an image
+    rebuild, so a long-lived deploy silently runs a config the image stopped
+    shipping years of changes ago. That has already cost two investigations: a
+    stale `plugins:` list meant 0 candidates for every album (a 100% park rate
+    that looked like a matcher bug), and a config predating soularr_verdict
+    recorded no telemetry at all while appearing to work.
+
+    The config is DELIBERATELY operator-editable, so a difference is not by
+    itself a fault. Only drift that breaks something silently is reported:
+    something the image ships that the live config lacks, or a load-bearing
+    setting whose value changed. An operator ADDING a plugin or a key is their
+    business and must stay quiet, or the warning gets ignored."""
+
+    def test_no_drift_when_the_live_config_matches_the_image(self, s):
+        cfg = {"directory": "/processed", "plugins": "scrub musicbrainz",
+               "import": {"move": True, "write": True, "quiet": True,
+                          "quiet_fallback": "skip"}}
+        assert s.compare_beets_config(cfg, dict(cfg)) == []
+
+    def test_reports_a_plugin_the_live_config_never_gained(self, s):
+        image = {"plugins": "scrub musicbrainz duplicates soularr_verdict"}
+        live = {"plugins": "scrub musicbrainz"}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1
+        assert "soularr_verdict" in drift[0] and "duplicates" in drift[0]
+
+    def test_ignores_a_plugin_the_operator_added(self, s):
+        image = {"plugins": "scrub musicbrainz"}
+        live = {"plugins": "scrub musicbrainz lastgenre"}
+        assert s.compare_beets_config(image, live) == []
+
+    def test_reads_a_plugins_list_as_well_as_a_string(self, s):
+        # beets accepts both spellings; drift detection must not depend on which
+        # one the operator's editor left behind.
+        image = {"plugins": ["scrub", "soularr_verdict"]}
+        live = {"plugins": "scrub"}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1 and "soularr_verdict" in drift[0]
+
+    def test_reports_a_changed_load_bearing_import_setting(self, s):
+        image = {"import": {"write": True}}
+        live = {"import": {"write": False}}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1
+        assert "import.write" in drift[0]
+        assert "True" in drift[0] and "False" in drift[0]
+
+    def test_reports_a_load_bearing_setting_the_live_config_lost(self, s):
+        # An absent key does not read as "off" -- it falls back to a beets
+        # default that may differ, which is exactly the silent part.
+        image = {"import": {"quiet_fallback": "skip"}}
+        live = {"import": {}}
+        drift = s.compare_beets_config(image, live)
+        assert len(drift) == 1 and "quiet_fallback" in drift[0]
+
+    def test_reports_a_changed_directory(self, s):
+        # `directory` must match [Slskd] processed_dir; if it does not, beets
+        # files albums somewhere nothing downstream ever looks.
+        drift = s.compare_beets_config({"directory": "/processed"},
+                                       {"directory": "/elsewhere"})
+        assert len(drift) == 1 and "directory" in drift[0]
+
+    def test_ignores_keys_that_are_not_load_bearing(self, s):
+        image = {"library": "/data/musiclibrary.db", "import": {"resume": False}}
+        live = {"library": "/data/other.db", "import": {"resume": True},
+                "discogs": {"user_token": "abc"}}
+        assert s.compare_beets_config(image, live) == []
+
+
+class TestConfigDriftPreflight:
+    def _reset(self, s, monkeypatch):
+        monkeypatch.setattr(s.beets_import, "_config_drift_preflight_done", False)
+
+    def _configs(self, s, tmp_path, monkeypatch, image, live):
+        seed = tmp_path / "image_config.yaml"
+        seed.write_text(image)
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(seed))
+        cfgdir = tmp_path / "beetsdir"
+        cfgdir.mkdir()
+        (cfgdir / "config.yaml").write_text(live)
+        return str(cfgdir)
+
+    def test_warns_naming_the_drifted_setting(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub soularr_verdict\nimport:\n  write: yes\n",
+            live="plugins: scrub\nimport:\n  write: no\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+        assert "soularr_verdict" in caplog.text
+        assert "import.write" in caplog.text
+
+    def test_silent_when_there_is_no_drift(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        same = "plugins: scrub\nimport:\n  write: yes\n"
+        cfgdir = self._configs(s, tmp_path, monkeypatch, image=same, live=same)
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+        assert caplog.text == ""
+
+    def test_runs_at_most_once_per_process(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub soularr_verdict\n", live="plugins: scrub\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)
+            s.config_drift_preflight(cfgdir)
+        assert caplog.text.count("soularr_verdict") == 1
+
+    def test_says_nothing_when_a_config_is_missing(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(tmp_path / "absent.yaml"))
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(str(tmp_path))  # no live config either
+        assert caplog.text == ""
+
+    def test_the_import_path_runs_the_check(self, s, tmp_path, monkeypatch):
+        # A check nothing calls reports nothing. It rides the same entry point as
+        # the verdict preflight: the first import of the process.
+        self._reset(s, monkeypatch)
+        calls = []
+        # Patched on the package, not the module: `from beets_import import *`
+        # binds a copy into soularr, and that is the name the import path calls.
+        monkeypatch.setattr(s, "config_drift_preflight", lambda d: calls.append(d))
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(folder)) == "imported"
+        assert calls == [str(tmp_path / "beetsdir")]
+
+    def test_swallows_an_unparseable_config(self, s, tmp_path, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        cfgdir = self._configs(
+            s, tmp_path, monkeypatch,
+            image="plugins: scrub\n", live="plugins: [unclosed\n  : :\n",
+        )
+        with caplog.at_level("WARNING"):
+            s.config_drift_preflight(cfgdir)  # must not raise
+        assert "Traceback" not in caplog.text
+
+
 class TestVerdictsLogPath:
     def test_sits_beside_the_needs_review_log(self, s, monkeypatch):
         monkeypatch.setattr(s, "beets_config_dir", "/data/beets")
