@@ -813,6 +813,26 @@ class TestProcessCompletedAlbum:
         assert (expected / "song.flac").exists()
         assert deleted == [1]
 
+    def test_a_failed_wanted_delete_says_what_it_costs(self, s, tmp_path, monkeypatch, caplog):
+        # delete_from_wanted reports failure by returning False and never raises,
+        # so a caller that drops the value cannot tell a removed album from one
+        # still sitting in Seekr's wanted list. The album is then searched and
+        # downloaded again every cycle -- the import itself succeeded, so nothing
+        # else ever complains. The warning has to name the album AND the
+        # consequence, or the line is noise in a log nobody greps.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: False)
+        with caplog.at_level("WARNING"):
+            s.process_completed_album(_album_data(files), [])
+        assert "Artist" in caplog.text and "Album" in caplog.text
+        assert "wanted" in caplog.text.lower()
+        assert "again" in caplog.text.lower() or "re-download" in caplog.text.lower()
+
     def test_staging_folder_is_not_reachable_as_a_source_folder(self, s, tmp_path, monkeypatch):
         # src_folder is always download_dir/<one remote basename>. Staging must never
         # sit at that same depth, or a peer folder named "Artist - Album (Year)" --

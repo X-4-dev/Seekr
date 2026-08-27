@@ -27,9 +27,16 @@ def delete_from_wanted(album_id):
     blip should not crash the run. A missed DELETE leaves the album wanted (so
     it can be re-searched, or — after a successful import — even re-downloaded),
     so transient failures (connection/timeout/5xx) are retried a couple of times
-    with a short backoff before giving up. A 4xx is a definitive answer (bad
-    key, unknown album) and is not retried. Returns True on success, False
+    with a short backoff before giving up. A 4xx is a definitive answer and is
+    not retried; 404 specifically is a definitive SUCCESS (no such album, so it
+    is not wanted). Returns True when Seekr no longer wants the album, False
     otherwise.
+
+    CALLERS MUST NOT DISCARD THE RESULT. This never raises, so False is the only
+    signal that the album is still wanted; drop it and a failed DELETE reads
+    exactly like a removal, and the album is downloaded again on every
+    subsequent cycle. tests/test_seekr.py::TestDeleteFromWantedCallSites fails
+    the build on a bare-expression call.
     """
     url = soularr.seekr_host_url.rstrip("/") + f"/albums/{album_id}/wanted"
     attempts = 3
@@ -41,6 +48,23 @@ def delete_from_wanted(album_id):
             return True
         except requests.exceptions.RequestException as ex:
             status = getattr(getattr(ex, "response", None), "status_code", None)
+            if status == 404:
+                # Seekr 404s when the album ROW does not exist (its
+                # unmark_album_wanted raises "Album not found"), and an album
+                # that does not exist cannot be wanted — the caller's
+                # postcondition already holds, so this is a success, not a
+                # failure. It is the normal outcome after a dedupe merge deletes
+                # the victim row: album_aliases maps (artist, title) to an id
+                # rather than old id to survivor, so no DELETE for the old id can
+                # ever succeed. Calling that a failure leaves the caller
+                # re-downloading the album on every cycle, forever.
+                logger.warning(
+                    f"Album {album_id} does not exist in Seekr (404); treating it "
+                    f"as already removed from the wanted list. Many of these at "
+                    f"once means seekr_host_url is wrong, not that the albums went "
+                    f"away."
+                )
+                return True
             if status is not None and status < 500:
                 logger.warning(f"Failed to remove album {album_id} from Seekr wanted list: {ex}")
                 return False

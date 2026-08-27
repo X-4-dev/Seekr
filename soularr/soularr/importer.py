@@ -608,6 +608,36 @@ def process_completed_album(album_data, failed_grab, recovering=False):
             pass
 
 
+def _drop_from_wanted(album_data, disposition):
+    """Remove a finished album from Seekr's wanted list, and say so if it fails.
+
+    Every terminal disposition ends here — imported, parked for review, already
+    in the library — because in all three cases Soularr is done with the album
+    and Seekr should stop asking for it. Unlike the failure-side purge in
+    failures.py this deliberately has NO slskd-availability gate: the reason to
+    stop wanting the album (we have it, or we have parked it) is true regardless
+    of what slskd is doing.
+
+    delete_from_wanted never raises; it reports failure by returning False. The
+    four call sites this replaces discarded that value, so a failed DELETE was
+    indistinguishable from a removal — the album stayed wanted, was searched and
+    downloaded again on the next cycle, and (with the beets backend) was
+    duplicate-skipped on arrival: bandwidth spent to reach the state it was
+    already in, with nothing in the log connecting the two. Returns True when
+    Seekr no longer wants the album.
+    """
+    if soularr.delete_from_wanted(album_data["album_id"]):
+        return True
+    logger.warning(
+        f"Still wanted in Seekr: {album_data['artist']} - {album_data['title']} "
+        f"({disposition}), but removing it from the wanted list FAILED. Seekr will "
+        f"offer it again, so it will be searched and downloaded again next cycle "
+        f"and then discarded as a duplicate. Check Seekr is reachable and that "
+        f"api_key is right; the album itself needs nothing done to it."
+    )
+    return False
+
+
 def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     """Legacy import tail: write basic tags in place, then move the whole folder to
     processed_dir. Records `imported` and drops the album from the wanted list."""
@@ -646,7 +676,7 @@ def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     # clear it here because the album leaves grab_list before the end-of-cycle
     # denylist reconciliation ever sees it.
     soularr.clear_search_denylist_entry(album_data["album_id"])
-    soularr.delete_from_wanted(album_data["album_id"])
+    _drop_from_wanted(album_data, "imported")
 
 
 def _import_with_beets(album_data, import_folder_fullpath, release_type):
@@ -696,7 +726,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         )
         soularr.stats_record_grab(album_data, "duplicate")
         soularr.clear_search_denylist_entry(album_data["album_id"])
-        soularr.delete_from_wanted(album_data["album_id"])
+        _drop_from_wanted(album_data, "already in the beets library")
         return
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
@@ -760,7 +790,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         # The download itself succeeded (only the autotag is pending), so the
         # search-failure tally is stale — same clearing as a full import.
         soularr.clear_search_denylist_entry(album_data["album_id"])
-        soularr.delete_from_wanted(album_data["album_id"])
+        _drop_from_wanted(album_data, "parked for review")
         return
     # outcome == "imported": beets moved+tagged the album into processed_dir. Only
     # non-audio leftovers (nfo/artwork beets didn't claim) may remain in the staging
@@ -776,7 +806,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     )
     soularr.stats_record_grab(album_data, "imported")
     soularr.clear_search_denylist_entry(album_data["album_id"])
-    soularr.delete_from_wanted(album_data["album_id"])
+    _drop_from_wanted(album_data, "imported")
 
 
 def has_pending_imports(loaded):
