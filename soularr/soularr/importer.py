@@ -628,6 +628,7 @@ def _drop_from_wanted(album_data, disposition):
     """
     if soularr.delete_from_wanted(album_data["album_id"]):
         return True
+    soularr.record_failed_wanted_delete(album_data["album_id"])
     logger.warning(
         f"Still wanted in Seekr: {album_data['artist']} - {album_data['title']} "
         f"({disposition}), but removing it from the wanted list FAILED. Seekr will "

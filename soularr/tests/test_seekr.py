@@ -253,3 +253,78 @@ class TestDeleteFromWantedCallSites:
             + ", ".join(bare)
             + " -- a failed DELETE leaves the album wanted and it is downloaded again."
         )
+
+
+class TestPendingWantedDeletes:
+    """A failed DELETE is retried, in memory, at the start of the next cycle.
+
+    In memory rather than persisted on purpose: the failure this closes is a
+    transient Seekr blip in a long-running daemon, and Soularr's persistent state
+    files have a history of surviving into situations they were never meant to
+    (control.json re-triggering a run on restart). A restart loses the pending
+    set, and the cost of that is one re-download -- the same cost as not having
+    the retry at all, so the worst case is no worse than the status quo.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clear(self, s):
+        s.clear_pending_wanted_deletes()
+        yield
+        s.clear_pending_wanted_deletes()
+
+    def test_a_failed_delete_is_retried_and_then_forgotten(self, s, monkeypatch):
+        s.record_failed_wanted_delete(7)
+        tried = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) or True)
+        s.retry_pending_wanted_deletes()
+        assert tried == [7]
+        # It succeeded, so a second cycle must not ask again.
+        s.retry_pending_wanted_deletes()
+        assert tried == [7]
+
+    def test_a_still_failing_delete_is_kept_for_the_next_cycle(self, s, monkeypatch):
+        s.record_failed_wanted_delete(7)
+        tried = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) and False)
+        s.retry_pending_wanted_deletes()
+        s.retry_pending_wanted_deletes()
+        assert tried == [7, 7]
+
+    def test_it_gives_up_rather_than_retrying_forever(self, s, monkeypatch, caplog):
+        # A permanent condition (a wrong API key, an album Seekr will never
+        # accept a DELETE for) must not accumulate a retry that runs every cycle
+        # for the life of the process.
+        s.record_failed_wanted_delete(7)
+        tried = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) and False)
+        with caplog.at_level("WARNING"):
+            for _ in range(10):
+                s.retry_pending_wanted_deletes()
+        assert len(tried) == s.seekr._MAX_WANTED_DELETE_RETRIES
+        assert "giving up" in caplog.text.lower()
+
+    def test_the_pending_set_is_bounded(self, s):
+        # A total Seekr outage fails every album in the run; the set must not
+        # grow without bound behind it.
+        for album_id in range(s.seekr._MAX_PENDING_WANTED_DELETES + 50):
+            s.record_failed_wanted_delete(album_id)
+        assert s.pending_wanted_delete_count() <= s.seekr._MAX_PENDING_WANTED_DELETES
+
+    def test_the_retry_runs_before_the_wanted_list_is_fetched(self, s, monkeypatch):
+        # THE property that makes this worth anything. If the retry ran after the
+        # fetch, the album would already be in this cycle's wanted list and be
+        # re-downloaded anyway -- the retry would only stop the SECOND redundant
+        # download, not the first.
+        order = []
+        s.record_failed_wanted_delete(7)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
+        monkeypatch.setattr(s, "get_records", lambda *a, **k: order.append("fetch") or [])
+        s.collect_wanted_records()
+        assert order == ["delete", "fetch"]
+
+    def test_a_clean_cycle_makes_no_extra_calls(self, s, monkeypatch):
+        order = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
+        monkeypatch.setattr(s, "get_records", lambda *a, **k: order.append("fetch") or [])
+        s.collect_wanted_records()
+        assert order == ["fetch"]

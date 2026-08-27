@@ -833,6 +833,24 @@ class TestProcessCompletedAlbum:
         assert "wanted" in caplog.text.lower()
         assert "again" in caplog.text.lower() or "re-download" in caplog.text.lower()
 
+    def test_a_failed_wanted_delete_is_queued_for_the_next_cycle(self, s, tmp_path, monkeypatch):
+        # Reporting the failure is not enough on its own: the next cycle has to
+        # try again, before it fetches the wanted list, or the album is
+        # downloaded a second time for nothing.
+        s.clear_pending_wanted_deletes()
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: False)
+        try:
+            s.process_completed_album(_album_data(files), [])
+            assert s.pending_wanted_delete_count() == 1
+        finally:
+            s.clear_pending_wanted_deletes()
+
     def test_staging_folder_is_not_reachable_as_a_source_folder(self, s, tmp_path, monkeypatch):
         # src_folder is always download_dir/<one remote basename>. Staging must never
         # sit at that same depth, or a peer folder named "Artist - Album (Year)" --

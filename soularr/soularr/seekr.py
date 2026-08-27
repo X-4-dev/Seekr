@@ -2,12 +2,99 @@
 Seekr wanted-records API: fetching the wanted list and removing albums from it.
 """
 import logging
+import threading
 
 import requests
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Albums whose DELETE failed, retried at the start of the next cycle.
+#
+# IN MEMORY, deliberately. The failure this closes is a transient Seekr blip in a
+# long-running daemon; a restart drops the set and costs one re-download, which
+# is exactly what happens without any retry at all, so the worst case is no worse
+# than the status quo. A persisted queue would buy the restart case and bring a
+# new state file with its own lifecycle -- and Soularr's persistent state has a
+# history of surviving into situations it was never meant to (control.json
+# re-triggering a run on restart).
+#
+# album_id -> retries already spent. Written from import worker threads
+# (monitor.threaded_import) and read from the cycle driver, so it takes a lock.
+_MAX_WANTED_DELETE_RETRIES = 3
+_MAX_PENDING_WANTED_DELETES = 1000
+_pending_wanted_deletes = {}
+_pending_wanted_lock = threading.Lock()
+
+
+def record_failed_wanted_delete(album_id):
+    """Remember an album whose removal from the wanted list failed."""
+    if album_id is None:
+        return
+    with _pending_wanted_lock:
+        if album_id in _pending_wanted_deletes:
+            return
+        if len(_pending_wanted_deletes) >= _MAX_PENDING_WANTED_DELETES:
+            # A total Seekr outage fails every album in the run. Retrying the
+            # first thousand is plenty to establish whether Seekr is back; the
+            # rest self-heal through the duplicate path.
+            return
+        _pending_wanted_deletes[album_id] = 0
+
+
+def pending_wanted_delete_count():
+    with _pending_wanted_lock:
+        return len(_pending_wanted_deletes)
+
+
+def clear_pending_wanted_deletes():
+    with _pending_wanted_lock:
+        _pending_wanted_deletes.clear()
+
+
+def retry_pending_wanted_deletes():
+    """Re-attempt the DELETEs that failed earlier. Returns the number still pending.
+
+    Called from collect_wanted_records BEFORE the wanted list is fetched, which
+    is the whole point: an album removed here is absent from the list this cycle
+    works from, so it is never re-searched. Run it after the fetch and the album
+    is already in hand and gets downloaded again regardless.
+
+    Gives up on an album after _MAX_WANTED_DELETE_RETRIES so a permanent
+    condition (a wrong API key, say) cannot leave a retry running every cycle for
+    the life of the process. Giving up is not data loss: the album stays wanted,
+    is downloaded once more, and the duplicate path removes it then.
+    """
+    with _pending_wanted_lock:
+        pending = list(_pending_wanted_deletes.items())
+    if not pending:
+        return 0
+    logger.info(f"Retrying {len(pending)} failed wanted-list removal(s) from an earlier cycle.")
+    for album_id, attempts in pending:
+        # Not under the lock: this is network I/O, and an import thread must stay
+        # free to record its own failure while it runs.
+        if soularr.delete_from_wanted(album_id):
+            with _pending_wanted_lock:
+                _pending_wanted_deletes.pop(album_id, None)
+            continue
+        with _pending_wanted_lock:
+            if album_id not in _pending_wanted_deletes:
+                continue
+            attempts += 1
+            if attempts >= _MAX_WANTED_DELETE_RETRIES:
+                del _pending_wanted_deletes[album_id]
+                give_up = True
+            else:
+                _pending_wanted_deletes[album_id] = attempts
+                give_up = False
+        if give_up:
+            logger.warning(
+                f"Giving up on removing album {album_id} from Seekr's wanted list "
+                f"after {attempts} attempt(s). It stays wanted, so it will be "
+                f"downloaded again and dropped as a duplicate on arrival."
+            )
+    return pending_wanted_delete_count()
 
 
 def _seekr_headers() -> dict:
