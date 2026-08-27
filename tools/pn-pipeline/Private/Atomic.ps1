@@ -230,13 +230,37 @@ function Read-PnFileWithRetry {
 
     for ($i = 1; $i -le $Attempts; $i++) {
         try { return (Open-PnSharedText -Path $Path) }
-        catch [System.IO.FileNotFoundException]      { $missing++ }
-        catch [System.IO.DirectoryNotFoundException] { $missing++ }
         catch {
-            # There, but unreadable: a sharing violation or a permissions problem. Retry
-            # it, and if the budget runs out let the caller see the real error.
-            $missing = 0
-            if ($i -eq $Attempts) { throw }
+            # CLASSIFIED BY HAND, not with `catch [Type]` clauses, and that is not style.
+            #
+            # OBSERVED 2026-08-27: in some Pester run compositions the
+            # `catch [System.IO.DirectoryNotFoundException]` clause that used to stand here
+            # matched a plain System.IO.IOException -- a SHARING VIOLATION on a file that
+            # was present the whole time. Three of those and this function returned $null,
+            # which is the single answer its contract forbids: Get-PnActiveManifest reads
+            # $null as "no batch is running" and the watcher starts a second one over a
+            # live one. The exception carried the right type (probed: MethodInvocation
+            # <- IOException) and the clause matched anyway.
+            #
+            # The same typed clauses classify correctly outside Pester, so the trigger is
+            # not understood and may well be a harness artefact. It does not need to be
+            # understood to be designed out: unwrapping the exception and testing it
+            # explicitly gives the same answer by a mechanism that cannot be fooled, and
+            # the cost is four lines.
+            $e = $_.Exception
+            while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) {
+                $e = $e.InnerException
+            }
+
+            if ($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException]) {
+                $missing++
+            }
+            else {
+                # There, but unreadable: a sharing violation or a permissions problem.
+                # Retry it, and if the budget runs out let the caller see the real error.
+                $missing = 0
+                if ($i -eq $Attempts) { throw }
+            }
         }
 
         if ($missing -ge $MissingProbes) { return $null }
