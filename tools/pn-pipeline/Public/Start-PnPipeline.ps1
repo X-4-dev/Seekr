@@ -228,9 +228,24 @@ function Start-PnPipeline {
         # form of this code discarded the result with [void] and carried on, which would
         # have put a second watcher on the same Platinum Notes -- the single thing this
         # mutex exists to prevent, reached by the code that was supposed to protect it.
+        # Classified by hand for the same reason Read-PnFileWithRetry is: a
+        # `catch [Type]` clause has been OBSERVED matching an exception of an unrelated
+        # type in this codebase's own test runs (see Private/Atomic.ps1). Everywhere else
+        # that would cost a retry; here it would set $owned on an exception that is not an
+        # abandoned mutex, and put a SECOND watcher on the same Platinum Notes -- the one
+        # thing this mutex exists to prevent, reached through the code protecting it.
         $owned = $false
         try { $owned = $mutex.WaitOne(10000) }
-        catch [System.Threading.AbandonedMutexException] { $owned = $true }
+        catch {
+            $mx = $_.Exception
+            while ($mx -is [System.Management.Automation.MethodInvocationException] -and $mx.InnerException) {
+                $mx = $mx.InnerException
+            }
+            # AbandonedMutexException means the previous owner died holding it: the handle
+            # IS acquired and catching it is how ownership transfers. Anything else is not.
+            if ($mx -is [System.Threading.AbandonedMutexException]) { $owned = $true }
+            else { throw }
+        }
 
         if (-not $owned) {
             Write-PnLog -Config $Config -Level 'WARN' -Event 'watcher' `
