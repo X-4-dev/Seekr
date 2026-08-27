@@ -434,9 +434,25 @@ function Invoke-PnCollectPhase {
     Write-PnLog -Config $Config -Level 'INFO' -Event 'collect' -Batch $Manifest.BatchId `
         -Message 'starting: waiting for Platinum Notes to release every output file'
 
+    # A WARN and carry on was the whole response to this, two lines under a comment saying
+    # a still-open file must never be copied. It is not a warning, it is the fault: the
+    # half-written file copies cleanly and then verifies size-for-size against its own
+    # truncated source, so nothing downstream can tell it was truncated. Name the albums
+    # that are still held and quarantine them.
+    #
+    # Only on TIMEOUT -- the happy path does not pay for this scan at all.
+    $stillOpen = @{}
     if (-not (Wait-PnOutputsReady -OutputRoot $Config.PnOutputDir)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse `
+                                       -Filter '*_pn.*' -ErrorAction SilentlyContinue)) {
+            Write-PnHeartbeat -Config $Config -Activity 'collect'
+            if (-not (Test-PnFileReady -Path $f.FullName)) {
+                $stillOpen[[string]$f.DirectoryName] = [string]$f.Name
+            }
+        }
         Write-PnLog -Config $Config -Level 'WARN' -Event 'collect' -Batch $Manifest.BatchId `
-            -Message 'some outputs were still open after the readiness timeout'
+            -Message ("some outputs were still open after the readiness timeout: " +
+                      "$($stillOpen.Count) album directory(ies) affected")
     }
 
     $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
@@ -459,6 +475,15 @@ function Invoke-PnCollectPhase {
         if ($found.Count -lt $a.TrackCount) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Reason "expected $($a.TrackCount) output(s), found $($found.Count)"
+            continue
+        }
+
+        # Counted, but one of them is still being written. Shipping it would send a
+        # truncated file that verifies perfectly against itself.
+        if ($stillOpen.ContainsKey($outDir)) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason ("Platinum Notes still had '$($stillOpen[$outDir])' open after the readiness " +
+                         "timeout, so this album could not be collected without truncating it")
             continue
         }
 
@@ -546,6 +571,26 @@ function Invoke-PnShipPhase {
         if (-not (Test-Path -LiteralPath $outDir)) {
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Reason 'its mastered output was gone or unreadable when Ship came to send it, and still gone on a second look'
+            continue
+        }
+
+        # COMPLETE, not merely PRESENT -- and those are not the same question.
+        #
+        # Collect counts `*_pn.*` against TrackCount and quarantines an album Platinum
+        # Notes did not fully produce. That is right, and it fires for real: 2026-08-27,
+        # "expected 8 output(s), found 4". But Collect runs ONCE, at its phase boundary,
+        # and Ship runs again on every retry -- and Ship's only per-album question was
+        # whether the directory EXISTS. An album that lost outputs in between (Platinum
+        # Notes still finishing after the readiness wait timed out, a partial re-run, a
+        # file removed) was shipped as though it were whole, and the phase reported
+        # success. Reported by the operator; reproduced in ShipMissingOutput.Tests.ps1.
+        #
+        # Same rule and the same words as Collect, applied at the only moment that can be
+        # trusted: the one where the bytes actually leave.
+        $outputs = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
+        if ($outputs.Count -lt [int]$a.TrackCount) {
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason "expected $([int]$a.TrackCount) output(s), found $($outputs.Count)"
             continue
         }
 
@@ -801,11 +846,34 @@ function Move-PnAlbumToFailed {
     if (Test-Path -LiteralPath $inSrc) {
         Copy-PnDirectoryFile -SourcePath $inSrc -DestinationPath $inDst
     }
+    # The output half is BEST EFFORT, and the asymmetry is deliberate.
+    #
+    # One reason an album gets quarantined is that Platinum Notes still has an output file
+    # OPEN -- and that file cannot be copied, so the copy throws and takes the whole
+    # quarantine with it, leaving the album neither shipped nor saved nor recorded. The
+    # input half above is the one recovery actually needs: `retry -Album` restores from
+    # it, and for an album PN did not finish, a fresh run is what you want anyway.
+    #
+    # Never silent about it, though. A failure here means the mastered audio is still
+    # sitting in PnOutputDir where Housekeep will eventually delete it, and the operator
+    # should hear that rather than discover it.
     $outSrc = [System.IO.Path]::Combine($Config.PnOutputDir, $RelPath)
     if (Test-Path -LiteralPath $outSrc) {
-        Copy-PnDirectoryFile -SourcePath $outSrc -DestinationPath $outDst
-        # Remove the partial outputs so Ship cannot pick them up.
-        Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+        $savedOutputs = $false
+        try {
+            Copy-PnDirectoryFile -SourcePath $outSrc -DestinationPath $outDst
+            $savedOutputs = $true
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'ERROR' -Event 'quarantine' -Batch $Manifest.BatchId `
+                -Album $RelPath -Message ("could not save the mastered output alongside the input " +
+                    "(the input half IS saved, so retry -Album still works): $($_.Exception.Message)")
+        }
+        # Remove the partial outputs so Ship cannot pick them up -- but only the ones that
+        # were actually saved. Deleting what could not be copied would destroy it.
+        if ($savedOutputs) {
+            Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $RelPath -Status 'quarantined'
