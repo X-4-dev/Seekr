@@ -773,17 +773,34 @@ def _rename_works(staging_root, dest_root):
     return True
 
 
+# How deep an album directory can sit below its staging wrapper. beets' path
+# templates are `<artist>/<album>/...` by universal convention (the shipped
+# `default` and `comp` both are), so two levels is the album and anything below it
+# belongs TO the album.
+#
+# The cap is what stops the descent running past the album into a disc folder,
+# for a template like `$albumartist/$album/$disc/$track` whose single-disc albums
+# hold exactly one subdirectory and no files. Without it the disc folder becomes
+# the unit that gets moved -- which files the tracks correctly but makes a
+# colliding release park as `Album/01 (2)`, INSIDE the occupant's album directory.
+# Two releases would then share one `Artist/Album`, which is the exact bug the
+# per-album wrapper exists to prevent, reintroduced by a template shape.
+_MAX_ALBUM_DEPTH = 2
+
+
 def _album_root(wrapper_dir):
     """The one album directory beneath a staging wrapper, or None.
 
     Descends while there is nothing but a single subdirectory, so it stops at the
-    album rather than at an artist folder above it or a disc folder below it. The
-    album is whatever directory first holds files or branches: `Artist/Album` for
-    the default template, `Artist/Album` again when discs sit in `CD1`/`CD2`
-    beneath it, and `Album` for a one-level template.
+    album rather than at an artist folder above it — and never descends more than
+    _MAX_ALBUM_DEPTH levels, so it cannot run past the album into a disc folder
+    below it. The album is the directory that first holds files, branches, or sits
+    at the depth cap: `Album` for a one-level template, `Artist/Album` for the
+    default, and `Artist/Album` again whether the discs beneath it are one folder
+    or several.
     """
     current = wrapper_dir
-    while True:
+    for _depth in range(_MAX_ALBUM_DEPTH):
         try:
             entries = sorted(os.listdir(current))
         except OSError:

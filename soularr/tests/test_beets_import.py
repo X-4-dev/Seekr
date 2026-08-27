@@ -837,6 +837,35 @@ class TestAtomicPublish:
         assert s.publish_staged_albums(str(staging), str(dest)) == 1
         assert self._tree(dest) == ["Artist/Album/CD1/a.flac", "Artist/Album/CD2/b.flac"]
 
+    def test_a_single_disc_under_a_subfolder_moves_the_ALBUM_not_the_disc(self, s, tmp_path):
+        # A template that puts discs below the album ($album/$disc/$track) leaves
+        # the album directory holding exactly one subdirectory and no files. A
+        # descent that only stops at "files or a branch" runs straight past the
+        # album into the disc folder and moves THAT -- which places the files
+        # correctly but makes the unit of atomicity the disc, not the release.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/01", "a.flac", "b.flac")
+        dest.mkdir()
+
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album/01/a.flac", "Artist/Album/01/b.flac"]
+
+    def test_a_single_disc_album_still_collides_as_a_whole_album(self, s, tmp_path):
+        # And this is why it matters. If the disc folder is the unit, a colliding
+        # release is parked as `Album/01 (2)` -- INSIDE the occupant's album
+        # directory. Two different releases would then share one Artist/Album
+        # folder, which is precisely the bug the wrapper exists to prevent, coming
+        # back through a template shape.
+        staging, dest = tmp_path / "staging", tmp_path / "processed"
+        self._stage(staging, "1", "Artist/Album/01", "old.flac")
+        dest.mkdir()
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+
+        self._stage(staging, "2", "Artist/Album/01", "new.flac")
+        assert s.publish_staged_albums(str(staging), str(dest)) == 1
+        assert self._tree(dest) == ["Artist/Album (2)/01/new.flac",
+                                    "Artist/Album/01/old.flac"]
+
     def test_a_flat_template_publishes_at_its_own_depth(self, s, tmp_path):
         # The path below the wrapper is beets' own and is preserved verbatim, so a
         # one-level template is published one level deep, not forced into
