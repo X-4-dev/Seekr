@@ -2,6 +2,29 @@ function Get-PnAudioExtension {
     return @('.wav', '.mp3', '.m4a', '.flac', '.aiff', '.aif')
 }
 
+function Get-PnAlbumRelease {
+    <#
+        Which RELEASE is sitting at an `Artist\Album` path right now.
+
+        That path is not a unique key -- Soularr can file two different releases under one
+        name -- and the retry counters were keyed on it alone. So the counter release A
+        filled up was read as release B's, and B inherited a budget it never spent. The
+        sharp end is Assemble, not the retry: an exhausted PULL counter excludes an album
+        from every future batch, so a counter left behind by a release that is long gone
+        made the pipeline silently ignore a different album for ever.
+
+        Track count and total bytes, because they are what Assemble already measures for
+        every candidate -- no extra listing, no hashing of audio. Two releases that agree
+        on both are the same release for every purpose this counter serves.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][int]$TrackCount,
+        [Parameter(Mandatory)][long]$Bytes
+    )
+    return ('t{0}b{1}' -f $TrackCount, $Bytes)
+}
+
 function Get-PnNameExtension {
     <#
         The extension of a BARE FILENAME, lowercased, or '' if it has none.

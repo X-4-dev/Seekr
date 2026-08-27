@@ -359,7 +359,7 @@ cd C:\Users\Administrator\Desktop\pn-pipeline
 Copy-Item ..\pn-pipeline.old\config.psd1 .
 Get-ChildItem -Recurse | Unblock-File
 Import-Module .\PnPipeline.psd1 -Force
-(Get-Module PnPipeline).Version   # expect 2.20.0
+(Get-Module PnPipeline).Version   # expect 2.21.0
 ```
 
 Three things that bite:
@@ -419,7 +419,7 @@ Import-Module .\PnPipeline.psd1 -Force
 | --- | --- | --- |
 | `module version` | `2.1.0` | Stale folder, or an old session still holding the previous import |
 | `active batch` | `none` | **The serious one — see below** |
-| `attempt counters` | `0` | A stale counter silently excludes that album from every Assemble. Delete the file, or clear it with `retry -Album` |
+| `attempt counters` | `0` | A stale counter silently excludes that album from every Assemble. Delete the file, or clear it with `retry -Album`. Since 2.21.0 each counter records the `Release` (track count + bytes) it belongs to, so a *different* release arriving at the same `Artist\Album` is no longer capped by its predecessor — but the same one still is, which is the point |
 | `PnInputDir` / `PnOutputDir` | `0` items | Step 10's `ProbeArtist` trees or step 11's rehearsal. Leftovers in `PnInputDir` join the first real batch via ADD FOLDER; leftovers in `PnOutputDir` get quarantined as orphaned output |
 | `enabled flag` | `False` until you mean it | Step 11 enabled it and never disabled it |
 | `leftover key` | absent | Harmless with the WinSCP transfer, which ignores them, but step 11 said to remove them |

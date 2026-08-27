@@ -89,7 +89,14 @@ function Save-PnAttemptTable {
     if (-not (Test-Path -LiteralPath $Config.StateDir)) {
         New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
     }
-    $lines = foreach ($k in $Table.Keys) { "    $k = $([int]$Table[$k])" }
+    # Counts are integers; the reserved 'Release' field is a STRING, and writing it with
+    # the [int] cast every value used to get would have stored 0 for every release --
+    # making all of them look identical, which is the exact bug the field exists to fix.
+    $lines = foreach ($k in $Table.Keys) {
+        $v = $Table[$k]
+        if ($v -is [string]) { "    $k = '$($v -replace "'", "''")'" }
+        else                 { "    $k = $([int]$v)" }
+    }
     $body  = "@{`n" + ($lines -join "`n") + "`n}"
 
     # Atomic for the same reason manifest.json is. Get-PnAttemptTable reads this back
@@ -99,15 +106,44 @@ function Save-PnAttemptTable {
     Write-PnFileAtomic -Path (Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind) -Content $body
 }
 
+function Resolve-PnAttemptTable {
+    <#
+        The counter table for this key, AS IT APPLIES TO THIS RELEASE.
+
+        `Artist\Album` is not unique over time, so counts recorded against one release
+        must not be read as another's. A table whose stored Release does not match comes
+        back empty -- the new release starts at zero, and the old counts are simply
+        overwritten the moment it records one of its own.
+
+        With no -Release the table is returned as-is, which is what Ship (keyed on the
+        batch id) and the fault counters (keyed on batch|phase) need: those keys are
+        already unique and have no release to speak of.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
+    )
+    $t = Get-PnAttemptTable -Config $Config -Key $Key -Kind $Kind
+    if ([string]::IsNullOrEmpty($Release)) { return $t }
+
+    # A table written before this field existed has no Release, so it matches nothing and
+    # resets once on upgrade -- which clears exactly the stale counters this fixes.
+    if ([string]$t['Release'] -ne $Release) { return @{ Release = $Release } }
+    return $t
+}
+
 function Get-PnAttempt {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$Phase,
-        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
     )
-    $t = Get-PnAttemptTable -Config $Config -Key $Key -Kind $Kind
+    $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Kind $Kind -Release $Release
     if ($t.ContainsKey($Phase)) { return [int]$t[$Phase] }
     return 0
 }
@@ -118,13 +154,15 @@ function Add-PnAttempt {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$Phase,
-        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
     )
-    $t = Get-PnAttemptTable -Config $Config -Key $Key -Kind $Kind
+    $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Kind $Kind -Release $Release
     $n = 0
     if ($t.ContainsKey($Phase)) { $n = [int]$t[$Phase] }
     $n++
     $t[$Phase] = $n
+    if (-not [string]::IsNullOrEmpty($Release)) { $t['Release'] = $Release }
     Save-PnAttemptTable -Config $Config -Key $Key -Table $t -Kind $Kind
     return $n
 }
@@ -166,7 +204,9 @@ function Test-PnAttemptExceeded {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$Phase,
-        [ValidateSet('attempt','fault')][string]$Kind = 'attempt'
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
     )
-    return ((Get-PnAttempt -Config $Config -Key $Key -Phase $Phase -Kind $Kind) -ge [int]$Config.MaxTransientAttempts)
+    return ((Get-PnAttempt -Config $Config -Key $Key -Phase $Phase -Kind $Kind -Release $Release) `
+            -ge [int]$Config.MaxTransientAttempts)
 }

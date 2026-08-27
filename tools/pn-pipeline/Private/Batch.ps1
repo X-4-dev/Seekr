@@ -93,7 +93,11 @@ function Get-PnBatchSelection {
         # "no" every time. One directory listing answers for all of them.
         if (Test-PnAnyAttemptRecorded -Config $Config) {
             $albums = @($albums | Where-Object {
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+                # Against THIS release. An exhausted counter excludes an album from every
+                # future batch, so keying it on the path alone made a counter left by a
+                # release that is long gone silently hide a different album for ever.
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
 
@@ -201,7 +205,11 @@ function Get-PnBoundedBatchUnit {
         # failed, which is one listing instead of a hash and a stat per album.
         if ($anyAttempts) {
             $albums = @($albums | Where-Object {
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull')
+                # Against THIS release. An exhausted counter excludes an album from every
+                # future batch, so keying it on the path alone made a counter left by a
+                # release that is long gone silently hide a different album for ever.
+                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                        -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
         if ($albums.Count -eq 0) { continue }

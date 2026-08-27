@@ -163,7 +163,11 @@ Describe 'Get-PnBoundedBatchUnit' {
     It 'skips a unit quarantined by record and keeps going, rather than stopping' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
-            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'U1\Album' -Phase 'pull' }
+            # Against the RELEASE the fixture actually holds (200 tracks, 1GB). A counter
+            # with no release fingerprint belongs to no album, so it quarantines nothing --
+            # which is the point: `Artist\Album` is not unique over time.
+            $rel = Get-PnAlbumRelease -TrackCount 200 -Bytes ([long]1GB)
+            1..3 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key 'U1\Album' -Phase 'pull' -Release $rel }
         }
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:spy } {
             param($c, $t); Get-PnBoundedBatchUnit -Config $c -Transfer $t

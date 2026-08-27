@@ -269,10 +269,14 @@ function Invoke-PnPullPhase {
         if (-not $pulled.ContainsKey($a.RelPath)) { continue }   # reconciled above
 
         if (-not $pulled[$a.RelPath]) {
-            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull'
+            # Counted against THIS release, not against the path. Two different releases
+            # arrive under one Artist\Album, and the loser's counter used to cap the
+            # winner. See Get-PnAlbumRelease.
+            $rel = Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)
+            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel
             Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message "pull failed (attempt $n)"
-            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull') {
+            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel) {
                 # Quarantine by record: nothing local to move, and it is still in /completed.
                 Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($a.RelPath)"
                 Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'quarantined'
