@@ -3240,6 +3240,76 @@ _TRACK_MATCH_RELEASE_TYPE_RANK = {
     "Compilation": 5,
 }
 
+# A popularity source's top-N is routinely several spellings of ONE song —
+# measured over 120 artists, 5.7% of all slots are a repeat of a song already
+# in the same list, and one artist's entire top-10 was "The Sound Of E" ten
+# ways (remix, radio edit, mix-cut, two ASOT rips...). Counting each spelling
+# separately spends the top-N budget on one song and reports a single missing
+# song as many. These fold a decorated spelling onto its bare song title:
+# trailing bracketed segments ("(feat. X)", "(Mixed)", "[Tune Of The Week]"),
+# an inline "feat."/"with" credit, and a " - <version>" tail.
+_SONG_VARIANT_BRACKETS = re.compile(r"\s*[\(\[][^\(\)\[\]]*[\)\]]")
+# "with" is deliberately absent: it is an ordinary English word, and treating
+# a bare one as a credit folds "Dancing With Myself" onto the unrelated song
+# "Dancing" and loses one of the two. A genuine "(with Tove Lo)" credit is
+# bracketed, so _SONG_VARIANT_BRACKETS already removes it.
+_SONG_VARIANT_FEAT = re.compile(r"\s*\b(?:feat|ft|featuring)\b\.?\s.*$", re.I)
+_SONG_VARIANT_TAIL = re.compile(r"\s+[-–]\s+.+$")
+
+# How far past the requested song count to read the popularity list, so that
+# collapsing variants still yields N distinct songs. One request either way —
+# only the `limit` query parameter grows.
+_POPULAR_VARIANT_OVERFETCH = 3
+
+
+def _song_key(title: str) -> str:
+    """Normalized key identifying the SONG behind a decorated track title.
+
+    "Imagine - Remastered 2010", "Good Luck (Feat Lisa Kekaula)" and
+    'The Sound Of E (ASOT 892) [Tune Of The Week] - Jorn van Deynhoven Remix'
+    each collapse onto their bare song. Falls back to the plain normalized
+    title when stripping would leave nothing — a title that is entirely
+    parenthetical ("(Nice Dream)") must keep its own identity rather than
+    folding onto every other all-bracketed title.
+
+    This keys GROUPING only. It is never matched against the library: the
+    album match itself stays exact-normalized-equality on the real titles, so
+    this cannot widen what gets marked wanted.
+    """
+    stripped = title
+    previous = None
+    while previous != stripped:
+        previous = stripped
+        stripped = _SONG_VARIANT_BRACKETS.sub("", stripped)
+    stripped = _SONG_VARIANT_FEAT.sub("", stripped).strip()
+    stripped = _SONG_VARIANT_TAIL.sub("", stripped).strip()
+    return normalize_title(stripped) or normalize_title(title)
+
+
+def _group_title_variants(
+    titles: Iterable[str], limit: int,
+) -> list[list[str]]:
+    """Group `titles` into at most `limit` songs, most popular first.
+
+    Each group holds every spelling of one song in the order the source
+    ranked them, and the cap counts SONGS rather than titles — that is the
+    point of the over-fetch: three spellings of the top song no longer crowd
+    out the second and third songs. Blank titles are dropped.
+    """
+    groups: dict[str, list[str]] = {}
+    order: list[str] = []
+    for title in titles:
+        if not title or not title.strip():
+            continue
+        key = _song_key(title)
+        if not key:
+            continue
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(title)
+    return [groups[key] for key in order[:max(0, limit)]]
+
 
 def _fetch_top_track_titles(
     sources: SourceRegistry, db: Database, artist_id: int, limit: int,
@@ -3342,7 +3412,11 @@ def want_popular_for_artist(
     n = top_n if top_n else (
         settings.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
     )
-    titles, src = _fetch_top_track_titles(sources, db, artist_id, n)
+    # Read deeper than n and collapse variants back to n songs: see
+    # _group_title_variants. Still a single request per source.
+    titles, src = _fetch_top_track_titles(
+        sources, db, artist_id, n * _POPULAR_VARIANT_OVERFETCH,
+    )
     if not titles:
         log.info(
             "no popularity data for artist %s — nothing marked wanted",
@@ -3357,8 +3431,15 @@ def want_popular_for_artist(
             "top_tracks_found": 0,
             "popularity_source": None,
         }
-    stats = _want_albums_containing_tracks(sources, db, artist_id, titles)
-    return {**stats, "top_tracks_found": len(titles), "popularity_source": src}
+    groups = _group_title_variants(titles, n)
+    stats = _want_albums_containing_track_groups(
+        sources, db, artist_id, groups,
+    )
+    # Distinct SONGS, not raw titles — the over-fetched spellings are an
+    # implementation detail and must not inflate what the panel reports.
+    return {
+        **stats, "top_tracks_found": len(groups), "popularity_source": src,
+    }
 
 
 def import_spotify_playlist(
@@ -3523,6 +3604,36 @@ def _want_albums_containing_tracks(
 
     Returns {tracks_matched, tracks_owned, tracks_unmatched, albums_marked,
     unmatched: [titles]}.
+
+    Every title is counted separately — the Spotify tracks mode needs one
+    tally entry per playlist entry. The popular scope wants several spellings
+    of one song to count once instead, and calls
+    ``_want_albums_containing_track_groups`` directly.
+    """
+    return _want_albums_containing_track_groups(
+        sources, db, artist_id, [[title] for title in titles],
+    )
+
+
+def _want_albums_containing_track_groups(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    groups: list[list[str]],
+) -> dict:
+    """``_want_albums_containing_tracks`` over groups of spellings.
+
+    Each group is ONE song, and every spelling in it is tried before the song
+    counts as unmatched — so a top-ranked "Hit - Radio Edit" no longer misses
+    while the library's plain "Hit" sits unconsulted two slots below. The best
+    album is chosen across the union of every spelling's candidates, which
+    prefers the studio release over the compilation that happens to carry the
+    radio edit. The tally counts songs; ``unmatched`` reports each missing
+    song under its highest-ranked spelling.
+
+    Matching itself is unchanged — still exact normalized equality on real
+    titles, never on the grouping key — so this cannot mark an album that the
+    per-title matcher would have refused.
     """
     # Track listings may not exist yet for a freshly-added (or long-idle)
     # artist; fetch them first — same recipe as _want_all_unowned. A failure
@@ -3551,11 +3662,22 @@ def _want_albums_containing_tracks(
         "unmatched": [],
     }
     marked: set[int] = set()
-    for title in titles:
-        candidates = index.get(normalize_title(title))
+    for spellings in groups:
+        if not spellings:
+            continue
+        # Union across every spelling of this one song. Deduped by album id:
+        # two spellings both present on the same album must not make its
+        # candidacy look stronger than it is.
+        seen_albums: set[int] = set()
+        candidates = []
+        for spelling in spellings:
+            for album in index.get(normalize_title(spelling)) or ():
+                if album["id"] not in seen_albums:
+                    seen_albums.add(album["id"])
+                    candidates.append(album)
         if not candidates:
             stats["tracks_unmatched"] += 1
-            stats["unmatched"].append(title)
+            stats["unmatched"].append(spellings[0])
             continue
         if any(a["owned"] for a in candidates):
             stats["tracks_owned"] += 1

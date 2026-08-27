@@ -251,26 +251,40 @@ class WantPopularForArtistTest(unittest.TestCase):
         self.assertEqual(self._wanted_ids(), set())
 
     def test_top_n_none_resolves_setting_default(self):
-        # A DB override of SEEKR_POPULAR_TRACKS_DEFAULT drives the limit
-        # requested from the source when top_n isn't given.
+        # A DB override of SEEKR_POPULAR_TRACKS_DEFAULT drives how many SONGS
+        # are considered when top_n isn't given. The request itself reads
+        # further than that (see _POPULAR_VARIANT_OVERFETCH) so that
+        # collapsing variant spellings still yields that many distinct songs.
         self.db.set_setting(
             settings.db_key("SEEKR_POPULAR_TRACKS_DEFAULT"), "3",
         )
         self._add_album("Debut", ["Hit One"])
-        lastfm = _FakeLastfm({"mbid:u1": _tracks("Hit One")})
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(
+            "Hit One", "Two", "Three", "Four", "Five",
+        )})
         sources = SimpleNamespace(lastfm=lastfm, deezer=_FakeDeezer())
         stats = sync.want_popular_for_artist(sources, self.db, self.artist_id)
-        self.assertEqual(lastfm.calls[0]["limit"], 3)
+        self.assertEqual(stats["top_tracks_found"], 3)
+        self.assertEqual(
+            lastfm.calls[0]["limit"], 3 * sync._POPULAR_VARIANT_OVERFETCH,
+        )
         self.assertEqual(stats["albums_marked"], 1)
 
     def test_top_n_none_without_override_uses_builtin_10(self):
         self._add_album("Debut", ["Hit One"])
-        lastfm = _FakeLastfm({"mbid:u1": _tracks("Hit One")})
+        lastfm = _FakeLastfm({"mbid:u1": _tracks(
+            *[f"Song {i}" for i in range(15)]
+        )})
         sources = SimpleNamespace(lastfm=lastfm, deezer=_FakeDeezer())
         # Blank the env var so only the built-in default can apply.
         with patch.dict("os.environ", {"SEEKR_POPULAR_TRACKS_DEFAULT": ""}):
-            sync.want_popular_for_artist(sources, self.db, self.artist_id)
-        self.assertEqual(lastfm.calls[0]["limit"], 10)
+            stats = sync.want_popular_for_artist(
+                sources, self.db, self.artist_id,
+            )
+        self.assertEqual(stats["top_tracks_found"], 10)
+        self.assertEqual(
+            lastfm.calls[0]["limit"], 10 * sync._POPULAR_VARIANT_OVERFETCH,
+        )
 
 
 if __name__ == "__main__":
