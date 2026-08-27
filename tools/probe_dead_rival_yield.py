@@ -30,9 +30,15 @@ now reaches a decision", not as "the decision is correct."**
 
 ## Running it
 
-Single worker, direct. 19 artists is a couple of hundred requests, and Discogs'
-rate limit is per TOKEN rather than per exit IP, so the proxy rotator buys
-nothing here (the hand-off measured 3-5 lanes producing 429s for no gain).
+Single worker, direct. 19 artists is a couple of hundred requests, which one
+lane clears in a few minutes, so this stays single-worker for simplicity.
+
+**Correction 2026-08-27:** this docstring used to justify the single lane by
+claiming Discogs' rate limit is per TOKEN rather than per exit IP. **That is
+wrong** -- the bucket is the source IP alone, and the rotator DOES scale
+Discogs linearly (`tools/probe_discogs_ratelimit_key.py`). If you ever want
+this probe faster, adding lanes is a legitimate route; it was never the reason
+to keep it at one.
 
     ./.venv/Scripts/python.exe tools/probe_dead_rival_yield.py
 

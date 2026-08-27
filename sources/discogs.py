@@ -67,9 +67,21 @@ class DiscogsError(RuntimeError):
     artist is retried rather than recorded as fully synced with a
     truncated discography."""
 
-# Per-IP floor: Discogs throttles 60 req/min PER SOURCE IP (verified
-# empirically by the rate-limit probe — earlier comments here claimed the
-# limit was per-token, which is wrong). One request per second per IP.
+# Per-IP floor: Discogs throttles 60 req/min PER SOURCE IP. One request per
+# second per IP.
+#
+# Measured 2026-08-27 by tools/probe_discogs_ratelimit_key.py, which is the
+# probe this comment used to gesture at without naming (it did not exist, so
+# the claim was unfalsifiable as written even though it was right):
+#   - 6 concurrent lanes sharing ONE token each ran a private 0..11 counter,
+#     72 requests in one window, zero 429s  -> the bucket is not the token;
+#   - on one pinned IP, authenticated and anonymous requests shared a SINGLE
+#     counter, only the advertised cap changed (60 vs 25)  -> the token picks
+#     the ceiling, it does not create a bucket;
+#   - one IP alone 429s at exactly the 61st request  -> 60 is really enforced.
+#
+# Consequence worth stating because it has been proposed twice: a SECOND
+# Discogs API key buys zero throughput. Only more exit IPs do, linearly.
 _DISCOGS_PER_IP_FLOOR = 1.0
 
 # Rate limiter profiles. 'default' = single-IP citizen mode (one lane).

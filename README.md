@@ -210,11 +210,39 @@ Three knobs interact, and only one of them needs explicit attention in most case
 
 | Source | Per-IP floor | Reasoning |
 |---|---|---|
-| Discogs | 1.0s (60/min) | Documented per-IP limit, verified empirically. The tightest of the three. |
+| Discogs | 1.0s (60/min) | Per-IP, **measured** — see [Is the Discogs limit per IP or per key?](#is-the-discogs-limit-per-ip-or-per-key). The tightest of the three. |
 | MusicBrainz | 1.0s (60/min) | Documented "be a good citizen" rate. Their server is more lenient in practice but we stay at docs. |
 | Deezer | 0.1s (600/min) | Documented ~50 req/5sec per IP. |
 
 With `PROXY_IP_COUNT=6` you get 6 lanes per source, each running at its per-IP floor — an aggregate of roughly 360/min for Discogs, 360/min for MB, and 3600/min for Deezer, with each individual IP still capped at its per-IP rate. (Deezer's per-lane floor is the 0.1s per-IP value; its single-lane `default` mode uses a more conservative 0.2s.)
+
+> **Set `PROXY_IP_COUNT` to your pool's real size — measure it, don't guess.**
+> `python diagnostics/diagnose_proxy.py concurrent -n <N>` reports how many
+> *distinct* exit IPs `N` simultaneous connections actually get. Setting the
+> count **above** the real pool is the harmful direction: lanes double up and
+> each shared IP takes 2× its cap, which shows up as 429s that look like a
+> source-side limit rather than a config error. Setting it below just idles IPs.
+
+### Is the Discogs limit per IP or per key?
+
+**Per IP.** The token only selects which ceiling that IP's counter is judged
+against — 60/min authenticated, 25/min anonymous — it does not create a separate
+bucket. So **a second Discogs API key buys no extra throughput**; only more exit
+IPs do, and they do so linearly.
+
+Measured by `tools/probe_discogs_ratelimit_key.py`, which reads
+`X-Discogs-Ratelimit-Used` (the bucket reports its own occupancy on every
+response, so no 429 is needed to see which bucket a request landed in):
+
+| Arm | Setup | Result |
+|---|---|---|
+| baseline | 1 IP, 1 token | `Used` +1 per request — instrument valid |
+| **ip** | 6 concurrent IPs, **same** token, 72 requests | each lane a private `0..11`; **zero 429s** |
+| **token** | 1 pinned IP, authenticated vs anonymous | **one shared counter**; only the advertised cap changed |
+| ceiling | 1 IP, burst | 429 at exactly the 61st request |
+
+The one way the key affects throughput is the tier: if `DISCOGS_TOKEN` is unset,
+every IP silently drops from 60/min to 25/min with no error.
 
 ### Recipes
 
@@ -1804,7 +1832,7 @@ The `RateLimiter` locks only when reading/writing the counter — the actual `ti
 
 Lane count and floors come from `RATE_LIMIT_PROFILE`:
 - `default` — one lane at single-IP citizen rates (safe for all three sources from one machine).
-- `proxy` — N = `PROXY_IP_COUNT` lanes, each a persistent connection throttled at that source's per-IP floor. Behind a connection-bound sticky proxy each lane pins to one exit IP, so per-lane throttling caps each IP directly — no division, and the aggregate ceiling lifts by ~N for N IPs. **All three sources throttle per-IP** (verified empirically by the project's rate-limit probe).
+- `proxy` — N = `PROXY_IP_COUNT` lanes, each a persistent connection throttled at that source's per-IP floor. Behind a connection-bound sticky proxy each lane pins to one exit IP, so per-lane throttling caps each IP directly — no division, and the aggregate ceiling lifts by ~N for N IPs. **All three sources throttle per-IP.** Discogs — the tightest, and the only one where this was ever in doubt — is *measured* (`tools/probe_discogs_ratelimit_key.py`; see [Is the Discogs limit per IP or per key?](#is-the-discogs-limit-per-ip-or-per-key)). MusicBrainz and Deezer rest on their documented per-IP rates and have not been probed.
 
 ### Source priority
 
