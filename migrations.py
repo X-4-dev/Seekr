@@ -1514,6 +1514,40 @@ def _m033_artists_local_source(conn: sqlite3.Connection) -> None:
         raise RuntimeError(f"m033: foreign_key_check failed: {bad!r}")
 
 
+def _m034_album_merges(conn: sqlite3.Connection) -> None:
+    """Where a merged-away album id went, so a caller holding it is not stranded.
+
+    `album_aliases` (m015) keys on `(artist_id, normalized_title)` and exists to
+    stop a future sync RE-CREATING a merged-away row. It cannot answer the other
+    question -- "album 123 is gone, what replaced it?" -- because the old id is
+    not in it. So every endpoint addressed by a victim's id 404s forever, and the
+    404 is indistinguishable from a genuinely unknown album.
+
+    That is not hypothetical: Soularr holds an album id for the whole download,
+    and calls `DELETE /albums/<id>/wanted` when the import finishes. If a dedupe
+    merge lands in that window the DELETE can never succeed, so the SURVIVOR stays
+    wanted and is offered, downloaded and thrown away again.
+
+    `old_album_id` deliberately carries NO foreign key -- the row it names is gone,
+    which is the entire point. `survivor_album_id` cascades: if the survivor is
+    itself deleted there is nothing left to redirect to, and a dangling redirect
+    would be a 404 by a longer route.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_merges (
+            old_album_id      INTEGER PRIMARY KEY,
+            survivor_album_id INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            merged_at         TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_merges_survivor
+            ON album_merges(survivor_album_id);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1550,6 +1584,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
      False),
     ("032_artist_blocks", _m032_artist_blocks, False),
     ("033_artists_local_source", _m033_artists_local_source, True),
+    ("034_album_merges", _m034_album_merges, False),
 ]
 
 
