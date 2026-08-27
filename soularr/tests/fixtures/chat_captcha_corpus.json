@@ -1,0 +1,68 @@
+{
+  "README": "Invented messages modelled on real ones, in the styles download hosts use. challenges: captcha prompts. live_negatives: ordinary automated messages, none of them captchas; some share vocabulary with captchas on purpose. plugin_responses: the ProveIt plugin's own shipped replies, which must never be answered.",
+  "challenges": [
+    "Hi example_user! To download from me, reply to this message with the word: sparrow. Then retry your download.",
+    "ProveIt: To prove you are a human downloading these files, please type \"download\" in this chat to be added to my whitelist.  Remember to share your library or you will be banned (200files/5folders at least).",
+    "ProveIt: To prove you are a human downloading these files, please type \"IAmHuman\" in this chat to be added to my whitelist.  ( https://github.com/CompositeRegister/Anti-Leecher-for-Nicotine-ProveIt )",
+    "ProveIt: To prove you are a human downloading these files, please type \"rockstar\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"download\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"whitecrow\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"paperclip\" in this chat to be added to my whitelist. This is an automated process.",
+    "ProveIt: To prove you are a human downloading these files, please type \"Spain2026WC\" in this chat to be added to my whitelist.  ( https://github.com/CompositeRegister/Anti-Leecher-for-Nicotine-ProveIt ) <Please reshare what you download from me>",
+    "ProveIt: To prove you are a human downloading these files, please type \"waffles\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"overdrive\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"felicity\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"download\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"download\" in this chat to be added to my whitelist.",
+    "ProveIt: To prove you are a human downloading these files, please type \"i am robot\" in this chat to be added to my whitelist.",
+    "To prove you are a human downloading these files, say > open the gate for me < in this chat to be added to my whitelist.",
+    "THIS IS AN AUTOMATED MESSAGE: 🧌 The Gatekeeper asks for proof of consciousness. Please respond to this message with the following case-sensitive phrase: Ab-So-Lutely"
+  ],
+  "live_negatives": [
+    {
+      "peer": "peer01",
+      "direction": "In",
+      "message": "Hello! You don't seem to share many files yet. To fix that, open \"options\" > \"share folder\" > \"select folder\" and pick the folders to share. (automatic message)"
+    },
+    {
+      "peer": "peer02",
+      "direction": "In",
+      "message": "Hi! Glad you found something here. Please keep sharing what you download, and say hello if you like the same music :)"
+    },
+    {
+      "peer": "peer03",
+      "direction": "In",
+      "message": "Please think about sharing more files if you would like to download from me again. Thank you :)"
+    },
+    {
+      "peer": "peer04",
+      "direction": "In",
+      "message": "You are not sharing any files. Please share some albums before downloading from me. Pointing at your download folder is NOT sharing. "
+    },
+    {
+      "peer": "peer05",
+      "direction": "In",
+      "message": "Please share more files before you download from me. Thanks :) This script bans automatically; if that happened by mistake, send me a message and I will remove the ban."
+    },
+    {
+      "peer": "peer06",
+      "direction": "In",
+      "message": "Please think about sharing more files if you would like to download from me again. (it keeps the network going) Thanks :)"
+    },
+    {
+      "peer": "peer07",
+      "direction": "In",
+      "message": "I hope the music you are downloading brightens your day :)"
+    },
+    {
+      "peer": "peer08",
+      "direction": "In",
+      "message": "Please think about sharing more files if you would like to download from me again. Cheers :)"
+    }
+  ],
+  "plugin_responses": [
+    "ProveIt: You are verified. I will now retry your queued downloads automatically. If they do not auto-restart, please retry manually.",
+    "ProveIt: Your share counts do not meet this host's minimum files/folders requirement. You cannot be whitelisted until you share enough.",
+    "Please consider not being a leecher. Thanks"
+  ]
+}

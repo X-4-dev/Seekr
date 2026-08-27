@@ -643,6 +643,34 @@ def save_rejections(file_path, rejections):
         logger.error(f"Error saving rejections: {ex}")
 
 
+def load_chat_captcha_state(file_path):
+    """
+    Load the record of captcha challenges we have already answered, as
+    {"answered": {username: {"word": ..., "at": epoch, "message_id": ...}}}.
+
+    This file is load-bearing, not a convenience. slskd replays unacknowledged
+    private messages from its own database after a restart (they come back with
+    wasReplayed=true), so without this record the responder would re-answer
+    every historical prompt every time slskd restarts.
+    """
+    data = _load_guarded_json(file_path, "chat captcha state")
+    if not isinstance(data, dict):
+        return {"answered": {}}
+    answered = data.get("answered")
+    if not isinstance(answered, dict):
+        return {"answered": {}}
+    return {"answered": answered}
+
+
+def save_chat_captcha_state(file_path, state):
+    if _save_refused(file_path, "chat captcha state"):
+        return
+    try:
+        _atomic_write(file_path, lambda f: json.dump(state, f, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving chat captcha state: {ex}")
+
+
 def cap_folder_cache(cache, max_folders):
     """
     Evicts the oldest folder entries (by cached_at) until the cache holds at

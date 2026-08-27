@@ -418,6 +418,45 @@ wanted_refresh_interval = 1800
 
 ---
 
+### Chat captcha (`[Chat]`)
+
+Some hosts run the [ProveIt](https://github.com/CompositeRegister/Anti-Leecher-for-Nicotine-ProveIt)
+anti-leecher plugin (or a work-alike). When you queue a download they deny the
+upload and send you a private message asking you to type a codeword back into
+the chat; only then are you whitelisted and your downloads retried.
+
+With `enable_chat_captcha = True`, Soularr reads incoming private messages,
+recognises those challenges, replies with the codeword, and clears that peer
+from its own auto-ban state so it will be searched again.
+
+**Off by default** — it sends messages from your Soulseek account. It will only
+ever send a single short alphanumeric token that it extracted from a recognised
+challenge, never free text: a message must contain both a known cue phrase and a
+pattern yielding a safe word before anything is sent. Anything it recognises but
+refuses is logged at WARNING with the full message text, once per message.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `enable_chat_captcha` | `False` | Master switch. |
+| `chat_poll_interval` | `60` | Seconds between conversation polls. |
+| `chat_reply_cooldown_hours` | `24` | Don't repeat the same codeword to the same peer more often than this. A *changed* codeword is always answered. |
+| `chat_clear_bans_on_verify` | `True` | Release the peer from `rejected_users.txt`, the rejection tally and the download blocklist after a successful reply. |
+| `chat_extra_cues` | *(empty)* | Comma-separated extra cue phrases for host wording not yet recognised. |
+
+Replies to any one peer are additionally floored at one per 15 minutes,
+whatever the codeword, so a peer that rotates its word cannot farm messages out
+of your account. That floor is not configurable.
+
+A peer you listed by hand in `ignored_users` is never released this way — that is
+treated as a deliberate, permanent block.
+
+**Answering the captcha does not guarantee the host will upload.** ProveIt can
+also require a minimum share count, and will refuse you after a correct codeword
+if your shares are too small. That is a matter of what your slskd is sharing, not
+something Soularr can solve.
+
+---
+
 ## Import backend (beets)
 
 By default Soularr tags completed albums with a minimal built-in tagger (album,

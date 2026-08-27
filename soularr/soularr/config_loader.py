@@ -143,6 +143,7 @@ def setup_file_paths(args):
     soularr.download_blocklist_path = os.path.join(args.var_dir, "download_blocklist.json")
     soularr.rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
     soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")
+    soularr.chat_captcha_path = os.path.join(args.var_dir, "chat_captcha.json")
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
     soularr.stats_db_path = os.path.join(args.var_dir, "stats.db")
@@ -539,6 +540,34 @@ def load_settings(cfg):
     # stream. 0 disables it (the daemon keeps Phase 3 discrete cycles). Floored at
     # 0. Default 1800 (30 min). Only takes effect in daemon mode with windowing on.
     soularr.wanted_refresh_interval = max(0, cfg.getint("Daemon", "wanted_refresh_interval", fallback=1800))
+
+    # === Chat (captcha auto-responder) ===
+    load_chat_settings(cfg)
+
+
+def load_chat_settings(cfg):
+    """
+    Read the optional [Chat] section - the captcha auto-responder.
+
+    Separate from load_settings so it can be exercised on its own, and so a
+    config with no [Chat] section keeps every default. Off unless explicitly
+    enabled: this feature sends messages from the operator's account.
+    """
+    soularr.enable_chat_captcha = cfg.getboolean(
+        "Chat", "enable_chat_captcha", fallback=False)
+    # Floored at 5s like the other intervals in this loader: the worker's wait is
+    # shutdown_event.wait(timeout=interval), so 0 (or a negative) would turn it
+    # into a tight loop hammering conversations.get_all with no sleep at all.
+    soularr.chat_poll_interval = max(
+        5, cfg.getint("Chat", "chat_poll_interval", fallback=60))
+    soularr.chat_reply_cooldown_hours = cfg.getint(
+        "Chat", "chat_reply_cooldown_hours", fallback=24)
+    soularr.chat_clear_bans_on_verify = cfg.getboolean(
+        "Chat", "chat_clear_bans_on_verify", fallback=True)
+    raw_cues = cfg.get("Chat", "chat_extra_cues", fallback="")
+    soularr.chat_extra_cues = tuple(
+        c.strip() for c in raw_cues.split(",") if c.strip()
+    )
 
 
 def refresh_ignored_users():

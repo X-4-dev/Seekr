@@ -669,3 +669,25 @@ Recovery honours a journaled legacy staging path, so an import interrupted acros
 **What "needs review" now means.** With a short download unable to reach the queue, an album parked there staged complete, and its log line says so: beets disagrees with our tracklist (a different pressing, or no confident release match). That is a metadata call for a human; a short download never was.
 
 - **Docker:** rebuild the soularr image to pick these up.
+
+---
+
+### Feature: Chat captcha auto-responder (2026-08-26)
+
+Some hosts run the [ProveIt](https://github.com/CompositeRegister/Anti-Leecher-for-Nicotine-ProveIt) anti-leecher plugin or a work-alike. When an unverified user queues a download it denies the upload with `denied_message="Verification required"` and sends a private message asking for a codeword to be typed back into the chat; only then is the user whitelisted and their downloads retried.
+
+Soularr never read private messages, so those prompts were discarded and the downloads stayed denied. Worse, the denial is indistinguishable from an ordinary rejecting peer — so `monitor.py`'s tally counted it, and at `max_user_rejections` the peer was written to `rejected_users.txt` and merged into `ignored_users`. The hosts asking us to prove we were human were the hosts we were progressively excluding from search results.
+
+**New `[Chat]` section, off by default.** With `enable_chat_captcha = True` a background thread polls slskd's conversations, recognises a challenge, replies with the codeword, and clears that peer from all three ban stores (`rejected_users.txt`, the rejection tally, the download blocklist) before rebuilding `ignored_users` so the release takes effect without a restart. A username listed by hand in `config.ini`'s `ignored_users` is never released — that is a deliberate operator block.
+
+**Detection requires two independent signals**: a pattern that yields a word, and a corroborating cue phrase. This was measured, not assumed. Against eight real unread messages captured from a live slskd, three match a cue (all say "…would like to download from me again") and are refused only because no pattern yields a word — a cue-only gate would have sent three wrong replies to real people. The cue earns its place refusing a bare `type "download"` fragment with none of the surrounding challenge language.
+
+**The word is guarded before it is sent.** Only a single alphanumeric token of at most 32 characters is ever transmitted, so a hostile host cannot make the account send a phrase or a link. Anything recognised but refused is logged at WARNING with the full message text, which is how new host wording gets collected.
+
+**Three guards prevent a reply loop**: messages are filtered to `direction == "In"` (our own replies come back in the same listing as `"Out"`), our own conversation is skipped entirely (a self-addressed private message round-trips back from the server as an incoming one — verified against a live slskd), and a persisted state file suppresses repeats. That file is load-bearing rather than a convenience: slskd replays unacknowledged messages from its own database after a restart, so without it every historical prompt would be re-answered on each start.
+
+It runs as a thread rather than a per-cycle hook because continuous mode enters one long-lived windowed cycle and blocks there until shutdown — a cycle hook would never run in the configuration actually deployed.
+
+Note that answering the captcha does not guarantee an upload: ProveIt can also require a minimum share count and will still refuse a correct codeword if your shares are too small.
+
+- **Docker:** rebuild the soularr image to pick this up.
