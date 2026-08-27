@@ -198,8 +198,13 @@ def verdict_preflight(config_dir):
 #   import.quiet    off, beets waits on a prompt nobody is there to answer.
 #   quiet_fallback  decides what happens to a weak match: skip (park it) vs
 #                   asis (file it under whatever the tags happened to say).
+#
+# `directory` is deliberately NOT here. It is deploy-specific -- it has to equal
+# processed_dir, which differs per install -- so comparing it with the image warns
+# on every correctly configured deploy (observed: the image ships /processed while
+# the test environment correctly uses /media/completed). It is checked against
+# processed_dir instead, which is the invariant that actually matters.
 _DRIFT_KEYS = (
-    ("directory",),
     ("import", "move"),
     ("import", "write"),
     ("import", "quiet"),
@@ -231,7 +236,7 @@ def _dig(cfg, path):
     return node
 
 
-def compare_beets_config(image_cfg, live_cfg):
+def compare_beets_config(image_cfg, live_cfg, processed_dir=None):
     """Drift messages between the image's beets config and the live one.
 
     Reports only what breaks silently: a plugin the image ships that the live
@@ -242,6 +247,21 @@ def compare_beets_config(image_cfg, live_cfg):
     drift = []
     image_cfg = image_cfg if isinstance(image_cfg, dict) else {}
     live_cfg = live_cfg if isinstance(live_cfg, dict) else {}
+    if processed_dir is None:
+        processed_dir = soularr.processed_dir
+
+    # beets stores an item's path RELATIVE to `directory`, so a `directory` that
+    # disagrees with processed_dir makes every published path resolve somewhere
+    # that does not exist -- and Soularr would be publishing albums beets then
+    # cannot find. Compared against the deploy, never against the image.
+    live_directory = live_cfg.get("directory")
+    if processed_dir and isinstance(live_directory, str) and live_directory:
+        if os.path.normpath(live_directory) != os.path.normpath(processed_dir):
+            drift.append(
+                "directory is %r here but processed_dir is %r; beets resolves every "
+                "stored path against the former, so they must agree"
+                % (live_directory, processed_dir)
+            )
 
     missing_plugins = _plugin_names(image_cfg.get("plugins")) - _plugin_names(live_cfg.get("plugins"))
     if missing_plugins:

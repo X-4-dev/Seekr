@@ -264,6 +264,19 @@ def load_settings(cfg):
                 "Beets import enabled: matches -> %s, unmatched -> %s (config dir %s)",
                 soularr.processed_dir, soularr.needs_review_dir, soularr.beets_config_dir,
             )
+            if soularr.beets_staging_dir:
+                logger.info(
+                    "Atomic publish on: beets files into %s, finished albums are renamed "
+                    "into %s. Both must be under ONE mount or the rename is a copy; the "
+                    "publish probes that and refuses rather than shipping a partial album.",
+                    soularr.beets_staging_dir, soularr.processed_dir,
+                )
+            else:
+                logger.info(
+                    "Atomic publish off ([Import] beets_staging_dir unset): beets writes "
+                    "straight into %s, so anything reading it can see an album that is "
+                    "still being written.", soularr.processed_dir,
+                )
             if soularr.duplicates_dir:
                 logger.info(
                     "Albums already in the beets library -> %s", soularr.duplicates_dir)

@@ -1165,12 +1165,32 @@ class TestConfigDrift:
         drift = s.compare_beets_config(image, live)
         assert len(drift) == 1 and "quiet_fallback" in drift[0]
 
-    def test_reports_a_changed_directory(self, s):
-        # `directory` must match [Slskd] processed_dir; if it does not, beets
-        # files albums somewhere nothing downstream ever looks.
+    def test_a_deploy_specific_directory_is_not_drift(self, s):
+        # OBSERVED in the test environment: the image ships /processed and a
+        # perfectly correct deploy uses /media/completed, so comparing `directory`
+        # against the image warns on every install that is set up properly. A
+        # warning that fires when nothing is wrong is one nobody reads -- which is
+        # exactly how the two incidents this check exists for stayed invisible.
         drift = s.compare_beets_config({"directory": "/processed"},
-                                       {"directory": "/elsewhere"})
-        assert len(drift) == 1 and "directory" in drift[0]
+                                       {"directory": "/media/completed"},
+                                       processed_dir="/media/completed")
+        assert drift == []
+
+    def test_a_directory_that_disagrees_with_processed_dir_is_reported(self, s):
+        # The invariant that DOES matter, and it is not "same as the image":
+        # beets stores item paths relative to `directory`, so if this disagrees
+        # with processed_dir every published path resolves somewhere that does not
+        # exist -- and Soularr would publish albums beets then cannot find.
+        drift = s.compare_beets_config({"directory": "/processed"},
+                                       {"directory": "/elsewhere"},
+                                       processed_dir="/media/completed")
+        assert len(drift) == 1
+        assert "/elsewhere" in drift[0] and "/media/completed" in drift[0]
+
+    def test_the_directory_check_is_skipped_when_processed_dir_is_unknown(self, s):
+        assert s.compare_beets_config({"directory": "/processed"},
+                                      {"directory": "/elsewhere"},
+                                      processed_dir=None) == []
 
     def test_ignores_keys_that_are_not_load_bearing(self, s):
         image = {"library": "/data/musiclibrary.db", "import": {"resume": False}}
