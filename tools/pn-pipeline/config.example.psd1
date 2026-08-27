@@ -15,6 +15,12 @@
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
 
+    # `Artist/Album` is not a unique key -- two different releases can arrive under one
+    # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
+    # so Ship files the second beside the first as 'Album (2)' rather than into it, and
+    # says so loudly. This caps that search; it is a backstop, not a working range.
+    # MaxAlbumDisambiguation = 20
+
     # Authentication. A key is strongly preferred over a password, which would sit in
     # this file in clear text. WinSCP reads PuTTY .ppk natively; OpenSSH private keys
     # work from WinSCP 5.19 onward. Convert with PuTTYgen if yours is older.

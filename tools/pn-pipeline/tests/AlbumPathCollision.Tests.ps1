@@ -285,6 +285,37 @@ Describe 'The Local seam agrees with the WinSCP seam' {
         # The agreement itself.
         (Split-Path -Leaf $localLeaf) | Should -Be ($winLeaf -split '/')[-1]
     }
+
+    It 'both give up at the SAME candidate when every one is taken' {
+        # The cap is part of the shared rule, and the two copies could drift on it
+        # without any of the tests above noticing.
+        $cap = 3
+        $musicDl = Join-Path $script:root 'music'
+        foreach ($leaf in @('Album', 'Album (2)', 'Album (3)')) {
+            New-PnLocalAlbum -Path (Join-Path $musicDl "A\$leaf") -Files @{ 'foreign_pn.mp3' = 7 }
+        }
+
+        $localRes = InModuleScope PnPipeline -Parameters @{ m = $musicDl; l = $script:local; k = $cap } {
+            param($m, $l, $k)
+            $t = New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $m; MaxAlbumDisambiguation = $k }
+            $t.PushAlbum($l, 'A\Album')
+        }
+
+        $item = [PSCustomObject]@{
+            RelPath = 'A\Album'; LocalDir = $script:local; Remote = '/m/A/Album'
+            Ancestors = @('/m/A'); AudioExtensions = @('.mp3'); MaxDisambiguation = $cap
+        }
+        $dirs = @{ '/m/A' = @{} }
+        foreach ($leaf in @('/m/A/Album', '/m/A/Album (2)', '/m/A/Album (3)')) { $dirs[$leaf] = @{ 'foreign_pn.mp3' = 7 } }
+        $srv = New-PnFakeServer -Dirs $dirs
+        $winRes = InModuleScope PnPipeline -Parameters @{ s = $srv; i = $item } {
+            param($s, $i) & (Get-PnPushWork) $s $i
+        }
+
+        $localRes.Success | Should -BeFalse
+        $winRes.Success   | Should -BeFalse
+        $srv.Put          | Should -Be 0
+    }
 }
 
 Describe 'Ship reports a collision instead of absorbing it' {
@@ -344,6 +375,13 @@ Describe 'Ship reports a collision instead of absorbing it' {
         $text = Get-Content $log.FullName -Raw
         $text | Should -Match 'Album \(2\)'
         $text | Should -Match 'WARN'
+
+        # Recorded on the album, not only in the log -- logs get pruned, and then nothing
+        # would say which directory actually holds this release.
+        $batchId  = (Get-ChildItem (Join-Path $script:root 'batches') -Directory)[0].Name
+        $manifest = Get-Content (Join-Path $script:root "batches\$batchId\manifest.json") -Raw | ConvertFrom-Json
+        @($manifest.Albums | Where-Object { $_.RelPath -eq 'Artist\Album' })[0].ShippedTo |
+            Should -Match 'Album \(2\)'
     }
 
     It 'says nothing unusual for an album with no collision' {

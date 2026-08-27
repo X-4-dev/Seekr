@@ -337,11 +337,103 @@ Describe 'The parallel pool carries a reason back from the worker runspace' {
     }
 }
 
-Describe 'An abandoned batch stays abandoned across a restart' {
+Describe 'Ship gives up on an ALBUM, not on the batch' {
+    BeforeEach {
+        $script:root = Join-Path $TestDrive 'giveup'
+        if (Test-Path $script:root) { Remove-Item $script:root -Recurse -Force }
+        # Two attempts, so the second pass exhausts.
+        $script:cfg = New-PnCollisionConfig -Root $script:root -MaxAttempts 2
+    }
+
+    It 'quarantines the stubborn album and lets the batch finish' {
+        # Ship used to return 'terminal' here, which abandoned the whole batch to keep its
+        # outputs for `retry -Batch`. MEASURED 2026-08-27: the NEXT batch's Stage finds the
+        # abandoned batch's outputs in PnOutputDir, correctly refuses to merge them, and
+        # quarantines the lot -- so `retry -Batch` resumed with nothing to ship. The escape
+        # hatch survived only until the next batch ran.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
+                param([object[]]$Items, [scriptblock]$OnItemDone)
+                $out = New-Object System.Collections.ArrayList
+                foreach ($i in @($Items)) {
+                    $ok = ($i.RelPath -ne 'Artist\Bad')
+                    [void]$out.Add([PSCustomObject]@{
+                        RelPath = $i.RelPath; Success = $ok
+                        Reason  = $(if ($ok) { '' } else { 'the far end will not have it' }) })
+                }
+                return @($out)
+            }
+
+            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+
+            Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null   # attempt 1
+            Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest              # attempt 2: gives up
+        }
+
+        # The PHASE succeeds, so the batch retires and Housekeep runs.
+        $r.Success | Should -BeTrue
+        $r.Outcome | Should -Be 'ok'
+
+        $batchId  = (Get-ChildItem (Join-Path $script:root 'batches') -Directory)[0].Name
+        $manifest = Get-Content (Join-Path $script:root "batches\$batchId\manifest.json") -Raw | ConvertFrom-Json
+        @($manifest.Albums | Where-Object { $_.RelPath -eq 'Artist\Good' })[0].Status | Should -Be 'shipped'
+        @($manifest.Albums | Where-Object { $_.RelPath -eq 'Artist\Bad'  })[0].Status | Should -Be 'quarantined'
+        $manifest.Abandoned | Should -BeFalse -Because 'a stubborn album must not strand the batch'
+    }
+
+    It 'saves BOTH halves so retry -Album can bring it back' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
+                param([object[]]$Items, [scriptblock]$OnItemDone)
+                $out = New-Object System.Collections.ArrayList
+                foreach ($i in @($Items)) {
+                    [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false; Reason = 'no' })
+                }
+                return @($out)
+            }
+            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            # Housekeep is what would destroy the staging trees; the saved copies must
+            # already be out of their way.
+            Invoke-PnHousekeepPhase -Config $c -Manifest $a.Manifest | Out-Null
+        }
+
+        $saved = @(Get-ChildItem (Join-Path $script:root 'failed') -Recurse -Directory |
+                   Where-Object { $_.Name -eq 'input' -and $_.FullName -like '*Artist\Bad\input' })
+        $saved.Count | Should -BeGreaterThan 0 -Because 'retry -Album restores from the saved input half'
+        @(Get-ChildItem $saved[0].FullName -File).Count | Should -BeGreaterThan 0
+    }
+}
+
+Describe 'A batch abandoned by a terminal verdict stays abandoned across a restart' {
+    # Ship no longer returns 'terminal' -- it quarantines the album instead -- so nothing
+    # reaches this path today. The machinery stays as the guard it was written to be: if
+    # any phase ever returns 'terminal' again, the 5-minute watchdog must not resurrect
+    # that batch for ever, which is what it did ten times over 699MB on 2026-08-27.
+    #
+    # Driven by mocking the PHASE RESULT rather than by routing through Ship's internals,
+    # which is what these tests are actually about.
     BeforeEach {
         $script:root = Join-Path $TestDrive 'abandon'
         if (Test-Path $script:root) { Remove-Item $script:root -Recurse -Force }
-        # Two attempts, so the second pass exhausts.
         $script:cfg = New-PnCollisionConfig -Root $script:root -MaxAttempts 2
     }
 
@@ -351,32 +443,21 @@ Describe 'An abandoned batch stays abandoned across a restart' {
             Mock Invoke-RestMethod { }
 
             $t = New-PnTransfer -Config $c -Kind 'Local'
-            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
-                param([object[]]$Items, [scriptblock]$OnItemDone)
-                $out = New-Object System.Collections.ArrayList
-                $n = 0; $total = @($Items).Count
-                foreach ($i in @($Items)) {
-                    [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false; Reason = 'destination occupied' })
-                    $n++
-                    if ($OnItemDone) { & $OnItemDone $n $total $i $false }
-                }
-                return @($out)
-            }
-
-            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
             $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
             Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
             Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
             Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
             Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
 
-            # Two cycles: the first is transient, the second exhausts and returns terminal.
-            $c1 = Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c)
-            $c2 = Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c)
+            Mock Invoke-PnShipPhase {
+                New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'simulated terminal verdict'
+            }
+
+            $cyc = Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c)
 
             return [PSCustomObject]@{
-                First   = $c1.Outcome
-                Second  = $c2.Outcome
+                Outcome = $cyc.Outcome
                 BatchId = $a.Manifest.BatchId
                 # THE assertion. Get-PnActiveManifest handing this batch back on the next
                 # tick is what the 5-minute watchdog turned into ten uploads of 699MB.
@@ -384,9 +465,8 @@ Describe 'An abandoned batch stays abandoned across a restart' {
             }
         }
 
-        $out.First  | Should -Be 'transient'
-        $out.Second | Should -Be 'terminal'
-        $out.Active | Should -BeNullOrEmpty
+        $out.Outcome | Should -Be 'terminal'
+        $out.Active  | Should -BeNullOrEmpty
     }
 
     It 'records the abandonment in the manifest so a fresh process can see it' {
@@ -395,23 +475,17 @@ Describe 'An abandoned batch stays abandoned across a restart' {
             Mock Invoke-RestMethod { }
 
             $t = New-PnTransfer -Config $c -Kind 'Local'
-            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
-                param([object[]]$Items, [scriptblock]$OnItemDone)
-                $out = New-Object System.Collections.ArrayList
-                foreach ($i in @($Items)) {
-                    [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false; Reason = 'x' })
-                }
-                return @($out)
-            }
-
-            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
             $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
             Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
             Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
-            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnProcessPhase -Config $c -Manifest $a.Manifest -Worker $w   | Out-Null
             Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
+
+            Mock Invoke-PnShipPhase {
+                New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'simulated terminal verdict'
+            }
+            Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
             return $a.Manifest.BatchId
         }
 
@@ -456,23 +530,19 @@ Describe 'retry can revive a batch whose ship gave up' {
             Mock Invoke-RestMethod { }
 
             $t = New-PnTransfer -Config $c -Kind 'Local'
-            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
-                param([object[]]$Items, [scriptblock]$OnItemDone)
-                $out = New-Object System.Collections.ArrayList
-                foreach ($i in @($Items)) {
-                    [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false; Reason = 'x' })
-                }
-                return @($out)
-            }
-
-            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
             $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
             Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
             Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
             Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
             Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
+
+            # Ship quarantines rather than returning 'terminal' now, so the abandonment
+            # this command undoes is driven from the phase result directly.
+            Mock Invoke-PnShipPhase {
+                New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'simulated terminal verdict'
+            }
+            Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
             return $a.Manifest.BatchId
         }
 
@@ -509,25 +579,17 @@ Describe 'retry can revive a batch whose ship gave up' {
             Mock Invoke-RestMethod { }
 
             $t = New-PnTransfer -Config $c -Kind 'Local'
-            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
-                param([object[]]$Items, [scriptblock]$OnItemDone)
-                $out = New-Object System.Collections.ArrayList
-                foreach ($i in @($Items)) {
-                    [void]$out.Add([PSCustomObject]@{
-                        RelPath = $i.RelPath; Success = $false
-                        Reason  = 'remote has 2 file(s), local has 1' })
-                }
-                return @($out)
-            }
-
-            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
             $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
             Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
             Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
             Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
             Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
-            Invoke-PnBatchCycle   -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
+
+            Mock Invoke-PnShipPhase {
+                New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'simulated terminal verdict'
+            }
+            Invoke-PnBatchCycle -Config $c -Transfer $t -Worker $w -Manifest (Get-PnActiveManifest -Config $c) | Out-Null
         }
 
         $st = Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'status'
@@ -536,6 +598,6 @@ Describe 'retry can revive a batch whose ship gave up' {
         $st.Abandoned | Should -Be 1
         @($st.AbandonedBatches)[0].Phase   | Should -Be 'collected'
         @($st.AbandonedBatches)[0].Pending | Should -Be 2
-        @($st.AbandonedBatches)[0].Reason  | Should -Match 'ship retries exhausted'
+        @($st.AbandonedBatches)[0].Reason  | Should -Match 'simulated terminal verdict'
     }
 }

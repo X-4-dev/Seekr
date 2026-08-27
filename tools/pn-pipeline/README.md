@@ -204,10 +204,24 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
-`retry -Album` and `retry -Batch` are not interchangeable, because the attempt counters
-live in two namespaces: **Pull counts against the album**, **Ship counts against the
-batch**. An album `retry` cannot clear a Ship that gave up, which before 2.17.0 meant a
-ship-exhausted batch had no operator command at all.
+**`retry -Album` is the one you want.** When Ship gives up on an album it *quarantines that
+album* — both halves saved under `failed\<batch>\<album>\` — and lets the rest of the batch
+finish normally. `retry -Album` restores it for a later batch.
+
+`retry -Batch` exists for a batch marked **abandoned**, which today nothing produces: Ship
+was the only phase that returned a terminal verdict and it now quarantines instead. The
+machinery stays as a guard — if any phase ever returns one again, the 5-minute watchdog
+must not resurrect that batch for ever, which is exactly what it did ten times over 699MB
+on 2026-08-27.
+
+Know its limit before relying on it: an abandoned batch keeps its mastered outputs in
+`PnOutputDir`, and the **next** batch's Stage correctly refuses to merge them into its own
+and quarantines them to `failed\orphaned-output-*`. So `retry -Batch` only restores
+something useful if it is used before the next batch runs. That is why Ship no longer takes
+this route — measured 2026-08-27, the outputs were gone one Stage later.
+
+The two are not interchangeable in any case, because the attempt counters live in separate
+namespaces: **Pull counts against the album**, **Ship counts against the batch**.
 
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
 is no SSH and no polling.
@@ -292,6 +306,7 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
-| `status` shows an **abandoned** batch           | Ship exhausted its retries on some album        | Read the reason it prints, fix it at the destination, then `retry -Batch <id>` |
+| `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
+| `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
 | `WARN ... destination collision: ... shipped to 'Artist/Album (2)'` | Two different releases delivered under one `Artist\Album` | Nothing to do here — both shipped, and beets files each from its tags. Fix it upstream in Soularr |
 | Nothing happens at all                          | Pipeline is disabled                            | `.\pn-pipeline.ps1 enable`                                          |

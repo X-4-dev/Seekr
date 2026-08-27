@@ -645,6 +645,12 @@ function Invoke-PnShipPhase {
         if ($landed) { $gotLeaf = @($landed -split '[\\/]' | Where-Object { $_ -ne '' })[-1] }
 
         if ($gotLeaf -and ($gotLeaf -ne $wantLeaf)) {
+            # On the ALBUM RECORD, not only in the log. A log line is the only trace of
+            # where a disambiguated album went, and logs are pruned; the manifest is the
+            # thing an operator still has when they come to ask which directory holds it.
+            Add-PnManifestProperty -Manifest $a -Name 'ShippedTo' -Value $landed
+            Save-PnManifest -Config $Config -Manifest $Manifest
+
             Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
                 -Album $a.RelPath -Message ("destination collision: '$($a.RelPath)' was already held by a " +
                     "different release, so this one shipped to '$landed' instead. Two releases share one " +
@@ -694,14 +700,43 @@ function Invoke-PnShipPhase {
         }
 
         $names = (@($failedAlbums | ForEach-Object { $_.RelPath }) -join ', ')
-        if (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship') {
-            $first = [string]$shipWhy[@($failedAlbums)[0].RelPath]
-            Add-PnPendingAlert -Config $Config `
-                -Message "Ship gave up for batch $($Manifest.BatchId) after $n attempt(s): $names -- $first"
-            return (New-PnPhaseResult -Success $false -Outcome 'terminal' `
-                -Message "ship retries exhausted for $names")
+        if (-not (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship')) {
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $names")
         }
-        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $names")
+
+        # QUARANTINE THE ALBUMS. Do NOT abandon the batch.
+        #
+        # Returning 'terminal' here was wrong, and the reason is a mechanism interaction
+        # rather than anything visible in this function. Abandoning a batch deliberately
+        # skips Housekeep so the mastered outputs survive for `retry -Batch` -- but the
+        # NEXT batch's Stage finds a non-empty PnOutputDir, correctly refuses to merge a
+        # previous batch into its own, and quarantines the lot to failed/orphaned-output-*.
+        # Measured 2026-08-27: outputs present 1, then 0 after the next Stage, so
+        # `retry -Batch` resumed at 'collected' with nothing to ship and quarantined every
+        # album. The escape hatch worked only until the next batch ran -- minutes, at 26
+        # batches a day.
+        #
+        # Quarantining instead keeps the batch on its normal path: the albums that shipped
+        # stay shipped, the stubborn ones go to failed/<batch>/<album>/ with BOTH halves
+        # saved by Move-PnAlbumToFailed, the batch retires, and Housekeep leaves the trees
+        # clean for the next one. Recovery is `retry -Album`, which already works and is
+        # already tested. The cost is one re-run through Platinum Notes, which is what a
+        # Collect quarantine has always cost.
+        #
+        # Ship was the ONLY producer of 'terminal'. The abandonment machinery stays as the
+        # guard it was written to be -- if any phase ever returns 'terminal' again, the
+        # watchdog must not resurrect that batch every five minutes -- but nothing reaches
+        # it today. See tests/ShipCollision.Tests.ps1.
+        foreach ($a in @($failedAlbums)) {
+            $why = [string]$shipWhy[$a.RelPath]
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = 'no reason reported by the transfer' }
+            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                -Reason "ship failed $n time(s) and gave up: $why"
+        }
+        Add-PnPendingAlert -Config $Config `
+            -Message ("Ship gave up on $($failedAlbums.Count) album(s) in batch $($Manifest.BatchId) " +
+                      "and quarantined them: $names. Recover with: pn-pipeline.ps1 retry -Album '<path>'")
+        Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
     }
 
     Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
