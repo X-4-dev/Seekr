@@ -34,6 +34,18 @@ MusicDownloadPath     = '/music_download'     # shipped to
 CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
 ```
 
+**Two releases under one `Artist/Album`.** That name is not a unique key — Soularr can
+file two different releases under it (measured 2026-08-27: 2 of 765 albums in a day). The
+destination is a beets **inbox**, and beets treats one directory as one album candidate, so
+letting them share a directory would hand beets a single album with mixed tracks. Ship
+instead gives the second one `Artist/Album (2)`, logs a `WARN` naming both paths and raises
+an alert, because needing to do that is evidence of an upstream fault. The choice is
+idempotent — a retry re-selects the same directory rather than inventing `(3)` — and an
+album with no collision is untouched. `MaxAlbumDisambiguation` (default 20) caps the search.
+
+Ship also verifies **only the files it sent**, not that the destination matches it exactly:
+that directory belongs to beets, which adds and removes files on its own schedule.
+
 **Emptied source directories.** Pull deletes the album it took but not the artist
 directory above it, so a consumed unit would otherwise stay in `/completed` forever as an
 empty shell — and every later Assemble pays a round trip to list it. After each pull the
@@ -281,5 +293,5 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
 | `status` shows an **abandoned** batch           | Ship exhausted its retries on some album        | Read the reason it prints, fix it at the destination, then `retry -Batch <id>` |
-| Ship fails forever: "the destination already holds N file(s) this album did not send" | Two different releases delivered under one `Artist\Album`, so the destination still holds the earlier one | Clear the stale files at the destination, then `retry -Batch <id>` |
+| `WARN ... destination collision: ... shipped to 'Artist/Album (2)'` | Two different releases delivered under one `Artist\Album` | Nothing to do here — both shipped, and beets files each from its tags. Fix it upstream in Soularr |
 | Nothing happens at all                          | Pipeline is disabled                            | `.\pn-pipeline.ps1 enable`                                          |

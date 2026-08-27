@@ -24,6 +24,11 @@ function Get-PnConfig {
         SshProtocol          = 'Sftp'
         SshTimeoutSeconds    = 30
         PollIntervalSeconds  = 300
+        # How many `Album`, `Album (2)`, `Album (3)`... destinations Ship will consider
+        # before giving up. Only ever consulted when the preferred one is already held by
+        # a DIFFERENT release, which upstream should not produce at all -- 2 of 765 albums
+        # on the day this was written. 20 is a backstop, not a working range.
+        MaxAlbumDisambiguation = 20
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
         MaxTransientAttempts = 5

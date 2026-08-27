@@ -557,8 +557,9 @@ function Invoke-PnShipPhase {
             RelPath = $a.RelPath; LocalDir = $outDir; Bytes = $size })
     }
 
-    $shipped = @{}
-    $shipWhy = @{}
+    $shipped   = @{}
+    $shipWhy   = @{}
+    $shipWhere = @{}
     if ($wanted.Count -gt 0) {
         $shipBytes = @{}
         foreach ($w in @($wanted)) { $shipBytes[[string]$w.RelPath] = [long]$w.Bytes }
@@ -593,6 +594,9 @@ function Invoke-PnShipPhase {
             $why = ''
             if ($r.PSObject.Properties['Reason']) { $why = [string]$r.Reason }
             $shipWhy[$r.RelPath] = $why
+            $where = ''
+            if ($r.PSObject.Properties['RemotePath']) { $where = [string]$r.RemotePath }
+            $shipWhere[$r.RelPath] = $where
         }
 
         $bytes = [long]((@($wanted) | ForEach-Object {
@@ -625,6 +629,29 @@ function Invoke-PnShipPhase {
 
         $shippedThisPass++
         Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'shipped'
+
+        # A DISAMBIGUATED DESTINATION IS NEVER SILENT. Ship files this album beside the
+        # other release rather than into it, because /music_download is a beets inbox and
+        # one directory there means one album -- but the fact that it had to is evidence
+        # of a real upstream fault: Soularr filed two different releases under one
+        # Artist\Album. Absorbing that quietly would hide the bug that is being fixed
+        # separately, and leave an oddly-named directory nobody could account for.
+        # Compare LEAF NAMES, not whole paths: Ship does not know whether the transfer
+        # seam speaks '/music_download/A/Album' or 'D:\music\A\Album', and the leaf is the
+        # only part the disambiguator touches.
+        $landed   = [string]$shipWhere[$a.RelPath]
+        $wantLeaf = @($a.RelPath -split '[\\/]' | Where-Object { $_ -ne '' })[-1]
+        $gotLeaf  = ''
+        if ($landed) { $gotLeaf = @($landed -split '[\\/]' | Where-Object { $_ -ne '' })[-1] }
+
+        if ($gotLeaf -and ($gotLeaf -ne $wantLeaf)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message ("destination collision: '$($a.RelPath)' was already held by a " +
+                    "different release, so this one shipped to '$landed' instead. Two releases share one " +
+                    "Artist\Album upstream.")
+            Add-PnPendingAlert -Config $Config `
+                -Message "Album path collision: $($a.RelPath) shipped to '$landed' - two releases share one name upstream"
+        }
 
         # -ErrorAction, and it is load-bearing. This was the ONE Get-ChildItem in this file
         # without it, and on 2026-08-26 it killed the watcher outright at album 229 of 530:
