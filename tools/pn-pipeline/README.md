@@ -60,10 +60,13 @@ support is ever enabled for PN.
 
 The check reports the problem — it cannot shorten anything. **The staging root is the one
 part you control:** `C:\Users\Administrator\Desktop\2process\` spends 40 of the 260 budget
-before a single artist name. Moving `PnInputDir`/`PnOutputDir` to something like `D:\pn\in`
-and `D:\pn\out` recovers about 31 characters, which measured against that same log would
-have rescued **508 of the 882**. The remaining 289 are irreducible — `Artist\Album\Track`
-alone exceeds 257 characters — and need shorter names or long-path support.
+before a single artist name; `C:\pn\in` spends 9. Moving `PnInputDir`/`PnOutputDir` there
+recovers about 31 characters, which measured against that same log would have rescued
+**508 of the 882**. The remaining 289 are irreducible — `Artist\Album\Track` alone exceeds
+257 characters — and need shorter names or long-path support in Platinum Notes itself.
+
+Those two settings also decide **which volumes the disk-headroom check measures**, so a
+full batch needs room on whichever drive you put them on. See step 5 of `DEPLOY.md`.
 
 **Emptied source directories.** Pull deletes the album it took but not the artist
 directory above it, so a consumed unit would otherwise stay in `/completed` forever as an

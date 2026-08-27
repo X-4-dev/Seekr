@@ -205,7 +205,7 @@ What remains unproven is only the Platinum Notes half:
 
 | Unproven | Why it matters | Closed by |
 | --- | --- | --- |
-| **ADD FOLDER on a non-C: path** | `BFFM_SETSELECTION` is verified for a deep temp path, but only on C:. `D:\2process` is expected to work, not known to. | Step 10 |
+| **ADD FOLDER on a non-C: path** | `BFFM_SETSELECTION` is verified for a deep temp path, but only on C:. A `D:` staging tree is expected to work, not known to. **Retired if you follow step 5**, which now puts `PnInputDir` on `C:` for the MAX_PATH budget. | Step 10 |
 | **This machine's window geometry** | The START and ADD FOLDER click points are computed from the window edges and DPI. A missed click looks exactly like Platinum Notes failing. | Steps 10 and 12 |
 | **The real PN worker end to end** | The server run used the mock worker. Platinum Notes itself has only ever run on the dev box. | Steps 10 and 12 |
 
@@ -478,17 +478,24 @@ flushed it reports the *old* values, or `Checked: False` if the file does not ex
 ## Step 5 — Choose the working directories, and understand what owns them
 
 Pick three paths and put them in the config as `Root`, `PnInputDir`, `PnOutputDir`. Unless
-you have a reason to differ, use the values `config.example.psd1` already carries — they are
-all on `D:`, which keeps the headroom check honest (see below):
+you have a reason to differ, use the values `config.example.psd1` already carries:
 
 | Key | Value | What it is |
 | --- | --- | --- |
 | `Root` | `D:\pn-pipeline` | State: `batches\`, `failed\`, `state\`, `logs\`. **Not** the code folder from step 1 |
-| `PnInputDir` | `D:\2process` | The pipeline's staging tree; handed to ADD FOLDER |
-| `PnOutputDir` | `D:\processed` | Must equal Platinum Notes' own output folder from step 4 |
+| `PnInputDir` | `C:\pn\in` | The pipeline's staging tree; handed to ADD FOLDER |
+| `PnOutputDir` | `C:\pn\out` | Must equal Platinum Notes' own output folder from step 4 |
 
-If this server has no `D:`, put all three on `C:` — but change all three, not one, and
-re-read the headroom note below.
+> **KEEP THE TWO STAGING PATHS SHORT, and this is not cosmetic.** Platinum Notes silently
+> skips any track whose mastered path reaches MAX_PATH (260 characters), raising nothing
+> against the album — measured across five months of its own error log, 882 of 882
+> not-found paths were ≥ 260 and the shortest was exactly 260, over **130 albums**. The
+> root is the only part of that budget you control: `C:\Users\Administrator\Desktop\2process\`
+> spends 40 characters before a single artist name; `C:\pn\in` spends 9. Stage refuses such
+> an album up front and names the track — see the MAX_PATH section of `README.md`.
+
+`Root` does not have to share a volume with the staging pair, and since 2.23.0 the headroom
+check no longer assumes it does (see below).
 
 > **`PnInputDir` and `PnOutputDir` must be dedicated to this pipeline and nothing else.**
 > Housekeep deletes *everything* under both at the end of every batch — it does not delete
@@ -497,13 +504,21 @@ re-read the headroom note below.
 > already use `D:\processed` for hand-run Platinum Notes work, give the pipeline a
 > different folder.
 
-**Disk headroom.** Input and output coexist until Housekeep, so Assemble requires
-`2 x batch bytes + DiskMarginGB` free — and it measures the free space on **`Root`'s
-drive only**, not `PnInputDir`'s or `PnOutputDir`'s. Keep all three on the same volume, or
-the check is measuring the wrong disk.
+**Disk headroom.** Input and output coexist until Housekeep, so a batch needs one copy on
+each of their volumes. Since 2.23.0 Assemble measures the volumes of **`PnInputDir` and
+`PnOutputDir`**, summing what will land on each: sharing a drive asks for
+`2 x batch bytes + DiskMarginGB` on it, splitting them asks for `1 x + margin` on each.
 
-With the defaults `BatchMaxGB = 60` and `DiskMarginGB = 2`, a full-size batch therefore needs
-`(60 x 2) + 2` = **122 GB free** on `Root`'s drive before it will assemble. Size `BatchMaxGB`
+It measured **`Root`'s** drive before that, which was right only while the example put all
+three on one volume. Moving the staging pair to `C:` for the MAX_PATH budget while `Root`
+stayed on `D:` left it reporting on a disk that receives none of the batch. `Root` is still
+not sized — it holds manifests, state and logs, which are negligible, plus `failed\`, which
+is not predictable from the batch about to run.
+
+With the defaults `BatchMaxGB = 60` and `DiskMarginGB = 2` and both staging trees on one
+drive, a full-size batch therefore needs `(60 x 2) + 2` = **122 GB free** on that drive
+before it will assemble — and if that drive is `C:`, remember Windows, Platinum Notes'
+own temp `.wav` intermediates and everything else are sharing it. Size `BatchMaxGB`
 to the volume: whatever free space you have, `BatchMaxGB` must be no more than
 `(free - DiskMarginGB) / 2`.
 
@@ -1934,6 +1949,37 @@ powercfg /change standby-timeout-ac 0
 ```
 
 — but `Set-PnUnattendedDesktop.ps1` covers this and the four things `powercfg` does not.
+
+---
+
+## Upgrading an existing install to 2.23.0
+
+A code swap, and **no task re-registration** — no trigger changed, so the scheduled task
+from step 15 stays as it is. Stop the watcher (`pn-control.ps1 stop`), replace the files,
+start it again. Everything below is a behaviour change you should know about rather than a
+step to perform.
+
+**Two things to do first if you are also moving the staging directories:**
+
+1. **Set Platinum Notes' own output folder to the new `PnOutputDir`.** The startup
+   preflight compares them and **refuses to start** if they disagree, so this is caught
+   loudly — but the watcher will not run until you do it. PN has no input-folder setting;
+   `PnInputDir` is the pipeline's own.
+2. **Drain the old trees before switching.** Stage's orphan quarantine watches the *new*
+   `PnOutputDir`, so anything left in the old one is simply ignored, and a batch that was
+   mid-flight expects its files at the old paths — Collect will find nothing and quarantine
+   its albums. Check `pn-control.ps1 status` for an active batch first.
+
+**Behaviour that changes on the first tick after the upgrade:**
+
+| Change | What you will see |
+| --- | --- |
+| Ship **quarantines** an album it cannot place instead of stranding the batch | The rest of the batch ships; the album lands in `failed\<batch>\<album>\` with both halves. Recover with `retry -Album`, not `retry -Batch` |
+| Two releases under one `Artist\Album` no longer collide | The second ships to `Album (2)`, with a `WARN` and an alert naming both paths. It is evidence of an upstream Soularr fault, not a pipeline one |
+| A **partial** album is refused at Ship, not only at Collect | `expected N output(s), found M` can now appear at ship time as well |
+| Tracks whose mastered path reaches **MAX_PATH** are refused at Stage | A new quarantine reason naming the track and its length. Previously Platinum Notes skipped them silently and the album just came back short |
+| The **disk headroom** check measures `PnInputDir`/`PnOutputDir`, not `Root` | If those are on a different volume from `Root`, the figure it reports will change — it is now measuring the disk that actually receives the batch |
+| Retry counters carry a **release fingerprint** | Existing counter files have none, so they reset **once**. That clears stale counters that were silently excluding albums from every batch; the cost is one extra attempt for anything legitimately capped |
 
 ---
 
