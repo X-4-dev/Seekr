@@ -6,7 +6,19 @@ waitress==3.0.2
 # Optional import backend: when [Import] use_beets is true, completed albums are
 # autotagged/renamed by beets (writing MusicBrainz IDs) instead of the basic
 # music-tag path. Inert unless enabled, but installed so the image can run it.
-beets[musicbrainz,deezer,discogs]
+#
+# PINNED, and it is the one dependency here where the pin is load-bearing rather
+# than hygienic. beets decides how albums are matched, what they are named and
+# where they are filed, so an unpinned metadata engine changes library semantics
+# on a rebuild that had nothing to do with it -- silently, and months after the
+# fact. The %aunique{} album-id fallback that tests/test_beets_path_collision.py
+# characterises is 2.x behaviour; older beets returned '' in the same place.
+#
+# To bump it: change the version, run `py -3.14 -m pytest
+# tests/test_beets_path_collision.py`, and read any failure as "beets changed
+# how it files albums" -- then decide whether that is the collision class
+# closing upstream or a new surprise. Those tests are the acceptance criteria.
+beets[musicbrainz,deezer,discogs]==2.12.0
 # beets -> confuse imports typing_extensions unconditionally, but it isn't pulled
 # in transitively on Python 3.14, so `beet` fails to start without it pinned here.
 typing_extensions==4.12.2
