@@ -558,6 +558,7 @@ function Invoke-PnShipPhase {
     }
 
     $shipped = @{}
+    $shipWhy = @{}
     if ($wanted.Count -gt 0) {
         $shipBytes = @{}
         foreach ($w in @($wanted)) { $shipBytes[[string]$w.RelPath] = [long]$w.Bytes }
@@ -586,7 +587,13 @@ function Invoke-PnShipPhase {
         $started = Get-Date
         try { $results = @($Transfer.PushAlbums(@($wanted), $onShipped)) }
         catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($_.Exception.Message)") }
-        foreach ($r in $results) { $shipped[$r.RelPath] = [bool]$r.Success }
+        foreach ($r in $results) {
+            $shipped[$r.RelPath] = [bool]$r.Success
+            # Absent on a transfer seam that predates 2.17.0, hence the guarded read.
+            $why = ''
+            if ($r.PSObject.Properties['Reason']) { $why = [string]$r.Reason }
+            $shipWhy[$r.RelPath] = $why
+        }
 
         $bytes = [long]((@($wanted) | ForEach-Object {
                      Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
@@ -597,23 +604,26 @@ function Invoke-PnShipPhase {
                       "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
     }
 
+    # RECORD THE SUCCESSES FIRST, then deal with the failures -- and the order is the
+    # whole fix.
+    #
+    # This loop used to `return` the moment it met a failed album, so every album after it
+    # kept Status 'pending' however well its transfer had gone. On 2026-08-27 the failing
+    # album was FIRST in the manifest, so Future Sound of Egypt -- 686MB that shipped
+    # perfectly -- was re-sent on all ten attempts and never once marked. An album marked
+    # 'shipped' is skipped by the `$a.Status -ne 'pending'` test above on the next pass,
+    # so a retry now carries the failures and nothing else.
+    $failedAlbums = New-Object System.Collections.ArrayList
+    $shippedThisPass = 0
     foreach ($a in @($Manifest.Albums)) {
         if ($a.Status -ne 'pending') { continue }
         if (-not $shipped.ContainsKey($a.RelPath)) { continue }
 
         $outDir = [System.IO.Path]::Combine($Config.PnOutputDir, $a.RelPath)
 
-        if (-not $shipped[$a.RelPath]) {
-            $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
-                -Album $a.RelPath -Message "ship failed (attempt $n)"
-            if (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship') {
-                Add-PnPendingAlert -Config $Config -Message "Ship gave up for batch $($Manifest.BatchId)"
-                return (New-PnPhaseResult -Success $false -Outcome 'terminal' -Message 'ship retries exhausted')
-            }
-            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $($a.RelPath)")
-        }
+        if (-not $shipped[$a.RelPath]) { [void]$failedAlbums.Add($a); continue }
 
+        $shippedThisPass++
         Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath -Status 'shipped'
 
         # -ErrorAction, and it is load-bearing. This was the ONE Get-ChildItem in this file
@@ -631,6 +641,40 @@ function Invoke-PnShipPhase {
                         Measure-Object -Property Length -Sum).Sum
         Write-PnLog -Config $Config -Level 'INFO' -Event 'ship' -Batch $Manifest.BatchId `
             -Album $a.RelPath -Message "shipped $([math]::Round($bytes/1GB,3))GB"
+    }
+
+    if ($failedAlbums.Count -gt 0) {
+        # The budget counts CONSECUTIVE FRUITLESS passes, so a pass that shipped something
+        # spends nothing.
+        #
+        # This counter is keyed on the BATCH, and until this change no album was ever
+        # marked mid-batch, so the distinction could not arise. Now that a pass can ship
+        # some albums and fail others, an accumulating counter would abandon a large batch
+        # that was steadily working through itself -- three albums failing on three
+        # different passes would exhaust a budget of three. That would be a new way to
+        # lose a batch, introduced by the fix for losing the albums.
+        if ($shippedThisPass -gt 0) { Clear-PnAttempt -Config $Config -Key $Manifest.BatchId }
+
+        # ONE attempt for the pass, not one per album. Returning on the first failure used
+        # to make that the same thing; now that every failure is reported, counting each
+        # one would spend a retry budget of 3 on a single pass over 3 bad albums.
+        $n = Add-PnAttempt -Config $Config -Key $Manifest.BatchId -Phase 'ship'
+        foreach ($a in @($failedAlbums)) {
+            $why = [string]$shipWhy[$a.RelPath]
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = 'no reason reported by the transfer' }
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "ship failed (attempt $n): $why"
+        }
+
+        $names = (@($failedAlbums | ForEach-Object { $_.RelPath }) -join ', ')
+        if (Test-PnAttemptExceeded -Config $Config -Key $Manifest.BatchId -Phase 'ship') {
+            $first = [string]$shipWhy[@($failedAlbums)[0].RelPath]
+            Add-PnPendingAlert -Config $Config `
+                -Message "Ship gave up for batch $($Manifest.BatchId) after $n attempt(s): $names -- $first"
+            return (New-PnPhaseResult -Success $false -Outcome 'terminal' `
+                -Message "ship retries exhausted for $names")
+        }
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "ship failed: $names")
     }
 
     Clear-PnAttempt -Config $Config -Key $Manifest.BatchId

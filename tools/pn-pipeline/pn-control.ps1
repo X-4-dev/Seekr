@@ -169,6 +169,18 @@ function Show-PnState {
     Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
     Write-Host ("  {0,-12} {1}" -f 'Failed',   $st.Failed)
 
+    # An abandoned batch is deliberately NOT the active one -- that is what stops the
+    # watchdog reviving it every five minutes -- so it would otherwise appear nowhere at
+    # all, and the work sitting in it would be invisible rather than merely stopped.
+    if ($st.Abandoned -gt 0) {
+        Write-Host 'abandoned:'
+        foreach ($b in @($st.AbandonedBatches)) {
+            Write-Warning ("  {0} at '{1}', {2} album(s) still pending" -f $b.BatchId, $b.Phase, $b.Pending)
+            if ($b.Reason) { Write-Host ("      {0}" -f $b.Reason) }
+            Write-Host   ("      revive with: pn-pipeline.ps1 retry -Batch '{0}'" -f $b.BatchId)
+        }
+    }
+
     Write-Host 'watcher:'
     $upFor = $null
     if ($proc.Count -eq 0) {

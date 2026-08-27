@@ -188,8 +188,14 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 disable           # stop; the loop then does nothing at all, no network
 .\pn-pipeline.ps1 drain             # finish the current batch, then exit cleanly
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
+.\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
+
+`retry -Album` and `retry -Batch` are not interchangeable, because the attempt counters
+live in two namespaces: **Pull counts against the album**, **Ship counts against the
+batch**. An album `retry` cannot clear a Ship that gave up, which before 2.17.0 meant a
+ship-exhausted batch had no operator command at all.
 
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
 is no SSH and no polling.
@@ -274,4 +280,6 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
+| `status` shows an **abandoned** batch           | Ship exhausted its retries on some album        | Read the reason it prints, fix it at the destination, then `retry -Batch <id>` |
+| Ship fails forever: "the destination already holds N file(s) this album did not send" | Two different releases delivered under one `Artist\Album`, so the destination still holds the earlier one | Clear the stale files at the destination, then `retry -Batch <id>` |
 | Nothing happens at all                          | Pipeline is disabled                            | `.\pn-pipeline.ps1 enable`                                          |

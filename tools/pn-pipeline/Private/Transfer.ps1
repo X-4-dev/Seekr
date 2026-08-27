@@ -209,9 +209,11 @@ function New-PnLocalTransfer {
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
-            $ok = $false
-            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) } catch { $ok = $false }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $ok = $false; $why = ''
+            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+            catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $why })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -232,9 +234,11 @@ function New-PnLocalTransfer {
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
-            $ok = $false
-            try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) } catch { $ok = $false }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok })
+            $ok = $false; $why = ''
+            try { $ok = $this.PushAlbum($i.LocalDir, $i.RelPath) }
+            catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+            if (-not $ok -and -not $why) { $why = 'the destination copy did not verify against the local original' }
+            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $why })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -449,14 +453,40 @@ function Invoke-PnParallelTransfer {
         try {
             $item = $null
             while ($Queue.TryDequeue([ref]$item)) {
-                $ok = $false
+                $ok  = $false
+                $why = ''
                 if ($null -ne $sess) {
-                    try { $ok = [bool](@(& $work $sess $item) | Select-Object -Last 1) }
-                    catch { $ok = $false }
+                    # A work block may answer with a plain bool or with a
+                    # { Success; Reason } object. BOTH shapes are load-bearing: every
+                    # injected work block in the tests returns a bool, and the real
+                    # Get-PnPushWork returns the object so a failure can say why.
+                    #
+                    # The bool test comes FIRST and the cast is never applied to the
+                    # object form, because [bool]$anyObject is $true -- an object saying
+                    # Success=$false would have read as a SUCCESSFUL transfer, which is
+                    # worse than the silence this change removes.
+                    try {
+                        $res = @(& $work $sess $item) | Select-Object -Last 1
+                        if ($res -is [bool])  { $ok = $res }
+                        elseif ($null -eq $res) { $why = 'the work block returned nothing' }
+                        else {
+                            $ok  = [bool]$res.Success
+                            $why = [string]$res.Reason
+                        }
+                    }
+                    catch {
+                        # Swallowed entirely before 2.17.0. A work block that threw was
+                        # indistinguishable from an album that simply would not transfer,
+                        # and the exception -- the one thing that named the cause -- was
+                        # discarded inside a runspace nobody could see into.
+                        $ok  = $false
+                        $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)"
+                    }
                 }
+                else { $why = 'no session could be opened for this worker' }
 
                 # Exactly one result per item taken, whatever happened.
-                $Results.Enqueue([PSCustomObject]@{ RelPath = $item.RelPath; Success = $ok })
+                $Results.Enqueue([PSCustomObject]@{ RelPath = $item.RelPath; Success = $ok; Reason = $why })
 
                 if (-not $ok) {
                     if ($rebuilds -ge $maxRebuilds) { continue }   # keep going on this one
@@ -578,7 +608,9 @@ function Invoke-PnParallelTransfer {
         foreach ($r in $out) { $seen[[string]$r.RelPath] = $true }
         foreach ($i in $ordered) {
             if ($seen.ContainsKey([string]$i.RelPath)) { continue }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $false })
+            [void]$out.Add([PSCustomObject]@{
+                RelPath = $i.RelPath; Success = $false
+                Reason  = 'no worker ever took this item (every session refused, or the pool was abandoned)' })
             $done++
             if ($OnItemDone) {
                 try { & $OnItemDone $done $total $i $false }
@@ -620,56 +652,121 @@ function Get-PnPullWork {
     #>
     return {
         param($Session, $Item)
+
+        # Same contract as Get-PnPushWork, and for the same reason: a worker runspace
+        # cannot log, so a refusal has to carry its own explanation home.
+        $no = { param($Why) [PSCustomObject]@{ Success = $false; Reason = $Why } }
+
         try {
             if (-not (Test-Path -LiteralPath $Item.LocalDir)) {
                 New-Item -ItemType Directory -Path $Item.LocalDir -Force | Out-Null
             }
             $r = $Session.GetFiles("$($Item.Remote)/*", (Join-Path $Item.LocalDir '*'))
-            if (-not $r.IsSuccess) { return $false }
+            if (-not $r.IsSuccess) {
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                return (& $no "GetFiles failed: $detail")
+            }
 
             # Verify against the remote listing: same names, same sizes.
             $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
             $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            if ($remoteFiles.Count -ne $localFiles.Count) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")
+            }
             $byName = @{}
             foreach ($f in $localFiles) { $byName[$f.Name] = $f.Length }
             foreach ($f in $remoteFiles) {
-                if (-not $byName.ContainsKey($f.Name)) { return $false }
-                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+                if (-not $byName.ContainsKey($f.Name)) {
+                    return (& $no "'$($f.Name)' did not arrive locally")
+                }
+                if ($byName[$f.Name] -ne $f.Length) {
+                    return (& $no "'$($f.Name)' is $($byName[$f.Name]) byte(s) locally, $($f.Length) remotely")
+                }
             }
-            return $true
+            return [PSCustomObject]@{ Success = $true; Reason = '' }
         }
-        catch { return $false }
+        catch { return (& $no "threw $($_.Exception.GetType().Name): $($_.Exception.Message)") }
     }
 }
 
 function Get-PnPushWork {
+    <#
+        Every refusal NAMES ITSELF.
+
+        This block had six bare `return $false` paths, and on 2026-08-27 that cost a
+        50-minute, 6.8GB loop that the log could describe only as "ship failed (attempt
+        N)". The verdict was correct every time -- the destination held a leftover file
+        from an earlier release of the same album, so the whole-directory comparison below
+        could never pass -- and it was impossible to learn that from anything the pipeline
+        wrote down.
+
+        It runs inside a worker runspace, so it CANNOT call Write-PnLog or any other
+        module-private function. Returning the reason is the only way out; the caller's
+        thread does the logging.
+    #>
     return {
         param($Session, $Item)
+
+        $no = { param($Why) [PSCustomObject]@{ Success = $false; Reason = $Why } }
+
         try {
             # Two workers shipping siblings both see the artist directory missing and
             # both try to create it; the loser throws. Tolerate it and re-check.
             foreach ($level in @($Item.Ancestors)) {
                 if (-not $Session.FileExists($level)) {
                     try { $Session.CreateDirectory($level) | Out-Null } catch { }
-                    if (-not $Session.FileExists($level)) { return $false }
+                    if (-not $Session.FileExists($level)) {
+                        return (& $no "could not create the remote directory '$level'")
+                    }
                 }
             }
+
             $r = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$($Item.Remote)/")
-            if (-not $r.IsSuccess) { return $false }
+            if (-not $r.IsSuccess) {
+                # $r.Failures is the transfer's OWN account of what went wrong and was
+                # thrown away wholesale.
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                return (& $no "PutFiles failed: $detail")
+            }
 
             $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })
             $localFiles  = @(Get-ChildItem -LiteralPath $Item.LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+
+            # THE 2026-08-27 FAILURE. This compares the WHOLE remote directory against the
+            # local one, so anything already sitting at the destination -- a previous
+            # release of the same Artist\Album, which Soularr does deliver -- makes the
+            # album permanently unverifiable. Naming the counts is what turns a mystery
+            # into a one-line diagnosis.
+            if ($remoteFiles.Count -ne $localFiles.Count) {
+                $extra = @($remoteFiles | Where-Object { $n = $_.Name
+                            -not (@($localFiles | ForEach-Object { $_.Name }) -contains $n) } |
+                          ForEach-Object { $_.Name })
+                $note = ''
+                if ($extra.Count -gt 0) {
+                    $note = "; the destination already holds $($extra.Count) file(s) this album did not send" +
+                            " (e.g. '$($extra[0])') -- most likely an earlier release of the same Artist\Album"
+                }
+                return (& $no ("remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count)$note"))
+            }
+
             $byName = @{}
             foreach ($f in $remoteFiles) { $byName[$f.Name] = $f.Length }
             foreach ($f in $localFiles) {
-                if (-not $byName.ContainsKey($f.Name)) { return $false }
-                if ($byName[$f.Name] -ne $f.Length)    { return $false }
+                if (-not $byName.ContainsKey($f.Name)) {
+                    return (& $no "'$($f.Name)' is missing at the destination after the transfer reported success")
+                }
+                if ($byName[$f.Name] -ne $f.Length) {
+                    return (& $no ("'$($f.Name)' is $($byName[$f.Name]) byte(s) at the destination, " +
+                                   "$($f.Length) locally"))
+                }
             }
-            return $true
+            return [PSCustomObject]@{ Success = $true; Reason = '' }
         }
-        catch { return $false }
+        catch { return (& $no "threw $($_.Exception.GetType().Name): $($_.Exception.Message)") }
     }
 }
 

@@ -244,7 +244,10 @@ Describe 'The work the pool actually runs' {
         $work = InModuleScope PnPipeline { Get-PnPullWork }
         $r = & $work $s ([PSCustomObject]@{ Remote = '/completed/A/Album'; LocalDir = $script:dest })
 
-        $r | Should -BeTrue
+        # .Success, not the object. Since 2.17.0 a work block answers with
+        # { Success; Reason } so a failure can name itself, and EVERY object is truthy --
+        # `$r | Should -BeTrue` would now pass on a failed transfer.
+        $r.Success | Should -BeTrue
         (Get-ChildItem -LiteralPath $script:dest -File).Count | Should -Be 2
         $s.Disposed | Should -Be 0 -Because 'the worker owns the session, not the work block'
     }
@@ -255,7 +258,7 @@ Describe 'The work the pool actually runs' {
 
         # The download lands, then the remote listing grows a second file.
         $r = & $work $s ([PSCustomObject]@{ Remote = '/r'; LocalDir = $script:dest })
-        $r | Should -BeTrue
+        $r.Success | Should -BeTrue
 
         $s2 = New-TransferSession -Remote @{ '01.flac' = 5 }
         $s2 | Add-Member ScriptMethod ListDirectory {
@@ -265,13 +268,19 @@ Describe 'The work the pool actually runs' {
                 [PSCustomObject]@{ Name = '02.flac'; Length = [long]99; IsDirectory = $false }) }
         } -Force
         $d2 = Join-Path $TestDrive ('w' + [guid]::NewGuid().ToString('n'))
-        (& $work $s2 ([PSCustomObject]@{ Remote = '/r'; LocalDir = $d2 })) | Should -BeFalse
+        $bad = & $work $s2 ([PSCustomObject]@{ Remote = '/r'; LocalDir = $d2 })
+        $bad.Success | Should -BeFalse
+        # The reason is the point of the object: a bare $false is what made the
+        # 2026-08-27 ship loop undiagnosable from the log.
+        $bad.Reason  | Should -Match 'remote has 2 file\(s\), local has 1'
     }
 
     It 'fails the pull when the transfer itself reported failure' {
         $s = New-TransferSession -Remote @{ '01.flac' = 5 } -FailTransfer $true
         $work = InModuleScope PnPipeline { Get-PnPullWork }
-        (& $work $s ([PSCustomObject]@{ Remote = '/r'; LocalDir = $script:dest })) | Should -BeFalse
+        $r = & $work $s ([PSCustomObject]@{ Remote = '/r'; LocalDir = $script:dest })
+        $r.Success | Should -BeFalse
+        $r.Reason  | Should -Match 'GetFiles failed'
     }
 
     It 'ships an album, creating the artist directory above it first' {
@@ -284,7 +293,7 @@ Describe 'The work the pool actually runs' {
             Remote = '/music_download/A/Album'; LocalDir = $script:dest
             Ancestors = @('/music_download/A', '/music_download/A/Album') })
 
-        $r | Should -BeTrue
+        $r.Success | Should -BeTrue
         @($s.Created) | Should -Be @('/music_download/A', '/music_download/A/Album')
         $s.Put        | Should -Be 1
         $s.Disposed   | Should -Be 0
@@ -308,7 +317,7 @@ Describe 'The work the pool actually runs' {
         $work = InModuleScope PnPipeline { Get-PnPushWork }
         (& $work $s ([PSCustomObject]@{
             Remote = '/music_download/A/Album'; LocalDir = $script:dest
-            Ancestors = @('/music_download/A', '/music_download/A/Album') })) | Should -BeTrue
+            Ancestors = @('/music_download/A', '/music_download/A/Album') })).Success | Should -BeTrue
     }
 
     It 'fails the ship when an ancestor still is not there after trying to create it' {
@@ -319,9 +328,11 @@ Describe 'The work the pool actually runs' {
         $s | Add-Member ScriptMethod CreateDirectory { param($p) throw 'Permission denied' } -Force
 
         $work = InModuleScope PnPipeline { Get-PnPushWork }
-        (& $work $s ([PSCustomObject]@{
+        $r = & $work $s ([PSCustomObject]@{
             Remote = '/music_download/A/Album'; LocalDir = $script:dest
-            Ancestors = @('/music_download/A') })) | Should -BeFalse
+            Ancestors = @('/music_download/A') })
+        $r.Success | Should -BeFalse
+        $r.Reason  | Should -Match "could not create the remote directory '/music_download/A'"
         $s.Put | Should -Be 0 -Because 'nothing may be uploaded into a directory that is not there'
     }
 }
