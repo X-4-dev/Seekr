@@ -1069,7 +1069,7 @@ class TestProcessCompletedAlbumBeets:
     def test_imported_moves_via_beets_and_deletes_wanted(self, s, tmp_path, monkeypatch):
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
 
-        def fake_beets(folder):  # confident match: beets moved the audio out
+        def fake_beets(folder, **_kw):  # confident match: beets moved the audio out
             for n in list(os.listdir(folder)):
                 os.remove(os.path.join(folder, n))
             return "imported"
@@ -1084,7 +1084,7 @@ class TestProcessCompletedAlbumBeets:
 
     def test_needs_review_parks_and_deletes_wanted(self, s, tmp_path, monkeypatch):
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         album = _album_data(files)
         s.process_completed_album(album, [])
         assert recorded == ["needs_review"]
@@ -1102,7 +1102,7 @@ class TestProcessCompletedAlbumBeets:
         # raised album marked import_state="importing" (monitor.py) for
         # recover_pending_imports, and never reaches delete_from_wanted.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         real_move = s.shutil.move
 
         def move(src, dst):
@@ -1131,7 +1131,7 @@ class TestProcessCompletedAlbumBeets:
         # identifies a file a prior attempt already moved by size, so a recovery
         # pass needs it — real slskd file records always carry one.
         files[0]["size"] = len("data")
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         real_move = s.shutil.move
         broken = {"yes": True}
 
@@ -1168,7 +1168,7 @@ class TestProcessCompletedAlbumBeets:
         # not a lost album.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         s.duplicates_dir = str(tmp_path / "dupes")
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         real_move = s.shutil.move
 
         def move(src, dst):
@@ -1188,7 +1188,7 @@ class TestProcessCompletedAlbumBeets:
         # problems. Still dropped from wanted — re-downloading cannot help.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         s.duplicates_dir = str(tmp_path / "dupes")
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         album = _album_data(files)
         s.process_completed_album(album, [])
         assert recorded == ["duplicate"]
@@ -1206,7 +1206,7 @@ class TestProcessCompletedAlbumBeets:
         # degrades to the pre-change behaviour.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         s.duplicates_dir = None
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         album = _album_data(files)
         s.process_completed_album(album, [])
         assert recorded == ["duplicate"]
@@ -1217,7 +1217,7 @@ class TestProcessCompletedAlbumBeets:
     def test_hard_failure_propagates_and_keeps_wanted(self, s, tmp_path, monkeypatch):
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
 
-        def boom(folder):
+        def boom(folder, **_kw):
             raise RuntimeError("beets boom")
 
         monkeypatch.setattr(s, "beets_import_album", boom)
@@ -1234,7 +1234,7 @@ class TestProcessCompletedAlbumBeets:
         s.use_beets = False
         called = []
         monkeypatch.setattr(s, "beets_import_album",
-                            lambda folder: called.append(folder) or "imported")
+                            lambda folder, **_kw: called.append(folder) or "imported")
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
         src = tmp_path / "SrcFolder"
@@ -1290,7 +1290,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         s.process_completed_album(_album_data(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
         assert recorded == ["needs_review"]
@@ -1312,7 +1312,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("WARNING", logger="soularr"):
             s.process_completed_album(_album_data(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
@@ -1333,7 +1333,7 @@ class TestBeetsRecovery:
         for name in ("01 a.flac", "02 b.flac", "03 c.flac", "album.cue", "rip.log"):
             (src / name).write_text("d")
             files.append({"file_dir": "r\\Src", "filename": "r\\Src\\" + name})
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("INFO", logger="soularr"):
             s.process_completed_album(_album_data(files), [])
         complete = [r.getMessage() for r in caplog.records if "staged COMPLETE" in r.getMessage()]
@@ -1357,7 +1357,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
-        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         album = _album_data(files)
         album["import_folder"] = str(legacy)
         s.process_completed_album(album, [], recovering=True)

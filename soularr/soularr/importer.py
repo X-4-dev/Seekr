@@ -702,7 +702,22 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # and a manual `beet import` on the remainder will hit the same wall. Say so
     # explicitly rather than leaving the operator hunting for absent tracks.
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
-    outcome = soularr.beets_import_album(import_folder_fullpath)
+    # Tier A: when Seekr knows this album's release GROUP, resolve it against the
+    # local mirror and hand beets the member RELEASE ids. beets then takes the
+    # `search_ids` branch (autotag/match.py:431) and never issues a MusicBrainz
+    # search for this album -- and never consults the `musicbrainz_albumid` the
+    # downloading peer wrote into the files, which is the branch it would
+    # otherwise use and can return on without fetching a competing candidate.
+    #
+    # Additive by construction: resolve_release_ids returns [] for every failure
+    # (no host, empty group, transport error), and [] means the normal search
+    # path, unchanged.
+    search_ids = soularr.resolve_release_ids(
+        album_data.get("mb_release_group_id")
+    )
+    outcome = soularr.beets_import_album(
+        import_folder_fullpath, search_ids=search_ids
+    )
     if outcome == "duplicate":
         # beets matched it confidently and then found the album already in its
         # library, so it imported nothing. Not a metadata problem: it goes to
