@@ -537,17 +537,30 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # the album deletion so in-flight tracks can complete or fail on their
         # own instead of being cancelled mid-download.
         #
-        # Only an InProgress file (one that has actually begun moving bytes)
-        # protects the album from deletion. A merely Queued/Requested/
-        # Initializing sibling has transferred nothing, so cancelling it loses
-        # no real progress — and, more importantly, deferring on it would hang
-        # the album forever if that peer never starts: the stall detector only
-        # measures InProgress files, so a permanently-queued sibling alongside
-        # a rejection is never reclassified, never imported, and never
-        # re-searched. Bounding the deferral to InProgress avoids that trap
-        # while still preserving an in-flight download.
+        # What still justifies keeping the album alive after this refusal?
+        #
+        #   - any file actually moving bytes, from any peer: real progress.
+        #   - any file still pending at a DIFFERENT peer: a multi-disk release
+        #     can be spread across peers, and one peer's full queue says nothing
+        #     about another's. Killing the album here cancelled that peer's
+        #     perfectly good transfer and re-searched the whole release.
+        #
+        # A file still pending at the REJECTING peer is not a reason to wait: a
+        # refusal means that peer's upload queue is full, so its other queued
+        # tracks are going nowhere either — which is what the original
+        # InProgress-only rule was reaching for.
+        #
+        # That rule was written this narrowly for a second reason, now fixed:
+        # deferring on a queued sibling used to hang the album forever, because
+        # nothing bounded a permanently-queued file. _mark_queue_wedged now does,
+        # unconditionally — including for albums carrying a problem file like
+        # this one — so a deferral here is always bounded.
         still_active = any(
-            f.get("status") and "InProgress" in (f["status"].get("state") or "")
+            f.get("status") and (
+                "InProgress" in (f["status"].get("state") or "")
+                or ("Completed" not in (f["status"].get("state") or "")
+                    and f.get("username") != rejecting_user)
+            )
             for f in grab_list[album_id]["files"]
         )
         if still_active:
