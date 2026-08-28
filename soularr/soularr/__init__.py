@@ -71,6 +71,20 @@ beets_config_dir = None
 # publish_staged_albums checks and refuses rather than shipping a partial album.
 # Unset = off, i.e. beets writes wherever its own config.yaml says.
 beets_staging_dir = None
+# Host:port of the MusicBrainz forwarder that fronts the private mirror. Written
+# into the RUN-TIME beets overlay, never into /data/beets/config.yaml -- that file
+# is seeded once and never updated by a rebuild, so a `host:` committed there does
+# nothing on every existing deploy.
+#
+# beets hard-pins rate_limit=1.0 and IGNORES `ratelimit`/`https` whenever host is
+# literally "musicbrainz.org" (beetsplug/_utils/musicbrainz.py:597); those keys
+# only become live once host is something else. Unset = talk to musicbrainz.org
+# directly, i.e. the behaviour before this key existed.
+musicbrainz_host = ""
+# Requests per ratelimit_interval beets may issue to that host. 4 is beets' own
+# hard ceiling regardless of this value: every session mounts a RateLimitAdapter
+# with a 0.25s floor, so raising this above 4 does nothing.
+musicbrainz_ratelimit = 4
 # Where the staging guard quarantines surplus audio removed from a staged album
 # before the import runs (quarantine, not delete, so a wrong call is recoverable).
 # Empty = log-only: surplus is detected and reported but nothing is moved.

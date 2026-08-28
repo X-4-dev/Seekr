@@ -974,12 +974,23 @@ these manually. Items 1–3 are forced by this Windows test box.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
    `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
    any prod build args.
-4. **Proxy pool size** — this env routes Seekr's outbound source traffic through a **15-IP**
-   tailnet proxy rotator (`PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15`,
-   `RATE_LIMIT_PROFILE=proxy`). Prod runs a **6-IP** rotator, so this box has ~2.5× the
-   egress headroom: per-IP rate-limit math is the same, but the aggregate ceiling is higher
-   and a sync finishes proportionally sooner. Set `PROXY_IP_COUNT` to match whichever pool
-   you are profiling against before quoting a wall-clock figure at prod.
+4. **Proxy pool size — no longer a delta.** This env routes Seekr's outbound source traffic
+   through a **13-IP** tailnet proxy rotator (`PROXY_URL=http://100.64.10.26:3128`,
+   `PROXY_IP_COUNT=13`, `RATE_LIMIT_PROFILE=proxy`), and **prod runs 13 too**
+   (operator-confirmed 2026-08-28). Egress headroom therefore matches prod and a wall-clock
+   figure taken here transfers directly.
+
+   *This item previously claimed 15 here and 6 in prod, implying ~2.5× more headroom than
+   prod had. Both numbers were wrong.* Re-measured 2026-08-28 by counting distinct exit
+   addresses over 30 consecutive connections through the rotator — exactly 13, agreeing
+   with `PROXY_IP_COUNT=13` and with the 13 lanes each source client builds. Re-check with:
+
+   ```bash
+   for i in $(seq 1 30); do curl -s -x "$PROXY_URL" https://api.ipify.org; echo; done      | sort -u | wc -l
+   ```
+
+   Still set `PROXY_IP_COUNT` to match the pool you are profiling against — the pool can be
+   grown, so this number is a current fact, not a constant.
 
    **`RATE_LIMIT_PROFILE` must stay `proxy` for any of that to apply.** Under `default`,
    `PROXY_IP_COUNT` is inert and every source client runs **one lane** at single-IP citizen

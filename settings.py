@@ -437,6 +437,16 @@ SECTIONS = (
                 sensitive=True,  # the URL embeds the proxy credentials
             ),
             Setting(
+                "MUSICBRAINZ_API_BASE", KIND_PLAIN, "musicbrainz.org",
+                "Base URL for MusicBrainz, e.g. "
+                "http://100.64.10.3:5001/ws/2 to use the private mirror's "
+                "forwarder. Serves artist discographies and entity lookups from "
+                "the local database instead of the rate-limited public API. "
+                "Point it at the FORWARDER, never the mirror itself: artist "
+                "searches still need the public API and only the forwarder "
+                "routes those. Empty uses musicbrainz.org.",
+            ),
+            Setting(
                 "RATE_LIMIT_PROFILE", KIND_PLAIN, "default",
                 "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
                 "opens one lane per upstream IP, each throttled at the "

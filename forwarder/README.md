@@ -1,0 +1,145 @@
+# MusicBrainz routing forwarder
+
+> Part of the private MusicBrainz server. For the system as a whole — the mirror, client
+> configuration, capacity and troubleshooting — see
+> [`docs/musicbrainz/README.md`](../docs/musicbrainz/README.md). This file covers the
+> forwarder itself.
+
+A small HTTP service that fronts the private MusicBrainz mirror. Clients — beets
+installs and Seekr's own sync — point their MusicBrainz client here instead of at
+`musicbrainz.org`. Per request it decides whether the local database can answer, and for
+the ones it cannot, spends a shared rate-limited proxy budget on everyone's behalf.
+
+Design: `../docs/musicbrainz/forwarder-design.md`.
+Deployment context: `../docs/musicbrainz/deployment-plan.md`.
+
+## The three request shapes
+
+The mirror is a **db-only** deployment: Postgres, no Solr. That serves two of
+MusicBrainz's three request shapes.
+
+| Shape | Example | Routed to |
+|---|---|---|
+| **Lookup** | `/ws/2/release/<mbid>?inc=…` | mirror |
+| **Browse** | `/ws/2/release-group?artist=<mbid>` | mirror |
+| **Search** | `/ws/2/release?query=…` | cache → upstream |
+| Unrecognised | anything else under `/ws/2/` | mirror, and counted |
+
+**A browse request has a query string.** So the natural-looking rule — *"has a `?`, must
+be a search"* — sends every browse to musicbrainz.org, produces **no error**, and returns
+correct data slowly, forever. Browse is the bulk of Seekr's discography sync, so that bug
+would forfeit most of the benefit while every dashboard stayed green.
+
+Dispatch is therefore on the presence of a **`query` parameter**, never on the presence of
+a query string. `forwarder/router.py` is that logic and `tests/test_forwarder_router.py`
+is its guard.
+
+## Configuration
+
+Every value is an environment variable with a default; nothing is compiled in.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MBF_LISTEN_HOST` | `0.0.0.0` | inside the container; the tailnet binding is the compose port publish |
+| `MBF_LISTEN_PORT` | `5001` | |
+| `MBF_MIRROR_URL` | `http://127.0.0.1:5000` | |
+| `MBF_UPSTREAM_URL` | `https://musicbrainz.org` | |
+| `MBF_PROXY_URL` | *(none)* | empty means no proxy, not a proxy of `""` |
+| `MBF_LANE_COUNT` | `4` | one persistent connection each; the rotator gives each a different exit IP |
+| `MBF_GLOBAL_RATE` | `3.0` | aggregate upstream searches/sec across **all** clients |
+| `MBF_QUEUE_MAX_WAIT` | `2.0` | beyond this a search takes the direct escape rather than queueing |
+| `MBF_CACHE_PATH` | `/data/search_cache.db` | |
+| `MBF_CACHE_TTL_POSITIVE` | `604800` (7 d) | |
+| `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
+| `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
+| `MBF_CONNECT_TIMEOUT` | `2.0` | upstream connect timeout |
+| `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout |
+| `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
+| `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
+| `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
+
+### The client's patience is the budget
+
+**beets abandons any request after 10 seconds** (`beetsplug/_utils/requests.py:99` sets
+`timeout=10`) and then retries up to six times. Everything this service does after that
+point is work nobody is waiting for: the client has already re-asked, so a slow success
+spends upstream budget twice and turns one search into as many as seven.
+
+Every timeout here is therefore sized against **10 s**, not against what the proxy can
+manage. A single attempt is `queue 2 + connect 2 + read 5 = 9 s`, inside the budget. The
+retry path may exceed it deliberately — by then upstream is unhealthy, and letting beets
+retry is correct, because the client is where the timeout budget lives.
+
+This was wrong in the first cut: queue 30 s and read 45 s, a **75 s** worst case against a
+10 s client. The 45 s came from measuring the proxy (a 13.9 s response from a distant VPN
+exit is healthy *for the proxy*) and forgetting to ask whether anyone would still be
+listening. A slow exit is now a fast failure rather than wasted work.
+
+`tests/test_forwarder_upstream.py::ClientTimeoutBudgetTest` pins this, so the numbers
+cannot drift back without turning red.
+
+### Why the retry budget is bounded
+
+Seekr's sync uses `default_retry()` — `total=8`, `backoff_factor=0.5` — which permits
+about **128 s** of cumulative backoff. That is correct for a background job with nothing
+waiting on it, and wrong here. Measured against a real upstream 503, one request was held
+**130.4 s** before returning 503 anyway; beets would have timed out and retried long
+before that, multiplying the load rather than waiting it out.
+
+The forwarder uses `bounded_retry()` instead, capping the 5xx budget (`status`) *below*
+the overall budget (`total`). The asymmetry is deliberate: a dropped connection is cheap
+to retry and worth several attempts, whereas a server answering 503 quickly will keep
+answering 503 and each attempt costs the caller a full backoff. Worst case is now
+**≤16 s**.
+
+## Deploying
+
+On the mirror box, from a checkout of this repo:
+
+```bash
+docker compose -f forwarder/docker-compose.yml up -d --build
+curl -s http://100.64.10.3:5001/health
+```
+
+**Publish on the tailnet address, never `0.0.0.0`.** Docker's DNAT is evaluated *before*
+ufw's INPUT chain, so a container published on all interfaces is reachable from the
+internet even though ufw defaults to deny. The bind address is the control here; ufw is
+not.
+
+**Two gates stand between a client and this service** — a Tailscale ACL and a ufw rule —
+and both fail as a silent timeout. When a client cannot reach the forwarder, establish
+which gate is shut before suspecting the service.
+
+## Reading `/metrics`
+
+Prometheus text format, on `/metrics` (outside `/ws/2/`, so it can never collide with a
+proxied request).
+
+The three worth watching:
+
+- **`mbf_inflight_high_water`** — if this stays at **1**, the lane fan-out is doing
+  nothing and the whole benefit is coming from the rate setting against a single IP.
+- **`mbf_requests{route="mirror_fallback"}`** — the mirror was unreachable and the request
+  went upstream instead. Non-zero in steady state means the mirror is down and imports are
+  running at public-endpoint speed. This is deliberately distinct from `route="mirror"`;
+  conflating them would let a deployment run for months on the fallback path with every
+  log line claiming the mirror served it.
+- **`mbf_rate_limit_hits`** — 429s, the only signal that the upstream rate is too high,
+  because beets retries 429s six times silently and "no errors in the log" proves nothing.
+
+`mbf_upstream_busy` counts musicbrainz.org's 503 "server busy". Expect it near zero;
+sustained values say something about upstream's health, not about your rate, and it must
+never be treated as a rate-limit signal.
+
+## Tests
+
+```bash
+./.venv/Scripts/python -m unittest discover -s tests -p 'test_forwarder_*'
+```
+
+`tests/test_forwarder_golden.py` is opt-in and touches the real network:
+
+```bash
+MBF_GOLDEN_URL=http://100.64.10.3:5001 \
+  ./.venv/Scripts/python -m unittest tests.test_forwarder_golden -v
+```

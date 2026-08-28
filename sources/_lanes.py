@@ -1,0 +1,258 @@
+"""
+sources/_lanes.py - rate limiting, lane construction and the connection pool.
+
+Split out of sources/__init__.py so the MusicBrainz forwarder can reuse this
+model without importing Seekr. sources/__init__.py imports and re-exports every
+public name here, so existing importers are unaffected.
+
+Nothing in this module may import from sources/__init__.py or any other Seekr
+module: its whole purpose is to be importable on its own, and the forwarder's
+container image copies only this file plus the package marker.
+
+Rate limiter design:
+  - Lock protects ONLY the counter read/write, never the HTTP call itself.
+  - Sleep happens outside the lock so concurrent threads can serialize their
+    sleeps independently rather than blocking each other.
+
+Lane model:
+  - A lane is a persistent connection (pool_maxsize=1) with its own
+    RateLimiter. Behind a connection-bound sticky proxy each lane pins to one
+    exit IP for its lifetime, so throttling a lane caps that IP regardless of
+    concurrency.
+  - LanePool.borrow() caps in-flight requests at the lane count and guarantees
+    a lane's single connection is never used concurrently.
+
+build_session() carries the retry and pooling policy every lane depends on. It
+lives here, not in the forwarder, so there is exactly one copy of it.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Iterator, Optional
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# Ceiling on how long a 429's Retry-After can make us sleep. The sleep holds
+# the lane (and the borrowing thread) for its whole duration, so an absurd or
+# hostile header value must not be able to park a lane for hours.
+MAX_RETRY_AFTER = 300
+
+
+class RateLimiter:
+    """
+    Adaptive rate limiter that respects server-provided remaining-call hints.
+
+    `acquire()` blocks the caller for the right amount of time before returning,
+    but does NOT hold the lock during the sleep — only during counter reads.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_sleep: float,
+        max_sleep: float,
+        window_seconds: int = 60,
+        headroom: int = 10,
+    ):
+        self._lock = threading.Lock()
+        self._min_sleep = min_sleep
+        self._max_sleep = max_sleep
+        self._window_seconds = window_seconds
+        self._headroom = headroom
+        self._remaining: Optional[int] = None  # None = no info yet
+        self._next_call_at = 0.0
+
+    def acquire(self) -> None:
+        """Block until it's safe to make a request, then return."""
+        with self._lock:
+            now = time.monotonic()
+
+            if self._remaining is not None and self._remaining <= 0:
+                sleep_for = self._window_seconds + 5
+            elif self._remaining is not None and self._remaining < self._headroom:
+                # Linearly scale sleep as we approach the limit
+                scale = 1 - (self._remaining / self._headroom)
+                sleep_for = max(self._min_sleep, self._max_sleep * scale)
+            else:
+                sleep_for = self._min_sleep
+
+            wake_at = max(now + sleep_for, self._next_call_at)
+            self._next_call_at = wake_at + self._min_sleep
+            wait = wake_at - now
+
+        if wait > 0:
+            time.sleep(wait)
+
+    def update_from_headers(
+        self,
+        remaining_header: Optional[str],
+    ) -> None:
+        if remaining_header is None:
+            return
+        try:
+            value = int(remaining_header)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._remaining = value
+
+
+@dataclass(slots=True)
+class Lane:
+    """One persistent connection plus its own rate limiter. Behind a
+    connection-bound sticky proxy a lane pins to a single exit IP for its
+    lifetime, so pacing the lane paces that IP."""
+
+    session: requests.Session
+    limiter: RateLimiter
+
+
+class LanePool:
+    """A fixed set of lanes, checked out one request at a time.
+
+    borrow() hands out a free lane and blocks when all are busy, so in-flight
+    requests never exceed the lane count and a lane's single connection is
+    never used concurrently (which would spawn an ephemeral connection on a
+    different IP and break per-IP accounting).
+    """
+
+    def __init__(self, lanes: list[Lane]):
+        self._lanes = lanes
+        self._free: "queue.Queue[Lane]" = queue.Queue()
+        for lane in lanes:
+            self._free.put(lane)
+
+    @contextmanager
+    def borrow(self) -> Iterator[Lane]:
+        lane = self._free.get()
+        try:
+            yield lane
+        finally:
+            self._free.put(lane)
+
+    def close(self) -> None:
+        for lane in self._lanes:
+            lane.session.close()
+
+
+def default_retry() -> Retry:
+    """Seekr's sync retry policy: patient, because nothing is waiting on it.
+
+    total=8 with backoff_factor=0.5 permits ~128s of cumulative backoff
+    (0.5+1+2+4+8+16+32+64). That is correct for a background sync and WRONG for
+    anything serving an interactive client -- see bounded_retry().
+    """
+    return Retry(
+        # total caps ALL retry types combined (connect + read + status).
+        # Keep it high enough that a flurry of mixed failures doesn't
+        # exhaust the budget before legitimate retries can succeed.
+        total=8,
+        connect=5,
+        read=3,
+        # 0.5 * 2^n backoff: ~0.5, 1, 2, 4, 8s between attempts.
+        # Lower than the urllib3 default because for our workload most
+        # retries are recovering from individual stuck calls rather than
+        # backing off from server overload — the 429 path handles
+        # genuine rate-limit cases separately.
+        backoff_factor=0.5,
+        status_forcelist=(500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        # Don't raise on retryable status codes — let our handler decide.
+        raise_on_status=False,
+    )
+
+
+def bounded_retry(
+    *,
+    total: int,
+    status: int,
+    backoff_factor: float = 0.5,
+    backoff_max: float = 8.0,
+) -> Retry:
+    """A retry policy bounded in WALL TIME, for a service with a client waiting.
+
+    Same shape as default_retry(), but `status` caps retries on 5xx separately
+    from connect/read. That distinction is the point: a dropped connection is
+    cheap to retry and worth several attempts, whereas a server answering 503
+    quickly will keep answering 503, and each attempt costs the caller its full
+    backoff. Under default_retry() a persistent 503 holds the caller for ~128s;
+    the caller has usually given up and retried by then, which multiplies the
+    load rather than waiting it out.
+
+    backoff_max clamps any single sleep, so the budget cannot be dominated by
+    one long tail.
+    """
+    return Retry(
+        total=total,
+        connect=total,
+        read=total,
+        status=status,
+        backoff_factor=backoff_factor,
+        backoff_max=backoff_max,
+        status_forcelist=(500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+
+
+def build_session(
+    *,
+    user_agent: str,
+    proxy_url: Optional[str],
+    disable_keepalive: bool,
+    default_headers: Optional[dict],
+    retry: Optional[Retry] = None,
+) -> requests.Session:
+    """Build one lane's session, with the retry budget and pooling guards.
+
+    Was BaseClient._build_session. Moved here so the forwarder gets exactly this
+    policy rather than a second, drifting copy of it.
+
+    `retry` defaults to Seekr's sync policy (default_retry). Pass bounded_retry()
+    when a client is waiting on the response.
+    """
+    session = requests.Session()
+    retry = retry if retry is not None else default_retry()
+    # One connection per lane: a lane pins to a single exit IP, so its pool
+    # holds exactly one connection. pool_block=True makes any accidental
+    # concurrent reuse wait rather than open an ephemeral second connection
+    # (which would draw a different IP and break per-IP accounting) — the
+    # LanePool checkout already guarantees one-at-a-time use, so this is a
+    # belt-and-suspenders guard. Each source talks to a single API host, so
+    # one cached pool (pool_connections=1) is sufficient.
+    adapter = HTTPAdapter(
+        max_retries=retry,
+        pool_connections=1,
+        pool_maxsize=1,
+        pool_block=True,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers["User-Agent"] = user_agent
+    session.headers["Accept"] = "application/json"
+    if default_headers:
+        session.headers.update(default_headers)
+
+    if disable_keepalive:
+        # Force a fresh TCP/TLS connection for every request. Useful
+        # for servers (MusicBrainz, notably) that aggressively close
+        # pooled connections under load, causing intermittent
+        # SSLError(WRONG_VERSION_NUMBER) when urllib3 sends on a
+        # half-closed socket. Costs one TLS handshake per request,
+        # but at MB's 1 req/sec limit that's negligible overhead.
+        session.headers["Connection"] = "close"
+
+    if proxy_url:
+        # Single URL applies to both schemes. Upstream rotator handles
+        # IP cycling; we just forward.
+        session.proxies = {"http": proxy_url, "https": proxy_url}
+    return session

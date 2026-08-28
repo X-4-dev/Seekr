@@ -1128,14 +1128,73 @@ class TestStagingDirectoryOverride:
         overlay = cmd[cmd.index("-c") + 1]
         assert str(tmp_path / "staging").replace("\\", "/") in open(overlay, encoding="utf-8").read()
 
-    def test_no_overlay_when_staging_is_not_configured(self, s, tmp_path, monkeypatch):
+    def test_no_overlay_when_nothing_needs_one(self, s, tmp_path, monkeypatch):
         s.beets_staging_dir = None
+        s.musicbrainz_host = ""
         s.beets_config_dir = str(tmp_path / "beetsdir")
         fake = _fake_run(empties=True)
         monkeypatch.setattr(s.subprocess, "run", fake)
         s.beets_import_album(str(_make_staging(tmp_path)))
 
         assert "-c" not in fake.calls[0][0]
+
+
+class TestMusicBrainzHostOverride:
+    """Point beets at the local mirror's forwarder, via the RUN-TIME overlay.
+
+    /data/beets/config.yaml is seeded once and never updated by a rebuild, so a
+    `host:` committed there would do nothing on every existing deploy -- the exact
+    mechanism behind the silent-no-telemetry and 100%-park incidents.
+
+    beets hard-pins rate_limit=1.0 and ignores `ratelimit`/`https` whenever host is
+    literally "musicbrainz.org" (beetsplug/_utils/musicbrainz.py:597). Those keys
+    only become live once the host is something else, which is what this does.
+    """
+
+    def _overlay_for(self, s, tmp_path, monkeypatch):
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        os.makedirs(s.beets_config_dir, exist_ok=True)
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(_make_staging(tmp_path)))
+        cmd = fake.calls[0][0]
+        assert "-c" in cmd, "an overlay must be written when a host is configured"
+        return open(cmd[cmd.index("-c") + 1], encoding="utf-8").read()
+
+    def test_overlay_written_even_without_staging(self, s, tmp_path, monkeypatch):
+        # The host override must apply on installs that do NOT stage. Writing the
+        # overlay only when staging is set would drop it silently on those.
+        s.beets_staging_dir = None
+        s.musicbrainz_host = "100.64.10.3:5001"
+        text = self._overlay_for(s, tmp_path, monkeypatch)
+        assert "musicbrainz:" in text
+        assert "100.64.10.3:5001" in text
+
+    def test_overlay_sets_https_off_and_the_ratelimit(self, s, tmp_path, monkeypatch):
+        s.beets_staging_dir = None
+        s.musicbrainz_host = "100.64.10.3:5001"
+        s.musicbrainz_ratelimit = 4
+        text = self._overlay_for(s, tmp_path, monkeypatch)
+        assert "https: no" in text
+        assert "ratelimit: 4" in text
+        assert "ratelimit_interval: 1" in text
+
+    def test_host_and_staging_coexist_in_one_overlay(self, s, tmp_path, monkeypatch):
+        s.beets_staging_dir = str(tmp_path / "staging")
+        s.musicbrainz_host = "100.64.10.3:5001"
+        text = self._overlay_for(s, tmp_path, monkeypatch)
+        assert "musicbrainz:" in text
+        assert "directory:" in text
+        assert str(tmp_path / "staging").replace("\\", "/") in text
+
+    def test_overlay_does_not_touch_search_limit(self, s, tmp_path, monkeypatch):
+        # search_limit changes which candidates beets considers, so it changes
+        # MATCH decisions. Raising it is SS9 follow-on work that needs verdict
+        # telemetry to justify, not a side effect of a routing change.
+        s.beets_staging_dir = None
+        s.musicbrainz_host = "100.64.10.3:5001"
+        text = self._overlay_for(s, tmp_path, monkeypatch)
+        assert "search_limit" not in text
 
 
 class TestConfigDrift:

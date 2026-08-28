@@ -33,6 +33,10 @@ _DEFAULT_GLOBALS = {
     # back to needs_review_dir, which is what an install without the key does.
     "duplicates_dir": None,
     "beets_config_dir": "/data/beets",
+    # Must be reset per test: a leaked host makes the run-time overlay appear in
+    # tests that assert no `-c` is passed.
+    "musicbrainz_host": "",
+    "musicbrainz_ratelimit": 4,
     # Staging-guard quarantine. Empty in the suite = log-only, so existing tests see
     # the pre-guard behaviour byte-for-byte; guard tests set it explicitly.
     "dupe_quarantine_dir": "",

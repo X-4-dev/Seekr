@@ -235,6 +235,16 @@ def load_settings(cfg):
     _beets_staging = cfg.get("Import", "beets_staging_dir", fallback="").strip()
     soularr.beets_staging_dir = _beets_staging or None
     soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
+    # Point beets at the local mirror's forwarder instead of musicbrainz.org.
+    # Applied through the run-time overlay (see beets_import._write_beets_overlay),
+    # never the seeded config.yaml. Empty = unchanged behaviour.
+    soularr.musicbrainz_host = cfg.get(
+        "Import", "musicbrainz_host", fallback="").strip()
+    # Capped at beets' own ceiling: a RateLimitAdapter with a 0.25s floor means
+    # anything above 4 req/s is inert, so accepting a larger number here would
+    # only mislead whoever set it.
+    soularr.musicbrainz_ratelimit = max(
+        1, min(4, cfg.getint("Import", "musicbrainz_ratelimit", fallback=4)))
     # Where the staging guard puts surplus audio it removes before the import runs.
     # Quarantine rather than delete, so a wrong call is always recoverable. Empty =
     # log-only (surplus is detected and reported, but nothing is moved).

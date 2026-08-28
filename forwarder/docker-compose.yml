@@ -1,0 +1,47 @@
+# forwarder/docker-compose.yml -- deployed on the mirror box alongside
+# musicbrainz-docker (which lives in /opt/musicbrainz-docker and publishes its
+# web service on 127.0.0.1:5000 only).
+#
+#   docker compose -f forwarder/docker-compose.yml up -d --build
+services:
+  forwarder:
+    build:
+      context: ..
+      dockerfile: forwarder/Dockerfile
+    container_name: mb-forwarder
+    restart: unless-stopped
+    # Tailnet address ONLY. Never 0.0.0.0 -- Docker's DNAT is evaluated before
+    # ufw's INPUT chain, so a container published on all interfaces is
+    # internet-reachable even though ufw defaults to deny.
+    ports:
+      - "100.64.10.3:5001:5001"
+    volumes:
+      - forwarder-data:/data
+    # Join the mirror's own compose network and talk to it container-to-container.
+    # The mirror publishes on 127.0.0.1:5000 on the HOST, which a container CANNOT
+    # reach via host-gateway -- that resolves to the bridge IP (172.17.0.1) and a
+    # service bound to loopback does not answer there. Reaching it by service name
+    # sidesteps the host binding entirely, and means the mirror need not publish a
+    # host port at all.
+    networks:
+      - default
+      - musicbrainz
+    environment:
+      MBF_MIRROR_URL: "http://musicbrainz:5000"
+      MBF_PROXY_URL: "http://100.64.10.26:3128"
+      MBF_LANE_COUNT: "4"
+      # Conservative: the 13-IP pool is shared with Seekr's Discogs and Deezer
+      # clients, which this service cannot see. Raise against mbf_rate_limit_hits.
+      MBF_GLOBAL_RATE: "3.0"
+      MBF_CACHE_PATH: "/data/search_cache.db"
+      MBF_USER_AGENT: "seekr-mb-forwarder/1.0 ( you@example.com )"
+
+networks:
+  # Created by /opt/musicbrainz-docker's compose project.
+  musicbrainz:
+    external: true
+    name: musicbrainz-docker_default
+  default: {}
+
+volumes:
+  forwarder-data:
