@@ -88,9 +88,28 @@ _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 # Talking to the local forwarder, not musicbrainz.org. Lookups and browses are
 # served from local Postgres, so the per-IP floor no longer applies -- it exists
-# to protect MusicBrainz from us. Still paced, not unbounded: searches passing
-# through the forwarder reach upstream, and the mirror's Postgres is a shared
-# 8-vCPU box rather than an infinite resource.
+# to protect MusicBrainz from us, and we are no longer asking MusicBrainz.
+#
+# MEASURED 2026-08-28 against the deployed mirror (8 vCPU, on-box load sweep, so
+# no network in the way). The number below is 20 req/s:
+#
+#     offered   achieved   p50 (release lookup, full inc=)
+#        2/s       2.0/s      85 ms   <- idle reference
+#       20/s      19.9/s      86 ms   <- this profile: indistinguishable from idle
+#       40/s      39.5/s     115 ms
+#       80/s      48.0/s    2283 ms   <- saturated
+#
+# The hard ceiling is ~47 req/s for lookups (~66/s for browses), and it is the
+# MIRROR, not the forwarder: driving :5000 directly plateaus at the same rate,
+# and the forwarder sits at 0.01% CPU while the web service and Postgres take
+# 230% and 192%. At saturation the box's load average passes its core count, so
+# it is queueing, not merely busy.
+#
+# 20 req/s therefore costs the mirror nothing measurable while leaving ~2.4x
+# headroom. Worth knowing before raising it: with 3 beets installs at their own
+# 4 req/s ceiling, the aggregate is ~32 req/s, about 68% of that ceiling -- and
+# nothing enforces an aggregate limit, so the remaining headroom is the only
+# thing absorbing a burst.
 _RATE_PROFILE_LOCAL = dict(min_sleep=0.05, max_sleep=0.5, headroom=0)
 
 
