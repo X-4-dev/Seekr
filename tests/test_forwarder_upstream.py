@@ -296,6 +296,78 @@ class GlobalLimiterConcurrencyTest(unittest.TestCase):
         )
 
 
+class ClientTimeoutBudgetTest(unittest.TestCase):
+    """The forwarder must answer inside the CLIENT's patience, not the proxy's.
+
+    beets sets timeout=10 on every request (beetsplug/_utils/requests.py:99) and
+    then retries up to 6 times. A response arriving after 10s is worthless: the
+    client abandoned the connection and re-asked, so a slow success spends
+    upstream budget twice and turns one search into up to seven.
+
+    These numbers were WRONG in the first cut -- queue 30s and read 45s, giving a
+    75s worst case against a 10s client -- because they were reasoned from what
+    the proxy can manage rather than from what the caller will wait for.
+    """
+
+    # beetsplug/_utils/requests.py:99 -- kwargs.setdefault("timeout", 10)
+    BEETS_CLIENT_TIMEOUT = 10.0
+
+    def test_a_single_attempt_fits_inside_the_client_timeout(self):
+        cfg = Config.from_env({})
+        single_attempt = cfg.queue_max_wait + cfg.connect_timeout + cfg.read_timeout
+        self.assertLess(
+            single_attempt, self.BEETS_CLIENT_TIMEOUT,
+            f"queue({cfg.queue_max_wait}) + connect({cfg.connect_timeout}) + "
+            f"read({cfg.read_timeout}) = {single_attempt}s, which the client "
+            f"({self.BEETS_CLIENT_TIMEOUT}s) will not wait for",
+        )
+
+    def test_queue_wait_alone_is_a_small_fraction_of_the_budget(self):
+        # Queueing is the one delay that buys the caller nothing at all -- it is
+        # not even work, just waiting for a turn.
+        cfg = Config.from_env({})
+        self.assertLessEqual(cfg.queue_max_wait, self.BEETS_CLIENT_TIMEOUT * 0.25)
+
+    def test_timeouts_are_configurable(self):
+        cfg = Config.from_env({
+            "MBF_CONNECT_TIMEOUT": "1.5", "MBF_READ_TIMEOUT": "4",
+        })
+        self.assertEqual(cfg.connect_timeout, 1.5)
+        self.assertEqual(cfg.read_timeout, 4.0)
+
+    def test_the_configured_timeouts_reach_the_request(self):
+        # Assert on what is PASSED to requests, not on a successful call: a
+        # hardcoded constant left behind would still return 200.
+        seen = {}
+
+        class _Sess:
+            headers = {}
+
+            def get(self, *a, **k):
+                seen["timeout"] = k.get("timeout")
+
+                class _R:
+                    status_code = 200
+                    content = b'{"count":1}'
+
+                return _R()
+
+            def close(self):
+                pass
+
+        cfg = Config.from_env({
+            "MBF_CONNECT_TIMEOUT": "2", "MBF_READ_TIMEOUT": "5",
+            "MBF_GLOBAL_RATE": "1000",
+        })
+        up = Upstream(cfg, Metrics(), session_factory=lambda _p: _Sess(),
+                      rate_limiter_factory=_no_sleep)
+        try:
+            up.search("/ws/2/release", "query=x")
+        finally:
+            up.close()
+        self.assertEqual(seen["timeout"], (2.0, 5.0))
+
+
 class RetryBudgetTest(unittest.TestCase):
     """The forwarder's upstream budget must be bounded in wall time.
 

@@ -44,6 +44,8 @@ class Config:
     retry_total: int
     retry_status: int
     retry_backoff: float
+    connect_timeout: float
+    read_timeout: float
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -60,7 +62,18 @@ class Config:
             proxy_url=proxy.rstrip("/") or None,
             lane_count=_int(e, "MBF_LANE_COUNT", 4),
             global_rate=_float(e, "MBF_GLOBAL_RATE", 3.0),
-            queue_max_wait=_float(e, "MBF_QUEUE_MAX_WAIT", 30.0),
+            # THE CLIENT'S PATIENCE IS THE BUDGET. beets sets timeout=10 on every
+            # request (beetsplug/_utils/requests.py:99) and then retries up to 6
+            # times. Anything this service does after 10s is work nobody is
+            # waiting for: beets has already abandoned the connection and
+            # re-asked, so a slow success costs upstream budget twice and turns
+            # one search into up to seven.
+            #
+            # Envelope for a single attempt: queue 2 + connect 2 + read 5 = 9s,
+            # inside the 10s. The retry path can exceed it deliberately -- by
+            # then upstream is unhealthy and letting beets retry is the correct
+            # outcome, because the client is where the timeout budget lives.
+            queue_max_wait=_float(e, "MBF_QUEUE_MAX_WAIT", 2.0),
             cache_path=_str(e, "MBF_CACHE_PATH", "/data/search_cache.db"),
             cache_ttl_positive=_int(e, "MBF_CACHE_TTL_POSITIVE", 7 * 86400),
             cache_ttl_negative=_int(e, "MBF_CACHE_TTL_NEGATIVE", 86400),
@@ -70,7 +83,13 @@ class Config:
             # and wrong here: beets would time out and retry long before that,
             # multiplying the load instead of waiting it out. Measured once at
             # 130.4s against a real upstream 503.
-            retry_total=_int(e, "MBF_RETRY_TOTAL", 4),
-            retry_status=_int(e, "MBF_RETRY_STATUS", 2),
+            retry_total=_int(e, "MBF_RETRY_TOTAL", 2),
+            retry_status=_int(e, "MBF_RETRY_STATUS", 1),
             retry_backoff=_float(e, "MBF_RETRY_BACKOFF", 0.5),
+            # Deliberately short. An earlier read_timeout of 45s was chosen
+            # because a 13.9s response from a distant VPN exit is healthy for the
+            # PROXY -- but that reasoning ignored the client, which gave up at
+            # 10s. A slow exit is now a fast failure rather than wasted work.
+            connect_timeout=_float(e, "MBF_CONNECT_TIMEOUT", 2.0),
+            read_timeout=_float(e, "MBF_READ_TIMEOUT", 5.0),
         )

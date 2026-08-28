@@ -25,10 +25,9 @@ from forwarder.config import Config
 from forwarder.metrics import Metrics
 from sources._lanes import Lane, LanePool, RateLimiter, bounded_retry, build_session
 
-CONNECT_TIMEOUT = 10
-# Generous: proxy lanes are VPN exits in different countries and a 13.9s response
-# is healthy, not a fault. A tight read timeout here would fail closed constantly.
-READ_TIMEOUT = 45
+# Timeouts are config (MBF_CONNECT_TIMEOUT / MBF_READ_TIMEOUT). They are bounded
+# by the CLIENT's patience, not by what the proxy can manage: beets abandons a
+# request after 10s, so a response that arrives later is work nobody wanted.
 
 # Mirrors sources/musicbrainz.py:_RATE_PROFILE_PER_LANE exactly. MB's floor is
 # 1 req/s per source IP and each lane pins to one IP, so pacing the lane paces
@@ -158,7 +157,7 @@ class Upstream:
             resp = session.get(
                 url,
                 params=query_string,
-                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+                timeout=(self._cfg.connect_timeout, self._cfg.read_timeout),
             )
             return resp.status_code, resp.content
         except requests.RequestException:

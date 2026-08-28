@@ -42,14 +42,36 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_PROXY_URL` | *(none)* | empty means no proxy, not a proxy of `""` |
 | `MBF_LANE_COUNT` | `4` | one persistent connection each; the rotator gives each a different exit IP |
 | `MBF_GLOBAL_RATE` | `3.0` | aggregate upstream searches/sec across **all** clients |
-| `MBF_QUEUE_MAX_WAIT` | `30.0` | beyond this a search takes the direct escape rather than queueing |
+| `MBF_QUEUE_MAX_WAIT` | `2.0` | beyond this a search takes the direct escape rather than queueing |
 | `MBF_CACHE_PATH` | `/data/search_cache.db` | |
 | `MBF_CACHE_TTL_POSITIVE` | `604800` (7 d) | |
 | `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
 | `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
-| `MBF_RETRY_TOTAL` | `4` | upstream retry budget, all types combined |
-| `MBF_RETRY_STATUS` | `2` | retries on 5xx specifically — capped below total on purpose |
+| `MBF_CONNECT_TIMEOUT` | `2.0` | upstream connect timeout |
+| `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout |
+| `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
+| `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
 | `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
+
+### The client's patience is the budget
+
+**beets abandons any request after 10 seconds** (`beetsplug/_utils/requests.py:99` sets
+`timeout=10`) and then retries up to six times. Everything this service does after that
+point is work nobody is waiting for: the client has already re-asked, so a slow success
+spends upstream budget twice and turns one search into as many as seven.
+
+Every timeout here is therefore sized against **10 s**, not against what the proxy can
+manage. A single attempt is `queue 2 + connect 2 + read 5 = 9 s`, inside the budget. The
+retry path may exceed it deliberately — by then upstream is unhealthy, and letting beets
+retry is correct, because the client is where the timeout budget lives.
+
+This was wrong in the first cut: queue 30 s and read 45 s, a **75 s** worst case against a
+10 s client. The 45 s came from measuring the proxy (a 13.9 s response from a distant VPN
+exit is healthy *for the proxy*) and forgetting to ask whether anyone would still be
+listening. A slow exit is now a fast failure rather than wasted work.
+
+`tests/test_forwarder_upstream.py::ClientTimeoutBudgetTest` pins this, so the numbers
+cannot drift back without turning red.
 
 ### Why the retry budget is bounded
 
