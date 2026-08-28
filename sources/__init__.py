@@ -10,7 +10,8 @@ Rate limiter design:
   - Sleep happens outside the lock so concurrent threads can serialize their
     sleeps independently rather than blocking each other.
 
-Lane model:
+Lane model (RateLimiter, Lane, LanePool and build_session now live in
+sources/_lanes.py and are re-exported here):
   - BaseClient owns a LanePool of N lanes. A lane is a persistent connection
     (pool_maxsize=1) with its own RateLimiter. Behind a connection-bound
     sticky proxy each lane pins to one exit IP for its lifetime, so throttling
@@ -25,22 +26,30 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterable, Iterator, Optional
+from typing import Callable, Iterable, Optional
 
 import requests
-from requests.adapters import HTTPAdapter
 from urllib3.exceptions import (
     ConnectTimeoutError as _Urllib3ConnectTimeoutError,
     ReadTimeoutError as _Urllib3ReadTimeoutError,
 )
-from urllib3.util.retry import Retry
+
+# The rate limiter, the lane model and the per-lane session builder live in
+# sources/_lanes.py so the MusicBrainz forwarder can reuse them without
+# importing Seekr. Re-exported here because every existing importer says
+# `from sources import RateLimiter` and must keep working.
+from sources._lanes import (  # noqa: F401
+    MAX_RETRY_AFTER,
+    Lane,
+    LanePool,
+    RateLimiter,
+    build_session,
+)
 
 log = logging.getLogger(__name__)
 
@@ -53,12 +62,6 @@ log = logging.getLogger(__name__)
 # than waiting.
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 30
-
-# Ceiling on how long a 429's Retry-After can make us sleep. The sleep holds
-# the lane (and the borrowing thread) for its whole duration, so an absurd or
-# hostile header value must not be able to park a lane for hours.
-MAX_RETRY_AFTER = 300
-
 
 class SourceUnavailable(RuntimeError):
     """A source did not answer: transport failure, 5xx, a throttle that
@@ -184,103 +187,6 @@ class RemoteArtistMeta:
     bio: Optional[str] = None     # plain-text biography
 
 
-class RateLimiter:
-    """
-    Adaptive rate limiter that respects server-provided remaining-call hints.
-
-    `acquire()` blocks the caller for the right amount of time before returning,
-    but does NOT hold the lock during the sleep — only during counter reads.
-    """
-
-    def __init__(
-        self,
-        *,
-        min_sleep: float,
-        max_sleep: float,
-        window_seconds: int = 60,
-        headroom: int = 10,
-    ):
-        self._lock = threading.Lock()
-        self._min_sleep = min_sleep
-        self._max_sleep = max_sleep
-        self._window_seconds = window_seconds
-        self._headroom = headroom
-        self._remaining: Optional[int] = None  # None = no info yet
-        self._next_call_at = 0.0
-
-    def acquire(self) -> None:
-        """Block until it's safe to make a request, then return."""
-        with self._lock:
-            now = time.monotonic()
-
-            if self._remaining is not None and self._remaining <= 0:
-                sleep_for = self._window_seconds + 5
-            elif self._remaining is not None and self._remaining < self._headroom:
-                # Linearly scale sleep as we approach the limit
-                scale = 1 - (self._remaining / self._headroom)
-                sleep_for = max(self._min_sleep, self._max_sleep * scale)
-            else:
-                sleep_for = self._min_sleep
-
-            wake_at = max(now + sleep_for, self._next_call_at)
-            self._next_call_at = wake_at + self._min_sleep
-            wait = wake_at - now
-
-        if wait > 0:
-            time.sleep(wait)
-
-    def update_from_headers(
-        self,
-        remaining_header: Optional[str],
-    ) -> None:
-        if remaining_header is None:
-            return
-        try:
-            value = int(remaining_header)
-        except (TypeError, ValueError):
-            return
-        with self._lock:
-            self._remaining = value
-
-
-@dataclass(slots=True)
-class Lane:
-    """One persistent connection plus its own rate limiter. Behind a
-    connection-bound sticky proxy a lane pins to a single exit IP for its
-    lifetime, so pacing the lane paces that IP."""
-
-    session: requests.Session
-    limiter: RateLimiter
-
-
-class LanePool:
-    """A fixed set of lanes, checked out one request at a time.
-
-    borrow() hands out a free lane and blocks when all are busy, so in-flight
-    requests never exceed the lane count and a lane's single connection is
-    never used concurrently (which would spawn an ephemeral connection on a
-    different IP and break per-IP accounting).
-    """
-
-    def __init__(self, lanes: list[Lane]):
-        self._lanes = lanes
-        self._free: "queue.Queue[Lane]" = queue.Queue()
-        for lane in lanes:
-            self._free.put(lane)
-
-    @contextmanager
-    def borrow(self) -> Iterator[Lane]:
-        lane = self._free.get()
-        try:
-            yield lane
-        finally:
-            self._free.put(lane)
-
-    def close(self) -> None:
-        for lane in self._lanes:
-            lane.session.close()
-
-
 class BaseClient:
     """Shared HTTP plumbing: retries, per-lane pooling, structured GET with
     rate limiting. Owns a LanePool of N lanes (N = proxy IP count when
@@ -331,7 +237,7 @@ class BaseClient:
         # maps one-to-one onto per-IP throttling behind a sticky proxy.
         lanes = [
             Lane(
-                session=self._build_session(
+                session=build_session(
                     user_agent=user_agent,
                     proxy_url=proxy_url,
                     disable_keepalive=disable_keepalive,
@@ -342,69 +248,6 @@ class BaseClient:
             for _ in range(max(1, lane_count))
         ]
         self._pool = LanePool(lanes)
-
-    @staticmethod
-    def _build_session(
-        *,
-        user_agent: str,
-        proxy_url: Optional[str],
-        disable_keepalive: bool,
-        default_headers: Optional[dict],
-    ) -> requests.Session:
-        session = requests.Session()
-        retry = Retry(
-            # total caps ALL retry types combined (connect + read + status).
-            # Keep it high enough that a flurry of mixed failures doesn't
-            # exhaust the budget before legitimate retries can succeed.
-            total=8,
-            connect=5,
-            read=3,
-            # 0.5 * 2^n backoff: ~0.5, 1, 2, 4, 8s between attempts.
-            # Lower than the urllib3 default because for our workload most
-            # retries are recovering from individual stuck calls rather than
-            # backing off from server overload — the 429 path handles
-            # genuine rate-limit cases separately.
-            backoff_factor=0.5,
-            status_forcelist=(500, 502, 503, 504),
-            allowed_methods=frozenset(["GET"]),
-            respect_retry_after_header=True,
-            # Don't raise on retryable status codes — let our handler decide.
-            raise_on_status=False,
-        )
-        # One connection per lane: a lane pins to a single exit IP, so its pool
-        # holds exactly one connection. pool_block=True makes any accidental
-        # concurrent reuse wait rather than open an ephemeral second connection
-        # (which would draw a different IP and break per-IP accounting) — the
-        # LanePool checkout already guarantees one-at-a-time use, so this is a
-        # belt-and-suspenders guard. Each source talks to a single API host, so
-        # one cached pool (pool_connections=1) is sufficient.
-        adapter = HTTPAdapter(
-            max_retries=retry,
-            pool_connections=1,
-            pool_maxsize=1,
-            pool_block=True,
-        )
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        session.headers["User-Agent"] = user_agent
-        session.headers["Accept"] = "application/json"
-        if default_headers:
-            session.headers.update(default_headers)
-
-        if disable_keepalive:
-            # Force a fresh TCP/TLS connection for every request. Useful
-            # for servers (MusicBrainz, notably) that aggressively close
-            # pooled connections under load, causing intermittent
-            # SSLError(WRONG_VERSION_NUMBER) when urllib3 sends on a
-            # half-closed socket. Costs one TLS handshake per request,
-            # but at MB's 1 req/sec limit that's negligible overhead.
-            session.headers["Connection"] = "close"
-
-        if proxy_url:
-            # Single URL applies to both schemes. Upstream rotator handles
-            # IP cycling; we just forward.
-            session.proxies = {"http": proxy_url, "https": proxy_url}
-        return session
 
     def close(self) -> None:
         self._pool.close()
