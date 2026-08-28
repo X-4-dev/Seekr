@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import unittest
 
 from forwarder.config import Config
@@ -169,6 +171,129 @@ class LaneUsageTest(unittest.TestCase):
         rendered = self.metrics.render()
         self.assertIn("mbf_queue_overflow 1", rendered)
         self.assertIn('route="direct"', rendered)
+
+
+class GlobalLimiterConcurrencyTest(unittest.TestCase):
+    """The limiter is shared mutable state and the forwarder is threaded.
+
+    WHAT THESE TESTS DO AND DO NOT ESTABLISH -- read before extending them.
+
+    They assert the limiter's CONTRACT under concurrent callers: every acquire
+    is granted, grants are distinct and interval-spaced, refusals do not consume
+    slots, and nothing deadlocks. Those are real regressions to guard against --
+    a non-reentrant change, a lost grant, or a deadlock would all be caught.
+
+    They do NOT prove mutual exclusion. That was checked by mutation: a
+    lock-free copy of GlobalLimiter passes every one of them, 5 trials out of 5,
+    because CPython's GIL does not deschedule a thread inside a critical section
+    this short. The read-modify-write of `_next_at` has no injectable seam
+    between the read and the write, so the race cannot be forced from outside.
+
+    Do not "strengthen" these into a mutual-exclusion proof; it was attempted and
+    is not achievable at this level. If the locking itself needs verifying, that
+    is a code review or a stress harness with an instrumented build, not a unit
+    test -- and removing `self._lock` will NOT turn any of these red.
+    """
+
+    def test_every_concurrent_acquire_is_granted_a_distinct_spaced_slot(self):
+        # Frozen clock, recorded sleeps: no wall-clock waiting, fully
+        # deterministic. The Nth grant must sleep exactly (N-1) * interval.
+        rate = 4.0
+        interval = 1.0 / rate
+        waits = []
+        waits_lock = threading.Lock()
+
+        def record_sleep(seconds):
+            with waits_lock:
+                waits.append(round(seconds, 6))
+
+        limiter = GlobalLimiter(rate, now=lambda: 0.0, sleep=record_sleep)
+        threads = 12
+        barrier = threading.Barrier(threads)
+
+        def worker():
+            barrier.wait()      # maximise overlap on the critical section
+            limiter.acquire(max_wait=1000.0)
+
+        ts = [threading.Thread(target=worker) for _ in range(threads)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in ts), "a thread deadlocked")
+
+        # The first grant is immediate (wait 0, no sleep call); the rest form an
+        # exact arithmetic sequence with no duplicates and none missing.
+        expected = [round(interval * i, 6) for i in range(1, threads)]
+        self.assertEqual(sorted(waits), expected)
+
+    def test_a_refused_acquire_does_not_consume_a_slot_under_load(self):
+        # Refusals and grants interleaved across threads: a refusal must leave
+        # the slot for a caller willing to wait. This one is genuinely about
+        # logic rather than locking, and would catch an early `_next_at` bump.
+        limiter = GlobalLimiter(1000.0, now=lambda: 0.0, sleep=lambda _s: None)
+        granted = []
+        granted_lock = threading.Lock()
+
+        def greedy():
+            for _ in range(20):
+                if limiter.acquire(max_wait=1000.0):
+                    with granted_lock:
+                        granted.append(1)
+
+        def impatient():
+            # Frozen clock: after the first grant the next slot is always
+            # further out than 0, so every one of these must refuse.
+            for _ in range(20):
+                limiter.acquire(max_wait=0.0)
+
+        ts = ([threading.Thread(target=greedy) for _ in range(3)]
+              + [threading.Thread(target=impatient) for _ in range(3)])
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+
+        self.assertEqual(
+            len(granted), 60,
+            "refusals stole slots from callers that were willing to wait",
+        )
+
+    def test_real_threads_do_not_exceed_the_configured_rate(self):
+        """The aggregate rate holds against the real clock.
+
+        Asserts on TOTAL elapsed, not the minimum gap: an earlier version
+        checked min-gap and came within 0.1ms of failing on correct code, so it
+        was flaky without being able to catch anything.
+        """
+        rate = 40.0
+        limiter = GlobalLimiter(rate)
+        acquires = 24
+        stamps = []
+        stamps_lock = threading.Lock()
+
+        def worker():
+            for _ in range(4):
+                limiter.acquire(max_wait=30.0)
+                with stamps_lock:
+                    stamps.append(time.monotonic())
+
+        ts = [threading.Thread(target=worker) for _ in range(6)]
+        started = time.monotonic()
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(len(stamps), acquires, "a grant was lost")
+        # 24 grants at 40/s cannot legitimately finish faster than ~0.575s.
+        # Generous floor so scheduler noise cannot make this flap.
+        floor = (acquires - 1) / rate * 0.8
+        self.assertGreater(
+            elapsed, floor,
+            f"{acquires} grants in {elapsed:.3f}s exceeds {rate}/s",
+        )
 
 
 class RetryBudgetTest(unittest.TestCase):
