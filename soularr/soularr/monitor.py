@@ -62,8 +62,15 @@ def classify_album_state(album_entry):
         if f.get("status") and "InProgress" in f["status"].get("state", "")
     ]
     if not in_progress_files:
-        # All files are either done or in a terminal state — not stalled, let
-        # the normal completion/error handlers deal with it
+        # Nothing is moving bytes, so there is no rate to judge and this is not a
+        # stall. Every remaining file is either terminal (done/failed — the
+        # completion and problem handlers deal with it) or still waiting in a
+        # peer's queue. That second case is NOT self-limiting: a queued file has
+        # no byte rate, so it can sit here for the process's whole life while the
+        # album reports "downloading" every poll. It is bounded separately, by
+        # _mark_queue_wedged's per-file queued_polls counter — deliberately not
+        # here, because the stall counter's meaning (consecutive polls of
+        # measured no-progress) does not extend to a file that was never measured.
         return "downloading"
     now = time.time()
     any_measurable = False
@@ -97,6 +104,58 @@ def classify_album_state(album_entry):
         f"for: {album_entry['title']} - {album_entry['artist']}"
     )
     return "downloading"
+
+
+# Consecutive polls a window gate may hold admission shut over an UNCHANGED set of
+# in-flight albums before the driver warns. At the 5s poll this is ~10 minutes —
+# comfortably longer than every per-album bound that frees a slot on its own
+# (stalled_speed_polls ~1min, not_started_grace_polls and queued_grace_polls
+# ~5min each), so a healthy window always turns over well inside it.
+_STUCK_WINDOW_POLLS = 120
+
+
+def _mark_queue_wedged(album_entry):
+    """
+    Per-file counter for tracks sitting in a peer's upload queue without ever
+    starting. Returns the files whose wait has passed queued_grace_polls.
+
+    Closes the one gap between the two bounds that already exist. An album with
+    NO started file is "not_started" and is reclaimed by not_started_grace_polls;
+    an album with an InProgress file that stops moving bytes is caught by the
+    byte-rate detector (stalled_speed_polls). An album that is PARTLY complete
+    with its remainder queued is in neither bucket: the first completed track
+    makes any_started true (so it leaves not_started for good), while a queued
+    track has no byte rate for the stall detector to measure — classify_album_state
+    returns "downloading" and never touches the stall counter. Such an album was
+    never imported (not done), never failed (a queued file is not a problem
+    state) and never re-searched, so it held a window slot for the process's whole
+    life; enough of them pinned `transferring` at max_transferring_albums and
+    admission stopped for good.
+
+    Only counting is done here. The escalation is deliberately NOT a new failure
+    path: a wedged file is handed to handle_failed_file, the same ladder an
+    operator's manual cancel triggers — retry that one file (leaving the album's
+    completed siblings enqueued and on disk) up to max_file_retries, then fail
+    the whole album so it returns to the wanted list and is re-searched.
+
+    A track that starts transferring or reaches any terminal state clears its
+    counter, so the grace only ever counts CONSECUTIVE queued polls.
+    """
+    wedged = []
+    for tracked in album_entry["files"]:
+        status = tracked.get("status") or {}
+        state = status.get("state") or ""
+        # InProgress = moving (the stall detector's job from here). "Completed,
+        # ..." = terminal, success or failure (the completion / problem handlers'
+        # job). Everything else — Queued, Requested, Initializing — is waiting on
+        # the peer, which is what this bound exists for.
+        if "InProgress" in state or "Completed" in state:
+            tracked.pop("queued_polls", None)
+            continue
+        tracked["queued_polls"] = tracked.get("queued_polls", 0) + 1
+        if tracked["queued_polls"] >= soularr.queued_grace_polls:
+            wedged.append(tracked)
+    return wedged
 
 
 def _release_album_load(album_entry):
@@ -650,6 +709,44 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # Marked importing this cycle and skipped from here on; it doesn't
                 # count as "downloading".
                 continue
+        # Bound tracks left waiting in a peer's upload queue. Runs whether or
+        # not the album also has problem files: the two sets are disjoint (a
+        # problem file is terminal, a wedged one is not), and an album carrying a
+        # rejected or errored file across polls still needs its queued siblings
+        # bounded. That unconditional guarantee is what lets handle_rejected
+        # defer on a promising sibling instead of killing the album outright —
+        # without it, deferring would hang the album forever, which is exactly
+        # why that deferral was originally bounded to InProgress files.
+        if album_id in grab_list:
+            wedged = soularr._mark_queue_wedged(grab_list[album_id])
+            for wedged_file in wedged:
+                # Log the crossing only. A wedged file has no error state of its
+                # own, so — unlike a genuinely errored one, which reappears in
+                # `problems` every poll — it must be re-offered to the handler on
+                # every poll for the retry back-off to elapse and the requeue to
+                # fire. The counter climbs monotonically while it waits, so `==`
+                # reports each wedge episode exactly once instead of every poll.
+                if wedged_file["queued_polls"] == soularr.queued_grace_polls:
+                    logger.info(
+                        f"Track queued at {wedged_file['username']} for "
+                        f"{wedged_file['queued_polls']} poll(s) without "
+                        f"starting; treating as failed: {wedged_file['filename']}"
+                    )
+                previous_id = wedged_file.get("id")
+                # Pass the whole wedged set as `problems` so the handler's
+                # "every file failed" guard sees the album accurately: if the
+                # peer has stalled the entire album there is nothing to retry
+                # around, and it is failed as a unit rather than one file at a
+                # time.
+                if handle_failed_file(wedged_file, wedged):
+                    break
+                if wedged_file.get("id") != previous_id:
+                    # The retry was actually re-enqueued (new transfer id). Give
+                    # the fresh transfer a full grace to start before judging it
+                    # wedged again — otherwise the next attempt would be spaced
+                    # only by the retry back-off, which starts at seconds and is
+                    # far too short to conclude a peer's queue is not moving.
+                    wedged_file["queued_polls"] = 0
         # Deleted/imported albums are gone from grab_list by now; anything still
         # tracked here was "downloading" and needs another cycle.
         if album_id in grab_list:
@@ -1126,6 +1223,20 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     import_backlog_warned = False
     # Same, for the slskd availability gate below.
     slskd_down_warned = False
+    # Visibility for the window gates (transferring target / admit ceiling).
+    # Deliberately NOT a transition latch like the two above: those gates closing
+    # means something is wrong, but a full window is this one's whole purpose —
+    # it opens and shuts constantly in normal operation, so logging transitions
+    # would bury the signal in noise. What is genuinely wrong is the SAME albums
+    # holding the window shut, because healthy saturation always turns over as
+    # albums finish and free their slots. So we track how long the gate has been
+    # closed over an UNCHANGED set of in-flight album ids and warn once that
+    # passes _STUCK_WINDOW_POLLS, naming the albums to look at. Without this a
+    # wedged window is completely silent: admission simply stops, the refresher
+    # thread keeps logging its wanted-list fetches, and the daemon looks healthy.
+    gate_held_ids = None
+    gate_held_polls = 0
+    gate_stuck_warned = False
     # Separates imports THIS run launched from residuals a prior run left journaled
     # (see the valve below). Read before the first poll so every launch this run
     # stamps a later import_started_at.
@@ -1179,6 +1290,16 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # Account for any pooled admit tasks that finished since last cycle before
             # computing free slots, so a completed miss frees its window slot promptly.
             _drain_admit_futures()
+            if shutting_down or paused or slskd_down:
+                # Admission is deliberately off, and each of these already reports
+                # itself. Clear the window-gate tracking so the stall it causes is
+                # not later attributed to the transferring target or the ceiling —
+                # the in-flight set does not change while admission is off, so
+                # without this an outage of more than _STUCK_WINDOW_POLLS would
+                # surface as a spurious "the same albums are holding the window"
+                # warning the moment slskd came back.
+                gate_held_ids, gate_held_polls = None, 0
+                gate_stuck_warned = False
             # --- TOP-UP (just-in-time, fresh) ---
             # Skip admission while paused (as well as while shutting down): no new
             # albums are admitted, but in-flight downloads below keep polling to
@@ -1232,6 +1353,48 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                         importing,
                     )
                     import_backlog_warned = False
+                # Which gate is actually holding admission shut this poll? The
+                # import backlog reports itself above, so only the two window
+                # gates are named here. Order matters: transferring is checked
+                # first because it binds at or below the ceiling.
+                gate = None
+                if not import_backlogged and free == 0:
+                    gate = (f"{transferring}/{target} albums transferring"
+                            if transferring >= target
+                            else f"{admitted}/{ceiling} albums admitted")
+                if gate is None:
+                    gate_held_ids, gate_held_polls = None, 0
+                    gate_stuck_warned = False
+                else:
+                    with soularr.grab_list_lock:
+                        current_ids = frozenset(grab_list)
+                    if current_ids == gate_held_ids:
+                        gate_held_polls += 1
+                    else:
+                        # Turnover: some album finished or was admitted, so the
+                        # window is moving even if it is full. Start over.
+                        gate_held_ids = current_ids
+                        gate_held_polls = 1
+                        gate_stuck_warned = False
+                    # Read through the package namespace, like every tunable in
+                    # this file, so it is patchable in tests rather than frozen at
+                    # import time.
+                    if (gate_held_polls >= soularr._STUCK_WINDOW_POLLS
+                            and not gate_stuck_warned):
+                        with soularr.grab_list_lock:
+                            held = [
+                                f"{entry.get('artist')} - {entry.get('title')}"
+                                for entry in list(grab_list.values())[:10]
+                            ]
+                        logger.warning(
+                            "Admission has been gated on %s for %d consecutive "
+                            "poll(s) with no change to the in-flight set — the "
+                            "same album(s) are holding the window open-ended, so "
+                            "nothing new is being downloaded (%d album(s) still "
+                            "pending). Holding: %s",
+                            gate, gate_held_polls, len(backlog), "; ".join(held),
+                        )
+                        gate_stuck_warned = True
                 if free > 0:
                     # popleft_batch pops up to `free` atomically, so a concurrent
                     # refresher remove can't race a separate len()/popleft().

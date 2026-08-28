@@ -121,6 +121,11 @@ not_started_grace_polls = None
 # Times a reclaimed not-started album is re-searched/re-admitted within a run
 # before being accounted as a failure.
 max_admit_retries = None
+# Consecutive poll cycles a single track may sit in a peer's upload queue without
+# starting before it is treated as failed and handed to the file-retry ladder.
+# Covers the partially-complete album that neither not_started_grace_polls nor the
+# byte-rate stall detector can see.
+queued_grace_polls = None
 # === Phase 4.1: transferring-target + admit ceiling ===
 # Target number of albums actively transferring bytes; the windowed driver pauses
 # refill once this many are "downloading". 0 = unset.
@@ -444,10 +449,12 @@ from soularr.search import (  # noqa: E402,F401
     _record_admit_outcome,
 )
 from soularr.monitor import (  # noqa: E402,F401
+    _STUCK_WINDOW_POLLS,
     _poll_cycle,
     _run_threaded_import,
     _release_album_load,
     _apply_not_started_grace,
+    _mark_queue_wedged,
     _resolve_window,
     _remove_album_downloads,
     _importing_counts,

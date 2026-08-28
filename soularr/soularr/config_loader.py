@@ -411,6 +411,15 @@ def load_settings(cfg):
     # within a run before it is accounted as a failure (treated like a no-match,
     # since nothing ever transferred to block a peer over). Floored at 0. Default 2.
     soularr.max_admit_retries = max(0, cfg.getint("Download Settings", "max_admit_retries", fallback=2))
+    # Consecutive poll cycles (at the 5s interval) a single track may sit in a
+    # peer's upload queue without starting before it is treated as a failed
+    # transfer and handed to the max_file_retries ladder. This is the bound for a
+    # PARTLY-complete album whose remainder never starts: its completed tracks
+    # disqualify it from not_started_grace_polls, and a queued file has no byte
+    # rate for stalled_speed_polls to measure, so without this it holds a window
+    # slot forever. Floored at 1. Default 60 (~5min), matching
+    # not_started_grace_polls -- the same question asked of one track.
+    soularr.queued_grace_polls = max(1, cfg.getint("Download Settings", "queued_grace_polls", fallback=60))
     # Phase 4.1: split the single Phase 1 window into a transferring target + an
     # admit ceiling. max_transferring_albums is the number of albums we want
     # actively moving bytes (refill pauses once reached); max_admitted_albums is the

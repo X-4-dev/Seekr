@@ -60,6 +60,7 @@ _DEFAULT_GLOBALS = {
     # existing suite exercises the original batch path byte-for-byte.
     "max_active_albums": 0,
     "not_started_grace_polls": 60,
+    "queued_grace_polls": 60,
     "max_admit_retries": 2,
     # Phase 4.1 transferring-target + admit ceiling. Both 0 (= fall back to the
     # Phase 1 max_active_albums mapping) so the existing suite is unaffected.
