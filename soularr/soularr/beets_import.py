@@ -515,7 +515,7 @@ def _invoke_beets(entries, config_dir, budget=None):
     # right for correctness would be absent on every existing deploy. `-c` layers an
     # overlay over the seeded config, so Soularr owns the staging path outright and
     # an operator's edits to the rest of their config are untouched.
-    overlay = _write_staging_overlay(config_dir, soularr.beets_staging_dir)
+    overlay = _write_beets_overlay(config_dir, soularr.beets_staging_dir)
     if overlay:
         cmd += ["-c", overlay]
     cmd += ["import", "-q", "-l", log_path] + folders
@@ -595,30 +595,67 @@ def _yaml_quote(value):
     return '"%s"' % str(value).replace("\\", "/").replace('"', '\\"')
 
 
-def _write_staging_overlay(config_dir, staging_root):
-    """Write the config overlay that stages albums under per-album wrappers.
+def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=None):
+    """Write the run-time `beet -c` overlay. Returns its path, or None.
 
-    Returns its path, or None when no staging root is configured (in which case
-    beets keeps writing wherever the seeded config.yaml says, i.e. the behaviour
-    before this existed).
+    Carries two independent things, either of which alone justifies the file:
+
+      * the staging root and its per-album path templates, and
+      * the MusicBrainz host, pointing beets at the local mirror's forwarder.
+
+    Returns None only when NEITHER is configured, in which case beets keeps using
+    the seeded config.yaml exactly as before.
+
+    All of it is deliberately kept out of /data/beets/config.yaml: run.sh seeds
+    that file once and never reconciles it, so a rebuild does not update it. A
+    setting that has to be right for correctness would therefore be absent on
+    every existing deploy -- the mechanism behind both the silent-no-telemetry
+    and the 100%-park incidents.
     """
-    if not staging_root:
+    if mb_host is None:
+        mb_host = soularr.musicbrainz_host
+    if mb_ratelimit is None:
+        mb_ratelimit = soularr.musicbrainz_ratelimit
+    if not staging_root and not mb_host:
         return None
     path = os.path.join(config_dir, "soularr_staging.yaml")
     try:
         os.makedirs(config_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write("directory: %s\n" % _yaml_quote(staging_root))
-            fh.write("paths:\n")
-            for key, template in sorted(_staging_paths(config_dir).items()):
-                fh.write("  %s: %s\n" % (key, _yaml_quote(template)))
+            if mb_host:
+                # beets IGNORES `ratelimit`/`https` and hard-pins 1 req/s while
+                # host is literally "musicbrainz.org"
+                # (beetsplug/_utils/musicbrainz.py:597). Setting host to anything
+                # else is what makes the other two keys live at all.
+                #
+                # search_limit is deliberately NOT set here: it changes which
+                # candidates beets considers and therefore changes MATCH
+                # decisions, which needs verdict telemetry to justify rather than
+                # riding along with a routing change.
+                fh.write("musicbrainz:\n")
+                fh.write("    host: %s\n" % _yaml_quote(mb_host))
+                fh.write("    https: no\n")
+                fh.write("    ratelimit: %d\n" % int(mb_ratelimit))
+                fh.write("    ratelimit_interval: 1\n")
+            if staging_root:
+                fh.write("directory: %s\n" % _yaml_quote(staging_root))
+                fh.write("paths:\n")
+                for key, template in sorted(_staging_paths(config_dir).items()):
+                    fh.write("  %s: %s\n" % (key, _yaml_quote(template)))
     except OSError:
         logger.exception(
-            "beets: could not write the staging overlay at %s; this run would import "
-            "straight into the destination, so it is being left to fail instead.", path,
+            "beets: could not write the run-time overlay at %s; this run would "
+            "import straight into the destination, so it is being left to fail "
+            "instead.", path,
         )
         raise
     return path
+
+
+def _write_staging_overlay(config_dir, staging_root):
+    """Back-compat alias: the staging half only, for callers that predate the
+    MusicBrainz host override."""
+    return _write_beets_overlay(config_dir, staging_root, mb_host="", mb_ratelimit=4)
 
 
 def beets_library_path():
