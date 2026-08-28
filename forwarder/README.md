@@ -10,8 +10,8 @@ installs and Seekr's own sync — point their MusicBrainz client here instead of
 `musicbrainz.org`. Per request it decides whether the local database can answer, and for
 the ones it cannot, spends a shared rate-limited proxy budget on everyone's behalf.
 
-Design: `docs/superpowers/specs/2026-08-28-mb-forwarder-design.md`.
-Deployment context: `docs/musicbrainz-db-mirror.md`.
+Design: `../docs/musicbrainz/forwarder-design.md`.
+Deployment context: `../docs/musicbrainz/deployment-plan.md`.
 
 ## The three request shapes
 

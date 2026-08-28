@@ -5540,7 +5540,7 @@ def build_sources_from_env(
         # browses from local Postgres. Aim it at the forwarder, never the mirror
         # directly: Seekr issues real `?query=` artist searches that a db-only
         # mirror cannot answer, and only the forwarder routes those upstream.
-        # Empty = musicbrainz.org, unchanged. See docs/musicbrainz-db-mirror.md.
+        # Empty = musicbrainz.org, unchanged. See docs/musicbrainz/README.md.
         mb_api_base=_cfg("MUSICBRAINZ_API_BASE", "").strip(),
         priority_str=_cfg(
             "SOURCE_PRIORITY",

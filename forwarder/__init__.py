@@ -1,4 +1,5 @@
 """The MusicBrainz routing forwarder.
 
-See docs/superpowers/specs/2026-08-28-mb-forwarder-design.md
+See docs/musicbrainz/README.md (operations) and
+docs/musicbrainz/forwarder-design.md (why it is shaped this way).
 """
