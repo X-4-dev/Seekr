@@ -148,6 +148,7 @@ class SourceRegistry:
         proxy_ip_count: int = 1,
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
+        mb_api_base: str = "",
     ):
         if rate_limit_profile == "proxy" and not proxy_url:
             # Without a proxy, 'proxy' mode's N lanes would all exit the one
@@ -166,7 +167,14 @@ class SourceRegistry:
             "read_timeout": read_timeout,
         }
         self.discogs = DiscogsClient(discogs_token, user_agent, **client_kwargs)
-        self.musicbrainz = MusicBrainzClient(mb_token, mb_user_agent, **client_kwargs)
+        # MusicBrainz only: it is the one source with a local mirror. Discogs and
+        # Deezer keep their proxy lanes untouched. Pointing this at the FORWARDER
+        # rather than the mirror is deliberate -- Seekr issues real `?query=`
+        # artist searches that a db-only mirror cannot answer, and only the
+        # forwarder knows to send those upstream.
+        self.musicbrainz = MusicBrainzClient(
+            mb_token, mb_user_agent, api_base=mb_api_base or None, **client_kwargs
+        )
         self.deezer = DeezerClient(deezer_token, user_agent, **client_kwargs)
         # Discovery-only: Last.fm answers tag -> top artists for the importer.
         # It never supplies albums/tracks and is intentionally absent from the
@@ -5527,6 +5535,13 @@ def build_sources_from_env(
             "MB_USER_AGENT",
             "seekr/2.0 ( seekr@example.com )",
         ),
+        # Base URL for MusicBrainz. Point this at the local mirror's FORWARDER
+        # (e.g. http://100.64.10.3:5001/ws/2) to serve lookups and discography
+        # browses from local Postgres. Aim it at the forwarder, never the mirror
+        # directly: Seekr issues real `?query=` artist searches that a db-only
+        # mirror cannot answer, and only the forwarder routes those upstream.
+        # Empty = musicbrainz.org, unchanged. See docs/musicbrainz-db-mirror.md.
+        mb_api_base=_cfg("MUSICBRAINZ_API_BASE", "").strip(),
         priority_str=_cfg(
             "SOURCE_PRIORITY",
             "discogs,musicbrainz,deezer",

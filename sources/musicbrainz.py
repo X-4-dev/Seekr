@@ -86,6 +86,12 @@ _MB_PER_IP_FLOOR = 1.0
 # count — per-lane throttling caps each IP directly.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
+# Talking to the local forwarder, not musicbrainz.org. Lookups and browses are
+# served from local Postgres, so the per-IP floor no longer applies -- it exists
+# to protect MusicBrainz from us. Still paced, not unbounded: searches passing
+# through the forwarder reach upstream, and the mirror's Postgres is a shared
+# 8-vCPU box rather than an infinite resource.
+_RATE_PROFILE_LOCAL = dict(min_sleep=0.05, max_sleep=0.5, headroom=0)
 
 
 def _search_score(artist: dict) -> int:
@@ -199,10 +205,32 @@ class MusicBrainzClient(BaseClient):
         proxy_ip_count: int = 1,
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
+        api_base: Optional[str] = None,
     ):
+        self.api_base = (api_base or API_BASE).rstrip("/")
+
+        # Pointing at the local forwarder changes three things at once, and all
+        # three follow from the same fact: we are no longer talking to
+        # musicbrainz.org.
+        #
+        #   * No proxy. The forwarder is a TAILNET address; routing it through
+        #     the VPN rotator is wrong and would fail. The forwarder reaches
+        #     upstream through the proxy itself, for the searches that need it.
+        #   * One lane. Lanes exist to spread load across exit IPs, and there is
+        #     exactly one forwarder — extra lanes buy no diversity and only
+        #     multiply concurrent load on it.
+        #   * Faster pacing. The per-IP floor protects musicbrainz.org from us;
+        #     lookups and browses now come from local Postgres, and the
+        #     forwarder enforces the upstream ceiling on everyone's behalf.
+        local = self.api_base != API_BASE
+        if local:
+            proxy_url = None
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
-        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
-        lane_count = max(1, proxy_ip_count) if proxied else 1
+        if local:
+            cfg = _RATE_PROFILE_LOCAL
+        else:
+            cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+        lane_count = 1 if local else (max(1, proxy_ip_count) if proxied else 1)
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
@@ -230,11 +258,20 @@ class MusicBrainzClient(BaseClient):
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
 
+    def _url(self, path: str) -> str:
+        """Absolute URLs pass through; everything else hangs off api_base.
+
+        One definition, because four call sites used to interpolate the module
+        constant directly and an override applied to three of four would be worse
+        than no override at all.
+        """
+        return path if path.startswith("http") else f"{self.api_base}{path}"
+
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {"fmt": "json"}
         if params:
             merged.update(params)
-        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        url = self._url(path)
         return self.get_json(url, params=merged)
 
     def get_strict(self, path: str,
@@ -252,7 +289,7 @@ class MusicBrainzClient(BaseClient):
         merged = {"fmt": "json"}
         if params:
             merged.update(params)
-        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        url = self._url(path)
         return self.get_json_strict(url, params=merged)
 
     # ------------------------------------------------------------------
@@ -452,7 +489,7 @@ class MusicBrainzClient(BaseClient):
         if not key:
             return None
         body = self.get_json_strict(
-            f"{API_BASE}/isrc/{key}",
+            self._url(f"/isrc/{key}"),
             params={"fmt": "json", "inc": "artist-credits"},
         )
         if not body:
@@ -643,7 +680,7 @@ class MusicBrainzClient(BaseClient):
         if not url:
             return None
         body = self.get_json_strict(
-            f"{API_BASE}/url",
+            self._url("/url"),
             params={"fmt": "json", "resource": url, "inc": "artist-rels"},
         )
         if not body:
