@@ -3284,6 +3284,11 @@ class Database:
             "release_type": row["release_type"],
             "artistId": row["artist_id"],
             "artistName": row["artist_name"],
+            # Always present, null when the album has no id. Soularr resolves it
+            # to member release MBIDs and hands those to `beet --search-id`, so a
+            # key that appeared only sometimes would make every consumer guess
+            # whether absence meant "no id" or "old server".
+            "mb_release_group_id": row["mb_release_group_id"],
         }
 
     @staticmethod
@@ -3362,6 +3367,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT al.id, al.title, al.year, al.release_type,
+                       al.mb_release_group_id,
                        ar.id AS artist_id, ar.name AS artist_name
                 FROM albums al
                 JOIN artists ar ON ar.id = al.artist_id
@@ -3389,6 +3395,7 @@ class Database:
             rows = conn.execute(
                 f"""
                 SELECT al.id, al.title, al.year, al.release_type,
+                       al.mb_release_group_id,
                        ar.id AS artist_id, ar.name AS artist_name,
                        ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
