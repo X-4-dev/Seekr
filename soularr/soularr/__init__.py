@@ -444,6 +444,9 @@ from soularr.search import (  # noqa: E402,F401
     _collect_candidates,
     _search_and_queue_per_artist,
     _match_album,
+    # Exposed for tests: the plan path's multi-disk enqueue. Called module-locally
+    # by enqueue_plan, so this re-export is for reachability, not dispatch.
+    _enqueue_multi,
     _refill,
     _admit_one,
     _record_admit_outcome,

@@ -584,9 +584,31 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         # Sort + reserve under the lock so concurrent albums don't all pick the
         # same least-loaded peer for their disks.
         with soularr.enqueue_lock:
+            # Ordering, highest priority first:
+            #
+            #   1. a free upload slot — a peer that can start now beats one that
+            #      would only queue, whatever else is true of it;
+            #   2. peers already serving a disc of THIS release — one peer's discs
+            #      come from one rip, so they agree on encoder, tagging and
+            #      quality, and the release has a single peer to fail rather than
+            #      one per disc;
+            #   3. least loaded, then fastest, then name for determinism.
+            #
+            # (2) must sit above (3), not merely exist: each disc's reservation
+            # increments its peer's user_load during this very loop, so without it
+            # the peer that just took disc 1 sorts BEHIND a rival for disc 2 and a
+            # release one peer held in full was still split across peers. The
+            # least-loaded term is there to balance load across ALBUMS; applied
+            # within one album it was working against itself.
+            #
+            # (2) is a preference, never a requirement: a peer that lacks this
+            # disc — or holds it in a folder an earlier disc already claimed —
+            # simply has no candidate here, and the sort falls through.
+            album_peers = {user for user, _ in claimed_sources}
             disk_candidates.sort(key=lambda c: (
-                soularr.user_load.get(c[0], 0),
                 not results[c[0]].get("hasFreeUploadSlot", False),
+                c[0] not in album_peers,
+                soularr.user_load.get(c[0], 0),
                 -results[c[0]].get("uploadSpeed", 0),
                 c[0],
             ))
@@ -906,9 +928,14 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
             soularr._release_reservations(reserved_users)
             return False, None, []
         with soularr.enqueue_lock:
+            # Free slot, then a peer already serving a disc of this release, then
+            # least-loaded — see the matching comment in try_multi_enqueue for why
+            # the release-affinity term has to outrank the load term.
+            album_peers = {user for user, _ in claimed_sources}
             disk_candidates.sort(key=lambda c: (
-                soularr.user_load.get(c[0], 0),
                 not c[5],
+                c[0] not in album_peers,
+                soularr.user_load.get(c[0], 0),
                 -c[4],
                 c[0],
             ))
