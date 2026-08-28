@@ -47,6 +47,23 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_CACHE_TTL_POSITIVE` | `604800` (7 d) | |
 | `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
 | `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
+| `MBF_RETRY_TOTAL` | `4` | upstream retry budget, all types combined |
+| `MBF_RETRY_STATUS` | `2` | retries on 5xx specifically — capped below total on purpose |
+| `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
+
+### Why the retry budget is bounded
+
+Seekr's sync uses `default_retry()` — `total=8`, `backoff_factor=0.5` — which permits
+about **128 s** of cumulative backoff. That is correct for a background job with nothing
+waiting on it, and wrong here. Measured against a real upstream 503, one request was held
+**130.4 s** before returning 503 anyway; beets would have timed out and retried long
+before that, multiplying the load rather than waiting it out.
+
+The forwarder uses `bounded_retry()` instead, capping the 5xx budget (`status`) *below*
+the overall budget (`total`). The asymmetry is deliberate: a dropped connection is cheap
+to retry and worth several attempts, whereas a server answering 503 quickly will keep
+answering 503 and each attempt costs the caller a full backoff. Worst case is now
+**≤16 s**.
 
 ## Deploying
 

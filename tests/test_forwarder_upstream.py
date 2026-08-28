@@ -7,7 +7,7 @@ import unittest
 from forwarder.config import Config
 from forwarder.metrics import Metrics
 from forwarder.upstream import GlobalLimiter, Upstream
-from sources._lanes import RateLimiter
+from sources._lanes import RateLimiter, bounded_retry, default_retry
 
 
 def _no_sleep() -> RateLimiter:
@@ -169,6 +169,54 @@ class LaneUsageTest(unittest.TestCase):
         rendered = self.metrics.render()
         self.assertIn("mbf_queue_overflow 1", rendered)
         self.assertIn('route="direct"', rendered)
+
+
+class RetryBudgetTest(unittest.TestCase):
+    """The forwarder's upstream budget must be bounded in wall time.
+
+    Seekr's sync policy permits ~128s of cumulative backoff (0.5+1+2+4+8+16+32+64),
+    which is right for a background job and wrong for a service with a client
+    waiting: measured at 130.4s against a real upstream 503, by which point beets
+    has timed out and retried, multiplying the load rather than waiting it out.
+    """
+
+    def test_seekr_default_is_left_patient(self):
+        d = default_retry()
+        self.assertEqual(d.total, 8)
+        self.assertEqual(d.backoff_factor, 0.5)
+
+    def test_bounded_retry_caps_status_retries_separately(self):
+        b = bounded_retry(total=4, status=2)
+        self.assertEqual(b.total, 4)
+        self.assertEqual(b.status, 2)
+        # A 503 keeps being a 503; connect failures are cheap and worth more
+        # attempts. That is why status is capped below total.
+        self.assertLess(b.status, b.total)
+
+    def test_worst_case_status_backoff_is_bounded(self):
+        b = bounded_retry(total=4, status=2, backoff_factor=0.5)
+        # Every status retry sleeps at most backoff_max, so the whole status
+        # budget cannot exceed status * backoff_max.
+        self.assertLessEqual(b.status * b.backoff_max, 20.0)
+
+    def test_forwarder_sessions_use_the_bounded_policy(self):
+        cfg = Config.from_env({})
+        up = Upstream(cfg, Metrics(), rate_limiter_factory=_no_sleep)
+        try:
+            adapter = up._pool._lanes[0].session.get_adapter("https://musicbrainz.org")
+            self.assertEqual(adapter.max_retries.total, cfg.retry_total)
+            self.assertEqual(adapter.max_retries.status, cfg.retry_status)
+            self.assertLess(
+                adapter.max_retries.total, default_retry().total,
+                "the forwarder must not inherit the sync policy",
+            )
+        finally:
+            up.close()
+
+    def test_retry_budget_is_configurable(self):
+        cfg = Config.from_env({"MBF_RETRY_TOTAL": "2", "MBF_RETRY_STATUS": "1"})
+        self.assertEqual(cfg.retry_total, 2)
+        self.assertEqual(cfg.retry_status, 1)
 
 
 if __name__ == "__main__":

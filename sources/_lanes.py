@@ -142,20 +142,14 @@ class LanePool:
             lane.session.close()
 
 
-def build_session(
-    *,
-    user_agent: str,
-    proxy_url: Optional[str],
-    disable_keepalive: bool,
-    default_headers: Optional[dict],
-) -> requests.Session:
-    """Build one lane's session, with the retry budget and pooling guards.
+def default_retry() -> Retry:
+    """Seekr's sync retry policy: patient, because nothing is waiting on it.
 
-    Was BaseClient._build_session. Moved here so the forwarder gets exactly this
-    policy rather than a second, drifting copy of it.
+    total=8 with backoff_factor=0.5 permits ~128s of cumulative backoff
+    (0.5+1+2+4+8+16+32+64). That is correct for a background sync and WRONG for
+    anything serving an interactive client -- see bounded_retry().
     """
-    session = requests.Session()
-    retry = Retry(
+    return Retry(
         # total caps ALL retry types combined (connect + read + status).
         # Keep it high enough that a flurry of mixed failures doesn't
         # exhaust the budget before legitimate retries can succeed.
@@ -174,6 +168,60 @@ def build_session(
         # Don't raise on retryable status codes — let our handler decide.
         raise_on_status=False,
     )
+
+
+def bounded_retry(
+    *,
+    total: int,
+    status: int,
+    backoff_factor: float = 0.5,
+    backoff_max: float = 8.0,
+) -> Retry:
+    """A retry policy bounded in WALL TIME, for a service with a client waiting.
+
+    Same shape as default_retry(), but `status` caps retries on 5xx separately
+    from connect/read. That distinction is the point: a dropped connection is
+    cheap to retry and worth several attempts, whereas a server answering 503
+    quickly will keep answering 503, and each attempt costs the caller its full
+    backoff. Under default_retry() a persistent 503 holds the caller for ~128s;
+    the caller has usually given up and retried by then, which multiplies the
+    load rather than waiting it out.
+
+    backoff_max clamps any single sleep, so the budget cannot be dominated by
+    one long tail.
+    """
+    return Retry(
+        total=total,
+        connect=total,
+        read=total,
+        status=status,
+        backoff_factor=backoff_factor,
+        backoff_max=backoff_max,
+        status_forcelist=(500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+
+
+def build_session(
+    *,
+    user_agent: str,
+    proxy_url: Optional[str],
+    disable_keepalive: bool,
+    default_headers: Optional[dict],
+    retry: Optional[Retry] = None,
+) -> requests.Session:
+    """Build one lane's session, with the retry budget and pooling guards.
+
+    Was BaseClient._build_session. Moved here so the forwarder gets exactly this
+    policy rather than a second, drifting copy of it.
+
+    `retry` defaults to Seekr's sync policy (default_retry). Pass bounded_retry()
+    when a client is waiting on the response.
+    """
+    session = requests.Session()
+    retry = retry if retry is not None else default_retry()
     # One connection per lane: a lane pins to a single exit IP, so its pool
     # holds exactly one connection. pool_block=True makes any accidental
     # concurrent reuse wait rather than open an ephemeral second connection

@@ -23,7 +23,7 @@ import requests
 
 from forwarder.config import Config
 from forwarder.metrics import Metrics
-from sources._lanes import Lane, LanePool, RateLimiter, build_session
+from sources._lanes import Lane, LanePool, RateLimiter, bounded_retry, build_session
 
 CONNECT_TIMEOUT = 10
 # Generous: proxy lanes are VPN exits in different countries and a 13.9s response
@@ -112,6 +112,12 @@ class Upstream:
             proxy_url=proxy_url,
             disable_keepalive=proxy_url is None,
             default_headers=None,
+            # BOUNDED, unlike Seekr's sync default. A client is waiting on this.
+            retry=bounded_retry(
+                total=self._cfg.retry_total,
+                status=self._cfg.retry_status,
+                backoff_factor=self._cfg.retry_backoff,
+            ),
         )
 
     def search(self, path: str, query_string: str) -> Tuple[int, bytes]:

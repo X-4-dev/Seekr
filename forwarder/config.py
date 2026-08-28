@@ -41,6 +41,9 @@ class Config:
     cache_ttl_positive: int
     cache_ttl_negative: int
     user_agent: str
+    retry_total: int
+    retry_status: int
+    retry_backoff: float
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -62,4 +65,12 @@ class Config:
             cache_ttl_positive=_int(e, "MBF_CACHE_TTL_POSITIVE", 7 * 86400),
             cache_ttl_negative=_int(e, "MBF_CACHE_TTL_NEGATIVE", 86400),
             user_agent=_str(e, "MBF_USER_AGENT", DEFAULT_USER_AGENT),
+            # Bounded because a client is waiting. Seekr's sync policy permits
+            # ~128s of cumulative backoff, which is right for a background job
+            # and wrong here: beets would time out and retry long before that,
+            # multiplying the load instead of waiting it out. Measured once at
+            # 130.4s against a real upstream 503.
+            retry_total=_int(e, "MBF_RETRY_TOTAL", 4),
+            retry_status=_int(e, "MBF_RETRY_STATUS", 2),
+            retry_backoff=_float(e, "MBF_RETRY_BACKOFF", 0.5),
         )
