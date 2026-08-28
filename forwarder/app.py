@@ -104,8 +104,7 @@ class Forwarder:
         # LOOKUP, BROWSE and UNKNOWN all go to the mirror. Sending an
         # unrecognised shape there makes a wrong guess visible as an error
         # rather than silently generating upstream traffic.
-        status, body = self._mirror_get(path, query_string)
-        return status, body, "mirror"
+        return self._mirror_get(path, query_string)
 
     def _search(self, path, query_string, params):
         key = cache_key(path, params)
@@ -129,19 +128,27 @@ class Forwarder:
         return status, body, "upstream"
 
     def _mirror_get(self, path, query_string):
+        """Serve from the mirror, or fall back upstream. Returns the route too.
+
+        The route MUST distinguish the fallback. Reporting "mirror" for a request
+        that actually went upstream is the exact invisible degradation this
+        service exists to make visible: the deployment could run for months on
+        the fallback path with every log line claiming the mirror served it.
+        """
         url = f"{self._cfg.mirror_url}{path}"
         try:
             resp = self._mirror.get(
                 url, params=query_string,
                 timeout=(MIRROR_CONNECT_TIMEOUT, MIRROR_READ_TIMEOUT),
             )
-            return resp.status_code, resp.content
+            return resp.status_code, resp.content, "mirror"
         except requests.RequestException:
             # Mirror down: fall back upstream. A mirror outage turns ~10 free
             # lookups per album into upstream requests, so this MUST go through
             # the metered path, never straight out.
             self._metrics.incr("mirror_unreachable")
-            return self._upstream.search(path, query_string)
+            status, body = self._upstream.search(path, query_string)
+            return status, body, "mirror_fallback"
 
     @staticmethod
     def _respond(start_response, status, body, content_type):

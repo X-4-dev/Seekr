@@ -122,6 +122,11 @@ class IntegrationTest(unittest.TestCase):
             "a mirror outage must degrade to upstream, not error",
         )
         self.assertIn("mirror_unreachable", self.metrics.render())
+        # The route must say it FELL BACK. Labelling this "mirror" would let a
+        # deployment run for months on the upstream path with every log line
+        # claiming the mirror served it.
+        self.assertIn('route="mirror_fallback"', self.metrics.render())
+        self.assertNotIn('route="mirror"', self.metrics.render())
 
     def test_cache_unavailable_still_serves(self):
         self.cache.close()  # subsequent cache calls raise
