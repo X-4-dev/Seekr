@@ -1023,9 +1023,15 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
     for ft_plan in plan["filetypes"]:
         allowed_filetype = ft_plan["filetype"]
         match_info = {}
-        ok, downloads, reserved = _enqueue_single(album, ft_plan["single"], allowed_filetype, match_info)
+        # Qualified, like every other helper the tests reach (_refill, _admit_one,
+        # _collect_candidates): the package re-export only makes a module-local
+        # function importable, so a bare call here would ignore a patched
+        # soularr._enqueue_* and silently run the real one.
+        ok, downloads, reserved = soularr._enqueue_single(
+            album, ft_plan["single"], allowed_filetype, match_info)
         if not ok and ft_plan["multi"]:
-            ok, downloads, reserved = _enqueue_multi(album, ft_plan["multi"], allowed_filetype, match_info)
+            ok, downloads, reserved = soularr._enqueue_multi(
+                album, ft_plan["multi"], allowed_filetype, match_info)
         if ok:
             entry = {
                 "files": downloads,

@@ -274,3 +274,43 @@ class TestEnqueueMultiAffinity:
         assert ok is False
         assert enqueued == []
         assert s.user_load.get("u", 0) == 0, "reservations must be released"
+
+
+class TestEnqueuePlanDispatch:
+    """
+    The package re-export must be the dispatch point, not just reachability.
+
+    soularr/__init__ re-exports a module's private helpers so tests can reach
+    them, but a module-local caller invoking the bare name ignores anything
+    patched onto the soularr namespace — the patch appears to work, the real
+    function runs, and the test passes for the wrong reason. enqueue_plan calls
+    both halves qualified so that cannot happen here.
+    """
+
+    def _plan(self):
+        album = {"id": 1, "title": "Album", "artistName": "Artist",
+                 "releaseDate": "2020-01-01"}
+        return {"album": album, "album_id": 1, "track_count": 1,
+                "filetypes": [{"filetype": "flac", "single": [], "multi": [{}]}]}
+
+    def test_patching_the_single_half_intercepts(self, s, monkeypatch):
+        called = []
+        monkeypatch.setattr(s, "_enqueue_single",
+                            lambda *a, **k: called.append("single") or (False, None, []))
+        monkeypatch.setattr(s, "_enqueue_multi",
+                            lambda *a, **k: called.append("multi") or (False, None, []))
+        s.enqueue_plan(self._plan(), {}, [], record_no_match=False)
+        assert called == ["single", "multi"], (
+            "both halves must dispatch through the soularr namespace"
+        )
+
+    def test_a_successful_single_skips_multi(self, s, monkeypatch):
+        called = []
+        monkeypatch.setattr(s, "_enqueue_single",
+                            lambda *a, **k: called.append("single")
+                            or (True, [{"filename": "x", "id": "1"}], ["u"]))
+        monkeypatch.setattr(s, "_enqueue_multi",
+                            lambda *a, **k: called.append("multi") or (False, None, []))
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        s.enqueue_plan(self._plan(), {}, [], record_no_match=False)
+        assert called == ["single"]
