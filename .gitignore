@@ -49,3 +49,5 @@ test-environment/e2e-harness/*.json
 # Production diagnostics copied off the Windows Server for a post-mortem: full library
 # listings, server paths and operator log lines. Evidence, never source.
 tools/pn-pipeline/production_logs/
+
+tools/mb-server/
