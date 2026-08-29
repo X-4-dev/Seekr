@@ -6,6 +6,18 @@
 #Default interval is 300 seconds (5 minutes) if not set
 INTERVAL=${SCRIPT_INTERVAL:-300}
 
+#Record the container's OWN arguments where the `docker exec` tools can find them.
+#Everything below forwards "$@" to the Python it launches, but import-missing and
+#force-import forward only what the OPERATOR typed and otherwise fall back to a
+#hardcoded /data -- so they matched the daemon only while this container was started
+#with no arguments. Start it with `--config-dir /config` and the reviewer reads the
+#wrong config.ini without complaint (either path loads) while force-import writes a
+#control command the daemon never reads and still reports success.
+#NUL-separated so a path containing spaces survives; read by
+#config_loader.read_daemon_argv, whose soularr.DAEMON_ARGV_PATH must match this path.
+#/tmp, not /run: the shipped compose runs this container as a non-root user.
+printf '%s\0' "$@" > /tmp/soularr.argv 2>/dev/null || true
+
 #Seed the beets config (optional import backend) into the mounted BEETSDIR on first
 #boot so it persists on /data and stays operator-editable without rebuilding the
 #image. Only copies when the destination config is absent — never clobbers edits.

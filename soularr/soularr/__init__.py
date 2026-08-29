@@ -80,6 +80,13 @@ beets_staging_dir = None
 # literally "musicbrainz.org" (beetsplug/_utils/musicbrainz.py:597); those keys
 # only become live once host is something else. Unset = talk to musicbrainz.org
 # directly, i.e. the behaviour before this key existed.
+# Where run.sh records the container's OWN arguments, so the `docker exec` tools
+# (import-missing, force-import) resolve the same --config-dir/--var-dir the daemon
+# was given instead of falling back to a hardcoded /data. /tmp rather than /run
+# because the shipped compose runs the container as a non-root user, and /run is
+# root-owned. See config_loader.adopt_daemon_dirs.
+DAEMON_ARGV_PATH = "/tmp/soularr.argv"
+
 musicbrainz_host = ""
 # Requests per ratelimit_interval beets may issue to that host. 4 is beets' own
 # hard ceiling regardless of this value: every session mounts a RateLimitAdapter

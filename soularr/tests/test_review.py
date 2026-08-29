@@ -8,11 +8,13 @@ directly.
 """
 import json
 import os
+import sys
 import pytest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from soularr import review
+from soularr import force_import
 
 
 class TestParseReviewLog:
@@ -1159,3 +1161,42 @@ class TestStagingOverlayIsShared:
     def test_no_staging_block_when_staging_is_off(self, s, tmp_path):
         assert s.beets_import.staging_overlay_yaml(str(tmp_path), None) == ""
         assert s.beets_import.staging_overlay_yaml(str(tmp_path), "") == ""
+
+
+class TestExecdToolsAdoptTheDaemonsDirs:
+    """The two `docker exec` entry points, wired to TestDaemonArgv's helper.
+
+    Both had the same hole and it fails differently in each: the reviewer loads the
+    wrong config.ini and hunts for albums under the wrong needs_review_dir, while
+    force-import writes control.json where the daemon is not looking and prints
+    "Force import queued." anyway.
+    """
+
+    def test_review_main_loads_the_daemons_config_dir(self, s, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"-c\x00/config\x00-v\x00/var\x00")
+        monkeypatch.setattr(s, "DAEMON_ARGV_PATH", str(p))
+        monkeypatch.setattr(sys, "argv", ["review"])
+        seen = {}
+        monkeypatch.setattr(s, "setup_file_paths", lambda args: seen.update(
+            config_dir=args.config_dir, var_dir=args.var_dir))
+        monkeypatch.setattr(s, "load_and_validate_config", lambda: None)
+        monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+        monkeypatch.setattr(review, "run_review", lambda **kw: 0)
+        assert review.main() == 0
+        assert seen == {"config_dir": "/config", "var_dir": "/var"}
+
+    def test_force_import_triggers_in_the_daemons_var_dir(self, s, tmp_path, monkeypatch):
+        # The failure this prevents is a FALSE SUCCESS: the control file lands in
+        # /data, the daemon reads /var, and the operator is told it is queued.
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        var = tmp_path / "var"
+        var.mkdir()
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(("-v\x00%s\x00" % var).encode("utf-8"))
+        monkeypatch.setattr(s, "DAEMON_ARGV_PATH", str(p))
+        monkeypatch.setattr(sys, "argv", ["force-import"])
+        assert force_import.main([]) == 0
+        assert (var / "control.json").exists()
+        assert not (tmp_path / "control.json").exists()

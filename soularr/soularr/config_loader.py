@@ -144,6 +144,85 @@ def parse_args():
     return parser.parse_args()
 
 
+def read_daemon_argv(path=None):
+    """The arguments the CONTAINER was launched with, as recorded by run.sh.
+
+    [] when nothing was recorded, which is also the answer for a container launched
+    with no arguments -- the same thing, since in both cases the daemon took the
+    defaults the exec'd tools take.
+    """
+    try:
+        with open(path or soularr.DAEMON_ARGV_PATH, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def daemon_dirs(path=None):
+    """(config_dir, var_dir) the daemon resolved, or (None, None) when unrecorded.
+
+    Resolved by running the recorded argv through parse_args ITSELF, rather than
+    scanning it by hand. The entire defect this closes is two code paths disagreeing
+    about the same arguments, and a second parser would be a third opinion -- it
+    would have to keep pace with every flag, its short form and its `=` spelling.
+
+    Swaps sys.argv for the duration because parse_args reads it. That is safe here:
+    this runs once at CLI startup, before any thread exists.
+    """
+    argv = read_daemon_argv(path)
+    if not argv:
+        return None, None
+    saved = sys.argv
+    sys.argv = [saved[0] if saved else "soularr"] + argv
+    try:
+        args = parse_args()
+    except SystemExit:
+        # argparse exits the process on an argument it does not know. A tool must
+        # not die because of what it read out of a file, so an unusable recording
+        # means "no opinion" and the caller keeps its own defaults.
+        return None, None
+    finally:
+        sys.argv = saved
+    return args.config_dir, args.var_dir
+
+
+def _flag_given(argv, flags):
+    return any(a in flags or any(a.startswith(f + "=") for f in flags) for a in argv)
+
+
+def adopt_daemon_dirs(args, argv=None, path=None):
+    """Point `args` at the daemon's dirs unless the operator named their own.
+
+    run.sh forwards the container's arguments to the daemon; `import-missing` and
+    `force-import` forward only what the operator typed and otherwise fall back to
+    /data. They therefore agreed with the daemon only while the container was
+    launched with no arguments at all -- a property of the launch, not of this code.
+    Launch it with `--config-dir /config` and the reviewer silently reads
+    /data/config.ini (a config.ini at either path loads without complaint) and then
+    parks and hunts for albums under whatever THAT file names, while force-import
+    writes control.json where the daemon is not looking and still reports success.
+
+    An explicitly typed flag always wins, so a deliberate one-off keeps working.
+    Returns the list of (attribute, old, new) it changed, for the caller to report:
+    adopting a directory the operator did not ask for should not be invisible.
+    """
+    argv = sys.argv[1:] if argv is None else argv
+    config_dir, var_dir = daemon_dirs(path)
+    changed = []
+    for name, flags, value in (
+            ("config_dir", ("-c", "--config-dir"), config_dir),
+            ("var_dir", ("-v", "--var-dir"), var_dir),
+    ):
+        if value is None or not hasattr(args, name) or _flag_given(argv, flags):
+            continue
+        current = getattr(args, name)
+        if current != value:
+            changed.append((name, current, value))
+            setattr(args, name, value)
+    return changed
+
+
 def setup_file_paths(args):
     """Set all global file path variables derived from the parsed args."""
     soularr.lock_file_path = os.path.join(args.var_dir, ".soularr.lock")

@@ -126,7 +126,17 @@ python -m soularr.api --config-dir /path/to/config --var-dir /path/to/data
 | `--daemon` | off | Run as a long-lived daemon instead of once-and-exit. |
 | `--no-lock-file` | off | Disable the single-instance lock (not needed in Docker daemon mode). |
 
-The parser also accepts `--summary`, `--divert-duplicates` and `--apply`. These belong to the **review tool** (`import-missing` / `python -m soularr.review`), not to a normal run, which ignores them — see [Import backend (beets)](#import-backend-beets).
+The parser also accepts `--summary`, `--divert-duplicates`, `--resume` and `--apply`. These belong to the **review tool** (`import-missing` / `python -m soularr.review`), not to a normal run, which ignores them — see [Import backend (beets)](#import-backend-beets).
+
+**The `docker exec` tools follow the daemon's directories.** `run.sh` records the
+container's own arguments in `/tmp/soularr.argv` at start, and `import-missing` and
+`force-import` adopt the `--config-dir` / `--var-dir` from it, announcing when they do.
+Without that they forward only the arguments *you* type and otherwise fall back to
+`/data`, so a container started with `--config-dir /config` left the reviewer reading
+the wrong `config.ini` — silently, since a `config.ini` at either path loads without
+complaint — and left `force-import` writing a control command the daemon never reads
+while still reporting success. A flag you type explicitly still wins, so a deliberate
+one-off (`import-missing -c /somewhere`) works as before.
 
 ---
 

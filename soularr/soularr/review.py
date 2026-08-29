@@ -805,6 +805,14 @@ def run_divert_duplicates(log_path, needs_review_dir, duplicates_dir, apply=Fals
     return 0
 
 
+def _announce(adopted):
+    """Say which directories came from the daemon rather than from this command."""
+    if adopted:
+        print("Following the daemon's directories, recorded at container start: "
+              + ", ".join(f"{name.replace('_', ' ')}={new}"
+                          for name, _old, new in adopted))
+
+
 def main():
     """Entry point for `python -m soularr.review`, then reviews.
 
@@ -824,6 +832,7 @@ def main():
     properly.
     """
     args = soularr.parse_args()
+    _announce(soularr.adopt_daemon_dirs(args))
     soularr.setup_file_paths(args)
     cfg = soularr.load_and_validate_config()
     soularr.load_settings(cfg)

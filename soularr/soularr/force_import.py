@@ -41,6 +41,13 @@ def main(argv=None):
     parser.add_argument("--wait", action="store_true",
                         help="poll status.json until the pass finishes")
     args = parser.parse_args(argv)
+    # Without this the control command lands in /data while a daemon launched with
+    # `--var-dir /config` reads /config -- and the operator is told it was queued.
+    adopted = soularr.adopt_daemon_dirs(
+        args, argv=sys.argv[1:] if argv is None else argv)
+    if adopted:
+        print("Following the daemon's var dir, recorded at container start: "
+              + adopted[0][2])
     if not trigger(args.var_dir):
         print(f"Could not write the control command to {args.var_dir}.",
               file=sys.stderr)

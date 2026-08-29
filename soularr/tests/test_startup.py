@@ -1,7 +1,10 @@
 """Tests for argument parsing, config loading, settings loading and the entry point."""
 import configparser
 import os
+import shutil
+import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -666,3 +669,122 @@ class TestMain:
         monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
         s.main()
         assert ran == [[{"id": 1}]]
+
+
+# --------------------------------------------------------------------------- #
+# The daemon's recorded argv (run.sh) -> the exec'd tools' config/var dirs
+# --------------------------------------------------------------------------- #
+class TestDaemonArgv:
+    """`docker exec` tools must resolve the dirs the DAEMON resolved.
+
+    run.sh forwards the container's own arguments to the daemon; `import-missing`
+    and `force-import` forward only what the operator typed and otherwise fall back
+    to a hardcoded /data. They agreed only because the container is launched with no
+    arguments -- a coincidence of the launch, not an invariant. Start it with
+    `--config-dir /config` and the reviewer reads /data/config.ini silently (a
+    config.ini at either path loads without complaint) while force-import writes a
+    control command the daemon never reads, and still reports success.
+    """
+
+    def test_reads_the_nul_separated_argv_run_sh_records(self, s, tmp_path):
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"--config-dir\x00/config\x00-v\x00/var\x00")
+        assert s.read_daemon_argv(str(p)) == ["--config-dir", "/config", "-v", "/var"]
+
+    def test_no_recording_file_is_not_an_error(self, s, tmp_path):
+        assert s.read_daemon_argv(str(tmp_path / "absent")) == []
+
+    def test_resolves_the_dirs_with_the_daemon_s_own_parser(self, s, tmp_path, monkeypatch):
+        # Parsed by parse_args itself, not by a hand-rolled scan: the whole defect
+        # class here is two code paths disagreeing about the same arguments.
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"--config-dir=/config\x00-v\x00/var\x00")
+        assert s.daemon_dirs(str(p)) == ("/config", "/var")
+
+    def test_a_container_launched_with_no_arguments_resolves_nothing(self, s, tmp_path):
+        # The normal case: nothing recorded, so both sides keep their shared default
+        # and there is nothing to adopt.
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"")
+        assert s.daemon_dirs(str(p)) == (None, None)
+
+    def test_unparseable_recorded_argv_resolves_nothing(self, s, tmp_path, monkeypatch):
+        # argparse exits the process on a bad argument; a tool must not die because
+        # of what it read out of a file.
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"--not-a-real-flag\x00")
+        assert s.daemon_dirs(str(p)) == (None, None)
+
+    def test_adopts_both_dirs_when_the_operator_named_neither(self, s, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"-c\x00/config\x00-v\x00/var\x00")
+        args = SimpleNamespace(config_dir="/data", var_dir="/data")
+        changed = s.adopt_daemon_dirs(args, argv=[], path=str(p))
+        assert (args.config_dir, args.var_dir) == ("/config", "/var")
+        assert len(changed) == 2
+
+    def test_an_explicit_flag_wins_over_the_daemon_s(self, s, tmp_path, monkeypatch):
+        # A deliberate one-off (`import-missing -c /somewhere`) must still work.
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"-c\x00/config\x00-v\x00/var\x00")
+        args = SimpleNamespace(config_dir="/somewhere", var_dir="/data")
+        changed = s.adopt_daemon_dirs(args, argv=["-c", "/somewhere"], path=str(p))
+        assert args.config_dir == "/somewhere"      # untouched
+        assert args.var_dir == "/var"               # not named, so adopted
+        assert [c[0] for c in changed] == ["var_dir"]
+
+    def test_an_explicit_long_flag_with_equals_also_wins(self, s, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        p = tmp_path / "soularr.argv"
+        p.write_bytes(b"-c\x00/config\x00")
+        args = SimpleNamespace(config_dir="/somewhere", var_dir="/data")
+        s.adopt_daemon_dirs(args, argv=["--config-dir=/somewhere"], path=str(p))
+        assert args.config_dir == "/somewhere"
+
+    def _run_sh_recording_line(self, s):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(s.__file__)))
+        with open(os.path.join(here, "run.sh"), encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines()
+                     if ln.startswith("printf") and "soularr.argv" in ln]
+        assert len(lines) == 1, lines
+        return lines[0]
+
+    def test_the_line_run_sh_writes_is_the_framing_the_reader_parses(self, s, tmp_path):
+        # The writer is shell and the reader is Python; nothing else proves they agree
+        # on the NUL framing, and a mismatch would silently record nothing. Runs the
+        # ACTUAL line out of run.sh, so editing it breaks this.
+        shell = shutil.which("sh") or shutil.which("bash")
+        if shell is None:
+            pytest.skip("no POSIX shell available to run run.sh's line")
+        out = tmp_path / "argv"
+        script = self._run_sh_recording_line(s).replace(
+            s.DAEMON_ARGV_PATH, str(out).replace(os.sep, "/"))
+        subprocess.run([shell, "-c", script, "_", "--config-dir", "/config", "-v",
+                        "/var with space"], check=True)
+        assert s.read_daemon_argv(str(out)) == [
+            "--config-dir", "/config", "-v", "/var with space"]
+
+    def test_a_container_launched_with_no_arguments_records_nothing_readable(
+            self, s, tmp_path):
+        # printf with no operands still writes one empty field; it must not become a
+        # phantom argument that argparse then rejects.
+        shell = shutil.which("sh") or shutil.which("bash")
+        if shell is None:
+            pytest.skip("no POSIX shell available to run run.sh's line")
+        out = tmp_path / "argv"
+        script = self._run_sh_recording_line(s).replace(
+            s.DAEMON_ARGV_PATH, str(out).replace(os.sep, "/"))
+        subprocess.run([shell, "-c", script, "_"], check=True)
+        assert s.read_daemon_argv(str(out)) == []
+
+    def test_run_sh_records_to_the_path_the_reader_reads(self, s):
+        # The shell writer and the Python reader are the two halves that must agree;
+        # nothing else pins them together, and a typo in either is silent.
+        here = os.path.dirname(os.path.dirname(os.path.abspath(s.__file__)))
+        with open(os.path.join(here, "run.sh"), encoding="utf-8") as f:
+            run_sh = f.read()
+        assert s.DAEMON_ARGV_PATH in run_sh
