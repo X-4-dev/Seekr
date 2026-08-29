@@ -98,3 +98,32 @@ def test_a_one_probe_block_is_called_out_because_it_does_not_hold_the_verdict():
     assert "called BLOCKED on fewer than 3 attempts" in text
     assert "blocked-once.example" in text
     assert "census incomplete" in text,         "one 429 must not let the tool conclude over an unmeasured endpoint"
+
+
+def test_an_incomplete_census_still_says_where_it_is_heading():
+    """Reading "incomplete" after an overnight soak and learning nothing else
+    wastes the night. The provisional call says whether to keep waiting or to
+    start rethinking lane_count -- clearly marked as not a verdict."""
+    state = {"endpoints": {
+        f"e{i}.example": rec(9, 0, last="ok", exit_ip=f"203.0.113.{i}",
+                             latency_ewma_ms=50.0) for i in range(9)
+    }}
+    state["endpoints"]["thin.example"] = rec(1, 0, last="ok", exit_ip="203.0.113.99")
+    text = render(state, lane_count=4)
+
+    assert "census incomplete" in text
+    assert "still short of 3 probes" in text
+    assert "Provisional" in text and "NOT a verdict" in text
+    assert "comfortable" in text, "9 usable IPs against lane_count 4"
+
+
+def test_a_complete_census_gives_a_plain_verdict():
+    state = {"endpoints": {
+        f"e{i}.example": rec(9, 0, last="ok", exit_ip=f"203.0.113.{i}",
+                             latency_ewma_ms=50.0) for i in range(9)
+    }}
+    text = render(state, lane_count=4)
+
+    assert "census incomplete" not in text
+    assert "provisional" not in text
+    assert "VERDICT: comfortable" in text

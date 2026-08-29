@@ -659,3 +659,30 @@ def test_a_confirmed_leak_still_swaps_immediately():
     build(state, FakeHaproxy({}), swapper, checker=checker).tick_verify(T0)
 
     assert [(c[0], c[2]) for c in swapper.calls] == [(1, "leak")]
+
+
+def test_the_confirmation_can_be_switched_off():
+    """The escape hatch has to work, because the retry doubles the WORST case.
+
+    A lane whose proxy accepts but whose tunnel black-holes costs a full
+    http_timeout_seconds (10s) per check, so an outage across all 14 lanes takes
+    ~140s of tick_verify without confirmation and ~280s with it -- most of the
+    300s interval, during which tick_fast does not run. If a live run shows the
+    loop stalling, ROTATOR_VERIFY_FAILURE_CONFIRMATIONS=0 restores the old
+    single-shot behaviour without a rebuild.
+    """
+    cfg = dataclasses.replace(CFG, verify_failure_confirmations=0)
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    calls = []
+
+    def checker(url, host, **kw):
+        calls.append(host)
+        return ProbeResult(host, "dead", detail="down")
+
+    RotatorLoop(cfg, state, FakeHaproxy({}), docker=None, prober=FakeProber(),
+                swapper=FakeSwapper(), checker=checker,
+                sleep=lambda _s: None).tick_verify(T0)
+
+    assert calls == ["a"], "one check only"
+    assert state.endpoints["a"].fail_count == 1

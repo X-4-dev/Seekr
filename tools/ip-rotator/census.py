@@ -164,21 +164,35 @@ def report(state: dict, lane_count: int) -> int:
     print(f"  STABLE + FLAKY + PROVISIONAL             : {plausible}")
 
     headroom = len(ips) - lane_count
+
+    def call_it(prefix: str) -> None:
+        if headroom >= 3:
+            print(f"{prefix} comfortable. {headroom} distinct IPs spare above lane_count.")
+        elif headroom >= 0:
+            print(f"{prefix} tight. Only {headroom} spare; expect churn when one drops.")
+        else:
+            print(f"{prefix} pool too small. {-headroom} short of lane_count;")
+            print("           lower lane_count or the lanes will cycle constantly.")
+
     print()
     # `thin` joins the gate: BLOCKED short-circuits MIN_ATTEMPTS by design, but
     # that must not also let the tool CONCLUDE over an endpoint measured once.
     # The label stays BLOCKED -- a WAF block needs a different remedy -- while
     # the verdict waits for the evidence, which is what MIN_ATTEMPTS is for.
-    if counts.get("UNPROBED") or counts.get("PROVISIONAL") or thin:
+    waiting = (counts.get("UNPROBED", 0) + counts.get("PROVISIONAL", 0) + len(thin))
+    if waiting:
         print("  VERDICT: census incomplete -- some endpoints have too few attempts.")
+        print(f"           {waiting} endpoint(s) still short of {MIN_ATTEMPTS} probes.")
         print("           Let the soak run longer before deciding.")
-    elif headroom >= 3:
-        print(f"  VERDICT: comfortable. {headroom} distinct IPs spare above lane_count.")
-    elif headroom >= 0:
-        print(f"  VERDICT: tight. Only {headroom} spare; expect churn when one drops.")
+        # Show where it is heading anyway. Reading "incomplete" after an
+        # overnight soak and learning nothing else wastes the whole night; the
+        # provisional call says whether to keep waiting or rethink lane_count.
+        print()
+        print("           Provisional, on the evidence so far -- NOT a verdict,")
+        print("           it can still move as the thin endpoints are measured:")
+        call_it("             ")
     else:
-        print(f"  VERDICT: pool too small. {-headroom} short of lane_count;")
-        print("           lower lane_count or the lanes will cycle constantly.")
+        call_it("  VERDICT:")
     return 0
 
 
