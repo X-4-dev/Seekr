@@ -269,12 +269,99 @@ class TestRunDaemon:
         assert order[:2] == ["start", "recover"]
         assert "finish:ok" in order  # the recovery-only run is closed, not orphaned
 
-    def test_exits_without_looping_when_slskd_never_healthy(self, s, monkeypatch, _daemon_deps):
+    def test_does_not_enter_the_cycle_loop_while_slskd_is_unhealthy(
+            self, s, monkeypatch, _daemon_deps):
+        # The health check is a PRECONDITION, not just a report: _run_continuous
+        # has no gate of its own, and a discrete cycle against a dead slskd fails
+        # every search. Retrying must not mean running anything meanwhile.
         monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
         ran = []
         monkeypatch.setattr(s, "collect_wanted_records", lambda: ran.append(1) or [])
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
         s.run_daemon()
-        assert ran == []  # never entered the cycle loop
+        assert ran == []
+
+    def test_retries_instead_of_exiting_when_slskd_is_not_up_yet(
+            self, s, monkeypatch, _daemon_deps):
+        # The bug: an slskd that is down AT STARTUP exited the process, which took
+        # the whole container down (run.sh execs the daemon as PID 1) and put it in
+        # a restart loop -- killing the API sidecar Seekr polls and leaving no
+        # container to `docker exec import-missing` into. The mid-run path already
+        # rides this out; startup must too.
+        attempts = {"n": 0}
+        reached_cycles = []
+
+        def healthy_on_third(_t):
+            attempts["n"] += 1
+            return attempts["n"] >= 3
+
+        def collect():
+            reached_cycles.append(attempts["n"])
+            s.shutdown_event.set()
+            return []
+
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", healthy_on_third)
+        monkeypatch.setattr(s, "collect_wanted_records", collect)
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: None)
+        s.run_daemon()
+        assert reached_cycles, "the daemon gave up instead of waiting for slskd"
+        # Two startup waits that failed, a third that succeeded, then the cycle
+        # loop's own gate re-probing at the top of cycle 1.
+        assert reached_cycles[0] == 4
+
+    def test_the_retry_publishes_the_slskd_unavailable_status(
+            self, s, monkeypatch, _daemon_deps):
+        # Seekr's /downloader/status proxy renders this payload. While the daemon
+        # was exiting instead, Seekr saw a dead socket and could only say
+        # "unreachable" -- the operator could not tell a downed slskd from a
+        # downed Soularr.
+        attempts = {"n": 0}
+
+        def healthy_on_second(_t):
+            attempts["n"] += 1
+            return attempts["n"] >= 2
+
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", healthy_on_second)
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set()
+                            if attempts["n"] >= 2 else None)
+        published = []
+        monkeypatch.setattr(s, "update_status", lambda **k: published.append(k))
+        s.run_daemon()
+        waiting = [p for p in published
+                   if p.get("last_cycle_outcome") == "slskd_unavailable"]
+        assert waiting, "the retry must publish a renderable status"
+        assert waiting[0]["state"] == "idle"
+        assert waiting[0]["slskd_healthy"] is False
+
+    def test_the_retry_sleeps_the_poll_interval(self, s, monkeypatch, _daemon_deps):
+        # Not a tight loop: the wait itself already backs off to 15s, but between
+        # waits the daemon idles like any other cycle it had nothing to do in.
+        s.daemon_poll_interval = 300
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        slept = []
+
+        def fake_sleep(sec, ev):
+            slept.append(sec)
+            s.shutdown_event.set()
+
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+        s.run_daemon()
+        assert slept == [300]
+
+    def test_shutdown_during_the_retry_sleep_stops_the_daemon(
+            self, s, monkeypatch, _daemon_deps):
+        # The retry is unbounded, so the ONLY way out other than slskd coming back
+        # is a stop signal. If the sleep's shutdown were not honoured the container
+        # could never be stopped cleanly.
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        assert s.run_daemon() is True
 
     def test_cycle_exception_does_not_kill_daemon(self, s, monkeypatch, _daemon_deps):
         monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
@@ -419,9 +506,13 @@ class TestRunDaemon:
         s.run_daemon()
         assert s._status_enabled is False
 
-    def test_clears_status_enabled_when_slskd_never_healthy(self, s, monkeypatch, _daemon_deps):
-        # The early-return path (slskd never healthy) must also clear the flag.
+    def test_clears_status_enabled_when_stopped_while_slskd_is_unhealthy(
+            self, s, monkeypatch, _daemon_deps):
+        # The daemon no longer exits on an unhealthy slskd, but it still leaves via
+        # this path when told to stop while retrying — and must clear the flag.
         monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
         s.run_daemon()
         assert s._status_enabled is False
 
@@ -815,10 +906,15 @@ class TestDaemonExitCode:
                             lambda sec, ev: s.shutdown_event.set())
         assert s.run_daemon() is True
 
-    def test_slskd_never_healthy_reports_failure(self, s, monkeypatch):
+    def test_stopping_while_slskd_is_unhealthy_is_not_a_failure(self, s, monkeypatch):
+        # An unreachable slskd is a state the daemon sits in, not a failure to
+        # start, so being stopped there is a clean exit. Exiting non-zero here is
+        # what made the container restart-loop.
         self._deps(s, monkeypatch)
         monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
-        assert s.run_daemon() is False
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        assert s.run_daemon() is True
 
     def test_shutdown_while_waiting_for_slskd_is_not_a_failure(self, s, monkeypatch):
         # Being told to stop during the health wait is a clean stop, not a

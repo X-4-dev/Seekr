@@ -273,13 +273,16 @@ def run_daemon():
     cache, lock release and stats close are handled by cli.main's outer finally.
 
     Returns True when the daemon stopped because it was asked to, False when it
-    stopped because it could not run — slskd never became healthy, or the
-    continuous stream aborted. cli.main turns False into a non-zero exit.
-    Previously every one of those paths returned None and the process exited 0,
-    so a supervisor or healthcheck reading the exit code saw a clean shutdown
-    from a daemon that had in fact never got going. A per-cycle failure in the
-    discrete loop is NOT this: that loop keeps running and self-heals, so it
-    still reports a clean exit when it is later asked to stop.
+    stopped because it could not run — the continuous stream aborted.
+    cli.main turns False into a non-zero exit. Previously those paths returned
+    None and the process exited 0, so a supervisor or healthcheck reading the
+    exit code saw a clean shutdown from a daemon that had in fact never got
+    going. A per-cycle failure in the discrete loop is NOT this: that loop keeps
+    running and self-heals, so it still reports a clean exit when it is later
+    asked to stop.
+
+    An unreachable slskd is NOT a failure to run either — see the startup wait
+    below. It used to be, and that is why this once returned False for it.
     """
     soularr.shutdown_event.clear()
     # Seekr integration Phase 2: start from a clean control slate. Clear the run-now
@@ -301,21 +304,46 @@ def run_daemon():
         cycle=0, last_cycle_outcome=None, admitted=0, transferring=0, pending=0,
         importing=0,
     )
-    if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
-        asked_to_stop = soularr.shutdown_event.is_set()
-        if asked_to_stop:
+    # Wait for slskd, retrying for as long as it takes. An unreachable slskd is a
+    # state to sit in, not a reason to exit: run.sh execs this as the container's
+    # PID 1, so exiting takes the whole container down, and under a restart policy
+    # that becomes a loop — which kills the `soularr.api` sidecar Seekr polls (so
+    # the UI can only report "unreachable", unable to distinguish a downed slskd
+    # from a downed Soularr) and leaves no stable container to
+    # `docker exec import-missing` into. The mid-run gate further down has always
+    # ridden an outage out this way; this makes startup agree with it.
+    #
+    # The wait stays a PRECONDITION rather than becoming a mere report: nothing
+    # below runs until slskd answers. _run_continuous has no health gate of its
+    # own, and a discrete cycle against a dead slskd fails every search.
+    #
+    # slskd_startup_timeout is unchanged in meaning for anyone who set 0 ("wait
+    # forever"): the wait then only returns False on shutdown, so this loop body
+    # never executes.
+    while not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
+        if soularr.shutdown_event.is_set():
             logger.info("Shutdown requested during startup; exiting daemon.")
             soularr.update_status(state="draining")
-        else:
-            logger.error("slskd never became healthy; exiting daemon.")
-            soularr.update_status(state="idle", slskd_healthy=False)
-        # Status reporting is this process's daemon state; clear it on every exit
-        # path so a later in-process caller (e.g. the windowed monitor) doesn't
-        # keep emitting against a daemon that has already stopped.
-        soularr._status_enabled = False
-        # Giving up on an unreachable slskd is a failure to start; being told to
-        # stop while waiting is not.
-        return asked_to_stop
+            # Status reporting is this process's daemon state; clear it on every
+            # exit path so a later in-process caller (e.g. the windowed monitor)
+            # doesn't keep emitting against a daemon that has already stopped.
+            soularr._status_enabled = False
+            # Being told to stop while waiting is a clean stop, not a failure.
+            return True
+        logger.error(
+            "slskd is not available; not starting cycles yet. Retrying in %ss. "
+            "Nothing was fetched or searched, and the wanted list is untouched.",
+            soularr.daemon_poll_interval,
+        )
+        # The same payload the mid-run gate publishes, so Seekr renders one state
+        # for one condition however the daemon arrived at it.
+        soularr.update_status(
+            state="idle", slskd_healthy=False,
+            last_cycle_outcome="slskd_unavailable",
+            admitted=0, transferring=0, pending=0, importing=0,
+        )
+        soularr._interruptible_sleep(
+            soularr.daemon_poll_interval, soularr.shutdown_event)
     soularr.update_status(state="running", slskd_healthy=True)
 
     # Captcha responder: started only after slskd is proven healthy, so it never
