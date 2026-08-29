@@ -181,3 +181,29 @@ def test_sweep_returns_every_result(tmp_path):
     results = prober.sweep(T0, hosts=["a.example", "b.example"])
 
     assert [r.status for r in results] == ["ok", "dead"]
+
+
+def test_sweep_checkpoints_after_every_probe(tmp_path):
+    """A full sweep is minutes of container restarts; a restart mid-sweep used
+    to discard all of it, because state was only saved after all three ticks."""
+    cfg = cfg_for(tmp_path)
+    saves = []
+    checker = checker_returning({
+        "a.example": ProbeResult("a.example", "ok", "203.0.113.1", 80.0, 60),
+        "b.example": ProbeResult("b.example", "dead", None, None, None),
+    })
+    prober = Prober(cfg, State(), FakeDocker(), TEMPLATE, checker=checker,
+                    sleep=lambda _s: None, resolver=always_resolves,
+                    checkpoint=lambda: saves.append(1))
+
+    prober.sweep(T0, hosts=["a.example", "b.example"])
+
+    assert len(saves) == 2, "one checkpoint per probe, including failures"
+
+
+def test_sweep_without_a_checkpoint_still_works(tmp_path):
+    cfg = cfg_for(tmp_path)
+    checker = checker_returning({"a.example": ProbeResult("a.example", "ok", "203.0.113.1", 80.0, 60)})
+    prober = Prober(cfg, State(), FakeDocker(), TEMPLATE, checker=checker,
+                    sleep=lambda _s: None, resolver=always_resolves)
+    assert len(prober.sweep(T0, hosts=["a.example"])) == 1

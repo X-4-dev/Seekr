@@ -159,7 +159,8 @@ def main(argv=None) -> int:
     else:
         log.info("host egress IP is %s; lanes matching it will be treated as leaks",
                  host_egress_ip)
-    prober = Prober(cfg, state, docker, template, host_egress_ip=host_egress_ip)
+    prober = Prober(cfg, state, docker, template, host_egress_ip=host_egress_ip,
+                    checkpoint=lambda: state.save(cfg.state_path))
 
     if args.dry_run:
         print(json.dumps(dry_run(cfg, state, prober), indent=2))

@@ -43,7 +43,7 @@ def load_endpoints(path: str) -> list[str]:
 class Prober:
     def __init__(self, cfg, state, docker, template: str, *, checker=check_exit,
                  sleep=time.sleep, host_egress_ip: str | None = None, session=None,
-                 resolver=resolve_ips):
+                 resolver=resolve_ips, checkpoint=None):
         self.cfg = cfg
         self.state = state
         self.docker = docker
@@ -53,6 +53,9 @@ class Prober:
         self.host_egress_ip = host_egress_ip
         self.session = session
         self.resolver = resolver
+        # Called after each probe so a sweep's results survive a restart:
+        # a full sweep is minutes of work and used to be lost wholesale.
+        self.checkpoint = checkpoint
 
     def probe(self, host: str, now: float) -> ProbeResult:
         ips = self.resolver(host)
@@ -93,4 +96,6 @@ class Prober:
             if not self.state.is_available(host, now):
                 continue
             results.append(self.probe(host, now))
+            if self.checkpoint is not None:
+                self.checkpoint()
         return results

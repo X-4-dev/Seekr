@@ -143,12 +143,17 @@ class RotatorLoop:
         while True:
             now = self._clock()
             try:
+                # Save after EACH phase. The first iteration runs a full sweep,
+                # which is minutes of container restarts; saving only at the end
+                # meant a restart during that window discarded everything learned.
                 self.tick_fast(now)
+                self.state.save(self.cfg.state_path)
                 if now - self._last_verify >= self.cfg.verify_interval_seconds:
                     self.tick_verify(now)
+                    self.state.save(self.cfg.state_path)
                 if now - self._last_sweep >= self.cfg.sweep_interval_seconds:
                     self.tick_sweep(now)
-                self.state.save(self.cfg.state_path)
+                    self.state.save(self.cfg.state_path)
             except Exception:
                 log.exception("tick failed; continuing")
             self._sleep(self.cfg.fast_poll_seconds)
