@@ -759,6 +759,31 @@ def musicbrainz_overlay_yaml(mb_host=None, mb_ratelimit=None):
     ) % (_yaml_quote(mb_host), int(mb_ratelimit))
 
 
+def staging_overlay_yaml(config_dir, staging_root):
+    """The `directory:` + `paths:` block staging the import, or "" when staging is off.
+
+    Shared by both `beet -c` overlay writers for the same reason
+    library_overlay_yaml and musicbrainz_overlay_yaml are -- and this block is why
+    that reason is not theoretical. The two writers hand-copied it, and the copies
+    had drifted: each applied HALF of _yaml_quote, and opposite halves. The reviewer
+    escaped quotes in the path templates but left separators alone; the daemon did
+    both to both. So the same processed_dir could yield a valid overlay on the
+    automated path and a broken one by hand -- the identical shape of the defect
+    that left hand imports talking to musicbrainz.org, one line further down the
+    same function.
+
+    Both values go through _yaml_quote: `directory` and every template are YAML
+    scalars beets parses, where a backslash is an escape and an unescaped quote ends
+    the string early.
+    """
+    if not staging_root:
+        return ""
+    out = ["directory: %s\n" % _yaml_quote(staging_root), "paths:\n"]
+    for key, template in sorted(_staging_paths(config_dir).items()):
+        out.append("  %s: %s\n" % (key, _yaml_quote(template)))
+    return "".join(out)
+
+
 def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=None):
     """Write the run-time `beet -c` overlay. Returns its path.
 
@@ -789,11 +814,7 @@ def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=No
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(library_overlay_yaml(config_dir))
             fh.write(musicbrainz_overlay_yaml(mb_host, mb_ratelimit))
-            if staging_root:
-                fh.write("directory: %s\n" % _yaml_quote(staging_root))
-                fh.write("paths:\n")
-                for key, template in sorted(_staging_paths(config_dir).items()):
-                    fh.write("  %s: %s\n" % (key, _yaml_quote(template)))
+            fh.write(staging_overlay_yaml(config_dir, staging_root))
     except OSError:
         logger.exception(
             "beets: could not write the run-time overlay at %s; this run would "

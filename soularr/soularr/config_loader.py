@@ -120,6 +120,19 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only: skip the albums an earlier session already offered, "
+            "instead of walking the whole needs-review queue from the top again. "
+            "Progress is recorded by folder name in "
+            "<beets_config_dir>/needs_review.progress.json on EVERY run, so this "
+            "flag works even if the earlier session did not pass it; delete that "
+            "file to start the queue over. Ignored by the main run."
+        ),
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         default=False,

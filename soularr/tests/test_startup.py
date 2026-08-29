@@ -30,6 +30,16 @@ class TestParseArgs:
         args = s.parse_args()
         assert args.config_dir == "/custom/dir"
 
+    def test_resume_flag(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "--resume"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        assert s.parse_args().resume is True
+
+    def test_resume_defaults_off(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        assert s.parse_args().resume is False
+
     def test_docker_default_data_dir(self, s, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["soularr.py"])
         monkeypatch.setattr(s, "is_docker", lambda: True)

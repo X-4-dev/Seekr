@@ -550,13 +550,38 @@ docker exec -it soularr import-missing
 ```
 
 It walks `needs_review.log`, translates each entry to its folder in `needs_review_dir`
-(skipping any already imported/removed — so an interrupted session resumes for free),
-and runs an **interactive** `beet import` on each against the container's beets library
+(skipping any already imported or removed), and runs an **interactive** `beet import`
+on each against the container's beets library
 (`/data/musiclibrary.db`). Pick the right release per album; beets moves matches into
 `processed_dir`. Skipped leftovers stay in `needs_review_dir` for you to delete, and
 **you** delete `needs_review.log` when the session is done — the tool never deletes
 anything. (You can still run a bare `BEETSDIR=/data/beets beet import <folder>` by hand
 for a one-off.)
+
+**Resuming a session: `--resume`.** Albums that *import* leave the queue on their own —
+beets empties their audio, so the next run classes them as already handled. Albums you
+**skip** do not: they stay parked, and every later session offers them again from the
+top before reaching anything new. On a 173-album queue that is most of a session spent
+re-declining the same albums.
+
+```sh
+docker exec -it soularr import-missing --resume
+```
+
+Every run records the albums it offered in `<beets_config_dir>/needs_review.progress.json`
+as it goes, whether or not you passed the flag — so `--resume` works the session after
+any session, not only after one that remembered it. Recording happens per album, so a
+session killed mid-queue resumes on the album it died on. Delete that file to walk the
+queue from the top again; the closing message names it next to the log.
+
+Progress is keyed on **folder name, not a position in the queue** — deliberately. The
+queue is rebuilt from the log ∩ the filesystem on every run and shrinks as albums
+import, which slides every later album down the list; a saved index would resume past
+the albums in between and hide them for good.
+
+One consequence worth knowing: an album you skipped that is later re-downloaded and
+re-parked under the same folder name stays suppressed under `--resume` until you delete
+the progress file. A bare `import-missing` always shows the whole queue.
 
 **Clearing duplicates out of an existing queue.** New duplicates are diverted at
 import time, but a queue that predates `duplicates_dir` still holds them — and they
@@ -831,6 +856,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
 | `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved, never deleted — inspect and empty it yourself. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
 | `beets/needs_review.log` | The needs-review queue index: one line per album beets left unimported (`skip` / `duplicate` / error), written via `beet -l`. Read by `import-missing`. Soularr never prunes it — **you** delete it when a review session is done. |
+| `beets/needs_review.progress.json` | Which albums a review session has already offered, by folder name. Written by `import-missing` on every run; read only under `import-missing --resume`. Delete it to walk the queue from the top again. |
 | `beets/verdicts.jsonl` | Import verdict telemetry: one JSON line per album beets decided on, written by the `soularr_verdict` plugin. Only written when `use_beets = true`. Rotated to `verdicts.jsonl.1` past 5 MB, one generation kept. Read by `import-missing --summary`. |
 
 ---

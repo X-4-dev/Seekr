@@ -8,6 +8,7 @@ directly.
 """
 import json
 import os
+import pytest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -851,3 +852,310 @@ class TestUnreadableStateIsNotAnEmptyQueue:
         assert rc == 1
         assert "nothing has been parked" not in out
         assert "Could not read the review log" in out
+
+
+class TestReviewResume:
+    """`--resume` picks up where the last session stopped.
+
+    The queue is rebuilt from the log ∩ filesystem on every run and SHRINKS as albums
+    import (move: yes empties their audio, so they fall into `gone`). A positional
+    counter would therefore drift onto the wrong albums and silently skip the ones
+    between; progress is recorded by folder name for that reason. These tests pin the
+    name-keyed behaviour, not an index.
+    """
+
+    @staticmethod
+    def _progress(beets_dir, names):
+        beets_dir.mkdir(exist_ok=True)
+        p = beets_dir / "needs_review.progress.json"
+        p.write_text(json.dumps({"reviewed": list(names)}))
+        return p
+
+    def test_resume_skips_albums_already_reviewed(self, s, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        _album(review_dir, "B - Two (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - One (2020)\n"
+            "skip /downloads/B - Two (2020)\n"
+        )
+        beets_dir = tmp_path / "beets"
+        self._progress(beets_dir, ["A - One (2020)"])
+        imp = _fake_importer({})
+        rc = review.run_review(
+            str(review_dir), str(beets_dir), str(log), import_fn=imp, resume=True
+        )
+        assert rc == 0
+        assert [os.path.basename(c[0]) for c in imp.calls] == ["B - Two (2020)"]
+
+    def test_default_run_ignores_progress_but_still_records_it(self, s, tmp_path):
+        # Recording is unconditional: --resume must have something to resume from
+        # even when the previous session did not pass the flag.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        _album(review_dir, "B - Two (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - One (2020)\n"
+            "skip /downloads/B - Two (2020)\n"
+        )
+        beets_dir = tmp_path / "beets"
+        progress = self._progress(beets_dir, ["A - One (2020)"])
+        imp = _fake_importer({})
+        rc = review.run_review(str(review_dir), str(beets_dir), str(log), import_fn=imp)
+        assert rc == 0
+        assert [os.path.basename(c[0]) for c in imp.calls] == \
+            ["A - One (2020)", "B - Two (2020)"]
+        assert set(json.loads(progress.read_text())["reviewed"]) == \
+            {"A - One (2020)", "B - Two (2020)"}
+
+    def test_progress_is_recorded_before_the_next_album_runs(self, s, tmp_path):
+        # The operator restarts mid-queue; a session killed on album 2 must not
+        # forget album 1. So the file is rewritten per album, not once at the end.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        _album(review_dir, "B - Two (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - One (2020)\n"
+            "skip /downloads/B - Two (2020)\n"
+        )
+        beets_dir = tmp_path / "beets"
+        beets_dir.mkdir()
+        seen = []
+
+        def imp(folder, beets_config_dir):
+            seen.append(folder)
+            if len(seen) == 2:
+                raise RuntimeError("beets blew up")
+            return SimpleNamespace(returncode=0)
+
+        with pytest.raises(RuntimeError):
+            review.run_review(str(review_dir), str(beets_dir), str(log), import_fn=imp)
+        progress = beets_dir / "needs_review.progress.json"
+        assert json.loads(progress.read_text())["reviewed"] == ["A - One (2020)"]
+
+    def test_unreadable_progress_reviews_the_whole_queue_and_says_so(self, s, tmp_path, capsys):
+        # A corrupt file must never present an empty or truncated queue: the operator
+        # would read that as "nothing left" and walk away from unreviewed albums.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        _album(review_dir, "B - Two (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - One (2020)\n"
+            "skip /downloads/B - Two (2020)\n"
+        )
+        beets_dir = tmp_path / "beets"
+        beets_dir.mkdir()
+        progress = beets_dir / "needs_review.progress.json"
+        progress.write_text("{not json at all")
+        imp = _fake_importer({})
+        rc = review.run_review(
+            str(review_dir), str(beets_dir), str(log), import_fn=imp, resume=True
+        )
+        assert rc == 0
+        assert [os.path.basename(c[0]) for c in imp.calls] == \
+            ["A - One (2020)", "B - Two (2020)"]
+        assert str(progress) in capsys.readouterr().out
+
+    def test_everything_reviewed_names_the_file_to_delete(self, s, tmp_path, capsys):
+        # Distinct from the empty-queue message: there IS work parked, it has just all
+        # been seen. The operator needs to be told how to start over.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/A - One (2020)\n")
+        beets_dir = tmp_path / "beets"
+        progress = self._progress(beets_dir, ["A - One (2020)"])
+        imp = _fake_importer({})
+        rc = review.run_review(
+            str(review_dir), str(beets_dir), str(log), import_fn=imp, resume=True
+        )
+        assert rc == 0
+        assert imp.calls == []
+        assert str(progress) in capsys.readouterr().out
+
+    def test_main_passes_resume_through_to_run_review(self, s, monkeypatch):
+        # Guards the wiring gap this repo keeps producing: a flag that parses but that
+        # nothing downstream reads.
+        captured = {}
+        monkeypatch.setattr(s, "parse_args", lambda: SimpleNamespace(
+            config_dir="/c", var_dir="/v", resume=True,
+            summary=False, divert_duplicates=False, apply=False,
+        ))
+        monkeypatch.setattr(s, "setup_file_paths", lambda args: None)
+        monkeypatch.setattr(s, "load_and_validate_config", lambda: None)
+        monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+        monkeypatch.setattr(
+            review, "run_review", lambda **kw: (captured.update(kw), 0)[1]
+        )
+        assert review.main() == 0
+        assert captured["resume"] is True
+
+    def test_interrupted_session_resumes_on_the_album_it_died_on(self, s, tmp_path):
+        # The whole feature, end to end: four parked albums, the session is killed
+        # after the second, and --resume offers exactly the two it never reached --
+        # including the ones that IMPORTED and so left the queue, which is where a
+        # positional counter would drift.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        for name in ["A - One (2020)", "B - Two (2020)", "C - Three (2020)",
+                     "D - Four (2020)"]:
+            _album(review_dir, name)
+        log = tmp_path / "needs_review.log"
+        log.write_text("".join(
+            f"skip /downloads/{n}\n" for n in
+            ["A - One (2020)", "B - Two (2020)", "C - Three (2020)", "D - Four (2020)"]
+        ))
+        beets_dir = tmp_path / "beets"
+        beets_dir.mkdir()
+        first = []
+
+        def killed_after_two(folder, beets_config_dir):
+            first.append(os.path.basename(folder))
+            if len(first) == 3:
+                raise KeyboardInterrupt
+            # A imports (audio removed, so it leaves the queue); B is left parked.
+            if os.path.basename(folder) == "A - One (2020)":
+                for root, _dirs, names in os.walk(folder):
+                    for n in names:
+                        if n.endswith(".flac"):
+                            os.remove(os.path.join(root, n))
+            return SimpleNamespace(returncode=0)
+
+        with pytest.raises(KeyboardInterrupt):
+            review.run_review(str(review_dir), str(beets_dir), str(log),
+                              import_fn=killed_after_two)
+        assert first == ["A - One (2020)", "B - Two (2020)", "C - Three (2020)"]
+
+        second = _fake_importer({})
+        rc = review.run_review(str(review_dir), str(beets_dir), str(log),
+                               import_fn=second, resume=True)
+        assert rc == 0
+        # A left the queue by importing; B was recorded. C died mid-import and was
+        # never recorded, so it is correctly offered again alongside D.
+        assert [os.path.basename(c[0]) for c in second.calls] == \
+            ["C - Three (2020)", "D - Four (2020)"]
+
+    def _corrupt_queue(self, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "A - One (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/A - One (2020)\n")
+        beets_dir = tmp_path / "beets"
+        beets_dir.mkdir()
+        progress = beets_dir / "needs_review.progress.json"
+        progress.write_text("{not json at all")
+        return review_dir, beets_dir, log, progress
+
+    def test_unreadable_progress_on_a_default_run_says_it_is_being_replaced(
+            self, s, tmp_path, capsys):
+        # Without --resume, "reviewing the whole queue" is trivially true and hides
+        # what actually happened: the earlier session's record is gone and this run
+        # is about to overwrite it. The consequence is what the operator needs.
+        review_dir, beets_dir, log, progress = self._corrupt_queue(tmp_path)
+        review.run_review(str(review_dir), str(beets_dir), str(log),
+                          import_fn=_fake_importer({}))
+        out = capsys.readouterr().out
+        assert str(progress) in out
+        assert "replaced" in out
+
+    def test_unreadable_progress_under_resume_says_the_queue_is_not_filtered(
+            self, s, tmp_path, capsys):
+        review_dir, beets_dir, log, progress = self._corrupt_queue(tmp_path)
+        review.run_review(str(review_dir), str(beets_dir), str(log),
+                          import_fn=_fake_importer({}), resume=True)
+        out = capsys.readouterr().out
+        assert str(progress) in out
+        assert "whole queue" in out
+
+    def test_the_progress_warning_follows_the_queue_header(self, s, tmp_path, capsys):
+        # It explains why nothing was filtered out of the queue, so it belongs under
+        # the queue line rather than above it, where it reads as a startup error.
+        review_dir, beets_dir, log, progress = self._corrupt_queue(tmp_path)
+        review.run_review(str(review_dir), str(beets_dir), str(log),
+                          import_fn=_fake_importer({}), resume=True)
+        out = capsys.readouterr().out
+        assert out.index("Needs-review queue:") < out.index(str(progress))
+
+    def test_a_stale_temp_progress_file_is_swept_when_nothing_is_reviewed(
+            self, s, tmp_path):
+        # os.replace is atomic, but a session killed between the write and the rename
+        # leaves the temp sibling behind, and only an OSError path ever removed it.
+        # A later session that records ANY album absorbs it for free -- same path,
+        # truncated and then renamed away -- so the leak is the session that records
+        # nothing: here a queue holding only duplicates, which returns before the
+        # loop. Left alone the file sits in beets_config_dir indefinitely.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "B - Dupe (2019)")
+        log = tmp_path / "needs_review.log"
+        log.write_text("duplicate-keep /downloads/B - Dupe (2019)\n")
+        beets_dir = tmp_path / "beets"
+        beets_dir.mkdir()
+        stale = beets_dir / "needs_review.progress.json.tmp"
+        stale.write_text('{"reviewed": ["half-writ')
+        imp = _fake_importer({})
+        review.run_review(str(review_dir), str(beets_dir), str(log), import_fn=imp)
+        assert imp.calls == []          # nothing reviewed, so nothing recorded
+        assert not stale.exists()
+
+
+class TestStagingOverlayIsShared:
+    """One implementation of the staging block, used by both `beet -c` writers.
+
+    The daemon's writer and the manual reviewer's are separate files written by
+    separate processes. `library:` and `musicbrainz:` were extracted into shared
+    helpers after the manual path spent its whole life talking to musicbrainz.org;
+    the staging block directly below them stayed hand-copied in both -- and the two
+    copies had DIVERGED, each doing half of _yaml_quote and the opposite half
+    (review escaped quotes in templates but not separators; beets_import did both).
+    """
+
+    def test_the_review_overlay_uses_the_shared_staging_block(self, s, monkeypatch, tmp_path):
+        # The quote is what separates the two old copies: the reviewer wrote the
+        # directory WITHOUT escaping it, so this assertion fails against a
+        # re-inlined half-quoting copy and not merely against a missing helper.
+        s.beets_staging_dir = '/media/beets_staging_q"x'
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            with open(cmd[cmd.index("-c") + 1], encoding="utf-8") as f:
+                captured["text"] = f.read()
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(s.subprocess, "run", fake_run)
+        review._run_beet_import(str(tmp_path / "A - One (2020)"), "/data/beets")
+        block = s.beets_import.staging_overlay_yaml(
+            "/data/beets", review.review_staging_dir())
+        assert block
+        assert block in captured["text"]
+
+    def test_the_daemon_overlay_uses_the_shared_staging_block(self, s, tmp_path):
+        config_dir = str(tmp_path / "beets")
+        path = s.beets_import._write_beets_overlay(config_dir, "/media/beets_staging")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        block = s.beets_import.staging_overlay_yaml(config_dir, "/media/beets_staging")
+        assert block
+        assert block in text
+
+    def test_the_shared_block_quotes_both_the_directory_and_the_templates(self, s, tmp_path):
+        # _yaml_quote does two things -- separators to forward slashes AND quote
+        # escaping -- and each old copy applied only one of them, to only one of the
+        # two values. Both must get both.
+        block = s.beets_import.staging_overlay_yaml(
+            str(tmp_path), 'C:\\stage\\a"b')
+        assert 'C:/stage/a\\"b' in block
+
+    def test_no_staging_block_when_staging_is_off(self, s, tmp_path):
+        assert s.beets_import.staging_overlay_yaml(str(tmp_path), None) == ""
+        assert s.beets_import.staging_overlay_yaml(str(tmp_path), "") == ""

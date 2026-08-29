@@ -24,8 +24,12 @@ Path translation: the beets `--log` records the album's *staging* path (in the s
 download dir), which no longer exists by review time — Soularr moved the folder, flat,
 into needs_review_dir under the same basename. So each logged path is translated to
 `needs_review_dir/<basename>`; a folder no longer there was already imported (beets
-moved it out) or removed, and is skipped. That yields free resume across interrupted
-sessions: a re-run simply skips everything already handled, with no progress file.
+moved it out) or removed, and is skipped.
+
+That alone resumes past every album that IMPORTED, for free and with no state. It does
+not resume past the ones you SKIPPED: those stay parked, so every later session offers
+them again before reaching anything new. `--resume` closes that half, against
+review_progress_path() -- recorded on every run, read only when the flag is passed.
 
 Lookups go wherever [Import] musicbrainz_host points — the private mirror's forwarder
 when it is set, musicbrainz.org when it is not — the same routing the daemon's automated
@@ -443,13 +447,8 @@ def _run_beet_import(folder, beets_config_dir):
             f.write(_INTERACTIVE_OVERLAY)
             f.write(soularr.beets_import.library_overlay_yaml(beets_config_dir))
             f.write(soularr.beets_import.musicbrainz_overlay_yaml())
-            staging = review_staging_dir()
-            if staging:
-                f.write('directory: "%s"\n' % staging.replace("\\", "/"))
-                f.write("paths:\n")
-                for key, template in sorted(
-                        soularr.beets_import._staging_paths(beets_config_dir).items()):
-                    f.write('  %s: "%s"\n' % (key, template.replace('"', '\\"')))
+            f.write(soularr.beets_import.staging_overlay_yaml(
+                beets_config_dir, review_staging_dir()))
         return soularr.subprocess.run(
             ["beet", "-c", overlay, "import", folder], env=env
         )
@@ -486,14 +485,110 @@ def _print_activity_advisory(status_file_path):
         print(f"    {shown}")
 
 
+REVIEW_PROGRESS_BASENAME = "needs_review.progress.json"
+
+
+def review_progress_path(beets_config_dir):
+    """Where a review session records the albums it has already offered.
+
+    Deliberately a sibling of needs_review.log inside beets_config_dir: it describes
+    that queue and nothing else, so the "delete the log when the session is done"
+    ritual finds this file's reset in the same place.
+    """
+    return os.path.join(beets_config_dir, REVIEW_PROGRESS_BASENAME)
+
+
+def read_reviewed(path):
+    """(names, error): folder names already offered, oldest first, and why not.
+
+    Keyed on folder NAME, never on a position in the queue. The queue is rebuilt from
+    the log INTERSECT the filesystem on every run and SHRINKS as albums import (beets
+    move: yes empties their audio, so they fall into `gone`), which slides every later
+    album down the list. A saved index would then resume past the albums in between
+    and hide them for good; a name still identifies the same album however the list
+    moves.
+
+    A file that cannot be read or parsed yields no names and an error string, never
+    an exception. The alternative -- treating an unreadable file as "everything was
+    reviewed" -- would present a truncated queue that reads to the operator as
+    finished work. Reporting is the CALLER's, because what the failure costs depends
+    on the flag: under --resume the queue simply is not filtered, while on a default
+    run the earlier session's record is gone and about to be overwritten.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        names = data["reviewed"]
+        seen, ordered = set(), []
+        for n in names:
+            if isinstance(n, str) and n not in seen:
+                seen.add(n)
+                ordered.append(n)
+        return ordered, None
+    except FileNotFoundError:
+        return [], None
+    except (OSError, ValueError, TypeError, KeyError) as ex:
+        return [], str(ex)
+
+
+def _progress_tmp_path(path):
+    return path + ".tmp"
+
+
+def sweep_progress_tmp(path):
+    """Remove a temp progress file left by a session killed mid-write. Best effort.
+
+    _record_reviewed writes the temp sibling and renames it, so any later run that
+    records an album absorbs a stale one for free. The run that records NOTHING --
+    an empty or all-duplicate queue -- never does, which is the only way the file
+    persists. Safe because the tool is documented single-session: two concurrent
+    reviewers already clobber each other's progress.
+    """
+    try:
+        os.remove(_progress_tmp_path(path))
+    except OSError:
+        pass
+
+
+def _record_reviewed(path, names):
+    """Rewrite the progress file with `names`, in order. Returns an error string or None.
+
+    Rewritten after EVERY album rather than once at the end: this session is routinely
+    killed part-way down the queue, and the albums it did get through must survive that.
+    Written to a temp sibling and renamed, so a kill mid-write cannot leave a half-file
+    for the next --resume to reject.
+
+    Never raises. Bookkeeping failing is not a reason to lose a review session, so the
+    caller reports the error once and keeps importing.
+    """
+    tmp = _progress_tmp_path(path)
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"reviewed": list(names)}, f, indent=2)
+        os.replace(tmp, path)
+        return None
+    except OSError as ex:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return str(ex)
+
+
 def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=None,
-               import_fn=None):
+               import_fn=None, resume=False):
     """
     Walk the needs-review log and interactively import each still-present album.
 
     Returns a process exit code: 0 on normal completion (including an empty queue), 1
     when needs_review_dir is not configured. `import_fn(folder, beets_config_dir)`
     defaults to _run_beet_import and is injected in tests.
+
+    Every album offered is recorded in review_progress_path() as it finishes, whether
+    or not `resume` is set -- so --resume works on the session after any session, not
+    only after one that remembered the flag. `resume` controls only whether that record
+    is used to SKIP albums. Deleting the file walks the queue from the top again.
     """
     import_fn = import_fn or _run_beet_import
     if not needs_review_dir:
@@ -530,12 +625,44 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
             dupes.append(r)
         else:
             live.append(r)
+    # Load unconditionally, filter only under --resume: a default run must not wipe
+    # an earlier session's record just by not asking to use it.
+    progress_path = review_progress_path(beets_config_dir)
+    sweep_progress_tmp(progress_path)
+    reviewed_names, progress_error = read_reviewed(progress_path)
+    reviewed = set(reviewed_names)
+    resumed = 0
+    if resume and reviewed:
+        before = len(live)
+        live = [r for r in live if r["basename"] not in reviewed]
+        resumed = before - len(live)
+
     dupe_note = f", {len(dupes)} duplicate(s) already in library" if dupes else ""
     print(f"Needs-review queue: {len(live)} album(s) to review, "
           f"{len(gone)} already handled{dupe_note} — from {log_path}")
+    if progress_error:
+        # Below the queue line, not above it: this explains why the queue was not
+        # filtered, so it reads as a note on that count rather than a startup error.
+        consequence = (
+            "the whole queue is being reviewed"
+            if resume else
+            "it will be replaced as this session records"
+        )
+        print(f"  Could not read review progress at {progress_path} "
+              f"({progress_error}); {consequence}.")
+    if resumed:
+        print(f"Resuming: {resumed} album(s) reviewed in an earlier session were "
+              f"skipped — recorded in {progress_path}")
     _print_activity_advisory(status_file_path)
     if not live:
-        print(f"\nNothing to import. When you're done for good, delete the log: {log_path}")
+        if resumed:
+            # Distinct from an empty queue: there IS work still parked, it has just all
+            # been offered before. Saying "nothing to import" here would hide it.
+            print(f"\nNothing left to review: all {resumed} album(s) still parked have "
+                  f"been offered already.\nDelete {progress_path} to walk the queue "
+                  f"from the top again.")
+        else:
+            print(f"\nNothing to import. When you're done for good, delete the log: {log_path}")
         return 0
 
     # Seed the beets config into beets_config_dir if absent, so the interactive `beet`
@@ -543,6 +670,7 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
     soularr._ensure_beets_config(beets_config_dir)
 
     imported = skipped = 0
+    progress_warned = False
     for i, r in enumerate(live, 1):
         audio, total, size = _folder_stats(r["path"])
         print(f"\n--- {i}/{len(live)}  [{r['tag']}]  {r['basename']} ---")
@@ -567,10 +695,20 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
             skipped += 1
         else:
             imported += 1
+        # Recorded here, after the album is fully handled and before the next one is
+        # offered, so a session killed at any point resumes at the album it was on.
+        if r["basename"] not in reviewed:
+            reviewed.add(r["basename"])
+            reviewed_names.append(r["basename"])
+            err = _record_reviewed(progress_path, reviewed_names)
+            if err and not progress_warned:
+                print(f"    (could not record review progress at {progress_path}: "
+                      f"{err} — --resume will not see this session)")
+                progress_warned = True
 
     print(f"\nDone: {imported} imported, {skipped} left in {needs_review_dir}.")
-    print(f"Remember: delete {log_path} and remove any leftover folders when the "
-          f"session is finished — this tool never deletes anything.")
+    print(f"Remember: delete {log_path} (and {progress_path}) and remove any leftover "
+          f"folders when the session is finished — this tool never deletes anything.")
     return 0
 
 
@@ -668,8 +806,23 @@ def run_divert_duplicates(log_path, needs_review_dir, duplicates_dir, apply=Fals
 
 
 def main():
-    """Entry point for `python -m soularr.review`. Loads config.ini exactly as the
-    daemon does (so needs_review_dir / beets_config_dir cannot drift), then reviews."""
+    """Entry point for `python -m soularr.review`, then reviews.
+
+    Loads config.ini through the same parse_args/load_settings path the daemon uses,
+    so the two agree on needs_review_dir / beets_config_dir GIVEN THE SAME
+    --config-dir. That is a coincidence of how the container is launched, not an
+    invariant this code enforces: run.sh forwards the container's own arguments to
+    the daemon, while `import-missing` forwards only the arguments YOU typed and
+    otherwise defaults to /data (os.getcwd() outside Docker). Start the container
+    with `--config-dir /config` and the daemon reads /config/config.ini while a bare
+    `import-missing` reads /data/config.ini -- silently, since a config.ini found at
+    either path loads without complaint, and the reviewer would then park and look
+    for albums under whatever the OTHER file says.
+
+    Pass the same --config-dir/--var-dir to `import-missing` whenever the container
+    is given them. Making the shim read the daemon's own argv would close this
+    properly.
+    """
     args = soularr.parse_args()
     soularr.setup_file_paths(args)
     cfg = soularr.load_and_validate_config()
@@ -691,6 +844,7 @@ def main():
         beets_config_dir=soularr.beets_config_dir or "/data/beets",
         log_path=soularr.needs_review_log_path(),
         status_file_path=soularr.status_file_path,
+        resume=getattr(args, "resume", False),
     )
 
 
