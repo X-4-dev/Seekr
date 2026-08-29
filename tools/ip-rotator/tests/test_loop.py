@@ -361,3 +361,53 @@ def test_missing_endpoints_file_does_not_crash_the_sweep(tmp_path):
                        prober=RecordingProber(), swapper=FakeSwapper(),
                        checker=lambda *a, **k: None, sleep=lambda _s: None)
     loop.tick_sweep(T0)   # must not raise
+
+
+# ---- swap_attempts was dead config until 2026-08-29 ----------------------
+
+
+class CountingSwapper:
+    def __init__(self, succeed_on=None):
+        self.calls = []
+        self.succeed_on = succeed_on   # 1-based attempt that succeeds, or None
+
+    def swap_lane(self, lane, candidate, reason, now):
+        self.calls.append(candidate)
+        return self.succeed_on is not None and len(self.calls) == self.succeed_on
+
+
+def _state_with_candidates(n):
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
+    for i in range(n):
+        state.endpoints[f"c{i}"] = ok_record(80.0 + i, f"203.0.113.{10 + i}")
+    return state
+
+
+def test_replace_tries_further_candidates_after_a_failure():
+    state = _state_with_candidates(5)
+    swapper = CountingSwapper(succeed_on=None)
+    loop = build(state, FakeHaproxy({}), swapper)
+
+    loop._replace(1, "down", T0)
+
+    assert len(swapper.calls) == CFG.swap_attempts
+    assert len(set(swapper.calls)) == CFG.swap_attempts, "must not retry the same candidate"
+
+
+def test_replace_stops_at_the_first_success():
+    state = _state_with_candidates(5)
+    swapper = CountingSwapper(succeed_on=1)
+    loop = build(state, FakeHaproxy({}), swapper)
+
+    assert loop._replace(1, "down", T0) is True
+    assert len(swapper.calls) == 1
+
+
+def test_replace_gives_up_when_candidates_run_out():
+    state = _state_with_candidates(1)
+    swapper = CountingSwapper(succeed_on=None)
+    loop = build(state, FakeHaproxy({}), swapper)
+
+    assert loop._replace(1, "down", T0) is False
+    assert len(swapper.calls) == 1, "only one candidate existed"

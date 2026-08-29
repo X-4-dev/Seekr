@@ -18,6 +18,11 @@ from .wgconf import lane_conf_path, render_conf, write_conf_atomic
 
 log = logging.getLogger("rotator.swap")
 
+# Roll back only when the endpoint we are leaving was actually serving traffic.
+# A lane being replaced for "down" or "leak" is broken, so restoring it just
+# reinstates the fault; the caller should try the next candidate instead.
+ROLLBACK_REASONS = ("upgrade", "duplicate")
+
 
 class Swapper:
     def __init__(self, cfg, state, haproxy, docker, template: str, *, checker=check_exit,
@@ -66,9 +71,12 @@ class Swapper:
             result = self.checker(self.lane_proxy_url(lane), host,
                                   host_egress_ip=self.host_egress_ip, cfg=self.cfg,
                                   session=self.session)
-            if result.status == "ok" or self._clock() >= deadline:
+            if result.status == "ok":
                 if attempt > 1:
-                    log.info("lane %s verified on %s after %d attempts", lane, host, attempt)
+                    log.info("lane %s came up on %s after %d attempt(s)", lane, host, attempt)
+                return result
+            if self._clock() >= deadline:
+                log.info("lane %s gave up on %s after %d attempt(s)", lane, host, attempt)
                 return result
             self._sleep(self.cfg.probe_settle_seconds or 1)
 
@@ -108,7 +116,10 @@ class Swapper:
     def swap_lane(self, lane: int, candidate: str, reason: str, now: float) -> bool:
         lane_rec = self.state.lane(lane)
         previous_host = lane_rec.endpoint
-        was_healthy = lane_rec.state == "ready"
+        # NOT lane_rec.state: a DOWN lane is still administratively "ready", so
+        # that test rolled a dead lane straight back onto its dead endpoint.
+        # The reason is what says whether the old endpoint was actually working.
+        was_healthy = reason in ROLLBACK_REASONS
         conf_path = lane_conf_path(self.cfg.wg_dir, lane)
         previous_conf = (
             open(conf_path, encoding="utf-8").read() if os.path.exists(conf_path) else None

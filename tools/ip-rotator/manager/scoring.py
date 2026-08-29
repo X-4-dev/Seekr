@@ -28,10 +28,10 @@ def score(rec) -> float:
     return latency_term * (0.5 + 0.5 * success_rate) * (0.7 + 0.3 * budget_term)
 
 
-def _eligible(state, now, *, exclude_exit_ips: set[str]):
+def _eligible(state, now, *, exclude_exit_ips: set[str], exclude_hosts=()):
     live = state.live_endpoints()
     for host, rec in state.endpoints.items():
-        if host in live:
+        if host in live or host in exclude_hosts:
             continue
         if not state.is_available(host, now):
             continue
@@ -42,8 +42,10 @@ def _eligible(state, now, *, exclude_exit_ips: set[str]):
             yield host, value
 
 
-def pick_candidate(state, now: float, cfg, *, exclude_exit_ips: set[str]) -> str | None:
-    ranked = sorted(_eligible(state, now, exclude_exit_ips=exclude_exit_ips),
+def pick_candidate(state, now: float, cfg, *, exclude_exit_ips: set[str],
+                   exclude_hosts=()) -> str | None:
+    ranked = sorted(_eligible(state, now, exclude_exit_ips=exclude_exit_ips,
+                              exclude_hosts=exclude_hosts),
                     key=lambda pair: (-pair[1], pair[0]))
     return ranked[0][0] if ranked else None
 

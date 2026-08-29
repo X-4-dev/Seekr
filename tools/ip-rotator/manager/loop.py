@@ -49,16 +49,33 @@ class RotatorLoop:
     def _lane_proxy_url(self, lane: int) -> str:
         return f"http://{self.cfg.lane_server_prefix}{lane}:8888"
 
-    def _replace(self, lane: int, reason: str, now: float) -> None:
-        candidate = pick_candidate(
-            self.state, now, self.cfg,
-            exclude_exit_ips=self.state.live_exit_ips(exclude_lane=lane),
-        )
-        if candidate is None:
-            log.warning("lane %s needs replacing (%s) but no candidate qualifies", lane, reason)
-            return
-        log.info("replacing lane %s (%s) with %s", lane, reason, candidate)
-        self.swapper.swap_lane(lane, candidate, reason, now)
+    def _replace(self, lane: int, reason: str, now: float) -> bool:
+        """Try candidates until one sticks, up to cfg.swap_attempts.
+
+        Candidates tried in this call are excluded explicitly. A failed swap
+        usually penalty-boxes the endpoint, but not always -- when the container
+        never reaches running, _apply bails before recording anything -- and
+        relying on another module's side effect would silently retry the same
+        dead candidate swap_attempts times.
+        """
+        tried: set[str] = set()
+        for attempt in range(1, self.cfg.swap_attempts + 1):
+            candidate = pick_candidate(
+                self.state, now, self.cfg,
+                exclude_exit_ips=self.state.live_exit_ips(exclude_lane=lane),
+                exclude_hosts=tried,
+            )
+            if candidate is None:
+                log.warning("lane %s needs replacing (%s) but no candidate qualifies",
+                            lane, reason)
+                return False
+            tried.add(candidate)
+            log.info("replacing lane %s (%s) with %s [attempt %d/%d]",
+                     lane, reason, candidate, attempt, self.cfg.swap_attempts)
+            if self.swapper.swap_lane(lane, candidate, reason, now):
+                return True
+        log.error("lane %s: %d candidate(s) failed to come up", lane, self.cfg.swap_attempts)
+        return False
 
     # ---- cadences ----------------------------------------------------
 

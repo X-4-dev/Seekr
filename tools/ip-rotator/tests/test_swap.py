@@ -278,3 +278,59 @@ def test_swap_gives_up_at_the_verify_deadline(tmp_path):
     assert swapper.swap_lane(3, "new.example", "down", T0) is False
     assert checker.calls < 20, "must stop at the deadline, not spin forever"
     assert state.lanes[3].state == "failed"
+
+
+# ---- rollback only when the old endpoint actually worked -----------------
+
+
+def test_down_lane_is_not_rolled_back_onto_its_dead_endpoint(tmp_path):
+    """Measured live: lane 8 was replaced because ca-01 was DOWN, the candidate
+    failed to verify, and it rolled straight back onto ca-01 -- reinstating the
+    exact fault. was_healthy read the administrative state, which a DOWN lane
+    still has set to 'ready'."""
+    cfg = cfg_for(tmp_path)
+    state = make_state(lane_state="ready")     # a DOWN lane is still "ready"
+    seed_lane_conf(cfg)
+    docker = FakeDocker()
+    swapper = Swapper(cfg, state, FakeHaproxy(), docker, TEMPLATE,
+                      checker=checker_for({"new.example": ProbeResult("new.example", "dead")}),
+                      sleep=lambda _s: None)
+
+    assert swapper.swap_lane(3, "new.example", "down", T0) is False
+
+    assert docker.restarted == ["ip_rotator-vpn3"], "no rollback restart"
+    assert state.lanes[3].state == "failed"
+    assert endpoint_of(open(lane_conf_path(cfg.wg_dir, 3), encoding="utf-8").read()) == "new.example"
+
+
+def test_leaking_lane_is_not_rolled_back(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = make_state(lane_state="ready")
+    seed_lane_conf(cfg)
+    docker = FakeDocker()
+    swapper = Swapper(cfg, state, FakeHaproxy(), docker, TEMPLATE,
+                      checker=checker_for({"new.example": ProbeResult("new.example", "dead")}),
+                      sleep=lambda _s: None)
+
+    swapper.swap_lane(3, "new.example", "leak", T0)
+
+    assert docker.restarted == ["ip_rotator-vpn3"], "a leaking lane is not worth restoring"
+
+
+def test_duplicate_lane_is_rolled_back(tmp_path):
+    """A duplicate lane is functional -- just redundant -- so it is worth keeping."""
+    cfg = cfg_for(tmp_path)
+    state = make_state(lane_state="ready")
+    seed_lane_conf(cfg)
+    docker = FakeDocker()
+    swapper = Swapper(cfg, state, FakeHaproxy(), docker, TEMPLATE,
+                      checker=checker_for({
+                          "new.example": ProbeResult("new.example", "dead"),
+                          "old.example": ProbeResult("old.example", "ok", "203.0.113.1", 90.0, 60),
+                      }),
+                      sleep=lambda _s: None)
+
+    swapper.swap_lane(3, "new.example", "duplicate", T0)
+
+    assert docker.restarted == ["ip_rotator-vpn3", "ip_rotator-vpn3"]
+    assert state.lanes[3].endpoint == "old.example"
