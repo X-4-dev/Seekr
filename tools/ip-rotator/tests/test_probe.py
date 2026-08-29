@@ -1,0 +1,183 @@
+import dataclasses
+
+from manager.config import load_config
+from manager.exitcheck import ProbeResult
+from manager.probe import Prober, load_endpoints
+from manager.state import LaneRecord, State
+from manager.wgconf import endpoint_of, probe_conf_path
+
+CFG_BASE = load_config(None, env={})
+T0 = 1_756_000_000.0
+
+TEMPLATE = """[Interface]
+PrivateKey = k=
+Address = 172.16.114.33/32
+DNS = 10.8.8.8
+
+[Peer]
+PublicKey = p=
+AllowedIPs = 0.0.0.0/0
+Endpoint = grc.vpn-provider.example:51820"""
+
+
+class FakeDocker:
+    def __init__(self, running=True):
+        self.restarted = []
+        self.running = running
+
+    def restart(self, name, timeout=10):
+        self.restarted.append(name)
+
+    def wait_running(self, name, timeout, poll=1.0):
+        return self.running
+
+
+def cfg_for(tmp_path):
+    return dataclasses.replace(CFG_BASE, wg_dir=str(tmp_path), probe_settle_seconds=0)
+
+
+def always_resolves(host):
+    """Default resolver for tests that are not about DNS."""
+    return ["203.0.113.250"]
+
+
+def checker_returning(results):
+    """results: host -> ProbeResult. Records which hosts were checked."""
+    seen = []
+
+    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None):
+        seen.append(host)
+        return results[host]
+
+    checker.seen = seen
+    return checker
+
+
+def make_prober(cfg, state, docker, checker, resolver=always_resolves):
+    return Prober(cfg, state, docker, TEMPLATE, checker=checker,
+                  sleep=lambda _s: None, resolver=resolver)
+
+
+def test_load_endpoints_skips_blanks_and_comments(tmp_path):
+    path = tmp_path / "endpoints.txt"
+    path.write_text("a.example\n\n# comment\n  b.example  \n")
+    assert load_endpoints(str(path)) == ["a.example", "b.example"]
+
+
+def test_probe_rewrites_the_probe_conf_and_restarts(tmp_path):
+    cfg = cfg_for(tmp_path)
+    docker = FakeDocker()
+    checker = checker_returning({"uk-01": ProbeResult("uk-01", "ok", "203.0.113.7", 90.0, 58)})
+    prober = make_prober(cfg, State(), docker, checker)
+
+    result = prober.probe("uk-01", T0)
+
+    assert result.status == "ok"
+    assert docker.restarted == [cfg.probe_container]
+    written = open(probe_conf_path(cfg.wg_dir), encoding="utf-8").read()
+    assert endpoint_of(written) == "uk-01"
+
+
+def test_probe_records_resolved_ips(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    checker = checker_returning({"uk-01": ProbeResult("uk-01", "ok", "203.0.113.7", 90.0, 58)})
+    prober = make_prober(cfg, state, FakeDocker(), checker,
+                         resolver=lambda host: ["203.0.113.7"])
+
+    prober.probe("uk-01", T0)
+
+    assert state.endpoints["uk-01"].resolved_ips == ["203.0.113.7"]
+
+
+def test_probe_that_cannot_resolve_is_dead_without_restarting(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    docker = FakeDocker()
+    checker = checker_returning({})  # must not be called
+    prober = make_prober(cfg, state, docker, checker, resolver=lambda host: [])
+
+    result = prober.probe("nx.example", T0)
+
+    assert result.status == "dead"
+    assert docker.restarted == [], "an unresolvable endpoint must not cost a restart"
+    assert state.endpoints["nx.example"].last_result == "dead"
+
+
+def test_probe_records_into_state(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    checker = checker_returning({"uk-01": ProbeResult("uk-01", "ok", "203.0.113.7", 90.0, 58)})
+    make_prober(cfg, state, FakeDocker(), checker).probe("uk-01", T0)
+
+    rec = state.endpoints["uk-01"]
+    assert rec.last_result == "ok" and rec.exit_ip == "203.0.113.7"
+    assert rec.latency_ewma_ms == 90.0 and rec.discogs_remaining == 58
+
+
+def test_probe_marks_dead_when_the_container_never_runs(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    checker = checker_returning({})  # must not be called
+    prober = make_prober(cfg, state, FakeDocker(running=False), checker)
+
+    result = prober.probe("uk-01", T0)
+
+    assert result.status == "dead"
+    assert checker.seen == []
+    assert state.endpoints["uk-01"].last_result == "dead"
+
+
+def test_sweep_never_probes_a_live_endpoint(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="live.example", exit_ip="203.0.113.1")
+    checker = checker_returning({
+        "bench.example": ProbeResult("bench.example", "ok", "203.0.113.2", 80.0, 60),
+    })
+    prober = make_prober(cfg, state, FakeDocker(), checker)
+
+    prober.sweep(T0, hosts=["live.example", "bench.example"])
+
+    assert checker.seen == ["bench.example"]
+
+
+def test_sweep_never_probes_a_cooling_endpoint(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    state.start_cooloff("cooling.example", T0, cfg)
+    checker = checker_returning({
+        "bench.example": ProbeResult("bench.example", "ok", "203.0.113.2", 80.0, 60),
+    })
+    prober = make_prober(cfg, state, FakeDocker(), checker)
+
+    prober.sweep(T0 + 10, hosts=["cooling.example", "bench.example"])
+
+    assert checker.seen == ["bench.example"]
+
+
+def test_sweep_skips_penalised_endpoints(tmp_path):
+    cfg = cfg_for(tmp_path)
+    state = State()
+    state.record_probe("bad.example", "dead", None, None, None, T0, cfg)
+    checker = checker_returning({
+        "bench.example": ProbeResult("bench.example", "ok", "203.0.113.2", 80.0, 60),
+    })
+    prober = make_prober(cfg, state, FakeDocker(), checker)
+
+    prober.sweep(T0 + 10, hosts=["bad.example", "bench.example"])
+
+    assert checker.seen == ["bench.example"]
+
+
+def test_sweep_returns_every_result(tmp_path):
+    cfg = cfg_for(tmp_path)
+    checker = checker_returning({
+        "a.example": ProbeResult("a.example", "ok", "203.0.113.1", 80.0, 60),
+        "b.example": ProbeResult("b.example", "dead", None, None, None),
+    })
+    prober = make_prober(cfg, State(), FakeDocker(), checker)
+
+    results = prober.sweep(T0, hosts=["a.example", "b.example"])
+
+    assert [r.status for r in results] == ["ok", "dead"]
