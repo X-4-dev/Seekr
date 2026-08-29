@@ -38,7 +38,17 @@ class RotatorLoop:
         self.session = session
         self.sustain: dict[int, int] = {}
         self._sweep_queue: list[str] = []
-        self._last_verify = 0.0
+        # Seeded to NOW, not 0.0, so the first verify lands a full interval in
+        # rather than ~1s after start. tick_verify calls check_exit directly and
+        # check_exit has NO settle-and-retry (that is check_exit_settled, which
+        # only the swap and probe paths use), so a verify against lanes that have
+        # not finished handshaking charges every one of them a false `dead` probe
+        # plus a penalty -- up to 14 per manager restart, written into the very
+        # reliability data the census reads back.
+        self._last_verify = clock()
+        # The sweep is deliberately NOT seeded: it goes through check_exit_settled,
+        # so a cold start costs it nothing and the benched pool is worth probing
+        # immediately.
         self._last_sweep = 0.0
 
     # ---- helpers -----------------------------------------------------
@@ -154,7 +164,12 @@ class RotatorLoop:
             if rec.exit_ip in seen:
                 log.warning("lane %s duplicates lane %s on %s (last known address)",
                             lane, seen[rec.exit_ip], rec.exit_ip)
-                self._replace(lane, "duplicate", now)
+                # NOT "duplicate": that reason is in swap.py's ROLLBACK_REASONS
+                # because it used to mean a lane that had just verified. This one
+                # failed its own check, so restoring it reinstates both the fault
+                # and the shared address -- undoing the swap this fix exists to
+                # make. Leave it drained; the `failed` branch above retries it.
+                self._replace(lane, "duplicate-unverified", now)
                 continue
             # Claim it, so a pair that both failed still resolves to one lane.
             seen[rec.exit_ip] = lane

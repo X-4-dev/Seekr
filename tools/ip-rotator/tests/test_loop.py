@@ -1,8 +1,13 @@
+import dataclasses
+
+import pytest
+
 from manager.config import load_config
 from manager.exitcheck import ProbeResult
 from manager.loop import RotatorLoop
 from manager.scoring import find_upgrade, score
 from manager.state import EndpointRecord, LaneRecord, State
+from manager.swap import ROLLBACK_REASONS
 
 CFG = load_config(None, env={})
 T0 = 1_756_000_000.0
@@ -158,7 +163,7 @@ def test_verify_swaps_a_duplicate_whose_own_check_failed():
 
     loop.tick_verify(T0)
 
-    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate")]
+    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate-unverified")]
 
 
 def test_verify_swaps_a_duplicate_when_neither_lane_verifies():
@@ -178,7 +183,7 @@ def test_verify_swaps_a_duplicate_when_neither_lane_verifies():
 
     loop.tick_verify(T0)
 
-    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate")]
+    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate-unverified")]
 
 
 def test_verify_leaves_a_healthy_distinct_lane_alone():
@@ -458,3 +463,85 @@ def test_replace_gives_up_when_candidates_run_out():
 
     assert loop._replace(1, "down", T0) is False
     assert len(swapper.calls) == 1, "only one candidate existed"
+
+
+class _StopLoop(Exception):
+    """Breaks run_forever after one iteration; _sleep is outside its try block."""
+
+
+def _driver(state, cfg, checker, clocks):
+    ticks = iter(clocks)
+    return RotatorLoop(cfg, state, FakeHaproxy({}), docker=None,
+                       prober=FakeProber(), swapper=FakeSwapper(),
+                       checker=checker, clock=lambda: next(ticks),
+                       sleep=_raise_stop)
+
+
+def _raise_stop(_seconds):
+    raise _StopLoop
+
+
+def test_the_first_verify_tick_does_not_measure_a_tunnel_that_is_still_coming_up(tmp_path):
+    """A verify ~1s after start measures lanes that have not handshaked yet.
+
+    Unlike the swap and probe paths, tick_verify calls check_exit directly, and
+    check_exit has NO settle-and-retry. So every lane still coming up recorded a
+    false `dead` probe plus a penalty against its endpoint -- up to 14 of them
+    per manager restart, contaminating the reliability data the census reads.
+    The stop-state's fingerprint: eight never-swapped lanes all at 4-5 failures
+    out of 19, across eight unrelated countries.
+    """
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "state.json"))
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checked = []
+
+    def checker(url, host, **kw):
+        checked.append(host)
+        return ProbeResult(host, "dead", detail="tunnel still handshaking")
+
+    with pytest.raises(_StopLoop):
+        _driver(state, cfg, checker, [T0, T0]).run_forever()
+
+    assert checked == [], "no lane may be verified on the first iteration"
+    assert "a" not in state.endpoints, "and no failure may be charged against it"
+
+
+def test_verify_still_runs_once_its_interval_has_elapsed(tmp_path):
+    """The wait must be a delay, not a suppression."""
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "state.json"))
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checked = []
+
+    def checker(url, host, **kw):
+        checked.append(host)
+        return ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+
+    later = T0 + CFG.verify_interval_seconds + 1
+    with pytest.raises(_StopLoop):
+        _driver(state, cfg, checker, [T0, later]).run_forever()
+
+    assert checked == ["a"]
+
+
+def test_the_deferred_duplicate_reason_is_one_that_is_never_rolled_back():
+    """swap.py rolls back on `duplicate` because it used to mean a HEALTHY lane.
+
+    The deferred path raises it for a lane whose own check just failed, and a
+    rollback there restores the duplicate address -- undoing the swap that the
+    fix exists to make. The two cases therefore cannot share a reason string.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.5")
+    state.lanes[2] = LaneRecord(endpoint="b", exit_ip="203.0.113.5")
+    state.endpoints["c"] = ok_record(80.0, "203.0.113.9")
+    swapper = FakeSwapper()
+    checker = lambda url, host, **kw: ProbeResult(host, "dead", detail="unreachable")
+    loop = build(state, FakeHaproxy({}), swapper, checker=checker)
+
+    loop.tick_verify(T0)
+
+    reason = swapper.calls[0][2]
+    assert reason not in ROLLBACK_REASONS
+    assert "duplicate" in reason, "operators grep the logs for it"

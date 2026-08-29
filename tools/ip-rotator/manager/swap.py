@@ -21,6 +21,13 @@ log = logging.getLogger("rotator.swap")
 # Roll back only when the endpoint we are leaving was actually serving traffic.
 # A lane being replaced for "down" or "leak" is broken, so restoring it just
 # reinstates the fault; the caller should try the next candidate instead.
+#
+# "duplicate" means a lane that VERIFIED and merely shares an address, so it is
+# worth restoring. "duplicate-unverified" -- the deferred path in
+# loop.tick_verify -- means a lane that failed its own check AND holds another
+# lane's address, and restoring that reinstates the fault and the collision at
+# once. It is deliberately absent here. If you ever collapse the two reason
+# strings, that is the case you break.
 ROLLBACK_REASONS = ("upgrade", "duplicate")
 
 
@@ -133,5 +140,10 @@ class Swapper:
         else:
             log.error("lane %s left drained: no working endpoint", lane)
             lane_rec.state = "failed"
+            # It serves nothing, and the address it still names is wrong anyway:
+            # the conf on disk is the last candidate tried, not this endpoint.
+            # Left set, live_exit_ips() reserves an address no lane is using and
+            # /status reports an egress that does not exist.
+            lane_rec.exit_ip = None
 
         return False

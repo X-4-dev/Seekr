@@ -334,3 +334,53 @@ def test_duplicate_lane_is_rolled_back(tmp_path):
 
     assert docker.restarted == ["ip_rotator-vpn3", "ip_rotator-vpn3"]
     assert state.lanes[3].endpoint == "old.example"
+
+
+def test_an_unverified_duplicate_is_not_rolled_back_onto_the_shared_address(tmp_path):
+    """The deferred duplicate path replaces a lane whose OWN check just failed.
+
+    Rolling that lane back restores both the fault and the duplicate address --
+    undoing the fix that raised the swap. Measured with the real Swapper against
+    the live stop-state: 6 container restarts, lane 5 back on bel-stream, and
+    distinct_exit_ips still 13, which reads exactly like the fix never took.
+    A drained lane is the better outcome; tick_verify retries it in 5 minutes.
+    """
+    cfg = cfg_for(tmp_path)
+    state = make_state(lane_state="ready")
+    seed_lane_conf(cfg)
+    docker = FakeDocker()
+    swapper = Swapper(cfg, state, FakeHaproxy(), docker, TEMPLATE,
+                      checker=checker_for({
+                          "new.example": ProbeResult("new.example", "dead"),
+                          "old.example": ProbeResult("old.example", "ok", "203.0.113.1", 90.0, 60),
+                      }),
+                      sleep=lambda _s: None)
+
+    assert swapper.swap_lane(3, "new.example", "duplicate-unverified", T0) is False
+
+    assert docker.restarted == ["ip_rotator-vpn3"], "no rollback restart"
+    assert state.lanes[3].state == "failed", "left drained, not returned to the duplicate"
+
+
+def test_a_drained_lane_stops_claiming_an_exit_address(tmp_path):
+    """A lane left drained is serving nothing, so it must not hold an address.
+
+    The recorded exit_ip is also simply wrong by then: the conf on disk is the
+    last candidate tried, not the endpoint the field names. Two things read it
+    -- live_exit_ips(), which would reserve an address no lane is using and
+    exclude a perfectly good candidate from every other lane, and the /status
+    distinct_exit_ips gauge, which would report an egress that does not exist.
+    """
+    cfg = cfg_for(tmp_path)
+    state = make_state(lane_state="ready")
+    state.lanes[3].exit_ip = "203.0.113.1"
+    seed_lane_conf(cfg)
+    swapper = Swapper(cfg, state, FakeHaproxy(), FakeDocker(), TEMPLATE,
+                      checker=checker_for({"new.example": ProbeResult("new.example", "dead")}),
+                      sleep=lambda _s: None)
+
+    assert swapper.swap_lane(3, "new.example", "down", T0) is False
+
+    assert state.lanes[3].state == "failed"
+    assert state.lanes[3].exit_ip is None
+    assert state.live_exit_ips() == set(), "a drained lane reserves nothing"
