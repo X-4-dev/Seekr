@@ -545,3 +545,40 @@ def test_the_deferred_duplicate_reason_is_one_that_is_never_rolled_back():
     reason = swapper.calls[0][2]
     assert reason not in ROLLBACK_REASONS
     assert "duplicate" in reason, "operators grep the logs for it"
+
+
+def test_the_startup_wait_is_a_grace_period_not_a_whole_interval(tmp_path):
+    """Seeding _last_verify to the clock traded one failure mode for another.
+
+    It stopped the false `dead` probes, but it also meant a manager restarting
+    more often than verify_interval_seconds NEVER verified at all -- no leak
+    detection and no duplicate detection, silently. Before the fix, verify at
+    least ran on every restart. The wait therefore has to be the time a tunnel
+    needs to come up (~40-90s measured), not the full five minutes.
+    """
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "state.json"))
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checked = []
+
+    def checker(url, host, **kw):
+        checked.append(host)
+        return ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+
+    grace = cfg.verify_startup_grace_seconds
+    assert grace < cfg.verify_interval_seconds, "a grace, not an interval"
+
+    with pytest.raises(_StopLoop):
+        _driver(state, cfg, checker, [T0, T0 + grace - 1]).run_forever()
+    assert checked == [], "still inside the grace period"
+
+    with pytest.raises(_StopLoop):
+        _driver(state, cfg, checker, [T0, T0 + grace + 1]).run_forever()
+    assert checked == ["a"], "verified as soon as the grace expires"
+
+
+def test_the_grace_still_outlasts_a_wireguard_handshake(tmp_path):
+    """The README measured one endpoint needing 5 attempts across 87s, and the
+    compose healthcheck allows a 40s start_period. Anything under that puts us
+    back to probing tunnels that have not come up."""
+    assert CFG.verify_startup_grace_seconds >= 90

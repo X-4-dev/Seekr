@@ -38,14 +38,14 @@ class RotatorLoop:
         self.session = session
         self.sustain: dict[int, int] = {}
         self._sweep_queue: list[str] = []
-        # Seeded to NOW, not 0.0, so the first verify lands a full interval in
-        # rather than ~1s after start. tick_verify calls check_exit directly and
-        # check_exit has NO settle-and-retry (that is check_exit_settled, which
-        # only the swap and probe paths use), so a verify against lanes that have
-        # not finished handshaking charges every one of them a false `dead` probe
-        # plus a penalty -- up to 14 per manager restart, written into the very
-        # reliability data the census reads back.
-        self._last_verify = clock()
+        # Back-dated so the first verify lands one STARTUP GRACE from now, not
+        # ~1s (which measures tunnels that have not handshaked and charges every
+        # lane a false `dead` probe -- tick_verify calls check_exit directly, and
+        # check_exit has no settle-and-retry) and not a full interval (which
+        # would mean a manager restarting oftener than verify_interval_seconds
+        # never verified at all, silently disabling leak and duplicate detection).
+        grace = min(cfg.verify_startup_grace_seconds, cfg.verify_interval_seconds)
+        self._last_verify = clock() - cfg.verify_interval_seconds + grace
         # The sweep is deliberately NOT seeded: it goes through check_exit_settled,
         # so a cold start costs it nothing and the benched pool is worth probing
         # immediately.

@@ -1,6 +1,7 @@
 # Cadences (seconds)
 fast_poll_seconds: 30
 verify_interval_seconds: 300
+verify_startup_grace_seconds: 120
 sweep_interval_seconds: 3600
 sweep_batch: 1
 

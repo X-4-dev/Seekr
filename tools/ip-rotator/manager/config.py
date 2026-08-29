@@ -19,6 +19,14 @@ class Config:
     # Cadences
     fast_poll_seconds: int = 30
     verify_interval_seconds: int = 300
+    # How long after startup the first verify waits. tick_verify calls check_exit
+    # directly and check_exit has NO settle-and-retry, so verifying before the
+    # tunnels have handshaked charges every lane a false `dead` probe. This must
+    # outlast a handshake (the README measured 87s worst case, compose allows a
+    # 40s start_period) but stay well UNDER verify_interval_seconds: a manager
+    # restarting more often than this never verifies at all, which would silently
+    # disable leak and duplicate detection.
+    verify_startup_grace_seconds: int = 120
     sweep_interval_seconds: int = 3600
     # Endpoints probed per loop iteration. The sweep is incremental so it cannot
     # starve the reactive path. Keep this at 1: a dead endpoint costs the full
