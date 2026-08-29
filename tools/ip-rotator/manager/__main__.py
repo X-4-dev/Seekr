@@ -81,6 +81,35 @@ def bootstrap(cfg, template: str, endpoints: list[str], state: State,
     return created
 
 
+def reconcile_lanes(cfg, state: State) -> int:
+    """Adopt the on-disk confs as the truth for what each lane is running.
+
+    Without this the manager starts blind on a cold start: state.lanes is empty,
+    so tick_fast and tick_verify iterate nothing and no lane is ever monitored.
+    Worse, live_endpoints() comes back empty, so the sweep would probe endpoints
+    the lanes are actively using -- two tunnels to one server with the shared
+    keypair, which is the one thing the design must never do.
+
+    The conf file is authoritative: it is what the lane's container actually
+    booted with, whatever state.json remembers.
+    """
+    adopted = 0
+    for lane in range(1, cfg.lane_count + 1):
+        path = lane_conf_path(cfg.wg_dir, lane)
+        if not os.path.exists(path):
+            continue
+        host = endpoint_of(open(path, encoding="utf-8").read())
+        if not host:
+            continue
+        rec = state.lane(lane)
+        if rec.endpoint != host:
+            rec.endpoint = host
+            rec.exit_ip = None      # unverified until the first verify tick
+            rec.state = "ready"
+            adopted += 1
+    return adopted
+
+
 def dry_run(cfg, state: State, prober, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     prober.sweep(now)
@@ -118,6 +147,10 @@ def main(argv=None) -> int:
         created = bootstrap(cfg, template, load_endpoints(cfg.endpoints_path), state)
         log.info("bootstrap created %d lane confs: %s", len(created), created)
         return 0
+
+    adopted = reconcile_lanes(cfg, state)
+    log.info("reconciled %d lane(s) from disk; managing %d lane(s)",
+             adopted, len(state.lanes))
 
     docker = DockerControl()
     host_egress_ip = detect_host_egress_ip(cfg)

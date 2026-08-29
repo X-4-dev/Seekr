@@ -14,7 +14,9 @@ services:
     container_name: ip_rotator-haproxy
     restart: unless-stopped
     ports:
-      - "100.64.10.26:3128:3128"
+      # Bind address is overridable so the stack can be exercised off-host;
+      # the default is the production tailnet address.
+      - "${ROTATOR_BIND_IP:-100.64.10.26}:3128:3128"
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
       - rotator-run:/var/lib/haproxy
@@ -43,6 +45,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg1.conf
     volumes:
       - ./wireguard/wg1.conf:/etc/wireguard/wg1.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -64,6 +71,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg2.conf
     volumes:
       - ./wireguard/wg2.conf:/etc/wireguard/wg2.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -85,6 +97,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg3.conf
     volumes:
       - ./wireguard/wg3.conf:/etc/wireguard/wg3.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -106,6 +123,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg4.conf
     volumes:
       - ./wireguard/wg4.conf:/etc/wireguard/wg4.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -127,6 +149,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg5.conf
     volumes:
       - ./wireguard/wg5.conf:/etc/wireguard/wg5.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -148,6 +175,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg6.conf
     volumes:
       - ./wireguard/wg6.conf:/etc/wireguard/wg6.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -169,6 +201,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg7.conf
     volumes:
       - ./wireguard/wg7.conf:/etc/wireguard/wg7.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -190,6 +227,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg8.conf
     volumes:
       - ./wireguard/wg8.conf:/etc/wireguard/wg8.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -211,6 +253,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg9.conf
     volumes:
       - ./wireguard/wg9.conf:/etc/wireguard/wg9.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -232,6 +279,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg10.conf
     volumes:
       - ./wireguard/wg10.conf:/etc/wireguard/wg10.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -253,6 +305,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg11.conf
     volumes:
       - ./wireguard/wg11.conf:/etc/wireguard/wg11.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -274,6 +331,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg12.conf
     volumes:
       - ./wireguard/wg12.conf:/etc/wireguard/wg12.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -295,6 +357,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg13.conf
     volumes:
       - ./wireguard/wg13.conf:/etc/wireguard/wg13.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -316,6 +383,11 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg14.conf
     volumes:
       - ./wireguard/wg14.conf:/etc/wireguard/wg14.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -365,6 +437,8 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
       - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      WG_CONF: /etc/wireguard/wg-probe.conf
     volumes:
       - ./wireguard/wg-probe.conf:/etc/wireguard/wg-probe.conf:ro
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
@@ -378,7 +452,7 @@ services:
     container_name: ip_rotator-manager
     restart: unless-stopped
     ports:
-      - "100.64.10.26:9101:9101"
+      - "${ROTATOR_BIND_IP:-100.64.10.26}:9101:9101"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./wireguard:/wireguard

@@ -1,7 +1,7 @@
 import dataclasses
 import os
 
-from manager.__main__ import bootstrap, dry_run
+from manager.__main__ import bootstrap, dry_run, reconcile_lanes
 from manager.config import load_config
 from manager.state import EndpointRecord, LaneRecord, State
 from manager.wgconf import endpoint_of, lane_conf_path, probe_conf_path
@@ -126,6 +126,65 @@ def test_bootstrap_creates_the_wg_dir_if_absent(tmp_path):
     cfg = cfg_for(tmp_path / "not-yet")
     bootstrap(cfg, TEMPLATE, ENDPOINTS, State())
     assert os.path.exists(lane_conf_path(cfg.wg_dir, 1))
+
+
+def test_reconcile_adopts_lanes_from_disk_on_a_cold_start(tmp_path):
+    """Regression: the manager used to start blind, managing zero lanes.
+
+    bootstrap writes the confs but records nothing in state, so a cold start
+    left state.lanes empty -- nothing was monitored, and live_endpoints() came
+    back empty so the sweep would probe endpoints the lanes were using.
+    """
+    cfg = cfg_for(tmp_path)
+    bootstrap(cfg, TEMPLATE, ENDPOINTS, State())
+
+    state = State()
+    adopted = reconcile_lanes(cfg, state)
+
+    assert adopted == cfg.lane_count
+    assert len(state.lanes) == cfg.lane_count
+    assert state.live_endpoints() == {
+        endpoint_of(open(lane_conf_path(cfg.wg_dir, ln), encoding="utf-8").read())
+        for ln in range(1, cfg.lane_count + 1)
+    }
+
+
+def test_reconcile_prefers_the_conf_over_stale_state(tmp_path):
+    """The conf is what the container actually booted with; state.json may lag."""
+    cfg = cfg_for(tmp_path)
+    bootstrap(cfg, TEMPLATE, ENDPOINTS, State())
+    on_disk = endpoint_of(open(lane_conf_path(cfg.wg_dir, 1), encoding="utf-8").read())
+
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="stale.example", exit_ip="203.0.113.99")
+
+    reconcile_lanes(cfg, state)
+
+    assert state.lanes[1].endpoint == on_disk
+    assert state.lanes[1].exit_ip is None, "a re-adopted lane is unverified until checked"
+
+
+def test_reconcile_is_idempotent_and_keeps_verified_state(tmp_path):
+    cfg = cfg_for(tmp_path)
+    bootstrap(cfg, TEMPLATE, ENDPOINTS, State())
+    state = State()
+    reconcile_lanes(cfg, state)
+    state.lanes[1].exit_ip = "203.0.113.7"   # as a verify tick would set it
+
+    assert reconcile_lanes(cfg, state) == 0
+    assert state.lanes[1].exit_ip == "203.0.113.7", "must not re-blank a verified lane"
+
+
+def test_reconcile_skips_a_missing_conf(tmp_path):
+    cfg = cfg_for(tmp_path)
+    bootstrap(cfg, TEMPLATE, ENDPOINTS, State())
+    os.unlink(lane_conf_path(cfg.wg_dir, 2))
+
+    state = State()
+    adopted = reconcile_lanes(cfg, state)
+
+    assert adopted == cfg.lane_count - 1
+    assert 2 not in state.lanes
 
 
 class FakeProber:
