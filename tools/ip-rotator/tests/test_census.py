@@ -42,3 +42,59 @@ def test_verdict_is_withheld_while_a_lone_failure_is_unconfirmed():
         report(state, lane_count=1)
 
     assert "census incomplete" in out.getvalue()
+
+
+def render(state, lane_count=1):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        report(state, lane_count=lane_count)
+    return out.getvalue()
+
+
+def test_a_collision_is_reported_even_when_one_half_is_not_usable():
+    """The live bel-01 / bel-stream pair was invisible for exactly this reason.
+
+    Both sat on 203.0.113.10, but bel-stream was MOSTLY-DEAD, and the collision
+    report only looked at usable classes -- so the one collision the duplicate
+    check exists to catch was the one the census could not show.
+    """
+    state = {"endpoints": {
+        "flaky.example": rec(6, 13, last="ok", exit_ip="203.0.113.10"),
+        "mostly-dead.example": rec(4, 15, last="dead", exit_ip="203.0.113.10"),
+    }}
+    text = render(state)
+
+    assert "203.0.113.10  x2" in text
+    assert "flaky.example" in text
+    assert "mostly-dead.example" in text
+
+
+def test_the_collision_count_matches_the_hosts_it_lists():
+    """Count and host list must come from one grouping, or they can disagree."""
+    state = {"endpoints": {
+        "a.example": rec(9, 0, last="ok", exit_ip="203.0.113.9"),
+        "b.example": rec(9, 0, last="ok", exit_ip="203.0.113.9"),
+        "c.example": rec(0, 9, last="dead", exit_ip="203.0.113.9"),
+    }}
+    text = render(state)
+
+    assert "203.0.113.9  x3" in text
+    for host in ("a.example", "b.example", "c.example"):
+        assert host in text
+
+
+def test_a_one_probe_block_is_called_out_because_it_does_not_hold_the_verdict():
+    """BLOCKED short-circuits MIN_ATTEMPTS and is not PROVISIONAL.
+
+    So a single transient 429 both shrinks the pool and lets the tool conclude.
+    The precedence is deliberate; being silent about it is not.
+    """
+    state = {"endpoints": {
+        "solid.example": rec(9, 0, last="ok", exit_ip="203.0.113.1", latency_ewma_ms=50.0),
+        "blocked-once.example": rec(0, 1, last="blocked"),
+    }}
+    text = render(state)
+
+    assert "called BLOCKED on fewer than 3 attempts" in text
+    assert "blocked-once.example" in text
+    assert "census incomplete" not in text, "a lone block does not hold the gate open"

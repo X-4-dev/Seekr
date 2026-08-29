@@ -25,6 +25,8 @@ import sys
 MIN_ATTEMPTS = 3
 STABLE_RATE = 0.8
 FLAKY_RATE = 0.3
+# Classes that count towards filling a lane.
+USABLE = ("STABLE", "FLAKY", "PROVISIONAL")
 
 
 def classify(rec: dict) -> str:
@@ -111,20 +113,49 @@ def report(state: dict, lane_count: int) -> int:
     usable = counts.get("STABLE", 0)
     plausible = usable + counts.get("PROVISIONAL", 0) + counts.get("FLAKY", 0)
 
+    # BLOCKED short-circuits MIN_ATTEMPTS by design -- a WAF block needs a
+    # different remedy and outlasts a flaky host -- but it keys on the LAST
+    # result alone, so one transient 429 relabels an endpoint with a long good
+    # history, drops it from the usable count, and does NOT hold the verdict
+    # open the way PROVISIONAL does. That is the same single-sample verdict
+    # MIN_ATTEMPTS exists to prevent, so at minimum it must be visible.
+    thin = [r for r in data
+            if r["class"] == "BLOCKED" and r["ok"] + r["fail"] < MIN_ATTEMPTS]
+    if thin:
+        print()
+        print(f"  NOTE: {len(thin)} endpoint(s) called BLOCKED on fewer than "
+              f"{MIN_ATTEMPTS} attempts.")
+        print("        BLOCKED does not hold the verdict open, so a transient 429")
+        print("        silently shrinks the pool. Re-probe these before deciding.")
+        for r in thin:
+            print(f"      {r['host']:<34}{r['ok']}/{r['ok'] + r['fail']}")
+
     # Distinct egress addresses matter more than endpoint count: Discogs rate
     # limits per source IP, so two endpoints on one address are one lane's worth.
-    ips = collections.Counter(
-        r["exit_ip"] for r in data if r["exit_ip"] and r["class"] in ("STABLE", "FLAKY", "PROVISIONAL")
-    )
-    shared = {ip: n for ip, n in ips.items() if n > 1}
+    ips = collections.Counter(r["exit_ip"] for r in data
+                              if r["exit_ip"] and r["class"] in USABLE)
+
+    # Collisions are counted over EVERY endpoint that has resolved an exit IP,
+    # not just the usable ones. Restricting it to usable classes hid the live
+    # bel-01 / bel-stream pair on 203.0.113.10 -- bel-stream was MOSTLY-DEAD, so
+    # the one collision the duplicate check exists to catch was the one the
+    # census could not report. A shared address costs a lane whatever we make of
+    # either half of the pair.
+    by_ip: dict[str, list[dict]] = collections.defaultdict(list)
+    for r in data:
+        if r["exit_ip"]:
+            by_ip[r["exit_ip"]].append(r)
+    shared = {ip: rs for ip, rs in by_ip.items() if len(rs) > 1}
 
     print()
     print(f"  distinct exit IPs among usable endpoints : {len(ips)}")
     if shared:
-        print(f"  exit IPs shared by >1 endpoint          : {len(shared)}")
-        for ip, n in sorted(shared.items(), key=lambda kv: -kv[1]):
-            hosts = [r["host"] for r in data if r["exit_ip"] == ip]
-            print(f"      {ip}  x{n}  {', '.join(hosts)}")
+        print(f"  exit IPs shared by >1 endpoint           : {len(shared)}")
+        # Count and host list come from the same grouping, so they cannot disagree.
+        for ip, rs in sorted(shared.items(), key=lambda kv: -len(kv[1])):
+            print(f"      {ip}  x{len(rs)}")
+            for r in sorted(rs, key=lambda r: r["host"]):
+                print(f"          {r['host']:<34}{r['class']}")
 
     print()
     print(f"  lanes to fill                            : {lane_count}")
