@@ -1,0 +1,21 @@
+# Census overlay: sweep continuously instead of hourly.
+#
+#   docker compose -f docker-compose.yaml -f docker-compose.census.yaml up -d
+#
+# Use this BEFORE trusting the pool in production. A single probe cannot tell a
+# dead endpoint from one that is merely slow to handshake, so reliability has to
+# be accumulated across many passes -- and at the production cadence (one pass
+# per hour) that would take days.
+#
+# Setting the interval to 0 starts a new pass the moment the previous one ends,
+# which is roughly one sample per endpoint every 30-50 minutes. Leave it running
+# for several hours, then:
+#
+#   python census.py
+#
+# Everything else is unchanged: the sweep is still incremental and still honours
+# both provider invariants, so this does NOT exceed 15 concurrent tunnels.
+services:
+  rotator-manager:
+    environment:
+      ROTATOR_SWEEP_INTERVAL_SECONDS: "0"
