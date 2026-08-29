@@ -55,4 +55,3 @@ tools/mb-server/
 tools/ip-rotator/vpn-confs
 tools/ip-rotator/wireguard
 tools/ip-rotator/state
-tools/ip-rotator/run

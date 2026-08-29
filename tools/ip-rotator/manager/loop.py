@@ -76,6 +76,19 @@ class RotatorLoop:
         seen: dict[str, int] = {}
         for lane in sorted(self.state.lanes):
             rec = self.state.lanes[lane]
+
+            if rec.state == "failed":
+                # Left drained by a failed swap. tick_fast cannot recover this:
+                # verification fails precisely when the tunnel is UP but the exit
+                # is blocked or leaking, and HAProxy reports such a lane as fine,
+                # so the DOWN path never fires. find_upgrade skips non-ready lanes
+                # too, which would strand it forever. Retry it here instead --
+                # every candidate it tries is still penalty-boxed and cool-off
+                # gated, and this is the 5 minute cadence, not the 30 second one.
+                log.info("retrying lane %s, left drained by an earlier failed swap", lane)
+                self._replace(lane, "down", now)
+                continue
+
             if not rec.endpoint:
                 continue
             result = self.checker(self._lane_proxy_url(lane), rec.endpoint,

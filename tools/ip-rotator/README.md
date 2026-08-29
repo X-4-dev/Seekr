@@ -66,6 +66,18 @@ Failure-driven swaps ignore the hourly upgrade budget — a dead lane must alway
 be replaceable. Opportunistic upgrades are capped (default 2/hour) and require
 the margin to hold across 3 consecutive sweeps.
 
+## The HAProxy admin socket
+
+The manager drains a lane over HAProxy's admin socket before cycling it. That
+socket lives on the named volume `rotator-run`, mounted at `/var/lib/haproxy`.
+
+**The socket path is load-bearing.** `haproxy:2.8-alpine` runs as uid 99. A bind
+mount, or a named volume at a path absent from the image, lands root-owned and
+HAProxy exits at startup with `cannot bind UNIX socket (Permission denied)`.
+`/var/lib/haproxy` exists in the image owned 99:99, so a named volume mounted
+there inherits that ownership. Both behaviours were measured against the real
+image on 2026-08-29.
+
 ## Two invariants that must not be removed
 
 Every endpoint reuses one WireGuard keypair and one inner address, so two

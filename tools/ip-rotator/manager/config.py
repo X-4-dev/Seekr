@@ -41,7 +41,7 @@ class Config:
     http_timeout_seconds: int = 10
 
     # Paths and names
-    haproxy_socket: str = "/var/run/haproxy/admin.sock"
+    haproxy_socket: str = "/var/lib/haproxy/admin.sock"
     haproxy_backend: str = "web_backend"
     state_path: str = "/state/rotator-state.json"
     wg_dir: str = "/wireguard"

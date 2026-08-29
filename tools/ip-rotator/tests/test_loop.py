@@ -158,6 +158,38 @@ def test_verify_ignores_a_lane_with_no_endpoint():
     assert calls == []
 
 
+def test_failed_lane_is_retried_even_when_haproxy_reports_it_up():
+    """A lane left drained by a failed swap must not be stranded.
+
+    Verification fails exactly when the tunnel is UP but the exit is blocked or
+    leaking, so HAProxy reports the lane as healthy and tick_fast's DOWN path
+    never fires; find_upgrade skips non-ready lanes as well.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="bad", exit_ip="203.0.113.1", state="failed")
+    state.endpoints["good"] = ok_record(80.0, "203.0.113.2")
+    swapper = FakeSwapper()
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+    loop = build(state, FakeHaproxy({"vpn1": "UP"}), swapper, checker=checker)
+
+    loop.tick_fast(T0)
+    assert swapper.calls == [], "tick_fast sees UP and must not act"
+
+    loop.tick_verify(T0)
+    assert swapper.calls == [(1, "good", "down")]
+
+
+def test_failed_lane_retry_is_a_no_op_when_no_candidate_qualifies():
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="bad", exit_ip="203.0.113.1", state="failed")
+    swapper = FakeSwapper()
+    loop = build(state, FakeHaproxy({}), swapper)
+
+    loop.tick_verify(T0)
+
+    assert swapper.calls == []
+
+
 def test_upgrade_requires_sustained_sweeps():
     state = State()
     state.endpoints["live"] = ok_record(400.0, "203.0.113.1")

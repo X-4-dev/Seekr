@@ -17,7 +17,7 @@ services:
       - "100.64.10.26:3128:3128"
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-      - ./run:/var/run/haproxy
+      - rotator-run:/var/lib/haproxy
     depends_on:
       vpn1: { condition: service_started }
       vpn2: { condition: service_started }
@@ -383,10 +383,16 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./wireguard:/wireguard
       - ./vpn-confs:/vpn-confs:ro
-      - ./run:/var/run/haproxy
+      - rotator-run:/var/lib/haproxy
       - ./state:/state
     depends_on:
       haproxy:
         condition: service_started
       vpn-probe:
         condition: service_started
+
+volumes:
+  # Carries haproxy's admin socket between haproxy and rotator-manager. A named
+  # volume mounted at /var/lib/haproxy inherits the image's 99:99 ownership; a
+  # bind mount would be root-owned and haproxy could not bind the socket.
+  rotator-run:
