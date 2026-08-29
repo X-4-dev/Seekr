@@ -3,7 +3,7 @@
    marks nothing and a silent table swap would look like a dead button. #}
 <div id="popular-want-status" hx-swap-oob="true">
   {% if stats.top_tracks_found == 0 %}
-  <p class="muted">No popularity data found for {{ artist.name }} — nothing marked.</p>
+  <p class="muted">No popularity data found for {{ artist.name|display_name }} — nothing marked.</p>
   {% else %}
   <p class="muted">Marked {{ stats.albums_marked }} album{{ '' if stats.albums_marked == 1 else 's' }} from {{ stats.top_tracks_found }} top track{{ '' if stats.top_tracks_found == 1 else 's' }} ({{ stats.popularity_source }}){% if stats.tracks_owned %} — {{ stats.tracks_owned }} already owned{% endif %}{% if stats.tracks_unmatched %} — {{ stats.tracks_unmatched }} unmatched{% endif %}.</p>
   {% endif %}

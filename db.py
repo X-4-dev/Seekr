@@ -999,7 +999,10 @@ class Database:
         sql = f"SELECT {cols} FROM artists"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY name COLLATE NOCASE, name"
+        # Sorted on the folded name so the order agrees with the A-Z
+        # rail, which filters the same column; m035's index covers
+        # exactly this. See migrations.ARTIST_ORDER_BY.
+        sql += f" ORDER BY {migrations.ARTIST_ORDER_BY}"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             params.extend([limit, offset])

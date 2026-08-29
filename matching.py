@@ -152,6 +152,52 @@ def normalize_title(value: str) -> str:
     return value
 
 
+# Display aliases for the collection's bucket folders. Their on-disk names
+# carry a leading sort marker so they sit at the top of a file listing
+# ("#Compilations"); the marker is a filesystem convention, not part of the
+# artist's name, so the UI prints the plain form.
+#
+# Keyed on the `normalize_title` fold above, which is exactly what
+# `artists.normalized_name` stores — the column the library's A-Z rail
+# filters and its listing sorts by (`migrations.ARTIST_ORDER_BY`). So the
+# alias only ever changes what is PRINTED; where the row files is already
+# decided by the fold, and the two cannot drift as long as each alias folds
+# back to its own key. `_check_display_aliases` enforces exactly that.
+#
+# Deliberately an explicit table rather than a general leading-'#' strip:
+# real artists ("#1 Dads") keep their hash.
+DISPLAY_ALIASES = {"compilations": "Compilations"}
+
+
+def _check_display_aliases() -> None:
+    """Every alias must fold back to the key it is stored under.
+
+    An alias that folded elsewhere would print a name whose letter disagreed
+    with the row's sort position and rail bucket — the row would read
+    "Zompilations" from the middle of the C run. Nothing downstream can catch
+    that, so refuse it at import.
+    """
+    for key, shown in DISPLAY_ALIASES.items():
+        if normalize_title(shown) != key:
+            raise ValueError(
+                f"display alias {shown!r} folds to "
+                f"{normalize_title(shown)!r}, not to its key {key!r}: it "
+                f"would print under one letter and sort under another"
+            )
+
+
+_check_display_aliases()
+
+
+def display_name(name: Optional[str]) -> Optional[str]:
+    """Reader-facing form of a stored artist name. Display only — the stored
+    name, its match key, its sort position and every lookup keep the
+    original."""
+    if isinstance(name, str):
+        return DISPLAY_ALIASES.get(normalize_title(name), name)
+    return name
+
+
 def _symbol_key(value: str) -> str:
     """Symbol-preserving key for titles that ``normalize_title`` empties out.
 

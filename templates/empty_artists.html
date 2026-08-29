@@ -60,7 +60,7 @@
         {% for a in resyncable %}
         <tr>
           <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
-          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name|display_name }}</a></td>
           <td class="muted">
             {% if a.discogs_id %}Discogs {% endif %}
             {% if a.mb_id %}MusicBrainz {% endif %}
@@ -108,7 +108,7 @@
         {% for a in dead %}
         <tr>
           <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
-          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name|display_name }}</a></td>
           <td class="muted">
             {% if a.discogs_id %}Discogs {% endif %}
             {% if a.mb_id %}MusicBrainz {% endif %}
@@ -147,7 +147,7 @@
         {% for a in phantom %}
         <tr>
           <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
-          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name|display_name }}</a></td>
         </tr>
         {% endfor %}
       </tbody>
@@ -185,7 +185,7 @@
         {% for a in shells %}
         <tr>
           <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
-          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name|display_name }}</a></td>
           <td class="muted">{{ a.release_count }}</td>
         </tr>
         {% endfor %}

@@ -73,7 +73,7 @@
       <button type="button" class="link wanted-group__toggle" aria-expanded="false"
               title="Show or hide this artist's wanted releases">
         <span class="wanted-group__caret" aria-hidden="true"></span>
-        <span class="wanted-group__artist">{{ artist_name }}</span>
+        <span class="wanted-group__artist">{{ artist_name|display_name }}</span>
       </button>
       <span class="muted count">({{ albums|length }})</span>
       {# Roll the group's live states up to the header so a collapsed artist

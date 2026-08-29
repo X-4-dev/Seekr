@@ -36,6 +36,40 @@ log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
+# The artist listing's sort key
+# ---------------------------------------------------------------------------
+#
+# The library sorts on `normalized_name` — the accent/punctuation-folded form
+# m011 stores — rather than on the raw `name`, so that the sort agrees with
+# the A-Z rail, which has always filtered on that same column. Raw `name`
+# ordering disagreed with the rail for every folded name: the rail files
+# "Ágætis" under A and "#Compilations" under C, while a `name COLLATE NOCASE`
+# sort put the first past Z and the second ahead of A, each under its own
+# stray "#" band. `web._initial` folds through the same function, so the
+# printed divider, the rail and the sort now cannot disagree.
+#
+# `name` breaks ties: two artists can share a fold ("V.A." / "VA"), and a
+# paged listing with a non-deterministic total order pages wrongly.
+#
+# The trailing `name` is also why m035 widened idx_artists_normalized_name to
+# cover it. MEASURED on a production-shaped table (18k artists, 31 MiB of
+# bios), fetching one 120-row page:
+#
+#                       page 1   offset 2400   offset 9000
+#   1-column index      0.16 ms     19.85 ms      73.19 ms
+#   2-column covering   0.08 ms      0.11 ms       0.21 ms
+#
+# The narrow index sorts from the index but reads `name` from the table, so
+# every row skipped by OFFSET is a lookup through the bio text — which is the
+# infinite-scroll path, degrading the further you scroll. The wide index is
+# covering (`id` is the rowid and rides along), so the page never touches the
+# table at all. `db.get_artists` interpolates ARTIST_ORDER_BY and m035 indexes
+# exactly it; tests/test_artist_display_sort.py asserts the plan, because
+# nothing else reports the difference.
+ARTIST_ORDER_BY = "normalized_name, name"
+
+
+# ---------------------------------------------------------------------------
 # Migration tracking
 # ---------------------------------------------------------------------------
 
@@ -1548,6 +1582,31 @@ def _m034_album_merges(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m035_artists_sort_index(conn: sqlite3.Connection) -> None:
+    """Widen idx_artists_normalized_name to (normalized_name, name).
+
+    The library listing now sorts by ARTIST_ORDER_BY — `normalized_name, name`
+    — so the rail, the divider bands and the row order all agree (see the
+    comment on that constant). The narrow m011 index orders the first term but
+    not the second, so SQLite read `name` back from the table for every row
+    OFFSET skipped: 73 ms for one page at offset 9000, against 0.21 ms once
+    `name` is in the index, because `artists` carries ~31 MiB of bio text.
+
+    Same NAME as m011's index, one more column. Every prefix probe that used
+    it — the A-Z rail, the topbar search, the blocklist's "already in your
+    library" count — keeps working on the identical leading column, and gains
+    a covering read for the `id, name` those queries select. So this replaces
+    the index rather than adding a second one overlapping it.
+    """
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_artists_normalized_name;
+        CREATE INDEX idx_artists_normalized_name
+            ON artists(normalized_name, name);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1585,6 +1644,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("032_artist_blocks", _m032_artist_blocks, False),
     ("033_artists_local_source", _m033_artists_local_source, True),
     ("034_album_merges", _m034_album_merges, False),
+    ("035_artists_sort_index", _m035_artists_sort_index, False),
 ]
 
 

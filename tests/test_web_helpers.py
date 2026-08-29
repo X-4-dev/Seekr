@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import matching
 import web
 from db import Database
 
@@ -307,6 +308,60 @@ class PrepareAlbumsPagingTest(unittest.TestCase):
         self.assertEqual(p.release_types, ["Album"])
         self.assertEqual(p.total, 0)
 
+
+class DisplayNameTest(unittest.TestCase):
+    """The collection's bucket folders carry a leading sort marker on disk;
+    the UI prints the plain name. The table lives in matching so db can key
+    the listing's sort index off the same entries — see
+    migrations.ARTIST_ORDER_KEY."""
+
+    def test_bucket_marker_is_dropped(self):
+        self.assertEqual(matching.display_name("#Compilations"), "Compilations")
+
+    def test_match_is_case_and_punctuation_insensitive(self):
+        # Keyed on the normalize_title fold, the same one normalized_name
+        # stores — so the rail, the sort and the printed name can't disagree.
+        self.assertEqual(matching.display_name(" #COMPILATIONS "),
+                         "Compilations")
+
+
+class InitialTest(unittest.TestCase):
+    """The drawer divider buckets on the fold, not the raw first character,
+    so it names the same letter the rail filters and the listing sorts by."""
+
+    def setUp(self):
+        self.initial = web.templates.env.filters["initial"]
+
+    def test_plain_name(self):
+        self.assertEqual(self.initial("Radiohead"), "R")
+
+    def test_accents_fold_to_the_base_letter(self):
+        # Was '#', while the rail and the sort both said A.
+        self.assertEqual(self.initial("Ágætis"), "A")
+        self.assertEqual(self.initial("Björk"), "B")
+
+    def test_leading_punctuation_is_stripped(self):
+        self.assertEqual(self.initial("...And You Will Know Us"), "A")
+        self.assertEqual(self.initial("#Compilations"), "C")
+
+    def test_names_that_fold_to_a_non_letter_stay_in_the_hash_bucket(self):
+        for name in ("#1 Dads", "2Pac", "東京", "!!!", "", None):
+            self.assertEqual(self.initial(name), "#", name)
+
+    def test_ordinary_name_is_untouched(self):
+        self.assertEqual(matching.display_name("Radiohead"), "Radiohead")
+
+    def test_a_real_hash_name_keeps_its_hash(self):
+        # Not a general leading-'#' strip: '#1 Dads' is an actual band.
+        self.assertEqual(matching.display_name("#1 Dads"), "#1 Dads")
+
+    def test_missing_name_passes_through(self):
+        self.assertIsNone(matching.display_name(None))
+        self.assertEqual(matching.display_name(""), "")
+
+    def test_registered_as_a_template_filter(self):
+        self.assertIs(web.templates.env.filters["display_name"],
+                      matching.display_name)
 
 if __name__ == "__main__":
     unittest.main()

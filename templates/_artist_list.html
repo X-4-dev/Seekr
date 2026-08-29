@@ -13,9 +13,12 @@
   {% endif %}
 {% else %}
   {# Card-catalog drawer dividers: a full-width letter band opens each run of a
-     new initial. `ns.prev` seeds from prev_initial so appended scroll-in pages
-     pick up where the last page left off (the sentinel passes its final
-     initial); on the first page it's empty, so the first band always renders. #}
+     new initial. `initial` folds the name the same way db.get_artists
+     sorts and the A-Z rail filters, so a band can never open mid-run
+     ('#Compilations' files under C, 'Ágætis' under A).
+     `ns.prev` seeds from prev_initial so appended scroll-in pages pick up
+     where the last page left off (the sentinel passes its final initial);
+     on the first page it's empty, so the first band always renders. #}
   {% set ns = namespace(prev = prev_initial|default('')) %}
   {% for a in artists %}
   {% set init = a.name|initial %}
@@ -26,7 +29,7 @@
   <a class="artist-row" href="/ui/artists/{{ a.id }}"
      style="--i: {{ loop.index0 if loop.index0 < 18 else 18 }}">
     <span class="artist-row__main">
-      <span class="artist-row__name">{{ a.name }}</span>
+      <span class="artist-row__name">{{ a.name|display_name }}</span>
       {% if a.blocked %}
       {# Held, not hunted: this artist has albums on disk but no discography
          and nothing to download. Without the badge the row reads as an

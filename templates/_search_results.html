@@ -12,7 +12,7 @@
 <ul class="search-hits">
   {% for a in artists %}
   <li><a class="search-hit" href="/ui/artists/{{ a.id }}">
-    <span class="search-hit__name">{{ a.name }}</span>
+    <span class="search-hit__name">{{ a.name|display_name }}</span>
   </a></li>
   {% endfor %}
 </ul>
@@ -26,7 +26,7 @@
   <li><a class="search-hit" href="/ui/artists/{{ al.artist_id }}#album-{{ al.id }}">
     <span class="search-hit__name">{{ al.title }}</span>
     <span class="search-hit__meta">
-      {{ al.artist_name }}{% if al.year %} · {{ al.year }}{% endif %}
+      {{ al.artist_name|display_name }}{% if al.year %} · {{ al.year }}{% endif %}
     </span>
     {% if al.owned %}<span class="badge owned">Owned</span>
     {% elif al.wanted %}<span class="badge wanted">Wanted ✓</span>{% endif %}

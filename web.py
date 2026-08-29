@@ -64,7 +64,7 @@ import settings as settings_catalog
 import storage
 import webauth
 import zipstream
-from matching import normalize_title, strip_disambiguation
+from matching import display_name, normalize_title, strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
@@ -141,16 +141,30 @@ templates.env.filters["rel_age"] = _rel_age
 
 def _initial(name: Optional[str]) -> str:
     """First-letter bucket for the library's drawer dividers: an uppercase
-    A–Z, or '#' for names starting with anything else (digits, symbols,
-    non-latin). Kept in lock-step with the name-sorted page order."""
+    A–Z, or '#' for names that fold to anything else (digits, symbols,
+    non-Latin scripts).
+
+    Bucketed on the `normalize_title` fold, not the raw first character,
+    because that is the column both the A–Z rail and the listing's sort use
+    (`migrations.ARTIST_ORDER_BY`) — so all three agree by construction.
+    Reading the raw character instead put "Ágætis" under '#' while the rail
+    and the sort both said A, opening a stray band mid-run.
+    """
     if name:
-        ch = name[0].upper()
+        folded = normalize_title(name)
+        ch = folded[:1].upper()
         if "A" <= ch <= "Z":
             return ch
     return "#"
 
 
 templates.env.filters["initial"] = _initial
+
+
+# See matching.display_name: bucket folders like '#Compilations' print (and
+# file) under their plain name. db.get_artists sorts on the same table, so
+# the row lands in the C run rather than ahead of A.
+templates.env.filters["display_name"] = display_name
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _static_ver_cache: dict[str, tuple[float, str]] = {}
