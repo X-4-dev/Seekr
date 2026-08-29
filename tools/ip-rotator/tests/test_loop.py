@@ -752,3 +752,38 @@ def test_a_resolver_failure_does_not_break_the_verify_tick():
     loop.tick_verify(T0)
 
     assert state.lanes[1].last_verified_at is not None, "the tick must still complete"
+
+
+def test_a_failed_save_does_not_cancel_the_rest_of_the_tick(tmp_path):
+    """Caught live 2026-08-29 20:07:55: os.replace on the Docker Desktop bind
+    mount raised PermissionError once in 13 minutes of running.
+
+    The save sat inside run_forever's try, so that ONE filesystem hiccup skipped
+    tick_verify AND tick_sweep for the whole iteration -- silently costing a
+    leak/duplicate check and a sweep probe. Over an 8h soak at that rate it is
+    tens of lost ticks. State lives in memory; a lost write costs nothing
+    because the next save persists it, but a lost verify is gone for good.
+    """
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "s.json"),
+                              verify_startup_grace_seconds=0)
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+
+    def always_fails(_path):
+        raise PermissionError(13, "Permission denied")
+
+    state.save = always_fails
+    verified, prober = [], FakeProber()
+    checker = lambda url, host, **kw: verified.append(host) or ProbeResult(
+        host, "ok", "203.0.113.1", 50.0, 60)
+
+    ticks = iter([T0, T0])
+    loop = RotatorLoop(cfg, state, FakeHaproxy({}), docker=None, prober=prober,
+                       swapper=FakeSwapper(), checker=checker,
+                       clock=lambda: next(ticks), sleep=_raise_stop,
+                       resolver=lambda _h: [])
+    with pytest.raises(_StopLoop):
+        loop.run_forever()
+
+    assert verified == ["a"], "the verify tick must still run"
+    assert prober.sweeps == 1, "the sweep must still run"

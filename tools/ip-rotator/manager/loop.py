@@ -52,6 +52,7 @@ class RotatorLoop:
         # so a cold start costs it nothing and the benched pool is worth probing
         # immediately.
         self._last_sweep = 0.0
+        self._save_failures = 0
 
     # ---- helpers -----------------------------------------------------
 
@@ -265,6 +266,28 @@ class RotatorLoop:
             log.info("upgrading lane %s to %s", lane, candidate)
             self.swapper.swap_lane(lane, candidate, "upgrade", now)
 
+    def _save(self) -> None:
+        """Persist, but never let a failed write cancel the rest of the tick.
+
+        Caught live 2026-08-29 20:07:55: os.replace on the Docker Desktop bind
+        mount raised PermissionError once in 13 minutes. The save sat inside
+        run_forever's try, so that ONE hiccup skipped tick_verify AND tick_sweep
+        for the whole iteration -- a filesystem blip silently costing a
+        leak/duplicate check and a sweep probe, tens of them over a soak.
+
+        A lost write costs nothing: state lives in memory and the next save
+        persists it. A lost verify is gone for good. So the write is the part
+        that gets to fail.
+        """
+        try:
+            self.state.save(self.cfg.state_path)
+            self._save_failures = 0
+        except OSError as exc:
+            self._save_failures += 1
+            log.warning("could not persist state (%s); the tick continues and the "
+                        "next save will carry it [%d consecutive]",
+                        exc, self._save_failures)
+
     # ---- driver ------------------------------------------------------
 
     def run_forever(self) -> None:
@@ -275,12 +298,12 @@ class RotatorLoop:
                 # which is minutes of container restarts; saving only at the end
                 # meant a restart during that window discarded everything learned.
                 self.tick_fast(now)
-                self.state.save(self.cfg.state_path)
+                self._save()
                 if now - self._last_verify >= self.cfg.verify_interval_seconds:
                     self.tick_verify(now)
-                    self.state.save(self.cfg.state_path)
+                    self._save()
                 self.tick_sweep(now)
-                self.state.save(self.cfg.state_path)
+                self._save()
             except Exception:
                 log.exception("tick failed; continuing")
             self._sleep(self.cfg.fast_poll_seconds)

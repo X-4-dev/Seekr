@@ -134,3 +134,43 @@ def test_load_keeps_going_on_a_newer_state_version(tmp_path):
     path.write_text(json.dumps({"version": State.VERSION + 1, "endpoints": {},
                                 "lanes": {}, "swaps": []}), encoding="utf-8")
     assert State.load(str(path)).endpoints == {}
+
+
+def test_save_retries_a_transient_replace_failure(tmp_path, monkeypatch):
+    """os.replace on a Docker Desktop bind mount raised PermissionError live.
+
+    The window is short -- whatever holds the destination lets go -- so a couple
+    of retries turn a lost write into a slightly slower one.
+    """
+    import os as _os
+    path = tmp_path / "s.json"
+    state = State()
+    state.record("a").success_count = 3
+
+    calls = {"n": 0}
+    real = _os.replace
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError(13, "Permission denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(_os, "replace", flaky)
+    state.save(str(path), sleep=lambda _s: None)
+
+    assert calls["n"] == 3
+    assert State.load(str(path)).endpoints["a"].success_count == 3
+
+
+def test_save_still_raises_when_the_replace_never_succeeds(tmp_path, monkeypatch):
+    """The caller has to be able to tell that nothing was persisted."""
+    import os as _os
+    state = State()
+    monkeypatch.setattr(_os, "replace",
+                        lambda s, d: (_ for _ in ()).throw(PermissionError(13, "nope")))
+    try:
+        state.save(str(tmp_path / "s.json"), sleep=lambda _s: None)
+    except PermissionError:
+        return
+    raise AssertionError("a permanently failing save must not look successful")

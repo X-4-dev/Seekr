@@ -101,7 +101,15 @@ class State:
         state.swaps = list(raw.get("swaps", []))
         return state
 
-    def save(self, path: str) -> None:
+    # os.replace on a Docker Desktop bind mount raised PermissionError once in
+    # 13 minutes of live running. The window is short -- whatever holds the
+    # destination lets go -- so a couple of retries turn a lost write into a
+    # slightly slower one. Kept small: a genuinely unwritable /state must still
+    # surface rather than stall the loop.
+    REPLACE_ATTEMPTS = 3
+    REPLACE_BACKOFF_SECONDS = 0.2
+
+    def save(self, path: str, sleep=time.sleep) -> None:
         payload = {
             "version": self.VERSION,
             "endpoints": {k: dataclasses.asdict(v) for k, v in self.endpoints.items()},
@@ -114,7 +122,16 @@ class State:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        for attempt in range(1, self.REPLACE_ATTEMPTS + 1):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError:
+                if attempt == self.REPLACE_ATTEMPTS:
+                    raise
+                log.warning("could not replace %s (attempt %d/%d); retrying",
+                            path, attempt, self.REPLACE_ATTEMPTS)
+                sleep(self.REPLACE_BACKOFF_SECONDS)
 
     # ---- endpoint bookkeeping ---------------------------------------
 
