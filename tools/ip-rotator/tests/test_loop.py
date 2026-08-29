@@ -58,10 +58,14 @@ def build(state, haproxy, swapper, prober=None, checker=None, cfg=CFG):
     # letting the offline suite fall through to it made these tests do live DNS
     # on fixture names like "a" -- 12s of runtime became 39s, and the suite
     # stopped being offline at all.
+    # Constructed as if it had been running a while: every pre-existing tick_fast
+    # test asserts on behaviour AFTER the startup grace, which is the normal case.
+    started = T0 - cfg.startup_grace_seconds - 1
     return RotatorLoop(cfg, state, haproxy, docker=None,
                        prober=prober or FakeProber(), swapper=swapper,
                        checker=checker or (lambda *a, **k: None),
-                       sleep=lambda _s: None, resolver=lambda _h: [])
+                       sleep=lambda _s: None, resolver=lambda _h: [],
+                       clock=lambda: started)
 
 
 def test_single_down_read_does_not_swap():
@@ -576,7 +580,7 @@ def test_the_startup_wait_is_a_grace_period_not_a_whole_interval(tmp_path):
         checked.append(host)
         return ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
 
-    grace = cfg.verify_startup_grace_seconds
+    grace = cfg.startup_grace_seconds
     assert grace < cfg.verify_interval_seconds, "a grace, not an interval"
 
     with pytest.raises(_StopLoop):
@@ -592,7 +596,7 @@ def test_the_grace_still_outlasts_a_wireguard_handshake(tmp_path):
     """The README measured one endpoint needing 5 attempts across 87s, and the
     compose healthcheck allows a 40s start_period. Anything under that puts us
     back to probing tunnels that have not come up."""
-    assert CFG.verify_startup_grace_seconds >= 90
+    assert CFG.startup_grace_seconds >= 90
 
 
 def test_a_lone_failed_check_is_confirmed_before_it_is_recorded():
@@ -765,7 +769,7 @@ def test_a_failed_save_does_not_cancel_the_rest_of_the_tick(tmp_path):
     because the next save persists it, but a lost verify is gone for good.
     """
     cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "s.json"),
-                              verify_startup_grace_seconds=0)
+                              startup_grace_seconds=0)
     state = State()
     state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
 
@@ -787,3 +791,51 @@ def test_a_failed_save_does_not_cancel_the_rest_of_the_tick(tmp_path):
 
     assert verified == ["a"], "the verify tick must still run"
     assert prober.sweeps == 1, "the sweep must still run"
+
+
+def test_a_booting_lane_is_not_swapped_during_the_startup_grace():
+    """Measured live 2026-08-29 20:39:25.
+
+    The manager started at 20:38:25 and swapped lanes 11 and 12 for `down`
+    exactly 60s later -- down_polls_before_swap(2) x fast_poll_seconds(30) --
+    while their tunnels were still handshaking; those containers did not report
+    healthy until ~20:42. Two perfectly good endpoints (ch-01, uk-01) were
+    abandoned, penalised and cooled off for the crime of booting.
+
+    This is §6.4's defect on the OTHER cadence: tick_verify got a startup grace,
+    tick_fast never had one. It also inflates the churn figure the soak is read
+    against, so it corrupts the measurement as well as the pool.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    state.endpoints["b"] = ok_record(80.0, "203.0.113.2")
+    swapper = FakeSwapper()
+    loop = RotatorLoop(CFG, state, FakeHaproxy({"vpn1": "DOWN"}), docker=None,
+                       prober=FakeProber(), swapper=swapper,
+                       checker=lambda *a, **k: None, sleep=lambda _s: None,
+                       resolver=lambda _h: [], clock=lambda: T0)
+
+    grace = CFG.startup_grace_seconds
+    for offset in range(0, grace, CFG.fast_poll_seconds):
+        loop.tick_fast(T0 + offset)
+
+    assert swapper.calls == [], "a lane that has not finished booting is not dead"
+
+
+def test_a_lane_still_down_after_the_grace_is_swapped():
+    """The grace is a delay, not an amnesty -- a genuinely dead lane must still
+    be replaced, just not before its tunnel has had a chance to come up."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    state.endpoints["b"] = ok_record(80.0, "203.0.113.2")
+    swapper = FakeSwapper()
+    loop = RotatorLoop(CFG, state, FakeHaproxy({"vpn1": "DOWN"}), docker=None,
+                       prober=FakeProber(), swapper=swapper,
+                       checker=lambda *a, **k: None, sleep=lambda _s: None,
+                       resolver=lambda _h: [], clock=lambda: T0)
+
+    after = T0 + CFG.startup_grace_seconds + 1
+    loop.tick_fast(after)
+    assert swapper.calls == [], "one poll is never enough"
+    loop.tick_fast(after + CFG.fast_poll_seconds)
+    assert [(c[0], c[2]) for c in swapper.calls] == [(1, "down")]

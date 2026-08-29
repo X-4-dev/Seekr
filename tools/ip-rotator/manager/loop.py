@@ -46,8 +46,9 @@ class RotatorLoop:
         # check_exit has no settle-and-retry) and not a full interval (which
         # would mean a manager restarting oftener than verify_interval_seconds
         # never verified at all, silently disabling leak and duplicate detection).
-        grace = min(cfg.verify_startup_grace_seconds, cfg.verify_interval_seconds)
-        self._last_verify = clock() - cfg.verify_interval_seconds + grace
+        self._started = clock()
+        grace = min(cfg.startup_grace_seconds, cfg.verify_interval_seconds)
+        self._last_verify = self._started - cfg.verify_interval_seconds + grace
         # The sweep is deliberately NOT seeded: it goes through check_exit_settled,
         # so a cold start costs it nothing and the benched pool is worth probing
         # immediately.
@@ -115,10 +116,24 @@ class RotatorLoop:
 
     # ---- cadences ----------------------------------------------------
 
+    def _in_startup_grace(self, now: float) -> bool:
+        return now < self._started + self.cfg.startup_grace_seconds
+
     def tick_fast(self, now: float) -> None:
+        # A lane whose tunnel has not handshaked yet is DOWN to HAProxy but is
+        # not a lane that has failed. Measured live 2026-08-29 20:39:25: two
+        # lanes were replaced exactly down_polls_before_swap x fast_poll_seconds
+        # after the manager started, abandoning ch-01 and uk-01 -- both healthy,
+        # both merely booting -- and penalising them for it. Counting is reset
+        # rather than merely paused, so a lane is not swapped the instant the
+        # grace expires on evidence gathered while it was still coming up.
+        booting = self._in_startup_grace(now)
         for lane in sorted(self.state.lanes):
             rec = self.state.lanes[lane]
             status = self.haproxy.server_status(self._server(lane))
+            if booting:
+                rec.consecutive_down = 0
+                continue
             if status == "DOWN":
                 rec.consecutive_down += 1
                 if rec.consecutive_down >= self.cfg.down_polls_before_swap:

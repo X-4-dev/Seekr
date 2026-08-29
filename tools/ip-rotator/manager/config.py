@@ -19,14 +19,20 @@ class Config:
     # Cadences
     fast_poll_seconds: int = 30
     verify_interval_seconds: int = 300
-    # How long after startup the first verify waits. tick_verify calls check_exit
-    # directly and check_exit has NO settle-and-retry, so verifying before the
-    # tunnels have handshaked charges every lane a false `dead` probe. This must
-    # outlast a handshake (the README measured 87s worst case, compose allows a
-    # 40s start_period) but stay well UNDER verify_interval_seconds: a manager
-    # restarting more often than this never verifies at all, which would silently
-    # disable leak and duplicate detection.
-    verify_startup_grace_seconds: int = 120
+    # How long after startup BOTH reactive cadences hold their fire, because a
+    # lane whose tunnel has not handshaked yet is not a lane that has failed.
+    #
+    # tick_verify: check_exit has no settle-and-retry, so verifying early charges
+    # every booting lane a false `dead` probe.
+    # tick_fast:   HAProxy reports a booting lane DOWN, and measured live on
+    #              2026-08-29 that swapped two healthy endpoints 60s after start
+    #              -- down_polls_before_swap x fast_poll_seconds -- abandoning,
+    #              penalising and cooling off ch-01 and uk-01 for booting.
+    #
+    # Must outlast a handshake (the README measured 87s worst case, compose
+    # allows a 40s start_period) but stay well UNDER verify_interval_seconds: a
+    # manager restarting oftener than this would never verify at all.
+    startup_grace_seconds: int = 120
     # Extra checks a FAILED verify gets before the failure is believed. Paid only
     # on failure, so a healthy pass costs nothing. check_exit fetches MusicBrainz
     # AND Discogs through every lane every 5 minutes, so one upstream hiccup
