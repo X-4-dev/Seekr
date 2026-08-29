@@ -134,6 +134,53 @@ def test_verify_swaps_the_duplicate_of_a_pair():
     assert swapper.calls[0][2] == "duplicate"
 
 
+def test_verify_swaps_a_duplicate_whose_own_check_failed():
+    """The pair that most needs catching is the pair least likely to both pass.
+
+    An exit IP was only registered when that lane's own check returned ok, so
+    two lanes sharing an address were invisible unless both succeeded in the
+    same pass -- which flaky lanes rarely do. Measured on the live stack: lanes
+    4 and 5 sat on 203.0.113.10 for over an hour and no duplicate swap fired,
+    leaving 13 distinct addresses across 14 lanes.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.5")
+    state.lanes[2] = LaneRecord(endpoint="b", exit_ip="203.0.113.5")
+    state.endpoints["c"] = ok_record(80.0, "203.0.113.9")
+    swapper = FakeSwapper()
+
+    def checker(url, host, **kw):
+        if host == "b":
+            return ProbeResult(host, "dead", detail="upstream unreachable")
+        return ProbeResult(host, "ok", "203.0.113.5", 50.0, 60)
+
+    loop = build(state, FakeHaproxy({}), swapper, checker=checker)
+
+    loop.tick_verify(T0)
+
+    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate")]
+
+
+def test_verify_swaps_a_duplicate_when_neither_lane_verifies():
+    """Two lanes on one address must not both keep it just because both failed.
+
+    Otherwise the guarantee the whole design rests on -- one lane, one egress
+    address -- holds only while the lanes are healthy, which is the case that
+    never needed it.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.5")
+    state.lanes[2] = LaneRecord(endpoint="b", exit_ip="203.0.113.5")
+    state.endpoints["c"] = ok_record(80.0, "203.0.113.9")
+    swapper = FakeSwapper()
+    checker = lambda url, host, **kw: ProbeResult(host, "dead", detail="unreachable")
+    loop = build(state, FakeHaproxy({}), swapper, checker=checker)
+
+    loop.tick_verify(T0)
+
+    assert [(call[0], call[2]) for call in swapper.calls] == [(2, "duplicate")]
+
+
 def test_verify_leaves_a_healthy_distinct_lane_alone():
     state = State()
     state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")

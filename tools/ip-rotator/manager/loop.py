@@ -93,6 +93,7 @@ class RotatorLoop:
 
     def tick_verify(self, now: float) -> None:
         seen: dict[str, int] = {}
+        unverified: list[int] = []
         for lane in sorted(self.state.lanes):
             rec = self.state.lanes[lane]
 
@@ -128,6 +129,8 @@ class RotatorLoop:
                 self._replace(lane, "leak", now)
                 continue
             if result.status != "ok":
+                # Judged after the loop, against the lanes that did verify.
+                unverified.append(lane)
                 continue
 
             rec.exit_ip = result.exit_ip
@@ -137,6 +140,24 @@ class RotatorLoop:
                 self._replace(lane, "duplicate", now)
                 continue
             seen[result.exit_ip] = lane
+
+        # A lane whose check failed still occupies its last known address --
+        # swap.py only writes lane exit_ip after a verified swap, so it is the
+        # address of the endpoint the lane still holds, not a stale guess. Left
+        # unjudged, a duplicate pair only ever surfaced when both lanes passed
+        # in the same pass, which is precisely what a flaky pair does not do.
+        # Deferring keeps the healthy lane on the address and moves the other.
+        for lane in unverified:
+            rec = self.state.lanes[lane]
+            if not rec.exit_ip:
+                continue
+            if rec.exit_ip in seen:
+                log.warning("lane %s duplicates lane %s on %s (last known address)",
+                            lane, seen[rec.exit_ip], rec.exit_ip)
+                self._replace(lane, "duplicate", now)
+                continue
+            # Claim it, so a pair that both failed still resolves to one lane.
+            seen[rec.exit_ip] = lane
         self._last_verify = now
 
     def _load_sweep_hosts(self) -> list[str]:
