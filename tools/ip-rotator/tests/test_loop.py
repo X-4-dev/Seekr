@@ -1,6 +1,7 @@
 from manager.config import load_config
 from manager.exitcheck import ProbeResult
 from manager.loop import RotatorLoop
+from manager.scoring import find_upgrade, score
 from manager.state import EndpointRecord, LaneRecord, State
 
 CFG = load_config(None, env={})
@@ -156,6 +157,53 @@ def test_verify_ignores_a_lane_with_no_endpoint():
     loop.tick_verify(T0)
 
     assert calls == []
+
+
+def test_verify_records_the_measurement_for_the_live_endpoint():
+    """Regression: verified lanes scored 0.0 forever.
+
+    The sweep skips anything a lane is using (the provider invariant), so the
+    verify tick is the only source of quality data for a live endpoint. It used
+    to discard the measurement, leaving latency_ewma_ms None -- which
+    find_upgrade filters on, making opportunistic upgrades unreachable.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 123.0, 57)
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+
+    loop.tick_verify(T0)
+
+    rec = state.endpoints["a"]
+    assert rec.latency_ewma_ms == 123.0
+    assert rec.discogs_remaining == 57
+    assert rec.success_count == 1
+    assert score(rec) > 0.0, "a healthy live lane must not score zero"
+
+
+def test_verify_penalises_an_endpoint_that_fails_on_a_live_lane():
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checker = lambda url, host, **kw: ProbeResult(host, "blocked", "203.0.113.1", 50.0, 60)
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+
+    loop.tick_verify(T0)
+
+    assert state.endpoints["a"].last_result == "blocked"
+    assert not state.is_available("a", T0 + 60), "a blocked live endpoint must be penalised"
+
+
+def test_verified_lane_becomes_upgradeable():
+    """The end-to-end consequence: once verify records data, find_upgrade works."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="slow", exit_ip="203.0.113.1")
+    state.endpoints["fast"] = ok_record(50.0, "203.0.113.2")
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 400.0, 60)
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+
+    assert find_upgrade(state, T0, CFG, sustain={}) is None, "no data yet"
+    loop.tick_verify(T0)
+    assert find_upgrade(state, T0, CFG, sustain={}) == (1, "fast")
 
 
 def test_failed_lane_is_retried_even_when_haproxy_reports_it_up():

@@ -96,6 +96,15 @@ class RotatorLoop:
                                   session=self.session)
             rec.last_verified_at = iso(now)
 
+            # This is a real measurement through the real lane, and it is the ONLY
+            # source of quality data for a live endpoint: the sweep deliberately
+            # skips anything a lane is using, so without recording it here a live
+            # lane's latency_ewma_ms stays None forever, its score stays 0, and
+            # find_upgrade filters it out -- making opportunistic upgrades dead code.
+            self.state.record_probe(rec.endpoint, result.status, result.latency_ms,
+                                    result.exit_ip, result.discogs_remaining,
+                                    now, self.cfg)
+
             if result.status == "leak":
                 self._replace(lane, "leak", now)
                 continue
