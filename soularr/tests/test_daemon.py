@@ -353,6 +353,33 @@ class TestRunDaemon:
         s.run_daemon()
         assert slept == [300]
 
+    def test_the_retry_consumes_a_run_now_wake_before_sleeping(
+            self, s, monkeypatch, _daemon_deps):
+        # _interruptible_sleep returns INSTANTLY while wake_event is set, so a
+        # run-now (SIGUSR1, or the shutdown handler's own wake) arriving during the
+        # health wait would make every later retry sleep a no-op — probing slskd
+        # continuously instead of once per poll interval, for as long as it stays
+        # down. The cycle loop clears the wake each iteration for exactly this
+        # reason; the startup retry has the same idle sleep and needs the same
+        # guard. run_daemon's clear at entry does not cover it: the wake arrives
+        # after that.
+        def unhealthy_and_woken(_t):
+            s.wake_event.set()  # a run-now lands while we are waiting
+            return False
+
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", unhealthy_and_woken)
+        wake_state_at_sleep = []
+
+        def fake_sleep(sec, ev):
+            wake_state_at_sleep.append(s.wake_event.is_set())
+            s.shutdown_event.set()
+
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+        s.run_daemon()
+        assert wake_state_at_sleep == [False], (
+            "a pending run-now wake would make the retry sleep return instantly"
+        )
+
     def test_shutdown_during_the_retry_sleep_stops_the_daemon(
             self, s, monkeypatch, _daemon_deps):
         # The retry is unbounded, so the ONLY way out other than slskd coming back

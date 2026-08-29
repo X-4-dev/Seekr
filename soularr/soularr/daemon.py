@@ -342,6 +342,14 @@ def run_daemon():
             last_cycle_outcome="slskd_unavailable",
             admitted=0, transferring=0, pending=0, importing=0,
         )
+        # Consume any run-now wake before idling, exactly as the cycle loop does.
+        # _interruptible_sleep returns INSTANTLY while wake_event is set, so a
+        # SIGUSR1 landing during the wait would otherwise make every retry sleep a
+        # no-op and probe slskd continuously for as long as it stays down. Nothing
+        # is lost by clearing it: a run-now cannot be honoured while slskd is
+        # unreachable, and the moment it answers this loop exits straight into
+        # cycle 1 anyway.
+        soularr.wake_event.clear()
         soularr._interruptible_sleep(
             soularr.daemon_poll_interval, soularr.shutdown_event)
     soularr.update_status(state="running", slskd_healthy=True)
