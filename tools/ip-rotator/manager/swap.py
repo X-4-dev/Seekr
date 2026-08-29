@@ -21,7 +21,8 @@ log = logging.getLogger("rotator.swap")
 
 class Swapper:
     def __init__(self, cfg, state, haproxy, docker, template: str, *, checker=check_exit,
-                 sleep=time.sleep, host_egress_ip: str | None = None, session=None):
+                 sleep=time.sleep, clock=time.monotonic,
+                 host_egress_ip: str | None = None, session=None):
         self.cfg = cfg
         self.state = state
         self.haproxy = haproxy
@@ -29,6 +30,7 @@ class Swapper:
         self.template = template
         self.checker = checker
         self._sleep = sleep
+        self._clock = clock
         self.host_egress_ip = host_egress_ip
         self.session = session
 
@@ -47,6 +49,29 @@ class Swapper:
             self._sleep(1)
             waited += 1
 
+    def _verify_until_deadline(self, lane: int, host: str):
+        """Give the tunnel time to come up, then keep checking until it does.
+
+        A fixed sleep would be guesswork: a fast endpoint is ready in seconds, a
+        slow one needs longer, and a dead one never will. Settle once, then retry
+        within verify_timeout_seconds and take the first healthy answer.
+        """
+        if self.cfg.probe_settle_seconds:
+            self._sleep(self.cfg.probe_settle_seconds)
+
+        deadline = self._clock() + self.cfg.verify_timeout_seconds
+        attempt = 0
+        while True:
+            attempt += 1
+            result = self.checker(self.lane_proxy_url(lane), host,
+                                  host_egress_ip=self.host_egress_ip, cfg=self.cfg,
+                                  session=self.session)
+            if result.status == "ok" or self._clock() >= deadline:
+                if attempt > 1:
+                    log.info("lane %s verified on %s after %d attempts", lane, host, attempt)
+                return result
+            self._sleep(self.cfg.probe_settle_seconds or 1)
+
     def _apply(self, lane: int, host: str, now: float, score: float = 0.0) -> bool:
         """Write the conf, restart, and verify. Returns True if the lane is healthy."""
         conf = render_conf(self.template, host, chosen_at=iso(now), score=score)
@@ -58,9 +83,13 @@ class Swapper:
             log.warning("lane %s container never reached running after restart", lane)
             return False
 
-        result = self.checker(self.lane_proxy_url(lane), host,
-                              host_egress_ip=self.host_egress_ip, cfg=self.cfg,
-                              session=self.session)
+        # A container reports "running" the instant Docker starts it, long before
+        # wg-quick has finished the handshake and tinyproxy is listening. Verifying
+        # immediately measured a ProxyError roughly one second in and declared every
+        # swap failed -- on the live stack all three replacements rolled back for
+        # this reason alone, so no lane could ever actually be replaced.
+        result = self._verify_until_deadline(lane, host)
+
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,
                                 result.discogs_remaining, now, self.cfg)
         if result.status != "ok":

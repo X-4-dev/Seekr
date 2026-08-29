@@ -46,7 +46,7 @@ class FakeDocker:
 
 def cfg_for(tmp_path):
     return dataclasses.replace(CFG_BASE, wg_dir=str(tmp_path), drain_wait_seconds=0,
-                               verify_timeout_seconds=1)
+                               verify_timeout_seconds=1, probe_settle_seconds=0)
 
 
 def checker_for(mapping):
@@ -209,3 +209,72 @@ def test_drain_does_not_wait_when_already_idle(tmp_path):
     swapper.swap_lane(3, "new.example", "down", T0)
 
     assert slept == [], "an idle lane should not burn the drain budget"
+
+
+# ---- the tunnel needs time to come up ------------------------------------
+
+
+class FlakyChecker:
+    """Fails the first `fail_times` calls, then succeeds -- like a real tunnel."""
+
+    def __init__(self, fail_times, good=None):
+        self.fail_times = fail_times
+        self.calls = 0
+        self.good = good or ProbeResult("new.example", "ok", "203.0.113.9", 70.0, 60)
+
+    def __call__(self, proxy_url, host, *, host_egress_ip, cfg, session=None):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            return ProbeResult(host, "dead", detail="trace fetch failed: ProxyError")
+        return self.good
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_swap_settles_before_verifying(tmp_path):
+    """A container is 'running' the instant Docker starts it, long before
+    wg-quick has handshaked. Measured live: verification ran ~1s after restart,
+    hit a ProxyError, and rolled back every single swap."""
+    cfg = dataclasses.replace(cfg_for(tmp_path), probe_settle_seconds=5)
+    clock = FakeClock()
+    swapper = Swapper(cfg, make_state(), FakeHaproxy(), FakeDocker(), TEMPLATE,
+                      checker=checker_for({"new.example": ProbeResult("new.example", "ok", "203.0.113.9", 70.0, 60)}),
+                      sleep=clock.sleep, clock=clock)
+
+    assert swapper.swap_lane(3, "new.example", "down", T0) is True
+    assert clock.now >= 5, "must wait for the tunnel before declaring the swap dead"
+
+
+def test_swap_retries_verification_until_the_tunnel_is_up(tmp_path):
+    cfg = dataclasses.replace(cfg_for(tmp_path), probe_settle_seconds=2,
+                              verify_timeout_seconds=30)
+    clock = FakeClock()
+    checker = FlakyChecker(fail_times=3)
+    swapper = Swapper(cfg, make_state(), FakeHaproxy(), FakeDocker(), TEMPLATE,
+                      checker=checker, sleep=clock.sleep, clock=clock)
+
+    assert swapper.swap_lane(3, "new.example", "down", T0) is True
+    assert checker.calls == 4, "should keep checking until healthy"
+
+
+def test_swap_gives_up_at_the_verify_deadline(tmp_path):
+    cfg = dataclasses.replace(cfg_for(tmp_path), probe_settle_seconds=2,
+                              verify_timeout_seconds=10)
+    clock = FakeClock()
+    checker = FlakyChecker(fail_times=10_000)   # never comes up
+    state = make_state(lane_state="failed")
+    swapper = Swapper(cfg, state, FakeHaproxy(), FakeDocker(), TEMPLATE,
+                      checker=checker, sleep=clock.sleep, clock=clock)
+
+    assert swapper.swap_lane(3, "new.example", "down", T0) is False
+    assert checker.calls < 20, "must stop at the deadline, not spin forever"
+    assert state.lanes[3].state == "failed"
