@@ -1,0 +1,159 @@
+"""Persistent manager state.
+
+Persisted deliberately: without it every redeploy would re-try known-dead
+endpoints and re-learn the whole pool from scratch.
+
+Epoch seconds are used for all arithmetic (penalty_until, cooloff_until);
+ISO-8601 UTC strings are used for human-facing fields only.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import time
+from dataclasses import dataclass, field
+
+EWMA_ALPHA = 0.3
+SWAP_LOG_LIMIT = 200
+FAILURE_STATUSES = ("dead", "blocked", "leak")
+
+
+def iso(now: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+
+@dataclass
+class EndpointRecord:
+    resolved_ips: list[str] = field(default_factory=list)
+    exit_ip: str | None = None
+    latency_ewma_ms: float | None = None
+    discogs_remaining: int | None = None
+    success_count: int = 0
+    fail_count: int = 0
+    last_probe_at: str | None = None
+    last_result: str | None = None
+    penalty_level: int = 0
+    penalty_until: float | None = None
+    cooloff_until: float | None = None
+
+
+@dataclass
+class LaneRecord:
+    endpoint: str | None = None
+    assigned_at: str | None = None
+    exit_ip: str | None = None
+    last_verified_at: str | None = None
+    consecutive_down: int = 0
+    state: str = "ready"
+
+
+class State:
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self.endpoints: dict[str, EndpointRecord] = {}
+        self.lanes: dict[int, LaneRecord] = {}
+        self.swaps: list[dict] = []
+
+    # ---- persistence -------------------------------------------------
+
+    @classmethod
+    def load(cls, path: str) -> "State":
+        state = cls()
+        if not os.path.exists(path):
+            return state
+        raw = json.loads(open(path, encoding="utf-8").read())
+        state.endpoints = {k: EndpointRecord(**v) for k, v in raw.get("endpoints", {}).items()}
+        state.lanes = {int(k): LaneRecord(**v) for k, v in raw.get("lanes", {}).items()}
+        state.swaps = list(raw.get("swaps", []))
+        return state
+
+    def save(self, path: str) -> None:
+        payload = {
+            "version": self.VERSION,
+            "endpoints": {k: dataclasses.asdict(v) for k, v in self.endpoints.items()},
+            "lanes": {str(k): dataclasses.asdict(v) for k, v in self.lanes.items()},
+            "swaps": self.swaps,
+        }
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+    # ---- endpoint bookkeeping ---------------------------------------
+
+    def record(self, host: str) -> EndpointRecord:
+        return self.endpoints.setdefault(host, EndpointRecord())
+
+    def record_probe(self, host: str, status: str, latency_ms: float | None,
+                     exit_ip: str | None, discogs_remaining: int | None,
+                     now: float, cfg) -> None:
+        rec = self.record(host)
+        rec.last_probe_at = iso(now)
+        rec.last_result = status
+
+        if status == "ok":
+            rec.success_count += 1
+            rec.exit_ip = exit_ip
+            rec.discogs_remaining = discogs_remaining
+            if latency_ms is not None:
+                rec.latency_ewma_ms = (
+                    latency_ms if rec.latency_ewma_ms is None
+                    else EWMA_ALPHA * latency_ms + (1 - EWMA_ALPHA) * rec.latency_ewma_ms
+                )
+            rec.penalty_level = 0
+            rec.penalty_until = None
+            return
+
+        rec.fail_count += 1
+        rec.penalty_level = min(rec.penalty_level + 1, len(cfg.penalty_ladder_seconds))
+        backoff = cfg.penalty_ladder_seconds[rec.penalty_level - 1]
+        if status == "blocked":
+            backoff = max(backoff, cfg.blocked_penalty_floor_seconds)
+        rec.penalty_until = now + backoff
+
+    def start_cooloff(self, host: str, now: float, cfg) -> None:
+        self.record(host).cooloff_until = now + cfg.cooloff_seconds
+
+    def is_available(self, host: str, now: float) -> bool:
+        rec = self.endpoints.get(host)
+        if rec is None:
+            return True
+        if rec.penalty_until is not None and now < rec.penalty_until:
+            return False
+        if rec.cooloff_until is not None and now < rec.cooloff_until:
+            return False
+        return True
+
+    # ---- lane bookkeeping -------------------------------------------
+
+    def lane(self, lane: int) -> LaneRecord:
+        return self.lanes.setdefault(lane, LaneRecord())
+
+    def live_endpoints(self) -> set[str]:
+        return {rec.endpoint for rec in self.lanes.values() if rec.endpoint}
+
+    def live_exit_ips(self, exclude_lane: int | None = None) -> set[str]:
+        return {
+            rec.exit_ip
+            for lane, rec in self.lanes.items()
+            if rec.exit_ip and lane != exclude_lane
+        }
+
+    # ---- swap log ----------------------------------------------------
+
+    def add_swap(self, lane: int, frm: str | None, to: str, reason: str, now: float) -> None:
+        self.swaps.append(
+            {"at": iso(now), "epoch": now, "lane": lane, "from": frm, "to": to, "reason": reason}
+        )
+        del self.swaps[:-SWAP_LOG_LIMIT]
+
+    def upgrades_in_last_hour(self, now: float) -> int:
+        return sum(
+            1 for s in self.swaps
+            if s.get("reason") == "upgrade" and now - s.get("epoch", 0) < 3600
+        )
