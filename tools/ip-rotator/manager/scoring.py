@@ -8,24 +8,60 @@ a shared or already-burned address.
 from __future__ import annotations
 
 LATENCY_FLOOR_MS = 50.0
-DISCOGS_CEILING = 60.0
+# The probe sends NO Discogs token, so the per-IP ceiling is the unauthenticated
+# 25/min, not the 60 a token buys. Measured over the whole first run: every
+# discogs_remaining ever recorded was 24 or 25. Against a ceiling of 60 this term
+# read 0.42 for a completely fresh address and was a near-constant 0.825 on every
+# endpoint -- carrying no information at all while claiming to spot a shared or
+# already-burned address. Raise it only if the probe starts sending a token.
+DISCOGS_CEILING = 25.0
+# Laplace prior on the success rate. A 1/1 endpoint used to score a PERFECT
+# reliability multiplier, so unmeasured endpoints outranked proven ones: 13 of
+# lane 5's 18 real candidates rested on a single probe. Smoothing is not a
+# tuning knob -- "1 success out of 1" is simply not the same evidence as 19 out
+# of 19, however long the census soaks. An unprobed endpoint starts at 1/3 and
+# has to earn its way up.
+PRIOR_SUCCESSES = 1.0
+PRIOR_ATTEMPTS = 3.0
+# Latency is a tiebreaker, not a ranking key. Discogs rate-limits per source IP
+# at 25/min, so a lane is paced at ~1 request per 2.4s and 200ms of round trip is
+# noise; an unreliable lane costs a container restart, a fresh WireGuard session,
+# a cool-off and a penalty every time it drops. Reliability therefore spans the
+# full 0..1 range and latency only scales it between LATENCY_WEIGHT and 1.0.
+LATENCY_WEIGHT = 0.25
+
+
+def reliability(rec) -> float:
+    """Smoothed success rate: evidence, not the raw ratio."""
+    attempts = rec.success_count + rec.fail_count
+    return ((rec.success_count + PRIOR_SUCCESSES)
+            / (attempts + PRIOR_ATTEMPTS))
 
 
 def score(rec) -> float:
-    if rec.last_result != "ok" or rec.latency_ewma_ms is None:
+    # latency_ewma_ms is written only on a successful probe, so None means this
+    # endpoint has never once worked -- the one honest reason to refuse to rank
+    # it. There used to be a second gate here, `last_result != "ok"`, which is
+    # the same defect class as census.py calling an endpoint DEAD on one probe:
+    # a single sample producing a lasting verdict. It was also redundant --
+    # _eligible already calls state.is_available(), which penalty-boxes a
+    # just-failed endpoint for 900s and climbs a ladder to 24h on repetition.
+    # All the gate added was permanence: measured at a realistic restart it held
+    # 17 endpoints at zero whose penalty had long expired, among them de-dus1
+    # (15/19) and ch-01 (14/19), two of the best-measured in the pool.
+    if rec.latency_ewma_ms is None:
         return 0.0
 
     latency_term = LATENCY_FLOOR_MS / max(rec.latency_ewma_ms, LATENCY_FLOOR_MS)
-
-    attempts = rec.success_count + rec.fail_count
-    success_rate = (rec.success_count / attempts) if attempts else 0.0
 
     if rec.discogs_remaining is None:
         budget_term = 1.0
     else:
         budget_term = min(1.0, rec.discogs_remaining / DISCOGS_CEILING)
 
-    return latency_term * (0.5 + 0.5 * success_rate) * (0.7 + 0.3 * budget_term)
+    return (reliability(rec)
+            * ((1.0 - LATENCY_WEIGHT) + LATENCY_WEIGHT * latency_term)
+            * (0.7 + 0.3 * budget_term))
 
 
 def _eligible(state, now, *, exclude_exit_ips: set[str], exclude_hosts=()):

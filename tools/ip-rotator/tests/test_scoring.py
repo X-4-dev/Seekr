@@ -107,3 +107,86 @@ def test_find_upgrade_respects_the_hourly_budget():
     for i in range(CFG.max_upgrades_per_hour):
         state.add_swap(9, "x", "y", "upgrade", T0 - i - 1)
     assert find_upgrade(state, T0, CFG, sustain={}) is None
+
+
+# ---------------------------------------------------------------------------
+# Estimator defects. These are NOT the 6.2 weighting question -- each one is a
+# rule that is wrong however the census turns out.
+# ---------------------------------------------------------------------------
+
+
+def test_one_probe_does_not_outrank_nineteen():
+    """A 1/1 endpoint used to score a PERFECT reliability multiplier.
+
+    Measured on the live pool: 13 of lane 5's 18 candidates rested on a single
+    probe, and four of the top six were 1/1 or 2/2. No amount of soaking fixes
+    that -- it is an estimator error, not a data shortage, so the rate is
+    smoothed towards a prior and an endpoint has to earn its reliability.
+    """
+    barely = ok_record(100.0, "203.0.113.1", success=1, fail=0)
+    proven = ok_record(100.0, "203.0.113.2", success=19, fail=0)
+    assert score(barely) < score(proven)
+
+
+def test_reliability_dominates_latency():
+    """6.2's table: bel-01 at 33%/30ms scored ~3x br-03 at 100%/241ms.
+
+    Latency is nearly free here -- Discogs rate-limits per source IP at 25/min
+    unauthenticated, so lanes are paced at ~1 request per 2.4s and 200ms of
+    round trip is noise. A one-in-three lane is expensive: every drop costs a
+    container restart, a fresh WireGuard session, a cool-off and a penalty.
+    """
+    fast_flaky = ok_record(30.0, "203.0.113.1", success=6, fail=13)
+    slow_solid = ok_record(241.0, "203.0.113.2", success=10, fail=0)
+    assert score(slow_solid) > score(fast_flaky)
+
+
+def test_a_single_failed_probe_is_not_a_permanent_disqualification():
+    """`last_result != "ok" -> 0.0` was the same defect class as 2.1's DEAD.
+
+    It is also redundant: _eligible already calls is_available, so a just-failed
+    endpoint is penalty-boxed for 900s and climbs a ladder to 24h on repeat.
+    The gate added only permanence -- measured at a realistic restart it held 17
+    endpoints at zero whose penalty had expired, among them de-dus1 (15/19) and
+    ch-01 (14/19), two of the best-measured endpoints in the pool.
+    """
+    rec = ok_record(90.0, "203.0.113.1", success=15, fail=4)
+    rec.last_result = "dead"
+    assert score(rec) > 0.0
+
+
+def test_the_penalty_box_still_gates_a_just_failed_endpoint():
+    """The companion to the test above: relaxing the score must not let a lane
+    move onto an endpoint that just failed. That is is_available's job."""
+    state = State()
+    state.endpoints["a"] = ok_record(50.0, "203.0.113.1", success=19, fail=0)
+    state.endpoints["b"] = ok_record(400.0, "203.0.113.2", success=19, fail=0)
+    state.record_probe("a", "dead", None, None, None, T0, CFG)
+
+    assert pick_candidate(state, T0 + 10, CFG, exclude_exit_ips=set()) == "b"
+    later = T0 + CFG.penalty_ladder_seconds[0] + 1
+    assert pick_candidate(state, later, CFG, exclude_exit_ips=set()) == "a",         "once the penalty expires it is a candidate again, on its record"
+
+
+def test_an_endpoint_that_has_never_succeeded_is_unscoreable():
+    """latency_ewma_ms is only written on a successful probe, so `is None` means
+    "never once worked". That guard has to survive the gate's removal."""
+    rec = EndpointRecord(success_count=0, fail_count=9, last_result="dead")
+    assert score(rec) == 0.0
+
+
+def test_the_discogs_budget_uses_the_unauthenticated_ceiling():
+    """The probe sends no Discogs token, so the per-IP ceiling is 25, not 60.
+
+    Measured across the whole run: every discogs_remaining ever recorded was 24
+    or 25. Against a ceiling of 60 the term read 0.42 for a COMPLETELY FRESH
+    address, so it was a near-constant 0.825 on every endpoint -- carrying no
+    information while claiming to detect a shared or already-burned address.
+    """
+    fresh = ok_record(100.0, "203.0.113.1", remaining=25)
+    burned = ok_record(100.0, "203.0.113.2", remaining=5)
+    assert score(burned) < score(fresh)
+    # A fresh address must read as a FULL budget, not 42% depleted -- i.e. the
+    # same as an endpoint whose budget we could not read at all.
+    unknown = ok_record(100.0, "203.0.113.4", remaining=None)
+    assert score(fresh) == score(unknown)
