@@ -1,0 +1,132 @@
+"""The three cadences.
+
+fast   (30s)  read HAProxy stats -- free, catches a lane HAProxy has marked DOWN
+verify (5min) fetch each lane's exit identity directly -- catches leaks and
+              duplicate exit IPs, which a reachability check cannot see
+sweep  (1h)   probe the benched pool and consider an opportunistic upgrade
+
+Failure-driven swaps (down / leak / duplicate) bypass the hourly upgrade budget;
+a dead lane must always be replaceable.
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from .exitcheck import check_exit
+from .scoring import find_upgrade, pick_candidate
+from .state import iso
+
+log = logging.getLogger("rotator.loop")
+
+
+class RotatorLoop:
+    def __init__(self, cfg, state, haproxy, docker, prober, swapper, *,
+                 checker=check_exit, clock=time.time, sleep=time.sleep,
+                 host_egress_ip: str | None = None, session=None):
+        self.cfg = cfg
+        self.state = state
+        self.haproxy = haproxy
+        self.docker = docker
+        self.prober = prober
+        self.swapper = swapper
+        self.checker = checker
+        self._clock = clock
+        self._sleep = sleep
+        self.host_egress_ip = host_egress_ip
+        self.session = session
+        self.sustain: dict[int, int] = {}
+        self._last_verify = 0.0
+        self._last_sweep = 0.0
+
+    # ---- helpers -----------------------------------------------------
+
+    def _server(self, lane: int) -> str:
+        return f"{self.cfg.lane_server_prefix}{lane}"
+
+    def _lane_proxy_url(self, lane: int) -> str:
+        return f"http://{self.cfg.lane_server_prefix}{lane}:8888"
+
+    def _replace(self, lane: int, reason: str, now: float) -> None:
+        candidate = pick_candidate(
+            self.state, now, self.cfg,
+            exclude_exit_ips=self.state.live_exit_ips(exclude_lane=lane),
+        )
+        if candidate is None:
+            log.warning("lane %s needs replacing (%s) but no candidate qualifies", lane, reason)
+            return
+        log.info("replacing lane %s (%s) with %s", lane, reason, candidate)
+        self.swapper.swap_lane(lane, candidate, reason, now)
+
+    # ---- cadences ----------------------------------------------------
+
+    def tick_fast(self, now: float) -> None:
+        for lane in sorted(self.state.lanes):
+            rec = self.state.lanes[lane]
+            status = self.haproxy.server_status(self._server(lane))
+            if status == "DOWN":
+                rec.consecutive_down += 1
+                if rec.consecutive_down >= self.cfg.down_polls_before_swap:
+                    rec.consecutive_down = 0
+                    self._replace(lane, "down", now)
+            else:
+                rec.consecutive_down = 0
+
+    def tick_verify(self, now: float) -> None:
+        seen: dict[str, int] = {}
+        for lane in sorted(self.state.lanes):
+            rec = self.state.lanes[lane]
+            if not rec.endpoint:
+                continue
+            result = self.checker(self._lane_proxy_url(lane), rec.endpoint,
+                                  host_egress_ip=self.host_egress_ip, cfg=self.cfg,
+                                  session=self.session)
+            rec.last_verified_at = iso(now)
+
+            if result.status == "leak":
+                self._replace(lane, "leak", now)
+                continue
+            if result.status != "ok":
+                continue
+
+            rec.exit_ip = result.exit_ip
+            if result.exit_ip in seen:
+                log.warning("lane %s duplicates lane %s on %s",
+                            lane, seen[result.exit_ip], result.exit_ip)
+                self._replace(lane, "duplicate", now)
+                continue
+            seen[result.exit_ip] = lane
+        self._last_verify = now
+
+    def tick_sweep(self, now: float) -> None:
+        self.prober.sweep(now)
+
+        upgrade = find_upgrade(self.state, now, self.cfg, self.sustain)
+        if upgrade is None:
+            self.sustain.clear()
+            self._last_sweep = now
+            return
+
+        lane, candidate = upgrade
+        self.sustain[lane] = self.sustain.get(lane, 0) + 1
+        if self.sustain[lane] >= self.cfg.upgrade_sustain_sweeps:
+            self.sustain.pop(lane, None)
+            log.info("upgrading lane %s to %s", lane, candidate)
+            self.swapper.swap_lane(lane, candidate, "upgrade", now)
+        self._last_sweep = now
+
+    # ---- driver ------------------------------------------------------
+
+    def run_forever(self) -> None:
+        while True:
+            now = self._clock()
+            try:
+                self.tick_fast(now)
+                if now - self._last_verify >= self.cfg.verify_interval_seconds:
+                    self.tick_verify(now)
+                if now - self._last_sweep >= self.cfg.sweep_interval_seconds:
+                    self.tick_sweep(now)
+                self.state.save(self.cfg.state_path)
+            except Exception:
+                log.exception("tick failed; continuing")
+            self._sleep(self.cfg.fast_poll_seconds)
