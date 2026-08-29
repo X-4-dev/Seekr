@@ -694,6 +694,39 @@ def _yaml_quote(value):
     return '"%s"' % str(value).replace("\\", "/").replace('"', '\\"')
 
 
+def musicbrainz_overlay_yaml(mb_host=None, mb_ratelimit=None):
+    """The `musicbrainz:` block routing beets at the mirror, or "" when unset.
+
+    Shared by both `beet -c` overlay writers -- the daemon's (below) and the
+    manual review importer's (soularr.review._run_beet_import). They are separate
+    files written by separate processes, and the manual path spent its whole life
+    talking to musicbrainz.org because the routing lived only in the daemon's
+    writer. Keeping the block itself in one place is what stops that recurring:
+    the two overlays differ in what they stage and whether they prompt, never in
+    where they look albums up.
+    """
+    if mb_host is None:
+        mb_host = soularr.musicbrainz_host
+    if mb_ratelimit is None:
+        mb_ratelimit = soularr.musicbrainz_ratelimit
+    if not mb_host:
+        return ""
+    # beets IGNORES `ratelimit`/`https` and hard-pins 1 req/s while host is
+    # literally "musicbrainz.org" (beetsplug/_utils/musicbrainz.py:597). Setting
+    # host to anything else is what makes the other two keys live at all.
+    #
+    # search_limit is deliberately NOT set here: it changes which candidates beets
+    # considers and therefore changes MATCH decisions, which needs verdict
+    # telemetry to justify rather than riding along with a routing change.
+    return (
+        "musicbrainz:\n"
+        "    host: %s\n"
+        "    https: no\n"
+        "    ratelimit: %d\n"
+        "    ratelimit_interval: 1\n"
+    ) % (_yaml_quote(mb_host), int(mb_ratelimit))
+
+
 def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=None):
     """Write the run-time `beet -c` overlay. Returns its path, or None.
 
@@ -721,21 +754,7 @@ def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=No
     try:
         os.makedirs(config_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            if mb_host:
-                # beets IGNORES `ratelimit`/`https` and hard-pins 1 req/s while
-                # host is literally "musicbrainz.org"
-                # (beetsplug/_utils/musicbrainz.py:597). Setting host to anything
-                # else is what makes the other two keys live at all.
-                #
-                # search_limit is deliberately NOT set here: it changes which
-                # candidates beets considers and therefore changes MATCH
-                # decisions, which needs verdict telemetry to justify rather than
-                # riding along with a routing change.
-                fh.write("musicbrainz:\n")
-                fh.write("    host: %s\n" % _yaml_quote(mb_host))
-                fh.write("    https: no\n")
-                fh.write("    ratelimit: %d\n" % int(mb_ratelimit))
-                fh.write("    ratelimit_interval: 1\n")
+            fh.write(musicbrainz_overlay_yaml(mb_host, mb_ratelimit))
             if staging_root:
                 fh.write("directory: %s\n" % _yaml_quote(staging_root))
                 fh.write("paths:\n")

@@ -391,6 +391,45 @@ class TestManualImportAlsoStages:
         assert review.review_staging_dir().replace("\\", "/") in text
         assert "$album_id" in text                     # with per-album wrappers
 
+    def test_the_overlay_routes_at_the_private_mirror(self, s, monkeypatch, tmp_path):
+        # The whole point: a hand import must look albums up on the mirror's
+        # forwarder, not musicbrainz.org. The routing used to live only in the
+        # daemon's overlay writer, so this path kept hitting the public API at its
+        # hard-pinned 1 req/s -- for exactly the albums the automated pass failed on.
+        s.beets_staging_dir = None
+        s.musicbrainz_host = "100.64.10.3:5001"
+        s.musicbrainz_ratelimit = 4
+        text = self._overlay_from(s, monkeypatch, tmp_path)
+        assert "musicbrainz:" in text
+        assert "100.64.10.3:5001" in text
+        assert "https: no" in text                     # the forwarder is plain HTTP
+        assert "ratelimit: 4" in text                  # live only once host != musicbrainz.org
+        assert "quiet: no" in text                     # and still interactive
+
+    def test_the_overlay_stays_valid_yaml_with_every_block_present(
+            self, s, monkeypatch, tmp_path):
+        # Three blocks are concatenated by hand into one file; `import:` is a
+        # nested mapping, so a mis-indented `musicbrainz:` after it would either
+        # parse as a member of `import` or not parse at all -- and beets would
+        # route at musicbrainz.org while everything still looked configured.
+        yaml = __import__("yaml")
+        s.beets_staging_dir = "/media/beets_staging"
+        s.musicbrainz_host = "100.64.10.3:5001"
+        parsed = yaml.safe_load(self._overlay_from(s, monkeypatch, tmp_path))
+        assert parsed["import"] == {"quiet": False, "quiet_fallback": "ask"}
+        assert parsed["musicbrainz"]["host"] == "100.64.10.3:5001"
+        assert parsed["musicbrainz"]["https"] is False
+        assert parsed["directory"] == review.review_staging_dir().replace("\\", "/")
+
+    def test_no_musicbrainz_block_when_no_host_is_configured(
+            self, s, monkeypatch, tmp_path):
+        # Unset must stay byte-for-byte the old behaviour: no block at all, so the
+        # seeded config.yaml's host decides, exactly as before the key existed.
+        s.beets_staging_dir = None
+        s.musicbrainz_host = ""
+        text = self._overlay_from(s, monkeypatch, tmp_path)
+        assert "musicbrainz:" not in text
+
     def test_the_review_root_is_not_inside_the_daemons(self, s):
         s.beets_staging_dir = "/media/beets_staging"
         root = review.review_staging_dir()

@@ -33,6 +33,12 @@ _DEFAULT_GLOBALS = {
     # back to needs_review_dir, which is what an install without the key does.
     "duplicates_dir": None,
     "beets_config_dir": "/data/beets",
+    # Must be reset per test for the same reason as musicbrainz_host below: a
+    # leaked staging root makes the run-time overlay appear in tests that assert
+    # no `-c` is passed. Its absence here already made `pytest tests/test_review.py
+    # tests/test_beets_import.py` (any order but alphabetical) fail on a test that
+    # passes alone.
+    "beets_staging_dir": None,
     # Must be reset per test: a leaked host makes the run-time overlay appear in
     # tests that assert no `-c` is passed.
     "musicbrainz_host": "",

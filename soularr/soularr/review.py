@@ -27,6 +27,10 @@ into needs_review_dir under the same basename. So each logged path is translated
 moved it out) or removed, and is skipped. That yields free resume across interrupted
 sessions: a re-run simply skips everything already handled, with no progress file.
 
+Lookups go wherever [Import] musicbrainz_host points — the private mirror's forwarder
+when it is set, musicbrainz.org when it is not — the same routing the daemon's automated
+pass uses, carried by this tool's own `beet -c` overlay (see _run_beet_import).
+
 Cleanup is the operator's: delete `needs_review.log` and sweep any leftover (skipped)
 folders at the end of a session. This tool never deletes anything and never prunes the
 log — matching the existing host-side `import_skipped.sh` workflow.
@@ -425,12 +429,19 @@ def _run_beet_import(folder, beets_config_dir):
     it straight into processed_dir — visible to a reader while it was still
     filling up, and able to merge silently with a same-named release. The bug
     stayed reachable by hand long after the automated path was fixed.
+
+    It also carries the MusicBrainz host override ([Import] musicbrainz_host), so
+    a hand import is looked up against the private mirror's forwarder rather than
+    musicbrainz.org — the same routing the daemon's overlay applies. Without it
+    this path was the one remaining caller still hitting the public API, at its
+    hard-pinned 1 req/s, for exactly the albums the automated pass could not match.
     """
     env = {**os.environ, "BEETSDIR": beets_config_dir}
     fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
+            f.write(soularr.beets_import.musicbrainz_overlay_yaml())
             staging = review_staging_dir()
             if staging:
                 f.write('directory: "%s"\n' % staging.replace("\\", "/"))
