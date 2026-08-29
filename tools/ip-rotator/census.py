@@ -80,6 +80,15 @@ def rows(state: dict) -> list[dict]:
             "rate": (ok / attempts) if attempts else 0.0,
             "latency_ms": rec.get("latency_ewma_ms"),
             "exit_ip": rec.get("exit_ip"),
+            # An endpoint whose measured exit is not one of its own A records is
+            # a ROTATING residential pool, not a fixed exit. Measured live: auau
+            # and au-stream returned 8 different addresses in 8 requests, none of
+            # them their A record, while de-dus1 and cz-01 returned one address
+            # 8/8 times and it IS their A record. Empty resolved_ips means
+            # nothing has resolved the host yet -- absence of evidence, so it is
+            # never enough to call an endpoint rotating.
+            "rotating": bool(rec.get("exit_ip") and rec.get("resolved_ips")
+                             and rec["exit_ip"] not in rec["resolved_ips"]),
             "penalty_level": rec.get("penalty_level", 0),
             "last_result": rec.get("last_result"),
             "last_probe_at": rec.get("last_probe_at"),
@@ -148,8 +157,19 @@ def report(state: dict, lane_count: int) -> int:
             by_ip[r["exit_ip"]].append(r)
     shared = {ip: rs for ip, rs in by_ip.items() if len(rs) > 1}
 
+    # A rotating pool contributes ONE address to that count while actually
+    # offering many, so the count understates the pool exactly where §6.1 reads
+    # it. Classification is unchanged; the reader is simply told.
+    rotating = [r for r in data if r["rotating"]]
+
     print()
     print(f"  distinct exit IPs among usable endpoints : {len(ips)}")
+    if rotating:
+        print(f"  exit pools, not fixed exits (exit is not their own A record): {len(rotating)}")
+        for r in rotating:
+            print(f"      {r['host']:<34}{r['class']:<13}ROTATING -- counted as 1 address")
+        print("      -- each supplies many addresses, so the distinct-IP figure")
+        print("         above is a FLOOR for these endpoints, not a count.")
     if shared:
         print(f"  exit IPs shared by >1 endpoint           : {len(shared)}")
         # Count and host list come from the same grouping, so they cannot disagree.

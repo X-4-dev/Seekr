@@ -53,11 +53,15 @@ def ok_record(latency, ip, remaining=60, *, success=10, fail=0):
                           success_count=success, fail_count=fail, last_result="ok")
 
 
-def build(state, haproxy, swapper, prober=None, checker=None):
-    return RotatorLoop(CFG, state, haproxy, docker=None,
+def build(state, haproxy, swapper, prober=None, checker=None, cfg=CFG):
+    # The resolver is injected everywhere: the default is a real getaddrinfo, and
+    # letting the offline suite fall through to it made these tests do live DNS
+    # on fixture names like "a" -- 12s of runtime became 39s, and the suite
+    # stopped being offline at all.
+    return RotatorLoop(cfg, state, haproxy, docker=None,
                        prober=prober or FakeProber(), swapper=swapper,
                        checker=checker or (lambda *a, **k: None),
-                       sleep=lambda _s: None)
+                       sleep=lambda _s: None, resolver=lambda _h: [])
 
 
 def test_single_down_read_does_not_swap():
@@ -359,7 +363,8 @@ def loop_with_hosts(tmp_path, state, haproxy, swapper, hosts, batch=3):
     cfg = dataclasses.replace(CFG, endpoints_path=str(p), sweep_batch=batch)
     prober = RecordingProber()
     loop = RotatorLoop(cfg, state, haproxy, docker=None, prober=prober, swapper=swapper,
-                       checker=lambda *a, **k: None, sleep=lambda _s: None)
+                       checker=lambda *a, **k: None, sleep=lambda _s: None,
+                       resolver=lambda _h: [])
     return loop, prober
 
 
@@ -416,7 +421,8 @@ def test_missing_endpoints_file_does_not_crash_the_sweep(tmp_path):
     cfg = dataclasses.replace(CFG, endpoints_path=str(tmp_path / "nope.txt"))
     loop = RotatorLoop(cfg, State(), FakeHaproxy({}), docker=None,
                        prober=RecordingProber(), swapper=FakeSwapper(),
-                       checker=lambda *a, **k: None, sleep=lambda _s: None)
+                       checker=lambda *a, **k: None, sleep=lambda _s: None,
+                       resolver=lambda _h: [])
     loop.tick_sweep(T0)   # must not raise
 
 
@@ -479,7 +485,7 @@ def _driver(state, cfg, checker, clocks):
     return RotatorLoop(cfg, state, FakeHaproxy({}), docker=None,
                        prober=FakeProber(), swapper=FakeSwapper(),
                        checker=checker, clock=lambda: next(ticks),
-                       sleep=_raise_stop)
+                       sleep=_raise_stop, resolver=lambda _h: [])
 
 
 def _raise_stop(_seconds):
@@ -681,8 +687,68 @@ def test_the_confirmation_can_be_switched_off():
         return ProbeResult(host, "dead", detail="down")
 
     RotatorLoop(cfg, state, FakeHaproxy({}), docker=None, prober=FakeProber(),
-                swapper=FakeSwapper(), checker=checker,
-                sleep=lambda _s: None).tick_verify(T0)
+                swapper=FakeSwapper(), checker=checker, sleep=lambda _s: None,
+                resolver=lambda _h: []).tick_verify(T0)
 
     assert calls == ["a"], "one check only"
     assert state.endpoints["a"].fail_count == 1
+
+
+def test_a_lane_endpoint_gets_its_A_records_recorded():
+    """resolved_ips was written ONLY by Prober.probe(), and the sweep skips any
+    endpoint a lane is using -- the provider invariant. So the manager never had
+    DNS for the 14 endpoints it watches most closely: measured live, 9 of 14
+    lane endpoints had `resolved_ips: []`, including both rotating ones.
+
+    That matters because exit-vs-A-record is what distinguishes a fixed exit
+    from a rotating residential pool. Measured on the live stack: de-dus1 and
+    cz-01 returned the same address 8/8 times and it equals their A record,
+    while auau and au-stream returned 8 DIFFERENT addresses in 8 requests, none
+    of them their A record.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+    loop = RotatorLoop(CFG, state, FakeHaproxy({}), docker=None, prober=FakeProber(),
+                       swapper=FakeSwapper(), checker=checker, sleep=lambda _s: None,
+                       resolver=lambda host: ["203.0.113.1"])
+
+    loop.tick_verify(T0)
+
+    assert state.endpoints["a"].resolved_ips == ["203.0.113.1"]
+
+
+def test_A_records_are_not_re_resolved_every_tick():
+    """One getaddrinfo per lane per tick is 14 blocking calls inside a pass that
+    already costs 86s measured. Fill the gap once; do not add recurring latency
+    to the cadence that also does leak and duplicate detection."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    state.endpoints["a"] = ok_record(50.0, "203.0.113.1")
+    state.endpoints["a"].resolved_ips = ["203.0.113.1"]
+    calls = []
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+    loop = RotatorLoop(CFG, state, FakeHaproxy({}), docker=None, prober=FakeProber(),
+                       swapper=FakeSwapper(), checker=checker, sleep=lambda _s: None,
+                       resolver=lambda host: calls.append(host) or ["203.0.113.1"])
+
+    loop.tick_verify(T0)
+
+    assert calls == [], "already known; must not resolve again"
+
+
+def test_a_resolver_failure_does_not_break_the_verify_tick():
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checker = lambda url, host, **kw: ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+
+    def boom(host):
+        raise OSError("resolver down")
+
+    loop = RotatorLoop(CFG, state, FakeHaproxy({}), docker=None, prober=FakeProber(),
+                       swapper=FakeSwapper(), checker=checker, sleep=lambda _s: None,
+                       resolver=boom)
+
+    loop.tick_verify(T0)
+
+    assert state.lanes[1].last_verified_at is not None, "the tick must still complete"

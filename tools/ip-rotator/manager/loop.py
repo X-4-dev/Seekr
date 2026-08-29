@@ -14,7 +14,7 @@ import logging
 import time
 
 from .exitcheck import check_exit
-from .probe import load_endpoints
+from .probe import load_endpoints, resolve_ips
 from .scoring import find_upgrade, pick_candidate
 from .state import iso
 
@@ -24,7 +24,8 @@ log = logging.getLogger("rotator.loop")
 class RotatorLoop:
     def __init__(self, cfg, state, haproxy, docker, prober, swapper, *,
                  checker=check_exit, clock=time.time, sleep=time.sleep,
-                 host_egress_ip: str | None = None, session=None):
+                 host_egress_ip: str | None = None, session=None,
+                 resolver=resolve_ips):
         self.cfg = cfg
         self.state = state
         self.haproxy = haproxy
@@ -32,6 +33,7 @@ class RotatorLoop:
         self.prober = prober
         self.swapper = swapper
         self.checker = checker
+        self.resolver = resolver
         self._clock = clock
         self._sleep = sleep
         self.host_egress_ip = host_egress_ip
@@ -146,6 +148,7 @@ class RotatorLoop:
                 continue
             result = self._verify_once(lane, rec.endpoint)
             rec.last_verified_at = iso(now)
+            self._ensure_resolved(rec.endpoint)
 
             # This is a real measurement through the real lane, and it is the ONLY
             # source of quality data for a live endpoint: the sweep deliberately
@@ -195,6 +198,30 @@ class RotatorLoop:
             # Claim it, so a pair that both failed still resolves to one lane.
             seen[rec.exit_ip] = lane
         self._last_verify = now
+
+    def _ensure_resolved(self, host: str) -> None:
+        """Record the endpoint's A records once, if nothing has yet.
+
+        resolved_ips was written ONLY by Prober.probe(), and the sweep skips any
+        endpoint a lane is using -- so the manager had no DNS for the 14
+        endpoints it watches most closely. Measured live: 9 of 14 lane endpoints
+        had `resolved_ips: []`, including both rotating ones.
+
+        It matters because exit-vs-A-record separates a fixed exit from a
+        rotating residential pool: de-dus1 and cz-01 answered with one address
+        8/8 times and it is their A record, while auau and au-stream gave 8
+        DIFFERENT addresses in 8 requests, none of them theirs.
+
+        Resolved once, not per tick: this cadence already costs 86s measured,
+        and 14 blocking getaddrinfo calls per pass is latency it does not need.
+        """
+        erec = self.state.record(host)
+        if erec.resolved_ips:
+            return
+        try:
+            erec.resolved_ips = self.resolver(host)
+        except OSError:
+            log.warning("could not resolve %s; leaving its A records unknown", host)
 
     def _load_sweep_hosts(self) -> list[str]:
         try:

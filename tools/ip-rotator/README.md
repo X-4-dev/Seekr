@@ -125,6 +125,18 @@ replacement could ever stick.
 - **Rotation end to end**: 40 requests through HAProxy `:3128` spread across
   distinct exit IPs; a single lane's egress address is stable (10/10 identical),
   so the duplicate-detection assumption holds.
+
+  > **Corrected 2026-08-29 (second live run): stable for MOST endpoints, not
+  > all.** Measured 8 consecutive requests per lane: `de-dus1` and `cz-01`
+  > returned one address 8/8 times, but `auau` and `au-stream` returned **8
+  > different addresses in 8 requests** — they are rotating residential exit
+  > pools, and one of the addresses was IPv6. `hng` is the third. The tell is
+  > cheap and needs no tunnel: an endpoint's exit equals its own A record for 39
+  > of the 42 measured, and the three exceptions are exactly these. So
+  > duplicate detection and `distinct_exit_ips` are meaningful for the ~93% with
+  > a fixed exit and merely harmless for the rest — a rotating pool has no fixed
+  > address to collide on, and per-IP rate limits do not bind it. `census.py`
+  > flags them as ROTATING.
 - **Leak detection**: when the lanes genuinely had no tunnel, it correctly
   flagged all 14 -- a failure the `nc -z 1.1.1.1 443` healthcheck reports as
   healthy. This is the design's central claim and it held.

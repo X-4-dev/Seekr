@@ -127,3 +127,40 @@ def test_a_complete_census_gives_a_plain_verdict():
     assert "census incomplete" not in text
     assert "provisional" not in text
     assert "VERDICT: comfortable" in text
+
+
+def test_a_rotating_exit_pool_is_called_out_not_counted_as_one_address():
+    """Measured live: auau and au-stream returned 8 DIFFERENT exit addresses in
+    8 requests, none of them their A record, while de-dus1 and cz-01 returned
+    one address 8/8 times and it IS their A record.
+
+    "distinct exit IPs" counts such an endpoint as a single address when it is
+    really a large pool, which understates the pool exactly where the §6.1
+    lane_count decision reads it. The classification is unchanged -- this only
+    makes the reader aware of it.
+    """
+    state = {"endpoints": {
+        "alpha.example": rec(9, 0, last="ok", exit_ip="203.0.113.1",
+                             latency_ewma_ms=50.0, resolved_ips=["203.0.113.1"]),
+        "bravo.example": rec(9, 0, last="ok", exit_ip="198.51.100.77",
+                             latency_ewma_ms=50.0, resolved_ips=["203.0.113.9"]),
+    }}
+    text = render(state, lane_count=1)
+
+    # Assert on an explicit marker, not on a word that a fixture hostname could
+    # supply -- the first version of this test named the host "rotating.example"
+    # and passed before the feature existed.
+    assert "ROTATING" in text
+    flagged = [l for l in text.splitlines() if "ROTATING" in l]
+    assert any("bravo.example" in l for l in flagged), "the rotating pool must be named"
+    assert not any("alpha.example" in l for l in flagged), "a fixed exit must not be"
+
+
+def test_an_unresolved_endpoint_is_never_called_rotating():
+    """resolved_ips is empty until something resolves the host -- absence of
+    evidence must not read as evidence of rotation."""
+    state = {"endpoints": {
+        "unknown.example": rec(9, 0, last="ok", exit_ip="203.0.113.1",
+                               latency_ewma_ms=50.0, resolved_ips=[]),
+    }}
+    assert "ROTATING" not in render(state, lane_count=1)
