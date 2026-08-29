@@ -96,19 +96,23 @@ def find_upgrade(state, now: float, cfg, sustain: dict[int, int]) -> tuple[int, 
     if state.upgrades_in_last_hour(now) >= cfg.max_upgrades_per_hour:
         return None
 
+    # Ranked on SCORE, the same axis pick_candidate ranks on. Judging lanes by
+    # latency while selecting candidates by score asked two different questions
+    # in one function: the best-scoring candidate usually has middling latency,
+    # so the margin rejected it and no upgrade could ever be found.
     live = [
         (lane, rec) for lane, rec in state.lanes.items()
         if rec.endpoint and rec.state == "ready"
         and state.endpoints.get(rec.endpoint, None) is not None
-        and state.endpoints[rec.endpoint].latency_ewma_ms is not None
+        and score(state.endpoints[rec.endpoint]) > 0.0
     ]
     if not live:
         return None
 
-    worst_lane, worst_rec = max(
-        live, key=lambda pair: state.endpoints[pair[1].endpoint].latency_ewma_ms
+    worst_lane, worst_rec = min(
+        live, key=lambda pair: score(state.endpoints[pair[1].endpoint])
     )
-    worst_latency = state.endpoints[worst_rec.endpoint].latency_ewma_ms
+    worst_score = score(state.endpoints[worst_rec.endpoint])
 
     candidate = pick_candidate(
         state, now, cfg, exclude_exit_ips=state.live_exit_ips(exclude_lane=worst_lane)
@@ -116,8 +120,13 @@ def find_upgrade(state, now: float, cfg, sustain: dict[int, int]) -> tuple[int, 
     if candidate is None:
         return None
 
-    cand_latency = state.endpoints[candidate].latency_ewma_ms
-    if cand_latency is None or cand_latency >= worst_latency * cfg.upgrade_margin:
+    # upgrade_margin keeps its meaning -- "meaningfully better" -- but applies to
+    # score. Note latency alone can move a score by at most 1/(1-LATENCY_WEIGHT)
+    # = 1.33x, which is inside the margin, so an upgrade now needs a RELIABILITY
+    # gap. That is deliberate: every upgrade costs a container restart and a
+    # fresh WireGuard session, and Discogs paces a lane at ~1 request per 2.4s,
+    # so buying latency alone does not repay the swap.
+    if score(state.endpoints[candidate]) * cfg.upgrade_margin <= worst_score:
         return None
 
     return worst_lane, candidate

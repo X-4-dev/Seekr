@@ -48,9 +48,9 @@ class FakeProber:
         return self.results
 
 
-def ok_record(latency, ip, remaining=60):
+def ok_record(latency, ip, remaining=60, *, success=10, fail=0):
     return EndpointRecord(exit_ip=ip, latency_ewma_ms=latency, discogs_remaining=remaining,
-                          success_count=10, fail_count=0, last_result="ok")
+                          success_count=success, fail_count=fail, last_result="ok")
 
 
 def build(state, haproxy, swapper, prober=None, checker=None):
@@ -291,9 +291,12 @@ def test_failed_lane_retry_is_a_no_op_when_no_candidate_qualifies():
 
 
 def test_upgrade_requires_sustained_sweeps():
+    # A reliability gap, not a latency one: latency alone can move a score by at
+    # most 1.33x, which is inside upgrade_margin, and buying 350ms does not repay
+    # a container restart when Discogs paces the lane at ~1 request per 2.4s.
     state = State()
-    state.endpoints["live"] = ok_record(400.0, "203.0.113.1")
-    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2")
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1", success=4, fail=15)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2", success=19, fail=0)
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
     swapper = FakeSwapper()
     loop = build(state, FakeHaproxy({}), swapper, prober=FakeProber())
@@ -310,19 +313,21 @@ def test_upgrade_requires_sustained_sweeps():
 
 def test_sustain_counter_resets_when_the_margin_lapses():
     state = State()
-    state.endpoints["live"] = ok_record(400.0, "203.0.113.1")
-    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2")
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1", success=4, fail=15)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2", success=19, fail=0)
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
     swapper = FakeSwapper()
     loop = build(state, FakeHaproxy({}), swapper)
 
     step = CFG.sweep_interval_seconds + 1
     loop.tick_sweep(T0)
-    state.endpoints["bench"].latency_ewma_ms = 399.0   # margin no longer holds
+    state.endpoints["bench"].success_count = 3         # margin no longer holds
+    state.endpoints["bench"].fail_count = 16
     loop.tick_sweep(T0 + step)
     assert loop.sustain == {}
 
-    state.endpoints["bench"].latency_ewma_ms = 50.0
+    state.endpoints["bench"].success_count = 19
+    state.endpoints["bench"].fail_count = 0
     for i in range(CFG.upgrade_sustain_sweeps):
         loop.tick_sweep(T0 + (i + 2) * step)
     assert swapper.calls == [(1, "bench", "upgrade")]
@@ -381,8 +386,8 @@ def test_sweep_walks_the_whole_pool_across_ticks(tmp_path):
 
 def test_upgrade_is_judged_only_on_a_completed_pass(tmp_path):
     state = State()
-    state.endpoints["live"] = ok_record(400.0, "203.0.113.1")
-    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2")
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1", success=4, fail=15)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2", success=19, fail=0)
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
     swapper = FakeSwapper()
     hosts = [f"h{i}.example" for i in range(10)]
@@ -582,3 +587,75 @@ def test_the_grace_still_outlasts_a_wireguard_handshake(tmp_path):
     compose healthcheck allows a 40s start_period. Anything under that puts us
     back to probing tunnels that have not come up."""
     assert CFG.verify_startup_grace_seconds >= 90
+
+
+def test_a_lone_failed_check_is_confirmed_before_it_is_recorded():
+    """One blip must not become a permanent mark against an endpoint.
+
+    check_exit fetches MusicBrainz AND Discogs through every lane every 5
+    minutes, so a single upstream hiccup fails all 14 lanes in the same pass and
+    writes 14 penalties. That is the common-mode signature in the stop-state:
+    eight never-swapped lanes all at 4-5 failures out of 19 across eight
+    unrelated countries. The startup grace only covers the cold-start case; this
+    covers the rest of the soak.
+    """
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    calls = []
+
+    def checker(url, host, **kw):
+        calls.append(host)
+        if len(calls) == 1:
+            return ProbeResult(host, "dead", detail="one upstream hiccup")
+        return ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+    loop.tick_verify(T0)
+
+    assert len(calls) == 2, "the failure must be re-checked"
+    assert state.endpoints["a"].fail_count == 0, "a confirmed-good lane is not a failure"
+    assert state.endpoints["a"].success_count == 1
+
+
+def test_a_confirmed_failure_is_still_recorded():
+    """The confirmation must not become a way to never record anything."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    calls = []
+
+    def checker(url, host, **kw):
+        calls.append(host)
+        return ProbeResult(host, "dead", detail="genuinely down")
+
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+    loop.tick_verify(T0)
+
+    assert len(calls) == 2
+    assert state.endpoints["a"].fail_count == 1
+    assert state.endpoints["a"].penalty_until is not None
+
+
+def test_a_healthy_lane_costs_no_extra_check():
+    """The confirmation is paid only on failure, so a healthy pass is unchanged."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    calls = []
+
+    def checker(url, host, **kw):
+        calls.append(host)
+        return ProbeResult(host, "ok", "203.0.113.1", 50.0, 60)
+
+    build(state, FakeHaproxy({}), FakeSwapper(), checker=checker).tick_verify(T0)
+    assert len(calls) == 1
+
+
+def test_a_confirmed_leak_still_swaps_immediately():
+    """Confirming must not delay ACTING on a real fault, only recording it."""
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    state.endpoints["b"] = ok_record(80.0, "203.0.113.2")
+    swapper = FakeSwapper()
+    checker = lambda url, host, **kw: ProbeResult(host, "leak", "198.51.100.1", 50.0, 60)
+    build(state, FakeHaproxy({}), swapper, checker=checker).tick_verify(T0)
+
+    assert [(c[0], c[2]) for c in swapper.calls] == [(1, "leak")]

@@ -87,6 +87,29 @@ class RotatorLoop:
         log.error("lane %s: %d candidate(s) failed to come up", lane, self.cfg.swap_attempts)
         return False
 
+    def _verify_once(self, lane: int, host: str):
+        """Check a lane, re-checking a FAILURE before believing it.
+
+        check_exit is a single shot -- no settle-and-retry, unlike the swap and
+        probe paths -- and it fetches MusicBrainz AND Discogs through every lane
+        every 5 minutes. So one upstream hiccup fails all 14 lanes in the same
+        pass and writes 14 penalties against endpoints that are fine. That is
+        the common-mode signature in the first run's data: eight never-swapped
+        lanes all at 4-5 failures out of 19, across eight unrelated countries.
+
+        The retry is paid ONLY on failure, so a healthy pass costs exactly what
+        it did before, and a genuinely dead lane costs one extra fast refusal.
+        Acting on a fault is not delayed -- the caller still swaps on this same
+        tick; only the decision to record it as evidence is confirmed first.
+        """
+        for _ in range(self.cfg.verify_failure_confirmations + 1):
+            result = self.checker(self._lane_proxy_url(lane), host,
+                                  host_egress_ip=self.host_egress_ip, cfg=self.cfg,
+                                  session=self.session)
+            if result.status == "ok":
+                return result
+        return result
+
     # ---- cadences ----------------------------------------------------
 
     def tick_fast(self, now: float) -> None:
@@ -121,9 +144,7 @@ class RotatorLoop:
 
             if not rec.endpoint:
                 continue
-            result = self.checker(self._lane_proxy_url(lane), rec.endpoint,
-                                  host_egress_ip=self.host_egress_ip, cfg=self.cfg,
-                                  session=self.session)
+            result = self._verify_once(lane, rec.endpoint)
             rec.last_verified_at = iso(now)
 
             # This is a real measurement through the real lane, and it is the ONLY

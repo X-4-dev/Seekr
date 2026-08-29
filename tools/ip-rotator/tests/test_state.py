@@ -1,3 +1,5 @@
+import json
+
 from manager.config import load_config
 from manager.state import EndpointRecord, LaneRecord, State, iso
 
@@ -103,3 +105,32 @@ def test_swap_log_is_capped():
         state.add_swap(1, "a", "b", "upgrade", T0 + i)
     assert len(state.swaps) == 200
     assert state.swaps[-1]["at"] == iso(T0 + 249)
+
+
+def test_load_survives_a_field_this_version_does_not_know(tmp_path):
+    """State.load did `EndpointRecord(**v)`, so a field REMOVED in a later
+    version makes every existing state file raise TypeError -- before
+    run_forever's try block, so the manager crash-loops under
+    `restart: unless-stopped` having lost the whole accumulator. VERSION was
+    written into the file and never read back.
+    """
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "endpoints": {"a": {"success_count": 3, "fail_count": 1,
+                            "some_field_from_the_future": "x"}},
+        "lanes": {"1": {"endpoint": "a", "gone_in_this_version": 7}},
+        "swaps": [],
+    }), encoding="utf-8")
+
+    state = State.load(str(path))
+
+    assert state.endpoints["a"].success_count == 3
+    assert state.lanes[1].endpoint == "a"
+
+
+def test_load_keeps_going_on_a_newer_state_version(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"version": State.VERSION + 1, "endpoints": {},
+                                "lanes": {}, "swaps": []}), encoding="utf-8")
+    assert State.load(str(path)).endpoints == {}

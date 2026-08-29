@@ -116,17 +116,18 @@ def report(state: dict, lane_count: int) -> int:
     # BLOCKED short-circuits MIN_ATTEMPTS by design -- a WAF block needs a
     # different remedy and outlasts a flaky host -- but it keys on the LAST
     # result alone, so one transient 429 relabels an endpoint with a long good
-    # history, drops it from the usable count, and does NOT hold the verdict
-    # open the way PROVISIONAL does. That is the same single-sample verdict
-    # MIN_ATTEMPTS exists to prevent, so at minimum it must be visible.
+    # history and drops it from the usable count. That is the same single-sample
+    # verdict MIN_ATTEMPTS exists to prevent, so these are both listed AND, below,
+    # they hold the verdict open until re-probed.
     thin = [r for r in data
             if r["class"] == "BLOCKED" and r["ok"] + r["fail"] < MIN_ATTEMPTS]
     if thin:
         print()
         print(f"  NOTE: {len(thin)} endpoint(s) called BLOCKED on fewer than "
               f"{MIN_ATTEMPTS} attempts.")
-        print("        BLOCKED does not hold the verdict open, so a transient 429")
-        print("        silently shrinks the pool. Re-probe these before deciding.")
+        print("        The label stands -- a WAF block needs its own remedy -- but a")
+        print("        transient 429 must not shrink the pool AND end the census, so")
+        print("        the verdict is held open until these have been re-probed.")
         for r in thin:
             print(f"      {r['host']:<34}{r['ok']}/{r['ok'] + r['fail']}")
 
@@ -164,7 +165,11 @@ def report(state: dict, lane_count: int) -> int:
 
     headroom = len(ips) - lane_count
     print()
-    if counts.get("UNPROBED") or counts.get("PROVISIONAL"):
+    # `thin` joins the gate: BLOCKED short-circuits MIN_ATTEMPTS by design, but
+    # that must not also let the tool CONCLUDE over an endpoint measured once.
+    # The label stays BLOCKED -- a WAF block needs a different remedy -- while
+    # the verdict waits for the evidence, which is what MIN_ATTEMPTS is for.
+    if counts.get("UNPROBED") or counts.get("PROVISIONAL") or thin:
         print("  VERDICT: census incomplete -- some endpoints have too few attempts.")
         print("           Let the soak run longer before deciding.")
     elif headroom >= 3:

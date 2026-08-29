@@ -79,21 +79,38 @@ def test_pick_candidate_returns_none_when_nothing_qualifies():
 
 
 def test_find_upgrade_requires_the_margin():
+    """The margin is now applied to SCORE, because that is what pick_candidate
+    ranks on. Judging lanes by latency while selecting candidates by score asked
+    two different questions in one function: the best-scoring candidate often
+    has middling latency, so the margin rejected it and no upgrade could ever
+    be found. Note latency alone can shift a score by at most 1/0.75 = 1.33x,
+    which is inside the margin -- so an upgrade now needs a RELIABILITY gap."""
     state = State()
-    state.endpoints["live"] = ok_record(100.0, "203.0.113.1")
-    state.endpoints["bench"] = ok_record(80.0, "203.0.113.2")  # only 0.8x, margin is 0.7
+    state.endpoints["live"] = ok_record(100.0, "203.0.113.1", success=10, fail=10)
+    state.endpoints["bench"] = ok_record(100.0, "203.0.113.2", success=12, fail=8)
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
-    assert find_upgrade(state, T0, CFG, sustain={}) is None
+    assert find_upgrade(state, T0, CFG, sustain={}) is None, "too small a gap"
 
-    state.endpoints["bench"].latency_ewma_ms = 50.0  # 0.5x, clears the margin
+    state.endpoints["bench"] = ok_record(100.0, "203.0.113.2", success=20, fail=0)
     assert find_upgrade(state, T0, CFG, sustain={}) == (1, "bench")
 
 
-def test_find_upgrade_targets_the_worst_live_lane():
+def test_being_merely_faster_no_longer_justifies_a_swap():
+    """Every upgrade costs a container restart and a fresh WireGuard session.
+    Discogs paces us at ~1 request per 2.4s, so buying 50ms is not worth one."""
     state = State()
-    state.endpoints["good"] = ok_record(90.0, "203.0.113.1")
-    state.endpoints["bad"] = ok_record(400.0, "203.0.113.2")
-    state.endpoints["bench"] = ok_record(50.0, "203.0.113.3")
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1", success=19, fail=0)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2", success=19, fail=0)
+    state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
+    assert find_upgrade(state, T0, CFG, sustain={}) is None
+
+
+def test_find_upgrade_targets_the_worst_live_lane():
+    """Worst = lowest score, which is now dominated by reliability."""
+    state = State()
+    state.endpoints["good"] = ok_record(90.0, "203.0.113.1", success=19, fail=0)
+    state.endpoints["bad"] = ok_record(90.0, "203.0.113.2", success=4, fail=15)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.3", success=19, fail=0)
     state.lanes[1] = LaneRecord(endpoint="good", exit_ip="203.0.113.1")
     state.lanes[2] = LaneRecord(endpoint="bad", exit_ip="203.0.113.2")
     assert find_upgrade(state, T0, CFG, sustain={}) == (2, "bench")
@@ -101,8 +118,8 @@ def test_find_upgrade_targets_the_worst_live_lane():
 
 def test_find_upgrade_respects_the_hourly_budget():
     state = State()
-    state.endpoints["live"] = ok_record(400.0, "203.0.113.1")
-    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2")
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1", success=2, fail=17)
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2", success=19, fail=0)
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
     for i in range(CFG.max_upgrades_per_hour):
         state.add_swap(9, "x", "y", "upgrade", T0 - i - 1)

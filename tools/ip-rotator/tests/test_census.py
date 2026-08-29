@@ -97,4 +97,4 @@ def test_a_one_probe_block_is_called_out_because_it_does_not_hold_the_verdict():
 
     assert "called BLOCKED on fewer than 3 attempts" in text
     assert "blocked-once.example" in text
-    assert "census incomplete" not in text, "a lone block does not hold the gate open"
+    assert "census incomplete" in text,         "one 429 must not let the tool conclude over an unmeasured endpoint"

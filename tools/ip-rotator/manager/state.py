@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass, field
+
+log = logging.getLogger("rotator.state")
 
 EWMA_ALPHA = 0.3
 SWAP_LOG_LIMIT = 200
@@ -21,6 +24,16 @@ FAILURE_STATUSES = ("dead", "blocked", "leak")
 
 def iso(now: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+
+def _from_dict(record_cls, data: dict):
+    """Build a record, ignoring keys this version of the dataclass lacks."""
+    known = {f.name for f in dataclasses.fields(record_cls)}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        log.warning("%s: ignoring unrecognised field(s) %s",
+                    record_cls.__name__, ", ".join(unknown))
+    return record_cls(**{k: v for k, v in data.items() if k in known})
 
 
 @dataclass
@@ -60,12 +73,31 @@ class State:
 
     @classmethod
     def load(cls, path: str) -> "State":
+        """Load, tolerating a file written by a different version of this code.
+
+        This used to be a bare `EndpointRecord(**v)`, so a field REMOVED in a
+        later version made every existing state file raise TypeError -- and it
+        raises in main(), before run_forever's try block, so the manager would
+        crash-loop under `restart: unless-stopped` having lost the entire
+        accumulator. VERSION was written into the file and never read back.
+
+        Unknown fields are dropped with a warning rather than being fatal:
+        losing one field is recoverable, losing the whole history is not.
+        """
         state = cls()
         if not os.path.exists(path):
             return state
         raw = json.loads(open(path, encoding="utf-8").read())
-        state.endpoints = {k: EndpointRecord(**v) for k, v in raw.get("endpoints", {}).items()}
-        state.lanes = {int(k): LaneRecord(**v) for k, v in raw.get("lanes", {}).items()}
+
+        version = raw.get("version", cls.VERSION)
+        if version != cls.VERSION:
+            log.warning("state file is version %s and this manager writes %s; "
+                        "loading what it recognises", version, cls.VERSION)
+
+        state.endpoints = {k: _from_dict(EndpointRecord, v)
+                           for k, v in raw.get("endpoints", {}).items()}
+        state.lanes = {int(k): _from_dict(LaneRecord, v)
+                       for k, v in raw.get("lanes", {}).items()}
         state.swaps = list(raw.get("swaps", []))
         return state
 

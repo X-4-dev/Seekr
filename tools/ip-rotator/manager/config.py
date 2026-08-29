@@ -27,6 +27,12 @@ class Config:
     # restarting more often than this never verifies at all, which would silently
     # disable leak and duplicate detection.
     verify_startup_grace_seconds: int = 120
+    # Extra checks a FAILED verify gets before the failure is believed. Paid only
+    # on failure, so a healthy pass costs nothing. check_exit fetches MusicBrainz
+    # AND Discogs through every lane every 5 minutes, so one upstream hiccup
+    # otherwise fails all 14 lanes in the same pass and writes 14 penalties into
+    # the reliability data the census reads.
+    verify_failure_confirmations: int = 1
     sweep_interval_seconds: int = 3600
     # Endpoints probed per loop iteration. The sweep is incremental so it cannot
     # starve the reactive path. Keep this at 1: a dead endpoint costs the full

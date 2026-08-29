@@ -200,7 +200,7 @@ def test_dry_run_reports_a_plan_without_swapping(tmp_path):
     cfg = cfg_for(tmp_path)
     state = State()
     state.endpoints["live"] = EndpointRecord(exit_ip="203.0.113.1", latency_ewma_ms=400.0,
-                                             success_count=5, fail_count=0, last_result="ok")
+                                             success_count=1, fail_count=8, last_result="ok")
     state.endpoints["bench"] = EndpointRecord(exit_ip="203.0.113.2", latency_ewma_ms=50.0,
                                               success_count=5, fail_count=0, last_result="ok")
     state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
