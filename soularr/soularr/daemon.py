@@ -342,6 +342,18 @@ def run_daemon():
             last_cycle_outcome="slskd_unavailable",
             admitted=0, transferring=0, pending=0, importing=0,
         )
+        # Pick up config.ini edits made while we wait. An unreachable slskd is very
+        # often a CONFIG problem -- a wrong host_url, an unresolvable hostname --
+        # and the fix for it is an edit to this file. While this path exited and
+        # the container restart-looped, every restart re-read the config AND
+        # rebuilt the slskd client, so the edit took effect within a minute;
+        # staying alive must not cost that. maybe_reload_config deliberately does
+        # NOT rebuild the client (host/api_key/url_base are baked in at startup),
+        # so reloading alone would re-read the very key that is wrong and keep
+        # using the old client -- hence the explicit re-configure, only when a
+        # reload actually happened.
+        if soularr.maybe_reload_config():
+            soularr.initialize_api_clients()
         # Consume any run-now wake before idling, exactly as the cycle loop does.
         # _interruptible_sleep returns INSTANTLY while wake_event is set, so a
         # SIGUSR1 landing during the wait would otherwise make every retry sleep a

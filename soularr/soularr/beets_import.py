@@ -350,6 +350,19 @@ def compare_beets_config(image_cfg, live_cfg, processed_dir=None):
                 % (live_directory, processed_dir)
             )
 
+    # Only its ABSENCE is reported, never a different value: relocating the
+    # library is a legitimate operator edit, while losing the key entirely sends
+    # beets to its silent `<BEETSDIR>/library.db` default -- a second, empty
+    # library that Seekr's scan never reads. The overlay pins the library so this
+    # can no longer misfile an import, but the config has still lost something and
+    # saying so once beats the operator meeting it as a beets error naming a path
+    # they never configured.
+    if image_cfg.get("library") and not live_cfg.get("library"):
+        drift.append(
+            "library is not set here; beets would fall back to <BEETSDIR>/library.db "
+            "(the run-time overlay pins %r instead)" % image_cfg["library"]
+        )
+
     missing_plugins = _plugin_names(image_cfg.get("plugins")) - _plugin_names(live_cfg.get("plugins"))
     if missing_plugins:
         drift.append(
@@ -694,6 +707,25 @@ def _yaml_quote(value):
     return '"%s"' % str(value).replace("\\", "/").replace('"', '\\"')
 
 
+def library_overlay_yaml(config_dir=None):
+    """The `library:` line pinning the beets library DB. Never empty.
+
+    beets falls back to `<BEETSDIR>/library.db` -- silently, with no warning --
+    whenever the user config is missing or has no `library:` key: confuse adds
+    that source with optional=True and skips it via os.path.isfile, which is also
+    False when the stat itself fails. An import that takes that fallback lands in
+    a second, empty library that Seekr's scan never reads, while looking like it
+    worked.
+
+    Pinning it in the overlay closes that. The value is READ FROM the live config
+    (beets_library_path), so an operator who deliberately relocated their library
+    keeps it -- this exists to stop the silent default, not to impose the image's
+    value. Shared by both `beet -c` overlay writers for the same reason
+    musicbrainz_overlay_yaml is.
+    """
+    return "library: %s\n" % _yaml_quote(beets_library_path(config_dir))
+
+
 def musicbrainz_overlay_yaml(mb_host=None, mb_ratelimit=None):
     """The `musicbrainz:` block routing beets at the mirror, or "" when unset.
 
@@ -728,15 +760,18 @@ def musicbrainz_overlay_yaml(mb_host=None, mb_ratelimit=None):
 
 
 def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=None):
-    """Write the run-time `beet -c` overlay. Returns its path, or None.
+    """Write the run-time `beet -c` overlay. Returns its path.
 
-    Carries two independent things, either of which alone justifies the file:
+    Carries three things, any of which alone justifies the file:
 
+      * the library DB, pinned so an unreadable config.yaml cannot silently
+        divert the import into beets' `<BEETSDIR>/library.db` default,
       * the staging root and its per-album path templates, and
       * the MusicBrainz host, pointing beets at the local mirror's forwarder.
 
-    Returns None only when NEITHER is configured, in which case beets keeps using
-    the seeded config.yaml exactly as before.
+    The library is always pinned, so this always writes and never returns None.
+    It used to return None when neither of the other two was configured; that is
+    what left the library resolving from a config file beets may not have read.
 
     All of it is deliberately kept out of /data/beets/config.yaml: run.sh seeds
     that file once and never reconciles it, so a rebuild does not update it. A
@@ -748,12 +783,11 @@ def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=No
         mb_host = soularr.musicbrainz_host
     if mb_ratelimit is None:
         mb_ratelimit = soularr.musicbrainz_ratelimit
-    if not staging_root and not mb_host:
-        return None
     path = os.path.join(config_dir, "soularr_staging.yaml")
     try:
         os.makedirs(config_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
+            fh.write(library_overlay_yaml(config_dir))
             fh.write(musicbrainz_overlay_yaml(mb_host, mb_ratelimit))
             if staging_root:
                 fh.write("directory: %s\n" % _yaml_quote(staging_root))
@@ -776,10 +810,10 @@ def _write_staging_overlay(config_dir, staging_root):
     return _write_beets_overlay(config_dir, staging_root, mb_host="", mb_ratelimit=4)
 
 
-def beets_library_path():
+def beets_library_path(config_dir=None):
     """The beets library DB, read from the live config (default /data/musiclibrary.db)."""
     default = "/data/musiclibrary.db"
-    config_dir = soularr.beets_config_dir or "/data/beets"
+    config_dir = config_dir or soularr.beets_config_dir or "/data/beets"
     try:
         import yaml
 

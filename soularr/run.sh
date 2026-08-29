@@ -28,9 +28,32 @@ fi
 #Disable by setting API_ENABLED=false. tini -g forwards signals to the whole
 #process group, so this is reaped on container stop. "$@" forwards the same
 #--config-dir/--var-dir the main process gets.
+#
+#SUPERVISED: if the API exits for any reason it is restarted. Nothing else
+#watches it — the daemon below is exec'd as PID 1, so a dead sidecar simply stays
+#dead for the life of the container and Seekr's /downloader/status can only
+#report "unreachable", which is indistinguishable from Soularr itself being down.
+#That used to be masked: the daemon exited when slskd was unreachable, restarting
+#the whole container and the sidecar with it. The daemon now waits instead, so
+#the sidecar needs supervision of its own.
 case "$(echo "${API_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes|on)
-        python -u -m soularr.api "$@" &
+        (
+            #tini -g signals the whole process group, so a stop reaches both this
+            #subshell and its current child. The trap runs once that child has
+            #returned, which is what stops the loop restarting it on the way out.
+            trap 'exit 0' TERM INT
+            while true; do
+                python -u -m soularr.api "$@"
+                status=$?
+                #A clean exit is still unexpected for a long-lived server, so that
+                #is restarted too. Never faster than every 5s: a sidecar that
+                #cannot start at all (bad config, port already bound) must back
+                #off rather than spin.
+                echo "soularr.api exited ($status); restarting in 5s"
+                sleep 5
+            done
+        ) &
         ;;
 esac
 

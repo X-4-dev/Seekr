@@ -380,6 +380,41 @@ class TestRunDaemon:
             "a pending run-now wake would make the retry sleep return instantly"
         )
 
+    def test_the_retry_picks_up_config_edits_while_waiting(
+            self, s, monkeypatch, _daemon_deps):
+        # An unreachable slskd is very often a CONFIG problem (a wrong host_url, an
+        # unresolvable hostname), and the fix for it is a config edit. While the
+        # daemon exited and the container restart-looped, every restart re-read
+        # config.ini and rebuilt the slskd client, so such an edit took effect
+        # within a minute. Sitting in the retry loop instead must not lose that.
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        reloaded, rebuilt = [], []
+        monkeypatch.setattr(s, "maybe_reload_config",
+                            lambda: reloaded.append(1) or True)
+        monkeypatch.setattr(s, "initialize_api_clients", lambda: rebuilt.append(1))
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert reloaded == [1]
+        # maybe_reload_config explicitly does NOT rebuild the slskd client (its
+        # host/api_key/url_base are baked in at startup by initialize_api_clients),
+        # so reloading alone would re-read the very key that is wrong and keep
+        # using the old client. Rebuilding is what makes the edit take effect.
+        assert rebuilt == [1]
+
+    def test_the_retry_only_rebuilds_the_client_when_config_actually_changed(
+            self, s, monkeypatch, _daemon_deps):
+        # The common case is slskd genuinely being down with a correct config.
+        # Re-configuring the client on every retry would be pointless churn.
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        monkeypatch.setattr(s, "maybe_reload_config", lambda: False)
+        rebuilt = []
+        monkeypatch.setattr(s, "initialize_api_clients", lambda: rebuilt.append(1))
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert rebuilt == []
+
     def test_shutdown_during_the_retry_sleep_stops_the_daemon(
             self, s, monkeypatch, _daemon_deps):
         # The retry is unbounded, so the ONLY way out other than slskd coming back

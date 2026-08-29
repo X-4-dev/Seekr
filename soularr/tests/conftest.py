@@ -145,6 +145,28 @@ _DEFAULT_GLOBALS = {
     "_status_enabled": False,
     # Force-import drain budget. The suite drives it explicitly where it matters.
     "force_import_drain_timeout": 900,
+    # --- Globals tests mutate that had no reset ------------------------------
+    #
+    # Each of these is assigned by at least one test and was restored by nothing,
+    # so its value leaked forward into every test that ran afterwards in the same
+    # process. That is invisible in a normal `pytest tests/` run (which happens to
+    # order the files favourably) and shows up only when files are named
+    # explicitly in another order -- which is exactly how it wasted time once
+    # already: a beets test that passes alone failed after test_review.py had run.
+    #
+    # Values are the module's own defaults, so a test that does not touch them
+    # sees what soularr/__init__.py defines.
+    "config": None,
+    "slskd_timeout": None,
+    "folder_cache_max_folders": 5000,
+    # The per-artist ("broad") search path. A leaked value here silently changes
+    # which albums a later test's search admits.
+    "broad_search_concurrency": None,
+    "artist_search_min_albums": None,
+    "artist_search_response_limit": None,
+    "artist_search_file_limit": None,
+    "artist_search_timeout": None,
+    "artist_search_min_response_file_count": None,
 }
 
 

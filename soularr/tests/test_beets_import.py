@@ -112,9 +112,12 @@ class TestBeetsImportAlbum:
         monkeypatch.setattr(s.subprocess, "run", fake)
         s.beets_import_album(str(folder))
         cmd, kwargs = fake.calls[0]
-        # -q for quiet, -l <log> so each parked album's reason (skip/duplicate/error)
-        # is recorded to the needs-review log in the beets config dir, then the folder.
-        assert cmd[:3] == ["beet", "import", "-q"]
+        # -c <overlay> always leads now (it pins the library; see
+        # TestLibraryIsPinned), then -q for quiet and -l <log> so each parked
+        # album's reason (skip/duplicate/error) is recorded to the needs-review log
+        # in the beets config dir, then the folder.
+        assert cmd[:2] == ["beet", "-c"]
+        assert cmd[3:5] == ["import", "-q"]
         assert cmd[-1] == str(folder)
         assert "-l" in cmd
         assert cmd[cmd.index("-l") + 1] == os.path.join("/custom/beets", "needs_review.log")
@@ -1128,7 +1131,11 @@ class TestStagingDirectoryOverride:
         overlay = cmd[cmd.index("-c") + 1]
         assert str(tmp_path / "staging").replace("\\", "/") in open(overlay, encoding="utf-8").read()
 
-    def test_no_overlay_when_nothing_needs_one(self, s, tmp_path, monkeypatch):
+    def test_the_overlay_carries_only_the_library_when_nothing_else_needs_one(
+            self, s, tmp_path, monkeypatch):
+        # There is always an overlay now, because the library is always pinned --
+        # but with neither staging nor a MusicBrainz host configured it must say
+        # nothing else, leaving the rest of the operator's config untouched.
         s.beets_staging_dir = None
         s.musicbrainz_host = ""
         s.beets_config_dir = str(tmp_path / "beetsdir")
@@ -1136,7 +1143,9 @@ class TestStagingDirectoryOverride:
         monkeypatch.setattr(s.subprocess, "run", fake)
         s.beets_import_album(str(_make_staging(tmp_path)))
 
-        assert "-c" not in fake.calls[0][0]
+        cmd = fake.calls[0][0]
+        text = open(cmd[cmd.index("-c") + 1], encoding="utf-8").read()
+        assert text.strip() == 'library: "/data/musiclibrary.db"'
 
 
 class TestMusicBrainzHostOverride:
@@ -1187,6 +1196,24 @@ class TestMusicBrainzHostOverride:
         assert "directory:" in text
         assert str(tmp_path / "staging").replace("\\", "/") in text
 
+    def test_the_overlay_stays_valid_yaml_with_every_block_present(
+            self, s, tmp_path, monkeypatch):
+        # Three blocks are concatenated by hand from three writers. `musicbrainz:`
+        # is a nested mapping, so a mis-indented key after it would either parse as
+        # one of its members or not parse at all -- and beets would route at
+        # musicbrainz.org, or file into the wrong library, while everything still
+        # looked configured. The review overlay has the same assertion.
+        import yaml
+
+        s.beets_staging_dir = str(tmp_path / "staging")
+        s.musicbrainz_host = "100.64.10.3:5001"
+        parsed = yaml.safe_load(self._overlay_for(s, tmp_path, monkeypatch))
+        assert parsed["library"] == "/data/musiclibrary.db"
+        assert parsed["musicbrainz"]["host"] == "100.64.10.3:5001"
+        assert parsed["musicbrainz"]["https"] is False
+        assert parsed["directory"] == str(tmp_path / "staging").replace("\\", "/")
+        assert parsed["paths"]["default"].startswith("$album_id/")
+
     def test_overlay_does_not_touch_search_limit(self, s, tmp_path, monkeypatch):
         # search_limit changes which candidates beets considers, so it changes
         # MATCH decisions. Raising it is SS9 follow-on work that needs verdict
@@ -1195,6 +1222,53 @@ class TestMusicBrainzHostOverride:
         s.musicbrainz_host = "100.64.10.3:5001"
         text = self._overlay_for(s, tmp_path, monkeypatch)
         assert "search_limit" not in text
+
+
+class TestLibraryIsPinned:
+    """Both `beet` callers must resolve the SAME library, whatever the live config
+    says.
+
+    beets falls back to `<BEETSDIR>/library.db` -- silently, with no warning --
+    whenever the user config is missing or has no `library:` key (confuse adds it
+    with optional=True and skips it via os.path.isfile, which is also False when
+    the stat itself fails). Neither the daemon nor `import-missing` pinned it, so
+    both would have imported into a second, empty library that Seekr's scan never
+    reads, while appearing to work. Observed for real: a full disk produced
+    `database file /data/beets/library.db cannot not be opened: disk I/O error`,
+    where the configured library is /data/musiclibrary.db.
+    """
+
+    def test_the_daemon_overlay_pins_the_library(self, s, tmp_path, monkeypatch):
+        s.beets_config_dir = str(tmp_path / "beetsdir")
+        os.makedirs(s.beets_config_dir, exist_ok=True)
+        s.beets_staging_dir = None
+        s.musicbrainz_host = ""
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(_make_staging(tmp_path)))
+        cmd = fake.calls[0][0]
+        assert "-c" in cmd, "an overlay must be written even with nothing else to say"
+        text = open(cmd[cmd.index("-c") + 1], encoding="utf-8").read()
+        assert "library:" in text
+        assert "/data/musiclibrary.db" in text
+
+    def test_the_pinned_library_follows_an_operators_own_config(self, s, tmp_path,
+                                                                monkeypatch):
+        # Pinning must not override a library the operator deliberately relocated;
+        # it exists to stop the SILENT default, not to impose the image's value.
+        config_dir = tmp_path / "beetsdir"
+        config_dir.mkdir()
+        (config_dir / "config.yaml").write_text(
+            "library: /mnt/elsewhere/mine.db\n", encoding="utf-8")
+        s.beets_config_dir = str(config_dir)
+        s.beets_staging_dir = None
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(_make_staging(tmp_path)))
+        cmd = fake.calls[0][0]
+        text = open(cmd[cmd.index("-c") + 1], encoding="utf-8").read()
+        assert "/mnt/elsewhere/mine.db" in text
+        assert "/data/musiclibrary.db" not in text
 
 
 class TestConfigDrift:
@@ -1216,6 +1290,23 @@ class TestConfigDrift:
                "import": {"move": True, "write": True, "quiet": True,
                           "quiet_fallback": "skip"}}
         assert s.compare_beets_config(cfg, dict(cfg)) == []
+
+    def test_reports_a_live_config_with_no_library_key(self, s):
+        # The overlay now pins the library, so this can no longer misfile an
+        # import -- but a config that has lost `library:` has lost something, and
+        # the operator should hear about it once rather than discovering it from
+        # a beets error naming a path they never configured.
+        image = {"library": "/data/musiclibrary.db"}
+        drift = s.compare_beets_config(image, {"directory": "/processed"})
+        assert any("library" in d for d in drift), drift
+
+    def test_an_operators_own_library_path_is_not_drift(self, s):
+        # Relocating the library is a legitimate edit. Only its ABSENCE is the
+        # silent failure, so a different value must stay quiet or the warning
+        # becomes noise nobody reads.
+        image = {"library": "/data/musiclibrary.db"}
+        live = {"library": "/mnt/elsewhere/mine.db"}
+        assert s.compare_beets_config(image, live) == []
 
     def test_reports_a_plugin_the_live_config_never_gained(self, s):
         image = {"plugins": "scrub musicbrainz duplicates soularr_verdict"}

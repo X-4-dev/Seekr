@@ -441,6 +441,7 @@ def _run_beet_import(folder, beets_config_dir):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
+            f.write(soularr.beets_import.library_overlay_yaml(beets_config_dir))
             f.write(soularr.beets_import.musicbrainz_overlay_yaml())
             staging = review_staging_dir()
             if staging:
