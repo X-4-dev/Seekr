@@ -92,6 +92,81 @@ limit. Removing either produces flapping that looks like flaky endpoints rather
 than a bug in this code. `rotator-init` obeys them too: it seeds `wg-probe.conf`
 onto an endpoint no lane holds.
 
+## First live run (2026-08-29)
+
+The stack was exercised end to end against the real provider on a dev box with
+production stopped. It surfaced eleven defects, none of which were visible in
+review; every one was found by running the thing. They are fixed and covered by
+tests, but the notes matter because several would recur if the code is
+restructured.
+
+### What was wrong
+
+| # | Defect | Effect |
+| --- | --- | --- |
+| 1 | Lanes did not set `WG_CONF` | **No tunnel at all** -- every lane egressed as the host; healthcheck blind |
+| 2 | Swap verified ~1s after restart | **No swap could ever succeed**; all rolled back |
+| 3 | Sweep ran the whole pool in one call | Reactive path starved ~10 min/hour; dead lanes unreplaced |
+| 4 | Admin socket on a root-owned path | HAProxy exited at startup; whole proxy down |
+| 5 | Nothing populated `state.lanes` | Manager managed 0 lanes; sweep would break the keypair invariant |
+| 6 | `tick_verify` discarded its measurement | Live lanes scored 0 forever; upgrades unreachable |
+| 7 | State saved only after all three ticks | Nothing ever persisted; every restart re-learned the pool |
+| 8 | Rollback keyed on administrative state | A DOWN lane rolled back onto its own dead endpoint |
+| 9 | `swap_attempts` never implemented | One candidate tried, not three |
+| 10 | Retry logged "verified" on the give-up path | Log said verified, then failed, on the same swap |
+| 11 | Probe checked once after a fixed settle | Healthy endpoints recorded as dead, shrinking the pool |
+
+Two of these (#1, #2) meant the system could not do its job at all: with no
+tunnels there was nothing to rotate, and with instant verification no
+replacement could ever stick.
+
+### What was proven to work
+
+- **Rotation end to end**: 40 requests through HAProxy `:3128` spread across
+  distinct exit IPs; a single lane's egress address is stable (10/10 identical),
+  so the duplicate-detection assumption holds.
+- **Leak detection**: when the lanes genuinely had no tunnel, it correctly
+  flagged all 14 -- a failure the `nc -z 1.1.1.1 443` healthcheck reports as
+  healthy. This is the design's central claim and it held.
+- **Automatic repair**: dead lanes replaced without intervention, e.g.
+  `lane 1 at-01 -> de-dus1`, `lane 9 ca-mnt2 -> ir`, `lane 8 ca-01 -> fi`, each
+  verified before being returned to service.
+- **Rollback**: exercised repeatedly under real failure; the previous conf is
+  restored byte-exactly and the lane returns to service.
+- **HAProxy admin socket**: drain / ready / maint driven against real HAProxy
+  2.8. Note that draining a server already `DOWN` leaves the status `DOWN` --
+  HAProxy only displays `DRAIN` for a server that is otherwise up.
+
+### Two things to watch
+
+**The upstream check is strict by design.** An endpoint that passes the
+Cloudflare trace but fails MusicBrainz or Discogs is rejected. That is the
+intended health signal, but a transient upstream hiccup will reject an otherwise
+good endpoint. If the pool looks smaller than expected, check the `detail` field
+before assuming the endpoints are bad.
+
+**Pool size is worth measuring.** An early census suggested a majority of probed
+endpoints were failing, but that sample was contaminated by defects #2 and #11,
+which manufactured false "dead" verdicts -- two endpoints recorded dead came
+back up within 10 seconds when retested by hand. Re-measure from a clean state
+before drawing conclusions about how many of the 62 endpoints are usable, and
+in particular before assuming 14 healthy lanes are always available.
+
+### Sweep arithmetic
+
+`sweep_batch` is deliberately 1. A dead endpoint costs the whole
+`probe_verify_seconds` budget, so a larger batch blocks `tick_fast` for minutes
+-- the exact problem the incremental sweep exists to prevent. A full pass over
+~48 benched endpoints therefore takes roughly 50-60 minutes, which suits the
+hourly `sweep_interval_seconds`.
+
+### Still unverified
+
+The provider's concurrency accounting. The 15-connection budget and the
+3-minute `cooloff_seconds` are inferences from the shared-keypair behaviour, not
+measurements. Only a long soak with the full stack up can test them; watch for
+provider-side disconnects and raise the cool-off if they appear.
+
 ## Tests
 
 ```powershell
