@@ -17,21 +17,22 @@ services:
       - "100.64.10.26:3128:3128"
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./run:/var/run/haproxy
     depends_on:
-      vpn1: { condition: service_healthy }
-      vpn2: { condition: service_healthy }
-      vpn3: { condition: service_healthy }
-      vpn4: { condition: service_healthy }
-      vpn5: { condition: service_healthy }
-      vpn6: { condition: service_healthy }
-      vpn7: { condition: service_healthy }
-      vpn8: { condition: service_healthy }
-      vpn9: { condition: service_healthy }
-      vpn10: { condition: service_healthy }
-      vpn11: { condition: service_healthy }
-      vpn12: { condition: service_healthy }
-      vpn13: { condition: service_healthy }
-      vpn14: { condition: service_healthy }
+      vpn1: { condition: service_started }
+      vpn2: { condition: service_started }
+      vpn3: { condition: service_started }
+      vpn4: { condition: service_started }
+      vpn5: { condition: service_started }
+      vpn6: { condition: service_started }
+      vpn7: { condition: service_started }
+      vpn8: { condition: service_started }
+      vpn9: { condition: service_started }
+      vpn10: { condition: service_started }
+      vpn11: { condition: service_started }
+      vpn12: { condition: service_started }
+      vpn13: { condition: service_started }
+      vpn14: { condition: service_started }
       host-exit: { condition: service_started }
 
   vpn1:
@@ -51,6 +52,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn2:
     image: registry.example/proxy-vpn:latest
@@ -69,6 +73,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn3:
     image: registry.example/proxy-vpn:latest
@@ -87,6 +94,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn4:
     image: registry.example/proxy-vpn:latest
@@ -105,6 +115,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn5:
     image: registry.example/proxy-vpn:latest
@@ -123,6 +136,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn6:
     image: registry.example/proxy-vpn:latest
@@ -141,6 +157,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn7:
     image: registry.example/proxy-vpn:latest
@@ -159,6 +178,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn8:
     image: registry.example/proxy-vpn:latest
@@ -177,6 +199,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn9:
     image: registry.example/proxy-vpn:latest
@@ -195,6 +220,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn10:
     image: registry.example/proxy-vpn:latest
@@ -213,6 +241,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn11:
     image: registry.example/proxy-vpn:latest
@@ -231,6 +262,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn12:
     image: registry.example/proxy-vpn:latest
@@ -249,6 +283,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn13:
     image: registry.example/proxy-vpn:latest
@@ -267,6 +304,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   vpn14:
     image: registry.example/proxy-vpn:latest
@@ -285,6 +325,9 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
 
   host-exit:
     image: registry.example/proxy-vpn:latest
@@ -292,3 +335,58 @@ services:
     restart: unless-stopped
     volumes:
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+
+  # ---------------------------------------------------------------------------
+  # Endpoint manager. See docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-
+  # manager-design.md. Built from ./manager.
+  # ---------------------------------------------------------------------------
+
+  # One-shot. Compose binds ./wireguard/wgN.conf as a FILE: if it is missing,
+  # Docker creates a DIRECTORY there and the lane fails confusingly. This
+  # guarantees 14 lane confs plus wg-probe.conf exist before any lane starts.
+  rotator-init:
+    build: ./manager
+    image: ip-rotator/manager:latest
+    container_name: ip_rotator-init
+    command: ["--bootstrap"]
+    restart: "no"
+    volumes:
+      - ./wireguard:/wireguard
+      - ./vpn-confs:/vpn-confs:ro
+      - ./state:/state
+
+  # The 15th VPN connection, reserved for probing. Deliberately absent from
+  # haproxy.cfg's backend: it must never serve production traffic.
+  vpn-probe:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn-probe
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg-probe.conf:/etc/wireguard/wg-probe.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  rotator-manager:
+    build: ./manager
+    image: ip-rotator/manager:latest
+    container_name: ip_rotator-manager
+    restart: unless-stopped
+    ports:
+      - "100.64.10.26:9101:9101"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./wireguard:/wireguard
+      - ./vpn-confs:/vpn-confs:ro
+      - ./run:/var/run/haproxy
+      - ./state:/state
+    depends_on:
+      haproxy:
+        condition: service_started
+      vpn-probe:
+        condition: service_started
