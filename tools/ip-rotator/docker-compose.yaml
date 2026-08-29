@@ -1,0 +1,294 @@
+# The vpn* and host-exit services all run the same combined image, built from
+# the Dockerfile in this directory (tinyproxy + wireguard):
+#
+#   docker build -t registry.example/proxy-vpn:latest .
+#   docker push registry.example/proxy-vpn:latest
+#
+# A vpn lane mounts a WireGuard config and tunnels its egress; host-exit mounts
+# no WG config and so egresses directly. HAProxy load-balances tinyproxy (:8888)
+# across all of them.
+
+services:
+  haproxy:
+    image: haproxy:2.8-alpine
+    container_name: ip_rotator-haproxy
+    restart: unless-stopped
+    ports:
+      - "100.64.10.26:3128:3128"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      vpn1: { condition: service_healthy }
+      vpn2: { condition: service_healthy }
+      vpn3: { condition: service_healthy }
+      vpn4: { condition: service_healthy }
+      vpn5: { condition: service_healthy }
+      vpn6: { condition: service_healthy }
+      vpn7: { condition: service_healthy }
+      vpn8: { condition: service_healthy }
+      vpn9: { condition: service_healthy }
+      vpn10: { condition: service_healthy }
+      vpn11: { condition: service_healthy }
+      vpn12: { condition: service_healthy }
+      vpn13: { condition: service_healthy }
+      vpn14: { condition: service_healthy }
+      host-exit: { condition: service_started }
+
+  vpn1:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn1
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg1.conf:/etc/wireguard/wg1.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn2:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn2
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg2.conf:/etc/wireguard/wg2.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn3:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn3
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg3.conf:/etc/wireguard/wg3.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn4:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn4
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg4.conf:/etc/wireguard/wg4.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn5:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn5
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg5.conf:/etc/wireguard/wg5.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn6:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn6
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg6.conf:/etc/wireguard/wg6.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn7:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn7
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg7.conf:/etc/wireguard/wg7.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn8:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn8
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg8.conf:/etc/wireguard/wg8.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn9:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn9
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg9.conf:/etc/wireguard/wg9.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn10:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn10
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg10.conf:/etc/wireguard/wg10.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn11:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn11
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg11.conf:/etc/wireguard/wg11.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn12:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn12
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg12.conf:/etc/wireguard/wg12.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn13:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn13
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg13.conf:/etc/wireguard/wg13.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  vpn14:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn14
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ./wireguard/wg14.conf:/etc/wireguard/wg14.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  host-exit:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-host-exit
+    restart: unless-stopped
+    volumes:
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
