@@ -246,11 +246,13 @@ def test_upgrade_requires_sustained_sweeps():
     swapper = FakeSwapper()
     loop = build(state, FakeHaproxy({}), swapper, prober=FakeProber())
 
+    # Sweeps are hourly, so each pass must be at least an interval apart.
+    step = CFG.sweep_interval_seconds + 1
     for i in range(CFG.upgrade_sustain_sweeps - 1):
-        loop.tick_sweep(T0 + i)
+        loop.tick_sweep(T0 + i * step)
         assert swapper.calls == []
 
-    loop.tick_sweep(T0 + CFG.upgrade_sustain_sweeps)
+    loop.tick_sweep(T0 + CFG.upgrade_sustain_sweeps * step)
     assert swapper.calls == [(1, "bench", "upgrade")]
 
 
@@ -262,14 +264,15 @@ def test_sustain_counter_resets_when_the_margin_lapses():
     swapper = FakeSwapper()
     loop = build(state, FakeHaproxy({}), swapper)
 
+    step = CFG.sweep_interval_seconds + 1
     loop.tick_sweep(T0)
     state.endpoints["bench"].latency_ewma_ms = 399.0   # margin no longer holds
-    loop.tick_sweep(T0 + 1)
+    loop.tick_sweep(T0 + step)
     assert loop.sustain == {}
 
     state.endpoints["bench"].latency_ewma_ms = 50.0
     for i in range(CFG.upgrade_sustain_sweeps):
-        loop.tick_sweep(T0 + 10 + i)
+        loop.tick_sweep(T0 + (i + 2) * step)
     assert swapper.calls == [(1, "bench", "upgrade")]
 
 
@@ -278,3 +281,83 @@ def test_sweep_runs_the_prober():
     loop = build(State(), FakeHaproxy({}), FakeSwapper(), prober=prober)
     loop.tick_sweep(T0)
     assert prober.sweeps == 1
+
+
+# ---- the sweep must not starve the reactive path -------------------------
+
+
+class RecordingProber:
+    def __init__(self):
+        self.batches = []
+
+    def sweep(self, now, hosts=None):
+        self.batches.append(list(hosts or []))
+        return []
+
+
+def loop_with_hosts(tmp_path, state, haproxy, swapper, hosts, batch=3):
+    import dataclasses
+    p = tmp_path / "endpoints.txt"
+    p.write_text("\n".join(hosts))
+    cfg = dataclasses.replace(CFG, endpoints_path=str(p), sweep_batch=batch)
+    prober = RecordingProber()
+    loop = RotatorLoop(cfg, state, haproxy, docker=None, prober=prober, swapper=swapper,
+                       checker=lambda *a, **k: None, sleep=lambda _s: None)
+    return loop, prober
+
+
+def test_sweep_probes_only_one_batch_per_tick(tmp_path):
+    """Measured on the live stack: a whole-pool sweep blocked the loop for ~10
+    minutes, so three DOWN lanes went unreplaced the entire time."""
+    hosts = [f"h{i}.example" for i in range(10)]
+    loop, prober = loop_with_hosts(tmp_path, State(), FakeHaproxy({}), FakeSwapper(), hosts)
+
+    loop.tick_sweep(T0)
+
+    assert prober.batches == [hosts[:3]], "one batch, not the whole pool"
+
+
+def test_sweep_walks_the_whole_pool_across_ticks(tmp_path):
+    hosts = [f"h{i}.example" for i in range(10)]
+    loop, prober = loop_with_hosts(tmp_path, State(), FakeHaproxy({}), FakeSwapper(), hosts)
+
+    for i in range(4):
+        loop.tick_sweep(T0 + i)
+
+    assert [h for b in prober.batches for h in b] == hosts
+
+
+def test_upgrade_is_judged_only_on_a_completed_pass(tmp_path):
+    state = State()
+    state.endpoints["live"] = ok_record(400.0, "203.0.113.1")
+    state.endpoints["bench"] = ok_record(50.0, "203.0.113.2")
+    state.lanes[1] = LaneRecord(endpoint="live", exit_ip="203.0.113.1")
+    swapper = FakeSwapper()
+    hosts = [f"h{i}.example" for i in range(10)]
+    loop, _ = loop_with_hosts(tmp_path, state, FakeHaproxy({}), swapper, hosts)
+
+    loop.tick_sweep(T0)          # mid-pass
+    assert loop.sustain == {}, "no upgrade judgement until the pass completes"
+
+    for i in range(1, 4):
+        loop.tick_sweep(T0 + i)
+    assert loop.sustain == {1: 1}, "one sustained sweep recorded on pass completion"
+
+
+def test_a_new_pass_does_not_start_before_the_interval(tmp_path):
+    hosts = [f"h{i}.example" for i in range(3)]
+    loop, prober = loop_with_hosts(tmp_path, State(), FakeHaproxy({}), FakeSwapper(), hosts)
+
+    loop.tick_sweep(T0)              # completes the pass in one batch
+    loop.tick_sweep(T0 + 60)         # well inside the hourly interval
+
+    assert len(prober.batches) == 1, "must not immediately restart the pass"
+
+
+def test_missing_endpoints_file_does_not_crash_the_sweep(tmp_path):
+    import dataclasses
+    cfg = dataclasses.replace(CFG, endpoints_path=str(tmp_path / "nope.txt"))
+    loop = RotatorLoop(cfg, State(), FakeHaproxy({}), docker=None,
+                       prober=RecordingProber(), swapper=FakeSwapper(),
+                       checker=lambda *a, **k: None, sleep=lambda _s: None)
+    loop.tick_sweep(T0)   # must not raise

@@ -20,6 +20,10 @@ class Config:
     fast_poll_seconds: int = 30
     verify_interval_seconds: int = 300
     sweep_interval_seconds: int = 3600
+    # Endpoints probed per loop iteration. The sweep is incremental so it
+    # cannot starve the 30s reactive path: a full pass still takes minutes,
+    # but tick_fast runs between every batch.
+    sweep_batch: int = 3
 
     # Swap policy
     lane_count: int = 14

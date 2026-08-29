@@ -14,6 +14,7 @@ import logging
 import time
 
 from .exitcheck import check_exit
+from .probe import load_endpoints
 from .scoring import find_upgrade, pick_candidate
 from .state import iso
 
@@ -36,6 +37,7 @@ class RotatorLoop:
         self.host_egress_ip = host_egress_ip
         self.session = session
         self.sustain: dict[int, int] = {}
+        self._sweep_queue: list[str] = []
         self._last_verify = 0.0
         self._last_sweep = 0.0
 
@@ -120,13 +122,39 @@ class RotatorLoop:
             seen[result.exit_ip] = lane
         self._last_verify = now
 
-    def tick_sweep(self, now: float) -> None:
-        self.prober.sweep(now)
+    def _load_sweep_hosts(self) -> list[str]:
+        try:
+            return load_endpoints(self.cfg.endpoints_path)
+        except OSError:
+            log.warning("could not read %s; sweeping nothing", self.cfg.endpoints_path)
+            return []
 
+    def tick_sweep(self, now: float) -> None:
+        """Probe one BATCH of benched endpoints, not the whole pool.
+
+        A full pass is ~48 container restarts. Doing it in one call blocked the
+        loop for ~10 minutes, during which tick_fast never ran and a dead lane
+        stayed dead -- measured on the live stack, where three DOWN lanes went
+        13 minutes without a single replacement attempt. The pass is now spread
+        across iterations so the reactive path keeps its 30s cadence.
+        """
+        if not self._sweep_queue:
+            if now - self._last_sweep < self.cfg.sweep_interval_seconds:
+                return
+            self._sweep_queue = self._load_sweep_hosts()
+            log.info("starting sweep pass over %d endpoint(s)", len(self._sweep_queue))
+
+        batch = self._sweep_queue[: self.cfg.sweep_batch]
+        del self._sweep_queue[: self.cfg.sweep_batch]
+        self.prober.sweep(now, hosts=batch)
+
+        if self._sweep_queue:
+            return  # pass still in progress; upgrades are judged on a full pass
+
+        self._last_sweep = now
         upgrade = find_upgrade(self.state, now, self.cfg, self.sustain)
         if upgrade is None:
             self.sustain.clear()
-            self._last_sweep = now
             return
 
         lane, candidate = upgrade
@@ -135,7 +163,6 @@ class RotatorLoop:
             self.sustain.pop(lane, None)
             log.info("upgrading lane %s to %s", lane, candidate)
             self.swapper.swap_lane(lane, candidate, "upgrade", now)
-        self._last_sweep = now
 
     # ---- driver ------------------------------------------------------
 
@@ -151,9 +178,8 @@ class RotatorLoop:
                 if now - self._last_verify >= self.cfg.verify_interval_seconds:
                     self.tick_verify(now)
                     self.state.save(self.cfg.state_path)
-                if now - self._last_sweep >= self.cfg.sweep_interval_seconds:
-                    self.tick_sweep(now)
-                    self.state.save(self.cfg.state_path)
+                self.tick_sweep(now)
+                self.state.save(self.cfg.state_path)
             except Exception:
                 log.exception("tick failed; continuing")
             self._sleep(self.cfg.fast_poll_seconds)
