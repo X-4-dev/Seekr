@@ -39,10 +39,15 @@ def classify(rec: dict) -> str:
     # flaky host is down, so it needs a different remedy.
     if rec.get("last_result") == "blocked":
         return "BLOCKED"
-    if ok == 0:
-        return "DEAD"
+    # MIN_ATTEMPTS gates the zero-success path too. Calling an endpoint DEAD on
+    # one failed probe is exactly the single-sample verdict this tool exists to
+    # avoid, and it is not a harmless label: the summary counts it as decided,
+    # so the pool looks smaller than it is and the VERDICT gate -- which keys on
+    # PROVISIONAL -- stops withholding judgement while the evidence is one probe.
     if attempts < MIN_ATTEMPTS:
         return "PROVISIONAL"
+    if ok == 0:
+        return "DEAD"
 
     rate = ok / attempts
     if rate >= STABLE_RATE:
