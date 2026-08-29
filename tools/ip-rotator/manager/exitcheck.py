@@ -56,6 +56,31 @@ def detect_host_egress_ip(cfg, session=None) -> str | None:
     return parse_trace_ip(resp.text)
 
 
+def check_exit_settled(proxy_url: str, host: str, *, host_egress_ip: str | None, cfg,
+                       budget_seconds: float, settle_seconds: float,
+                       sleep=time.sleep, clock=time.monotonic, session=None,
+                       checker=None) -> "ProbeResult":
+    """Wait for a tunnel to come up, then keep checking until it does.
+
+    A container is "running" the instant Docker starts it -- long before
+    wg-quick has handshaked and tinyproxy is listening. Measured on the live
+    stack: one endpoint needed 5 attempts across 87s, and a single immediate
+    check marked genuinely healthy endpoints dead. A fixed sleep is guesswork;
+    settle once, then retry inside the budget and take the first healthy answer.
+    """
+    checker = checker or check_exit
+    if settle_seconds:
+        sleep(settle_seconds)
+
+    deadline = clock() + budget_seconds
+    while True:
+        result = checker(proxy_url, host, host_egress_ip=host_egress_ip, cfg=cfg,
+                         session=session)
+        if result.status == "ok" or clock() >= deadline:
+            return result
+        sleep(settle_seconds or 1)
+
+
 def check_exit(proxy_url: str, host: str, *, host_egress_ip: str | None, cfg,
                session=None) -> ProbeResult:
     session = session or requests.Session()

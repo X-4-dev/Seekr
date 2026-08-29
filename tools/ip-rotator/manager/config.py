@@ -20,10 +20,11 @@ class Config:
     fast_poll_seconds: int = 30
     verify_interval_seconds: int = 300
     sweep_interval_seconds: int = 3600
-    # Endpoints probed per loop iteration. The sweep is incremental so it
-    # cannot starve the 30s reactive path: a full pass still takes minutes,
-    # but tick_fast runs between every batch.
-    sweep_batch: int = 3
+    # Endpoints probed per loop iteration. The sweep is incremental so it cannot
+    # starve the reactive path. Keep this at 1: a dead endpoint costs the full
+    # probe_verify_seconds budget, so a batch of 3 would block tick_fast for
+    # minutes -- the very problem the incremental sweep exists to avoid.
+    sweep_batch: int = 1
 
     # Swap policy
     lane_count: int = 14
@@ -42,6 +43,9 @@ class Config:
     drain_wait_seconds: int = 60
     verify_timeout_seconds: int = 60
     probe_settle_seconds: int = 10
+    # Retry budget when waiting for a tunnel. The sweep uses the shorter one
+    # (throughput across 48 endpoints); a swap can afford to be sure.
+    probe_verify_seconds: int = 45
     http_timeout_seconds: int = 10
 
     # Paths and names

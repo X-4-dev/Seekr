@@ -12,7 +12,7 @@ import os
 import time
 
 from .dockerctl import DockerControl
-from .exitcheck import check_exit
+from .exitcheck import check_exit, check_exit_settled
 from .state import iso
 from .wgconf import lane_conf_path, render_conf, write_conf_atomic
 
@@ -55,30 +55,14 @@ class Swapper:
             waited += 1
 
     def _verify_until_deadline(self, lane: int, host: str):
-        """Give the tunnel time to come up, then keep checking until it does.
-
-        A fixed sleep would be guesswork: a fast endpoint is ready in seconds, a
-        slow one needs longer, and a dead one never will. Settle once, then retry
-        within verify_timeout_seconds and take the first healthy answer.
-        """
-        if self.cfg.probe_settle_seconds:
-            self._sleep(self.cfg.probe_settle_seconds)
-
-        deadline = self._clock() + self.cfg.verify_timeout_seconds
-        attempt = 0
-        while True:
-            attempt += 1
-            result = self.checker(self.lane_proxy_url(lane), host,
-                                  host_egress_ip=self.host_egress_ip, cfg=self.cfg,
-                                  session=self.session)
-            if result.status == "ok":
-                if attempt > 1:
-                    log.info("lane %s came up on %s after %d attempt(s)", lane, host, attempt)
-                return result
-            if self._clock() >= deadline:
-                log.info("lane %s gave up on %s after %d attempt(s)", lane, host, attempt)
-                return result
-            self._sleep(self.cfg.probe_settle_seconds or 1)
+        return check_exit_settled(
+            self.lane_proxy_url(lane), host,
+            host_egress_ip=self.host_egress_ip, cfg=self.cfg,
+            budget_seconds=self.cfg.verify_timeout_seconds,
+            settle_seconds=self.cfg.probe_settle_seconds,
+            sleep=self._sleep, clock=self._clock, session=self.session,
+            checker=self.checker,
+        )
 
     def _apply(self, lane: int, host: str, now: float, score: float = 0.0) -> bool:
         """Write the conf, restart, and verify. Returns True if the lane is healthy."""

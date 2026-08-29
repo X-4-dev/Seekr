@@ -2,6 +2,7 @@
 fast_poll_seconds: 30
 verify_interval_seconds: 300
 sweep_interval_seconds: 3600
+sweep_batch: 1
 
 # Swap policy
 lane_count: 14
@@ -20,4 +21,5 @@ blocked_penalty_floor_seconds: 7200
 drain_wait_seconds: 60
 verify_timeout_seconds: 60
 probe_settle_seconds: 10
+probe_verify_seconds: 45
 http_timeout_seconds: 10

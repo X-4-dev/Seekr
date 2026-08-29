@@ -12,7 +12,7 @@ from __future__ import annotations
 import socket
 import time
 
-from .exitcheck import ProbeResult, check_exit
+from .exitcheck import ProbeResult, check_exit, check_exit_settled
 from .state import iso
 from .wgconf import probe_conf_path, render_conf, write_conf_atomic
 
@@ -43,7 +43,7 @@ def load_endpoints(path: str) -> list[str]:
 class Prober:
     def __init__(self, cfg, state, docker, template: str, *, checker=check_exit,
                  sleep=time.sleep, host_egress_ip: str | None = None, session=None,
-                 resolver=resolve_ips, checkpoint=None):
+                 resolver=resolve_ips, checkpoint=None, clock=time.monotonic):
         self.cfg = cfg
         self.state = state
         self.docker = docker
@@ -56,6 +56,7 @@ class Prober:
         # Called after each probe so a sweep's results survive a restart:
         # a full sweep is minutes of work and used to be lost wholesale.
         self.checkpoint = checkpoint
+        self._clock = clock
 
     def probe(self, host: str, now: float) -> ProbeResult:
         ips = self.resolver(host)
@@ -74,11 +75,16 @@ class Prober:
                                         timeout=self.cfg.verify_timeout_seconds):
             result = ProbeResult(host, "dead", detail="probe container never reached running")
         else:
-            if self.cfg.probe_settle_seconds:
-                self._sleep(self.cfg.probe_settle_seconds)
-            result = self.checker(
+            # Settle AND retry: a single check after a fixed settle marked
+            # genuinely healthy endpoints dead, which silently shrinks the pool
+            # the whole system gets to choose from.
+            result = check_exit_settled(
                 self.cfg.probe_proxy_url, host,
-                host_egress_ip=self.host_egress_ip, cfg=self.cfg, session=self.session,
+                host_egress_ip=self.host_egress_ip, cfg=self.cfg,
+                budget_seconds=self.cfg.probe_verify_seconds,
+                settle_seconds=self.cfg.probe_settle_seconds,
+                sleep=self._sleep, clock=self._clock, session=self.session,
+                checker=self.checker,
             )
 
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,

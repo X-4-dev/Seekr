@@ -53,9 +53,23 @@ def checker_returning(results):
     return checker
 
 
+class FakeClock:
+    """Advances only on sleep, so retry budgets are exhausted instantly."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(seconds, 1)
+
+
 def make_prober(cfg, state, docker, checker, resolver=always_resolves):
+    clock = FakeClock()
     return Prober(cfg, state, docker, TEMPLATE, checker=checker,
-                  sleep=lambda _s: None, resolver=resolver)
+                  sleep=clock.sleep, resolver=resolver, clock=clock)
 
 
 def test_load_endpoints_skips_blanks_and_comments(tmp_path):
@@ -192,8 +206,9 @@ def test_sweep_checkpoints_after_every_probe(tmp_path):
         "a.example": ProbeResult("a.example", "ok", "203.0.113.1", 80.0, 60),
         "b.example": ProbeResult("b.example", "dead", None, None, None),
     })
+    clock = FakeClock()
     prober = Prober(cfg, State(), FakeDocker(), TEMPLATE, checker=checker,
-                    sleep=lambda _s: None, resolver=always_resolves,
+                    sleep=clock.sleep, resolver=always_resolves, clock=clock,
                     checkpoint=lambda: saves.append(1))
 
     prober.sweep(T0, hosts=["a.example", "b.example"])
@@ -204,6 +219,7 @@ def test_sweep_checkpoints_after_every_probe(tmp_path):
 def test_sweep_without_a_checkpoint_still_works(tmp_path):
     cfg = cfg_for(tmp_path)
     checker = checker_returning({"a.example": ProbeResult("a.example", "ok", "203.0.113.1", 80.0, 60)})
+    clock = FakeClock()
     prober = Prober(cfg, State(), FakeDocker(), TEMPLATE, checker=checker,
-                    sleep=lambda _s: None, resolver=always_resolves)
+                    sleep=clock.sleep, resolver=always_resolves, clock=clock)
     assert len(prober.sweep(T0, hosts=["a.example"])) == 1
