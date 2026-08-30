@@ -14,6 +14,7 @@ from diff_snapshots import (
     discover,
     endpoint_deltas,
     load,
+    main,
     report,
     reversed_pair,
     swaps_in_window,
@@ -168,3 +169,56 @@ def test_the_window_rate_is_labelled_as_the_one_to_quote():
     assert code == 0
     assert "WINDOW success rate" in out and "90.0%" in out
     assert "not the cumulative" in out
+
+
+# ---- the CSV must not escape the guard -----------------------------------
+
+
+def write_pair(tmp_path, first_state, second_state):
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text(json.dumps(first_state), encoding="utf-8")
+    b.write_text(json.dumps(second_state), encoding="utf-8")
+    return str(a), str(b)
+
+
+def test_a_refused_pair_writes_no_csv(tmp_path):
+    """A refusal that covers only one of two outputs is not a refusal.
+
+    The CSV used to be written before the report ran, so a reversed pair was
+    rejected on screen and dumped to disk anyway -- with negative counts whose
+    rate still reads as an ordinary 91%, because -92/-101 is positive.
+    """
+    newer, older = write_pair(tmp_path, state({"x": ep(90, 10)}), state({"x": ep(89, 9)}))
+    out = tmp_path / "out.csv"
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = main(["--from", newer, "--to", older, "--csv", str(out)])
+
+    assert code == 2
+    assert not out.exists(), "a refused diff must leave no CSV behind"
+
+
+def test_an_empty_window_writes_no_csv(tmp_path):
+    same = state({"x": ep(5, 5)})
+    first, second = write_pair(tmp_path, same, same)
+    out = tmp_path / "out.csv"
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = main(["--from", first, "--to", second, "--csv", str(out)])
+
+    assert code == 1
+    assert not out.exists()
+
+
+def test_a_good_pair_still_writes_the_csv(tmp_path):
+    first, second = write_pair(tmp_path, state({"x": ep(1, 0)}), state({"x": ep(9, 1)}))
+    out = tmp_path / "out.csv"
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = main(["--from", first, "--to", second, "--csv", str(out)])
+
+    assert code == 0
+    body = out.read_text(encoding="utf-8")
+    assert "host,ok,fail" in body
+    assert ",-" not in body, "no negative counts should ever reach the CSV"

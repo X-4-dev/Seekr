@@ -203,15 +203,20 @@ def main(argv=None) -> int:
 
     a, b = load(first), load(last)
 
-    if args.csv:
+    # The CSV is written only for a diff the report accepted. It used to be
+    # written first, which meant a reversed pair was refused on screen and
+    # dumped to disk anyway -- with negative counts whose rate still reads as a
+    # perfectly ordinary 91%, because -92/-101 is positive. A refusal that only
+    # covers one of two outputs is not a refusal.
+    code = report(a, b, first, last, args.top)
+    if code == 0 and args.csv:
         rows = endpoint_deltas(a, b)
         with io.open(args.csv, "w", encoding="utf-8", newline="") as fh:
             w = csvmod.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ["host"])
             w.writeheader()
             w.writerows(rows)
-        print(f"wrote {args.csv}\n")
-
-    return report(a, b, first, last, args.top)
+        print(f"\nwrote {args.csv}")
+    return code
 
 
 if __name__ == "__main__":
