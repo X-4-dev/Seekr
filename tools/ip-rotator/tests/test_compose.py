@@ -128,3 +128,18 @@ def test_init_is_a_one_shot_bootstrap(services):
 def test_each_lane_mounts_its_own_conf(services):
     for i, name in enumerate(LANES, start=1):
         assert f"./wireguard/wg{i}.conf:/etc/wireguard/wg{i}.conf:ro" in services[name]["volumes"]
+
+
+def test_manager_pins_its_log_retention(services):
+    """An unpinned window is the failure this whole record guards against.
+
+    Per-probe logging is only useful if it is still there days later. Without
+    explicit options the retention is the daemon's default, which is not
+    something this stack controls -- and the loss is silent, discovered only
+    when someone goes looking for a window that has already rolled.
+    """
+    logging_cfg = services["rotator-manager"].get("logging")
+    assert logging_cfg, "rotator-manager must pin its logging options"
+    options = logging_cfg.get("options") or {}
+    assert options.get("max-size") and options.get("max-file"), \
+        f"both max-size and max-file are needed to bound retention: {options}"

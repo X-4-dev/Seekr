@@ -1,0 +1,5 @@
+# Shell scripts must reach Linux with LF endings. This repo is developed on
+# Windows with core.autocrlf=true, which gives the working tree CRLF -- and a
+# script copied straight from it to a server (scp/WinSCP rather than a fresh
+# checkout) then fails with a bare `bad interpreter: /usr/bin/env bash^M`.
+*.sh text eol=lf

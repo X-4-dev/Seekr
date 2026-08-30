@@ -140,7 +140,8 @@ class State:
 
     def record_probe(self, host: str, status: str, latency_ms: float | None,
                      exit_ip: str | None, discogs_remaining: int | None,
-                     now: float, cfg) -> None:
+                     now: float, cfg, *, detail: str = "",
+                     context: str = "probe", lane: int | None = None) -> None:
         rec = self.record(host)
         rec.last_probe_at = iso(now)
         rec.last_result = status
@@ -156,14 +157,70 @@ class State:
                 )
             rec.penalty_level = 0
             rec.penalty_until = None
-            return
+        else:
+            rec.fail_count += 1
+            rec.penalty_level = min(rec.penalty_level + 1, len(cfg.penalty_ladder_seconds))
+            backoff = cfg.penalty_ladder_seconds[rec.penalty_level - 1]
+            if status == "blocked":
+                backoff = max(backoff, cfg.blocked_penalty_floor_seconds)
+            rec.penalty_until = now + backoff
 
-        rec.fail_count += 1
-        rec.penalty_level = min(rec.penalty_level + 1, len(cfg.penalty_ladder_seconds))
-        backoff = cfg.penalty_ladder_seconds[rec.penalty_level - 1]
-        if status == "blocked":
-            backoff = max(backoff, cfg.blocked_penalty_floor_seconds)
-        rec.penalty_until = now + backoff
+        self._log_probe(host, rec, status, latency_ms, exit_ip,
+                        discogs_remaining, detail, context, lane)
+
+    def _log_probe(self, host: str, rec: EndpointRecord, status: str,
+                   latency_ms: float | None, exit_ip: str | None,
+                   discogs_remaining: int | None, detail: str,
+                   context: str, lane: int | None) -> None:
+        """The only per-probe record that outlives the tick.
+
+        Every counter this class keeps is cumulative and the state file holds
+        only their latest value, so a snapshot series yields rates but never
+        the sequence that produced them. Without these lines you can see that
+        an endpoint was benched and never what it did beforehand -- which is
+        the question a post-hoc review actually needs to answer.
+
+        It lives here rather than at the call sites because this method is the
+        one funnel all four of them pass through, and because the penalty just
+        applied above is the most useful half of the record.
+
+        Volume is bounded and known: at the shipped cadences that is ~5,100
+        lines a day (14 lanes verified every 300s = 4,032, plus ~24 sweep
+        passes over the endpoints no lane holds), and a probe line measures
+        ~430 bytes -- call it 2.2 MB/day, which is what the 100 MB pinned in
+        the compose file is sized against.
+        """
+        where = context if lane is None else f"{context} lane {lane}"
+        if status == "ok":
+            summary = f"probe ok {host} ({where})"
+            if exit_ip:
+                summary += f" {exit_ip}"
+            if latency_ms is not None:
+                summary += f" {latency_ms:.0f}ms"
+        else:
+            summary = f"probe {status} {host} ({where})"
+            if detail:
+                summary += f": {detail}"
+            summary += f" -> penalty {rec.penalty_level}"
+
+        log.info(summary, extra={"fields": {
+            "event": "probe",
+            "host": host,
+            "status": status,
+            "context": context,
+            "lane": lane,
+            # The measurement from THIS probe, never rec.exit_ip: that keeps
+            # the last known good address, so on a failure it reads as a
+            # perfectly healthy exit for an endpoint that just died.
+            "exit_ip": exit_ip,
+            "latency_ms": round(latency_ms, 1) if latency_ms is not None else None,
+            "discogs_remaining": discogs_remaining,
+            "detail": detail,
+            "penalty_level": rec.penalty_level,
+            "penalty_until": iso(rec.penalty_until) if rec.penalty_until else None,
+            "success_count": rec.success_count,
+            "fail_count": rec.fail_count,
+        }})
 
     def start_cooloff(self, host: str, now: float, cfg) -> None:
         self.record(host).cooloff_until = now + cfg.cooloff_seconds

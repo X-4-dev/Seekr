@@ -43,7 +43,8 @@ def load_endpoints(path: str) -> list[str]:
 class Prober:
     def __init__(self, cfg, state, docker, template: str, *, checker=check_exit,
                  sleep=time.sleep, host_egress_ip: str | None = None, session=None,
-                 resolver=resolve_ips, checkpoint=None, clock=time.monotonic):
+                 resolver=resolve_ips, checkpoint=None, clock=time.monotonic,
+                 should_stop=None):
         self.cfg = cfg
         self.state = state
         self.docker = docker
@@ -57,6 +58,10 @@ class Prober:
         # a full sweep is minutes of work and used to be lost wholesale.
         self.checkpoint = checkpoint
         self._clock = clock
+        # Checked between hosts so a shutdown does not have to sit through the
+        # rest of the batch. One probe is a container restart plus up to
+        # probe_verify_seconds, so each one skipped is real grace-period budget.
+        self.should_stop = should_stop
 
     def probe(self, host: str, now: float) -> ProbeResult:
         ips = self.resolver(host)
@@ -64,7 +69,8 @@ class Prober:
         if not ips:
             # Bail before spending a restart: wg-quick would fail to start anyway.
             result = ProbeResult(host, "dead", detail="hostname did not resolve")
-            self.state.record_probe(host, result.status, None, None, None, now, self.cfg)
+            self.state.record_probe(host, result.status, None, None, None, now, self.cfg,
+                                    detail=result.detail, context="sweep")
             return result
 
         conf = render_conf(self.template, host, chosen_at=iso(now), score=0.0)
@@ -88,7 +94,8 @@ class Prober:
             )
 
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,
-                                result.discogs_remaining, now, self.cfg)
+                                result.discogs_remaining, now, self.cfg,
+                                detail=result.detail, context="sweep")
         return result
 
     def sweep(self, now: float, hosts: list[str] | None = None) -> list[ProbeResult]:
@@ -97,6 +104,8 @@ class Prober:
         live = self.state.live_endpoints()
         results = []
         for host in hosts:
+            if self.should_stop is not None and self.should_stop():
+                break
             if host in live:
                 continue
             if not self.state.is_available(host, now):

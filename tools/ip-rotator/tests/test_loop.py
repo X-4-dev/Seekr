@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 
 import pytest
 
@@ -839,3 +840,26 @@ def test_a_lane_still_down_after_the_grace_is_swapped():
     assert swapper.calls == [], "one poll is never enough"
     loop.tick_fast(after + CFG.fast_poll_seconds)
     assert [(c[0], c[2]) for c in swapper.calls] == [(1, "down")]
+
+
+def test_verify_logs_the_probe_against_its_lane(caplog):
+    """Which lane a verification failure belongs to is the whole question.
+
+    Reconstructing a flap after the fact means following one lane through the
+    log; without the lane number the reader has to correlate endpoint names
+    against swap entries to work out where a failure happened.
+    """
+    state = State()
+    state.lanes[9] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    checker = lambda url, host, **kw: ProbeResult(host, "blocked", "203.0.113.1", 50.0, 60,
+                                                  detail="https://api.discogs.com/releases/1 returned 429")
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), checker=checker)
+
+    caplog.set_level(logging.INFO, logger="rotator.state")
+    loop.tick_verify(T0)
+
+    fields = caplog.records[0].fields
+    assert fields["context"] == "lane-verify"
+    assert fields["lane"] == 9
+    assert fields["status"] == "blocked"
+    assert fields["detail"].endswith("returned 429")

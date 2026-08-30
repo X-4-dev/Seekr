@@ -451,6 +451,22 @@ services:
     image: ip-rotator/manager:latest
     container_name: ip_rotator-manager
     restart: unless-stopped
+    # The manager handles SIGTERM and finishes its current phase before exiting.
+    # The phases it may be part-way through are bounded but not short: one probe
+    # is a container restart plus up to probe_verify_seconds (~70s worst case).
+    # The default 10s would SIGKILL it mid-probe and put back exactly the
+    # exit-137 behaviour the handler exists to remove.
+    stop_grace_period: 90s
+    # Pinned so a long run cannot silently roll its own diagnostic window away:
+    # unset, retention is whatever the daemon default happens to be, which is
+    # not something this stack should leave to chance. Per-probe logging costs
+    # ~5,100 lines/day at ~430 bytes = ~2.2 MB/day, so 100 MB holds ~45 days --
+    # sized to outlast a 30-day review rather than to be a round number.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     ports:
       - "${ROTATOR_BIND_IP:-100.64.10.26}:9101:9101"
     volumes:

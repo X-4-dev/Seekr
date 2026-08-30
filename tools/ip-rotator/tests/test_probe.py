@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 
 from manager.config import load_config
 from manager.exitcheck import ProbeResult
@@ -223,3 +224,40 @@ def test_sweep_without_a_checkpoint_still_works(tmp_path):
     prober = Prober(cfg, State(), FakeDocker(), TEMPLATE, checker=checker,
                     sleep=clock.sleep, resolver=always_resolves, clock=clock)
     assert len(prober.sweep(T0, hosts=["a.example"])) == 1
+
+
+def test_sweep_probe_logs_its_context_and_detail(tmp_path, caplog):
+    """A probe must be attributable to the path that ran it.
+
+    "dead" from a sweep and "dead" from a lane verification mean different
+    things -- the first is a candidate being screened, the second is a live
+    lane failing under traffic -- and after the fact the log is the only place
+    that distinction survives.
+    """
+    cfg = cfg_for(tmp_path)
+    checker = checker_returning({
+        "uk-01": ProbeResult("uk-01", "dead", detail="trace returned 502"),
+    })
+    prober = make_prober(cfg, State(), FakeDocker(), checker)
+
+    caplog.set_level(logging.INFO, logger="rotator.state")
+    prober.probe("uk-01", T0)
+
+    fields = caplog.records[0].fields
+    assert fields["context"] == "sweep"
+    assert fields["detail"] == "trace returned 502"
+    assert fields["lane"] is None, "a sweep probe belongs to no lane"
+
+
+def test_unresolvable_probe_logs_with_its_context_too(tmp_path, caplog):
+    """The early bail records a probe, so it must carry the same context."""
+    cfg = cfg_for(tmp_path)
+    prober = make_prober(cfg, State(), FakeDocker(), checker_returning({}),
+                         resolver=lambda host: [])
+
+    caplog.set_level(logging.INFO, logger="rotator.state")
+    prober.probe("uk-01", T0)
+
+    fields = caplog.records[0].fields
+    assert fields["context"] == "sweep"
+    assert fields["detail"] == "hostname did not resolve"

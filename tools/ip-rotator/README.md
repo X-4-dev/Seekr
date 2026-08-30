@@ -48,6 +48,24 @@ python IP-Tester.py
 lanes share an egress address — since Discogs rate-limits per source IP, a
 duplicate is a silently lost lane, and the manager will move one of them.
 
+### Stopping
+
+`docker compose stop` is clean: the manager handles SIGTERM, finishes the phase
+it is in, persists state and exits **0**. Confirm that — a manager that exits
+**137** is being SIGKILLed, which until 2026-08-30 it always was. It runs as
+PID 1, and the kernel does not apply default signal dispositions to PID 1, so
+an unhandled SIGTERM is *discarded* rather than fatal; every stop waited out
+the full grace period and threw away the tick in progress. Nothing corrupted —
+`save()` is an atomic replace — but nothing was gained by waiting either.
+
+`stop_grace_period` is 90s because the phase in flight may be a probe (a
+container restart plus up to `probe_verify_seconds`). Measured after the fix: a
+stop landing mid-sweep exited in 17ms.
+
+Lane containers should each exit `0` too — that is what proves `wg-quick down`
+ran and the provider-side sessions closed rather than timing out, which matters
+because all 65 endpoints share one keypair and a 15-connection budget.
+
 ## How a lane gets replaced
 
 | Cadence | Cost | Catches |
@@ -178,6 +196,87 @@ The provider's concurrency accounting. The 15-connection budget and the
 3-minute `cooloff_seconds` are inferences from the shared-keypair behaviour, not
 measurements. Only a long soak with the full stack up can test them; watch for
 provider-side disconnects and raise the cool-off if they appear.
+
+## Reviewing a production run
+
+Two records exist, and a review wants both.
+
+**The log** carries one line per probe. Until 2026-08-30 it did not — it held
+lifecycle, swaps and warnings only, and the 2026-08-29 soak produced 13 lines
+in 8 hours, from which you could see that a lane was replaced but never what
+led up to it. Every probe now logs through the one funnel all four call sites
+share (`State.record_probe`), as a JSON object with structured fields:
+
+```bash
+# Reconstruct one lane's history, newest last
+docker logs ip_rotator-manager 2>/dev/null \
+  | jq -c 'select(.event=="probe" and .lane==9)
+           | {ts, host, status, detail, penalty_level, penalty_until}'
+
+# Which endpoints fail most, and how
+docker logs ip_rotator-manager 2>/dev/null \
+  | jq -r 'select(.event=="probe" and .status!="ok") | "\(.host)\t\(.detail)"' \
+  | sort | uniq -c | sort -rn | head
+```
+
+The `2>/dev/null` matters: `docker logs` merges the container's stderr into its
+own stderr, and only stdout is JSON. Dropping it keeps a Python traceback from
+killing the pipe at exactly the moment you most want to read the log.
+
+`context` distinguishes the three paths — `sweep` (a candidate being screened),
+`lane-verify` (a live lane failing under traffic) and `swap-verify` (the probe
+that decides a replacement) — and `lane` is set for the latter two. The line
+also carries the penalty it just applied, which is what actually took the
+endpoint out of the pool.
+
+**`rotator-state.json`** is the other half, and it is a *snapshot* —
+it holds current state, not history. `success_count` and `fail_count` are
+monotonic (`state.py:record_probe` only ever increments them), so **diffing two
+snapshots gives the exact per-endpoint failure rate over the interval between
+them**. Take them on a cron:
+
+```bash
+# Debian 13. $ROTATOR replaces the checkout's tools/ip-rotator path. Run it as
+# a user that can read state/rotator-state.json -- the manager writes that as
+# root through the bind mount.
+0 * * * * $ROTATOR/snapshot-state.sh
+```
+
+This repo is developed with `core.filemode=false`, so the execute bit does not
+survive a Windows-side commit. Either commit it explicitly with
+`git update-index --chmod=+x tools/ip-rotator/snapshot-state.sh`, or
+`chmod +x snapshot-state.sh` once on the server — otherwise the cron entry
+above fails with nothing but a permission error.
+
+Hourly is ample — state is persisted every tick (`fast_poll_seconds: 30`).
+Each snapshot is ~4 KB gzipped, so 30 days costs ~3 MB. `RETAIN_DAYS` (default
+30) prunes older ones; `SNAPSHOT_DIR` defaults to `state/snapshots/`, which is
+already gitignored. Reading the file needs no coordination with the manager:
+`save()` writes a `.tmp` and `os.replace()`s it, so a reader never sees a torn
+file.
+
+Note the swap log is capped at 200 entries (`SWAP_LOG_LIMIT`, `state.py:21`)
+and `/status` exposes only the last 20. At the soak's ~9 swaps/day that is ~22
+days, but a churn burst can roll it much faster — the 08-29 lane 8 sequence ran
+5 swaps in 10 minutes. The snapshots cover this, since each carries its own
+trailing 200.
+
+To hand a run off for review:
+
+```bash
+cd "$ROTATOR"
+docker logs ip_rotator-manager > /tmp/rotator-manager.log
+tar czf "rotator-review-$(date -u +%Y%m%d).tar.gz" \
+    state/snapshots manager/config.yaml -C /tmp rotator-manager.log
+```
+
+`config.yaml` is included because the cadences it sets are what the numbers
+have to be read against.
+
+Both changes need the stack restarted to take effect, and probe logging needs
+the manager image rebuilt — `docker compose up -d --build rotator-manager`. A
+run started before that carries neither, so the review window begins at the
+restart, not at whenever the stack came up.
 
 ## Tests
 

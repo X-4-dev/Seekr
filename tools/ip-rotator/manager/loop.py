@@ -11,6 +11,7 @@ a dead lane must always be replaceable.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from .exitcheck import check_exit
@@ -23,9 +24,15 @@ log = logging.getLogger("rotator.loop")
 
 class RotatorLoop:
     def __init__(self, cfg, state, haproxy, docker, prober, swapper, *,
-                 checker=check_exit, clock=time.time, sleep=time.sleep,
+                 checker=check_exit, clock=time.time, sleep=None,
                  host_egress_ip: str | None = None, session=None,
-                 resolver=resolve_ips):
+                 resolver=resolve_ips, stop: threading.Event | None = None):
+        # The poll sleep is where the loop spends nearly all of its time, so a
+        # stop request has to be able to interrupt it. Event.wait returns the
+        # moment the flag is set; time.sleep would resume after the handler
+        # (PEP 475) and hold the shutdown for up to fast_poll_seconds.
+        self._stop = stop if stop is not None else threading.Event()
+        self._sleep = sleep if sleep is not None else self._stop.wait
         self.cfg = cfg
         self.state = state
         self.haproxy = haproxy
@@ -35,7 +42,6 @@ class RotatorLoop:
         self.checker = checker
         self.resolver = resolver
         self._clock = clock
-        self._sleep = sleep
         self.host_egress_ip = host_egress_ip
         self.session = session
         self.sustain: dict[int, int] = {}
@@ -146,6 +152,13 @@ class RotatorLoop:
         seen: dict[str, int] = {}
         unverified: list[int] = []
         for lane in sorted(self.state.lanes):
+            # A whole pass costs 86s measured, so refusing to ENTER this phase
+            # is not enough on its own -- a stop landing inside it would still
+            # outlast the grace period and be SIGKILLed. Returning here also
+            # skips the deferred duplicate judgement below, which is what keeps
+            # a half-finished pass from acting on a partial view of the lanes.
+            if self._stop.is_set():
+                return
             rec = self.state.lanes[lane]
 
             if rec.state == "failed":
@@ -173,7 +186,8 @@ class RotatorLoop:
             # find_upgrade filters it out -- making opportunistic upgrades dead code.
             self.state.record_probe(rec.endpoint, result.status, result.latency_ms,
                                     result.exit_ip, result.discogs_remaining,
-                                    now, self.cfg)
+                                    now, self.cfg, detail=result.detail,
+                                    context="lane-verify", lane=lane)
 
             if result.status == "leak":
                 self._replace(lane, "leak", now)
@@ -305,8 +319,16 @@ class RotatorLoop:
 
     # ---- driver ------------------------------------------------------
 
+    def request_stop(self) -> None:
+        """Ask run_forever to finish the current phase and return.
+
+        Safe to call from a signal handler: it only sets the flag, which also
+        wakes the poll sleep.
+        """
+        self._stop.set()
+
     def run_forever(self) -> None:
-        while True:
+        while not self._stop.is_set():
             now = self._clock()
             try:
                 # Save after EACH phase. The first iteration runs a full sweep,
@@ -314,11 +336,26 @@ class RotatorLoop:
                 # meant a restart during that window discarded everything learned.
                 self.tick_fast(now)
                 self._save()
-                if now - self._last_verify >= self.cfg.verify_interval_seconds:
+                # Re-checked between phases rather than only at the top: a stop
+                # arriving mid-tick must not START another phase. tick_verify is
+                # 14 exit checks and tick_sweep restarts a container, so entering
+                # either one needlessly is what pushes a stop past its grace
+                # period and back into a SIGKILL.
+                if (not self._stop.is_set()
+                        and now - self._last_verify >= self.cfg.verify_interval_seconds):
                     self.tick_verify(now)
                     self._save()
-                self.tick_sweep(now)
-                self._save()
+                if not self._stop.is_set():
+                    self.tick_sweep(now)
+                    self._save()
             except Exception:
                 log.exception("tick failed; continuing")
+            if self._stop.is_set():
+                break
             self._sleep(self.cfg.fast_poll_seconds)
+
+        # Lanes are deliberately left running: they are separate containers and
+        # compose stops them itself. The manager's only shutdown duty is that
+        # the tick it was part-way through is on disk.
+        self._save()
+        log.info("stopped cleanly; state persisted")

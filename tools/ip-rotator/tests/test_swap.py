@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 
 from manager.config import load_config
 from manager.exitcheck import ProbeResult
@@ -384,3 +385,23 @@ def test_a_drained_lane_stops_claiming_an_exit_address(tmp_path):
     assert state.lanes[3].state == "failed"
     assert state.lanes[3].exit_ip is None
     assert state.live_exit_ips() == set(), "a drained lane reserves nothing"
+
+
+def test_swap_verification_logs_the_probe_against_its_lane(tmp_path, caplog):
+    """The probe that decides a swap is the one a post-mortem starts from."""
+    cfg = cfg_for(tmp_path)
+    state = make_state()
+    seed_lane_conf(cfg)
+    swapper = Swapper(cfg, state, FakeHaproxy(), FakeDocker(), TEMPLATE,
+                      checker=checker_for({"new.example": ProbeResult(
+                          "new.example", "dead", detail="trace fetch failed: ProxyError")}),
+                      sleep=lambda _s: None)
+
+    caplog.set_level(logging.INFO, logger="rotator.state")
+    swapper.swap_lane(3, "new.example", "down", T0)
+
+    probes = [r.fields for r in caplog.records if getattr(r, "fields", {}).get("event") == "probe"]
+    assert probes, "a swap verification must record its probe"
+    assert probes[0]["context"] == "swap-verify"
+    assert probes[0]["lane"] == 3
+    assert probes[0]["detail"] == "trace fetch failed: ProxyError"

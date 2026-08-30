@@ -11,7 +11,9 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 
 from .config import load_config
@@ -33,6 +35,58 @@ from .wgconf import (
 )
 
 log = logging.getLogger("rotator")
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line, carrying structured fields when present.
+
+    This replaces a format string that interpolated %(message)s straight into
+    a JSON string literal, which silently produced unparseable lines for any
+    message containing a quote or a backslash. Per-probe logging turns that
+    from theoretical into likely -- those lines carry failure detail text --
+    and their entire purpose is to be read back by machine later.
+
+    Records set `extra={"fields": {...}}` to add keys alongside ts/level/msg.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": self.formatTime(record),
+            "level": record.levelname,
+            "msg": record.getMessage(),
+        }
+        payload.update(getattr(record, "fields", None) or {})
+        if record.exc_info:
+            payload["exc"] = self.formatException(record.exc_info)
+        # Compact separators keep the base keys byte-identical to what the old
+        # format string emitted, so the existing log corpus and these lines read
+        # the same -- and at ~5,600 probe lines a day the padding is not free.
+        return json.dumps(payload, separators=(",", ":"))
+
+
+def install_shutdown_handlers(stop, handler=signal.signal) -> None:
+    """Make SIGTERM stop the manager instead of being ignored.
+
+    The manager is PID 1 in its container, and the kernel does not apply
+    DEFAULT signal dispositions to PID 1 -- a signal with no explicit handler
+    is discarded rather than terminating the process. So `docker compose stop`
+    sent SIGTERM, nothing happened, and the daemon SIGKILLed after the full
+    grace period: measured 2026-08-30, the manager exited 137 on every stop
+    while all 15 lane containers exited 0.
+
+    Nothing was corrupted by that -- save() is an atomic replace, so the worst
+    case was losing the newest tick -- but it made every stop wait out the
+    timeout and threw away work that had already been done.
+    """
+    def _handle(signum, _frame):
+        # Signal handlers run between bytecodes, so this does the minimum:
+        # set the flag and let run_forever finish its phase and persist.
+        log.info("received %s; finishing the current phase and shutting down",
+                 signal.Signals(signum).name)
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        handler(sig, _handle)
 
 
 def bootstrap(cfg, template: str, endpoints: list[str], state: State,
@@ -134,10 +188,9 @@ def main(argv=None) -> int:
     parser.add_argument("--config", default="/app/config.yaml")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.INFO, stream=sys.stdout,
-        format='{"ts":"%(asctime)s","level":"%(levelname)s","msg":"%(message)s"}',
-    )
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
 
     cfg = load_config(args.config)
     template = open(cfg.template_path, encoding="utf-8").read()
@@ -159,8 +212,12 @@ def main(argv=None) -> int:
     else:
         log.info("host egress IP is %s; lanes matching it will be treated as leaks",
                  host_egress_ip)
+    # One flag shared by the loop and the prober: the loop stops entering new
+    # phases, the prober stops taking new hosts out of the batch.
+    stop = threading.Event()
     prober = Prober(cfg, state, docker, template, host_egress_ip=host_egress_ip,
-                    checkpoint=lambda: state.save(cfg.state_path))
+                    checkpoint=lambda: state.save(cfg.state_path),
+                    should_stop=stop.is_set)
 
     if args.dry_run:
         print(json.dumps(dry_run(cfg, state, prober), indent=2))
@@ -171,8 +228,9 @@ def main(argv=None) -> int:
     serve_status(cfg, state)
     log.info("rotator-manager starting: %d lanes, status on :%d",
              cfg.lane_count, cfg.status_port)
+    install_shutdown_handlers(stop)
     RotatorLoop(cfg, state, haproxy, docker, prober, swapper,
-                host_egress_ip=host_egress_ip).run_forever()
+                host_egress_ip=host_egress_ip, stop=stop).run_forever()
     return 0
 
 

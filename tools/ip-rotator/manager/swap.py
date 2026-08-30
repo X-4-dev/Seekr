@@ -90,7 +90,8 @@ class Swapper:
         result = self._verify_until_deadline(lane, host)
 
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,
-                                result.discogs_remaining, now, self.cfg)
+                                result.discogs_remaining, now, self.cfg,
+                                detail=result.detail, context="swap-verify", lane=lane)
         if result.status != "ok":
             log.warning("lane %s verification failed on %s: %s (%s)",
                         lane, host, result.status, result.detail)
