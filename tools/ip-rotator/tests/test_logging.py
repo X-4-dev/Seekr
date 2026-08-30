@@ -67,9 +67,21 @@ def test_formatter_tolerates_a_record_with_no_fields():
 # ---- what a probe records -------------------------------------------------
 
 
+def probe_records(caplog):
+    """Only the probe lines.
+
+    caplog's handler sits on the root logger, so under an ambient INFO level
+    (`--log-level=INFO`, or any earlier test that lowered it) it also collects
+    records from other loggers. Selecting by `event` keeps these assertions
+    about probe logging rather than about whatever else happened to log.
+    """
+    return [r for r in caplog.records if getattr(r, "fields", {}).get("event") == "probe"]
+
+
 def fields_from(caplog):
-    assert len(caplog.records) == 1, "exactly one line per probe"
-    return caplog.records[0].fields
+    records = probe_records(caplog)
+    assert len(records) == 1, "exactly one line per probe"
+    return records[0].fields
 
 
 def test_successful_probe_logs_the_measurement(caplog):
@@ -117,9 +129,13 @@ def test_failed_probe_does_not_log_a_stale_exit_ip(caplog):
     would make a dead endpoint log a perfectly healthy-looking exit.
     """
     state = State()
-    state.record_probe("a.example", "ok", 40.0, "203.0.113.1", 25, T0, CFG)
-
     caplog.set_level(logging.INFO, logger="rotator.state")
+    state.record_probe("a.example", "ok", 40.0, "203.0.113.1", 25, T0, CFG)
+    # The successful probe is setup, not the subject. Clearing is what makes
+    # this deterministic: relying on it being below the capture level passes
+    # alone and fails under an ambient INFO level.
+    caplog.clear()
+
     state.record_probe("a.example", "dead", None, None, None, T0 + 1, CFG)
 
     assert state.endpoints["a.example"].exit_ip == "203.0.113.1"  # still remembered

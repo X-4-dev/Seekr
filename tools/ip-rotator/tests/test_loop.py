@@ -858,8 +858,20 @@ def test_verify_logs_the_probe_against_its_lane(caplog):
     caplog.set_level(logging.INFO, logger="rotator.state")
     loop.tick_verify(T0)
 
-    fields = caplog.records[0].fields
+    fields = probe_fields(caplog)
     assert fields["context"] == "lane-verify"
     assert fields["lane"] == 9
     assert fields["status"] == "blocked"
     assert fields["detail"].endswith("returned 429")
+
+
+def probe_fields(caplog):
+    """The one probe line, ignoring anything else the root handler collected.
+
+    caplog captures from the root logger, so an ambient INFO level pulls in
+    records from other loggers and records[0] stops being the probe.
+    """
+    probes = [r for r in caplog.records
+              if getattr(r, "fields", {}).get("event") == "probe"]
+    assert len(probes) == 1, f"expected one probe line, got {len(probes)}"
+    return probes[0].fields

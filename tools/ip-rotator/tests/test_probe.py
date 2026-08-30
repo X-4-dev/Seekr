@@ -243,7 +243,7 @@ def test_sweep_probe_logs_its_context_and_detail(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger="rotator.state")
     prober.probe("uk-01", T0)
 
-    fields = caplog.records[0].fields
+    fields = probe_fields(caplog)
     assert fields["context"] == "sweep"
     assert fields["detail"] == "trace returned 502"
     assert fields["lane"] is None, "a sweep probe belongs to no lane"
@@ -258,6 +258,18 @@ def test_unresolvable_probe_logs_with_its_context_too(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger="rotator.state")
     prober.probe("uk-01", T0)
 
-    fields = caplog.records[0].fields
+    fields = probe_fields(caplog)
     assert fields["context"] == "sweep"
     assert fields["detail"] == "hostname did not resolve"
+
+
+def probe_fields(caplog):
+    """The one probe line, ignoring anything else the root handler collected.
+
+    caplog captures from the root logger, so an ambient INFO level pulls in
+    records from other loggers and records[0] stops being the probe.
+    """
+    probes = [r for r in caplog.records
+              if getattr(r, "fields", {}).get("event") == "probe"]
+    assert len(probes) == 1, f"expected one probe line, got {len(probes)}"
+    return probes[0].fields
