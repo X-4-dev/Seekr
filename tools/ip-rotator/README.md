@@ -59,8 +59,18 @@ the full grace period and threw away the tick in progress. Nothing corrupted —
 `save()` is an atomic replace — but nothing was gained by waiting either.
 
 `stop_grace_period` is 90s because the phase in flight may be a probe (a
-container restart plus up to `probe_verify_seconds`). Measured after the fix: a
-stop landing mid-sweep exited in 17ms.
+container restart plus up to `probe_verify_seconds`). Both cases have now been
+measured, and the spread is the whole reason for the 90s:
+
+| where the SIGTERM landed | time to exit |
+| --- | --- |
+| between hosts / in the poll sleep | **17 ms** |
+| inside a sweep probe (`kr`, 2026-08-30 06:54:58) | **56.7 s** |
+
+The 56.7s case is the one that matters: the manager finished the probe it was
+in, recorded the result, then exited 0. **The documented `-t 30` would have
+SIGKILLed it**, so use `-t 90` — or rely on `stop_grace_period`, which compose
+applies on its own.
 
 Lane containers should each exit `0` too — that is what proves `wg-quick down`
 ran and the provider-side sessions closed rather than timing out, which matters
