@@ -12,6 +12,7 @@ import dataclasses
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 
@@ -165,8 +166,25 @@ class State:
                 backoff = max(backoff, cfg.blocked_penalty_floor_seconds)
             rec.penalty_until = now + backoff
 
-        self._log_probe(host, rec, status, latency_ms, exit_ip,
-                        discogs_remaining, detail, context, lane)
+        # Never let logging take down its caller. record_probe is called from
+        # inside swap.py's transaction, between restarting a lane's container
+        # and committing the lane -- an exception raised there would abandon
+        # the swap and leave the lane drained. This mirrors _save's rule: a
+        # lost write costs nothing because the next one carries it, while the
+        # operation it interrupted is gone for good.
+        #
+        # The shipped StreamHandler swallows stream and formatter failures on
+        # its own (verified: ENOSPC and a closed stream both survive). This
+        # guard covers what it does not -- a handler whose emit() raises, which
+        # propagates all the way out.
+        try:
+            self._log_probe(host, rec, status, latency_ms, exit_ip,
+                            discogs_remaining, detail, context, lane)
+        except Exception as exc:  # noqa: BLE001 - deliberately total
+            # Reported the way logging reports its own handler failures: direct
+            # to stderr, never back through logging, which could recurse.
+            print(f"rotator: probe logging failed for {host}: {exc!r}",
+                  file=sys.stderr)
 
     def _log_probe(self, host: str, rec: EndpointRecord, status: str,
                    latency_ms: float | None, exit_ip: str | None,

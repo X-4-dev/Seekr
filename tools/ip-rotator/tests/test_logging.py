@@ -200,3 +200,59 @@ def test_formatter_matches_the_existing_corpus_byte_for_byte():
     ts = json.loads(line)["ts"]
     assert line == (
         f'{{"ts":"{ts}","level":"INFO","msg":"reconciled 0 lane(s) from disk"}}')
+
+
+# ---- logging must never take down its caller -----------------------------
+
+
+class ExplodingHandler(logging.Handler):
+    """A handler whose emit() raises outside logging's own guard.
+
+    StreamHandler catches stream and formatter failures itself (ENOSPC and a
+    closed stream were both verified to survive). A handler that raises from
+    emit() is the case logging does NOT absorb, and it propagates all the way
+    out of the caller.
+    """
+
+    def emit(self, record):
+        raise RuntimeError("handler exploded")
+
+
+def test_a_failing_handler_cannot_break_a_probe(capsys):
+    """record_probe runs inside swap.py's transaction.
+
+    An exception raised between restarting a lane's container and committing
+    the lane would abandon the swap and leave the lane drained. A lost log
+    line costs nothing by comparison.
+    """
+    probe_log = logging.getLogger("rotator.state")
+    handler = ExplodingHandler()
+    probe_log.addHandler(handler)
+    # Without this the INFO record is filtered before it ever reaches a
+    # handler, the handler never raises, and the test passes for the wrong
+    # reason -- which is exactly what it did on the first run.
+    previous = probe_log.level
+    probe_log.setLevel(logging.INFO)
+    try:
+        state = State()
+        state.record_probe("a.example", "dead", None, None, None, T0, CFG,
+                           context="swap-verify", lane=9)
+    finally:
+        probe_log.removeHandler(handler)
+        probe_log.setLevel(previous)
+
+    assert state.endpoints["a.example"].fail_count == 1, "the state must still be recorded"
+    assert state.endpoints["a.example"].penalty_level == 1, "and the penalty applied"
+    assert "probe logging failed" in capsys.readouterr().err, "but it must not be silent"
+
+
+def test_an_unserialisable_field_degrades_instead_of_losing_the_line():
+    """A TypeError in the formatter is swallowed by the handler.
+
+    Without default=str the whole line vanishes, and nothing in the log says
+    why -- for records whose entire purpose is to be read back later.
+    """
+    record = make_record("probe ok", fields={"event": "probe", "when": object()})
+    out = json.loads(JsonFormatter().format(record))
+    assert out["event"] == "probe"
+    assert "object object at" in out["when"], "the value degrades to its repr"

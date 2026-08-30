@@ -60,8 +60,14 @@ class JsonFormatter(logging.Formatter):
             payload["exc"] = self.formatException(record.exc_info)
         # Compact separators keep the base keys byte-identical to what the old
         # format string emitted, so the existing log corpus and these lines read
-        # the same -- and at ~5,600 probe lines a day the padding is not free.
-        return json.dumps(payload, separators=(",", ":"))
+        # the same -- and at ~5,100 probe lines a day the padding is not free.
+        #
+        # default=str so one unserialisable value degrades to its repr instead
+        # of losing the whole line. A TypeError here is raised inside the
+        # handler, where logging swallows it and reports to stderr, so the line
+        # would vanish from the log with nothing in the log to say why -- and
+        # these lines exist precisely to be read back later.
+        return json.dumps(payload, separators=(",", ":"), default=str)
 
 
 def install_shutdown_handlers(stop, handler=signal.signal) -> None:
