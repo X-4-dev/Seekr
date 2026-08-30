@@ -326,10 +326,18 @@ tar czf "rotator-review-$(date -u +%Y%m%d).tar.gz" \
 `config.yaml` is included because the cadences it sets are what the numbers
 have to be read against.
 
-Both changes need the stack restarted to take effect, and probe logging needs
-the manager image rebuilt — `docker compose up -d --build rotator-manager`. A
-run started before that carries neither, so the review window begins at the
-restart, not at whenever the stack came up.
+Both changes need the stack restarted to take effect, and probe logging needs a
+manager image that contains it. **The manager is pulled, not built here** — it
+ships as `registry.example/ip-rotator-manager:latest`, so a code change reaches a
+running stack only after `./build_manager.sh` has pushed it:
+
+```bash
+./build_manager.sh                                    # build + push
+docker compose up -d --no-deps --pull always rotator-manager
+```
+
+A run started before that carries neither change, so the review window begins
+at the restart, not at whenever the stack came up.
 
 ## Tests
 

@@ -143,3 +143,34 @@ def test_manager_pins_its_log_retention(services):
     options = logging_cfg.get("options") or {}
     assert options.get("max-size") and options.get("max-file"), \
         f"both max-size and max-file are needed to bound retention: {options}"
+
+
+MANAGER_IMAGE = "registry.example/ip-rotator-manager:latest"
+
+
+@pytest.mark.parametrize("name", ["rotator-manager", "rotator-init"])
+def test_the_manager_is_pulled_not_built(services, name):
+    """The deployment host does not build images.
+
+    A `build:` key here silently changes where the code comes from: compose
+    would build from the local checkout instead of pulling the artefact the
+    build server produced, so the host could run something that was never
+    pushed. Nothing about the running stack would look wrong.
+    """
+    svc = services[name]
+    assert svc.get("image") == MANAGER_IMAGE, f"{name} must run the published image"
+    assert "build" not in svc, (
+        f"{name} must not carry a build: key -- the deployment host pulls. "
+        "Rebuild and push with ./build_manager.sh instead."
+    )
+
+
+def test_init_and_manager_share_one_image(services):
+    """rotator-init is the same code run with --bootstrap.
+
+    If they were ever pinned to different images, bootstrap could write lane
+    confs with one version's template logic while the manager read them with
+    another's.
+    """
+    assert services["rotator-init"]["image"] == services["rotator-manager"]["image"]
+    assert services["rotator-init"]["command"] == ["--bootstrap"]

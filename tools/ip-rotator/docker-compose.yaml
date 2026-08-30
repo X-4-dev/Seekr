@@ -417,8 +417,14 @@ services:
   # Docker creates a DIRECTORY there and the lane fails confusingly. This
   # guarantees 14 lane confs plus wg-probe.conf exist before any lane starts.
   rotator-init:
-    build: ./manager
-    image: ip-rotator/manager:latest
+    # Pulled, not built. The deployment host does not build images -- the
+    # manager comes from the registry.example build server, the same way seekr and
+    # soularr do. Rebuild and push with ./build_manager.sh after changing
+    # anything under manager/; `docker compose build` no longer does it.
+    #
+    # Deliberately the SAME image as rotator-manager: this is the same code
+    # run with --bootstrap, so the two can never drift apart.
+    image: registry.example/ip-rotator-manager:latest
     container_name: ip_rotator-init
     command: ["--bootstrap"]
     restart: "no"
@@ -447,8 +453,8 @@ services:
         condition: service_completed_successfully
 
   rotator-manager:
-    build: ./manager
-    image: ip-rotator/manager:latest
+    # Pulled from the build server -- see the note on rotator-init.
+    image: registry.example/ip-rotator-manager:latest
     container_name: ip_rotator-manager
     restart: unless-stopped
     # The manager handles SIGTERM and finishes its current phase before exiting.
