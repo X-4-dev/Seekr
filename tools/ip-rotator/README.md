@@ -49,6 +49,350 @@ host**. `wg0.conf` is the single hand-maintained source of key material: the
 manager copies every line of it verbatim except `Endpoint`, so rotating keys is
 still a one-file edit.
 
+## Deploying
+
+**Status: this stack has never been started on the Debian production host.**
+Everything below is assembled from the code, the compose file and the two live
+runs on the Windows dev box (2026-08-29 drive, 2026-08-29/30 nine-hour soak).
+Where a step has been measured it says so; where it has only been reasoned from
+the source it says that too. The first production run is still a first run.
+
+### What the host must provide
+
+| Requirement | Why | Check |
+| --- | --- | --- |
+| Docker Engine + Compose v2 | the whole stack is one compose project | `docker compose version` |
+| A kernel that can bring up WireGuard | each lane runs `wg-quick` *inside* its container with `NET_ADMIN` + `SYS_MODULE`; there is no userspace fallback | `sudo modprobe wireguard && echo ok` |
+| Outbound UDP 51820 to `*.vpn-provider.example` | tunnel transport for all 15 connections | a lane that never handshakes looks exactly like a dead endpoint |
+| The bind address present on an interface | `haproxy` binds `:3128` and the manager `:9101` to `${ROTATOR_BIND_IP:-100.64.10.26}` — the production tailnet address, **not** `0.0.0.0` | `ip -4 addr show \| grep 100.64.10.26`; if it is absent both containers fail to start |
+| Registry access to `registry.example` | **nothing is built on the deployment host** — both images are pulled | `docker pull registry.example/ip-rotator-manager:latest` |
+| ~150 MB of disk for telemetry | 100 MB of pinned manager log + ~3 MB of snapshots at 30 days | see the retention table under *Reviewing a production run* |
+
+Two things worth being explicit about before this goes on a production box:
+
+- **The bind address is the entire access control.** Neither `:3128` nor
+  `:9101` authenticates: `:3128` is an open forward proxy and `:9101` exposes
+  lane state. They are safe only because they are bound to a tailnet address.
+  Never move either to `0.0.0.0`.
+- **The manager mounts `/var/run/docker.sock`**, which is root-equivalent on the
+  host. It needs it to restart lane containers; there is no lesser privilege
+  that does the job.
+
+On production no `ROTATOR_BIND_IP` is needed — the compose default *is* the
+production address. Every other host must set it (there is no `.env`), and the
+dev box uses `ROTATOR_BIND_IP=127.0.0.1`.
+
+### The two images
+
+| Image | Where it comes from |
+| --- | --- |
+| `registry.example/ip-rotator-manager:latest` | built and pushed by `./build_manager.sh` from `./manager`. `rotator-init` runs the **same** image with `--bootstrap`, so the two can never drift. |
+| `registry.example/proxy-vpn:latest` | WireGuard + tinyproxy; used by all 14 lanes, `host-exit` and `vpn-probe`. **It is not built from this repo.** It predates this work and changing it is an explicit non-goal of the design. |
+
+The `proxy-vpn` note is a real gap, not an omission from this guide: the header
+comment in `docker-compose.yaml` still says the image is built "from the
+Dockerfile in this directory", and there is no such Dockerfile here. Treat the
+image as an external dependency — whatever produced it lives outside this tree,
+and a deployment host that cannot pull it has no way to rebuild it from source.
+
+**Verify the manager image against the checkout before deploying.** It is built
+elsewhere, so its freshness cannot be inferred from a local build — and this is
+not hypothetical: on 2026-08-30 the published image was at `b3adf33` and missing
+`68e3b05`, the guard that stops a logging failure aborting a swap.
+
+```bash
+docker pull registry.example/ip-rotator-manager:latest
+docker run --rm --entrypoint sh registry.example/ip-rotator-manager:latest -c \
+  'cd /app/manager && for f in *.py config.yaml; do
+     printf "%s %s\n" "$(tr -d "\r" < $f | md5sum | cut -d" " -f1)" "$f"; done | sort -k2'
+(cd manager && for f in *.py config.yaml; do
+   printf "%s %s\n" "$(tr -d '\r' < $f | md5sum | cut -d' ' -f1)" "$f"; done | sort -k2)
+```
+
+The two listings must match. **Strip CR before hashing** — a checkout made with
+`core.autocrlf=true` holds CRLF while the image holds LF, and a plain `md5sum`
+then reports *all 14 files* as different. A real mismatch names one or two
+files; CRLF names every one of them. If they differ, run `./build_manager.sh`
+(from a machine with registry push rights) before going any further.
+
+### Files that must exist before the first start
+
+`vpn-confs/`, `wireguard/` and `state/` are all gitignored, so **a fresh
+checkout has none of them** and `rotator-init` fails immediately.
+
+| Path | Provided by | If it is missing |
+| --- | --- | --- |
+| `vpn-confs/wg0.conf` | you, by hand — the single source of key material | `rotator-init` cannot render any lane conf |
+| `vpn-confs/endpoints.txt` | you, by hand — one hostname per line; blank lines and `#` comments are skipped | bootstrap raises: it needs at least `lane_count` endpoints |
+| `state/` | create it; the manager writes `rotator-state.json` into it | Docker creates it root-owned, which is fine for the manager and a problem for the snapshot cron |
+| `wireguard/` | **`rotator-init` generates it** — never hand-write `wgN.conf` | compose binds each `wgN.conf` as a *file*: if it is absent Docker creates a **directory** there and the lane fails confusingly |
+
+**Seed `state/rotator-state.json` before the first start.** A cold start is not
+merely slower, it is briefly unable to replace a failed lane:
+
+| | endpoints known | `pick_candidate` returns |
+| --- | --- | --- |
+| cold (no state file) | 0 | **`None`** |
+| seeded with the census state | 65 | `uk-02` (10/10, 55 ms, score 0.828) |
+
+`score()` is `0.0` for any endpoint with no successful probe and `_eligible`
+only yields candidates above zero, so until the sweep has probed a benched
+endpoint *successfully* a lane that dies logs `no candidate qualifies` and stays
+down. At ~117 s per probe with 22 of the 65 endpoints dead, that window is
+minutes.
+
+Copying the dev box's accumulated `rotator-state.json` across closes it and
+carries 9 hours of census with it. That copy is safe:
+
+- `reconcile_lanes` treats the host's own `wgN.conf` as authoritative, so the
+  dev box's lane assignments do not survive the copy.
+- Endpoint reliability is a property of the endpoint, not of the client.
+- `penalty_until` / `cooloff_until` are absolute epochs from the old run and are
+  therefore already expired.
+- The 22 never-worked endpoints stay excluded for free by the same score-0 gate
+  — you inherit "do not bother with these" at no cost.
+
+**Never delete this file.** It is a cumulative accumulator spanning every run,
+which is also why any figure taken from it must be computed as *live minus
+baseline* — the soak's lifetime rate read 88% while its own window ran at 92.2%.
+
+### First deploy, step by step
+
+```bash
+ROTATOR=/opt/seekr/tools/ip-rotator      # wherever the checkout lives
+cd "$ROTATOR"
+
+# 1. Secrets and seed state in place (none of these come from git)
+ls vpn-confs/wg0.conf vpn-confs/endpoints.txt state/rotator-state.json
+
+# 2. Both images pullable, manager verified against the tree (above)
+docker pull registry.example/ip-rotator-manager:latest
+docker pull registry.example/proxy-vpn:latest
+
+# 3. Compose parses on this host
+docker compose config >/dev/null
+
+# 4. Generate the lane confs, alone. Exits 0; creates 14 + wg-probe.conf.
+docker compose run --rm rotator-init
+ls wireguard/                     # wg1..wg14.conf, wg-probe.conf
+
+# 5. Dry run: probes the pool and prints the plan. No lane is touched.
+docker compose run --rm rotator-manager --dry-run
+
+# 6. Up
+docker compose up -d
+date -u '+started %Y-%m-%d %H:%M:%S UTC'    # write it down; rates need it
+```
+
+What to expect, from the dev-box drive:
+
+| when | what |
+| --- | --- |
+| 0–2 min | 18 containers running, tunnels handshake, `reconciled N lane(s)` |
+| ≤120 s | **no swaps** — `startup_grace_seconds` suppresses boot noise. A swap inside the first two minutes is a regression, not luck. |
+| ~3 min | first verify tick; `distinct_exit_ips` becomes meaningful |
+| every ~2 min | one sweep probe |
+| hourly | a full sweep pass completes (~50–60 min of probing) |
+
+Two things about step 5 that are easy to misread. `docker compose run` starts
+the service's **dependencies**, so on a cold host the dry run brings HAProxy,
+the 14 lanes and the probe up — that is what it needs, not a way to test
+without touching the stack. And "changes nothing" means *no lane changes*: the
+dry run sweeps, so it does re-point `wg-probe.conf` and restart the probe
+container. `wireguard/wg1..wg14.conf` mtimes must be unchanged afterwards, and
+`git status` must be clean.
+
+18 running containers is `14 lanes + host-exit + vpn-probe + haproxy + manager`.
+`rotator-init` is a one-shot and has already exited, so it shows up under
+`docker ps -a` as `Exited (0)`, never under a plain `docker ps`.
+
+### Verifying the deploy
+
+```bash
+docker ps --filter name=ip_rotator --format '{{.Names}} {{.Status}}'
+docker logs ip_rotator-manager 2>&1 | grep -cE "tick failed|Traceback"   # expect 0
+curl -s http://100.64.10.26:9101/status | jq '{lane_count, distinct_exit_ips, endpoints_known}'
+python3 IP-Tester.py            # needs `requests`; run it ON the rotator host
+```
+
+`distinct_exit_ips` should equal `lane_count` (14/14). It counts **lanes only** —
+`host-exit` is the 15th exit and never appears in it.
+
+**`IP-Tester.py` will flag roughly 1 request in 15 as `⚠️ LEAK`, and that is
+correct behaviour.** It compares each request's exit against the IP of whatever
+machine it runs on, and `host-exit` egresses as the rotator host by design — operator-confirmed: it is one
+more exit address, and the most reliable one. A *real* leak is a lane egressing
+as the host, which is what the manager's own leak check catches; the tester
+cannot tell the two apart. Do not "fix" `host-exit`.
+
+Finally, install the snapshot cron — without it roughly half the review runbook
+under *Reviewing a production run* is impossible. That section carries the cron
+line, the `RETAIN_DAYS` knob and the execute-bit trap.
+
+### Wiring Seekr to it
+
+In Seekr's `.env` (see `env.example` for the full text of each):
+
+| Key | Value |
+| --- | --- |
+| `PROXY_URL` | `http://100.64.10.26:3128` |
+| `RATE_LIMIT_PROFILE` | `proxy` — one lane per upstream IP, each throttled at that source's per-IP floor |
+| `PROXY_IP_COUNT` | **must EQUAL the real number of distinct exit IPs** |
+
+`PROXY_IP_COUNT` is the one that needs care. Production ran a pool measured at
+**13**; this stack offers **15** (14 lanes + `host-exit`). Setting it above the
+real count over-subscribes — two lanes share one IP at twice its rate, which is
+the ban risk the whole design exists to avoid — while setting it below merely
+idles IPs. So 13 is the safe direction: deploy at 13, then raise it to 15 only
+once `/status` has shown `distinct_exit_ips: 14` on a settled stack. Seekr
+applies it at restart.
+
+The three rotating-residential endpoints (`auau`, `au-stream`, `hng`) return a
+different address per request, so they neither collide with a lane nor bind to a
+per-IP limit; they do not change this arithmetic.
+
+### Updating a live deployment
+
+| Change | What it takes |
+| --- | --- |
+| manager code | `./build_manager.sh`, then `docker compose up -d --no-deps --pull always rotator-manager`. Does not disturb a single tunnel: state persists, `reconcile_lanes` re-adopts the on-disk confs, and the sweep restarts its pass from the top of `endpoints.txt`. |
+| a cadence or policy knob | **`manager/config.yaml` is baked INTO the image** (`COPY config.yaml /app/config.yaml`) and is *not* bind-mounted — editing it on the host does nothing. Either rebuild and push, or override with a `ROTATOR_*` environment variable on the service, which needs no rebuild. |
+| `endpoints.txt` | bind-mounted read-only and re-read **when each sweep pass starts** (`loop.py:_load_sweep_hosts`), so an added endpoint enters the pool at the next pass — up to an hour — with no restart. Removing one stops it being probed, but a lane already on it keeps running it until it fails or is upgraded away. |
+| `wg0.conf` (key rotation) | see below |
+| `lane_count` | three files must move together — `haproxy.cfg` hard-codes 14 `server` lines and `docker-compose.yaml` 14 services. Changing only `ROTATOR_LANE_COUNT` leaves HAProxy sending production traffic to lanes the manager no longer manages. |
+
+Stopping the stack cleanly — and why `-t 90` rather than `-t 30` — is under
+*Operating → Stopping*. A clean stop is what releases the provider-side
+sessions, so it matters whenever production wants the IPs back.
+
+**After a host reboot** every service carries `restart: unless-stopped`, so the
+stack comes back on its own with the Docker daemon; `rotator-init` re-runs and
+creates nothing, since all 15 confs already exist. Nothing is lost: the confs
+are the lane assignments and `reconcile_lanes` re-adopts them. An *unclean*
+reboot is different only on the provider's side — no `wg-quick down` ran, so
+those sessions time out rather than closing, and lanes may take a few minutes to
+settle while the old sessions expire.
+
+The compose project takes its name from this directory, so the network is
+`ip-rotator_default` — that is the network to attach to when you want to reach
+`rotator-manager:9101` or a lane's `vpnN:8888` from a throwaway container.
+
+## How the WireGuard configs are generated
+
+`vpn-confs/wg0.conf` is a complete, working WireGuard config that happens to
+name one endpoint. It is the only file you maintain by hand:
+
+```ini
+[Interface]
+PrivateKey = <one key, shared by every endpoint>
+Address    = 172.16.114.33/32
+DNS        = 10.8.8.8
+
+[Peer]
+PublicKey  = <the provider's key>
+AllowedIPs = 0.0.0.0/0
+Endpoint   = grc.vpn-provider.example:51820
+```
+
+`wgconf.render_conf` copies **every line of it verbatim except `Endpoint`**, and
+prepends one provenance comment. Key material, `Address`, `DNS`, `AllowedIPs`,
+ordering and whitespace all survive unchanged, which is what keeps a key
+rotation a one-file edit:
+
+```ini
+# managed by rotator-manager - endpoint chosen 2026-08-29T14:38:26Z, score 0.00
+[Interface]
+...
+Endpoint = de-dus1.vpn-provider.example:51820
+```
+
+The port is always **51820** (`render_conf`'s default; no caller overrides it),
+so `endpoints.txt` holds bare hostnames. A template with no `Endpoint =` line is
+refused rather than silently rendered. Writes are `write .tmp` → `fsync` →
+`os.replace`, so a lane container never reads a half-written conf.
+
+Three things generate or rewrite a conf, and only these three:
+
+| Who | When | Which file |
+| --- | --- | --- |
+| `rotator-init` (`--bootstrap`) | once, before the lanes start | any `wgN.conf` that does not exist, plus `wg-probe.conf` |
+| `Swapper` | a lane is being replaced | that lane's `wgN.conf` |
+| `Prober` | each sweep probe | `wg-probe.conf` only |
+
+**Bootstrap only creates what is missing.** For each lane 1..`lane_count` it
+skips an existing conf (recording the endpoint that conf already names), then
+prefers the endpoint `rotator-state.json` remembers for that lane, and only
+falls back to round-robin over `endpoints.txt` if there is nothing to remember.
+`wg-probe.conf` is seeded onto an endpoint **no lane holds** — the shared-keypair
+invariant applies at cold start too, and a probe sharing a server with a live
+lane would look exactly like a flaky endpoint.
+
+**The conf on disk, not the state file, is the truth.** On every start
+`reconcile_lanes` reads each `wgN.conf` and adopts its `Endpoint` as what that
+lane is running, clearing `exit_ip` until the next verify proves it. That is why
+copying a state file between hosts is safe, and why hand-editing a `wgN.conf`
+while the stack is up is not: the manager will adopt your edit on its next
+restart without the lane's container having been restarted to match it.
+
+### Rotating keys
+
+Reasoned from the source, not yet performed on a live stack:
+
+1. Stop the stack (`docker compose stop -t 90`) so the old sessions close.
+2. Edit `vpn-confs/wg0.conf` — new `PrivateKey`, `PublicKey`, `Address` as the
+   provider issues them. Leave `Endpoint` alone; it is a placeholder.
+3. `rm wireguard/wg*.conf` — **this is the step that is easy to miss.** Bootstrap
+   skips confs that already exist, so without the delete every lane keeps
+   running the old key until something happens to swap it, and a swap is the
+   only other thing that re-renders from the template.
+4. `docker compose run --rm rotator-init` — the lanes come back on the endpoints
+   `rotator-state.json` remembers, so the pool shape is preserved across the
+   rotation.
+5. `docker compose up -d`, then confirm `distinct_exit_ips` returns to 14.
+
+### Changing the endpoint list
+
+`endpoints.txt` is one hostname per line; blank lines and `#` comments are
+skipped. It is re-read at the start of each sweep pass, so additions need no
+restart — they simply wait for the next pass. Two cautions:
+
+- Bootstrap needs at least `lane_count` endpoints **plus one** for the probe, or
+  it raises rather than starting with the invariant broken.
+- A materially different list invalidates the census. Re-run the
+  `docker-compose.census.yaml` overlay and `census.py` before trusting the pool
+  size again — the current verdict (`comfortable`: 42 usable endpoints, 40
+  distinct exit IPs, 26 spare above `lane_count`) is specific to the list in
+  place on 2026-08-29.
+
+## Configuration
+
+Precedence is **shipped defaults < `manager/config.yaml` < environment**. Every
+field of `Config` is settable as `ROTATOR_` + the field name upper-cased
+(`lane_count` → `ROTATOR_LANE_COUNT`), and an unknown key in the YAML is an
+error rather than a silent no-op. Since the YAML is baked into the image, the
+environment is the only way to change a knob without a rebuild — which is
+exactly what `docker-compose.census.yaml` does with
+`ROTATOR_SWEEP_INTERVAL_SECONDS=0`.
+
+The knobs most likely to matter on a new host:
+
+| Key | Default | Why you would touch it |
+| --- | --- | --- |
+| `lane_count` | 14 | must match `haproxy.cfg` and the compose services — see the table above |
+| `startup_grace_seconds` | 120 | both reactive cadences hold fire this long after start. Must outlast a handshake (87 s measured worst case) and stay well under `verify_interval_seconds`. |
+| `sweep_interval_seconds` | 3600 | 0 means "sweep continuously" — the census overlay, not a production setting |
+| `sweep_batch` | 1 | **leave it at 1.** A dead endpoint costs the full `probe_verify_seconds`, so a larger batch blocks `tick_fast` for minutes — the exact problem the incremental sweep exists to prevent. |
+| `cooloff_seconds` | 180 | a provider invariant, not a tuning knob; see *Two invariants that must not be removed* |
+| `max_upgrades_per_hour` | 2 | caps opportunistic churn; failure-driven swaps ignore it by design |
+
+Paths (`state_path`, `wg_dir`, `template_path`, `endpoints_path`,
+`haproxy_socket`) are container-side and match the compose mounts. Changing one
+without changing the corresponding mount will start a manager that quietly
+manages nothing.
+
+`ROTATOR_BIND_IP` is **not** one of these — it is read by compose, not by the
+manager, and sets the host address both published ports bind to.
+
 ## Operating
 
 ```bash
@@ -61,6 +405,21 @@ docker compose run --rm rotator-manager --dry-run
 # Independent check that does not trust the manager's bookkeeping
 python IP-Tester.py
 ```
+
+The status server serves exactly two paths — `/status` (also at `/`) and
+`/healthz`, which is a bare `{"ok": true}`. Everything else is a 404. It is
+read-only, unauthenticated, and bound to the tailnet address only.
+
+| `/status` field | Means |
+| --- | --- |
+| `lane_count` | lanes the manager is actually managing — **not** the configured `lane_count` if reconciliation adopted fewer |
+| `distinct_exit_ips` | distinct `exit_ip` across those lanes, ignoring nulls. `host-exit` is not a lane and never counts. |
+| `lanes[].state` | `ready` \| `drain` \| `failed`. A lane left `drain` is one a swap could not complete — it is out of the backend deliberately. |
+| `lanes[].exit_ip` | `null` until the first verify proves it; it is cleared on adoption, not assumed |
+| `lanes[].score` | that lane's *endpoint*'s score, `0.0` for an endpoint with no successful probe |
+| `recent_swaps` | the last **20** only; the state file keeps 200 (see the retention table below) |
+| `upgrades_last_hour` | against `max_upgrades_per_hour`; failure-driven swaps are not counted here |
+| `endpoints_known` | endpoints with any recorded probe. `0` on a cold start means no lane can yet be replaced. |
 
 `distinct_exit_ips` in `/status` should equal `lane_count`. If it is lower, two
 lanes share an egress address — since Discogs rate-limits per source IP, a
