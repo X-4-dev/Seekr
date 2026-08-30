@@ -18,10 +18,28 @@ swapping cheap.
 | `rotator-init` | one-shot: guarantees every lane conf exists before lanes start |
 | `rotator-manager` | monitors, ranks, and swaps endpoints |
 
-Design and implementation notes:
+Host-side tools, all run against `state/` and none of them touching the stack:
+
+| Tool | Answers |
+| --- | --- |
+| `census.py` | how reliable is each endpoint, and is the pool bigger than `lane_count`? |
+| `diff_snapshots.py` | what happened between two snapshots — the window, not the lifetime |
+| `snapshot-state.sh` | cron job that takes those snapshots |
+| `IP-Tester.py` | an independent exit check that does not trust the manager's bookkeeping |
+
+Design and implementation notes — **both are historical**, superseded as a
+statement of current behaviour by this README and the hand-offs; read them for
+the reasoning, not the shape of the code:
 
 - `docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-manager-design.md`
-- `docs/superpowers/plans/2026-08-29-ip-rotator-endpoint-manager.md`
+- `docs/superpowers/plans/2026-08-29-ip-rotator-endpoint-manager.md` — **done,
+  do not implement it**
+
+Current state and how to review a run:
+
+- `docs/superpowers/handoffs/2026-08-29-ip-rotator-census-handoff.md` (§0.1 the
+  census result)
+- `docs/superpowers/handoffs/2026-08-30-ip-rotator-logging-review-handoff.md`
 
 ## Secrets
 
@@ -252,7 +270,15 @@ endpoint out of the pool.
 it holds current state, not history. `success_count` and `fail_count` are
 monotonic (`state.py:record_probe` only ever increments them), so **diffing two
 snapshots gives the exact per-endpoint failure rate over the interval between
-them**. Take them on a cron:
+them**. `diff_snapshots.py` does that — the companion to `census.py`, which
+classifies the pool as it stands while this says what changed:
+
+```bash
+python diff_snapshots.py --dir state/snapshots            # whole run
+python diff_snapshots.py --from A.json.gz --to B.json.gz  # one window
+```
+
+Take the snapshots on a cron:
 
 ```bash
 # Debian 13. $ROTATOR replaces the checkout's tools/ip-rotator path. Run it as
