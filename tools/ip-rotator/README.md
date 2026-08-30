@@ -197,6 +197,15 @@ The provider's concurrency accounting. The 15-connection budget and the
 measurements. Only a long soak with the full stack up can test them; watch for
 provider-side disconnects and raise the cool-off if they appear.
 
+**Survived a 9-hour soak (2026-08-29 → 30) without a single provider-side
+disconnect.** 14 lanes plus the probe held 15 tunnels throughout,
+`distinct_exit_ips` stayed 14/14, and the only three swaps were genuine
+endpoint failures. That is evidence the budget and the cool-off are *not*
+being violated at this cadence — it is **not** a measurement of where the
+limits actually are, so the caution above stands for any change that raises
+concurrency or shortens the cool-off. The census findings are in
+`docs/superpowers/handoffs/2026-08-29-ip-rotator-census-handoff.md` §0.1.
+
 ## Reviewing a production run
 
 Two records exist, and a review wants both.
