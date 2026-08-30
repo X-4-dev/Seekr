@@ -580,7 +580,7 @@ by hand from the keys below; it is not part of a fresh checkout.
 | `SEEKR_INSECURE_COOKIES` | `1` | Drops the cookie `Secure` flag so sessions work over plain `http://localhost`. |
 | `SEEKR_ENABLE_DOCS` | `1` | Serves interactive API docs at `/docs`. |
 | `DISCOGS_TOKEN` | set | Set to exercise live Discogs sync/search; blank = browse the imported DB only. |
-| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `proxy` / `15` | **15-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. Prod runs a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `proxy` / `13` | **13-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. **Prod runs 13 too, so this is no longer a delta** ([delta #4](#production-fidelity-deltas), re-measured 2026-08-28 — the "15 here / 6 in prod" this row used to claim were both wrong). |
 
 | `SEEKR_PROVE_IDENTITY` | unset (⇒ **on**) | The identity gate. It defaults on, so this stack proves cross-reference ids against a reference set rather than guessing them from a name — the same as prod. It is the only setting that can make an import add fewer artists than it requested, so if you are profiling import throughput, know which side of it you are measuring. Override in `.env` or live from `/ui/settings`. |
 
@@ -878,7 +878,7 @@ WINPATH="$(pwd -W)/media/completed"
 MSYS_NO_PATHCONV=1 docker run -d --name seekr-import --network profile-net \
   -v "${WINPATH}:/import:ro" \
   -e SEEKR_URL=http://seekr:8000 -e SEEKR_API_KEY=example-seekr-api-key \
-  -e PROXY_IP_COUNT=15 \
+  -e PROXY_IP_COUNT=13 \
   seekr-collection-agent:latest \
   seekr import-collection /import
 
@@ -1009,7 +1009,7 @@ these manually. Items 1–3 are forced by this Windows test box.
    import sync; reg = sync.build_sources_from_env()
    for n in ('discogs','musicbrainz','deezer'):
        print(n, len(getattr(reg, n)._pool._lanes))"
-   # expect: 15 each (PROXY_IP_COUNT), NOT 1
+   # expect: one lane per egress IP, i.e. PROXY_IP_COUNT each (13 today), NOT 1
    ```
 
    **Lanes only pay off under concurrency, so measure it that way.** A lane still throttles

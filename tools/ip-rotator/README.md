@@ -274,11 +274,19 @@ already gitignored. Reading the file needs no coordination with the manager:
 `save()` writes a `.tmp` and `os.replace()`s it, so a reader never sees a torn
 file.
 
-Note the swap log is capped at 200 entries (`SWAP_LOG_LIMIT`, `state.py:21`)
-and `/status` exposes only the last 20. At the soak's ~9 swaps/day that is ~22
-days, but a churn burst can roll it much faster — the 08-29 lane 8 sequence ran
-5 swaps in 10 minutes. The snapshots cover this, since each carries its own
-trailing 200.
+**Three retention windows bound how far back a review can see. A review that
+ignores them silently sees less than it thinks.**
+
+| record | holds | set by |
+| --- | --- | --- |
+| container log | `20m × 5` = 100 MB ≈ **45 days** at ~2.2 MB/day | `docker-compose.yaml` |
+| snapshots | `RETAIN_DAYS`, default **30** | `snapshot-state.sh` |
+| swap log in the state file | last **200** swaps | `SWAP_LOG_LIMIT`, `state.py:21` |
+
+`/status` exposes only the last 20 swaps. At the measured rate — 3 swaps in the
+9 h census, ~8/day — 200 entries is roughly **25 days**, but a churn burst rolls
+it far faster: the 08-29 lane 8 sequence ran 5 swaps in 10 minutes. The
+snapshots cover that, since each carries its own trailing 200.
 
 To hand a run off for review:
 
