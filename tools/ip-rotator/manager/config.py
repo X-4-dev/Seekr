@@ -1,0 +1,118 @@
+"""Configuration: shipped defaults, YAML file override, environment override.
+
+Precedence is defaults < YAML < environment. Environment keys are the field
+name upper-cased with a ROTATOR_ prefix (lane_count -> ROTATOR_LANE_COUNT).
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+from dataclasses import dataclass
+
+import yaml
+
+ENV_PREFIX = "ROTATOR_"
+
+
+@dataclass(frozen=True)
+class Config:
+    # Cadences
+    fast_poll_seconds: int = 30
+    verify_interval_seconds: int = 300
+    # How long after startup BOTH reactive cadences hold their fire, because a
+    # lane whose tunnel has not handshaked yet is not a lane that has failed.
+    #
+    # tick_verify: check_exit has no settle-and-retry, so verifying early charges
+    # every booting lane a false `dead` probe.
+    # tick_fast:   HAProxy reports a booting lane DOWN, and measured live on
+    #              2026-08-29 that swapped two healthy endpoints 60s after start
+    #              -- down_polls_before_swap x fast_poll_seconds -- abandoning,
+    #              penalising and cooling off ch-01 and uk-01 for booting.
+    #
+    # Must outlast a handshake (the README measured 87s worst case, compose
+    # allows a 40s start_period) but stay well UNDER verify_interval_seconds: a
+    # manager restarting oftener than this would never verify at all.
+    startup_grace_seconds: int = 120
+    # Extra checks a FAILED verify gets before the failure is believed. Paid only
+    # on failure, so a healthy pass costs nothing. check_exit fetches MusicBrainz
+    # AND Discogs through every lane every 5 minutes, so one upstream hiccup
+    # otherwise fails all 14 lanes in the same pass and writes 14 penalties into
+    # the reliability data the census reads.
+    verify_failure_confirmations: int = 1
+    sweep_interval_seconds: int = 3600
+    # Endpoints probed per loop iteration. The sweep is incremental so it cannot
+    # starve the reactive path. Keep this at 1: a dead endpoint costs the full
+    # probe_verify_seconds budget, so a batch of 3 would block tick_fast for
+    # minutes -- the very problem the incremental sweep exists to avoid.
+    sweep_batch: int = 1
+
+    # Swap policy
+    lane_count: int = 14
+    down_polls_before_swap: int = 2
+    upgrade_margin: float = 0.7
+    upgrade_sustain_sweeps: int = 3
+    max_upgrades_per_hour: int = 2
+    swap_attempts: int = 3
+
+    # Backoff and provider invariants
+    cooloff_seconds: int = 180
+    penalty_ladder_seconds: tuple[int, ...] = (900, 1800, 3600, 7200, 14400, 28800, 86400)
+    blocked_penalty_floor_seconds: int = 7200
+
+    # Timeouts
+    drain_wait_seconds: int = 60
+    verify_timeout_seconds: int = 60
+    probe_settle_seconds: int = 10
+    # Retry budget when waiting for a tunnel. The sweep uses the shorter one
+    # (throughput across 48 endpoints); a swap can afford to be sure.
+    probe_verify_seconds: int = 45
+    http_timeout_seconds: int = 10
+
+    # Paths and names
+    haproxy_socket: str = "/var/lib/haproxy/admin.sock"
+    haproxy_backend: str = "web_backend"
+    state_path: str = "/state/rotator-state.json"
+    wg_dir: str = "/wireguard"
+    template_path: str = "/vpn-confs/wg0.conf"
+    endpoints_path: str = "/vpn-confs/endpoints.txt"
+    lane_container_prefix: str = "ip_rotator-vpn"
+    lane_server_prefix: str = "vpn"
+    probe_container: str = "ip_rotator-vpn-probe"
+    probe_proxy_url: str = "http://vpn-probe:8888"
+    status_port: int = 9101
+
+
+_FIELDS = {f.name: f for f in dataclasses.fields(Config)}
+
+
+def _coerce(name: str, raw):
+    """Coerce a YAML/env value to the declared type of the field."""
+    declared = _FIELDS[name].type
+    if isinstance(declared, str):  # from __future__ annotations
+        declared = declared.split("|")[0].strip()
+    if declared.startswith("tuple"):
+        return tuple(int(x) for x in raw)
+    if declared == "int":
+        return int(raw)
+    if declared == "float":
+        return float(raw)
+    return str(raw)
+
+
+def load_config(yaml_path: str | None = None, env: dict[str, str] | None = None) -> Config:
+    env = os.environ if env is None else env
+    values: dict[str, object] = {}
+
+    if yaml_path and os.path.exists(yaml_path):
+        loaded = yaml.safe_load(open(yaml_path, encoding="utf-8").read()) or {}
+        for key, raw in loaded.items():
+            if key not in _FIELDS:
+                raise ValueError(f"unknown config key in {yaml_path}: {key}")
+            values[key] = _coerce(key, raw)
+
+    for name in _FIELDS:
+        env_key = ENV_PREFIX + name.upper()
+        if env_key in env:
+            values[name] = _coerce(name, env[env_key])
+
+    return Config(**values)

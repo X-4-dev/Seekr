@@ -1,0 +1,27 @@
+# Cadences (seconds)
+fast_poll_seconds: 30
+verify_interval_seconds: 300
+startup_grace_seconds: 120
+verify_failure_confirmations: 1
+sweep_interval_seconds: 3600
+sweep_batch: 1
+
+# Swap policy
+lane_count: 14
+down_polls_before_swap: 2
+upgrade_margin: 0.7
+upgrade_sustain_sweeps: 3
+max_upgrades_per_hour: 2
+swap_attempts: 3
+
+# Backoff and provider invariants
+cooloff_seconds: 180
+penalty_ladder_seconds: [900, 1800, 3600, 7200, 14400, 28800, 86400]
+blocked_penalty_floor_seconds: 7200
+
+# Timeouts
+drain_wait_seconds: 60
+verify_timeout_seconds: 60
+probe_settle_seconds: 10
+probe_verify_seconds: 45
+http_timeout_seconds: 10

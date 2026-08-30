@@ -1,0 +1,488 @@
+# The vpn* and host-exit services all run the same combined image, built from
+# the Dockerfile in this directory (tinyproxy + wireguard):
+#
+#   docker build -t registry.example/proxy-vpn:latest .
+#   docker push registry.example/proxy-vpn:latest
+#
+# A vpn lane mounts a WireGuard config and tunnels its egress; host-exit mounts
+# no WG config and so egresses directly. HAProxy load-balances tinyproxy (:8888)
+# across all of them.
+
+services:
+  haproxy:
+    image: haproxy:2.8-alpine
+    container_name: ip_rotator-haproxy
+    restart: unless-stopped
+    ports:
+      # Bind address is overridable so the stack can be exercised off-host;
+      # the default is the production tailnet address.
+      - "${ROTATOR_BIND_IP:-100.64.10.26}:3128:3128"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - rotator-run:/var/lib/haproxy
+    depends_on:
+      vpn1: { condition: service_started }
+      vpn2: { condition: service_started }
+      vpn3: { condition: service_started }
+      vpn4: { condition: service_started }
+      vpn5: { condition: service_started }
+      vpn6: { condition: service_started }
+      vpn7: { condition: service_started }
+      vpn8: { condition: service_started }
+      vpn9: { condition: service_started }
+      vpn10: { condition: service_started }
+      vpn11: { condition: service_started }
+      vpn12: { condition: service_started }
+      vpn13: { condition: service_started }
+      vpn14: { condition: service_started }
+      host-exit: { condition: service_started }
+
+  vpn1:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn1
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg1.conf
+    volumes:
+      - ./wireguard/wg1.conf:/etc/wireguard/wg1.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn2:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn2
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg2.conf
+    volumes:
+      - ./wireguard/wg2.conf:/etc/wireguard/wg2.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn3:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn3
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg3.conf
+    volumes:
+      - ./wireguard/wg3.conf:/etc/wireguard/wg3.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn4:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn4
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg4.conf
+    volumes:
+      - ./wireguard/wg4.conf:/etc/wireguard/wg4.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn5:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn5
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg5.conf
+    volumes:
+      - ./wireguard/wg5.conf:/etc/wireguard/wg5.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn6:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn6
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg6.conf
+    volumes:
+      - ./wireguard/wg6.conf:/etc/wireguard/wg6.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn7:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn7
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg7.conf
+    volumes:
+      - ./wireguard/wg7.conf:/etc/wireguard/wg7.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn8:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn8
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg8.conf
+    volumes:
+      - ./wireguard/wg8.conf:/etc/wireguard/wg8.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn9:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn9
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg9.conf
+    volumes:
+      - ./wireguard/wg9.conf:/etc/wireguard/wg9.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn10:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn10
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg10.conf
+    volumes:
+      - ./wireguard/wg10.conf:/etc/wireguard/wg10.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn11:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn11
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg11.conf
+    volumes:
+      - ./wireguard/wg11.conf:/etc/wireguard/wg11.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn12:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn12
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg12.conf
+    volumes:
+      - ./wireguard/wg12.conf:/etc/wireguard/wg12.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn13:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn13
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg13.conf
+    volumes:
+      - ./wireguard/wg13.conf:/etc/wireguard/wg13.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  vpn14:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn14
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- a lane that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/wg14.conf
+    volumes:
+      - ./wireguard/wg14.conf:/etc/wireguard/wg14.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  host-exit:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-host-exit
+    restart: unless-stopped
+    volumes:
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+
+  # ---------------------------------------------------------------------------
+  # Endpoint manager. See docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-
+  # manager-design.md. Built from ./manager.
+  # ---------------------------------------------------------------------------
+
+  # One-shot. Compose binds ./wireguard/wgN.conf as a FILE: if it is missing,
+  # Docker creates a DIRECTORY there and the lane fails confusingly. This
+  # guarantees 14 lane confs plus wg-probe.conf exist before any lane starts.
+  rotator-init:
+    build: ./manager
+    image: ip-rotator/manager:latest
+    container_name: ip_rotator-init
+    command: ["--bootstrap"]
+    restart: "no"
+    volumes:
+      - ./wireguard:/wireguard
+      - ./vpn-confs:/vpn-confs:ro
+      - ./state:/state
+
+  # The 15th VPN connection, reserved for probing. Deliberately absent from
+  # haproxy.cfg's backend: it must never serve production traffic.
+  vpn-probe:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-vpn-probe
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      WG_CONF: /etc/wireguard/wg-probe.conf
+    volumes:
+      - ./wireguard/wg-probe.conf:/etc/wireguard/wg-probe.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    depends_on:
+      rotator-init:
+        condition: service_completed_successfully
+
+  rotator-manager:
+    build: ./manager
+    image: ip-rotator/manager:latest
+    container_name: ip_rotator-manager
+    restart: unless-stopped
+    # The manager handles SIGTERM and finishes its current phase before exiting.
+    # The phases it may be part-way through are bounded but not short: one probe
+    # is a container restart plus up to probe_verify_seconds (~70s worst case).
+    # The default 10s would SIGKILL it mid-probe and put back exactly the
+    # exit-137 behaviour the handler exists to remove.
+    stop_grace_period: 90s
+    # Pinned so a long run cannot silently roll its own diagnostic window away:
+    # unset, retention is whatever the daemon default happens to be, which is
+    # not something this stack should leave to chance. Per-probe logging costs
+    # ~5,100 lines/day at ~430 bytes = ~2.2 MB/day, so 100 MB holds ~45 days --
+    # sized to outlast a 30-day review rather than to be a round number.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    ports:
+      - "${ROTATOR_BIND_IP:-100.64.10.26}:9101:9101"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./wireguard:/wireguard
+      - ./vpn-confs:/vpn-confs:ro
+      - rotator-run:/var/lib/haproxy
+      - ./state:/state
+    depends_on:
+      haproxy:
+        condition: service_started
+      vpn-probe:
+        condition: service_started
+
+volumes:
+  # Carries haproxy's admin socket between haproxy and rotator-manager. A named
+  # volume mounted at /var/lib/haproxy inherits the image's 99:99 ownership; a
+  # bind mount would be root-owned and haproxy could not bind the socket.
+  rotator-run:
