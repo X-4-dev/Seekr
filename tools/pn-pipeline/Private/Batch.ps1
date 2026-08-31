@@ -254,6 +254,17 @@ function New-PnManifest {
                 TrackCount = [int]$a.TrackCount
                 Bytes      = [long]$a.Bytes
                 Status     = 'pending'
+                # WHICH STACK THIS CAME FROM. Pull needs it to pick a transfer and a
+                # local directory, and Prune needs it to sweep the right host. Absent
+                # only for a unit built before this field existed, which is the
+                # single-source world -- hence 'default', the name a single-host
+                # config's one source gets.
+                #
+                # Added HERE and not in Save-PnManifest: that function's fixed
+                # property list is top-level only and Albums passes through whole, so
+                # a field this literal does not create simply never exists.
+                Source     = $(if ([string]::IsNullOrWhiteSpace([string]$a.Source)) { 'default' }
+                               else { [string]$a.Source })
             })
         }
     }
@@ -471,15 +482,30 @@ function Set-PnManifestPhase {
 }
 
 function Set-PnAlbumStatus {
+    <#
+        `RelPath` alone stopped being a key the moment a batch could hold albums from
+        two stacks. Two sources delivering `Artist/Album` gave one manifest two entries
+        with that path, and marking one shipped marked both -- so the second was never
+        sent and never quarantined, it just left the batch.
+
+        -Source is OPTIONAL, and an empty one means "no source to match on" rather than
+        "match the album whose source is empty": every existing caller passes none, and
+        a caller threading a Source out of a manifest written before this field would
+        otherwise match nothing at all.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Manifest,
         [Parameter(Mandatory)][string]$RelPath,
-        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status
+        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status,
+        [Parameter()][AllowEmptyString()][string]$Source
     )
+    $scoped = -not [string]::IsNullOrWhiteSpace($Source)
     foreach ($a in @($Manifest.Albums)) {
-        if ($a.RelPath -eq $RelPath) { $a.Status = $Status }
+        if ($a.RelPath -ne $RelPath) { continue }
+        if ($scoped -and ([string]$a.Source) -ne $Source) { continue }
+        $a.Status = $Status
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
 }
