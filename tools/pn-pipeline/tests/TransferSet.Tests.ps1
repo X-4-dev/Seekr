@@ -1,0 +1,151 @@
+<#
+    Every connection one batch needs: a transfer per source, plus one for the
+    destination.
+
+    Each is the EXISTING transfer object built over a per-endpoint projection of the
+    config, so `$this.Config.CompletedPath` inside a transfer already means "this
+    endpoint's" and not one transfer method signature changes. That is what keeps
+    every fake transfer in the rest of this suite valid.
+#>
+
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+
+    # A fleet config, already normalised, pointed at the Local seam so no WinSCP and
+    # no server are involved. The Local transfer reads LocalCompletedRoot rather than
+    # a remote CompletedPath, so each source carries its own.
+    function New-PnFleetConfig {
+        $root = Join-Path $TestDrive ('set' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        return @{
+            Root                   = $root
+            PnInputDir             = (Join-Path $root 'in')
+            MaxAlbumDisambiguation = 20
+            Sources = @(
+                @{ Name = 'stack1'; CompletedPath = '/completed'
+                   LocalCompletedRoot = (Join-Path $root 'src1') }
+                @{ Name = 'stack2'; CompletedPath = '/completed2'
+                   LocalCompletedRoot = (Join-Path $root 'src2') }
+            )
+            Destination = @{
+                MusicDownloadPath      = '/music_download'
+                LocalMusicDownloadRoot = (Join-Path $root 'dest')
+            }
+        }
+    }
+}
+
+Describe 'New-PnTransferSet' {
+
+    BeforeEach { $script:Cfg = New-PnFleetConfig }
+
+    It 'lists its sources in config order' {
+        $names = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { @($set.SourceNames()) } finally { $set.Dispose() }
+        }
+        @($names) | Should -Be @('stack1', 'stack2')
+    }
+
+    It 'hands each source a transfer scoped to that source' {
+        $roots = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                @($set.Source('stack1').Config.LocalCompletedRoot,
+                  $set.Source('stack2').Config.LocalCompletedRoot)
+            }
+            finally { $set.Dispose() }
+        }
+        $roots[0] | Should -Not -Be $roots[1]
+    }
+
+    It 'scopes CompletedPath per source without touching any transfer method' {
+        # The whole design in one assertion: the transfer reads
+        # $this.Config.CompletedPath exactly as it always has, and gets this
+        # source's because the config it holds IS this source's.
+        $paths = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                @($set.Source('stack1').Config.CompletedPath,
+                  $set.Source('stack2').Config.CompletedPath)
+            }
+            finally { $set.Dispose() }
+        }
+        $paths | Should -Be @('/completed', '/completed2')
+    }
+
+    It 'builds a source transfer once and reuses it' {
+        # Building is what opens the SSH session on the WinSCP seam. A fresh object
+        # per call would pay a full handshake for every album Pull takes.
+        $same = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { [object]::ReferenceEquals($set.Source('stack1'), $set.Source('stack1')) }
+            finally { $set.Dispose() }
+        }
+        $same | Should -BeTrue
+    }
+
+    It 'does not build a transfer until it is asked for' {
+        # Lazy: a batch that never touches stack2 must not open a session to it, or
+        # an unreachable stack2 fails a batch that had no work there anyway.
+        $counts = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $before = $set.Built()
+                $null = $set.Source('stack1')
+                @($before, $set.Built())
+            }
+            finally { $set.Dispose() }
+        }
+        $counts | Should -Be @(0, 1)
+    }
+
+    It 'gives the destination a transfer of its own' {
+        $p = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { $set.Destination().Config.MusicDownloadPath } finally { $set.Dispose() }
+        }
+        $p | Should -Be '/music_download'
+    }
+
+    It 'throws on an unknown source name rather than returning nothing' {
+        # A manifest naming a source the config no longer has is a real state -- an
+        # operator removed a stack mid-batch. Returning $null would surface it as a
+        # null-reference deep inside Pull.
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+                param($c)
+                $set = New-PnTransferSet -Config $c -Kind 'Local'
+                try { $null = $set.Source('gone') } finally { $set.Dispose() }
+            }
+        } | Should -Throw -ExpectedMessage '*gone*'
+    }
+
+    It 'names the sources it does know when one is missing' {
+        # So the operator can see the typo without opening the config.
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+                param($c)
+                $set = New-PnTransferSet -Config $c -Kind 'Local'
+                try { $null = $set.Source('gone') } finally { $set.Dispose() }
+            }
+        } | Should -Throw -ExpectedMessage '*stack1*'
+    }
+
+    It 'disposes every built transfer, and tolerates being disposed twice' {
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+                param($c)
+                $set = New-PnTransferSet -Config $c -Kind 'Local'
+                $null = $set.Source('stack1')
+                $set.Dispose()
+                $set.Dispose()
+            }
+        } | Should -Not -Throw
+    }
+}

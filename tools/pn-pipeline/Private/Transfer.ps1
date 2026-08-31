@@ -121,6 +121,88 @@ function New-PnTransfer {
     return New-PnWinScpTransfer -Config $Config
 }
 
+function New-PnTransferSet {
+    <#
+        Every connection one batch needs: a transfer per source, plus one for the
+        destination.
+
+        Each is the EXISTING transfer object, built over a per-endpoint projection of
+        the config (Get-PnEndpointConfig). That is the whole trick: `$this.Config.
+        CompletedPath` inside a transfer already means "this endpoint's completed
+        path" once the config it holds is the endpoint's. No method signature changes,
+        so every fake transfer in the existing suite stays valid.
+
+        LAZY on purpose. Building a WinSCP transfer runs Assert-PnConnectionConfig and,
+        on first use, opens an SSH session; a batch with no work on stack2 must not
+        open one to stack2, or an unreachable stack fails a batch it had nothing to do
+        with. See the design's 10.3 -- a source that is down is skipped, not fatal.
+
+        CLOSED TOGETHER. Dispose() ends every pinned scan session it opened. Callers
+        bracket a whole batch in try/finally around this, not around each transfer.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind
+    )
+
+    $obj = [PSCustomObject]@{
+        Config = $Config
+        Kind   = $Kind
+        Cache  = @{}
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SourceNames -Value {
+        return @(@($this.Config.Sources) | ForEach-Object { [string]$_.Name })
+    }
+
+    # How many transfers have actually been built. Only the laziness test reads it,
+    # but that property is the difference between one dead stack costing a batch and
+    # costing nothing.
+    $obj | Add-Member -MemberType ScriptMethod -Name Built -Value {
+        return $this.Cache.Count
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Source -Value {
+        param([string]$Name)
+        $key = "source:$Name"
+        if ($this.Cache.ContainsKey($key)) { return $this.Cache[$key] }
+        $spec = @(@($this.Config.Sources) | Where-Object { [string]$_.Name -eq $Name })
+        if ($spec.Count -eq 0) {
+            # Naming it beats a null reference surfacing three frames into Pull. A
+            # manifest can outlive the config that made it: an operator removing a
+            # stack mid-batch lands exactly here.
+            throw ("No download source named '$Name' in this config. Known sources: " +
+                   ((@($this.SourceNames()) -join ', ')) + '.')
+        }
+        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $spec[0]) `
+                            -Kind $this.Kind
+        $this.Cache[$key] = $t
+        return $t
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Destination -Value {
+        if ($this.Cache.ContainsKey('destination')) { return $this.Cache['destination'] }
+        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $this.Config.Destination) `
+                            -Kind $this.Kind
+        $this.Cache['destination'] = $t
+        return $t
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        foreach ($k in @($this.Cache.Keys)) {
+            $t = $this.Cache[$k]
+            # A transfer that never began a scan has nothing pinned; EndSourceScan is
+            # a no-op on the Local seam and idempotent on the WinSCP one. Swallowed per
+            # transfer so one wedged session cannot strand the others.
+            try { if ($t.PSObject.Methods['EndSourceScan']) { $t.EndSourceScan() } } catch { }
+        }
+        $this.Cache = @{}
+    }
+
+    return $obj
+}
+
 function Copy-PnDirectoryFile {
     # Copies the files (not subdirectories) of one directory into another.
     #
