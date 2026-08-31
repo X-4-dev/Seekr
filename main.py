@@ -1020,15 +1020,28 @@ def _clean_album(album: dict) -> dict:
     return album
 
 
+def _query_str(value) -> Optional[str]:
+    """A query parameter's value, or None when it was not really supplied.
+
+    Keeps an endpoint directly callable in unit tests. FastAPI fills a
+    `Query(...)` default in only when it routes the request; calling the
+    function by hand leaves the FieldInfo sentinel sitting in the parameter,
+    and that object is TRUTHY -- so a plain `if value:` treats "not supplied"
+    as supplied, and a filter or selector built from it silently matches
+    nothing. Every route reading an optional string query param should pass it
+    through here rather than repeating the isinstance check.
+    """
+    return value if isinstance(value, str) else None
+
+
 def _parse_genre_ids(genres: Optional[str]) -> Optional[list[int]]:
     """Parse a comma-separated `genres` query param into a list of genre ids.
 
     Non-integer tokens are ignored rather than rejected so a stray value
     can't 422 the whole listing. Returns None when nothing usable is given
-    (so db.get_artists applies no genre filter). The isinstance guard keeps
-    the endpoint directly callable in unit tests, where an un-passed FastAPI
-    `Query(...)` default arrives as a FieldInfo rather than a str."""
-    if not isinstance(genres, str) or not genres:
+    (so db.get_artists applies no genre filter)."""
+    genres = _query_str(genres)
+    if not genres:
         return None
     ids: list[int] = []
     for tok in genres.split(","):
@@ -2531,13 +2544,12 @@ def _downloader_command(action: str, worker: Optional[str]) -> JSONResponse:
     A mistyped ?worker= must never read as success — an operator would believe
     a stack was paused while it carried on downloading.
 
-    The isinstance guard keeps these endpoints directly callable in unit tests,
-    where an un-passed FastAPI `Query(...)` default arrives as a FieldInfo
-    rather than None — which would otherwise select a worker named after it and
-    404 the whole fleet. Same guard as `_parse_genre_ids`."""
-    if not isinstance(worker, str):
-        worker = None
-    code, body = fleet.command(db, settings_catalog, action, worker=worker)
+    `_query_str` is what keeps these endpoints directly callable in unit tests:
+    an un-passed FastAPI `Query(...)` default arrives as a truthy FieldInfo
+    rather than None, which would otherwise select a worker named after it and
+    404 the whole fleet."""
+    code, body = fleet.command(db, settings_catalog, action,
+                               worker=_query_str(worker))
     return JSONResponse(status_code=code, content=body)
 
 

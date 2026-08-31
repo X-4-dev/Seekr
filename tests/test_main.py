@@ -1238,6 +1238,11 @@ class DownloaderRouteTest(_MainFixture):
         self.assertTrue(body["ok"])
 
     def test_command_maps_each_action(self):
+        # SOULARR_URL is set deliberately. Without it there are no download
+        # workers, and any short-circuit before the forward -- the fleet layer
+        # has one, and downloader.command has its own -- makes the mapping
+        # unobservable, so the test would pass while asserting nothing.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         seen = []
 
         def fake_command(base_url, api_key, action, **kw):
@@ -1248,7 +1253,8 @@ class DownloaderRouteTest(_MainFixture):
             main.downloader_run()
             main.downloader_pause()
             main.downloader_resume()
-        self.assertEqual(seen, ["run", "pause", "resume"])
+            main.downloader_import()
+        self.assertEqual(seen, ["run", "pause", "resume", "import"])
 
     def test_command_not_configured_returns_400(self):
         with patch.dict(os.environ,
