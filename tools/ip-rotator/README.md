@@ -130,10 +130,19 @@ checkout has none of them** and `rotator-init` fails immediately.
 **Seed `state/rotator-state.json` before the first start.** A cold start is not
 merely slower, it is briefly unable to replace a failed lane:
 
-| | endpoints known | `pick_candidate` returns |
+| | `endpoints_known` | `pick_candidate` returns |
 | --- | --- | --- |
-| cold (no state file) | 0 | **`None`** |
-| seeded with the census state | 65 | `uk-02` (10/10, 55 ms, score 0.828) |
+| cold, before the first verify tick | 0 | **`None`** |
+| cold, after it | **exactly `lane_count`** | **`None`** |
+| seeded with the census state | 65, of which 43 score above zero | `uk-02` (10/10, 55 ms, score 0.828) |
+
+**`endpoints_known` counts endpoints that have been *probed*, not endpoints
+available.** Nothing pre-registers `endpoints.txt`: `state.endpoints` is written
+only by `record_probe`, so a cold manager settles on exactly `lane_count` once
+the first verify tick has recorded the lanes' own endpoints. A 65-line
+`endpoints.txt` and `"endpoints_known": 14` are perfectly consistent, and that
+14 is the shape of the failure, not evidence against it — every endpoint it
+knows is already bolted to a lane, so there is nothing spare to swap to.
 
 `score()` is `0.0` for any endpoint with no successful probe and `_eligible`
 only yields candidates above zero, so until the sweep has probed a benched
@@ -151,6 +160,44 @@ carries 9 hours of census with it. That copy is safe:
   therefore already expired.
 - The 22 never-worked endpoints stay excluded for free by the same score-0 gate
   — you inherit "do not bother with these" at no cost.
+
+**Copy it with the manager STOPPED, or you destroy it.** `State.load` runs
+exactly once, in `main()`, at process start; `_save()` runs every tick inside
+`run_forever`. Dropping the file in under a live manager therefore seeds
+nothing — the running manager never re-reads it, and overwrites it with its own
+in-memory state within ~30 s. The census is then gone from the host too, and
+`endpoints_known` still reads `lane_count`, which looks exactly like the copy
+having had no effect rather than having been undone. Measured on the 2026-08-31
+deploy. This is the realistic case, because you only reach for the seed *after*
+you have seen `no candidate qualifies` — by which time the stack is up.
+
+```bash
+# 1. STOP first. -t 90, not -t 30 (see Stopping). Expect exit 0.
+sudo docker stop -t 90 ip_rotator-manager
+
+# 2. Only now copy it in.
+scp <devbox>:/path/to/tools/ip-rotator/state/rotator-state.json state/
+
+# 3. Verify on THIS host, before starting. Must print 65.
+jq '.endpoints | length' state/rotator-state.json
+ls -la state/                    # delete any stale rotator-state.json.tmp
+
+# 4. Start, and confirm the load actually happened.
+sudo docker start ip_rotator-manager
+curl -s http://<host>:9101/status | jq '{endpoints_known, distinct_exit_ips}'
+```
+
+**Cold start also chooses bad endpoints, not just few of them.** `bootstrap`
+seeds lane N with `seeds[(lane - 1) % len(seeds)]` — the head of
+`endpoints.txt` in file order, with no quality filter whatsoever. The census
+found 22 of 65 endpoints dead, so the alphabetical head is roughly a third dead
+by construction. The 2026-08-31 deploy came up with **6 of 14 lanes holding no
+exit at all** (`at-01`, `bel-01`, `bel-stream`, `br-03`, `br-04`, `ca-mnt2`) and
+nothing to replace them with; `wg show` confirmed all 14 tunnels were up, so
+this does not look like a tunnel fault. Seeding fixes both halves at once — the
+manager gets 43 scored candidates and swaps the dead lanes out within minutes,
+instead of waiting out a 50–60 minute sweep pass to discover its first
+replacement.
 
 **Never delete this file.** It is a cumulative accumulator spanning every run,
 which is also why any figure taken from it must be computed as *live minus
@@ -251,6 +298,27 @@ python3 IP-Tester.py            # needs `requests`; run it ON the rotator host
 
 `distinct_exit_ips` should equal `lane_count` (14/14). It counts **lanes only** —
 `host-exit` is the 15th exit and never appears in it.
+
+**Check `endpoints_known` on that first poll: it must read 65, not 14.** It is
+the only field that proves the seed was actually loaded. `distinct_exit_ips`
+looks healthy either way, and `lane_count` is read from the config rather than
+measured, so neither of them can tell you. `endpoints_known == lane_count` means
+the manager is running cold and cannot replace a single failed lane — go back to
+*Seed `state/rotator-state.json`* and re-do the copy with the manager stopped.
+
+Two lanes (`auau`, `au-stream`) are rotating-residential and return a different
+address per request, so `distinct_exit_ips` wobbles by a lane or two and a
+sampling tester will report *more* unique IPs than you have lanes. Unique IPs
+observed by a tester is not a count of working exits — use `distinct_exit_ips`
+and the per-lane check below, not the tester, to answer "how many exits do I
+have".
+
+```bash
+# Ground truth per lane; colliding or dead lanes sort together.
+for c in $(sudo docker ps --format '{{.Names}}' | grep -E 'ip_rotator-(vpn[0-9]+|host-exit)$'); do
+  printf '%-24s %s\n' "$c" "$(sudo docker exec "$c" curl -s --max-time 20 https://api.ipify.org || echo FAIL)"
+done | sort -k2
+```
 
 **`IP-Tester.py` will flag roughly 1 request in 15 as `⚠️ LEAK`, and that is
 correct behaviour.** It compares each request's exit against the IP of whatever
