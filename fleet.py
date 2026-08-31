@@ -28,7 +28,7 @@ class Worker(NamedTuple):
     api_key: str
 
 
-def resolve_workers(db, settings_catalog) -> list[Worker]:
+def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     """The stacks Seekr should talk to, in name order.
 
     Registry rows that carry a base_url ARE the fleet. When there are none, the
@@ -43,10 +43,13 @@ def resolve_workers(db, settings_catalog) -> list[Worker]:
     exactly what an operator needs to see) but they cannot be queried, and
     including them would render them as permanently unreachable.
     """
-    rows = db.list_workers(enabled_only=True)
+    # `rows` lets a caller that already read the registry pass it in, so one
+    # status poll does not read the same handful of rows three times over.
+    if rows is None:
+        rows = db.list_workers(enabled_only=True)
     workers = [
         Worker(r["name"], r["base_url"], r["api_key"])
-        for r in rows if (r["base_url"] or "").strip()
+        for r in rows if r["enabled"] and (r["base_url"] or "").strip()
     ]
     if workers:
         return workers
@@ -132,7 +135,7 @@ STALE_WORKER_SECONDS = 1800
 
 
 def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
-                  now=None) -> list[dict]:
+                  now=None, rows=None) -> list[dict]:
     """Enabled workers that have not claimed, renewed or released recently.
 
     This catches the failure a reachability check CANNOT: a stack whose API
@@ -145,8 +148,12 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
     intended state teaches people to ignore the alert.
     """
     now = now or datetime.now(timezone.utc)
+    if rows is None:
+        rows = db.list_workers(enabled_only=True)
     out = []
-    for row in db.list_workers(enabled_only=True):
+    for row in rows:
+        if not row["enabled"]:
+            continue
         try:
             seen = datetime.fromisoformat(row["last_seen"])
         except (TypeError, ValueError):
@@ -177,7 +184,10 @@ def status(db, settings_catalog, *, status_fn=None) -> dict:
     outage, and an operator would go looking for the wrong fault.
     """
     status_fn = status_fn or downloader.status
-    workers = resolve_workers(db, settings_catalog)
+    # ONE registry read, shared with stale_workers below. The panel polls every
+    # 5s and this used to read the same handful of rows three times per poll.
+    rows = db.list_workers(enabled_only=True)
+    workers = resolve_workers(db, settings_catalog, rows=rows)
     if not workers:
         return {
             "configured": False,
@@ -239,7 +249,7 @@ def status(db, settings_catalog, *, status_fn=None) -> dict:
         )
     # Independent of reachability on purpose: a stack whose API answers while
     # its daemon has stopped claiming is invisible to every other signal here.
-    pool["stale_workers"] = stale_workers(db)
+    pool["stale_workers"] = stale_workers(db, rows=rows)
     return pool
 
 
@@ -386,41 +396,130 @@ def command(db, settings_catalog, action, *, worker=None,
                   "error": _command_error(action, workers, results, failed)}
 
 
+# Time-ordered lists in a stats payload, and the key each entry is dated by.
+# Merged across workers rather than taken from one, because showing a single
+# stack's recent imports as though they were the fleet's silently halves the
+# history an operator is reading.
+_STATS_FEEDS = (("imports", "recorded_at"), ("failures", "recorded_at"))
+
+
+def _merge_feed(results, names, key: str, dated_by: str) -> list:
+    """One worker's entries after another's, newest first, each tagged.
+
+    Capped at the longest single worker's list so a fleet does not make the
+    panel N times taller than the page was designed for -- an operator wants
+    the fleet's most recent activity, not every stack's whole window.
+    """
+    merged, longest = [], 0
+    for name in names:
+        entries = results[name].get(key) or []
+        longest = max(longest, len(entries))
+        merged.extend({**e, "worker": name} for e in entries)
+    if not merged:
+        return []
+    merged.sort(key=lambda e: e.get(dated_by) or "", reverse=True)
+    return merged[:longest]
+
+
+def _merge_quality(results, names) -> list:
+    """Format breakdown, summed per filetype across the fleet."""
+    out: dict = {}
+    for name in names:
+        for row in results[name].get("quality") or []:
+            key = row.get("filetype")
+            acc = out.setdefault(key, {"filetype": key, "albums": 0,
+                                       "bytes": 0})
+            acc["albums"] += row.get("albums") or 0
+            acc["bytes"] += row.get("bytes") or 0
+    return sorted(out.values(), key=lambda r: r["bytes"], reverse=True)
+
+
+def _merge_peers(results, names) -> list:
+    """Top peers, summed per username.
+
+    One peer commonly serves several stacks, and two rows for one username
+    would read as two peers -- leaving the fleet's actual top peer as neither
+    of them. avg_speed is re-derived weighted by files: averaging two averages
+    is only right when both moved the same number of files.
+    """
+    out: dict = {}
+    for name in names:
+        for row in results[name].get("peers") or []:
+            key = row.get("username")
+            acc = out.setdefault(key, {"username": key, "files": 0,
+                                       "bytes": 0, "_speed_files": 0})
+            files = row.get("files") or 0
+            acc["files"] += files
+            acc["bytes"] += row.get("bytes") or 0
+            if row.get("avg_speed"):
+                acc["_speed_files"] += (row["avg_speed"] or 0) * files
+    peers = []
+    for acc in out.values():
+        weighted, files = acc.pop("_speed_files"), acc["files"]
+        acc["avg_speed"] = (weighted / files) if (weighted and files) else None
+        peers.append(acc)
+    return sorted(peers, key=lambda r: r["bytes"], reverse=True)
+
+
 def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
-    """Per-worker stats plus summed totals.
+    """Fleet stats: the pool's aggregate, with each worker's own beside it.
+
+    Shaped like fleet.status and for the same reason -- templates/_downloader_
+    stats.html reads flat keys (`ok`, `exists`, `auth_error`, `review_dir`) and
+    a dict carrying only totals would render the panel's "not configured"
+    branch. So the pool starts from a representative reachable worker and only
+    the things a POOL answers differently are replaced.
 
     Only int/float values are summed, and bools are excluded (bool is an int in
     Python, and summing "enabled" flags produces a number that looks like a
-    count). Anything else -- a window label, a list of recent albums -- is left
-    to the per-worker breakdown rather than folded into a total that would be
-    meaningless.
+    count). The lists are merged rather than taken from the representative:
+    summing the numbers while showing one stack's history would be a panel that
+    contradicts itself.
 
-    An unreachable worker still appears under `workers`. Dropping it would make
-    a stack producing nothing and a stack Seekr cannot reach look identical in
-    the totals, and those are entirely different faults.
+    An unreachable worker still appears under `workers` but contributes
+    nothing. Dropping it would make a stack producing nothing and a stack Seekr
+    cannot reach look identical in the totals, and those are entirely different
+    faults.
     """
     stats_fn = stats_fn or downloader.stats
     workers = resolve_workers(db, settings_catalog)
     if not workers:
-        return {"workers": {}, "totals": {}, "worker_count": 0,
-                "reachable": False,
-                "error": "no download workers: set SOULARR_URL or register one"}
+        # As with queue() and command(): downloader.py owns the wording for an
+        # unconfigured downloader, and a second phrasing here would drift.
+        result = dict(stats_fn(None, None, window=window))
+        # setdefault, never overwrite: delegating means reporting exactly what
+        # the single-stack layer reports, and blanking its `totals` would hand
+        # the template an empty dict whose keys it then reads as Undefined.
+        result.setdefault("totals", {})
+        result.update({"workers": {}, "worker_count": 0})
+        return result
     results = fan_out(
         workers, lambda w: stats_fn(w.base_url, w.api_key, window=window))
+    up = sorted(n for n, r in results.items() if r.get("reachable"))
+    down = sorted(n for n in results if n not in up)
+
+    pool = dict(results[_representative(results, up)])
     totals: dict = {}
-    for result in results.values():
-        if not result.get("reachable"):
-            continue
-        for key, value in (result.get("totals") or {}).items():
+    for name in up:
+        for key, value in (results[name].get("totals") or {}).items():
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
             totals[key] = totals.get(key, 0) + value
-    down = sorted(n for n, r in results.items() if not r.get("reachable"))
-    return {
+    pool.update({
         "workers": results,
         "totals": totals,
         "worker_count": len(workers),
-        "reachable": any(r.get("reachable") for r in results.values()),
+        "reachable": bool(up),
         "error": (f"{len(down)} of {len(workers)} download stack(s) "
-                  f"unreachable: " + ", ".join(down)) if down else None,
-    }
+                  f"unreachable: " + ", ".join(down)) if down
+                 else _fold_errors(results),
+    })
+    for key, dated_by in _STATS_FEEDS:
+        merged = _merge_feed(results, up, key, dated_by)
+        if merged or key in pool:
+            pool[key] = merged
+    for key, merge in (("quality", _merge_quality), ("peers", _merge_peers)):
+        merged = merge(results, up)
+        if merged or key in pool:
+            pool[key] = merged
+    return pool

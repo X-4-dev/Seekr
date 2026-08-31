@@ -6486,6 +6486,120 @@ class FleetPanelTest(_RouteFixture):
                                    headers=_HEADERS).text
         self.assertNotIn("fleet-workers", html)
 
+    _LIVE = {"configured": True, "reachable": True, "exists": True,
+             "state": "running", "heartbeat_age": 4.0, "stale": False,
+             "admitted": 1, "transferring": 1, "pending": 2}
+
+    def _two_stacks(self, **per_worker):
+        """Two registered stacks; `per_worker` overrides one stack's payload."""
+        self.db.upsert_worker("alpha", base_url="http://a:8265")
+        self.db.upsert_worker("beta", base_url="http://b:8265")
+
+        def fn(base_url, **kw):
+            over = per_worker.get(
+                "alpha" if base_url == "http://a:8265" else "beta", {})
+            return dict(self._LIVE, **over)
+        return patch.object(web.downloader, "status", fn)
+
+    def test_the_headline_reports_capacity_not_one_stacks_state(self):
+        """A POOL has no single state. "Running" taken from whichever stack
+        answered first reads as healthy while half the fleet is gone."""
+        with self._two_stacks(beta={"reachable": False, "error": "refused"}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("1 of 2 stacks up", html)
+
+    def test_a_single_stack_keeps_its_state_headline(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value=dict(self._LIVE)):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("Running", html)
+        self.assertNotIn("stacks up", html)
+
+    def test_the_switcher_offers_every_reachable_stack(self):
+        with self._two_stacks():
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("dl-switcher", html)
+        self.assertIn("All stacks", html)
+        self.assertIn("worker=alpha", html)
+        self.assertIn("worker=beta", html)
+
+    def test_a_single_stack_deployment_has_no_switcher(self):
+        """Nothing to switch between; the row would be pure chrome."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value=dict(self._LIVE)):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertNotIn("dl-switcher", html)
+
+    def test_scoping_shows_that_stacks_own_state(self):
+        with self._two_stacks(beta={"state": "paused", "pending": 99}):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        self.assertIn("Paused", html)
+        self.assertIn("99", html)
+        # The table still lists everybody: the point of scoping is to act on
+        # one stack while still seeing the rest.
+        self.assertIn("alpha", html)
+
+    def test_a_scoped_panel_keeps_its_scope_on_every_url_it_emits(self):
+        """The 5s poll and the control buttons must carry the selection, or
+        the panel snaps back to the pool and the buttons silently widen from
+        one stack to the whole fleet."""
+        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        self.assertIn('hx-get="/ui/partials/downloader-status?worker=beta"',
+                      html)
+        self.assertIn('hx-post="/ui/downloader/run?worker=beta"', html)
+        self.assertIn('data-selected-worker="beta"', html)
+
+    def test_an_unscoped_panel_emits_pool_wide_urls(self):
+        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn('hx-post="/ui/downloader/run"', html)
+        self.assertIn('data-selected-worker=""', html)
+
+    def test_a_scoped_command_targets_only_that_stack(self):
+        seen = []
+
+        def fake_command(base_url, api_key, action, **kw):
+            seen.append(base_url)
+            return 200, {"ok": True}
+
+        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.post("/ui/downloader/pause?worker=beta",
+                                 headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, ["http://b:8265"])
+        # And the re-render stays scoped rather than snapping to the pool.
+        self.assertIn('data-selected-worker="beta"', r.text)
+
+    def test_an_unscoped_command_reaches_every_stack(self):
+        seen = []
+
+        def fake_command(base_url, api_key, action, **kw):
+            seen.append(base_url)
+            return 200, {"ok": True}
+
+        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            self.client.post("/ui/downloader/pause", headers=_HEADERS)
+        self.assertEqual(sorted(seen), ["http://a:8265", "http://b:8265"])
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
     def test_a_stack_that_stopped_taking_work_is_warned_about(self):
         """The silent half-capacity failure: the API answers, the daemon does
         not claim. Only last_seen shows it, so only this warning can."""
@@ -6518,6 +6632,47 @@ class FleetPanelTest(_RouteFixture):
         r = self.client.get("/ui/downloader/stream?worker=nope",
                             headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
+
+
+class DownloaderViewAllowlistTest(unittest.TestCase):
+    """`_downloader_view` is an ALLOWLIST, and Jinja's default Undefined is
+    SILENT for the two things this template does with it: `{{ x }}` renders ''
+    and `{% if x %}` is False. So a key the template reads but the view forgets
+    to copy does not error -- it quietly renders the idle/absent branch for
+    ever. That is not a hypothetical: the phase 2 fan-out would have rendered
+    every fleet as "No daemon" for exactly this reason.
+
+    This asserts the two halves stay in step by reading the template itself,
+    so a key added to the markup without a matching copy fails here rather
+    than in production."""
+
+    _TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "_downloader_status.html"
+
+    # Names bound inside the template rather than supplied by the view: Jinja
+    # `{% set %}` locals, and the loop variable of the worker table.
+    _TEMPLATE_LOCALS = {"scope", "meta", "fi", "w"}
+
+    def test_the_view_copies_every_key_the_template_reads(self):
+        markup = self._TEMPLATE.read_text(encoding="utf-8")
+        read = set(re.findall(r"\bdl\.([a-zA-Z_][a-zA-Z0-9_]*)", markup))
+        read -= self._TEMPLATE_LOCALS
+        # A rich payload, so nothing is omitted merely because it was falsy.
+        supplied = set(web._downloader_view(
+            {"configured": True, "reachable": True, "exists": True,
+             "state": "running", "heartbeat_age": 4.0, "stale": False,
+             "admitted": 1, "transferring": 1, "pending": 1, "importing": 1,
+             "version": "v", "cycle": 1, "slskd_healthy": True,
+             "last_cycle_outcome": "ok", "force_import": {"state": "idle"},
+             "workers": {}, "worker_rows": [], "workers_up": 1,
+             "workers_down": 0, "worker_count": 1, "stale_workers": [],
+             "selected_worker": None, "selectable_workers": []},
+            has_key=True))
+        missing = read - supplied
+        self.assertEqual(
+            missing, set(),
+            f"_downloader_status.html reads dl.{{{sorted(missing)}}} but "
+            "_downloader_view does not copy it; Jinja renders that silently "
+            "as empty/false rather than erroring")
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

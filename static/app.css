@@ -2432,6 +2432,32 @@ tr.is-disabled:hover { opacity: 1; }
   letter-spacing: 0.03em;
 }
 .dl-meta { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.85rem; }
+/* Which stack the panel is scoped to. Only rendered once there is more than
+   one, so a single-stack deployment's panel is unchanged. */
+.dl-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0.9rem 0 0.2rem;
+}
+.dl-switcher__opt {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+.dl-switcher__opt:hover { color: var(--fg-dim); border-color: var(--line); }
+.dl-switcher__opt.is-active {
+  color: var(--bg);
+  background: var(--gold);
+  border-color: var(--gold);
+}
+.dl-switcher__opt:focus-visible { outline: none; box-shadow: var(--ring); }
+
 /* A stack that has stopped taking work. Deliberately .notice, not .error-box:
    nothing has failed from seekr's side and the stack may be answering fine —
    it is the daemon that went quiet. */

@@ -35,6 +35,10 @@
     Real-time Soularr log stream. Shows the last 200 log lines, then follows
     live.
   </p>
+  {# The stream is deliberately ONE stack's, never a merge: interleaving N
+     logs by arrival time is wrong in exactly the situations you would read
+     them for. It follows the panel's worker switcher — see the listener at
+     the bottom of this file. #}
   <button class="ghost dl-log-toggle" data-log-url="/ui/downloader/stream"
           aria-expanded="false">Start</button>
   <pre class="dl-log-output" hidden></pre>
@@ -121,6 +125,24 @@
 
   btn.addEventListener("click", function () {
     if (es) stop(); else start();
+  });
+
+  // Follow the panel's worker switcher. The switcher lives inside the polled
+  // #downloader-status fragment and this button does not, so the selection
+  // arrives via a data attribute on each swap rather than a shared variable.
+  // A live stream is restarted, because leaving it on the previous stack while
+  // the panel above says otherwise is worse than a moment's gap.
+  document.body.addEventListener("htmx:afterSwap", function (e) {
+    var panel = (e.target && e.target.id === "downloader-status")
+      ? e.target : document.getElementById("downloader-status");
+    if (!panel) return;
+    var worker = panel.dataset.selectedWorker || "";
+    var url = worker
+      ? "/ui/downloader/stream?worker=" + encodeURIComponent(worker)
+      : "/ui/downloader/stream";
+    if (url === btn.dataset.logUrl) return;
+    btn.dataset.logUrl = url;
+    if (es) { stop(); lines = []; start(); }
   });
 
   // Clean up the SSE connection when the user navigates away, so the

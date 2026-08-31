@@ -496,13 +496,24 @@ class FleetStatsTest(_DBFixture):
         fleet.stats(self.db, _FakeSettings(), window="7d", stats_fn=fn)
         self.assertEqual(seen, ["7d", "7d"])
 
-    def test_no_workers_is_a_renderable_empty_aggregate(self):
+    def test_no_workers_reports_what_the_single_stack_layer_reports(self):
+        """As with queue() and command(): downloader.py owns the wording for
+        an unconfigured downloader, so the stats page renders it verbatim."""
         self.db.forget_worker("s1")
         self.db.forget_worker("s2")
-        got = fleet.stats(self.db, _FakeSettings(), stats_fn=MagicMock())
+        seen = []
+
+        def fn(base_url, api_key, window=None, **kw):
+            seen.append((base_url, api_key))
+            return {"configured": False, "reachable": False,
+                    "error": "downloader not configured: set SOULARR_URL"}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual(seen, [(None, None)])
         self.assertEqual(got["totals"], {})
         self.assertFalse(got["reachable"])
         self.assertEqual(got["worker_count"], 0)
+        self.assertIn("set SOULARR_URL", got["error"])
 
 
 try:
@@ -713,3 +724,100 @@ class StaleWorkerTest(_DBFixture):
             status_fn=lambda b, **kw: {"configured": True, "reachable": True})
         self.assertTrue(got["reachable"])
         self.assertTrue(got["stale_workers"])
+
+
+class FleetStatsShapeTest(_DBFixture):
+    """fleet.stats has to render through templates/_downloader_stats.html,
+    which reads flat keys (`ok`, `exists`, `auth_error`, `quality`, `peers`,
+    `imports`) exactly as _downloader_view does. Summing the numbers is only
+    half the job; the lists have to be merged or the panel silently shows one
+    stack's history as though it were the fleet's."""
+
+    _BASE = {"configured": True, "reachable": True, "ok": True, "exists": True,
+             "totals": {"imported": 2, "failed": 1}}
+
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_worker("s1", base_url="http://a")
+        self.db.upsert_worker("s2", base_url="http://b")
+
+    def _fn(self, a_extra, b_extra):
+        def fn(base_url, api_key, window=None, **kw):
+            extra = a_extra if base_url == "http://a" else b_extra
+            return {**self._BASE, **extra}
+        return fn
+
+    def test_the_flat_keys_a_single_stack_returns_survive(self):
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn({}, {}))
+        self.assertTrue(got["ok"])
+        self.assertTrue(got["exists"])
+
+    def test_recent_imports_are_merged_newest_first_and_tagged(self):
+        """Showing one stack's recent imports as if they were the fleet's
+        silently halves the history an operator is reading. The panel keeps
+        its size: it shows the FLEET's most recent N, interleaved."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"imports": [{"title": "A1", "recorded_at": "2026-08-31T10:00"},
+                         {"title": "A2", "recorded_at": "2026-08-31T08:00"}]},
+            {"imports": [{"title": "B1", "recorded_at": "2026-08-31T11:00"},
+                         {"title": "B2", "recorded_at": "2026-08-31T09:00"}]},
+        ))
+        self.assertEqual([i["title"] for i in got["imports"]], ["B1", "A1"])
+        self.assertEqual([i["worker"] for i in got["imports"]], ["s2", "s1"])
+
+    def test_a_merged_list_is_capped_so_the_panel_does_not_grow_n_times(self):
+        a = [{"title": f"a{i}", "recorded_at": f"2026-08-31T0{i}:00:00"}
+             for i in range(5)]
+        b = [{"title": f"b{i}", "recorded_at": f"2026-08-31T1{i}:00:00"}
+             for i in range(5)]
+        got = fleet.stats(self.db, _FakeSettings(),
+                          stats_fn=self._fn({"imports": a}, {"imports": b}))
+        self.assertEqual(len(got["imports"]), 5)
+
+    def test_the_format_breakdown_is_summed_per_filetype(self):
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"quality": [{"filetype": "flac", "albums": 2, "bytes": 10}]},
+            {"quality": [{"filetype": "flac", "albums": 3, "bytes": 5},
+                         {"filetype": "mp3", "albums": 1, "bytes": 1}]},
+        ))
+        by_type = {q["filetype"]: q for q in got["quality"]}
+        self.assertEqual(by_type["flac"]["albums"], 5)
+        self.assertEqual(by_type["flac"]["bytes"], 15)
+        self.assertEqual(by_type["mp3"]["albums"], 1)
+
+    def test_a_peer_serving_both_stacks_is_one_row(self):
+        """Two rows for one username would read as two peers, and the fleet's
+        actual top peer could be neither of them."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"peers": [{"username": "bob", "files": 2, "bytes": 100,
+                        "avg_speed": 50}]},
+            {"peers": [{"username": "bob", "files": 2, "bytes": 300,
+                        "avg_speed": 150}]},
+        ))
+        self.assertEqual(len(got["peers"]), 1)
+        self.assertEqual(got["peers"][0]["files"], 4)
+        self.assertEqual(got["peers"][0]["bytes"], 400)
+        # Weighted by files, not a naive mean of the two averages.
+        self.assertEqual(got["peers"][0]["avg_speed"], 100)
+
+    def test_peers_are_ordered_by_data_moved(self):
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"peers": [{"username": "small", "files": 1, "bytes": 1}]},
+            {"peers": [{"username": "big", "files": 1, "bytes": 999}]},
+        ))
+        self.assertEqual([p["username"] for p in got["peers"]],
+                         ["big", "small"])
+
+    def test_an_unreachable_worker_contributes_no_list_entries(self):
+        def fn(base_url, api_key, window=None, **kw):
+            if base_url == "http://b":
+                return {"configured": True, "reachable": False,
+                        "error": "refused",
+                        "imports": [{"title": "ghost",
+                                     "recorded_at": "2026-08-31T23:00:00"}]}
+            return {**self._BASE,
+                    "imports": [{"title": "real",
+                                 "recorded_at": "2026-08-31T10:00:00"}]}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual([i["title"] for i in got["imports"]], ["real"])

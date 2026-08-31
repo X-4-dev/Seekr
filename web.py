@@ -4859,6 +4859,15 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
     else:
         label, badge = "Unknown", ""
 
+    # A POOL has no single state, so once there is more than one stack and the
+    # operator has not scoped the panel to one, the headline reports CAPACITY
+    # instead. "Running" taken from whichever stack answered first would read
+    # as healthy while half the fleet was paused or gone.
+    up, count = result.get("workers_up"), result.get("worker_count") or 0
+    if count > 1 and not result.get("selected_worker") and up is not None:
+        label = f"{up} of {count} stacks up"
+        badge = "err" if not up else ("owned" if up == count else "")
+
     return {
         "configured": configured,
         "reachable": reachable,
@@ -4903,6 +4912,10 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         "workers_up": result.get("workers_up"),
         "workers_down": result.get("workers_down"),
         "stale_workers": result.get("stale_workers") or [],
+        # Which stack the panel is scoped to, and what it can be scoped to.
+        # None means the whole pool.
+        "selected_worker": result.get("selected_worker"),
+        "selectable_workers": result.get("selectable_workers") or [],
     }
 
 
@@ -4963,16 +4976,39 @@ def _downloader_config(request: Request) -> tuple[Optional[str], Optional[str]]:
     )
 
 
-def _downloader_status_response(request: Request, *, flash: Optional[dict] = None):
-    """Fetch Soularr's status and render the polling panel partial. Shared by
+def _downloader_status_response(request: Request, *,
+                                flash: Optional[dict] = None,
+                                worker: Optional[str] = None):
+    """Fetch the fleet's status and render the polling panel partial. Shared by
     the page's load probe, its own poll, and the command routes (which add a
-    flash for the action's outcome)."""
+    flash for the action's outcome).
+
+    `worker` scopes the panel to ONE stack: the summary, the badge and the
+    control buttons then describe that stack rather than the pool. The
+    per-worker table is unaffected — it always lists everybody, because the
+    point of scoping is to act on one stack while still seeing the rest."""
     db = request.app.state.db
     _, api_key = _downloader_config(request)
     # The POOL view. fleet.status keeps the flat single-stack keys the view's
     # allowlist reads, so a deployment with no registry rows renders unchanged.
     result = fleet.status(db, settings_catalog)
-    result["worker_rows"] = _fleet_worker_rows(db, result)
+    rows = _fleet_worker_rows(db, result)
+    result["worker_rows"] = rows
+    # Only stacks seekr can actually reach are selectable: scoping to one it
+    # cannot query would offer buttons that can only fail.
+    result["selectable_workers"] = sorted(result.get("workers") or {})
+    if worker and worker in (result.get("workers") or {}):
+        # Overlay that stack's own payload so state/gauges/force_import all
+        # describe it. The pool keys below it stay, so the table and the
+        # stale-worker warning still show the whole fleet.
+        result = {**result, **result["workers"][worker],
+                  "worker_rows": rows,
+                  "selectable_workers": result["selectable_workers"],
+                  "workers": result["workers"],
+                  "worker_count": result.get("worker_count"),
+                  "workers_up": result.get("workers_up"),
+                  "stale_workers": result.get("stale_workers") or [],
+                  "selected_worker": worker}
     view = _downloader_view(result, has_key=bool(api_key))
     return templates.TemplateResponse(
         request, "_downloader_status.html",
@@ -4990,14 +5026,15 @@ def downloader_page(request: Request):
 
 
 @router.get("/ui/partials/downloader-status", include_in_schema=False)
-def partial_downloader_status(request: Request):
+def partial_downloader_status(request: Request, worker: Optional[str] = None):
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    return _downloader_status_response(request)
+    return _downloader_status_response(request, worker=worker)
 
 
 @router.post("/ui/downloader/{action}", include_in_schema=False)
-def downloader_control(request: Request, action: str):
+def downloader_control(request: Request, action: str,
+                      worker: Optional[str] = None):
     """Forward run/pause/resume/import to Soularr and re-render the panel with
     the outcome. CSRF-checked like every other mutating UI form."""
     if not _is_admin(request):
@@ -5007,14 +5044,13 @@ def downloader_control(request: Request, action: str):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
-    _, api_key = _downloader_config(request)
-    # The whole POOL, not the legacy SOULARR_URL host: once stacks are
-    # registered that host is not in the fan-out at all, so commanding it would
-    # leave the panel reporting one fleet while its buttons drove another.
-    # With no registry rows the fleet IS that stack, so a single-stack
-    # deployment's buttons behave exactly as before. Per-worker targeting from
-    # the UI is phase 5; the API already takes ?worker=.
-    code, body = fleet.command(db, settings_catalog, action)
+    # The whole POOL by default, not the legacy SOULARR_URL host: once stacks
+    # are registered that host is not in the fan-out at all, so commanding it
+    # would leave the panel reporting one fleet while its buttons drove
+    # another. With no registry rows the fleet IS that stack, so a single-stack
+    # deployment's buttons behave exactly as before. `?worker=` scopes it to
+    # the stack the operator picked in the switcher.
+    code, body = fleet.command(db, settings_catalog, action, worker=worker)
     if code == 200:
         message = {"run": "Run requested.", "pause": "Pausing — admission of "
                    "new albums suspended; in-flight downloads finish.",
@@ -5025,7 +5061,9 @@ def downloader_control(request: Request, action: str):
         flash = {"ok": True, "message": message}
     else:
         flash = {"ok": False, "message": body.get("error") or "Command failed."}
-    return _downloader_status_response(request, flash=flash)
+    # Re-render scoped the same way, or the panel would jump back to the pool
+    # view the moment an operator acted on one stack.
+    return _downloader_status_response(request, flash=flash, worker=worker)
 
 
 # Wall-clock windows the downloader-stats page buckets by. Kept in sync with
@@ -5046,8 +5084,10 @@ def partial_downloader_stats(request: Request):
     window = request.query_params.get("window", _STATS_WINDOW_DEFAULT)
     if window not in _STATS_WINDOWS:
         window = _STATS_WINDOW_DEFAULT
-    base_url, api_key = _downloader_config(request)
-    result = downloader.stats(base_url, api_key, window=window)
+    # The whole fleet: totals summed, recent-activity lists merged and tagged.
+    # "Which stack is actually producing" is the first question a fleet invites
+    # and a single stack's panel cannot answer it (spec 7.2).
+    result = fleet.stats(request.app.state.db, settings_catalog, window=window)
     return templates.TemplateResponse(
         request,
         "_downloader_stats.html",
@@ -5074,8 +5114,7 @@ def partial_import_activity(request: Request):
     page open and polled every 60s by the activity container."""
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    base_url, api_key = _downloader_config(request)
-    result = downloader.stats(base_url, api_key)
+    result = fleet.stats(request.app.state.db, settings_catalog)
     return templates.TemplateResponse(
         request,
         "_import_activity.html",
