@@ -544,6 +544,35 @@ def write_audio_tags(album_data):
 
 
 def process_completed_album(album_data, failed_grab, recovering=False):
+    # THE MID-FLIGHT FENCE. The claim on this album could not be renewed, so
+    # Seekr may already have handed it to another stack. Importing is the
+    # IRREVERSIBLE act -- it is what puts the album into the collection, and two
+    # stacks importing one album is the cross-stack collision the lease exists to
+    # prevent. matching.filter_list stops an abandoned album being searched; this
+    # stops one that was already downloading when contact was lost.
+    #
+    # Checked HERE rather than upstream on purpose: a completeness check at a
+    # phase boundary does not bind a phase that re-runs, so the question has to
+    # be asked at the moment of the irreversible act (the lesson from the
+    # pn-pipeline partial-album incident).
+    #
+    # NOT a failure. Nothing was learned about whether the album is obtainable,
+    # only that this stack lost contact with Seekr -- so no failed_grab entry, no
+    # stats "download_failed", no denylist, no blocklist, and above all no
+    # delete_from_wanted. The album stays wanted for whoever holds it now.
+    #
+    # The downloaded files are LEFT WHERE THEY ARE, unstaged. They cost disk
+    # until the orphan sweep takes them; deleting bytes on the strength of a lost
+    # connection is the more dangerous mistake.
+    album_id = album_data.get("album_id")
+    if soularr.is_abandoned(album_id):
+        logger.warning(
+            f"NOT importing abandoned album {album_data.get('artist')} - "
+            f"{album_data.get('title')} (ID: {album_id}): its claim could not be "
+            f"renewed, so Seekr may have reassigned it. The album stays wanted "
+            f"and its downloaded files are left in place, unimported."
+        )
+        return
     release_type = album_data.get("release_type", "Album")
     folder_name = album_data["artist"] + " - " + album_data["title"]
     # Year may be blank when the source record had no releaseDate — skip the

@@ -279,3 +279,69 @@ class TestReleaseOnExit:
         importer._drop_from_wanted(
             {"album_id": 42, "artist": "A", "title": "T"}, "imported")
         assert claims.held() == set()
+
+
+class TestImportFence:
+    """The mid-flight half of the fence.
+
+    filter_list stops an abandoned album being SEARCHED. This stops one that was
+    already downloading from being IMPORTED -- the irreversible act, and the only
+    point at which two stacks publishing the same album becomes visible
+    downstream. Per the pn-pipeline lesson: ask at the moment of the irreversible
+    act, not once upstream, because a check at a phase boundary does not bind a
+    phase that re-runs.
+    """
+
+    def _album(self):
+        return {"album_id": 42, "artist": "A", "title": "T", "year": "2000",
+                "release_type": "Album", "files": []}
+
+    def test_an_abandoned_album_is_not_imported(self, s, monkeypatch):
+        from soularr import claims, importer
+        claims.reset()
+        claims.track([42])
+        monkeypatch.setattr(s, "renew_claims_remote", MagicMock(return_value=[42]))
+        claims.heartbeat_once()
+        assert s.is_abandoned(42) is True
+
+        move = MagicMock()
+        monkeypatch.setattr(s, "move_files_to_import_folder", move)
+        failed = []
+        importer.process_completed_album(self._album(), failed)
+        move.assert_not_called()
+
+    def test_the_skip_is_not_a_failure(self, s, monkeypatch):
+        """Nothing was learned about whether the album is obtainable, only that
+        this stack lost contact. Recording it as a download failure would feed
+        the denylist and could un-want the album on no evidence."""
+        from soularr import claims, importer
+        claims.reset()
+        claims.track([42])
+        monkeypatch.setattr(s, "renew_claims_remote", MagicMock(return_value=[42]))
+        claims.heartbeat_once()
+
+        monkeypatch.setattr(s, "move_files_to_import_folder", MagicMock())
+        record = MagicMock()
+        monkeypatch.setattr(s, "stats_record_grab", record)
+        delete = MagicMock(return_value=True)
+        monkeypatch.setattr(s, "delete_from_wanted", delete)
+        failed = []
+        importer.process_completed_album(self._album(), failed)
+        assert failed == [], "an abandoned album must not enter failed_grab"
+        delete.assert_not_called()
+        for call in record.call_args_list:
+            assert call.args[1] != "download_failed"
+
+    def test_a_held_album_still_imports(self, s, monkeypatch):
+        """The fence must not block the normal path."""
+        from soularr import claims, importer
+        claims.reset()
+        claims.track([42])
+        monkeypatch.setattr(s, "renew_claims_remote", MagicMock(return_value=[]))
+        claims.heartbeat_once()
+
+        move = MagicMock(return_value=([], False))
+        monkeypatch.setattr(s, "move_files_to_import_folder", move)
+        monkeypatch.setattr(s, "stats_record_grab", MagicMock())
+        importer.process_completed_album(self._album(), [])
+        move.assert_called_once()
