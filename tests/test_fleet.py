@@ -1,0 +1,634 @@
+"""Worker resolution and downloader fan-out (fleet phase 2)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import fleet
+from db import Database
+
+
+class _FakeSettings:
+    """Stands in for settings_catalog: only resolve_effective is used."""
+
+    def __init__(self, **values):
+        self._values = values
+
+    def resolve_effective(self, db, key):
+        return self._values.get(key)
+
+
+class _DBFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+
+class ResolveWorkersTest(_DBFixture):
+    def test_an_empty_registry_falls_back_to_soularr_url(self):
+        """A deployment that never touches the registry must behave exactly as
+        it does today. This is the whole back-compat contract."""
+        s = _FakeSettings(SOULARR_URL="http://old:8265", SOULARR_API_KEY="k")
+        got = fleet.resolve_workers(self.db, s)
+        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "k")])
+
+    def test_no_registry_and_no_setting_is_no_workers(self):
+        s = _FakeSettings()
+        self.assertEqual(fleet.resolve_workers(self.db, s), [])
+
+    def test_registry_rows_with_a_base_url_win(self):
+        self.db.upsert_worker("s1", base_url="http://a:8265", api_key="ka")
+        self.db.upsert_worker("s2", base_url="http://b:8265", api_key="kb")
+        s = _FakeSettings(SOULARR_URL="http://old:8265")
+        got = fleet.resolve_workers(self.db, s)
+        self.assertEqual([w.name for w in got], ["s1", "s2"])
+
+    def test_a_row_without_a_base_url_is_not_reachable_so_not_a_worker(self):
+        """touch_worker creates rows for stacks that claim before being
+        registered. They belong in the fleet VIEW but cannot be queried, so
+        they must not enter the fan-out and appear as 'unreachable'."""
+        self.db.touch_worker("surprise")
+        s = _FakeSettings(SOULARR_URL="http://old:8265")
+        got = fleet.resolve_workers(self.db, s)
+        self.assertEqual(got, [fleet.Worker("default", "http://old:8265", "")])
+
+    def test_a_disabled_worker_is_excluded(self):
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        self.db.upsert_worker("s2", base_url="http://b:8265", enabled=False)
+        s = _FakeSettings()
+        self.assertEqual([w.name for w in fleet.resolve_workers(self.db, s)],
+                         ["s1"])
+
+
+class FanOutTest(unittest.TestCase):
+    def test_every_worker_is_called_and_keyed_by_name(self):
+        workers = [fleet.Worker("a", "http://a", ""),
+                   fleet.Worker("b", "http://b", "")]
+        got = fleet.fan_out(workers, lambda w: {"url": w.base_url})
+        self.assertEqual(got, {"a": {"url": "http://a"},
+                               "b": {"url": "http://b"}})
+
+    def test_no_workers_is_an_empty_mapping_not_an_error(self):
+        self.assertEqual(fleet.fan_out([], lambda w: {}), {})
+
+    def test_one_raising_worker_does_not_take_down_the_others(self):
+        """downloader.py's functions never raise, so this is a backstop -- but
+        the status panel polls, and one malformed worker must not blank the
+        page for the rest of the fleet."""
+        def call(w):
+            if w.name == "bad":
+                raise RuntimeError("boom")
+            return {"ok": True}
+
+        workers = [fleet.Worker("good", "http://g", ""),
+                   fleet.Worker("bad", "http://b", "")]
+        got = fleet.fan_out(workers, call)
+        self.assertEqual(got["good"], {"ok": True})
+        self.assertFalse(got["bad"]["reachable"])
+        self.assertIn("boom", got["bad"]["error"])
+
+
+class FleetStatusTest(_DBFixture):
+    def _settings(self):
+        return _FakeSettings(SOULARR_URL="http://old:8265")
+
+    def test_unconfigured_reads_as_the_existing_single_worker_shape(self):
+        """web.py's panel reads flat keys. An empty fleet must render as the
+        same 'not configured' state a single deployment shows today."""
+        got = fleet.status(self.db, _FakeSettings(), status_fn=MagicMock())
+        self.assertFalse(got["configured"])
+        self.assertFalse(got["reachable"])
+        self.assertEqual(got["workers"], {})
+
+    def test_one_healthy_worker_reports_reachable(self):
+        fn = MagicMock(return_value={"configured": True, "reachable": True,
+                                     "heartbeat_age": 3, "stale": False})
+        got = fleet.status(self.db, self._settings(), status_fn=fn)
+        self.assertTrue(got["reachable"])
+        self.assertEqual(got["worker_count"], 1)
+        self.assertIn("default", got["workers"])
+
+    def test_the_pool_is_healthy_while_ANY_worker_is(self):
+        """Spec 7.2. A single dead stack must never read as a total outage --
+        at N=2 that would be a 50% capacity loss reported as 100%."""
+        self.db.upsert_worker("up", base_url="http://a")
+        self.db.upsert_worker("down", base_url="http://b")
+
+        def fn(base_url, **kw):
+            ok = base_url == "http://a"
+            return {"configured": True, "reachable": ok,
+                    "error": None if ok else "connection refused"}
+
+        got = fleet.status(self.db, _FakeSettings(),
+                           status_fn=lambda b, **kw: fn(b, **kw))
+        self.assertTrue(got["reachable"], got)
+        self.assertFalse(got["workers"]["down"]["reachable"])
+        self.assertTrue(got["workers"]["up"]["reachable"])
+
+    def test_every_worker_down_reads_as_down(self):
+        self.db.upsert_worker("a", base_url="http://a")
+        self.db.upsert_worker("b", base_url="http://b")
+        fn = MagicMock(return_value={"configured": True, "reachable": False,
+                                     "error": "connection refused"})
+        got = fleet.status(self.db, _FakeSettings(), status_fn=fn)
+        self.assertFalse(got["reachable"])
+
+    def test_the_pool_error_names_how_many_are_down(self):
+        """'1 of 2 stacks unreachable' is actionable; 'connection refused'
+        copied from whichever worker answered last is not."""
+        self.db.upsert_worker("up", base_url="http://a")
+        self.db.upsert_worker("down", base_url="http://b")
+        got = fleet.status(
+            self.db, _FakeSettings(),
+            status_fn=lambda b, **kw: {
+                "configured": True, "reachable": b == "http://a"})
+        self.assertIn("1 of 2", got["error"])
+
+
+class PoolFlatShapeTest(_DBFixture):
+    """The pool view keeps the shape downloader.status returns for one stack.
+
+    web.py's `_downloader_view` is an ALLOWLIST reading flat keys -- `exists`,
+    `state`, `version`, `force_import`, the gauges. A pool dict carrying only
+    configured/reachable would silently render every fleet as "No daemon",
+    which is why these live here and not only in the web-route tests.
+    """
+
+    _LIVE = {"configured": True, "reachable": True, "exists": True,
+             "state": "running", "heartbeat_age": 4.0, "stale": False,
+             "admitted": 3, "transferring": 2, "pending": 17,
+             "version": "abc1234"}
+
+    def test_a_single_worker_pool_keeps_every_flat_key(self):
+        got = fleet.status(self.db, _FakeSettings(SOULARR_URL="http://a"),
+                           status_fn=lambda b, **kw: dict(self._LIVE))
+        for key, value in self._LIVE.items():
+            self.assertEqual(got[key], value, key)
+
+    def test_the_gauges_are_summed_across_reachable_workers(self):
+        """At N=2 one stack's `pending` is half the answer, and the panel has
+        no other place to say so."""
+        self.db.upsert_worker("a", base_url="http://a")
+        self.db.upsert_worker("b", base_url="http://b")
+        got = fleet.status(
+            self.db, _FakeSettings(),
+            status_fn=lambda b, **kw: dict(self._LIVE, pending=17 if
+                                           b == "http://a" else 3))
+        self.assertEqual(got["pending"], 20)
+        self.assertEqual(got["admitted"], 6)
+
+    def test_an_unreachable_worker_contributes_nothing_to_the_gauges(self):
+        self.db.upsert_worker("a", base_url="http://a")
+        self.db.upsert_worker("b", base_url="http://b")
+
+        def fn(base_url, **kw):
+            if base_url == "http://b":
+                return {"configured": True, "reachable": False,
+                        "error": "connection refused", "pending": 99}
+            return dict(self._LIVE)
+
+        got = fleet.status(self.db, _FakeSettings(), status_fn=fn)
+        self.assertEqual(got["pending"], 17)
+
+    def test_a_gauge_no_worker_reports_stays_absent(self):
+        """Absent renders '—' in the panel; 0 renders '0'. A Soularr build
+        that predates a field must keep reading '—', not claim an empty tail."""
+        self.assertNotIn("importing", self._LIVE)
+        got = fleet.status(self.db, _FakeSettings(SOULARR_URL="http://a"),
+                           status_fn=lambda b, **kw: dict(self._LIVE))
+        self.assertNotIn("importing", got)
+
+    def test_the_pool_is_stale_only_when_every_live_worker_is(self):
+        """One frozen daemon beside a healthy one is not a dead pool -- the
+        panel renders `stale` as 'Down' regardless of state."""
+        self.db.upsert_worker("a", base_url="http://a")
+        self.db.upsert_worker("b", base_url="http://b")
+        got = fleet.status(
+            self.db, _FakeSettings(),
+            status_fn=lambda b, **kw: dict(self._LIVE,
+                                           stale=b == "http://b",
+                                           heartbeat_age=5000.0
+                                           if b == "http://b" else 4.0))
+        self.assertFalse(got["stale"])
+        self.assertEqual(got["heartbeat_age"], 4.0)   # the freshest, not the worst
+
+    def test_every_worker_stale_is_a_stale_pool(self):
+        self.db.upsert_worker("a", base_url="http://a")
+        self.db.upsert_worker("b", base_url="http://b")
+        got = fleet.status(self.db, _FakeSettings(),
+                           status_fn=lambda b, **kw: dict(self._LIVE,
+                                                          stale=True))
+        self.assertTrue(got["stale"])
+
+
+class FleetQueueTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_worker("s1", base_url="http://a")
+        self.db.upsert_worker("s2", base_url="http://b")
+
+    def _queue_fn(self, mapping):
+        def fn(base_url, api_key=None, **kw):
+            return {"configured": True, "reachable": True, "supported": True,
+                    "albums": mapping.get(base_url, []), "error": None}
+        return fn
+
+    def test_albums_from_every_worker_are_unioned(self):
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=self._queue_fn({
+            "http://a": [{"album_id": 1}],
+            "http://b": [{"album_id": 2}],
+        }))
+        self.assertEqual(sorted(a["album_id"] for a in got["albums"]), [1, 2])
+
+    def test_every_album_carries_its_worker(self):
+        """The Queue page's whole reason for this change: 'which stack is
+        pulling this album'. An untagged union is strictly less useful than the
+        single-stack view it replaces."""
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=self._queue_fn({
+            "http://a": [{"album_id": 1}],
+            "http://b": [{"album_id": 2}],
+        }))
+        by_id = {a["album_id"]: a["worker"] for a in got["albums"]}
+        self.assertEqual(by_id, {1: "s1", 2: "s2"})
+
+    def test_a_worker_with_no_live_state_does_not_hide_the_others(self):
+        def fn(base_url, api_key=None, **kw):
+            if base_url == "http://b":
+                return {"configured": True, "reachable": True,
+                        "supported": False, "albums": [],
+                        "error": "this Soularr has no /api/queue"}
+            return {"configured": True, "reachable": True, "supported": True,
+                    "albums": [{"album_id": 1}], "error": None}
+
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=fn)
+        self.assertTrue(got["supported"])
+        self.assertEqual([a["album_id"] for a in got["albums"]], [1])
+
+    def test_supported_is_false_only_when_no_worker_supports_it(self):
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=lambda b, a=None, **k: {
+            "configured": True, "reachable": True, "supported": False,
+            "albums": [], "error": "no /api/queue"})
+        self.assertFalse(got["supported"])
+
+    def test_a_workers_own_dict_is_never_mutated(self):
+        """The per-worker breakdown is rendered too; tagging albums in place
+        would put a `worker` key inside the worker's own payload."""
+        payload = {"album_id": 1}
+        got = fleet.queue(self.db, _FakeSettings(),
+                          queue_fn=self._queue_fn({"http://a": [payload]}))
+        self.assertNotIn("worker", payload)
+        self.assertEqual(got["albums"][0]["worker"], "s1")
+
+    def test_a_reachable_workers_own_error_still_reaches_the_page(self):
+        """A stale or too-old snapshot is reported by the WORKER, not by the
+        pool: nothing is unreachable, so the pool has no message of its own,
+        and swallowing the worker's would leave the Queue page's notice blank.
+        """
+        self.db.forget_worker("s2")
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=lambda b, a=None, **k: {
+            "configured": True, "reachable": True, "supported": True,
+            "albums": [], "stale": True,
+            "error": "the downloader stopped reporting its queue"})
+        self.assertIn("stopped reporting", got["error"])
+        self.assertTrue(got["stale"])
+
+    def test_the_pool_is_stale_only_when_every_live_worker_is(self):
+        def fn(base_url, api_key=None, **kw):
+            return {"configured": True, "reachable": True, "supported": True,
+                    "albums": [], "stale": base_url == "http://b",
+                    "error": None}
+
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=fn)
+        self.assertFalse(got["stale"])
+
+    def test_unknown_staleness_is_not_staleness(self):
+        """downloader.queue reports stale=None for 'cannot tell'. Treating
+        that as stale would cost the operator the live column for nothing."""
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=lambda b, a=None, **k: {
+            "configured": True, "reachable": True, "supported": True,
+            "albums": [], "stale": None, "error": None})
+        self.assertFalse(got["stale"])
+
+    def test_an_empty_fleet_reports_what_the_single_stack_layer_reports(self):
+        """No workers IS an unconfigured downloader, and downloader.py already
+        owns that wording -- the Queue page renders it verbatim."""
+        self.db.forget_worker("s1")
+        self.db.forget_worker("s2")
+        seen = []
+
+        def fn(base_url, api_key=None, **kw):
+            seen.append((base_url, api_key))
+            return {"configured": False, "reachable": False,
+                    "supported": False, "albums": [],
+                    "error": "downloader not configured: set SOULARR_URL"}
+
+        got = fleet.queue(self.db, _FakeSettings(), queue_fn=fn)
+        self.assertEqual(seen, [(None, None)])
+        self.assertFalse(got["configured"])
+        self.assertEqual(got["worker_count"], 0)
+        self.assertIn("set SOULARR_URL", got["error"])
+
+
+class FleetCommandTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_worker("s1", base_url="http://a", api_key="ka")
+        self.db.upsert_worker("s2", base_url="http://b", api_key="kb")
+
+    def test_a_command_reaches_every_worker_by_default(self):
+        seen = []
+
+        def fn(base_url, api_key, action):
+            seen.append((base_url, action))
+            return 200, {"status": "ok"}
+
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   command_fn=fn)
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(u for u, _ in seen), ["http://a", "http://b"])
+        self.assertEqual(body["ok"], 2)
+
+    def test_a_worker_selector_targets_exactly_one(self):
+        seen = []
+
+        def fn(base_url, api_key, action):
+            seen.append(base_url)
+            return 200, {"status": "ok"}
+
+        fleet.command(self.db, _FakeSettings(), "pause", worker="s2",
+                      command_fn=fn)
+        self.assertEqual(seen, ["http://b"])
+
+    def test_an_unknown_worker_is_a_404_not_a_silent_no_op(self):
+        """Pausing a typo'd worker name must not report success -- an operator
+        would believe a stack was paused while it kept downloading."""
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   worker="nope",
+                                   command_fn=MagicMock())
+        self.assertEqual(code, 404)
+
+    def test_a_partial_failure_is_reported_as_partial(self):
+        """207, not 200 and not 502: some stacks took the command and some did
+        not, and an operator must be able to tell that from both."""
+        def fn(base_url, api_key, action):
+            if base_url == "http://b":
+                return 502, {"error": "unreachable"}
+            return 200, {"status": "ok"}
+
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   command_fn=fn)
+        self.assertEqual(code, 207)
+        self.assertEqual(body["ok"], 1)
+        self.assertEqual(body["failed"], ["s2"])
+
+    def test_every_worker_failing_is_a_502(self):
+        code, body = fleet.command(
+            self.db, _FakeSettings(), "pause",
+            command_fn=lambda b, k, a: (502, {"error": "down"}))
+        self.assertEqual(code, 502)
+
+    def test_a_raising_worker_counts_as_failed(self):
+        """fan_out's backstop returns a dict with no `code`. It must not be
+        mistaken for a success -- an operator would read a crashed call as a
+        stack that accepted the command."""
+        def fn(base_url, api_key, action):
+            if base_url == "http://b":
+                raise RuntimeError("boom")
+            return 200, {"status": "ok"}
+
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   command_fn=fn)
+        self.assertEqual(code, 207)
+        self.assertEqual(body["failed"], ["s2"])
+
+
+class FleetStatsTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_worker("s1", base_url="http://a")
+        self.db.upsert_worker("s2", base_url="http://b")
+
+    def test_numeric_totals_are_summed_across_workers(self):
+        def fn(base_url, api_key, window=None, **kw):
+            n = 3 if base_url == "http://a" else 4
+            return {"configured": True, "reachable": True,
+                    "totals": {"imported": n, "failed": 1}}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual(got["totals"]["imported"], 7)
+        self.assertEqual(got["totals"]["failed"], 2)
+
+    def test_the_per_worker_breakdown_survives(self):
+        """'Which stack is actually producing' is the first question a fleet
+        invites, and a summed total cannot answer it."""
+        def fn(base_url, api_key, window=None, **kw):
+            n = 3 if base_url == "http://a" else 4
+            return {"configured": True, "reachable": True,
+                    "totals": {"imported": n}}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual(got["workers"]["s1"]["totals"]["imported"], 3)
+        self.assertEqual(got["workers"]["s2"]["totals"]["imported"], 4)
+
+    def test_an_unreachable_worker_contributes_nothing_but_is_listed(self):
+        """It must not silently vanish from the breakdown: a stack producing
+        zero and a stack Seekr cannot reach look identical in a total, and are
+        completely different problems."""
+        def fn(base_url, api_key, window=None, **kw):
+            if base_url == "http://b":
+                return {"configured": True, "reachable": False,
+                        "error": "connection refused"}
+            return {"configured": True, "reachable": True,
+                    "totals": {"imported": 3}}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual(got["totals"]["imported"], 3)
+        self.assertIn("s2", got["workers"])
+        self.assertFalse(got["workers"]["s2"]["reachable"])
+
+    def test_non_numeric_values_are_not_summed(self):
+        """Summing must never invent a value. A string or a list in totals is
+        left out rather than concatenated into nonsense."""
+        def fn(base_url, api_key, window=None, **kw):
+            return {"configured": True, "reachable": True,
+                    "totals": {"imported": 1, "window": "24h"}}
+
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=fn)
+        self.assertEqual(got["totals"]["imported"], 2)
+        self.assertNotIn("window", got["totals"])
+
+    def test_the_window_is_forwarded_to_every_worker(self):
+        seen = []
+
+        def fn(base_url, api_key, window=None, **kw):
+            seen.append(window)
+            return {"configured": True, "reachable": True, "totals": {}}
+
+        fleet.stats(self.db, _FakeSettings(), window="7d", stats_fn=fn)
+        self.assertEqual(seen, ["7d", "7d"])
+
+    def test_no_workers_is_a_renderable_empty_aggregate(self):
+        self.db.forget_worker("s1")
+        self.db.forget_worker("s2")
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=MagicMock())
+        self.assertEqual(got["totals"], {})
+        self.assertFalse(got["reachable"])
+        self.assertEqual(got["worker_count"], 0)
+
+
+try:
+    from starlette.testclient import TestClient
+    _HAS_TESTCLIENT = True
+except ImportError:                                   # pragma: no cover
+    _HAS_TESTCLIENT = False
+
+_KEY = "testkey"
+_HEADERS = {"X-API-Key": _KEY}
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FleetRoutesTest(_DBFixture):
+    """The registry CRUD and the fleet-shaped downloader endpoints.
+
+    Every request carries X-API-Key: /downloader is in webauth's
+    _PROTECTED_API_PREFIXES, so it is never open to an anonymous caller even
+    when SEEKR_API_KEY is unset. The registry inherits that boundary -- it
+    holds each stack's api_key.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import main
+        self._main = main
+        self._saved = (main.db, main.SEEKR_API_KEY)
+        main.db = self.db
+        main.SEEKR_API_KEY = _KEY
+        self.client = TestClient(main.app)
+
+    def tearDown(self):
+        self._main.db, self._main.SEEKR_API_KEY = self._saved
+        super().tearDown()
+
+    def test_the_registry_is_never_open_to_an_anonymous_caller(self):
+        """It holds every stack's api_key and drives their run/pause/import."""
+        self.assertEqual(self.client.get("/downloader/workers").status_code,
+                         403)
+
+    def test_workers_can_be_registered_listed_and_forgotten(self):
+        r = self.client.put("/downloader/workers/s1", headers=_HEADERS,
+                            json={"base_url": "http://a:8265", "api_key": "k"})
+        self.assertEqual(r.status_code, 200)
+        listed = self.client.get("/downloader/workers",
+                                 headers=_HEADERS).json()["workers"]
+        self.assertEqual([w["name"] for w in listed], ["s1"])
+        self.assertEqual(self.client.delete("/downloader/workers/s1",
+                                            headers=_HEADERS).status_code, 200)
+        self.assertEqual(self.client.delete("/downloader/workers/s1",
+                                            headers=_HEADERS).status_code, 404)
+
+    def test_the_api_key_is_never_listed_back(self):
+        """It is a secret in the settings catalogue (KIND_SECRET) and must not
+        become readable just because it moved into a table."""
+        self.client.put("/downloader/workers/s1", headers=_HEADERS,
+                        json={"base_url": "http://a", "api_key": "supersecret"})
+        body = self.client.get("/downloader/workers", headers=_HEADERS).text
+        self.assertNotIn("supersecret", body)
+        listed = self.client.get("/downloader/workers",
+                                 headers=_HEADERS).json()["workers"]
+        self.assertTrue(listed[0]["has_api_key"])
+
+    def test_a_put_naming_only_enabled_keeps_the_base_url(self):
+        """The operator-facing half of the None-means-unchanged rule: a PUT
+        that disables a stack must not silently disconnect it."""
+        self.client.put("/downloader/workers/s1", headers=_HEADERS,
+                        json={"base_url": "http://a", "api_key": "k"})
+        self.client.put("/downloader/workers/s1", headers=_HEADERS,
+                        json={"enabled": False})
+        row = self.db.list_workers()[0]
+        self.assertEqual(row["base_url"], "http://a")
+        self.assertEqual(row["enabled"], 0)
+
+    def test_status_is_always_200_even_with_no_workers(self):
+        r = self.client.get("/downloader/status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["reachable"])
+
+    def test_status_is_fleet_shaped(self):
+        r = self.client.get("/downloader/status", headers=_HEADERS).json()
+        self.assertIn("workers", r)
+        self.assertIn("worker_count", r)
+
+    def test_a_blank_worker_name_is_rejected(self):
+        self.assertEqual(
+            self.client.put("/downloader/workers/%20", headers=_HEADERS,
+                            json={"base_url": "http://a"}).status_code, 422)
+
+    def test_a_command_takes_an_optional_worker_selector(self):
+        """?worker= is how an operator pauses ONE stack. A name that is not a
+        registered, enabled, reachable worker is a 404, never a quiet no-op."""
+        r = self.client.post("/downloader/pause?worker=nope", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+
+class CommandConfigurationFaultTest(_DBFixture):
+    """A configuration fault is not a bad gateway.
+
+    downloader.command answers the single-stack version of "you have not set
+    SOULARR_API_KEY" with a 400. Flattening that to 502 because the fleet layer
+    only knows "nobody accepted it" would send an operator hunting for a dead
+    host that does not exist.
+    """
+
+    def test_no_workers_at_all_reports_what_the_single_stack_layer_reports(self):
+        """It asks downloader.command with no URL rather than inventing a
+        second wording, so the 400 and its message stay identical to the
+        single-stack answer an operator already knows."""
+        seen = []
+
+        def fn(base_url, api_key, action):
+            seen.append((base_url, api_key, action))
+            return 400, {"ok": False, "configured": False,
+                         "error": "downloader not configured: set SOULARR_URL"}
+
+        code, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                   command_fn=fn)
+        self.assertEqual(seen, [(None, None, "pause")])
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertIn("set SOULARR_URL", body["error"])
+
+    def test_a_unanimous_4xx_is_carried_up(self):
+        self.db.upsert_worker("s1", base_url="http://a")
+        self.db.upsert_worker("s2", base_url="http://b")
+        code, _ = fleet.command(
+            self.db, _FakeSettings(), "pause",
+            command_fn=lambda b, k, a: (400, {"ok": False,
+                                              "error": "set SOULARR_API_KEY"}))
+        self.assertEqual(code, 400)
+
+    def test_a_mixed_failure_is_still_a_502(self):
+        """One stack misconfigured and one unreachable is not one fault."""
+        self.db.upsert_worker("s1", base_url="http://a")
+        self.db.upsert_worker("s2", base_url="http://b")
+
+        def fn(base_url, api_key, action):
+            return (400 if base_url == "http://a" else 502), {"ok": False}
+
+        code, _ = fleet.command(self.db, _FakeSettings(), "pause",
+                                command_fn=fn)
+        self.assertEqual(code, 502)
+
+    def test_a_unanimous_5xx_stays_a_502(self):
+        self.db.upsert_worker("s1", base_url="http://a")
+        code, _ = fleet.command(
+            self.db, _FakeSettings(), "pause",
+            command_fn=lambda b, k, a: (503, {"ok": False}))
+        self.assertEqual(code, 502)
