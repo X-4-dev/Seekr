@@ -116,6 +116,12 @@
                when it genuinely changes. #}
             <span class="muted queue-progress__pct" aria-hidden="true">{{ st.percent }}%</span>
             {% endif %}
+            {# Which stack is pulling this album. Rendered only once there IS a
+               fleet: a single-stack deployment would otherwise grow a column of
+               "default" labels that answer a question nobody can ask yet. #}
+            {% if show_worker and st and st.worker %}
+            <span class="muted queue-worker" title="Downloading on {{ st.worker }}">{{ st.worker }}</span>
+            {% endif %}
             {% endif %}
             <span class="badge">{{ al.release_type }}</span>
             {# hx-confirm is inherited from the remove-form; cancel it here so

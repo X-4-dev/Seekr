@@ -6416,6 +6416,146 @@ class SearchPartialTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FleetPanelTest(_RouteFixture):
+    """The downloader panel's per-worker table (fleet phase 2). Every
+    registered stack appears, including the ones fleet.status cannot query --
+    a row that silently vanishes is worse than one reading "no URL set"."""
+
+    def test_the_panel_lists_each_worker(self):
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("stack-alpha", html)
+        self.assertIn("stack-beta", html)
+
+    def test_a_disabled_worker_is_shown_but_marked(self):
+        """It must not simply disappear -- an operator who disabled a stack
+        needs to see that it is disabled, not wonder where it went."""
+        self.db.upsert_worker("paused-stack", base_url="http://a:8265",
+                              enabled=False)
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("paused-stack", html)
+        self.assertIn("disabled", html)
+
+    def test_a_worker_that_claimed_before_being_registered_is_shown(self):
+        """touch_worker creates it with no base_url, so fleet.status never
+        queries it. An unexpected stack is exactly what an operator needs to
+        see."""
+        self.db.touch_worker("surprise")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("surprise", html)
+        self.assertIn("no URL set", html)
+
+    def test_the_api_key_never_reaches_the_page(self):
+        self.db.upsert_worker("s1", base_url="http://a:8265",
+                              api_key="supersecret")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertNotIn("supersecret", html)
+
+    def test_a_workers_claim_count_is_shown(self):
+        """"How much work is this stack holding" is the fleet question the
+        wanted list cannot answer once there is more than one."""
+        artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(artist_id)[0]["id"]
+        self.db.set_album_wanted(album_id, True)
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        self.db.claim_wanted_albums("s1", 1)
+        rows = web._fleet_worker_rows(self.db, {"workers": {}})
+        self.assertEqual(rows[0]["claims"], 1)
+
+    def test_a_single_stack_deployment_grows_no_worker_table(self):
+        """With nothing registered the fleet resolves from SOULARR_URL alone.
+        The panel must read exactly as it did before phase 2 rather than
+        sprouting a one-row table about a stack the operator never named."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value={"configured": True, "reachable": True,
+                                        "exists": True, "state": "running",
+                                        "heartbeat_age": 4.0, "stale": False}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertNotIn("fleet-workers", html)
+
+    def test_the_stream_route_accepts_a_worker(self):
+        """Per-worker, not merged: interleaving N stacks' logs creates an
+        ordering problem worth more than the convenience (spec 7.2)."""
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        r = self.client.get("/ui/downloader/stream?worker=s1",
+                            headers=_HEADERS)
+        self.assertIn(r.status_code, (200, 502))
+
+    def test_the_stream_route_404s_an_unknown_worker(self):
+        """An empty stream would read as 'this stack is quiet'."""
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        r = self.client.get("/ui/downloader/stream?worker=nope",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueWorkerColumnTest(_RouteFixture):
+    """"Which stack is pulling this album" — the question the Queue page
+    exists to answer once there is more than one (spec §7.3)."""
+
+    def setUp(self):
+        super().setUp()
+        artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self):
+        return {"configured": True, "reachable": True, "supported": True,
+                "error": None, "updated_at": "2026-08-31T00:00:00+00:00",
+                "albums": [{"album_id": self.album_id, "state": "downloading",
+                            "artist": "Radiohead", "title": "Kid A",
+                            "files": 9, "bytes_done": 50, "bytes_total": 100}]}
+
+    def test_a_fleet_labels_the_row_with_its_worker(self):
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            html = self.client.get("/ui/queue", headers=_HEADERS).text
+        self.assertIn("queue-worker", html)
+        self.assertIn("stack-beta", html)
+
+    def test_a_single_stack_deployment_grows_no_worker_label(self):
+        """It would be a column of "default" answering a question nobody can
+        ask yet."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            html = self.client.get("/ui/queue", headers=_HEADERS).text
+        self.assertIn("Downloading", html)          # the row still renders
+        self.assertNotIn("queue-worker", html)
+
+    def test_the_15s_tick_agrees_with_the_full_render(self):
+        """The poll patches badges into rows the full render produced. If the
+        two disagreed about which stacks exist, a row would be repainted with
+        another worker's state."""
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            states = self.client.get("/ui/partials/queue-states",
+                                     headers=_HEADERS).json()["states"]
+        self.assertEqual(states[str(self.album_id)]["worker"], "stack-beta")
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class QueuePageTest(_RouteFixture):
     """/ui/queue — seekr's wanted rows joined to Soularr's live per-album state
     by album id. The page is seekr data first: a downloader that is missing,

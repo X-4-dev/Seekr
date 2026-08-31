@@ -51,6 +51,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    PlainTextResponse,
     RedirectResponse,
     StreamingResponse,
 )
@@ -60,6 +61,7 @@ import art_cache
 import artistmerge
 import artistsplit
 import downloader
+import fleet
 import settings as settings_catalog
 import storage
 import webauth
@@ -1010,8 +1012,9 @@ def _status_strip_alerts(request: Request) -> list[dict]:
     alert was left out for that reason. See `db.count_dead_at_source()`.
     """
     db = request.app.state.db
-    base_url, key = _downloader_config(request)
-    live = downloader.queue(base_url, key)
+    # The whole fleet, so a partly-down pool does not read here as a total
+    # outage; fleet.queue's error names how many stacks are gone.
+    live = fleet.queue(db, settings_catalog)
     alerts: list[dict] = []
     if live.get("configured") and not live.get("reachable"):
         alerts.append({
@@ -4439,7 +4442,11 @@ def _queue_state_index(live: dict) -> dict[int, dict]:
             entry.get("state"), _QUEUE_STATE_DEFAULT
         )
         index[album_id] = {
+            # **entry already carries fleet.queue's `worker` tag; named again
+            # so the template's dependency on it is visible here rather than
+            # only in whatever downloader.queue happened to return.
             **entry, "label": label, "css": css,
+            "worker": entry.get("worker"),
             "percent": _queue_percent(entry),
         }
     return index
@@ -4449,8 +4456,9 @@ def _queue_context(request: Request, db) -> dict:
     """Everything both the Queue page and its polling fragment render: seekr's
     own wanted groups, the downloader's transport state (for the banner), and
     the per-album live states to hang off each row."""
-    base_url, key = _downloader_config(request)
-    live = downloader.queue(base_url, key)
+    # The whole fleet's queues, unioned and tagged by worker. With no registry
+    # rows this resolves the single SOULARR_URL stack and behaves as before.
+    live = fleet.queue(db, settings_catalog)
     states = _queue_state_index(live)
     wanted = _wanted_context(db)
     return {
@@ -4462,6 +4470,9 @@ def _queue_context(request: Request, db) -> dict:
         # be a wall of "Waiting" rows implying the downloader had said so — a
         # confident wrong answer where the honest one is "we don't know".
         "show_live": bool(live.get("supported")) and not live.get("stale"),
+        # Only worth a column once there IS a fleet. A single-stack deployment
+        # would otherwise grow a row of "default" labels saying nothing.
+        "show_worker": (live.get("worker_count") or 0) > 1,
         # Scoped to rows this page actually renders, which is not the same as
         # the size of the downloader's grab list: Soularr can still be holding
         # an album that has since been downloaded, un-wanted or removed, and
@@ -4551,8 +4562,7 @@ def partial_queue_states(request: Request):
     """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    base_url, key = _downloader_config(request)
-    live = downloader.queue(base_url, key)
+    live = fleet.queue(request.app.state.db, settings_catalog)
     states = _queue_state_index(live)
     return JSONResponse(
         {
@@ -4882,7 +4892,67 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         # entry does not error, it silently renders the idle branch. Absent on
         # Soularr builds predating the feature, which is the idle branch too.
         "force_import": result.get("force_import"),
+        # Fleet phase 2. Additive: a single-stack deployment resolves one
+        # worker from SOULARR_URL and gets an empty worker_rows, so the panel
+        # renders exactly as it did before. Like every entry above, these are
+        # part of an ALLOWLIST -- a key not copied here reaches the template as
+        # Undefined, which is falsy, so the fleet table would silently vanish
+        # rather than error.
+        "workers": result.get("workers") or {},
+        "worker_rows": result.get("worker_rows") or [],
+        "workers_up": result.get("workers_up"),
+        "workers_down": result.get("workers_down"),
+        "stale_workers": result.get("stale_workers") or [],
     }
+
+
+def _fleet_worker_rows(db, result: dict) -> list[dict]:
+    """Every registered worker, merged with whatever live status we got.
+
+    Registry rows that are disabled, or that have no base_url yet (created by
+    touch_worker when a stack claimed before an operator registered it), have
+    no live status and never reach fleet.status's `workers`. They belong on the
+    page regardless: an unexpected stack and a deliberately disabled one are
+    both things an operator needs to see, and a row that silently vanishes is
+    worse than one that reads "no URL set".
+
+    Empty for a deployment with no registry rows at all -- the panel then reads
+    exactly as it did before phase 2 rather than sprouting a one-row table
+    about a stack the operator never named.
+    """
+    registered = db.list_workers()
+    if not registered:
+        return []
+    live = result.get("workers") or {}
+    claims = db.claim_counts_by_worker()
+    rows = []
+    for row in registered:
+        name = row["name"]
+        status = live.get(name) or {}
+        rows.append({
+            "name": name,
+            "enabled": bool(row["enabled"]),
+            "configured": bool((row["base_url"] or "").strip()),
+            "reachable": bool(status.get("reachable")),
+            "paused": (status.get("state") or "").lower() == "paused",
+            "heartbeat_age": status.get("heartbeat_age"),
+            "claims": claims.get(name, 0),
+            "last_seen": row["last_seen"],
+            "error": status.get("error"),
+        })
+    # A worker resolved from SOULARR_URL has no registry row at all.
+    known = {r["name"] for r in rows}
+    for name, status in sorted(live.items()):
+        if name not in known:
+            rows.append({
+                "name": name, "enabled": True, "configured": True,
+                "reachable": bool(status.get("reachable")),
+                "paused": (status.get("state") or "").lower() == "paused",
+                "heartbeat_age": status.get("heartbeat_age"),
+                "claims": claims.get(name, 0),
+                "last_seen": None, "error": status.get("error"),
+            })
+    return rows
 
 
 def _downloader_config(request: Request) -> tuple[Optional[str], Optional[str]]:
@@ -4897,8 +4967,13 @@ def _downloader_status_response(request: Request, *, flash: Optional[dict] = Non
     """Fetch Soularr's status and render the polling panel partial. Shared by
     the page's load probe, its own poll, and the command routes (which add a
     flash for the action's outcome)."""
-    base_url, api_key = _downloader_config(request)
-    view = _downloader_view(downloader.status(base_url), has_key=bool(api_key))
+    db = request.app.state.db
+    _, api_key = _downloader_config(request)
+    # The POOL view. fleet.status keeps the flat single-stack keys the view's
+    # allowlist reads, so a deployment with no registry rows renders unchanged.
+    result = fleet.status(db, settings_catalog)
+    result["worker_rows"] = _fleet_worker_rows(db, result)
+    view = _downloader_view(result, has_key=bool(api_key))
     return templates.TemplateResponse(
         request, "_downloader_status.html",
         _ctx(request, dl=view, flash=flash),
@@ -5002,15 +5077,32 @@ def partial_import_activity(request: Request):
 
 
 @router.get("/ui/downloader/stream", include_in_schema=False)
-def downloader_stream(request: Request):
-    """Proxy Soularr's GET /stream SSE log tail to the browser. The generator
+def downloader_stream(request: Request, worker: Optional[str] = None):
+    """Proxy one stack's GET /stream SSE log tail to the browser. The generator
     blocks a thread for the life of the connection — acceptable for an
-    admin-only debug panel with at most one or two concurrent viewers."""
+    admin-only debug panel with at most one or two concurrent viewers.
+
+    Deliberately ONE worker's stream, never a merge: interleaving N stacks'
+    logs by arrival time produces an ordering that is wrong in exactly the
+    situations you would read it for (spec §7.2). With no ?worker= this takes
+    the first, which for a single-stack deployment is the same stack it streams
+    today."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    base_url, api_key = _downloader_config(request)
+    db = request.app.state.db
+    workers = fleet.resolve_workers(db, settings_catalog)
+    if worker is not None:
+        workers = [w for w in workers if w.name == worker]
+    if not workers:
+        # Saying so beats an empty stream, which reads as "this stack is
+        # quiet" — the opposite of what a misnamed worker means.
+        return PlainTextResponse(
+            f"no such download worker: {worker}" if worker
+            else "no download workers configured",
+            status_code=status.HTTP_404_NOT_FOUND)
+    target = workers[0]
     return StreamingResponse(
-        downloader.log_stream(base_url, api_key),
+        downloader.log_stream(target.base_url, target.api_key),
         media_type="text/event-stream",
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
     )

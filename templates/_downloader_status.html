@@ -53,6 +53,40 @@
     {% endif %}
   {% endif %}
 
+  {# The fleet, when there is one. Empty for a deployment with no registry rows,
+     which then renders exactly as it did before phase 2. Every REGISTERED stack
+     is listed, including ones fleet.status could not query: a disabled stack and
+     one that claimed before an operator registered it are both things an
+     operator needs to see, and a row that silently vanishes is worse than one
+     reading "no URL set". #}
+  {% if dl.worker_rows %}
+  <table class="fleet-workers">
+    <thead>
+      <tr>
+        <th>Worker</th><th>State</th><th>Heartbeat</th>
+        <th>Claims</th><th>Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for w in dl.worker_rows %}
+      <tr class="{{ 'is-down' if w.enabled and w.configured and not w.reachable else '' }}">
+        <td>{{ w.name }}</td>
+        <td>
+          {%- if not w.enabled %}disabled
+          {%- elif not w.configured %}no URL set
+          {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
+          {%- elif w.paused %}paused
+          {%- else %}running{% endif -%}
+        </td>
+        <td>{{ '%.0fs'|format(w.heartbeat_age) if w.heartbeat_age is not none else '—' }}</td>
+        <td>{{ w.claims }}</td>
+        <td>{{ w.last_seen or '—' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
   {% if dl.configured %}
   <div class="controls dl-controls">
     {% if dl.can_command %}

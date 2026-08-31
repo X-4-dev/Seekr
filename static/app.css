@@ -2432,6 +2432,42 @@ tr.is-disabled:hover { opacity: 1; }
   letter-spacing: 0.03em;
 }
 .dl-meta { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.85rem; }
+/* The fleet's per-worker table. Present only once stacks are registered, so a
+   single-stack deployment's panel is untouched. */
+.fleet-workers {
+  width: 100%;
+  margin-top: 1.1rem;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.fleet-workers th,
+.fleet-workers td {
+  text-align: left;
+  padding: 0.4rem 0.7rem 0.4rem 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.fleet-workers th {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.fleet-workers td:first-child { font-family: var(--mono); color: var(--fg-dim); }
+.fleet-workers td:nth-child(3),
+.fleet-workers td:nth-child(4) { font-family: var(--mono); }
+/* A stack an operator configured and enabled but seekr cannot reach. Disabled
+   and not-yet-configured rows are deliberately NOT flagged: they read as
+   intended states, and colouring them red trains people to ignore the colour. */
+.fleet-workers tr.is-down td { color: var(--coral); }
+
+/* Which stack is pulling a queue row. Quiet by design — it sits beside the
+   state badge that carries the information the eye is actually scanning for. */
+.queue-worker {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
 .dl-controls { margin-top: 1.1rem; }
 .dl-flash {
   color: var(--fg);
