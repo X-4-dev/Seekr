@@ -1149,6 +1149,23 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     elif outcome == "download_fail":
         no_match_ids.add(album["id"])
     else:  # failed_grab (worker crash)
+        # NOTE FOR ANYONE ADDING A NEW FAILURE MODE ABOVE: this branch is an
+        # AMPLIFIER. account_failed_album removes the album from Seekr's wanted
+        # list (immediately when the denylist is off, else at
+        # max_search_failures), so ANY unexpected exception in _admit_one --
+        # including one that says nothing about whether the album is obtainable
+        # -- ends with the album deleted from the queue.
+        #
+        # That is not theoretical. A Seekr endpoint once returned albums without
+        # their `media` track listing; _match_album raised KeyError, landed
+        # here, and every claimed album was silently un-wanted while the claim
+        # machinery looked perfectly healthy. See
+        # docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md.
+        #
+        # So: a new outcome that means "this stack is not going to handle the
+        # album" needs its OWN branch returning 0 without accounting (as
+        # "abandoned" does). Falling through to here converts "we could not try"
+        # into "it does not exist".
         failed_grab.append(album)
         no_match_ids.add(album["id"])
         soularr.account_failed_album(album)

@@ -3357,7 +3357,21 @@ class Database:
     @staticmethod
     def _album_summary(row: sqlite3.Row) -> dict:
         """The album fields the wanted/missing views share, minus tracks.
-        ``_hydrate_albums_with_tracks`` builds on this to attach ``media``."""
+        ``_hydrate_albums_with_tracks`` builds on this to attach ``media``.
+
+        **Do not return this from an endpoint the downloader reads.** Soularr's
+        matcher indexes ``album["media"]`` unconditionally, so a summary payload
+        raises ``KeyError`` in its admit worker — and that worker's crash path
+        accounts the album as a miss, which UN-WANTS it. A payload missing this
+        one key therefore deletes albums from the queue, quietly, while every
+        other mechanic looks healthy. It happened once already, to
+        ``claim_wanted_albums``; see
+        ``docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md``.
+
+        Any new downloader-facing route returns
+        :meth:`_hydrate_albums_with_tracks`, and pins itself against
+        ``get_all_wanted_missing`` with a contract test.
+        """
         return {
             "id": row["id"],
             "title": row["title"],
