@@ -305,6 +305,29 @@ def queue(db, settings_catalog, *, queue_fn=None) -> dict:
     }
 
 
+def _command_error(action, workers, results, failed) -> str | None:
+    """Why a control action did not take, in the terms the operator needs.
+
+    At ONE stack its own message is the whole truth: "1 of 1 stack(s) did not
+    accept 'pause': default" tells an operator nothing they did not already
+    know, and hides the "Soularr unreachable: timed out" that would. With a
+    fleet the shape leads -- how much capacity refused -- with each stack's own
+    reason beside its name.
+    """
+    if not failed:
+        return None
+    details = []
+    for name in failed:
+        body = results[name].get("body") or {}
+        details.append((name, body.get("error") or results[name].get("error")))
+    if len(workers) == 1:
+        return (details[0][1]
+                or f"the download stack did not accept '{action}'")
+    return (f"{len(failed)} of {len(workers)} stack(s) did not accept "
+            f"'{action}': "
+            + ", ".join(f"{n} ({m})" if m else n for n, m in details))
+
+
 def command(db, settings_catalog, action, *, worker=None,
             command_fn=None) -> tuple[int, dict]:
     """Send a control action to the whole pool, or to one named worker.
@@ -360,9 +383,7 @@ def command(db, settings_catalog, action, *, worker=None,
     else:
         code = 200
     return code, {"results": results, "ok": len(ok), "failed": failed,
-                  "error": (f"{len(failed)} of {len(workers)} stack(s) did not "
-                            f"accept '{action}': " + ", ".join(failed))
-                           if failed else None}
+                  "error": _command_error(action, workers, results, failed)}
 
 
 def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:

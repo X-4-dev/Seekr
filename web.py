@@ -5006,8 +5006,15 @@ def downloader_control(request: Request, action: str):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    base_url, api_key = _downloader_config(request)
-    code, body = downloader.command(base_url, api_key, action)
+    db = request.app.state.db
+    _, api_key = _downloader_config(request)
+    # The whole POOL, not the legacy SOULARR_URL host: once stacks are
+    # registered that host is not in the fan-out at all, so commanding it would
+    # leave the panel reporting one fleet while its buttons drove another.
+    # With no registry rows the fleet IS that stack, so a single-stack
+    # deployment's buttons behave exactly as before. Per-worker targeting from
+    # the UI is phase 5; the API already takes ?worker=.
+    code, body = fleet.command(db, settings_catalog, action)
     if code == 200:
         message = {"run": "Run requested.", "pause": "Pausing — admission of "
                    "new albums suspended; in-flight downloads finish.",

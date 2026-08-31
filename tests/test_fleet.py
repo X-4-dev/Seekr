@@ -395,6 +395,27 @@ class FleetCommandTest(_DBFixture):
             command_fn=lambda b, k, a: (502, {"error": "down"}))
         self.assertEqual(code, 502)
 
+    def test_one_stacks_own_reason_survives(self):
+        """At N=1 "1 of 1 stack(s) did not accept 'pause'" tells an operator
+        nothing they did not already know, and hides the reason that would."""
+        self.db.forget_worker("s2")
+        _, body = fleet.command(
+            self.db, _FakeSettings(), "pause",
+            command_fn=lambda b, k, a: (502, {
+                "ok": False, "error": "Soularr unreachable: timed out"}))
+        self.assertEqual(body["error"], "Soularr unreachable: timed out")
+
+    def test_a_fleets_error_leads_with_the_shape_and_names_each_reason(self):
+        def fn(base_url, api_key, action):
+            if base_url == "http://b":
+                return 502, {"ok": False, "error": "timed out"}
+            return 200, {"ok": True}
+
+        _, body = fleet.command(self.db, _FakeSettings(), "pause",
+                                command_fn=fn)
+        self.assertIn("1 of 2", body["error"])
+        self.assertIn("s2 (timed out)", body["error"])
+
     def test_a_raising_worker_counts_as_failed(self):
         """fan_out's backstop returns a dict with no `code`. It must not be
         mistaken for a success -- an operator would read a crashed call as a
