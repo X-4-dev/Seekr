@@ -156,15 +156,29 @@ Check 'the dead source was reported as skipped' { @($sel2.SkippedSources) -conta
 Write-Host "  note  skipped sources reported: $skippedNote"
 
 Write-Host "`n== Ship: both copies reach the destination, second as (2) =="
+# Through the DESTINATION projection, not the raw fleet config: the fleet config has
+# no top-level LocalMusicDownloadRoot -- it lives under Destination -- so passing it
+# raw gave the transfer a null root and wrote relative to the current directory.
+# The checks below still passed, for entirely the wrong reason.
 $ship1 = InModuleScope PnPipeline -Parameters @{ c = $cfg; d = $s1dir } {
     param($c, $d)
-    $t = New-PnLocalTransfer -Config $c
-    $t.PushAlbum($d, 'Shared\Album')
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { $set.Destination().PushAlbum($d, 'Shared\Album') } finally { $set.Dispose() }
 }
 $ship2 = InModuleScope PnPipeline -Parameters @{ c = $cfg; d = $s2dir } {
     param($c, $d)
-    $t = New-PnLocalTransfer -Config $c
-    $t.PushAlbum($d, 'Shared\Album')
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { $set.Destination().PushAlbum($d, 'Shared\Album') } finally { $set.Dispose() }
+}
+# Anchored at the destination root, not just checked by leaf name: a null root still
+# produces 'Album' and 'Album (2)' as RELATIVE paths, so a leaf-only assertion passes
+# while the files land wherever the process happens to be running.
+Check 'both copies landed under the destination root' {
+    ($ship1.RemotePath -like "$dest*") -and ($ship2.RemotePath -like "$dest*")
+}
+Check 'the destination really holds both on disk' {
+    (Test-Path -LiteralPath (Join-Path $dest 'Shared\Album\s1a.flac')) -and
+    (Test-Path -LiteralPath (Join-Path $dest 'Shared\Album (2)\s2a.flac'))
 }
 Check 'the first copy took the plain path' { (Split-Path -Leaf $ship1.RemotePath) -eq 'Album' }
 Check 'the second copy took Album (2)' { (Split-Path -Leaf $ship2.RemotePath) -eq 'Album (2)' }
