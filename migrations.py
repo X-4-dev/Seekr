@@ -1607,6 +1607,43 @@ def _m035_artists_sort_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m036_album_claims(conn: sqlite3.Connection) -> None:
+    """Which worker currently holds an album. Fleet phase 1.
+
+    `album_id` is the PRIMARY KEY, not a plain column: one claim per album is
+    then enforced by the schema rather than by application logic, so two workers
+    racing to claim the same album produce an IntegrityError instead of two
+    valid-looking rows. Do not "relax" this into a compound key with `worker`.
+
+    Deliberately NOT a retry ledger. There is no attempt count, no outcome and
+    no backoff column, because failure still un-wants the album exactly as it
+    always has (see the design's D5) -- so the only question this table answers
+    is who holds what right now. A column recording failure here would create a
+    second, competing account of an album's fate.
+
+    ON DELETE CASCADE: a dedupe merge that deletes an album row takes its claim
+    with it. A claim naming a row that no longer exists could never be released
+    by its holder.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_claims (
+            album_id   INTEGER PRIMARY KEY
+                           REFERENCES albums(id) ON DELETE CASCADE,
+            worker     TEXT    NOT NULL,
+            claimed_at TEXT    NOT NULL,
+            renewed_at TEXT    NOT NULL,
+            expires_at TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_claims_expiry
+            ON album_claims(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_album_claims_worker
+            ON album_claims(worker);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1645,6 +1682,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("033_artists_local_source", _m033_artists_local_source, True),
     ("034_album_merges", _m034_album_merges, False),
     ("035_artists_sort_index", _m035_artists_sort_index, False),
+    ("036_album_claims", _m036_album_claims, False),
 ]
 
 

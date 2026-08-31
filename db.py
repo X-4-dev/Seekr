@@ -215,6 +215,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _iso_plus_seconds(iso_now: str, seconds: int) -> str:
+    """`iso_now` shifted by `seconds`, in exactly the format _now() produces.
+
+    Claim expiry is compared as a STRING against _now() in SQL, so both sides
+    must come out of the same formatter or the comparison silently misorders
+    and every lease is either immortal or already dead. Built by round-tripping
+    through _now()'s own isoformat() rather than by formatting independently,
+    so the two cannot drift apart.
+    """
+    return (datetime.fromisoformat(iso_now)
+            + timedelta(seconds=seconds)).isoformat()
+
+
 def _choose_survivor_keeping_catalogue(
     group: list[dict], catalogue: dict[int, int],
 ) -> dict:
@@ -3428,6 +3441,181 @@ class Database:
             if with_tracks:
                 return self._hydrate_albums_with_tracks(conn, rows)
             return [self._album_summary(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Claims (fleet phase 1)
+    #
+    # Which worker holds an album right now, and nothing else. The `wanted`
+    # flag stays the queue and DELETE /albums/{id}/wanted stays its only exit,
+    # so none of this may ever write `albums` -- see the fleet design's D5.
+    # ------------------------------------------------------------------
+
+    # The wanted-order clause, shared with get_all_wanted_missing. Manual
+    # priority leads; otherwise FIFO by when the artist was first added, so a
+    # newly added artist lands at the back rather than jumping ahead by name.
+    _WANTED_ORDER_BY = """
+        ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
+                 artist_added ASC, ar.id ASC,
+                 al.added_at ASC, al.year ASC, al.title ASC
+    """
+
+    def claim_wanted_albums(
+        self, worker: str, limit: int, ttl_seconds: int = 600,
+    ) -> list[dict]:
+        """Lease up to `limit` wanted albums to `worker`, in wanted order.
+
+        Selection and insertion happen in ONE write transaction: the select
+        alone would be a race, and album_claims' primary key is what makes the
+        loser of that race fail loudly instead of producing a second
+        valid-looking claim.
+
+        This never writes `albums`. A claim is a lease, not a state change --
+        the album stays wanted until the worker calls DELETE
+        /albums/{id}/wanted exactly as it always has (design D5).
+        """
+        if limit <= 0:
+            return []
+        now = _now()
+        expires = _iso_plus_seconds(now, ttl_seconds)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT al.id, al.title, al.year, al.release_type,
+                       al.mb_release_group_id,
+                       ar.id AS artist_id, ar.name AS artist_name,
+                       ar.priority AS artist_priority,
+                       MIN(al.added_at) OVER (PARTITION BY al.artist_id)
+                           AS artist_added
+                FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.wanted = 1
+                  AND al.monitored = 1 AND al.owned = 0
+                  AND NOT {_blocked_predicate('ar')}
+                  -- Already leased to someone (possibly this worker).
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c
+                      WHERE c.album_id = al.id AND c.expires_at > ?
+                  )
+                  -- Spec 5.2.1. Two rows naming the same `Artist/Album` handed
+                  -- to two workers is a guaranteed collision at the gather
+                  -- stage, and neither stack can detect it: they are different
+                  -- filesystems on different hosts. Keyed on the artist NAME,
+                  -- because the collision source is duplicate ARTIST rows --
+                  -- albums' UNIQUE(artist_id, normalized_title) means an
+                  -- id-based key could never fire.
+                  --
+                  -- `c2.worker <> ?` is load-bearing: ONE worker holding both
+                  -- is fine and must stay fine, since its own atomic beets
+                  -- publish already handles that case.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c2
+                      JOIN albums  a2  ON a2.id  = c2.album_id
+                      JOIN artists ar2 ON ar2.id = a2.artist_id
+                      WHERE c2.worker <> ?
+                        AND c2.expires_at > ?
+                        AND ar2.normalized_name = ar.normalized_name
+                        AND a2.normalized_title = al.normalized_title
+                  )
+                {self._WANTED_ORDER_BY}
+                LIMIT ?
+                """,
+                (now, worker, now, limit),
+            ).fetchall()
+            if not rows:
+                return []
+            conn.executemany(
+                """
+                INSERT INTO album_claims
+                    (album_id, worker, claimed_at, renewed_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    worker = excluded.worker,
+                    claimed_at = excluded.claimed_at,
+                    renewed_at = excluded.renewed_at,
+                    expires_at = excluded.expires_at
+                WHERE album_claims.expires_at <= excluded.claimed_at
+                """,
+                [(r["id"], worker, now, now, expires) for r in rows],
+            )
+            return [self._album_summary(r) for r in rows]
+
+    def renew_claims(
+        self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
+    ) -> list[int]:
+        """Extend this worker's claims. Returns the ids it does NOT hold.
+
+        That return value is the fence: a worker calls this on a timer and
+        abandons anything named in the result. An implementation that returns
+        [] unconditionally disables self-fencing fleet-wide and would look
+        correct in every single-worker test, which is why
+        test_renew_reports_ids_this_worker_does_not_hold exists.
+
+        An ALREADY-EXPIRED claim is not renewable. By the time a lease lapses
+        the album may have been handed to someone else, so resurrecting it here
+        would put two workers on one album -- exactly what the lease prevents.
+        The holder is told it lost the album, which is the truth.
+        """
+        if not album_ids:
+            return []
+        now = _now()
+        expires = _iso_plus_seconds(now, ttl_seconds)
+        placeholders = ",".join("?" * len(album_ids))
+        with self._tx() as conn:
+            conn.execute(
+                f"""
+                UPDATE album_claims
+                   SET renewed_at = ?, expires_at = ?
+                 WHERE worker = ? AND expires_at > ?
+                   AND album_id IN ({placeholders})
+                """,
+                (now, expires, worker, now, *album_ids),
+            )
+            held = {
+                r[0] for r in conn.execute(
+                    f"""
+                    SELECT album_id FROM album_claims
+                     WHERE worker = ? AND expires_at > ?
+                       AND album_id IN ({placeholders})
+                    """,
+                    (worker, now, *album_ids),
+                ).fetchall()
+            }
+        return [i for i in album_ids if i not in held]
+
+    def release_claims(self, worker: str, album_ids: list[int]) -> int:
+        """Drop this worker's claims. Returns how many rows went.
+
+        Carries no outcome on purpose (design D5): whether the album succeeded
+        or could not be obtained is already recorded by whether the worker
+        called DELETE /albums/{id}/wanted. A second account of that here could
+        disagree with the first.
+        """
+        if not album_ids:
+            return 0
+        placeholders = ",".join("?" * len(album_ids))
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"""
+                DELETE FROM album_claims
+                 WHERE worker = ? AND album_id IN ({placeholders})
+                """,
+                (worker, *album_ids),
+            )
+            return cur.rowcount
+
+    def expire_claims(self) -> int:
+        """Drop claims whose lease has run out. Returns how many went.
+
+        Touches album_claims and NOTHING ELSE. The album was and remains
+        wanted; it simply becomes claimable again. Adding an `albums` write to
+        this method -- for any reason -- breaks design D5: the reaper by
+        definition never hears from the worker, so it cannot know whether an
+        album was unobtainable, only that a stack went quiet.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM album_claims WHERE expires_at <= ?", (_now(),))
+            return cur.rowcount
 
     # ------------------------------------------------------------------
     # Genres (album-level, aggregated to artists)

@@ -1,0 +1,438 @@
+"""The claim table and the broker built on it (fleet phase 1).
+
+Claims answer exactly one question -- which worker holds this album right now.
+They are NOT a retry ledger: the `wanted` flag stays the queue and DELETE
+/albums/{id}/wanted stays its only exit. The tests that matter most here are the
+ones pinning what claims must NEVER do (un-want an album) and the ones that can
+only be established by running concurrent code, not by reading it.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import migrations
+from db import Database
+
+
+def _album_record(title: str, year: int | None = 2000, *,
+                  source: str = "discogs", source_priority: int = 0) -> dict:
+    """An upsert_albums payload row with all the required keys."""
+    return {
+        "title": title,
+        "year": year,
+        "thumb": None,
+        "release_type": "Album",
+        "source": source,
+        "source_priority": source_priority,
+        "discogs_master_id": None,
+        "discogs_release_id": None,
+        "mb_release_group_id": None,
+        "deezer_album_id": None,
+    }
+
+
+class _DBFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _artist(self, name: str, source: str = "discogs",
+                source_artist_id: str | None = None) -> int:
+        artist_id, _created = self.db.add_artist(
+            source=source,
+            source_artist_id=source_artist_id or name.lower().replace(" ", "-"),
+            name=name, monitor_mode="all",
+        )
+        return artist_id
+
+    def _album(self, artist_id: int, title: str, *, wanted: bool = True,
+               source: str = "discogs", source_priority: int = 0) -> int:
+        self.db.upsert_albums(artist_id, [
+            _album_record(title, source=source, source_priority=source_priority),
+        ])
+        album_id = next(r["id"] for r in self.db.get_albums_for_artist(artist_id)
+                        if r["title"] == title)
+        if wanted:
+            self.db.set_album_wanted(album_id, True)
+        return album_id
+
+
+class MigrationTest(_DBFixture):
+    def test_the_table_and_its_indexes_exist(self):
+        with self.db._ro() as conn:
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(album_claims)").fetchall()}
+            idx = {r[1] for r in conn.execute(
+                "PRAGMA index_list(album_claims)").fetchall()}
+        self.assertEqual(
+            cols,
+            {"album_id", "worker", "claimed_at", "renewed_at", "expires_at"},
+        )
+        self.assertIn("idx_album_claims_expiry", idx)
+        self.assertIn("idx_album_claims_worker", idx)
+
+    def test_the_migration_is_idempotent(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            migrations.run(conn)
+            migrations.run(conn)
+            n = conn.execute("SELECT COUNT(*) FROM album_claims").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(n, 0)
+
+    def test_one_claim_per_album_is_enforced_by_the_schema(self):
+        """The primary key IS the concurrency guard. If this ever becomes a
+        plain column, two workers can hold one album and nothing above this
+        layer would notice."""
+        album_id = self._album(self._artist("Alpha"), "First")
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_claims "
+                "(album_id, worker, claimed_at, renewed_at, expires_at) "
+                "VALUES (?, 'a', 't', 't', 't')", (album_id,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.db._tx() as conn:
+                conn.execute(
+                    "INSERT INTO album_claims "
+                    "(album_id, worker, claimed_at, renewed_at, expires_at) "
+                    "VALUES (?, 'b', 't', 't', 't')", (album_id,))
+
+    def test_deleting_an_album_takes_its_claim_with_it(self):
+        """ON DELETE CASCADE. A dedupe merge deletes album rows; a claim naming
+        a row that no longer exists could never be released by its holder."""
+        album_id = self._album(self._artist("Alpha"), "First")
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_claims "
+                "(album_id, worker, claimed_at, renewed_at, expires_at) "
+                "VALUES (?, 'a', 't', 't', 't')", (album_id,))
+            conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+            n = conn.execute(
+                "SELECT COUNT(*) FROM album_claims").fetchone()[0]
+        self.assertEqual(n, 0)
+
+
+_TTL = 600
+
+
+class _QueueFixture(_DBFixture):
+    """Two artists, three wanted albums. Artist order is FIFO by add date
+    unless a priority is set; albums follow by add date, year, title."""
+
+    def setUp(self):
+        super().setUp()
+        self.a1 = self._artist("Alpha")
+        self.a2 = self._artist("Beta")
+        self.alpha1 = self._album(self.a1, "First")
+        self.alpha2 = self._album(self.a1, "Second")
+        self.beta1 = self._album(self.a2, "Third")
+
+
+class ClaimTest(_QueueFixture):
+    def test_a_claim_returns_albums_in_wanted_order(self):
+        got = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in got],
+                         [self.alpha1, self.alpha2, self.beta1])
+
+    def test_manual_priority_still_leads(self):
+        """Claiming must not quietly reorder the queue the operator arranged."""
+        self.db.reorder_wanted_artists([self.a2, self.a1])
+        got = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in got],
+                         [self.beta1, self.alpha1, self.alpha2])
+
+    def test_limit_is_honoured(self):
+        got = self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=_TTL)
+        self.assertEqual(len(got), 2)
+
+    def test_a_non_positive_limit_claims_nothing(self):
+        self.assertEqual(self.db.claim_wanted_albums("w1", 0, _TTL), [])
+        self.assertEqual(self.db.claim_wanted_albums("w1", -1, _TTL), [])
+
+    def test_an_album_claimed_by_another_worker_is_not_offered(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        got = self.db.claim_wanted_albums("w2", limit=3, ttl_seconds=_TTL)
+        self.assertNotIn(self.alpha1, [a["id"] for a in got])
+
+    def test_an_expired_claim_makes_the_album_claimable_again(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=-1)
+        got = self.db.claim_wanted_albums("w2", limit=3, ttl_seconds=_TTL)
+        self.assertIn(self.alpha1, [a["id"] for a in got])
+
+    def test_a_blocked_artist_is_never_offered(self):
+        """The blocked predicate is what keeps a frozen artist out of the
+        download queue. A claim path that forgets it re-opens that door
+        silently -- the album downloads and nothing says why."""
+        self.db.add_artist_block(name="Alpha")
+        got = self.db.claim_wanted_albums("w1", limit=5, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in got], [self.beta1])
+
+    def test_an_owned_album_is_never_offered(self):
+        self.db.set_owned(self.alpha1, True)
+        got = self.db.claim_wanted_albums("w1", limit=5, ttl_seconds=_TTL)
+        self.assertNotIn(self.alpha1, [a["id"] for a in got])
+
+    def test_claiming_does_not_change_the_wanted_flag(self):
+        """D5: claims never touch `wanted`. If this fails, an album can leave
+        the queue without any account ever establishing it was unobtainable."""
+        self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL)
+        with self.db._ro() as conn:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM albums WHERE wanted = 1").fetchone()[0]
+        self.assertEqual(n, 3)
+
+    def test_a_second_claim_by_the_same_worker_skips_what_it_holds(self):
+        first = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        second = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL)
+        self.assertNotIn(first[0]["id"], [a["id"] for a in second])
+
+
+class ExpiryFormatTest(unittest.TestCase):
+    """Expiry is compared as a STRING against _now() in SQL.
+
+    _now() is `datetime.now(timezone.utc).isoformat()` -- microseconds and a
+    +00:00 suffix. If _iso_plus_seconds ever formats differently (a space
+    separator, seconds precision, a naive datetime), every lease comparison
+    silently misorders and claims become either immortal or instantly dead.
+    No claim test above would catch it, because they all use the same wrong
+    formatter on both sides.
+    """
+
+    def test_string_order_agrees_with_time_order(self):
+        from datetime import datetime as _dt
+
+        import db as db_module
+
+        now = db_module._now()
+        for seconds in (-600, -1, 1, 600, 86400):
+            with self.subTest(seconds=seconds):
+                shifted = db_module._iso_plus_seconds(now, seconds)
+                by_string = shifted > now
+                by_time = _dt.fromisoformat(shifted) > _dt.fromisoformat(now)
+                self.assertEqual(by_string, by_time)
+
+    def test_it_produces_the_same_shape_as_now(self):
+        import re
+
+        import db as db_module
+
+        shape = re.compile(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00$")
+        self.assertRegex(db_module._now(), shape)
+        self.assertRegex(
+            db_module._iso_plus_seconds(db_module._now(), 600), shape)
+
+
+class ClaimRaceTest(_QueueFixture):
+    def test_two_workers_claiming_at_once_never_both_get_one_album(self):
+        """MUST be driven concurrently against a real file-backed SQLite DB.
+        The single-threaded version of this test passes against an
+        implementation that selects and inserts in two transactions, which is
+        exactly the bug it is supposed to catch."""
+        import threading
+
+        results: list[list[int]] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def claim(worker: str):
+            try:
+                barrier.wait(timeout=5)
+                got = self.db.claim_wanted_albums(worker, limit=3,
+                                                  ttl_seconds=_TTL)
+                results.append([a["id"] for a in got])
+            except BaseException as exc:      # noqa: BLE001
+                errors.append(exc)
+            finally:
+                # _connect caches one connection PER THREAD and close() only
+                # releases the calling thread's, so without this the worker
+                # threads leave handles open and Windows refuses to unlink the
+                # temp DB in tearDown.
+                self.db.close()
+
+        threads = [threading.Thread(target=claim, args=(w,))
+                   for w in ("w1", "w2")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        flat = [i for r in results for i in r]
+        self.assertEqual(sorted(flat), sorted(set(flat)),
+                         f"an album was claimed twice: {results}")
+        with self.db._ro() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM album_claims").fetchone()[0]
+        self.assertEqual(n, len(flat))
+
+
+class CollisionGuardTest(_DBFixture):
+    """Two artist rows for ONE real artist, each with an album of the same
+    title. Different artist_id, same name -- so both publish to the same
+    `Artist/Album` directory, on two different hosts that cannot see each
+    other. This is the shape 73 overlapping groups were measured in.
+
+    Building this fixture as two albums under ONE artist row is impossible
+    (albums carry UNIQUE(artist_id, normalized_title)) and such a test would
+    pass while guarding nothing.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.dup_a = self._artist(
+            "Alex M.O.R.P.H.", source="musicbrainz", source_artist_id="dup-1")
+        self.dup_b = self._artist(
+            "Alex M.O.R.P.H.", source="discogs", source_artist_id="dup-2")
+        self.album_a = self._album(self.dup_a, "Phoenix Flying",
+                                   source="musicbrainz")
+        self.album_b = self._album(self.dup_b, "Phoenix Flying",
+                                   source="discogs", source_priority=1)
+
+    def test_the_fixture_really_is_two_rows_naming_one_directory(self):
+        """Guards the guard. If add_artist ever starts folding these into one
+        row, every test below would pass for the wrong reason."""
+        self.assertNotEqual(self.dup_a, self.dup_b)
+        with self.db._ro() as conn:
+            names = conn.execute(
+                "SELECT DISTINCT normalized_name FROM artists "
+                "WHERE id IN (?, ?)", (self.dup_a, self.dup_b)).fetchall()
+            titles = conn.execute(
+                "SELECT DISTINCT normalized_title FROM albums "
+                "WHERE id IN (?, ?)", (self.album_a, self.album_b)).fetchall()
+        self.assertEqual(len(names), 1, "the two artist rows fold differently")
+        self.assertEqual(len(titles), 1, "the two albums fold differently")
+
+    def test_two_workers_never_hold_colliding_albums_at_once(self):
+        first = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        self.assertEqual(len(first), 1)
+        second = self.db.claim_wanted_albums("w2", limit=5, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in second], [],
+                         "the colliding album was handed to a second worker")
+
+    def test_one_worker_may_hold_both(self):
+        """Its own atomic publish (beets P1) already handles two releases in
+        one process. Refusing this would make a single stack worse than it is
+        today for no gain."""
+        got = self.db.claim_wanted_albums("w1", limit=5, ttl_seconds=_TTL)
+        self.assertEqual(len(got), 2)
+
+    def test_the_guard_lapses_with_the_claim(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=-1)
+        got = self.db.claim_wanted_albums("w2", limit=5, ttl_seconds=_TTL)
+        self.assertEqual(len(got), 2)
+
+    def test_a_different_title_under_the_same_name_is_unaffected(self):
+        """The guard must not quarantine an artist wholesale -- only the
+        albums that actually name the same directory."""
+        other = self._album(self.dup_b, "Something Else", source="discogs")
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        got = self.db.claim_wanted_albums("w2", limit=5, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in got], [other])
+
+
+class RenewReleaseTest(_QueueFixture):
+    def test_renew_extends_and_reports_nothing_lost(self):
+        got = self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=_TTL)
+        ids = [a["id"] for a in got]
+        self.assertEqual(self.db.renew_claims("w1", ids, _TTL), [])
+
+    def test_renew_reports_ids_this_worker_does_not_hold(self):
+        """This return value IS the fence. A worker learns it was reassigned
+        only from here, so an implementation that returns [] on every call
+        silently disables self-fencing across the whole fleet."""
+        got = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        mine = got[0]["id"]
+        lost = self.db.renew_claims("w1", [mine, self.beta1], _TTL)
+        self.assertEqual(lost, [self.beta1])
+
+    def test_renew_does_not_steal_another_workers_claim(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        lost = self.db.renew_claims("w2", [self.alpha1], _TTL)
+        self.assertEqual(lost, [self.alpha1])
+        with self.db._ro() as conn:
+            owner = conn.execute(
+                "SELECT worker FROM album_claims WHERE album_id = ?",
+                (self.alpha1,)).fetchone()[0]
+        self.assertEqual(owner, "w1")
+
+    def test_renew_actually_pushes_the_expiry_out(self):
+        """A renew that reports success without moving expires_at leaves every
+        lease dying on its original schedule, which reads as a healthy worker
+        losing its albums for no reason."""
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=1)
+        with self.db._ro() as conn:
+            before = conn.execute(
+                "SELECT expires_at FROM album_claims WHERE album_id = ?",
+                (self.alpha1,)).fetchone()[0]
+        self.assertEqual(self.db.renew_claims("w1", [self.alpha1], _TTL), [])
+        with self.db._ro() as conn:
+            after = conn.execute(
+                "SELECT expires_at FROM album_claims WHERE album_id = ?",
+                (self.alpha1,)).fetchone()[0]
+        self.assertGreater(after, before)
+
+    def test_an_expired_claim_cannot_be_renewed(self):
+        """Once the lease lapses the album may already be someone else's. A
+        renew that resurrects it would hand it to two workers at once."""
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=-1)
+        self.assertEqual(self.db.renew_claims("w1", [self.alpha1], _TTL),
+                         [self.alpha1])
+
+    def test_release_is_idempotent_and_never_un_wants(self):
+        got = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        ids = [a["id"] for a in got]
+        self.assertEqual(self.db.release_claims("w1", ids), 1)
+        self.assertEqual(self.db.release_claims("w1", ids), 0)
+        with self.db._ro() as conn:
+            wanted = conn.execute(
+                "SELECT wanted FROM albums WHERE id = ?", (ids[0],)
+            ).fetchone()[0]
+        self.assertEqual(wanted, 1)
+
+    def test_release_does_not_drop_another_workers_claim(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        self.assertEqual(self.db.release_claims("w2", [self.alpha1]), 0)
+
+    def test_empty_id_lists_are_no_ops(self):
+        self.assertEqual(self.db.renew_claims("w1", [], _TTL), [])
+        self.assertEqual(self.db.release_claims("w1", []), 0)
+
+
+class ReaperTest(_QueueFixture):
+    def test_expired_claims_are_removed(self):
+        self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=-1)
+        self.assertEqual(self.db.expire_claims(), 2)
+
+    def test_live_claims_survive(self):
+        self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=_TTL)
+        self.assertEqual(self.db.expire_claims(), 0)
+
+    def test_the_reaper_never_un_wants_an_album(self):
+        """Design D5, and the single most important invariant in phase 1. The
+        reaper by definition never hears from the worker, so it cannot know
+        whether an album was unobtainable -- it only knows a stack went quiet.
+        Un-wanting here would lose albums on no evidence."""
+        got = self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=-1)
+        self.db.expire_claims()
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "SELECT wanted FROM albums WHERE id IN (?, ?)",
+                (got[0]["id"], got[1]["id"]),
+            ).fetchall()
+        self.assertEqual([r[0] for r in rows], [1, 1])
+
+    def test_an_expired_album_returns_to_the_front_of_the_queue(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=-1)
+        self.db.expire_claims()
+        got = self.db.claim_wanted_albums("w2", limit=1, ttl_seconds=_TTL)
+        self.assertEqual(got[0]["id"], self.alpha1)
