@@ -15,6 +15,37 @@
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
 
+    # --- A fleet: several download stacks, one destination -------------------
+    # The single-host form above IS one source, called 'default', that shares its
+    # host with the destination -- and it keeps working exactly as it always has.
+    # Uncomment the block below INSTEAD of SshHost/CompletedPath/MusicDownloadPath
+    # to gather from several stacks into one /music_download.
+    #
+    # Connection keys a source does not state for itself are inherited from the top
+    # level, so a fleet whose stacks share a key and a port writes them once.
+    #
+    # Name is LOAD-BEARING. It is recorded on every album in the batch manifest, it
+    # picks the connection a pull uses, and it scopes the local staging directory --
+    # two stacks that both hold `Artist/Album` stage separately and would otherwise
+    # merge into one album of mixed tracks.
+    #
+    # An unreachable source is SKIPPED, never read as empty: Assemble logs
+    # "skipped N unreachable source(s)" and builds the batch from the rest. A stack
+    # that quietly stops answering is the one fleet failure with no other symptom,
+    # so that line is worth watching for.
+    #
+    # Sources = @(
+    #     @{ Name = 'stack1'; SshHost = 'one.tailnet.example'; CompletedPath = '/completed'
+    #        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME' }
+    #     @{ Name = 'stack2'; SshHost = 'two.tailnet.example'; CompletedPath = '/completed'
+    #        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME' }
+    # )
+    # Destination = @{
+    #     SshHost = 'store.tailnet.example'
+    #     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    #     MusicDownloadPath = '/music_download'
+    # }
+
     # `Artist/Album` is not a unique key -- two different releases can arrive under one
     # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
     # so Ship files the second beside the first as 'Album (2)' rather than into it, and
