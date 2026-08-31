@@ -201,6 +201,55 @@ class ClaimTest(_QueueFixture):
         self.assertNotIn(first[0]["id"], [a["id"] for a in second])
 
 
+class ClaimPayloadContractTest(_QueueFixture):
+    """A claimed album must be the SAME SHAPE as one from GET /wanted.
+
+    It is the same payload reaching the same consumer. Soularr's matcher reads
+    album["media"] to score candidates, so a claim response built from
+    _album_summary (which is deliberately "minus tracks") raises KeyError in
+    the matcher -- and the admit worker catches that as a crash, which accounts
+    the album as a miss and UN-WANTS it. A missing key here silently deletes
+    albums from the queue.
+
+    MEASURED, not hypothetical: the first live run of the fleet stack filled
+    the log with `KeyError: 'media'` from _match_album and removed the albums
+    it was supposed to download.
+    """
+
+    def _seed_tracks(self, album_id: int) -> None:
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"},
+            {"medium_number": 1, "position": 2, "title": "Two"},
+        ])
+
+    def test_a_claimed_album_has_the_same_keys_as_a_wanted_one(self):
+        for album_id in (self.alpha1, self.alpha2, self.beta1):
+            self._seed_tracks(album_id)
+        wanted = {a["id"]: a for a in self.db.get_all_wanted_missing()}
+        claimed = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL)
+        self.assertTrue(claimed)
+        for album in claimed:
+            self.assertEqual(
+                sorted(album.keys()),
+                sorted(wanted[album["id"]].keys()),
+                "claim payload drifted from the /wanted payload",
+            )
+
+    def test_a_claimed_album_carries_its_track_listing(self):
+        self._seed_tracks(self.alpha1)
+        claimed = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        album = claimed[0]
+        self.assertIn("media", album)
+        titles = [t["title"] for m in album["media"] for t in m["tracks"]]
+        self.assertEqual(titles, ["One", "Two"])
+
+    def test_an_album_with_no_tracks_still_carries_the_key(self):
+        """Absent tracks must mean an empty listing, never a missing key --
+        the consumer indexes it unconditionally."""
+        claimed = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        self.assertIn("media", claimed[0])
+
+
 class ExpiryStorageTest(_QueueFixture):
     """expires_at is an INTEGER epoch, not one of the schema's TEXT ISO stamps.
 

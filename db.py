@@ -3562,7 +3562,18 @@ class Database:
                 """,
                 [(r["id"], worker, now, now, expires, now_epoch) for r in rows],
             )
-            return [self._album_summary(r) for r in rows]
+            # Hydrated, NOT _album_summary. A claim response must be the same
+            # shape GET /wanted returns, because it is the same payload reaching
+            # the same consumer: Soularr's matcher reads album["media"] to score
+            # candidates, and _album_summary is deliberately "minus tracks".
+            #
+            # Getting this wrong is not a soft failure. The matcher raises
+            # KeyError, the admit worker catches it as a crash, and the crash
+            # path accounts the album as a miss -- which UN-WANTS it. So a
+            # missing key here silently deletes albums from the queue.
+            # tests/test_album_claims.py::ClaimPayloadContractTest pins the two
+            # shapes together.
+            return self._hydrate_albums_with_tracks(conn, rows)
 
     def renew_claims(
         self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
