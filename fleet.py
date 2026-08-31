@@ -125,6 +125,45 @@ def _numbers(results: dict, names, key: str) -> list:
     return out
 
 
+# A worker claims or renews at least every claim_renew_interval (60s), so half
+# an hour of silence is ~30 missed heartbeats: comfortably not a blip, and well
+# short of the point where an operator would rather have found out sooner.
+STALE_WORKER_SECONDS = 1800
+
+
+def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
+                  now=None) -> list[dict]:
+    """Enabled workers that have not claimed, renewed or released recently.
+
+    This catches the failure a reachability check CANNOT: a stack whose API
+    still answers but whose daemon has stopped taking work. At two stacks that
+    is half the fleet's throughput gone while every panel reads healthy and the
+    wanted list still drains -- just at half rate, with nothing saying why.
+
+    Disabled workers are never reported: an operator who took a stack out does
+    not want to be told about it on every poll, and an alert that fires for an
+    intended state teaches people to ignore the alert.
+    """
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for row in db.list_workers(enabled_only=True):
+        try:
+            seen = datetime.fromisoformat(row["last_seen"])
+        except (TypeError, ValueError):
+            # An unparseable stamp is not evidence of silence. Skip it rather
+            # than alerting on a formatting bug.
+            log.warning("worker %s has an unparseable last_seen: %r",
+                        row["name"], row.get("last_seen"))
+            continue
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        silent = (now - seen).total_seconds()
+        if silent > max_silence_seconds:
+            out.append({"name": row["name"], "last_seen": row["last_seen"],
+                        "silent_for": silent})
+    return sorted(out, key=lambda w: w["name"])
+
+
 def status(db, settings_catalog, *, status_fn=None) -> dict:
     """Pool status, with each worker's own status beside it.
 
@@ -148,6 +187,10 @@ def status(db, settings_catalog, *, status_fn=None) -> dict:
             "worker_count": 0,
             "workers_up": 0,
             "workers_down": 0,
+            # Always present: web.py's view copies it through an ALLOWLIST, and
+            # an absent key would reach the template as Undefined -- falsy --
+            # hiding the warning forever rather than erroring once.
+            "stale_workers": [],
         }
     results = fan_out(workers, lambda w: status_fn(w.base_url))
     up = sorted(n for n, r in results.items() if r.get("reachable"))
@@ -194,6 +237,9 @@ def status(db, settings_catalog, *, status_fn=None) -> dict:
             f"{len(down)} of {len(workers)} download stack(s) unreachable: "
             + ", ".join(down)
         )
+    # Independent of reachability on purpose: a stack whose API answers while
+    # its daemon has stopped claiming is invisible to every other signal here.
+    pool["stale_workers"] = stale_workers(db)
     return pool
 
 

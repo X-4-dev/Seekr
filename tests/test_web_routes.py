@@ -6486,6 +6486,24 @@ class FleetPanelTest(_RouteFixture):
                                    headers=_HEADERS).text
         self.assertNotIn("fleet-workers", html)
 
+    def test_a_stack_that_stopped_taking_work_is_warned_about(self):
+        """The silent half-capacity failure: the API answers, the daemon does
+        not claim. Only last_seen shows it, so only this warning can."""
+        self.db.upsert_worker("gone-quiet", base_url="http://a:8265")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers "
+                         "SET last_seen = '2000-01-01T00:00:00+00:00'")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("stopped", html)
+        self.assertIn("gone-quiet", html)
+
+    def test_a_freshly_seen_stack_is_not_warned_about(self):
+        self.db.upsert_worker("busy", base_url="http://a:8265")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertNotIn("stopped taking work", html)
+
     def test_the_stream_route_accepts_a_worker(self):
         """Per-worker, not merged: interleaving N stacks' logs creates an
         ordering problem worth more than the convenience (spec 7.2)."""

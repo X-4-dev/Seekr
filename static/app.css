@@ -2432,6 +2432,11 @@ tr.is-disabled:hover { opacity: 1; }
   letter-spacing: 0.03em;
 }
 .dl-meta { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.85rem; }
+/* A stack that has stopped taking work. Deliberately .notice, not .error-box:
+   nothing has failed from seekr's side and the stack may be answering fine —
+   it is the daemon that went quiet. */
+.fleet-stale { margin: 0.8rem 0; }
+
 /* The fleet's per-worker table. Present only once stacks are registered, so a
    single-stack deployment's panel is untouched. */
 .fleet-workers {

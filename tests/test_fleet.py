@@ -632,3 +632,63 @@ class CommandConfigurationFaultTest(_DBFixture):
             self.db, _FakeSettings(), "pause",
             command_fn=lambda b, k, a: (503, {"ok": False}))
         self.assertEqual(code, 502)
+
+
+class StaleWorkerTest(_DBFixture):
+    def _silence(self, name):
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers "
+                         "SET last_seen = '2000-01-01T00:00:00+00:00' "
+                         "WHERE name = ?", (name,))
+
+    def test_a_recently_seen_worker_is_not_stale(self):
+        self.db.touch_worker("s1")
+        self.assertEqual(fleet.stale_workers(self.db), [])
+
+    def test_a_long_silent_worker_is_reported(self):
+        self.db.upsert_worker("s1", base_url="http://a")
+        self._silence("s1")
+        got = fleet.stale_workers(self.db)
+        self.assertEqual([w["name"] for w in got], ["s1"])
+        self.assertGreater(got[0]["silent_for"], 1800)
+
+    def test_a_disabled_worker_is_never_reported_stale(self):
+        """An operator who disabled a stack does not want to be told about it
+        every poll -- an alert that fires for an intended state trains people
+        to ignore it."""
+        self.db.upsert_worker("s1", base_url="http://a", enabled=False)
+        self._silence("s1")
+        self.assertEqual(fleet.stale_workers(self.db), [])
+
+    def test_an_unparseable_stamp_is_not_evidence_of_silence(self):
+        self.db.upsert_worker("s1", base_url="http://a")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers SET last_seen = 'junk' "
+                         "WHERE name = 's1'")
+        self.assertEqual(fleet.stale_workers(self.db), [])
+
+    def test_status_surfaces_stale_workers(self):
+        self.db.upsert_worker("s1", base_url="http://a")
+        self._silence("s1")
+        got = fleet.status(
+            self.db, _FakeSettings(),
+            status_fn=lambda b, **kw: {"configured": True, "reachable": True})
+        self.assertEqual([w["name"] for w in got["stale_workers"]], ["s1"])
+
+    def test_status_always_carries_the_key(self):
+        """The panel's allowlist copies it; an absent key would reach the
+        template as Undefined and silently hide the warning forever."""
+        got = fleet.status(self.db, _FakeSettings(), status_fn=MagicMock())
+        self.assertEqual(got["stale_workers"], [])
+
+    def test_a_reachable_but_silent_worker_is_still_reported(self):
+        """THE case this exists for. A stack whose API answers but whose daemon
+        stopped claiming is the silent half-capacity failure -- reachable looks
+        fine, and only last_seen shows it."""
+        self.db.upsert_worker("s1", base_url="http://a")
+        self._silence("s1")
+        got = fleet.status(
+            self.db, _FakeSettings(),
+            status_fn=lambda b, **kw: {"configured": True, "reachable": True})
+        self.assertTrue(got["reachable"])
+        self.assertTrue(got["stale_workers"])

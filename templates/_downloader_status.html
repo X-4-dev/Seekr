@@ -53,6 +53,17 @@
     {% endif %}
   {% endif %}
 
+  {# The failure a reachability check cannot see: a stack whose API still
+     answers while its daemon has stopped taking work. At two stacks that is
+     half the fleet's throughput gone with every panel reading healthy. #}
+  {% if dl.stale_workers %}
+  <div class="notice fleet-stale">
+    <strong>{{ dl.stale_workers | length }}</strong> stack(s) have stopped
+    taking work: {{ dl.stale_workers | map(attribute='name') | join(', ') }}.
+    They may still answer their API &mdash; check the daemon, not the host.
+  </div>
+  {% endif %}
+
   {# The fleet, when there is one. Empty for a deployment with no registry rows,
      which then renders exactly as it did before phase 2. Every REGISTERED stack
      is listed, including ones fleet.status could not query: a disabled stack and
