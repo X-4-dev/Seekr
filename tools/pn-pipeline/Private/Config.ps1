@@ -8,10 +8,11 @@ function Get-PnConfig {
 
     $raw = Import-PowerShellDataFile -LiteralPath $Path
 
-    # One connection only: pull and ship both target the Download Server.
+    # Keys required whichever connection shape the file uses. CompletedPath and
+    # MusicDownloadPath moved into Sources/Destination and are checked there, by
+    # Resolve-PnSourceTopology, which knows which shape it is looking at.
     $required = @(
-        'Root', 'CompletedPath', 'MusicDownloadPath',
-        'PnExePath', 'PnInputDir', 'PnOutputDir', 'NtfyUrl'
+        'Root', 'PnExePath', 'PnInputDir', 'PnOutputDir', 'NtfyUrl'
     )
     foreach ($key in $required) {
         if (-not $raw.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$raw[$key])) {
@@ -55,6 +56,11 @@ function Get-PnConfig {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
     }
 
+    # AFTER the defaults, deliberately: a source inherits its connection from the top
+    # level, and inheriting before SshPort/SshProtocol/SshTimeoutSeconds are defaulted
+    # would hand every source a null port.
+    Resolve-PnSourceTopology -Config $raw
+
     # The connection is NOT validated here: a Local-transfer run has no use for SSH
     # settings. New-PnWinScpTransfer validates them, which still happens at watcher
     # startup and so keeps the failure early.
@@ -68,6 +74,86 @@ function Get-PnConfig {
     $raw['LogDir']     = [System.IO.Path]::Combine($raw.Root, 'logs')
 
     return $raw
+}
+
+# The connection keys a source or the destination may carry in its own right.
+# Anything not named here is inherited from the top level, so a fleet whose stacks
+# share a key and a port writes them once.
+$script:PnConnectionKeys = @(
+    'SshHost', 'SshPort', 'SshUser', 'SshKeyPath', 'SshKeyPassphrase',
+    'SshPassword', 'SshHostKeyFingerprint', 'AcceptAnySshHostKey',
+    'SshProtocol', 'SshTimeoutSeconds', 'DownloadSession', 'WinScpDllPath'
+)
+
+function Resolve-PnSourceTopology {
+    <#
+        Normalises both config shapes to one: $Config.Sources (an array, each entry
+        named and carrying a CompletedPath) and $Config.Destination.
+
+        The OLD shape -- one host that is both source and destination -- is every
+        deployment that exists today, so it does not merely keep working, it maps onto
+        exactly the same structures: one source called 'default' sharing the host with
+        the destination. Nothing downstream then needs to know which form was written,
+        which is the point: a branch on "is this multi-source" in nine call sites is
+        how the two shapes drift apart.
+
+        Mutates $Config in place, and leaves the top-level CompletedPath /
+        MusicDownloadPath keys alone -- callers still read them and are re-pointed
+        source by source, not in one sweep.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ($Config.ContainsKey('Sources')) {
+        if ($null -eq $Config['Destination']) {
+            throw ('Config declares Sources but no Destination. With more than one ' +
+                   'source, the destination is no longer implied by the connection.')
+        }
+        $sources = @(@($Config['Sources']) | ForEach-Object { [hashtable]$_ })
+        if ($sources.Count -eq 0) { throw 'Config declares Sources but the list is empty.' }
+        $dest = [hashtable]$Config['Destination']
+    }
+    else {
+        # The single-host shape. One connection served both directions, so the source
+        # and the destination are the same host and inherit every connection key.
+        foreach ($key in @('CompletedPath', 'MusicDownloadPath')) {
+            if ([string]::IsNullOrWhiteSpace([string]$Config[$key])) {
+                throw "Config is missing required key: $key"
+            }
+        }
+        $sources = @(@{ Name = 'default'; CompletedPath = [string]$Config['CompletedPath'] })
+        $dest    = @{ MusicDownloadPath = [string]$Config['MusicDownloadPath'] }
+    }
+
+    $seen = @{}
+    foreach ($s in $sources) {
+        $name = [string]$s['Name']
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            throw ('Every entry in Sources needs a Name; it is the key that records ' +
+                   'which host an album came from.')
+        }
+        if ($seen.ContainsKey($name)) {
+            throw ("Sources has a duplicate Name '$name'. Two sources answering to one " +
+                   "name make the manifest's Source field ambiguous.")
+        }
+        $seen[$name] = $true
+        if ([string]::IsNullOrWhiteSpace([string]$s['CompletedPath'])) {
+            throw "Source '$name' is missing CompletedPath."
+        }
+        foreach ($k in $script:PnConnectionKeys) {
+            if (-not $s.ContainsKey($k) -and $Config.ContainsKey($k)) { $s[$k] = $Config[$k] }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$dest['MusicDownloadPath'])) {
+        throw 'Destination is missing MusicDownloadPath.'
+    }
+    foreach ($k in $script:PnConnectionKeys) {
+        if (-not $dest.ContainsKey($k) -and $Config.ContainsKey($k)) { $dest[$k] = $Config[$k] }
+    }
+
+    $Config['Sources']     = @($sources)
+    $Config['Destination'] = $dest
 }
 
 function Test-PnUsesSavedSession {
