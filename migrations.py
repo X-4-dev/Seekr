@@ -1654,6 +1654,40 @@ def _m036_album_claims(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m037_download_workers(conn: sqlite3.Connection) -> None:
+    """The fleet's download stacks. Phase 2.
+
+    `base_url`/`api_key` are OPERATOR-configured and default empty. Worker
+    identity is asserted rather than authenticated (design D6): every stack
+    presents the same SEEKR_API_KEY and simply states its name, so if a claim
+    could write `base_url`, any worker could point Seekr's control plane --
+    its run/pause/import commands and its log stream -- at a host of its
+    choosing. A row may be CREATED by a claim (so an operator can see a stack
+    that has started talking), but its base_url stays empty until a human sets
+    it.
+
+    `enabled` lets an operator take a stack out of the fan-out without deleting
+    its row and losing first_seen. A disabled worker is not queried and not
+    shown as unhealthy; it is simply not part of the pool.
+
+    No foreign key to album_claims.worker on purpose: claims are keyed on a
+    name that may have no registry row yet, and a claim must never fail because
+    the operator has not registered the stack.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS download_workers (
+            name       TEXT    PRIMARY KEY,
+            base_url   TEXT    NOT NULL DEFAULT '',
+            api_key    TEXT    NOT NULL DEFAULT '',
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            first_seen TEXT    NOT NULL,
+            last_seen  TEXT    NOT NULL
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1693,6 +1727,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("034_album_merges", _m034_album_merges, False),
     ("035_artists_sort_index", _m035_artists_sort_index, False),
     ("036_album_claims", _m036_album_claims, False),
+    ("037_download_workers", _m037_download_workers, False),
 ]
 
 
