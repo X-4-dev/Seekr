@@ -156,6 +156,37 @@ function Resolve-PnSourceTopology {
     $Config['Destination'] = $dest
 }
 
+function Get-PnEndpointConfig {
+    <#
+        The base config with ONE endpoint's keys projected over it.
+
+        A copy, never a mutation: a source projection and the destination projection
+        are alive at the same time inside New-PnTransferSet, and sharing one hashtable
+        would make building the second silently rewrite the first -- which reads as
+        "the pull went to the ship host", the least debuggable possible symptom.
+
+        The result is the WHOLE config, not a cut-down bag, because the transfer
+        objects read far more than the connection off it: WinScpDllPath,
+        SshTimeoutSeconds, MaxAlbumDisambiguation, PnInputDir. Projecting keeps every
+        existing `$this.Config.<X>` read working with no change -- which is why this
+        phase touches none of the nine CompletedPath reads in Transfer.ps1.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][hashtable]$Endpoint
+    )
+
+    $out = @{}
+    foreach ($k in $Config.Keys) { $out[$k] = $Config[$k] }
+    foreach ($k in $Endpoint.Keys) {
+        if ($k -eq 'Name') { continue }
+        $out[$k] = $Endpoint[$k]
+    }
+    $out['EndpointName'] = [string]$Endpoint['Name']
+    return $out
+}
+
 function Test-PnUsesSavedSession {
     <#
         True when the config names a WinSCP saved session instead of describing the
@@ -170,28 +201,60 @@ function Test-PnUsesSavedSession {
 
 function Assert-PnConnectionConfig {
     <#
-        Validates the Download Server connection. Runs at config load so a bad
-        connection is a startup error rather than a failure discovered halfway through
-        the first batch, with albums already deleted from /completed.
+        Validates EVERY connection the pipeline will use -- each source and the
+        destination -- at config load, so a bad one is a startup error rather than a
+        failure discovered halfway through the first batch with albums already deleted
+        from a source's /completed.
+
+        Each failure NAMES ITS ENDPOINT. A fleet has N connections, and "Config needs
+        SshHostKeyFingerprint" without a name sends an operator to check all of them.
+
+        Tolerates a config that has not been through Resolve-PnSourceTopology -- some
+        callers hand it a bare hashtable -- by falling back to validating that
+        hashtable as a single endpoint, which is exactly what it used to do.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (-not $Config.ContainsKey('Sources')) {
+        Assert-PnEndpointConnection -Config $Config -Label 'the Download Server'
+        return
+    }
+
+    foreach ($s in @($Config.Sources)) {
+        Assert-PnEndpointConnection -Config (Get-PnEndpointConfig -Config $Config -Endpoint $s) `
+                                    -Label "source '$($s.Name)'"
+    }
+    Assert-PnEndpointConnection -Config (Get-PnEndpointConfig -Config $Config -Endpoint $Config.Destination) `
+                                -Label 'the destination'
+}
+
+function Assert-PnEndpointConnection {
+    <#
+        One endpoint's connection. $Label is woven into every message so a fleet's
+        failures say which host they are about.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Label
+    )
 
     if (Test-PnUsesSavedSession -Config $Config) { return }
 
     foreach ($key in @('SshHost', 'SshUser')) {
         if ([string]::IsNullOrWhiteSpace([string]$Config[$key])) {
-            throw "Config needs $key (or a DownloadSession naming a WinSCP saved session)."
+            throw "Config needs $key for $Label (or a DownloadSession naming a WinSCP saved session)."
         }
     }
 
     $hasKey      = -not [string]::IsNullOrWhiteSpace([string]$Config['SshKeyPath'])
     $hasPassword = -not [string]::IsNullOrWhiteSpace([string]$Config['SshPassword'])
     if (-not $hasKey -and -not $hasPassword) {
-        throw 'Config needs SshKeyPath (preferred) or SshPassword to authenticate to the Download Server.'
+        throw "Config needs SshKeyPath (preferred) or SshPassword to authenticate to $Label."
     }
     if ($hasKey -and -not (Test-Path -LiteralPath $Config.SshKeyPath)) {
-        throw "SshKeyPath points at '$($Config.SshKeyPath)' but no file is there."
+        throw "SshKeyPath for $Label points at '$($Config.SshKeyPath)' but no file is there."
     }
 
     # Without a pinned host key, SFTP will accept whatever host answers -- which is the
@@ -199,12 +262,13 @@ function Assert-PnConnectionConfig {
     $hasFingerprint = -not [string]::IsNullOrWhiteSpace([string]$Config['SshHostKeyFingerprint'])
     $acceptAny      = [bool]$Config['AcceptAnySshHostKey']
     if (-not $hasFingerprint -and -not $acceptAny) {
-        throw ("Config needs SshHostKeyFingerprint so the server's identity can be verified. " +
-               "Run '.\pn-pipeline.ps1 scan-hostkey' to read it from the server, then paste it in. " +
-               "Setting AcceptAnySshHostKey = `$true skips the check and accepts any host that answers.")
+        throw ("Config needs SshHostKeyFingerprint for $Label so the server's identity can be " +
+               "verified. Run '.\pn-pipeline.ps1 scan-hostkey' to read it from the server, then " +
+               "paste it in. Setting AcceptAnySshHostKey = `$true skips the check and accepts " +
+               "any host that answers.")
     }
     if ($acceptAny -and $hasFingerprint) {
-        throw 'Set either SshHostKeyFingerprint or AcceptAnySshHostKey, not both.'
+        throw "Set either SshHostKeyFingerprint or AcceptAnySshHostKey for $Label, not both."
     }
 }
 

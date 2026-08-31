@@ -52,17 +52,17 @@ BeforeAll {
     Root    = 'C:\pn'
     Sources = @(
         @{ Name = 'stack1'; SshHost = 'one.example.net'; SshUser = 'pn'
-           SshKeyPath = 'C:\pn\key.ppk'
+           SshKeyPath = '__KEY__'
            SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:AAAA'
            CompletedPath = '/completed' }
         @{ Name = 'stack2'; SshHost = 'two.example.net'; SshUser = 'pn'
-           SshKeyPath = 'C:\pn\key.ppk'
+           SshKeyPath = '__KEY__'
            SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:BBBB'
            CompletedPath = '/completed' }
     )
     Destination = @{
         SshHost = 'store.example.net'; SshUser = 'pn'
-        SshKeyPath = 'C:\pn\key.ppk'
+        SshKeyPath = '__KEY__'
         SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CCCC'
         MusicDownloadPath = '/music_download'
     }
@@ -72,6 +72,16 @@ BeforeAll {
     NtfyUrl    = 'https://ntfy.example.net/pn'
 }
 '@
+
+    # The fleet body with SshKeyPath pointing at a file that EXISTS. Connection
+    # validation checks the key file before the host key, so a fixture whose key is
+    # missing fails on stack1's missing FILE instead of on the thing under test.
+    # __KEY__ is a plain token rather than a path so no regex or backslash escaping
+    # is involved at any layer.
+    function Get-PnFleetBody {
+        param([string]$KeyPath = 'C:\pn\key.ppk')
+        return $script:MultiSourceBody.Replace('__KEY__', $KeyPath)
+    }
 }
 
 Describe 'Get-PnConfig normalises both shapes' {
@@ -92,9 +102,9 @@ Describe 'Get-PnConfig normalises both shapes' {
     }
 
     It 'keeps the top-level CompletedPath so existing readers still work' {
-        # Nine call sites read $Config.CompletedPath today. They are re-pointed at a
-        # source projection over the following tasks; until then the key must not
-        # vanish out from under them.
+        # Nine call sites read $Config.CompletedPath today. They keep working because
+        # a transfer is handed an endpoint PROJECTION rather than being rewritten, so
+        # the key must not vanish out from under them.
         $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $script:SingleHostBody)
         $cfg.CompletedPath | Should -Be '/completed'
     }
@@ -109,7 +119,7 @@ Describe 'Get-PnConfig normalises both shapes' {
     }
 
     It 'reads an explicit multi-source form' {
-        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $script:MultiSourceBody)
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body (Get-PnFleetBody))
         @($cfg.Sources).Count | Should -Be 2
         @($cfg.Sources).Name  | Should -Be @('stack1', 'stack2')
         $cfg.Destination.SshHost | Should -Be 'store.example.net'
@@ -119,25 +129,25 @@ Describe 'Get-PnConfig normalises both shapes' {
         # Source name is the manifest key that says which host an album came from.
         # Two sources answering to one name makes that key ambiguous, and Pull would
         # fetch from whichever happened to be first.
-        $body = $script:MultiSourceBody -replace "Name = 'stack2'", "Name = 'stack1'"
+        $body = (Get-PnFleetBody) -replace "Name = 'stack2'", "Name = 'stack1'"
         $p = New-PnTempConfigFile -Body $body
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*duplicate*'
     }
 
     It 'rejects a source with no name' {
-        $body = $script:MultiSourceBody -replace "Name = 'stack2'; ", ''
+        $body = (Get-PnFleetBody) -replace "Name = 'stack2'; ", ''
         $p = New-PnTempConfigFile -Body $body
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*Name*'
     }
 
     It 'rejects a source with no CompletedPath' {
-        $body = $script:MultiSourceBody -replace "(?m)^\s+CompletedPath = '/completed' \}$", '           }'
+        $body = (Get-PnFleetBody) -replace "(?m)^\s+CompletedPath = '/completed' \}$", '           }'
         $p = New-PnTempConfigFile -Body $body
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*CompletedPath*'
     }
 
     It 'rejects a multi-source config with no destination' {
-        $body = $script:MultiSourceBody -replace '(?s)    Destination = @\{.*?\r?\n    \}\r?\n', ''
+        $body = (Get-PnFleetBody) -replace '(?s)    Destination = @\{.*?\r?\n    \}\r?\n', ''
         $p = New-PnTempConfigFile -Body $body
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*Destination*'
     }
@@ -147,5 +157,109 @@ Describe 'Get-PnConfig normalises both shapes' {
         # documented setup path is broken regardless of what the tests above say.
         $example = Join-Path $PSScriptRoot '..\config.example.psd1'
         { Get-PnTestConfig -Path $example } | Should -Not -Throw
+    }
+}
+
+Describe 'Connection validation covers every endpoint' {
+
+    BeforeEach {
+        $script:Key = Join-Path $TestDrive 'key.ppk'
+        Set-Content -LiteralPath $script:Key -Value 'x'
+    }
+
+    It 'validates each source, naming the one that is wrong' {
+        # A fleet has N connections and a message that does not say WHICH failed
+        # sends an operator to check all of them.
+        $body = (Get-PnFleetBody -KeyPath $script:Key) `
+                -replace "SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:BBBB'", ''
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $body)
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+                param($c) Assert-PnConnectionConfig -Config $c
+            }
+        } | Should -Throw -ExpectedMessage '*stack2*'
+    }
+
+    It 'validates the destination too' {
+        $body = (Get-PnFleetBody -KeyPath $script:Key) `
+                -replace "SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CCCC'", ''
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $body)
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+                param($c) Assert-PnConnectionConfig -Config $c
+            }
+        } | Should -Throw -ExpectedMessage '*destination*'
+    }
+
+    It 'accepts a fully specified fleet' {
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body (Get-PnFleetBody -KeyPath $script:Key))
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+                param($c) Assert-PnConnectionConfig -Config $c
+            }
+        } | Should -Not -Throw
+    }
+
+    It 'still validates a bare single-endpoint config' {
+        # Some callers hand it a hashtable that never went through the normaliser.
+        # That used to be the only shape it took, and it must keep working.
+        {
+            InModuleScope PnPipeline {
+                Assert-PnConnectionConfig -Config @{ SshUser = 'pn' }
+            }
+        } | Should -Throw -ExpectedMessage '*SshHost*'
+    }
+}
+
+Describe 'Get-PnEndpointConfig projects one endpoint over the base' {
+
+    BeforeEach {
+        $script:Cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body (Get-PnFleetBody))
+    }
+
+    It 'gives a source its own host and CompletedPath' {
+        $two = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c) Get-PnEndpointConfig -Config $c -Endpoint (@($c.Sources)[1])
+        }
+        $two.SshHost       | Should -Be 'two.example.net'
+        $two.CompletedPath | Should -Be '/completed'
+    }
+
+    It 'keeps the base keys the transfer still needs' {
+        # The projection is the WHOLE config with one endpoint over it, not a
+        # cut-down bag: New-PnWinScpTransfer reads WinScpDllPath, SshTimeoutSeconds
+        # and MaxAlbumDisambiguation off the same hashtable. That is what lets the
+        # nine CompletedPath reads in Transfer.ps1 stay exactly as they are.
+        $one = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c) Get-PnEndpointConfig -Config $c -Endpoint (@($c.Sources)[0])
+        }
+        $one.SshPort                | Should -Be 22
+        $one.MaxAlbumDisambiguation | Should -Be 20
+        $one.PnInputDir             | Should -Be 'C:\pn\in'
+    }
+
+    It 'does not mutate the config it projects from' {
+        # Two projections are alive at once -- a source and the destination -- and
+        # a shared mutation would make the second silently rewrite the first, which
+        # reads as "the pull went to the ship host".
+        $null = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c) Get-PnEndpointConfig -Config $c -Endpoint (@($c.Sources)[1])
+        }
+        $script:Cfg.SshHost | Should -Not -Be 'two.example.net'
+    }
+
+    It 'gives the destination MusicDownloadPath and its own host' {
+        $d = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c) Get-PnEndpointConfig -Config $c -Endpoint $c.Destination
+        }
+        $d.SshHost           | Should -Be 'store.example.net'
+        $d.MusicDownloadPath | Should -Be '/music_download'
+    }
+
+    It 'records which endpoint it is' {
+        $one = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c) Get-PnEndpointConfig -Config $c -Endpoint (@($c.Sources)[0])
+        }
+        $one.EndpointName | Should -Be 'stack1'
     }
 }
