@@ -279,7 +279,17 @@ function New-PnLocalTransfer {
 
     $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
         $root = $this.Config.LocalCompletedRoot
-        if (-not (Test-Path -LiteralPath $root)) { return @() }
+        # A root that is NOT THERE is a fault, not an empty source. Returning @() for
+        # it is the failure-converted-into-a-plausible-value shape the design's 10.3
+        # forbids: across a fleet, a mistyped or unmounted source root would then
+        # contribute nothing while every batch still looked healthy, and the fleet
+        # would run at reduced capacity with no signal anywhere. Throwing lets
+        # Get-PnBatchSelection report it as a SKIPPED source.
+        #
+        # A root that exists and is empty still lists as empty, which is the truth.
+        if (-not (Test-Path -LiteralPath $root)) {
+            throw "Source root '$root' does not exist."
+        }
         return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
                  ForEach-Object { $_.Name })
     }

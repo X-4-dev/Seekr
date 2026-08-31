@@ -1,0 +1,179 @@
+<#
+    Phase 3 verification: two REAL sources on disk, driven through the real module.
+
+    The spec is explicit twice over -- verify a new distribution mechanism by driving
+    albums all the way through, not by testing the mechanism. This uses the Local
+    transfer seam with two actual source directories, real files, and the real
+    Assemble/Pull/sweep code paths: config normalisation, the transfer set,
+    per-source selection, source-scoped staging, per-source deletes, the manifest
+    Source field, and the same-RelPath collision that is the whole point of the phase.
+
+    NOT covered here, and stated rather than implied: the WinSCP seam's own session
+    handling (no SSH endpoint on this box), and Stage/Process, which need the real
+    Platinum Notes application.
+
+    Run:  powershell.exe -NoProfile -File .\verify-multisource.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+Import-Module "$PSScriptRoot\PnPipeline.psd1" -Force
+
+$fails = 0
+function Check {
+    param([string]$What, [scriptblock]$Test)
+    try {
+        $r = & $Test
+        if ($r) { Write-Host "  PASS  $What" -ForegroundColor Green }
+        else { Write-Host "  FAIL  $What" -ForegroundColor Red; $script:fails++ }
+    }
+    catch {
+        Write-Host "  FAIL  $What -- $($_.Exception.Message)" -ForegroundColor Red
+        $script:fails++
+    }
+}
+
+$root = Join-Path $env:TEMP ("pn-verify-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+Write-Host "workspace: $root"
+
+function New-Album {
+    param([string]$Path, [hashtable]$Files)
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    foreach ($n in $Files.Keys) {
+        Set-Content -LiteralPath (Join-Path $Path $n) -Value ('x' * $Files[$n]) -NoNewline
+    }
+}
+
+# --- two sources, one destination -----------------------------------------
+$src1 = Join-Path $root 'stack1'
+$src2 = Join-Path $root 'stack2'
+$dest = Join-Path $root 'music_download'
+$inp  = Join-Path $root '2process'
+foreach ($d in @($src1, $src2, $dest, $inp)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+
+# Unique to each stack.
+New-Album -Path (Join-Path $src1 'Radiohead\Kid A')      -Files @{ '01.flac' = 100; '02.flac' = 100 }
+New-Album -Path (Join-Path $src2 'Portishead\Dummy')     -Files @{ '01.flac' = 100 }
+# THE COLLISION: the same Artist\Album on BOTH stacks, with different content.
+New-Album -Path (Join-Path $src1 'Shared\Album')         -Files @{ 's1a.flac' = 50; 's1b.flac' = 50 }
+New-Album -Path (Join-Path $src2 'Shared\Album')         -Files @{ 's2a.flac' = 70 }
+
+$cfg = @{
+    Root = $root; BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+    StateDir = (Join-Path $root 'state'); LogDir = (Join-Path $root 'logs')
+    PnInputDir = $inp; PnOutputDir = (Join-Path $root 'processed')
+    NtfyUrl = ''; BatchTargetTracks = 500; BatchMaxGB = 60
+    MaxTransientAttempts = 3; CleanEmptySourceDirs = $true
+    MaxAlbumDisambiguation = 20
+    Sources = @(
+        @{ Name = 'stack1'; CompletedPath = $src1; LocalCompletedRoot = $src1 }
+        @{ Name = 'stack2'; CompletedPath = $src2; LocalCompletedRoot = $src2 }
+    )
+    Destination = @{ MusicDownloadPath = $dest; LocalMusicDownloadRoot = $dest }
+}
+foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnOutputDir')) {
+    New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
+}
+
+Write-Host "`n== Assemble across both sources =="
+$sel = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+    param($c)
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { Get-PnBatchSelection -Config $c -TransferSet $set } finally { $set.Dispose() }
+}
+$albums = @(@($sel.Units).Albums)
+Check 'both sources contribute albums' {
+    (@($albums | Where-Object { $_.Source -eq 'stack1' }).Count -gt 0) -and
+    (@($albums | Where-Object { $_.Source -eq 'stack2' }).Count -gt 0)
+}
+Check 'every album is tagged with its source' {
+    @($albums | Where-Object { [string]::IsNullOrWhiteSpace($_.Source) }).Count -eq 0
+}
+Check 'the shared path appears once per source' {
+    @($albums | Where-Object { $_.RelPath -like '*Shared*' }).Count -eq 2
+}
+Check 'no source was skipped' { @($sel.SkippedSources).Count -eq 0 }
+
+Write-Host "`n== Manifest carries the source =="
+$m = InModuleScope PnPipeline -Parameters @{ c = $cfg; u = @($sel.Units) } {
+    param($c, $u)
+    $mm = New-PnManifest -BatchId 'VERIFY' -Units $u -Now (Get-Date)
+    Save-PnManifest -Config $c -Manifest $mm
+    Get-PnManifest -Config $c -BatchId 'VERIFY'
+}
+Check 'Source survives the manifest round trip' {
+    @(@($m.Albums) | Where-Object { $_.Source -eq 'stack2' }).Count -gt 0
+}
+
+Write-Host "`n== Pull: two sources holding one path stage SEPARATELY =="
+$null = InModuleScope PnPipeline -Parameters @{ c = $cfg; mm = $m } {
+    param($c, $mm)
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $mm } finally { $set.Dispose() }
+}
+$s1dir = Join-Path $inp '_src_stack1\Shared\Album'
+$s2dir = Join-Path $inp '_src_stack2\Shared\Album'
+Check 'stack1 staged its own copy' { Test-Path -LiteralPath $s1dir }
+Check 'stack2 staged its own copy' { Test-Path -LiteralPath $s2dir }
+Check 'the two copies did NOT merge' {
+    (@(Get-ChildItem -LiteralPath $s1dir -File).Count -eq 2) -and
+    (@(Get-ChildItem -LiteralPath $s2dir -File).Count -eq 1)
+}
+Check 'each copy holds ITS OWN tracks' {
+    (Test-Path -LiteralPath (Join-Path $s1dir 's1a.flac')) -and
+    (Test-Path -LiteralPath (Join-Path $s2dir 's2a.flac')) -and
+    -not (Test-Path -LiteralPath (Join-Path $s1dir 's2a.flac'))
+}
+
+Write-Host "`n== Pull deleted from the right host, and swept =="
+Check 'stack1 no longer holds Shared\Album' { -not (Test-Path -LiteralPath (Join-Path $src1 'Shared\Album')) }
+Check 'stack2 no longer holds Shared\Album' { -not (Test-Path -LiteralPath (Join-Path $src2 'Shared\Album')) }
+Check 'emptied shells were swept from both sources' {
+    (-not (Test-Path -LiteralPath (Join-Path $src1 'Radiohead'))) -and
+    (-not (Test-Path -LiteralPath (Join-Path $src2 'Portishead')))
+}
+
+Write-Host "`n== A dead source is SKIPPED, and the live one still moves =="
+New-Album -Path (Join-Path $src1 'Later\Record') -Files @{ '01.flac' = 10 }
+$cfg2 = @{}
+foreach ($k in $cfg.Keys) { $cfg2[$k] = $cfg[$k] }
+$cfg2['Sources'] = @(
+    @{ Name = 'stack1'; CompletedPath = $src1; LocalCompletedRoot = $src1 }
+    @{ Name = 'dead';   CompletedPath = (Join-Path $root 'nope'); LocalCompletedRoot = (Join-Path $root 'nope') }
+)
+$sel2 = InModuleScope PnPipeline -Parameters @{ c = $cfg2 } {
+    param($c)
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { Get-PnBatchSelection -Config $c -TransferSet $set } finally { $set.Dispose() }
+}
+Check 'the live source still produced albums' {
+    @(@($sel2.Units).Albums | Where-Object { $_.RelPath -like '*Later*' }).Count -eq 1
+}
+# `if` is NOT an expression in Windows PowerShell 5.1 -- using it as one is a parse
+# error. Assign first. Phases.ps1 carries a comment about exactly this.
+$skippedNote = '(none)'
+if (@($sel2.SkippedSources).Count -gt 0) { $skippedNote = (@($sel2.SkippedSources) -join ', ') }
+Check 'the dead source was reported as skipped' { @($sel2.SkippedSources) -contains 'dead' }
+Write-Host "  note  skipped sources reported: $skippedNote"
+
+Write-Host "`n== Ship: both copies reach the destination, second as (2) =="
+$ship1 = InModuleScope PnPipeline -Parameters @{ c = $cfg; d = $s1dir } {
+    param($c, $d)
+    $t = New-PnLocalTransfer -Config $c
+    $t.PushAlbum($d, 'Shared\Album')
+}
+$ship2 = InModuleScope PnPipeline -Parameters @{ c = $cfg; d = $s2dir } {
+    param($c, $d)
+    $t = New-PnLocalTransfer -Config $c
+    $t.PushAlbum($d, 'Shared\Album')
+}
+Check 'the first copy took the plain path' { (Split-Path -Leaf $ship1.RemotePath) -eq 'Album' }
+Check 'the second copy took Album (2)' { (Split-Path -Leaf $ship2.RemotePath) -eq 'Album (2)' }
+Check 'neither destination is source-scoped' {
+    ($ship1.RemotePath -notmatch '_src_') -and ($ship2.RemotePath -notmatch '_src_')
+}
+
+Write-Host ""
+if ($fails -eq 0) { Write-Host "ALL CHECKS PASSED" -ForegroundColor Green }
+else { Write-Host "$fails CHECK(S) FAILED" -ForegroundColor Red }
+Write-Host "workspace left at $root for inspection"
+exit $fails
