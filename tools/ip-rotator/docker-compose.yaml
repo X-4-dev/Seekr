@@ -16,7 +16,7 @@ services:
     ports:
       # Bind address is overridable so the stack can be exercised off-host;
       # the default is the production tailnet address.
-      - "${ROTATOR_BIND_IP:-100.64.10.26}:3128:3128"
+      - "${ROTATOR_BIND_IP:-100.64.10.14}:3128:3128"
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
       - rotator-run:/var/lib/haproxy
@@ -474,7 +474,7 @@ services:
         max-size: "20m"
         max-file: "5"
     ports:
-      - "${ROTATOR_BIND_IP:-100.64.10.26}:9101:9101"
+      - "${ROTATOR_BIND_IP:-100.64.10.14}:9101:9101"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./wireguard:/wireguard

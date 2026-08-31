@@ -31,7 +31,7 @@ from sources.musicbrainz import MusicBrainzClient                # noqa: E402
 from sources.deezer import DeezerClient                          # noqa: E402
 
 UA = "seekr-identity-probe/1.0 ( you@example.com )"
-PROXY = os.environ.get("PROXY_URL") or "http://100.64.10.26:3128"
+PROXY = os.environ.get("PROXY_URL") or "http://100.64.10.14:3128"
 LANES = int(os.environ.get("PROXY_IP_COUNT") or 15)
 N_ART = int(sys.argv[1]) if len(sys.argv) > 1 else 300
 N_TRK = int(sys.argv[2]) if len(sys.argv) > 2 else 300

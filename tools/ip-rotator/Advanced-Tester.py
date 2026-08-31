@@ -4,7 +4,7 @@ import random
 import threading
 from collections import Counter, defaultdict
 
-proxy = "http://100.64.10.26:3128"
+proxy = "http://100.64.10.14:3128"
 proxies = {"http": proxy, "https": proxy}
 
 # ----------------------------

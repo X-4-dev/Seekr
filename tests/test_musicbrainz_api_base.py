@@ -71,7 +71,7 @@ class ForwarderModeTest(unittest.TestCase):
     def test_forwarder_mode_does_not_proxy(self):
         c = MusicBrainzClient(
             "", "ua/1.0", api_base=FORWARDER,
-            proxy_url="http://100.64.10.26:3128", rate_limit_profile="proxy",
+            proxy_url="http://100.64.10.14:3128", rate_limit_profile="proxy",
             proxy_ip_count=13,
         )
         try:
@@ -88,7 +88,7 @@ class ForwarderModeTest(unittest.TestCase):
         # extra lanes buy nothing and only multiply concurrent load on it.
         c = MusicBrainzClient(
             "", "ua/1.0", api_base=FORWARDER,
-            proxy_url="http://100.64.10.26:3128", rate_limit_profile="proxy",
+            proxy_url="http://100.64.10.14:3128", rate_limit_profile="proxy",
             proxy_ip_count=13,
         )
         try:
@@ -114,7 +114,7 @@ class ForwarderModeTest(unittest.TestCase):
         # The change must not disturb the existing proxied path.
         c = MusicBrainzClient(
             "", "ua/1.0",
-            proxy_url="http://100.64.10.26:3128", rate_limit_profile="proxy",
+            proxy_url="http://100.64.10.14:3128", rate_limit_profile="proxy",
             proxy_ip_count=13,
         )
         try:
@@ -146,7 +146,7 @@ class RegistryWiringTest(unittest.TestCase):
         # deliberately env-only and never DB-backed, so an override for it is
         # ignored by construction (see build_sources_from_env's docstring).
         env = {
-            "PROXY_URL": "http://100.64.10.26:3128",
+            "PROXY_URL": "http://100.64.10.14:3128",
             "RATE_LIMIT_PROFILE": "proxy",
             "PROXY_IP_COUNT": "13",
         }

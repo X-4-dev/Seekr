@@ -44,7 +44,7 @@ database, so the whole thing collapses into one host-side pass.
 ## Running it
 
     ./.venv/Scripts/python.exe tools/probe_b2prime_report.py --limit 300 \\
-        --workers 15 --proxy-url http://100.64.10.26:3128
+        --workers 15 --proxy-url http://100.64.10.14:3128
 
 Read-only on both databases. Appends JSONL and resumes, so an interrupted run
 costs only what it had not measured. `--report-only` re-renders from the

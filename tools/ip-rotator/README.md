@@ -1,7 +1,7 @@
 # IP Rotator
 
 15 egress addresses for Seekr: 14 WireGuard lanes plus the host's own IP,
-load-balanced by HAProxy at `100.64.10.26:3128`.
+load-balanced by HAProxy at `100.64.10.14:3128`.
 
 ## Layout
 
@@ -64,7 +64,7 @@ the source it says that too. The first production run is still a first run.
 | Docker Engine + Compose v2 | the whole stack is one compose project | `docker compose version` |
 | A kernel that can bring up WireGuard | each lane runs `wg-quick` *inside* its container with `NET_ADMIN` + `SYS_MODULE`; there is no userspace fallback | `sudo modprobe wireguard && echo ok` |
 | Outbound UDP 51820 to `*.vpn-provider.example` | tunnel transport for all 15 connections | a lane that never handshakes looks exactly like a dead endpoint |
-| The bind address present on an interface | `haproxy` binds `:3128` and the manager `:9101` to `${ROTATOR_BIND_IP:-100.64.10.26}` — the production tailnet address, **not** `0.0.0.0` | `ip -4 addr show \| grep 100.64.10.26`; if it is absent both containers fail to start |
+| The bind address present on an interface | `haproxy` binds `:3128` and the manager `:9101` to `${ROTATOR_BIND_IP:-100.64.10.14}` — the production tailnet address, **not** `0.0.0.0` | `ip -4 addr show \| grep 100.64.10.14`; if it is absent both containers fail to start |
 | Registry access to `registry.example` | **nothing is built on the deployment host** — both images are pulled | `docker pull registry.example/ip-rotator-manager:latest` |
 | ~150 MB of disk for telemetry | 100 MB of pinned manager log + ~3 MB of snapshots at 30 days | see the retention table under *Reviewing a production run* |
 
@@ -292,7 +292,7 @@ container. `wireguard/wg1..wg14.conf` mtimes must be unchanged afterwards, and
 ```bash
 docker ps --filter name=ip_rotator --format '{{.Names}} {{.Status}}'
 docker logs ip_rotator-manager 2>&1 | grep -cE "tick failed|Traceback"   # expect 0
-curl -s http://100.64.10.26:9101/status | jq '{lane_count, distinct_exit_ips, endpoints_known}'
+curl -s http://100.64.10.14:9101/status | jq '{lane_count, distinct_exit_ips, endpoints_known}'
 python3 IP-Tester.py            # needs `requests`; run it ON the rotator host
 ```
 
@@ -337,7 +337,7 @@ In Seekr's `.env` (see `env.example` for the full text of each):
 
 | Key | Value |
 | --- | --- |
-| `PROXY_URL` | `http://100.64.10.26:3128` |
+| `PROXY_URL` | `http://100.64.10.14:3128` |
 | `RATE_LIMIT_PROFILE` | `proxy` — one lane per upstream IP, each throttled at that source's per-IP floor |
 | `PROXY_IP_COUNT` | **must EQUAL the real number of distinct exit IPs** |
 
@@ -499,7 +499,7 @@ manager, and sets the host address both published ports bind to.
 
 ```bash
 # What is each lane doing right now?
-curl -s http://100.64.10.26:9101/status
+curl -s http://100.64.10.14:9101/status
 
 # What would the manager change, without changing anything?
 docker compose run --rm rotator-manager --dry-run

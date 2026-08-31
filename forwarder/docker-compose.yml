@@ -28,7 +28,7 @@ services:
       - musicbrainz
     environment:
       MBF_MIRROR_URL: "http://musicbrainz:5000"
-      MBF_PROXY_URL: "http://100.64.10.26:3128"
+      MBF_PROXY_URL: "http://100.64.10.14:3128"
       MBF_LANE_COUNT: "4"
       # Conservative: the 13-IP pool is shared with Seekr's Discogs and Deezer
       # clients, which this service cannot see. Raise against mbf_rate_limit_hits.

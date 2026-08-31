@@ -288,7 +288,7 @@ class ParallelGuardTest(unittest.TestCase):
 
     def test_many_workers_with_a_proxy_is_allowed(self):
         probe.check_parallel_config(workers=15,
-                                    proxy_url="http://100.64.10.26:3128")
+                                    proxy_url="http://100.64.10.14:3128")
 
     def test_a_single_worker_needs_no_proxy(self):
         probe.check_parallel_config(workers=1, proxy_url="")

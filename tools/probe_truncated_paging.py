@@ -43,7 +43,7 @@ the deep read is `sync._catalogue_titles` with the cap rebound -- the shipped
 probe, at a different bound, rather than a second implementation of paging.
 
     ./.venv/Scripts/python.exe tools/probe_truncated_paging.py \\
-        --workers 6 --proxy-url http://100.64.10.26:3128
+        --workers 6 --proxy-url http://100.64.10.14:3128
     ./.venv/Scripts/python.exe tools/probe_truncated_paging.py --report-only
 
 Read-only on both databases. Appends and resumes.

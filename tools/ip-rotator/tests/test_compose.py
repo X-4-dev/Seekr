@@ -116,8 +116,8 @@ def test_manager_mounts(services):
 
 
 def test_ports_default_to_the_tailnet_address(services):
-    assert services["haproxy"]["ports"] == ["${ROTATOR_BIND_IP:-100.64.10.26}:3128:3128"]
-    assert services["rotator-manager"]["ports"] == ["${ROTATOR_BIND_IP:-100.64.10.26}:9101:9101"]
+    assert services["haproxy"]["ports"] == ["${ROTATOR_BIND_IP:-100.64.10.14}:3128:3128"]
+    assert services["rotator-manager"]["ports"] == ["${ROTATOR_BIND_IP:-100.64.10.14}:9101:9101"]
 
 
 def test_init_is_a_one_shot_bootstrap(services):

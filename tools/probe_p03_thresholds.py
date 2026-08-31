@@ -50,7 +50,7 @@ for the same artist would make a "different artist" label false.
             function that will ship rather than a restatement of it
 
     ./.venv/Scripts/python.exe tools/probe_p03_thresholds.py \\
-        --workers 12 --proxy-url http://100.64.10.26:3128
+        --workers 12 --proxy-url http://100.64.10.14:3128
     ./.venv/Scripts/python.exe tools/probe_p03_thresholds.py --report-only
 
 Read-only on both databases.

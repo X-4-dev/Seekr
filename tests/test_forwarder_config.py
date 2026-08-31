@@ -20,12 +20,12 @@ class ConfigTest(unittest.TestCase):
     def test_env_overrides(self):
         cfg = Config.from_env({
             "MBF_MIRROR_URL": "http://mirror:5000",
-            "MBF_PROXY_URL": "http://100.64.10.26:3128",
+            "MBF_PROXY_URL": "http://100.64.10.14:3128",
             "MBF_LANE_COUNT": "4",
             "MBF_GLOBAL_RATE": "2.5",
         })
         self.assertEqual(cfg.mirror_url, "http://mirror:5000")
-        self.assertEqual(cfg.proxy_url, "http://100.64.10.26:3128")
+        self.assertEqual(cfg.proxy_url, "http://100.64.10.14:3128")
         self.assertEqual(cfg.lane_count, 4)
         self.assertEqual(cfg.global_rate, 2.5)
 

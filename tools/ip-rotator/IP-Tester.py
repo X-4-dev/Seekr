@@ -1,7 +1,7 @@
 import requests
 import time
 
-proxy = "http://100.64.10.26:3128"
+proxy = "http://100.64.10.14:3128"
 proxies = {"http": proxy, "https": proxy}
 
 # Grab real IP (added a timeout here too, just in case)
