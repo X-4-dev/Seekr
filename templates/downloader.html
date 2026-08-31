@@ -11,8 +11,11 @@
 
 {# Stable aria-live wrapper: the inner #downloader-status is swapped on every
    poll, so the live region must sit outside it to announce transitions. #}
+{# The first fetch carries ?worker= from the page URL, so a link to a scoped
+   panel renders scoped on load rather than flashing the pool view first. #}
 <div aria-live="polite">
-  <div id="downloader-status" hx-get="/ui/partials/downloader-status"
+  <div id="downloader-status"
+       hx-get="/ui/partials/downloader-status{% if selected_worker %}?worker={{ selected_worker | urlencode }}{% endif %}"
        hx-trigger="load" hx-swap="outerHTML"></div>
 </div>
 

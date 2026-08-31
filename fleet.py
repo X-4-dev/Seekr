@@ -441,22 +441,29 @@ def _merge_peers(results, names) -> list:
     would read as two peers -- leaving the fleet's actual top peer as neither
     of them. avg_speed is re-derived weighted by files: averaging two averages
     is only right when both moved the same number of files.
+
+    The weighting divides by the files that actually CARRIED a speed, not by
+    the peer's total. A stack that reports files but no avg_speed would
+    otherwise drag the mean toward zero in proportion to how much it moved --
+    reporting the fleet's fastest peer as its slowest.
     """
     out: dict = {}
     for name in names:
         for row in results[name].get("peers") or []:
             key = row.get("username")
             acc = out.setdefault(key, {"username": key, "files": 0,
-                                       "bytes": 0, "_speed_files": 0})
+                                       "bytes": 0, "_speed_sum": 0,
+                                       "_speed_files": 0})
             files = row.get("files") or 0
             acc["files"] += files
             acc["bytes"] += row.get("bytes") or 0
-            if row.get("avg_speed"):
-                acc["_speed_files"] += (row["avg_speed"] or 0) * files
+            if row.get("avg_speed") and files:
+                acc["_speed_sum"] += row["avg_speed"] * files
+                acc["_speed_files"] += files
     peers = []
     for acc in out.values():
-        weighted, files = acc.pop("_speed_files"), acc["files"]
-        acc["avg_speed"] = (weighted / files) if (weighted and files) else None
+        total, counted = acc.pop("_speed_sum"), acc.pop("_speed_files")
+        acc["avg_speed"] = (total / counted) if counted else None
         peers.append(acc)
     return sorted(peers, key=lambda r: r["bytes"], reverse=True)
 

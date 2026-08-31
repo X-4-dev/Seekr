@@ -6518,7 +6518,7 @@ class FleetPanelTest(_RouteFixture):
         self.assertIn("Running", html)
         self.assertNotIn("stacks up", html)
 
-    def test_the_switcher_offers_every_reachable_stack(self):
+    def test_the_switcher_offers_every_queried_stack(self):
         with self._two_stacks():
             html = self.client.get("/ui/partials/downloader-status",
                                    headers=_HEADERS).text
@@ -6526,6 +6526,37 @@ class FleetPanelTest(_RouteFixture):
         self.assertIn("All stacks", html)
         self.assertIn("worker=alpha", html)
         self.assertIn("worker=beta", html)
+
+    def test_an_unreachable_stack_is_still_selectable(self):
+        """Scoping to a down stack is HOW an operator reads its error and
+        tries a Run against it. Hiding it would leave the switcher unable to
+        reach the one stack anybody needs to look at."""
+        with self._two_stacks(beta={"reachable": False, "error": "refused"}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("worker=beta", html)
+
+    def test_each_switcher_option_is_a_real_page_url(self):
+        """href="#" would make the options dead without JS and unshareable.
+        /ui/downloader?worker= is a real URL a plain navigation honours."""
+        with self._two_stacks():
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn('href="/ui/downloader?worker=beta"', html)
+        self.assertIn('href="/ui/downloader"', html)
+        self.assertNotIn('href="#"', html)
+
+    def test_the_page_preselects_the_worker_from_its_url(self):
+        """Otherwise a shared link renders the pool view and the selection is
+        lost on the very first fetch."""
+        html = self.client.get("/ui/downloader?worker=beta",
+                               headers=_HEADERS).text
+        self.assertIn(
+            'hx-get="/ui/partials/downloader-status?worker=beta"', html)
+
+    def test_the_page_without_a_worker_asks_for_the_pool(self):
+        html = self.client.get("/ui/downloader", headers=_HEADERS).text
+        self.assertIn('hx-get="/ui/partials/downloader-status"', html)
 
     def test_a_single_stack_deployment_has_no_switcher(self):
         """Nothing to switch between; the row would be pure chrome."""
@@ -6546,6 +6577,23 @@ class FleetPanelTest(_RouteFixture):
         # The table still lists everybody: the point of scoping is to act on
         # one stack while still seeing the rest.
         self.assertIn("alpha", html)
+
+    def test_a_stray_soularr_key_cannot_replace_the_fleet_view(self):
+        """downloader.status spreads Soularr's body VERBATIM, so a stack whose
+        payload happened to carry `workers` or `stale_workers` would, on a
+        scoped panel, overwrite seekr's own. Same rule downloader.py states for
+        its transport envelope: seekr's answer wins over the upstream body."""
+        hostile = {"workers": "not a mapping", "worker_count": 99,
+                   "stale_workers": [{"name": "invented"}],
+                   "selectable_workers": [], "worker_rows": []}
+        with self._two_stacks(beta=hostile):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        # The switcher and the table survive; the invented warning does not.
+        self.assertIn("worker=alpha", html)
+        self.assertIn("<td>beta</td>", html)
+        self.assertNotIn("invented", html)
 
     def test_a_scoped_panel_keeps_its_scope_on_every_url_it_emits(self):
         """The 5s poll and the control buttons must carry the selection, or

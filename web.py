@@ -4976,6 +4976,34 @@ def _downloader_config(request: Request) -> tuple[Optional[str], Optional[str]]:
     )
 
 
+# The panel keys that describe the FLEET rather than any one stack. Re-asserted
+# after a per-worker overlay: a status payload is Soularr's own body spread
+# verbatim (see downloader.annotate_status), so a stray same-named key in it
+# would otherwise replace seekr's. downloader.py states the same rule for its
+# transport envelope -- seekr's answer wins over the upstream body's.
+_FLEET_ONLY_KEYS = ("workers", "worker_count", "workers_up", "workers_down",
+                    "stale_workers", "selectable_workers", "worker_rows")
+
+
+def _scope_to_worker(result: dict, worker: str, rows: list) -> dict:
+    """The pool result narrowed to one stack, for a panel the operator scoped.
+
+    That stack's own payload supplies everything describing a daemon -- state,
+    the gauges, force_import, its error -- so the summary and the control
+    buttons read as that stack. The fleet-level keys are put back afterwards,
+    because the per-worker table, the switcher and the stale-worker warning
+    must keep showing everybody: the point of scoping is to ACT on one stack
+    while still SEEING the rest.
+    """
+    scoped = {**result, **(result.get("workers") or {})[worker]}
+    for key in _FLEET_ONLY_KEYS:
+        scoped[key] = result.get(key)
+    scoped["worker_rows"] = rows
+    scoped["stale_workers"] = result.get("stale_workers") or []
+    scoped["selected_worker"] = worker
+    return scoped
+
+
 def _downloader_status_response(request: Request, *,
                                 flash: Optional[dict] = None,
                                 worker: Optional[str] = None):
@@ -4994,21 +5022,14 @@ def _downloader_status_response(request: Request, *,
     result = fleet.status(db, settings_catalog)
     rows = _fleet_worker_rows(db, result)
     result["worker_rows"] = rows
-    # Only stacks seekr can actually reach are selectable: scoping to one it
-    # cannot query would offer buttons that can only fail.
+    # Every stack the fan-out QUERIED, reachable or not. An unreachable one
+    # belongs in the switcher above all: scoping to it is how an operator reads
+    # its error and tries a Run against it. Rows the fan-out cannot query at all
+    # (disabled, or no base_url yet) are absent, since selecting them could only
+    # ever render the pool.
     result["selectable_workers"] = sorted(result.get("workers") or {})
     if worker and worker in (result.get("workers") or {}):
-        # Overlay that stack's own payload so state/gauges/force_import all
-        # describe it. The pool keys below it stay, so the table and the
-        # stale-worker warning still show the whole fleet.
-        result = {**result, **result["workers"][worker],
-                  "worker_rows": rows,
-                  "selectable_workers": result["selectable_workers"],
-                  "workers": result["workers"],
-                  "worker_count": result.get("worker_count"),
-                  "workers_up": result.get("workers_up"),
-                  "stale_workers": result.get("stale_workers") or [],
-                  "selected_worker": worker}
+        result = _scope_to_worker(result, worker, rows)
     view = _downloader_view(result, has_key=bool(api_key))
     return templates.TemplateResponse(
         request, "_downloader_status.html",
@@ -5017,11 +5038,16 @@ def _downloader_status_response(request: Request, *,
 
 
 @router.get("/ui/downloader", include_in_schema=False)
-def downloader_page(request: Request):
+def downloader_page(request: Request, worker: Optional[str] = None):
+    """The page shell. `?worker=` preselects a stack so the switcher's links
+    are real, shareable URLs that survive a reload and work with no JS at all
+    — the panel's first fetch carries the selection rather than the browser
+    having to re-apply it."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     return templates.TemplateResponse(
-        request, "downloader.html", _ctx(request, nav_active="downloader"),
+        request, "downloader.html",
+        _ctx(request, nav_active="downloader", selected_worker=worker or ""),
     )
 
 

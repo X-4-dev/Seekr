@@ -16,20 +16,23 @@
   <header class="env-section__head"><h2>Status</h2></header>
 
   {# The switcher. Only once there IS a fleet: with one stack there is nothing
-     to switch between and the row would be pure chrome. Plain links, so it
-     works without JS and each option is a real, shareable URL. #}
+     to switch between and the row would be pure chrome.
+
+     Each option is a real /ui/downloader?worker= URL, so it survives a reload,
+     can be shared, and still works with JS off — HTMX intercepts it for the
+     in-place swap, and a plain navigation renders the same scoped panel. #}
   {% if dl.selectable_workers | length > 1 %}
   <nav class="dl-switcher" aria-label="Which download stack to show and control">
     <a class="dl-switcher__opt {{ 'is-active' if not dl.selected_worker }}"
        hx-get="/ui/partials/downloader-status"
        hx-target="#downloader-status" hx-swap="outerHTML"
-       href="#" role="button"
+       href="/ui/downloader"
        aria-current="{{ 'true' if not dl.selected_worker else 'false' }}">All stacks</a>
     {% for name in dl.selectable_workers %}
     <a class="dl-switcher__opt {{ 'is-active' if dl.selected_worker == name }}"
        hx-get="/ui/partials/downloader-status?worker={{ name | urlencode }}"
        hx-target="#downloader-status" hx-swap="outerHTML"
-       href="#" role="button"
+       href="/ui/downloader?worker={{ name | urlencode }}"
        aria-current="{{ 'true' if dl.selected_worker == name else 'false' }}">{{ name }}</a>
     {% endfor %}
   </nav>

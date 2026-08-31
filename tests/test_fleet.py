@@ -800,6 +800,27 @@ class FleetStatsShapeTest(_DBFixture):
         # Weighted by files, not a naive mean of the two averages.
         self.assertEqual(got["peers"][0]["avg_speed"], 100)
 
+    def test_a_stack_reporting_no_speed_does_not_drag_the_average_down(self):
+        """The weighted mean must divide by the files that CARRIED a speed.
+        Dividing by the peer's total lets a stack that reports files but no
+        avg_speed pull the mean toward zero in proportion to how much it
+        moved -- reporting the fleet's fastest peer as its slowest."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"peers": [{"username": "bob", "files": 10, "bytes": 100,
+                        "avg_speed": 100}]},
+            {"peers": [{"username": "bob", "files": 10, "bytes": 100}]},
+        ))
+        self.assertEqual(got["peers"][0]["files"], 20)
+        self.assertEqual(got["peers"][0]["avg_speed"], 100)
+
+    def test_a_peer_no_stack_timed_reports_no_speed_rather_than_zero(self):
+        """None renders as an em dash; 0 would claim a measured standstill."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"peers": [{"username": "bob", "files": 1, "bytes": 1}]},
+            {"peers": []},
+        ))
+        self.assertIsNone(got["peers"][0]["avg_speed"])
+
     def test_peers_are_ordered_by_data_moved(self):
         got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
             {"peers": [{"username": "small", "files": 1, "bytes": 1}]},
