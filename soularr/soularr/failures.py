@@ -5,6 +5,7 @@ failed albums from Seekr, and the run summary/denylist reconciliation.
 import logging
 
 import soularr
+from soularr import claims
 
 logger = logging.getLogger("soularr")
 
@@ -174,6 +175,12 @@ def _delete_and_record(albums):
     for album in albums:
         if soularr.delete_from_wanted(album["id"]):
             deleted.append(album)
+    # This worker is done with every album that reached here -- both the ones it
+    # dropped and the `keep` ones it deliberately left wanted -- so release their
+    # claims. Holding a lease on an album that is still wanted would keep every
+    # other stack away from it until the lease expired, which for the `keep` set
+    # is precisely the retry this function is trying to preserve.
+    claims.release([a["id"] for a in albums] + [a["id"] for a in keep])
     if deleted:
         with open(soularr.failure_file_path, "a", encoding="utf-8") as f:
             for album in deleted:

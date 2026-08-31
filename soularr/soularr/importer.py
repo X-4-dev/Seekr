@@ -10,6 +10,7 @@ import logging
 import music_tag
 
 import soularr
+from soularr import claims
 from soularr.beets_import import _is_audio
 
 logger = logging.getLogger("soularr")
@@ -631,6 +632,10 @@ def _drop_from_wanted(album_data, disposition):
     already in, with nothing in the log connecting the two. Returns True when
     Seekr no longer wants the album.
     """
+    # Release the claim whichever way the DELETE goes: this worker is finished
+    # with the album either way, and holding the lease on an album that is still
+    # wanted would stop any other stack picking it up until the lease expired.
+    claims.release([album_data["album_id"]])
     if soularr.delete_from_wanted(album_data["album_id"]):
         return True
     soularr.record_failed_wanted_delete(album_data["album_id"])

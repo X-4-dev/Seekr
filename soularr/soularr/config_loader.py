@@ -7,11 +7,25 @@ import sys
 import argparse
 import configparser
 import logging
+import socket
 import threading
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+
+def _resolve_worker_name(cfg) -> str:
+    """This stack's name in the fleet.
+
+    Defaults to the hostname rather than to a constant: Seekr rejects a blank
+    name, and a name SHARED between two stacks is worse than a wrong one --
+    they would renew and release each other's claims, so each would keep
+    losing albums it was still downloading. The hostname is distinct by
+    construction on separate servers, which is where the fleet lives.
+    """
+    return (cfg.get("Seekr", "worker_name", fallback="").strip()
+            or socket.gethostname())
 
 # Default seconds for any single slskd HTTP call. See resolve_slskd_timeout for
 # why this must never be None.
@@ -397,6 +411,7 @@ def load_settings(cfg):
     # None so an unset key preserves the original no-auth behaviour. Required once
     # Seekr enforces SEEKR_API_KEY, or every wanted-list call 403s.
     soularr.seekr_api_key = cfg.get("Seekr", "api_key", fallback="").strip() or None
+    soularr.worker_name = _resolve_worker_name(cfg)
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.

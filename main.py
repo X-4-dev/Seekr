@@ -798,9 +798,18 @@ async def lifespan(app: FastAPI):
             log.exception("startup cache warm failed; first request will retry")
 
     threading.Thread(target=_warm_db_caches, name="db-cache-warm", daemon=True).start()
+
+    # Expire leases whose download stack went quiet, so its albums become
+    # claimable by another one. The albums stay WANTED -- the reaper never
+    # hears from the worker, so it cannot know an album was unobtainable, only
+    # that a stack went silent (fleet design D5).
+    _claim_reaper_stop.clear()
+    threading.Thread(target=_claim_reaper_loop, name="claim-reaper",
+                     daemon=True).start()
     try:
         yield
     finally:
+        _claim_reaper_stop.set()
         sources.close()
 
 
@@ -2025,6 +2034,114 @@ def get_wanted():
 @app.get("/wanted/artists")
 def get_wanted_artists():
     return [_clean_artist(a) for a in db.get_wanted_artists()]
+
+
+# ---------------------------------------------------------------------------
+# Claims (fleet phase 1)
+#
+# A download stack takes work by LEASING albums rather than by reading the whole
+# wanted list: with more than one stack running, an unclaimed list means every
+# stack downloads every album.
+#
+# The lease is a concurrency guard and nothing more. `wanted` stays the queue
+# and DELETE /albums/{id}/wanted stays its only exit, for success and failure
+# alike, so none of this ever writes `albums`. GET /wanted deliberately still
+# returns claimed albums -- it is the operator's and the UI's view of the queue,
+# and filtering it would silently break every other reader.
+# ---------------------------------------------------------------------------
+
+CLAIM_TTL_SECONDS = 600
+
+
+class ClaimRequest(BaseModel):
+    """A worker asking for work.
+
+    `limit` is the worker's free admission-window slots -- it asks for exactly
+    what it can start now, which is what keeps dispatch work-conserving without
+    anyone declaring which stack is faster.
+
+    `worker` must be non-empty: an unnamed worker would share one identity with
+    every other unnamed worker, so its claims could be renewed and released by a
+    different stack.
+    """
+    worker: str = Field(min_length=1, max_length=128)
+    limit: int = Field(ge=1, le=500)
+
+
+class ClaimIdsRequest(BaseModel):
+    worker: str = Field(min_length=1, max_length=128)
+    album_ids: list[int] = Field(default_factory=list, max_length=2000)
+
+
+def _resolved_claim_ids(album_ids: list[int]) -> list[int]:
+    """Follow dedupe merges, the way DELETE /albums/{id}/wanted already does.
+
+    A worker holds an album id for the whole download. If a merge collapses that
+    row mid-flight, the id it renews with is gone -- and an unresolved id reads
+    as "you no longer hold this", fencing the worker off work it is doing
+    correctly. resolve_album_id returns None for an id that never existed, which
+    is left as-is: it stays unheld, which is the right answer.
+    """
+    out = []
+    for album_id in album_ids:
+        resolved = db.resolve_album_id(album_id)
+        out.append(album_id if resolved is None else resolved)
+    return out
+
+
+@app.post("/wanted/claim")
+def claim_wanted(req: ClaimRequest):
+    albums = db.claim_wanted_albums(
+        req.worker, req.limit, ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"albums": [_clean_album(a) for a in albums],
+            "ttl_seconds": CLAIM_TTL_SECONDS}
+
+
+@app.post("/wanted/claim/renew")
+def renew_wanted_claims(req: ClaimIdsRequest):
+    # `lost` is how a worker discovers it has been fenced, and acting on it is
+    # what stops a partitioned stack downloading an album already reassigned.
+    # Never swallow it.
+    lost = db.renew_claims(
+        req.worker, _resolved_claim_ids(req.album_ids),
+        ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"lost": lost}
+
+
+@app.post("/wanted/claim/release")
+def release_wanted_claims(req: ClaimIdsRequest):
+    return {"released": db.release_claims(
+        req.worker, _resolved_claim_ids(req.album_ids))}
+
+
+CLAIM_REAP_INTERVAL_SECONDS = 60
+_claim_reaper_stop = threading.Event()
+
+
+def _reap_claims_once() -> int:
+    """One reaper pass. Never raises.
+
+    A background thread that dies takes the reaper with it for the life of the
+    process, and every claim then becomes permanent -- the fleet quietly stops
+    being able to reassign anything, with nothing in the log saying so. Failing
+    loudly per pass and continuing is strictly better than a thread that stops
+    existing.
+    """
+    try:
+        n = db.expire_claims()
+    except Exception:
+        log.exception("claim reaper pass failed")
+        return 0
+    if n:
+        log.info("Expired %d stale album claim(s)", n)
+    return n
+
+
+def _claim_reaper_loop() -> None:
+    # Event.wait doubles as the sleep and the shutdown signal, so a stopping
+    # process does not wait out a full interval before exiting.
+    while not _claim_reaper_stop.wait(CLAIM_REAP_INTERVAL_SECONDS):
+        _reap_claims_once()
 
 
 # ---------------------------------------------------------------------------

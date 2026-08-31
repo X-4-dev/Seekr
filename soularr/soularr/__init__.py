@@ -111,6 +111,12 @@ seekr_host_url = None
 # moment Seekr enforces an API key, an unset value here makes every wanted-list
 # call 403, so this protects the data path. See seekr._seekr_headers.
 seekr_api_key = None
+# This stack's identity in the fleet, sent with every claim/renew/release.
+# ASSERTED, not authenticated -- every worker presents the same seekr_api_key
+# and the tailnet is the security boundary. It must be DISTINCT per stack: two
+# stacks sharing a name renew and release each other's claims, which is worse
+# than either of them having the wrong name. Defaults to the hostname.
+worker_name = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
@@ -422,6 +428,12 @@ from soularr.control import *  # noqa: E402,F401,F403
 from soularr.backlog import *  # noqa: E402,F401,F403
 from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403
+# Only is_abandoned, not a star-import: claims' other names (track, untrack,
+# held, release, start, stop) are generic enough that flattening them into this
+# namespace would collide or mislead. Callers use soularr.claims.<name>; the
+# download path checks soularr.is_abandoned(album_id) because that is the one
+# question it asks on the hot path.
+from soularr.claims import is_abandoned  # noqa: E402,F401
 from soularr.matching import *  # noqa: E402,F401,F403
 from soularr.slskd_ops import *  # noqa: E402,F401,F403
 from soularr.importer import *  # noqa: E402,F401,F403

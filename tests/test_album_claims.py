@@ -37,7 +37,11 @@ def _album_record(title: str, year: int | None = 2000, *,
 
 class _DBFixture(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # ignore_cleanup_errors, as tests/test_main.py does: _connect caches one
+        # connection PER THREAD and close() releases only the calling thread's,
+        # so the TestClient's portal thread (and the race test's workers) leave
+        # handles open and Windows refuses to unlink the file.
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
 
@@ -436,3 +440,203 @@ class ReaperTest(_QueueFixture):
         self.db.expire_claims()
         got = self.db.claim_wanted_albums("w2", limit=1, ttl_seconds=_TTL)
         self.assertEqual(got[0]["id"], self.alpha1)
+
+
+try:
+    from starlette.testclient import TestClient
+    _HAS_TESTCLIENT = True
+except ImportError:                                   # pragma: no cover
+    _HAS_TESTCLIENT = False
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ClaimApiTest(_QueueFixture):
+    def setUp(self):
+        super().setUp()
+        import main
+        self._main = main
+        self._saved_db = main.db
+        main.db = self.db
+        self.client = TestClient(main.app)
+
+    def tearDown(self):
+        self._main.db = self._saved_db
+        super().tearDown()
+
+    def test_claim_returns_albums_and_the_ttl(self):
+        r = self.client.post("/wanted/claim",
+                             json={"worker": "w1", "limit": 2})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(len(body["albums"]), 2)
+        self.assertGreater(body["ttl_seconds"], 0)
+
+    def test_claim_rejects_a_blank_worker(self):
+        """An unnamed worker would share one identity with every other unnamed
+        worker, so its claims could be renewed and released by a different
+        stack."""
+        r = self.client.post("/wanted/claim", json={"worker": "", "limit": 1})
+        self.assertEqual(r.status_code, 422)
+
+    def test_claim_rejects_a_non_positive_limit(self):
+        r = self.client.post("/wanted/claim", json={"worker": "w", "limit": 0})
+        self.assertEqual(r.status_code, 422)
+
+    def test_renew_reports_lost_ids(self):
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 1})
+        r = self.client.post(
+            "/wanted/claim/renew",
+            json={"worker": "w1", "album_ids": [self.alpha1, self.beta1]})
+        self.assertEqual(r.json()["lost"], [self.beta1])
+
+    def test_release_reports_a_count(self):
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 1})
+        r = self.client.post(
+            "/wanted/claim/release",
+            json={"worker": "w1", "album_ids": [self.alpha1]})
+        self.assertEqual(r.json()["released"], 1)
+
+    def test_get_wanted_still_returns_claimed_albums(self):
+        """/wanted is the operator's and the UI's view of the queue. Filtering
+        claimed albums out of it would be a silent contract break for
+        everything else that reads it."""
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 3})
+        self.assertEqual(len(self.client.get("/wanted").json()), 3)
+
+    def test_renew_follows_a_dedupe_merge(self):
+        """A worker holds an album id for the whole download. If a merge
+        collapses that row mid-flight, an unresolved id reads as 'you no longer
+        hold this' and fences the worker off work it is doing correctly."""
+        self.client.post("/wanted/claim", json={"worker": "w1", "limit": 1})
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_merges "
+                "(old_album_id, survivor_album_id, merged_at) "
+                "VALUES (?, ?, 't')", (9999, self.alpha1))
+        r = self.client.post("/wanted/claim/renew",
+                             json={"worker": "w1", "album_ids": [9999]})
+        self.assertEqual(r.json()["lost"], [])
+
+
+class ReaperLoopTest(_QueueFixture):
+    def test_the_reaper_body_reaps(self):
+        import main
+        saved, main.db = main.db, self.db
+        try:
+            self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=-1)
+            self.assertEqual(main._reap_claims_once(), 1)
+        finally:
+            main.db = saved
+
+    def test_the_reaper_body_survives_a_db_error(self):
+        """A reaper that raises inside its thread dies silently and stops
+        reaping for the life of the process -- every claim then becomes
+        permanent and the fleet quietly loses the ability to reassign
+        anything. It must log and continue instead."""
+        import main
+
+        class Boom:
+            def expire_claims(self):
+                raise sqlite3.OperationalError("database is locked")
+
+        saved, main.db = main.db, Boom()
+        try:
+            self.assertEqual(main._reap_claims_once(), 0)
+        finally:
+            main.db = saved
+
+    def test_the_loop_stops_promptly_when_signalled(self):
+        """Event.wait doubles as the sleep and the shutdown signal, so a
+        stopping process must not have to wait out a full interval."""
+        import threading
+
+        import main
+
+        saved, main.db = main.db, self.db
+        main._claim_reaper_stop.clear()
+        thread = threading.Thread(target=main._claim_reaper_loop, daemon=True)
+        try:
+            thread.start()
+            main._claim_reaper_stop.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(),
+                             "the reaper loop ignored the stop event")
+        finally:
+            main._claim_reaper_stop.set()
+            main.db = saved
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ReaperWiringTest(_QueueFixture):
+    """Drives the REAL app lifespan, not just the loop body.
+
+    A unit-tested loop says nothing about whether anything ever calls it. This
+    project has already paid for that lesson once: a scheduled task that had
+    never run for weeks, with a fully green suite, because nothing exercised
+    the invocation path production actually uses.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import threading
+        from unittest.mock import MagicMock, patch
+
+        import main
+        self._main = main
+        self._threading = threading
+        self._saved = {
+            "db": main.db,
+            "state_db": getattr(main.app.state, "db", None),
+            "api_key": main.SEEKR_API_KEY,
+            "sources": getattr(main, "sources", None),
+            "interval": main.CLAIM_REAP_INTERVAL_SECONDS,
+        }
+        main.db = self.db
+        main.app.state.db = self.db
+        main.SEEKR_API_KEY = "test-key"
+        # Wake the loop immediately instead of waiting out the real minute.
+        main.CLAIM_REAP_INTERVAL_SECONDS = 0.05
+        self._patcher = patch.object(
+            main, "build_sources_from_env", return_value=MagicMock())
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        main = self._main
+        main.CLAIM_REAP_INTERVAL_SECONDS = self._saved["interval"]
+        main.db = self._saved["db"]
+        main.app.state.db = self._saved["state_db"]
+        main.SEEKR_API_KEY = self._saved["api_key"]
+        if self._saved["sources"] is not None:
+            main.sources = self._saved["sources"]
+        super().tearDown()
+
+    def test_the_lifespan_starts_the_reaper_and_it_actually_reaps(self):
+        import time
+
+        main = self._main
+        self.db.claim_wanted_albums("w1", limit=2, ttl_seconds=-1)
+        client = TestClient(main.app)
+        client.__enter__()
+        try:
+            names = {t.name for t in self._threading.enumerate()}
+            self.assertIn("claim-reaper", names,
+                          "the lifespan did not start the reaper thread")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                with self.db._ro() as conn:
+                    n = conn.execute(
+                        "SELECT COUNT(*) FROM album_claims").fetchone()[0]
+                if n == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(n, 0, "the running reaper never expired the claims")
+        finally:
+            client.__exit__(None, None, None)
+
+    def test_leaving_the_lifespan_stops_the_reaper(self):
+        main = self._main
+        client = TestClient(main.app)
+        client.__enter__()
+        client.__exit__(None, None, None)
+        self.assertTrue(main._claim_reaper_stop.is_set())

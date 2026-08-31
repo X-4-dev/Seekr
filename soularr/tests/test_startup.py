@@ -523,8 +523,24 @@ class TestRunGrabCycle:
         assert captured["in_flight"] == {9: {"y": 1}}
 
     def test_collect_wanted_records(self, s, monkeypatch):
-        monkeypatch.setattr(s, "get_records", lambda: [{"id": 1}])
+        monkeypatch.setattr(s, "claim_records", lambda limit, **k: [{"id": 1}])
         assert s.collect_wanted_records() == [{"id": 1}]
+
+    def test_collect_wanted_records_asks_for_the_window_capacity(
+            self, s, monkeypatch):
+        """The claim size IS the free admission capacity -- that is what makes
+        dispatch work-conserving across stacks without anyone declaring which
+        one is faster."""
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+        seen = {}
+        monkeypatch.setattr(
+            s, "claim_records",
+            lambda limit, **k: seen.update(limit=limit) or [])
+        s.collect_wanted_records()
+        assert seen["limit"] == 4
 
 
 class TestReportFinalResults:
