@@ -3670,6 +3670,102 @@ class Database:
             return cur.rowcount
 
     # ------------------------------------------------------------------
+    # Worker registry (fleet phase 2)
+    #
+    # Which download stacks exist and where Seekr reaches them. `base_url` and
+    # `api_key` are OPERATOR-set and nothing on the claim path may write them:
+    # worker identity is asserted, not authenticated (design D6), so a worker
+    # able to set its own base_url could point Seekr's run/pause/import calls
+    # and its log stream at a host of its choosing.
+    # ------------------------------------------------------------------
+
+    def list_workers(self, enabled_only: bool = False) -> list[dict]:
+        """Registered download stacks, ordered by name."""
+        sql = "SELECT * FROM download_workers"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY name"
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql).fetchall()]
+
+    def upsert_worker(
+        self, name: str, *, base_url: Optional[str] = None,
+        api_key: Optional[str] = None, enabled: Optional[bool] = None,
+    ) -> None:
+        """Create or update a worker. OPERATOR-facing.
+
+        A None argument means "leave unchanged", so setting `enabled` alone
+        cannot silently blank a base_url the operator configured earlier --
+        which a naive INSERT OR REPLACE would do.
+        """
+        now = _now()
+        flag = None if enabled is None else (1 if enabled else 0)
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_workers
+                    (name, base_url, api_key, enabled, first_seen, last_seen)
+                VALUES (?, COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, 1),
+                        ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    base_url = COALESCE(?, download_workers.base_url),
+                    api_key  = COALESCE(?, download_workers.api_key),
+                    enabled  = COALESCE(?, download_workers.enabled)
+                """,
+                (name, base_url, api_key, flag, now, now,
+                 base_url, api_key, flag),
+            )
+
+    def forget_worker(self, name: str) -> bool:
+        """Remove a worker. Returns True when a row went.
+
+        Deliberately does NOT touch album_claims: a forgotten worker's claims
+        stay until they expire, and the reaper frees them exactly as it would
+        for a worker that went quiet. Deleting them here would hand the albums
+        to another stack while the forgotten one may still be downloading.
+        """
+        with self._tx() as conn:
+            return conn.execute(
+                "DELETE FROM download_workers WHERE name = ?", (name,)
+            ).rowcount > 0
+
+    def touch_worker(self, name: str) -> None:
+        """Stamp last_seen, creating the row if this worker is new.
+
+        Called from the claim path, which is driven by a worker's own assertion
+        of its name (D6). So it may create a row -- an unexpected stack must be
+        VISIBLE to an operator -- but it must never write base_url or api_key,
+        or a worker could point Seekr's control plane at a host of its choosing.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_workers
+                    (name, base_url, api_key, enabled, first_seen, last_seen)
+                VALUES (?, '', '', 1, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (name, now, now),
+            )
+
+    def claim_counts_by_worker(self) -> dict[str, int]:
+        """How many albums each worker holds right now. For the fleet panel.
+
+        LIVE claims only. An expired claim the reaper has not yet swept is not
+        work in progress, and counting it would overstate a dead stack's load
+        at exactly the moment an operator is trying to work out whether it is
+        dead.
+        """
+        with self._ro() as conn:
+            return {
+                r[0]: r[1] for r in conn.execute(
+                    "SELECT worker, COUNT(*) FROM album_claims "
+                    "WHERE expires_at > ? GROUP BY worker",
+                    (_epoch_now(),)).fetchall()
+            }
+
+    # ------------------------------------------------------------------
     # Genres (album-level, aggregated to artists)
     # ------------------------------------------------------------------
 
