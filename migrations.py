@@ -1624,6 +1624,16 @@ def _m036_album_claims(conn: sqlite3.Connection) -> None:
     ON DELETE CASCADE: a dedupe merge that deletes an album row takes its claim
     with it. A claim naming a row that no longer exists could never be released
     by its holder.
+
+    `expires_at` is an INTEGER epoch, NOT the TEXT ISO timestamp the rest of the
+    schema uses, because it is the one column here that is COMPARED rather than
+    displayed. A lexicographic comparison of ISO strings happens to work only
+    while both sides are produced by the identical formatter -- change one to a
+    space separator, or to seconds precision, or to a naive datetime, and every
+    lease silently becomes immortal or already dead, with no test able to catch
+    it because both sides would be equally wrong. An integer cannot be got wrong
+    that way. claimed_at/renewed_at stay TEXT: they are read by humans debugging
+    a fleet, never compared.
     """
     conn.executescript(
         """
@@ -1633,7 +1643,7 @@ def _m036_album_claims(conn: sqlite3.Connection) -> None:
             worker     TEXT    NOT NULL,
             claimed_at TEXT    NOT NULL,
             renewed_at TEXT    NOT NULL,
-            expires_at TEXT    NOT NULL
+            expires_at INTEGER NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_album_claims_expiry

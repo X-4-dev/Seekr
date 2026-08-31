@@ -267,6 +267,14 @@ def reset_state(monkeypatch, tmp_path):
     # the next test.
     soularr.utils._lock_fd = None
 
+    # Held/abandoned claims are module-global in soularr.claims. Clear them
+    # before every test or one test's claims silently change another's
+    # behaviour: _claim_limit subtracts held claims from the admission ceiling,
+    # and is_abandoned gates the search, admission and import fences -- so a
+    # leaked claim makes an unrelated test claim fewer albums, or skip an album
+    # entirely, for no reason visible in that test.
+    soularr.claims.reset()
+
     yield
 
     if soularr.utils._lock_fd is not None:

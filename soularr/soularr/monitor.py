@@ -1105,12 +1105,19 @@ def _resolve_window():
     """
     Resolve the windowed-admission control numbers (Phase 4.1).
 
-    Returns (ceiling, target):
+    ALWAYS returns a (ceiling, target) pair — never None:
       ceiling - hard cap on albums admitted to slskd at once (downloading OR
                 slskd-queued); the anti-overwhelm backstop.
       target  - desired number of albums actively transferring bytes; the driver
                 pauses refill once this many are "downloading".
-    or None when windowing is off entirely (both ceilings 0).
+    (0, 0) means windowing is off entirely.
+
+    It used to return None in that last case, which made every caller write
+    `window if window is not None else (0, 0)` — both production call sites did
+    exactly that — and any caller that forgot got a TypeError on unpacking
+    instead of a usable answer. (0, 0) loses no information (both ceilings ARE
+    zero when windowing is off), so the shape is now constant and callers just
+    test `ceiling > 0`.
 
     Resolution:
       - max_admitted_albums > 0: ceiling = max_admitted_albums; target =
@@ -1128,7 +1135,7 @@ def _resolve_window():
         return ceiling, target
     if soularr.max_active_albums > 0:
         return soularr.max_active_albums, soularr.max_active_albums
-    return None
+    return 0, 0
 
 
 def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_search,
@@ -1280,8 +1287,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # reproducing Phase 1). Re-resolved every poll so a daemon config reload
             # (maybe_reload_config) that changes the window sizes takes effect on the
             # running continuous stream rather than only on a restart.
-            window = soularr._resolve_window()
-            ceiling, target = window if window is not None else (0, 0)
+            ceiling, target = soularr._resolve_window()
             # Does slskd answer? Re-checked every poll (cached for
             # slskd_health_interval), so a continuous stream keeps polling for slskd
             # to come back rather than grinding the backlog through a dead service.

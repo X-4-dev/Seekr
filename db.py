@@ -215,17 +215,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _iso_plus_seconds(iso_now: str, seconds: int) -> str:
-    """`iso_now` shifted by `seconds`, in exactly the format _now() produces.
+def _epoch_now() -> int:
+    """Whole seconds since the epoch, UTC. The claim-expiry clock.
 
-    Claim expiry is compared as a STRING against _now() in SQL, so both sides
-    must come out of the same formatter or the comparison silently misorders
-    and every lease is either immortal or already dead. Built by round-tripping
-    through _now()'s own isoformat() rather than by formatting independently,
-    so the two cannot drift apart.
+    Claim expiry is COMPARED, never displayed, so it is stored and compared as
+    an integer rather than as one of this schema's TEXT ISO timestamps.
+    Comparing ISO strings lexicographically works only while both sides come out
+    of the identical formatter; a space separator, seconds precision or a naive
+    datetime on either side silently misorders every lease -- making them all
+    immortal or all already dead -- and no test can catch that, because both
+    sides would be equally wrong. An integer removes the failure mode instead of
+    guarding it.
     """
-    return (datetime.fromisoformat(iso_now)
-            + timedelta(seconds=seconds)).isoformat()
+    return int(datetime.now(timezone.utc).timestamp())
 
 
 def _choose_survivor_keeping_catalogue(
@@ -273,6 +275,69 @@ _ARTIST_COLUMNS = frozenset({
     "id", "source", "source_artist_id", "name", "profile", "thumb",
     "discogs_id", "mb_id", "deezer_id", "monitor_mode", "added_at", "synced_at",
 })
+
+
+# The wanted-queue order, shared by get_all_wanted_missing and the claim query.
+# Manual priority leads; otherwise FIFO by when the artist was first added, so a
+# newly added artist lands at the back rather than jumping ahead by name.
+_WANTED_ORDER_BY = """
+        ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
+                 artist_added ASC, ar.id ASC,
+                 al.added_at ASC, al.year ASC, al.title ASC
+"""
+
+# The claim SELECT, as ONE named string, so tests can assert its query plan
+# against the real statement instead of a copy that silently rots.
+#
+# Index regressions here are invisible by nature -- the query goes on returning
+# correct rows, just slowly -- and this runs on every window refill of every
+# stack in the fleet, so it is the last place that should degrade unnoticed.
+# tests/test_album_claims.py::QueryPlanTest pins it.
+#
+# Parameters, in order: now_epoch, worker, now_epoch, limit.
+CLAIM_SELECT_SQL = f"""
+                SELECT al.id, al.title, al.year, al.release_type,
+                       al.mb_release_group_id,
+                       ar.id AS artist_id, ar.name AS artist_name,
+                       ar.priority AS artist_priority,
+                       MIN(al.added_at) OVER (PARTITION BY al.artist_id)
+                           AS artist_added
+                FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.wanted = 1
+                  AND al.monitored = 1 AND al.owned = 0
+                  AND NOT {_blocked_predicate('ar')}
+                  -- Already leased to someone (possibly this worker).
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c
+                      WHERE c.album_id = al.id AND c.expires_at > ?
+                  )
+                  -- Spec 5.2.1. Two rows naming the same `Artist/Album` handed
+                  -- to two workers is a guaranteed collision at the gather
+                  -- stage, and neither stack can detect it: they are different
+                  -- filesystems on different hosts. Keyed on the artist NAME,
+                  -- because the collision source is duplicate ARTIST rows --
+                  -- albums' UNIQUE(artist_id, normalized_title) means an
+                  -- id-based key could never fire.
+                  --
+                  -- The c2.worker inequality below is load-bearing: ONE worker
+                  -- holding both is fine and must stay fine, since its own
+                  -- atomic beets publish already handles that case.
+                  -- (Deliberately no '?' in this comment: SQLite ignores one
+                  -- inside a comment, but it makes the placeholder count read
+                  -- wrong to anyone auditing the parameter tuple.)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c2
+                      JOIN albums  a2  ON a2.id  = c2.album_id
+                      JOIN artists ar2 ON ar2.id = a2.artist_id
+                      WHERE c2.worker <> ?
+                        AND c2.expires_at > ?
+                        AND ar2.normalized_name = ar.normalized_name
+                        AND a2.normalized_title = al.normalized_title
+                  )
+{_WANTED_ORDER_BY}
+                LIMIT ?
+"""
 
 
 class Database:
@@ -3450,15 +3515,6 @@ class Database:
     # so none of this may ever write `albums` -- see the fleet design's D5.
     # ------------------------------------------------------------------
 
-    # The wanted-order clause, shared with get_all_wanted_missing. Manual
-    # priority leads; otherwise FIFO by when the artist was first added, so a
-    # newly added artist lands at the back rather than jumping ahead by name.
-    _WANTED_ORDER_BY = """
-        ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
-                 artist_added ASC, ar.id ASC,
-                 al.added_at ASC, al.year ASC, al.title ASC
-    """
-
     def claim_wanted_albums(
         self, worker: str, limit: int, ttl_seconds: int = 600,
     ) -> list[dict]:
@@ -3476,50 +3532,12 @@ class Database:
         if limit <= 0:
             return []
         now = _now()
-        expires = _iso_plus_seconds(now, ttl_seconds)
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
         with self._tx() as conn:
             rows = conn.execute(
-                f"""
-                SELECT al.id, al.title, al.year, al.release_type,
-                       al.mb_release_group_id,
-                       ar.id AS artist_id, ar.name AS artist_name,
-                       ar.priority AS artist_priority,
-                       MIN(al.added_at) OVER (PARTITION BY al.artist_id)
-                           AS artist_added
-                FROM albums al
-                JOIN artists ar ON ar.id = al.artist_id
-                WHERE al.wanted = 1
-                  AND al.monitored = 1 AND al.owned = 0
-                  AND NOT {_blocked_predicate('ar')}
-                  -- Already leased to someone (possibly this worker).
-                  AND NOT EXISTS (
-                      SELECT 1 FROM album_claims c
-                      WHERE c.album_id = al.id AND c.expires_at > ?
-                  )
-                  -- Spec 5.2.1. Two rows naming the same `Artist/Album` handed
-                  -- to two workers is a guaranteed collision at the gather
-                  -- stage, and neither stack can detect it: they are different
-                  -- filesystems on different hosts. Keyed on the artist NAME,
-                  -- because the collision source is duplicate ARTIST rows --
-                  -- albums' UNIQUE(artist_id, normalized_title) means an
-                  -- id-based key could never fire.
-                  --
-                  -- `c2.worker <> ?` is load-bearing: ONE worker holding both
-                  -- is fine and must stay fine, since its own atomic beets
-                  -- publish already handles that case.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM album_claims c2
-                      JOIN albums  a2  ON a2.id  = c2.album_id
-                      JOIN artists ar2 ON ar2.id = a2.artist_id
-                      WHERE c2.worker <> ?
-                        AND c2.expires_at > ?
-                        AND ar2.normalized_name = ar.normalized_name
-                        AND a2.normalized_title = al.normalized_title
-                  )
-                {self._WANTED_ORDER_BY}
-                LIMIT ?
-                """,
-                (now, worker, now, limit),
+                CLAIM_SELECT_SQL,
+                (now_epoch, worker, now_epoch, limit),
             ).fetchall()
             if not rows:
                 return []
@@ -3533,9 +3551,16 @@ class Database:
                     claimed_at = excluded.claimed_at,
                     renewed_at = excluded.renewed_at,
                     expires_at = excluded.expires_at
-                WHERE album_claims.expires_at <= excluded.claimed_at
+                -- Take over ONLY a lease that has already run out, compared
+                -- against NOW. Comparing against excluded.expires_at instead
+                -- would weigh the old expiry against the NEW one, which is
+                -- later almost by definition, so a LIVE claim held by another
+                -- worker would be silently stolen. The SELECT above already
+                -- excludes live claims, so this is defence in depth against a
+                -- second Seekr process rather than the primary guard.
+                WHERE album_claims.expires_at <= ?
                 """,
-                [(r["id"], worker, now, now, expires) for r in rows],
+                [(r["id"], worker, now, now, expires, now_epoch) for r in rows],
             )
             return [self._album_summary(r) for r in rows]
 
@@ -3558,7 +3583,8 @@ class Database:
         if not album_ids:
             return []
         now = _now()
-        expires = _iso_plus_seconds(now, ttl_seconds)
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
         placeholders = ",".join("?" * len(album_ids))
         with self._tx() as conn:
             conn.execute(
@@ -3568,7 +3594,7 @@ class Database:
                  WHERE worker = ? AND expires_at > ?
                    AND album_id IN ({placeholders})
                 """,
-                (now, expires, worker, now, *album_ids),
+                (now, expires, worker, now_epoch, *album_ids),
             )
             held = {
                 r[0] for r in conn.execute(
@@ -3577,7 +3603,7 @@ class Database:
                      WHERE worker = ? AND expires_at > ?
                        AND album_id IN ({placeholders})
                     """,
-                    (worker, now, *album_ids),
+                    (worker, now_epoch, *album_ids),
                 ).fetchall()
             }
         return [i for i in album_ids if i not in held]
@@ -3614,7 +3640,8 @@ class Database:
         """
         with self._tx() as conn:
             cur = conn.execute(
-                "DELETE FROM album_claims WHERE expires_at <= ?", (_now(),))
+                "DELETE FROM album_claims WHERE expires_at <= ?",
+                (_epoch_now(),))
             return cur.rowcount
 
     # ------------------------------------------------------------------

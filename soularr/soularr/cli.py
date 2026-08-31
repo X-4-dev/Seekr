@@ -11,30 +11,49 @@ from soularr import claims, monitor
 
 logger = logging.getLogger("soularr")
 
-# How many albums to claim when windowed admission is switched off entirely.
-#
-# _resolve_window() returns None in that case, not a pair -- so there is no
-# ceiling to ask for. Both obvious answers are wrong: 0 claims nothing and
-# idles the stack for ever, and "unbounded" (the pre-fleet behaviour, which
-# fetched the entire wanted list) lets the first stack claim the whole queue
-# and leaves the second with nothing. So: a bounded default, topped up every
-# cycle, which behaves the same as before for one stack and shares properly
-# between several.
+# The admission ceiling to assume when windowed admission is switched off
+# entirely (_resolve_window returns (0, 0), so there is no configured ceiling).
+# Both obvious answers are wrong: 0 claims nothing and idles the stack for
+# ever, and "unbounded" (the pre-fleet behaviour, which fetched the entire
+# wanted list) lets the first stack claim the whole queue and leaves the second
+# with nothing. So: a bounded default, topped up every cycle, which behaves the
+# same as before for one stack and shares properly between several.
 DEFAULT_CLAIM_LIMIT = 100
 
 
 def _claim_limit() -> int:
-    """How many albums this stack should ask Seekr for right now.
+    """How many albums this stack should ask Seekr for RIGHT NOW.
 
-    The free admission-window capacity, capped by max_albums_per_run when that
-    is set. max_albums_per_run only ever LOWERS the number -- it is a cap, not
-    a target, so it must never raise a smaller admission ceiling.
+    The FREE admission capacity: the ceiling minus what this stack already
+    holds. Design D4 -- a worker asks for exactly what it can START now, which
+    is what makes refill work-conserving across stacks without anyone declaring
+    which stack is faster.
+
+    Asking for the whole ceiling regardless of what is already held is
+    over-claiming, and it is worse than it looks in a fleet: the surplus albums
+    are leased to a stack that cannot begin them, so the OTHER stack -- which
+    could have started them immediately -- is left with nothing to do until the
+    leases lapse. That defeats the one property this dispatch model exists to
+    provide.
+
+    Held claims are the right measure of "already taken on" because they are
+    exactly what this stack is answerable to Seekr for, and they are maintained
+    on every claim, release and abandonment.
+
+    max_albums_per_run only ever LOWERS the result -- it is a cap, not a
+    target, so it must never raise a smaller free capacity.
     """
-    window = monitor._resolve_window()
-    limit = window[0] if window else DEFAULT_CLAIM_LIMIT
+    ceiling, _target = monitor._resolve_window()
+    if ceiling <= 0:
+        ceiling = DEFAULT_CLAIM_LIMIT
+    free = ceiling - len(claims.held())
+    if free <= 0:
+        # claim_records' own <=0 guard would also make this a no-op, but
+        # relying on that is luck; a negative limit should never leave here.
+        return 0
     if soularr.max_albums_per_run and soularr.max_albums_per_run > 0:
-        limit = min(limit, soularr.max_albums_per_run)
-    return limit
+        free = min(free, soularr.max_albums_per_run)
+    return free
 
 
 def grab_most_wanted(albums, in_flight=None, continuous=False):
@@ -181,8 +200,7 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
         logger.info(f"Resuming {len(in_flight)} in-progress download(s) from previous run")
     # Report the resolved admit ceiling (Phase 4.1) so the log reflects the active
     # control number whether configured via max_active_albums or max_admitted_albums.
-    _window = soularr._resolve_window()
-    _ceiling = _window[0] if _window is not None else 0
+    _ceiling, _target = soularr._resolve_window()
     logger.info(
         f"Demand-driven window: keeping up to {_ceiling} album(s) "
         f"admitted; {len(albums)} wanted to stream."

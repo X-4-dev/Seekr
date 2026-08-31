@@ -76,7 +76,8 @@ class TestClaimLimit:
     """`limit` is the stack's free admission-window capacity."""
 
     def test_it_uses_the_admission_ceiling(self, s):
-        from soularr import cli
+        from soularr import cli, claims
+        claims.reset()
         s.max_admitted_albums = 7
         s.max_transferring_albums = 0
         s.max_active_albums = 0
@@ -84,12 +85,12 @@ class TestClaimLimit:
         assert cli._claim_limit() == 7
 
     def test_windowing_off_falls_back_to_a_bounded_default(self, s):
-        """_resolve_window returns None when both ceilings are 0. Unpacking
-        that raises TypeError, and defaulting to 0 would claim nothing and idle
-        the stack for ever -- so an explicit bounded default is the only safe
-        answer. Unbounded is not an option either: with two stacks the first
-        one would claim the entire queue."""
-        from soularr import cli
+        """_resolve_window returns (0, 0) when both ceilings are 0, so there is
+        no ceiling to ask for. Defaulting to 0 would claim nothing and idle the
+        stack for ever; unbounded is not an option either, because with two
+        stacks the first would claim the entire queue."""
+        from soularr import cli, claims
+        claims.reset()
         s.max_admitted_albums = 0
         s.max_transferring_albums = 0
         s.max_active_albums = 0
@@ -97,8 +98,46 @@ class TestClaimLimit:
         assert cli._claim_limit() == cli.DEFAULT_CLAIM_LIMIT
         assert cli.DEFAULT_CLAIM_LIMIT > 0
 
+    def test_it_asks_only_for_the_FREE_capacity(self, s):
+        """D4: a worker asks for exactly what it can START now. Asking for the
+        whole ceiling regardless of what it already holds is over-claiming --
+        it takes albums it cannot begin and starves the other stack of work it
+        could have begun immediately, which is the property demand-driven
+        refill exists to provide."""
+        from soularr import cli, claims
+        claims.reset()
+        s.max_admitted_albums = 10
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+        claims.track([1, 2, 3, 4])
+        assert cli._claim_limit() == 6
+
+    def test_a_full_window_asks_for_nothing(self, s):
+        from soularr import cli, claims
+        claims.reset()
+        s.max_admitted_albums = 3
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+        claims.track([1, 2, 3])
+        assert cli._claim_limit() == 0
+
+    def test_an_over_full_window_never_goes_negative(self, s):
+        """A negative limit would reach claim_records, whose <=0 guard turns it
+        into a no-op -- but relying on that is luck, not design."""
+        from soularr import cli, claims
+        claims.reset()
+        s.max_admitted_albums = 2
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+        claims.track([1, 2, 3, 4, 5])
+        assert cli._claim_limit() == 0
+
     def test_max_albums_per_run_caps_it(self, s):
-        from soularr import cli
+        from soularr import cli, claims
+        claims.reset()
         s.max_admitted_albums = 50
         s.max_transferring_albums = 0
         s.max_active_albums = 0
@@ -106,7 +145,8 @@ class TestClaimLimit:
         assert cli._claim_limit() == 3
 
     def test_max_albums_per_run_does_not_raise_the_ceiling(self, s):
-        from soularr import cli
+        from soularr import cli, claims
+        claims.reset()
         s.max_admitted_albums = 2
         s.max_transferring_albums = 0
         s.max_active_albums = 0
@@ -345,3 +385,71 @@ class TestImportFence:
         monkeypatch.setattr(s, "stats_record_grab", MagicMock())
         importer.process_completed_album(self._album(), [])
         move.assert_called_once()
+
+
+class TestAdmissionFence:
+    """The third fence seam.
+
+    filter_list stops an abandoned album being SEARCHED at cycle start, and
+    process_completed_album stops one being IMPORTED. Between them sits the
+    windowed driver, which admits albums to slskd from a backlog assembled
+    EARLIER -- so an album that cleared filter_list and was then abandoned
+    would still be searched, matched and enqueued. That is not a correctness
+    hole (the import is fenced) but it spends bandwidth and a peer slot on work
+    this stack has already given up.
+    """
+
+    def _abandon(self, s, monkeypatch, album_id):
+        from soularr import claims
+        claims.reset()
+        claims.track([album_id])
+        monkeypatch.setattr(s, "renew_claims_remote",
+                            MagicMock(return_value=[album_id]))
+        claims.heartbeat_once()
+        assert s.is_abandoned(album_id) is True
+
+    def test_an_abandoned_album_is_never_searched_or_enqueued(
+            self, s, monkeypatch):
+        from soularr import search
+        self._abandon(s, monkeypatch, 42)
+        album = {"id": 42, "title": "T", "artistName": "A"}
+        search_for = MagicMock(return_value=True)
+        enqueue = MagicMock(return_value=True)
+        monkeypatch.setattr(s, "search_for_album", search_for)
+        monkeypatch.setattr(s, "enqueue_plan", enqueue)
+
+        outcome, got = search._admit_one(album, {}, [], {})
+
+        assert outcome == "abandoned"
+        assert got is album
+        search_for.assert_not_called()
+        enqueue.assert_not_called()
+
+    def test_the_abandoned_outcome_is_accounted_as_nothing(self, s):
+        """It must NOT fall through to the else-branch, which treats an unknown
+        outcome as a worker crash and accounts it as a miss -- that would feed
+        the denylist and could un-want the album on no evidence."""
+        from soularr import search
+        failed_grab, failed_search, no_match_ids = [], [], set()
+        album = {"id": 42, "title": "T", "artistName": "A"}
+        account = MagicMock()
+        import unittest.mock as _m
+        with _m.patch.object(s, "account_failed_album", account):
+            queued = search._record_admit_outcome(
+                "abandoned", album, failed_grab, failed_search, no_match_ids)
+        assert queued == 0
+        assert failed_grab == []
+        assert failed_search == []
+        assert no_match_ids == set()
+        account.assert_not_called()
+
+    def test_a_held_album_is_still_admitted(self, s, monkeypatch):
+        from soularr import claims, search
+        claims.reset()
+        claims.track([42])
+        album = {"id": 42, "title": "T", "artistName": "A"}
+        monkeypatch.setattr(s, "search_for_album", MagicMock(return_value=True))
+        monkeypatch.setattr(s, "_match_album", MagicMock(return_value={"x": 1}))
+        monkeypatch.setattr(s, "enqueue_plan", MagicMock(return_value=True))
+        outcome, _ = search._admit_one(album, {}, [], {})
+        assert outcome == "queued"

@@ -201,40 +201,105 @@ class ClaimTest(_QueueFixture):
         self.assertNotIn(first[0]["id"], [a["id"] for a in second])
 
 
-class ExpiryFormatTest(unittest.TestCase):
-    """Expiry is compared as a STRING against _now() in SQL.
+class ExpiryStorageTest(_QueueFixture):
+    """expires_at is an INTEGER epoch, not one of the schema's TEXT ISO stamps.
 
-    _now() is `datetime.now(timezone.utc).isoformat()` -- microseconds and a
-    +00:00 suffix. If _iso_plus_seconds ever formats differently (a space
-    separator, seconds precision, a naive datetime), every lease comparison
-    silently misorders and claims become either immortal or instantly dead.
-    No claim test above would catch it, because they all use the same wrong
-    formatter on both sides.
+    It is the only column in album_claims that is COMPARED rather than
+    displayed. Lexicographic comparison of ISO strings works only while both
+    sides come out of the identical formatter -- a space separator, seconds
+    precision or a naive datetime on either side silently misorders every
+    lease, making them all immortal or all already dead. No test could catch
+    that, because both sides would be equally wrong. An integer removes the
+    failure mode instead of guarding it.
     """
 
-    def test_string_order_agrees_with_time_order(self):
-        from datetime import datetime as _dt
+    def test_expires_at_is_declared_and_stored_as_an_integer(self):
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        with self.db._ro() as conn:
+            value = conn.execute(
+                "SELECT expires_at FROM album_claims").fetchone()[0]
+            declared = [r[2] for r in conn.execute(
+                "PRAGMA table_info(album_claims)").fetchall()
+                if r[1] == "expires_at"][0]
+        self.assertIsInstance(value, int)
+        self.assertEqual(declared, "INTEGER")
 
+    def test_the_human_readable_columns_stay_iso_text(self):
+        """claimed_at/renewed_at are read by a person debugging a fleet and are
+        never compared, so they keep the schema's usual TEXT ISO form."""
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        with self.db._ro() as conn:
+            claimed, renewed = conn.execute(
+                "SELECT claimed_at, renewed_at FROM album_claims").fetchone()
+        for value in (claimed, renewed):
+            self.assertIsInstance(value, str)
+            self.assertIn("T", value)
+            self.assertTrue(value[:4].isdigit(), value)
+
+    def test_the_expiry_sits_ttl_seconds_ahead_of_now(self):
         import db as db_module
+        before = db_module._epoch_now()
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        with self.db._ro() as conn:
+            expires = conn.execute(
+                "SELECT expires_at FROM album_claims").fetchone()[0]
+        self.assertGreaterEqual(expires, before + _TTL)
+        self.assertLessEqual(expires, db_module._epoch_now() + _TTL)
 
-        now = db_module._now()
-        for seconds in (-600, -1, 1, 600, 86400):
-            with self.subTest(seconds=seconds):
-                shifted = db_module._iso_plus_seconds(now, seconds)
-                by_string = shifted > now
-                by_time = _dt.fromisoformat(shifted) > _dt.fromisoformat(now)
-                self.assertEqual(by_string, by_time)
+    def test_a_live_claim_is_never_stolen_by_a_re_claim(self):
+        """The ON CONFLICT guard compares the existing expiry against NOW.
+        Comparing it against the INCOMING expiry instead would weigh the old
+        lease against a newer one -- later almost by definition -- and so hand
+        a live claim to a second worker, silently."""
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_claims "
+                "(album_id, worker, claimed_at, renewed_at, expires_at) "
+                "VALUES (?, 'w2', 't', 't', ?) "
+                "ON CONFLICT(album_id) DO UPDATE SET worker = excluded.worker "
+                "WHERE album_claims.expires_at <= ?",
+                (self.alpha1, 9999999999, 0),
+            )
+            owner = conn.execute(
+                "SELECT worker FROM album_claims WHERE album_id = ?",
+                (self.alpha1,)).fetchone()[0]
+        self.assertEqual(owner, "w1")
 
-    def test_it_produces_the_same_shape_as_now(self):
-        import re
 
+class QueryPlanTest(_QueueFixture):
+    """The claim query must stay indexed.
+
+    Asserted against db.CLAIM_SELECT_SQL -- the string the code actually
+    executes -- rather than a copy, because a copy rots silently. Index
+    regressions here are invisible by nature: the query goes on returning
+    correct rows, just slowly, and it runs on every window refill of every
+    stack in the fleet.
+    """
+
+    def _plan(self) -> str:
         import db as db_module
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "EXPLAIN QUERY PLAN " + db_module.CLAIM_SELECT_SQL,
+                (0, "w", 0, 5),
+            ).fetchall()
+        return " | ".join(
+            " ".join(str(c) for c in tuple(r)) for r in rows)
 
-        shape = re.compile(
-            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00$")
-        self.assertRegex(db_module._now(), shape)
-        self.assertRegex(
-            db_module._iso_plus_seconds(db_module._now(), 600), shape)
+    def test_nothing_is_full_scanned(self):
+        plan = self._plan()
+        for alias in ("SCAN al", "SCAN ar", "SCAN a2", "SCAN ar2", "SCAN c"):
+            self.assertNotIn(alias, plan, f"{alias} in plan: {plan}")
+
+    def test_the_wanted_index_drives_the_query(self):
+        self.assertIn("idx_albums_wanted", self._plan())
+
+    def test_the_collision_guard_is_indexed_on_the_artist_name(self):
+        """The guard joins claims -> albums -> artists on normalized_name. If
+        it stops using idx_artists_normalized_name it degrades into an
+        artist-table scan per candidate album."""
+        self.assertIn("idx_artists_normalized_name", self._plan())
 
 
 class ClaimRaceTest(_QueueFixture):
