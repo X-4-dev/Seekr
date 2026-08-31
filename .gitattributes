@@ -3,3 +3,14 @@
 # script copied straight from it to a server (scp/WinSCP rather than a fresh
 # checkout) then fails with a bare `bad interpreter: /usr/bin/env bash^M`.
 *.sh text eol=lf
+
+# Same hazard, same copy-to-server deploy path, different parser: config files
+# that a Linux daemon reads byte-for-byte out of a bind mount. tinyproxy 1.11.2
+# is the strict one -- a CRLF tinyproxy.conf dies on line 1 with
+# `Syntax error on line 1 / Unable to parse config file`, exit 70, and the lane
+# restart-loops. HAProxy and the YAML parsers tolerate CRLF today; they are
+# pinned here anyway so leniency is not what the deploy depends on.
+*.conf text eol=lf
+*.cfg text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf

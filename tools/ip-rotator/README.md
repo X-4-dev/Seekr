@@ -156,6 +156,40 @@ carries 9 hours of census with it. That copy is safe:
 which is also why any figure taken from it must be computed as *live minus
 baseline* — the soak's lifetime rate read 88% while its own window ran at 92.2%.
 
+### Getting the tree onto the host: clone, do not copy
+
+The mounted config files must reach the host with **LF** endings. This repo is
+developed on Windows with `core.autocrlf=true`, so the working tree holds CRLF
+for anything `.gitattributes` does not pin — and `scp`/WinSCP of the working
+tree carries those CRLFs to Debian, where a Linux daemon parses them verbatim.
+
+tinyproxy 1.11.2 is the strict parser. A CRLF `tinyproxy.conf` gives every lane:
+
+```
+[entrypoint] Starting tinyproxy
+ERROR: Syntax error on line 1
+Unable to parse config file. Not starting.
+ip_rotator-vpnN exited with code 70 (restarting)
+```
+
+Note the WireGuard bring-up above it succeeds — `wg-quick` tolerates CRLF and
+the lane confs are generated on the host anyway, so the tunnel comes up and
+then the proxy dies. The failure looks like a networking problem and is not.
+
+`.gitattributes` now pins `*.conf`, `*.cfg`, `*.yaml` and `*.yml` to `eol=lf`,
+so a **fresh `git clone` on the host is always correct**. If you copied the
+tree instead, or are on a checkout that predates that rule:
+
+```bash
+# Confirm before changing anything -- CR shows as ^M.
+grep -lU $'\r' tinyproxy.conf haproxy.cfg docker-compose.yaml manager/config.yaml
+
+sed -i 's/\r$//' tinyproxy.conf
+docker compose up -d
+```
+
+`tests/test_line_endings.py` fails on any CR in these four files.
+
 ### First deploy, step by step
 
 ```bash
