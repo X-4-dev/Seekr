@@ -1,0 +1,215 @@
+<#
+    Assemble gathers across every source, and Prune sweeps each with its own roots.
+
+    The rule that matters most here is the design's 10.3: AN UNREACHABLE SOURCE IS
+    SKIPPED, NOT EMPTY. An empty listing from a dead host is indistinguishable from a
+    host with nothing to give, so a stack that quietly stops answering would halve the
+    fleet's gather while every batch still looked healthy.
+#>
+
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+
+    # A source that lists albums, or refuses to.
+    function New-PnFakeSource {
+        param([string]$Name, [hashtable]$Units = @{}, [switch]$Unreachable)
+        $t = [PSCustomObject]@{ Name = $Name; Units = $Units; Unreachable = [bool]$Unreachable
+                                Seen = (New-Object System.Collections.ArrayList) }
+        $t | Add-Member ScriptMethod BeginSourceScan { }
+        $t | Add-Member ScriptMethod EndSourceScan { }
+        $t | Add-Member ScriptMethod ListUnitNames {
+            if ($this.Unreachable) { throw "connection refused to $($this.Name)" }
+            return @($this.Units.Keys)
+        }
+        $t | Add-Member ScriptMethod ListUnitAlbums {
+            param($n)
+            if ($this.Unreachable) { throw "connection refused to $($this.Name)" }
+            return @($this.Units[$n])
+        }
+        $t | Add-Member ScriptMethod ListRemoteChildren { param($p) [void]$this.Seen.Add($p); return @() }
+        $t | Add-Member ScriptMethod RemoveRemoteDirectory { param($p) return $true }
+        return $t
+    }
+
+    function New-PnFakeSet {
+        param([System.Collections.Specialized.OrderedDictionary]$Sources)
+        $s = [PSCustomObject]@{ Map = $Sources }
+        $s | Add-Member ScriptMethod SourceNames { return @($this.Map.Keys) }
+        $s | Add-Member ScriptMethod Source {
+            param($n)
+            if (-not $this.Map.Contains($n)) { throw "no source '$n'" }
+            return $this.Map[$n]
+        }
+        $s | Add-Member ScriptMethod Destination { return $null }
+        $s | Add-Member ScriptMethod Dispose { }
+        return $s
+    }
+
+    function Invoke-PnSelect {
+        param([hashtable]$Config, [object]$Set)
+        return (InModuleScope PnPipeline -Parameters @{ c = $Config; s = $Set } {
+            param($c, $s) Get-PnBatchSelection -Config $c -TransferSet $s
+        })
+    }
+
+    $script:SelCfg = @{ BatchTargetTracks = 500; BatchMaxGB = 60; StateDir = $env:TEMP }
+
+    function New-PnAlbumRow {
+        param([string]$RelPath, [int]$Tracks = 5, [long]$Bytes = 10)
+        return [PSCustomObject]@{ RelPath = $RelPath; TrackCount = $Tracks; Bytes = $Bytes
+                                  LastWriteTime = (Get-Date) }
+    }
+}
+
+Describe 'Assemble gathers from every source' {
+
+    It 'takes albums from both sources into one batch' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Units @{ 'B' = @((New-PnAlbumRow -RelPath 'B/Two')) })
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        $paths = @(@($sel.Units).Albums.RelPath)
+        $paths | Should -Contain 'A/One'
+        $paths | Should -Contain 'B/Two'
+    }
+
+    It 'tags every album with the source it came from' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @(@($sel.Units).Albums)[0].Source | Should -Be 'stack1'
+    }
+
+    It 'SKIPS an unreachable source rather than reading it as empty' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Unreachable)
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @($sel.SkippedSources) | Should -Be @('stack2')
+    }
+
+    It 'still produces a batch when one source is down' {
+        # A dead stack must not stop the live one's albums moving.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Unreachable)
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @(@($sel.Units).Albums.RelPath) | Should -Contain 'A/One'
+    }
+
+    It 'reports every source down as skipped, with no units' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Unreachable)
+            stack2 = (New-PnFakeSource -Name 'stack2' -Unreachable)
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @($sel.SkippedSources).Count | Should -Be 2
+        @($sel.Units).Count          | Should -Be 0
+    }
+
+    It 'stops at the batch target across the union, not per source' {
+        # The targets bound one PN run, which processes the whole batch regardless of
+        # how many hosts it came from. Applying them per source would make a two-stack
+        # fleet assemble twice the batch it was configured for.
+        $big = @(1..60 | ForEach-Object { New-PnAlbumRow -RelPath "A/$_" -Tracks 10 -Bytes 10 })
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = $big })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Units @{ 'B' = $big })
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        $tracks = (@(@($sel.Units).Albums) | Measure-Object -Property TrackCount -Sum).Sum
+        # One oversized unit is allowed by the existing rule; two batches' worth is not.
+        $tracks | Should -BeLessOrEqual 1000
+    }
+
+    It 'does not open a session to a source the batch has no room for' {
+        # The laziness that makes a dead stack cost nothing when the batch is full.
+        $big = @(1..60 | ForEach-Object { New-PnAlbumRow -RelPath "A/$_" -Tracks 10 -Bytes 10 })
+        $dead = New-PnFakeSource -Name 'stack2' -Unreachable
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = $big })
+            stack2 = $dead
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        # Never reached, so never reported as skipped either.
+        @($sel.SkippedSources).Count | Should -Be 0
+    }
+}
+
+Describe 'Attempt counters stay keyed on the path, not the source' {
+
+    It 'two sources delivering one release share a counter' {
+        <#
+            Spec 8.5, and deliberate rather than an oversight to fix. The counter key is
+            RelPath and the fingerprint is (track count + total bytes), so two stacks
+            holding the SAME release produce the same key and the same fingerprint --
+            which is correct: that is the duplication case, and an album failing to pull
+            from one stack should not get a fresh budget of attempts merely because a
+            second stack also has it.
+
+            Keying counters on (Source, RelPath) would give an unpullable album N times
+            the attempts on an N-stack fleet, which is exactly the retry amplification
+            the counters exist to bound.
+        #>
+        $a = InModuleScope PnPipeline { Get-PnAlbumRelease -TrackCount 12 -Bytes 100 }
+        $b = InModuleScope PnPipeline { Get-PnAlbumRelease -TrackCount 12 -Bytes 100 }
+        $a | Should -Be $b
+    }
+
+    It 'two sources delivering DIFFERENT releases of one path do not share a counter' {
+        # The other half: same path, different content, so the fingerprint differs and
+        # one release's exhausted counter cannot hide the other for ever.
+        $a = InModuleScope PnPipeline { Get-PnAlbumRelease -TrackCount 12 -Bytes 100 }
+        $b = InModuleScope PnPipeline { Get-PnAlbumRelease -TrackCount 9  -Bytes 80 }
+        $a | Should -Not -Be $b
+    }
+}
+
+Describe 'Prune sweeps each source with its own roots' {
+
+    It 'descends only the roots that source actually contributed' {
+        # DeepRoots was one flat list. Handing stack2's roots to stack1 makes the sweep
+        # descend directories that stack never had.
+        $one = New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @(); 'B' = @() }
+        $two = New-PnFakeSource -Name 'stack2' -Units @{ 'A' = @(); 'B' = @() }
+        $set = New-PnFakeSet -Sources ([ordered]@{ stack1 = $one; stack2 = $two })
+
+        $null = InModuleScope PnPipeline -Parameters @{ s = $set } {
+            param($s)
+            Remove-PnEmptySourceDirectory -TransferSet $s -DeepRoots @{ stack1 = @('A'); stack2 = @('B') }
+        }
+        @($one.Seen) | Should -Contain 'A'
+        @($two.Seen) | Should -Contain 'B'
+    }
+
+    It 'skips an unreachable source instead of failing the sweep' {
+        # Housekeeping must never be the thing that fails a batch whose albums all
+        # shipped. Same rule as Assemble: skipped, and said out loud.
+        $one = New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @() }
+        $two = New-PnFakeSource -Name 'stack2' -Unreachable
+        $set = New-PnFakeSet -Sources ([ordered]@{ stack1 = $one; stack2 = $two })
+
+        $r = InModuleScope PnPipeline -Parameters @{ s = $set } {
+            param($s)
+            Remove-PnEmptySourceDirectory -TransferSet $s -DeepRoots @{ stack1 = @('A') }
+        }
+        @($r.Skipped) | Should -Be @('stack2')
+        $r.Removed    | Should -Be 1
+    }
+
+    It 'sums what every source reclaimed' {
+        $one = New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @() }
+        $two = New-PnFakeSource -Name 'stack2' -Units @{ 'B' = @() }
+        $set = New-PnFakeSet -Sources ([ordered]@{ stack1 = $one; stack2 = $two })
+
+        $r = InModuleScope PnPipeline -Parameters @{ s = $set } {
+            param($s)
+            Remove-PnEmptySourceDirectory -TransferSet $s -DeepRoots @{ stack1 = @('A'); stack2 = @('B') }
+        }
+        $r.Removed | Should -Be 2
+    }
+}

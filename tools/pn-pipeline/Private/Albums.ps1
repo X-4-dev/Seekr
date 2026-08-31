@@ -222,6 +222,60 @@ function Get-PnUnitName {
     return $parts[0]
 }
 
+function Get-PnAlbumIdentity {
+    <#
+        The key for one album INSIDE ONE BATCH: its source and its path together.
+
+        RelPath alone stopped being unique the moment a batch could hold albums from
+        two stacks, and every per-album map in Pull -- pulled, removed, the byte
+        table -- would otherwise report one album's outcome for both.
+
+        Separated by NUL, which cannot occur in a source name or a path, so no album
+        name can ever be mistaken for a key boundary.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath
+    )
+    $s = $Source
+    if ([string]::IsNullOrWhiteSpace($s)) { $s = 'default' }
+    return ($s + "`0" + $RelPath)
+}
+
+function Get-PnSourceStagePath {
+    <#
+        Where one source's copy of an album is staged locally.
+
+        'default' -- the name a single-host config's one source gets -- keeps the
+        plain path it has always had. That is not cosmetic: Pull reconciles an
+        already-present copy by testing this path, so changing it for existing
+        deployments would make every in-flight batch across the upgrade re-pull
+        everything it had already fetched.
+
+        Any other source gets a directory of its own, because two stacks can both
+        hold `Artist/Album` and staging them together merges two different releases
+        into one album of mixed tracks -- silent, and wrong in the library rather
+        than merely stuck. PN is the only component that can see both copies.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$InputDir,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default') {
+        return [System.IO.Path]::Combine($InputDir, $RelPath)
+    }
+
+    # A source name is operator-chosen config, not a validated path segment. Anything
+    # Windows cannot put in a directory name becomes '_' rather than throwing three
+    # phases later inside Path.Combine.
+    $safe = ($Source -replace '[\\/:*?"<>|]', '_')
+    return [System.IO.Path]::Combine($InputDir, "_src_$safe", $RelPath)
+}
+
 function Get-PnSourceInventoryCommand {
     <#
         Builds the one command that describes the whole source.

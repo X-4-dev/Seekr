@@ -31,7 +31,7 @@ function Invoke-PnBatchCycle {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][object]$Transfer,
+        [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
         [Parameter(Mandatory)][object]$Worker,
         [Parameter(Mandatory)][object]$Manifest
     )
@@ -65,11 +65,13 @@ function Invoke-PnBatchCycle {
 
         try {
             switch ($Manifest.Phase) {
-                'assembled' { $r = Invoke-PnPullPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
+                'assembled' { $r = Invoke-PnPullPhase      -Config $Config -TransferSet $TransferSet -Manifest $Manifest }
                 'pulled'    { $r = Invoke-PnStagePhase     -Config $Config -Manifest $Manifest }
                 'staged'    { $r = Invoke-PnProcessPhase   -Config $Config -Worker $Worker -Manifest $Manifest }
                 'processed' { $r = Invoke-PnCollectPhase   -Config $Config -Manifest $Manifest }
-                'collected' { $r = Invoke-PnShipPhase      -Config $Config -Transfer $Transfer -Manifest $Manifest }
+                # Ship targets the DESTINATION, of which there is exactly one, so
+                # nothing about it is per-source.
+                'collected' { $r = Invoke-PnShipPhase      -Config $Config -Transfer ((ConvertTo-PnTransferSet -InputObject $TransferSet).Destination()) -Manifest $Manifest }
                 'shipped'   { $r = Invoke-PnHousekeepPhase -Config $Config -Manifest $Manifest }
                 default {
                     return [PSCustomObject]@{
@@ -273,7 +275,13 @@ function Start-PnPipeline {
             }
         }
 
-        $transfer = New-PnTransfer -Config $Config -Kind $TransferKind
+        # One set for the whole run: a transfer per source plus the destination, each
+        # built on first use and all of them disposed together in the finally below,
+        # because the scan sessions are pinned per source and a wedged one must not
+        # strand the rest.
+        $transferSet = New-PnTransferSet -Config $Config -Kind $TransferKind
+
+
         $worker   = New-PnWorker   -Config $Config -Kind $WorkerKind
         $ticks    = 0
         $lastAssemble = ''
@@ -322,7 +330,7 @@ function Start-PnPipeline {
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Message 'drained, stopping'
                     break
                 }
-                $a = Invoke-PnAssemblePhase -Config $Config -Transfer $transfer -Now (Get-Date)
+                $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet -Now (Get-Date)
                 if (-not $a.Success) {
                     # A failing Assemble used to write NOTHING to the log, so a watcher that
                     # could not reach the source looked exactly like one with no work to do,
@@ -352,7 +360,7 @@ function Start-PnPipeline {
                 $manifest = $a.Manifest
             }
 
-            $r = Invoke-PnBatchCycle -Config $Config -Transfer $transfer -Worker $worker -Manifest $manifest
+            $r = Invoke-PnBatchCycle -Config $Config -TransferSet $transferSet -Worker $worker -Manifest $manifest
 
             # A drain that came due mid-batch. Same exit as the between-batches one below,
             # and deliberately the same log line, because to an operator it is the same
@@ -453,6 +461,9 @@ function Start-PnPipeline {
         }
     }
     finally {
+        # Every source session this run opened, closed together.
+        if ($transferSet) { try { $transferSet.Dispose() } catch { } }
+
         # A watcher that stopped is not a watcher that hung, and the next instance decides
         # whether to kill on exactly this file.
         Clear-PnHeartbeat -Config $Config

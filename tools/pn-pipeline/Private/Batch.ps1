@@ -41,7 +41,81 @@ function Select-PnBatchUnit {
 
 function Get-PnBatchSelection {
     <#
-        Picks the units for the next batch, by whichever route the source supports, and
+        One batch, gathered across EVERY source.
+
+        The rule is deliberately the simple one from the design's 8.5: merge the
+        sources' listings and apply the existing size/track targets to the UNION. The
+        targets bound one PN run, which processes a whole batch however many hosts it
+        came from -- applying them per source would make a two-stack fleet assemble
+        twice the batch it was configured for. Round-robin across sources is a
+        refinement, not a requirement: batches are minutes apart and no source starves
+        for long.
+
+        AN UNREACHABLE SOURCE IS SKIPPED, NOT EMPTY (design 10.3). A listing that
+        throws is reported in SkippedSources and the other sources still produce a
+        batch. Treating it as "this host has nothing" is the failure-as-plausible-value
+        shape that runs through this whole design, and here it would quietly halve the
+        fleet's gather while every batch still looked healthy.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
+        [scriptblock]$OnProgress
+    )
+
+    # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
+    $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
+
+    $units       = New-Object System.Collections.ArrayList
+    $unstageable = New-Object System.Collections.ArrayList
+    $skipped     = New-Object System.Collections.ArrayList
+    $routes      = New-Object System.Collections.ArrayList
+
+    $tracks = 0
+    $bytes  = [long]0
+    $target = [int]$Config.BatchTargetTracks
+    $maxB   = [long]$Config.BatchMaxGB * 1GB
+
+    foreach ($name in @($TransferSet.SourceNames())) {
+        # Room left, measured across the union so far. Nothing to gain from opening a
+        # session to the next source once the batch is already full.
+        if ($units.Count -gt 0 -and ($tracks -ge $target -or $bytes -ge $maxB)) { break }
+
+        $picked = $null
+        try {
+            $t = $TransferSet.Source($name)
+            $picked = Get-PnSourceSelection -Config $Config -Transfer $t -Source $name `
+                                            -OnProgress $OnProgress `
+                                            -TracksSoFar $tracks -BytesSoFar $bytes
+        }
+        catch {
+            [void]$skipped.Add([string]$name)
+            continue
+        }
+
+        [void]$routes.Add([string]$picked.Source)
+        foreach ($u in @($picked.Units)) {
+            [void]$units.Add($u)
+            $tracks += [int]$u.TrackCount
+            $bytes  += [long]$u.Bytes
+        }
+        foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
+    }
+
+    return [PSCustomObject]@{
+        # The ROUTE, for the log line that says whether the one-command listing was
+        # available. Distinct sources can differ; the set of routes is what changes.
+        Source         = ((@($routes) | Sort-Object -Unique) -join '+')
+        Unstageable    = @($unstageable)
+        Units          = @($units)
+        SkippedSources = @($skipped)
+    }
+}
+
+function Get-PnSourceSelection {
+    <#
+        Picks the units ONE SOURCE contributes, by whichever route it supports, and
         says which one it took.
 
         The fast path asks the transfer for a whole-source inventory -- one shell command
@@ -62,7 +136,12 @@ function Get-PnBatchSelection {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Transfer,
-        [scriptblock]$OnProgress
+        [Parameter()][string]$Source = 'default',
+        [scriptblock]$OnProgress,
+        # What earlier sources already contributed, so this one fills the REMAINDER of
+        # the batch rather than a fresh budget of its own.
+        [Parameter()][int]$TracksSoFar = 0,
+        [Parameter()][long]$BytesSoFar = 0
     )
 
     # PSObject.Methods rather than a required method: the Local seam does not implement
@@ -101,6 +180,13 @@ function Get-PnBatchSelection {
             })
         }
 
+        # Stamped at the only point that knows which connection produced this listing.
+        # Everything downstream -- Pull's transfer and local directory, Prune's sweep,
+        # the manifest -- reads it back off the album.
+        foreach ($alb in $albums) {
+            $alb | Add-Member -NotePropertyName Source -NotePropertyValue $Source -Force
+        }
+
         # Group-PnPackingUnit already returns units sorted by OldestWrite.
         $units = @(Group-PnPackingUnit -Albums $albums)
 
@@ -119,12 +205,14 @@ function Get-PnBatchSelection {
             Source      = 'inventory'
             Unstageable = @($unstageable)
             Units       = @(Select-PnBatchUnit -Units $units `
-                               -TargetTracks ([int]$Config.BatchTargetTracks) `
-                               -MaxBytes ([long]$Config.BatchMaxGB * 1GB))
+                               -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
+                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
         }
     }
 
-    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -OnProgress $OnProgress
+    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source `
+                                   -OnProgress $OnProgress `
+                                   -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
     return [PSCustomObject]@{
         Source      = 'walk'
         Unstageable = @($script:PnWalkUnstageable)
@@ -158,17 +246,22 @@ function Get-PnBoundedBatchUnit {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Transfer,
+        [Parameter()][string]$Source = 'default',
         # Called once per top-level entry with (scanned, units, tracks, bytes). Optional so
         # this stays a pure function for the tests; Assemble supplies the throttled logger.
-        [scriptblock]$OnProgress
+        [scriptblock]$OnProgress,
+        # What earlier sources already contributed. The stop conditions below measure the
+        # WHOLE batch, not this source's share of it.
+        [Parameter()][int]$TracksSoFar = 0,
+        [Parameter()][long]$BytesSoFar = 0
     )
 
     $targetTracks = [int]$Config.BatchTargetTracks
     $maxBytes     = [long]$Config.BatchMaxGB * 1GB
 
     $chosen = New-Object System.Collections.ArrayList
-    $tracks = 0
-    $bytes  = [long]0
+    $tracks = $TracksSoFar
+    $bytes  = [long]$BytesSoFar
 
     $scanned = 0
 
@@ -213,6 +306,11 @@ function Get-PnBoundedBatchUnit {
             })
         }
         if ($albums.Count -eq 0) { continue }
+
+        # Stamped at the only point that knows which connection produced this listing.
+        foreach ($alb in $albums) {
+            $alb | Add-Member -NotePropertyName Source -NotePropertyValue $Source -Force
+        }
 
         # Reuse the real aggregation so OldestWrite and the sums cannot drift from
         # what the full-listing path produces. All albums share one top-level entry,

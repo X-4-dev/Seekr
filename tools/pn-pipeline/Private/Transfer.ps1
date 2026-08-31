@@ -121,6 +121,39 @@ function New-PnTransfer {
     return New-PnWinScpTransfer -Config $Config
 }
 
+function ConvertTo-PnTransferSet {
+    <#
+        Accept either a transfer set or a single transfer, and always return a set.
+
+        A bare transfer IS a one-source fleet: the single-host config produces exactly
+        one source and names it 'default', so wrapping one under that name is not a
+        compatibility shim, it is the same statement the config normaliser makes.
+
+        Keeping this means every caller that hands a phase one transfer -- and there
+        are many, inside this repo and out -- goes on working with no change, while the
+        phases themselves only ever deal in sets.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$InputObject)
+
+    if ($InputObject.PSObject.Methods['SourceNames']) { return $InputObject }
+
+    $set = [PSCustomObject]@{ Inner = $InputObject }
+    $set | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { return @('default') }
+    $set | Add-Member -MemberType ScriptMethod -Name Built       -Value { return 1 }
+    $set | Add-Member -MemberType ScriptMethod -Name Destination -Value { return $this.Inner }
+    $set | Add-Member -MemberType ScriptMethod -Name Source -Value {
+        param([string]$Name)
+        # Any other name means a manifest built against a fleet config is being run
+        # against a single connection. Saying so beats silently pulling every stack's
+        # albums down one host.
+        if ([string]::IsNullOrWhiteSpace($Name) -or $Name -eq 'default') { return $this.Inner }
+        throw "No download source named '$Name': this run has a single transfer, known as 'default'."
+    }
+    $set | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $set
+}
+
 function New-PnTransferSet {
     <#
         Every connection one batch needs: a transfer per source, plus one for the

@@ -116,8 +116,54 @@ function Remove-PnEmptySourceTree {
 
 function Remove-PnEmptySourceDirectory {
     <#
-        Sweeps CompletedPath. $DeepRoots names the top-level entries this batch consumed --
-        the ones worth descending into. Everything else is checked one level deep.
+        Sweeps EVERY source's completed root.
+
+        $DeepRoots maps source name -> the top-level entries THAT source contributed to
+        the batch. One flat list across a fleet would hand stack2's roots to stack1 and
+        make each sweep descend directories that stack never had.
+
+        A source that will not answer is SKIPPED and named, not fatal: housekeeping
+        must never be the thing that fails a batch whose albums all shipped.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
+        [object]$DeepRoots = @{}
+    )
+
+    # A single transfer is a one-source fleet named 'default'. A FLAT DeepRoots list --
+    # what every caller passed before this -- is that one source's roots, so it is
+    # accepted as such rather than silently ignored, which would make the sweep stop
+    # descending and quietly leave every consumed directory behind.
+    $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
+    if ($DeepRoots -isnot [hashtable]) {
+        $DeepRoots = @{ 'default' = @($DeepRoots) }
+    }
+
+    $removed = 0
+    $failed  = 0
+    $skipped = New-Object System.Collections.ArrayList
+
+    foreach ($name in @($TransferSet.SourceNames())) {
+        try {
+            $roots = @()
+            if ($DeepRoots.ContainsKey($name)) { $roots = @($DeepRoots[$name]) }
+            $r = Remove-PnEmptySourceDirectoryForSource -Transfer ($TransferSet.Source($name)) `
+                                                        -DeepRoots $roots
+            $removed += [int]$r.Removed
+            $failed  += [int]$r.Failed
+        }
+        catch { [void]$skipped.Add([string]$name) }
+    }
+
+    return [PSCustomObject]@{ Removed = $removed; Failed = $failed; Skipped = @($skipped) }
+}
+
+function Remove-PnEmptySourceDirectoryForSource {
+    <#
+        One source's completed root. $DeepRoots names the top-level entries this batch
+        consumed FROM THIS SOURCE -- the ones worth descending into. Everything else is
+        checked one level deep.
     #>
     [CmdletBinding()]
     param(
