@@ -61,3 +61,121 @@ class AlertStateTest(_DBFixture):
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
         self.assertEqual(self.db.get_alert_state("worker:stack2"), "down")
+
+
+class _FakeSettings:
+    def __init__(self, **values):
+        self._values = values
+
+    def resolve_effective(self, db, key):
+        return self._values.get(key)
+
+
+_ON = {"SEEKR_NTFY_URL": "https://ntfy.sh/x", "SEEKR_ALERT_ON_WORKER_DOWN": "1"}
+
+
+class _Notifier:
+    """Records what it was asked to send; says it succeeded."""
+
+    def __init__(self, ok=True):
+        self.sent = []
+        self.ok = ok
+
+    def __call__(self, db, settings_catalog, title, message, **kw):
+        self.sent.append((title, message))
+        return self.ok
+
+
+class AlertSweepTest(_DBFixture):
+    def _worker(self, name, *, silent_minutes, enabled=True):
+        stamp = (datetime.now(timezone.utc)
+                 - timedelta(minutes=silent_minutes)).isoformat()
+        self.db.upsert_worker(name, base_url=f"http://{name}:8265", enabled=enabled)
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers SET last_seen = ? WHERE name = ?",
+                         (stamp, name))
+
+    def test_a_newly_silent_worker_alerts_once(self):
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        first = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual([a["kind"] for a in first], ["down"])
+        self.assertEqual(len(n.sent), 1)
+        self.assertIn("stack2", n.sent[0][1])
+
+        # ...and the SECOND sweep says nothing, because nothing changed.
+        second = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual(second, [])
+        self.assertEqual(len(n.sent), 1)
+
+    def test_a_recovered_worker_alerts_once_then_goes_quiet(self):
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self._worker("stack2", silent_minutes=0)          # it came back
+        rec = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual([a["kind"] for a in rec], ["recovered"])
+        self.assertEqual(len(n.sent), 2)
+        again = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual(again, [])
+        self.assertEqual(len(n.sent), 2)
+
+    def test_a_healthy_worker_never_alerts(self):
+        self._worker("stack1", silent_minutes=1)
+        n = _Notifier()
+        self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n), [])
+        self.assertEqual(n.sent, [])
+
+    def test_a_disabled_worker_never_alerts(self):
+        """An operator who took a stack out does not want telling about it. An
+        alert that fires for an intended state teaches people to ignore it."""
+        self._worker("stack2", silent_minutes=45, enabled=False)
+        n = _Notifier()
+        self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n), [])
+        self.assertEqual(n.sent, [])
+
+    def test_the_feature_switch_turns_it_off(self):
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        off = dict(_ON, SEEKR_ALERT_ON_WORKER_DOWN="0")
+        self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**off), notifier=n), [])
+        self.assertEqual(n.sent, [])
+
+    def test_no_ntfy_url_means_no_sweep_at_all(self):
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        none = {"SEEKR_ALERT_ON_WORKER_DOWN": "1"}
+        self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**none), notifier=n), [])
+        self.assertEqual(n.sent, [])
+
+    def test_a_failed_send_is_NOT_recorded_as_said(self):
+        """Otherwise one ntfy blip loses the alert for ever: the state would say
+        'down' was announced, and the transition never happens again."""
+        self._worker("stack2", silent_minutes=45)
+        failing = _Notifier(ok=False)
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=failing)
+        self.assertIsNone(self.db.get_alert_state("worker:stack2"))
+
+        working = _Notifier()
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=working)
+        self.assertEqual(len(working.sent), 1)
+
+    def test_a_raising_notifier_cannot_break_the_sweep(self):
+        """The sweep runs on a background thread. An exception out of it would
+        kill that thread and silence every future alert -- the failure the
+        alert exists to prevent, caused by the alert."""
+        self._worker("stack2", silent_minutes=45)
+
+        def _boom(*a, **k):
+            raise RuntimeError("notifier exploded")
+
+        self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**_ON),
+                                           notifier=_boom), [])
+
+    def test_the_message_names_the_worker_and_how_long(self):
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        _title, message = n.sent[0]
+        self.assertIn("stack2", message)
+        self.assertIn("45", message)          # minutes of silence, rounded

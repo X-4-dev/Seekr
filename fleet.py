@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable, NamedTuple
 
 import downloader
+import notify
 
 log = logging.getLogger("seekr.fleet")
 
@@ -169,6 +170,97 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
             out.append({"name": row["name"], "last_seen": row["last_seen"],
                         "silent_for": silent})
     return sorted(out, key=lambda w: w["name"])
+
+
+# The subject key for a worker's alert state. Prefixed so fleet_alerts can hold
+# other subjects later without a migration.
+def _worker_alert_key(name: str) -> str:
+    return f"worker:{name}"
+
+
+def _deliver(send, db, settings_catalog, title, message, **kw) -> bool:
+    """Call the notifier, swallowing anything it throws.
+
+    A FAILED SEND IS NOT RECORDED AS SAID. If it were, one ntfy blip would lose
+    the alert for ever: the state would read 'down' as though announced, and
+    the transition that triggers it never happens again.
+    """
+    try:
+        return bool(send(db, settings_catalog, title, message, **kw))
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert notifier raised")
+        return False
+
+
+def alert_sweep(db, settings_catalog, *, notifier=None, now=None) -> list[dict]:
+    """Say a stack has stopped taking work -- once -- and say when it comes back.
+
+    ON TRANSITIONS ONLY. A stack stays down until somebody fixes it, so one
+    notification per sweep would train the operator to mute the channel, and
+    that costs every future alert including the ones about something else. The
+    last state announced per worker lives in fleet_alerts, which survives a
+    restart so a reboot does not re-announce a stack already known to be down.
+
+    Returns what it decided to send, so a caller (and a test) can see the
+    decision without reading the notifier. NEVER RAISES: this runs on a
+    background thread, and an exception here would kill it and silence every
+    future alert -- the exact failure the alert exists to prevent.
+    """
+    send = notifier or notify.send
+
+    if not notify.configured(db, settings_catalog):
+        return []
+    enabled = (settings_catalog.resolve_effective(
+        db, "SEEKR_ALERT_ON_WORKER_DOWN") or "").strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return []
+
+    try:
+        rows = db.list_workers(enabled_only=True)
+        stale = {w["name"]: w for w in stale_workers(db, now=now, rows=rows)}
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert sweep could not read the worker registry")
+        return []
+
+    sent = []
+    for row in rows:
+        name = row["name"]
+        key = _worker_alert_key(name)
+        try:
+            was = db.get_alert_state(key)
+        except Exception:                                 # noqa: BLE001
+            log.exception("could not read alert state for %s", name)
+            continue
+
+        if name in stale and was != "down":
+            minutes = int(stale[name]["silent_for"] // 60)
+            title = "Download stack stopped taking work"
+            message = (
+                f"{name} has not claimed, renewed or released an album for "
+                f"{minutes} minutes (last seen {stale[name]['last_seen']}). "
+                f"The fleet is still running, at reduced capacity, and nothing "
+                f"else will say so."
+            )
+            if _deliver(send, db, settings_catalog, title, message,
+                        priority="high", tags="warning"):
+                db.set_alert_state(key, "down")
+                sent.append({"key": key, "kind": "down",
+                             "title": title, "message": message})
+
+        elif name not in stale and was == "down":
+            title = "Download stack is taking work again"
+            message = f"{name} is claiming again."
+            if _deliver(send, db, settings_catalog, title, message,
+                        tags="white_check_mark"):
+                # CLEARED, not set to "up": absent is the resting state, so a
+                # worker that has never been down and one that recovered are
+                # the same row, and the table stays the size of the problem
+                # rather than the size of the fleet.
+                db.clear_alert_state(key)
+                sent.append({"key": key, "kind": "recovered",
+                             "title": title, "message": message})
+
+    return sent
 
 
 def status(db, settings_catalog, *, status_fn=None) -> dict:
