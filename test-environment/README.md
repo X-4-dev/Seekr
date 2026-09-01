@@ -89,6 +89,15 @@ anything.
 > row with an *empty* `base_url` from `touch_worker`, and such a row is deliberately not
 > a worker.
 
+**A stack that stops taking work is alerted on, not just displayed.** A worker that
+has not claimed, renewed or released for 30 minutes produces one ntfy notification,
+and one more when it comes back — set `SEEKR_NTFY_URL` to a topic to receive them,
+and nothing is sent with it blank. This catches the failure a reachability check
+cannot: a stack whose API still answers while its daemon has stopped claiming.
+Only stacks with a registered `base_url` alert; a row `touch_worker` created for
+some name that once called a claim endpoint stays on the panel but never wakes
+anybody.
+
 ```bash
 # Register both (the test stacks' Soularr API is keyless; production's is not).
 for w in soularr soularr2; do
@@ -107,6 +116,12 @@ done
 | `python e2e-harness/probe_fleet.py disjoint` | Is any album claimed twice, is every stack actually taking work, and does `GET /wanted` still list claimed albums? |
 | `python e2e-harness/probe_fleet.py guard` | Two duplicate *artist* rows with one album title: is the twin withheld from a second worker while one worker may still hold both? Also pins that claimed albums carry `media`. |
 | `python e2e-harness/probe_fleet.py expiry` | Does a silent stack's lease expire, leaving the album **still wanted** and claimable by another stack? |
+| `python e2e-harness/probe_fleet.py stale` | Does a stack that stops taking work alert **once**, stay quiet on the next sweep, and alert once more on recovery? |
+
+**Run `stale` last, or on its own.** It restarts `soularr2` to exercise recovery, so
+a `disjoint` run immediately afterwards sees a stack that has not re-claimed yet and
+fails its "every stack is holding work" check — a true statement about that instant,
+and nothing to do with what either probe is testing.
 
 All run on the **host** with the repo venv (`./.venv/Scripts/python.exe`), against the
 loopback ports. `probe_fleet.py guard` copies `e2e-harness/fleet_fixture.py` into the
@@ -624,6 +639,7 @@ docker compose exec -e PYTHONPATH=/app:/tmp seekr python /tmp/test_core_ui.py
 | `probe_fleet.py` | **Fleet.** `workers` / `disjoint` / `guard` / `expiry` against the running stacks. `disjoint` also cross-references each stack's log against who holds the lease. |
 | `fleet_fixture.py` | **Fleet.** Runs *inside* the seekr container; builds and drops the duplicate-artist collision fixture through `db`'s own helpers. Driven by `probe_fleet.py guard`. |
 | `probe_import_fence.py` | **Fleet.** Runs *inside* a soularr container; drives the real import seam (`claims.may_import`) against the real Seekr. |
+| `probe_notify_transport.py` | **Fleet.** Runs *inside* the seekr container; posts through the real `notify.send` to a loopback HTTP server and reads back what arrived on the wire. Contacts nothing outside the container. |
 | `reset_pw.py` | Resets a test account's password when you've locked yourself out. |
 
 #### Live probes (`probe_*.py`, `adjudicate_*.py`, `disamb.py`)
