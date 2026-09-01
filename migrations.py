@@ -1688,6 +1688,32 @@ def _m037_download_workers(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m038_fleet_alerts(conn: sqlite3.Connection) -> None:
+    """What has already been said, so it is not said again. Phase 5b.
+
+    An alert about a condition that persists must fire on the TRANSITION, not
+    on every sweep, or the operator mutes the channel and every future alert
+    goes with it. That needs somewhere to remember the last state announced for
+    each subject, and it has to survive a restart -- otherwise every boot
+    re-announces every stack that was already known to be down.
+
+    Keyed by an opaque string (`worker:<name>`) rather than a foreign key to
+    download_workers: an alert about a worker that has since been forgotten is
+    still a thing that was said, and a CASCADE would erase the record of it and
+    re-announce on re-registration. The prefix also leaves room for other
+    subjects without a migration.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS fleet_alerts (
+            key        TEXT PRIMARY KEY,
+            state      TEXT NOT NULL,
+            changed_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1728,6 +1754,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("035_artists_sort_index", _m035_artists_sort_index, False),
     ("036_album_claims", _m036_album_claims, False),
     ("037_download_workers", _m037_download_workers, False),
+    ("038_fleet_alerts", _m038_fleet_alerts, False),
 ]
 
 

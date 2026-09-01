@@ -3771,6 +3771,41 @@ class Database:
             return cur.rowcount
 
     # ------------------------------------------------------------------
+    # Alert state (fleet phase 5b)
+    #
+    # What has already been announced about a subject. Read and written only
+    # by fleet.alert_sweep, which uses it to alert on TRANSITIONS rather than
+    # on every pass -- a condition that persists would otherwise notify once
+    # per sweep until the operator muted the channel.
+    # ------------------------------------------------------------------
+
+    def get_alert_state(self, key: str) -> Optional[str]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT state FROM fleet_alerts WHERE key = ?", (key,)
+            ).fetchone()
+        return row["state"] if row else None
+
+    def set_alert_state(self, key: str, state: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO fleet_alerts (key, state, changed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    state = excluded.state,
+                    changed_at = excluded.changed_at
+                """,
+                (key, state, _now()),
+            )
+
+    def clear_alert_state(self, key: str) -> None:
+        """Forget a subject. Absent is not an error: the caller clears on
+        recovery and cannot know whether anything was ever recorded."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM fleet_alerts WHERE key = ?", (key,))
+
+    # ------------------------------------------------------------------
     # Worker registry (fleet phase 2)
     #
     # Which download stacks exist and where Seekr reaches them. `base_url` and
