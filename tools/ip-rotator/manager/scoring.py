@@ -64,10 +64,21 @@ def score(rec) -> float:
             * (0.7 + 0.3 * budget_term))
 
 
-def _eligible(state, now, *, exclude_exit_ips: set[str], exclude_hosts=()):
+def _eligible(state, now, cfg, *, exclude_exit_ips: set[str], exclude_hosts=()):
     live = state.live_endpoints()
     for host, rec in state.endpoints.items():
         if host in live or host in exclude_hosts:
+            continue
+        # The bench. A rotating pool answers a different address per request, so
+        # the address that passes verification is not the address the next
+        # request gets -- and some of them are IPv6, which MusicBrainz does not
+        # serve. Nothing measured at swap time can vouch for one.
+        #
+        # This gates LANE ASSIGNMENT only: is_available() is deliberately
+        # untouched, so the sweep keeps probing these endpoints, they keep
+        # accumulating evidence and they keep their census row. That is what
+        # would show a provider re-homing one onto a fixed datacentre address.
+        if rec.rotating and not cfg.allow_ipv6_exits:
             continue
         if not state.is_available(host, now):
             continue
@@ -80,7 +91,7 @@ def _eligible(state, now, *, exclude_exit_ips: set[str], exclude_hosts=()):
 
 def pick_candidate(state, now: float, cfg, *, exclude_exit_ips: set[str],
                    exclude_hosts=()) -> str | None:
-    ranked = sorted(_eligible(state, now, exclude_exit_ips=exclude_exit_ips,
+    ranked = sorted(_eligible(state, now, cfg, exclude_exit_ips=exclude_exit_ips,
                               exclude_hosts=exclude_hosts),
                     key=lambda pair: (-pair[1], pair[0]))
     return ranked[0][0] if ranked else None

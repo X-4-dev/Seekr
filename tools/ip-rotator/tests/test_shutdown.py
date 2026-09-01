@@ -207,7 +207,7 @@ def test_sweep_is_unaffected_when_not_stopping(tmp_path):
         def wait_running(self, name, timeout, poll=1.0):
             return True
 
-    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None):
+    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None, samples=None):
         seen.append(host)
         return ProbeResult(host, "ok", "203.0.113.1", 5.0, 60)
 

@@ -80,15 +80,23 @@ def rows(state: dict) -> list[dict]:
             "rate": (ok / attempts) if attempts else 0.0,
             "latency_ms": rec.get("latency_ewma_ms"),
             "exit_ip": rec.get("exit_ip"),
-            # An endpoint whose measured exit is not one of its own A records is
-            # a ROTATING residential pool, not a fixed exit. Measured live: auau
-            # and au-stream returned 8 different addresses in 8 requests, none of
-            # them their A record, while de-dus1 and cz-01 returned one address
-            # 8/8 times and it IS their A record. Empty resolved_ips means
-            # nothing has resolved the host yet -- absence of evidence, so it is
-            # never enough to call an endpoint rotating.
-            "rotating": bool(rec.get("exit_ip") and rec.get("resolved_ips")
-                             and rec["exit_ip"] not in rec["resolved_ips"]),
+            # The manager's own sticky verdict comes first: it sees evidence
+            # this tool cannot, namely variation WITHIN a single probe, which is
+            # the only signal a fixed exit can never produce.
+            #
+            # The A-record tell remains as the fallback for a state file written
+            # before the manager recorded the flag. It is the same test the
+            # manager applies: an endpoint whose measured exit is not one of its
+            # own A records is a rotating pool, not a fixed exit. Measured live,
+            # 40 of the 43 endpoints holding both an exit and A records match
+            # their own record, and the 3 that do not are exactly the known
+            # pools. Empty resolved_ips means nothing has resolved the host yet
+            # -- absence of evidence, never enough to call an endpoint rotating.
+            "rotating": bool(rec.get("rotating")) or bool(
+                rec.get("exit_ip") and rec.get("resolved_ips")
+                and rec["exit_ip"] not in rec["resolved_ips"]),
+            "rotating_reason": rec.get("rotating_reason"),
+            "ipv6_hits": rec.get("ipv6_hits", 0),
             "penalty_level": rec.get("penalty_level", 0),
             "last_result": rec.get("last_result"),
             "last_probe_at": rec.get("last_probe_at"),
@@ -165,11 +173,16 @@ def report(state: dict, lane_count: int) -> int:
     print()
     print(f"  distinct exit IPs among usable endpoints : {len(ips)}")
     if rotating:
-        print(f"  exit pools, not fixed exits (exit is not their own A record): {len(rotating)}")
+        print(f"  exit pools, not fixed exits: {len(rotating)}")
         for r in rotating:
-            print(f"      {r['host']:<34}{r['class']:<13}ROTATING -- counted as 1 address")
+            why = r.get("rotating_reason") or "off-a-record"
+            v6 = f", {r['ipv6_hits']} IPv6 sighting(s)" if r.get("ipv6_hits") else ""
+            print(f"      {r['host']:<34}{r['class']:<13}ROTATING ({why}{v6})")
         print("      -- each supplies many addresses, so the distinct-IP figure")
         print("         above is a FLOOR for these endpoints, not a count.")
+        print("      -- they are NOT assigned lanes while lanes are IPv4-only,")
+        print("         and they are kept here deliberately: a provider may")
+        print("         re-home one onto a fixed datacentre address.")
     if shared:
         print(f"  exit IPs shared by >1 endpoint           : {len(shared)}")
         # Count and host list come from the same grouping, so they cannot disagree.
@@ -199,7 +212,17 @@ def report(state: dict, lane_count: int) -> int:
     # that must not also let the tool CONCLUDE over an endpoint measured once.
     # The label stays BLOCKED -- a WAF block needs a different remedy -- while
     # the verdict waits for the evidence, which is what MIN_ATTEMPTS is for.
-    waiting = (counts.get("UNPROBED", 0) + counts.get("PROVISIONAL", 0) + len(thin))
+    # Rotating endpoints are excluded: they are DECIDED, just not by
+    # reliability. A pool benched for serving IPv6 records neither a success nor
+    # a failure -- an ipv6 verdict is deliberately not a failure -- so it sits
+    # at zero attempts forever, and counting it as UNPROBED would make every
+    # future census report "incomplete" over an endpoint that is already
+    # settled. More evidence about it cannot change what happens to it.
+    undecided = [r for r in data if not r["rotating"]]
+    counts_undecided = collections.Counter(r["class"] for r in undecided)
+    waiting = (counts_undecided.get("UNPROBED", 0)
+               + counts_undecided.get("PROVISIONAL", 0)
+               + len([r for r in thin if not r["rotating"]]))
     if waiting:
         print("  VERDICT: census incomplete -- some endpoints have too few attempts.")
         print(f"           {waiting} endpoint(s) still short of {MIN_ATTEMPTS} probes.")

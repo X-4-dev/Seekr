@@ -91,11 +91,16 @@ class Prober:
                 settle_seconds=self.cfg.probe_settle_seconds,
                 sleep=self._sleep, clock=self._clock, session=self.session,
                 checker=self.checker,
+                # A new endpoint bursts so a rotating pool is identified BEFORE
+                # it can ever hold a lane; a measured one is back to the free
+                # samples check_exit already takes.
+                samples=self.state.samples_for(host, self.cfg),
             )
 
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,
                                 result.discogs_remaining, now, self.cfg,
-                                detail=result.detail, context="sweep")
+                                detail=result.detail, context="sweep",
+                                exit_ips=result.exit_ips)
         return result
 
     def sweep(self, now: float, hosts: list[str] | None = None) -> list[ProbeResult]:

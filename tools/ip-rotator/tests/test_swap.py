@@ -51,7 +51,7 @@ def cfg_for(tmp_path):
 
 
 def checker_for(mapping):
-    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None):
+    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None, samples=None):
         return mapping[host]
     return checker
 
@@ -223,7 +223,7 @@ class FlakyChecker:
         self.calls = 0
         self.good = good or ProbeResult("new.example", "ok", "203.0.113.9", 70.0, 60)
 
-    def __call__(self, proxy_url, host, *, host_egress_ip, cfg, session=None):
+    def __call__(self, proxy_url, host, *, host_egress_ip, cfg, session=None, samples=None):
         self.calls += 1
         if self.calls <= self.fail_times:
             return ProbeResult(host, "dead", detail="trace fetch failed: ProxyError")

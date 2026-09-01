@@ -19,6 +19,21 @@ cooloff_seconds: 180
 penalty_ladder_seconds: [900, 1800, 3600, 7200, 14400, 28800, 86400]
 blocked_penalty_floor_seconds: 7200
 
+# Exit address family and rotation detection
+#
+# false = IPv4-only lanes (the default). MusicBrainz has no IPv6 service, so a
+# lane egressing v6 fails every MB request while a reachability check aimed
+# anywhere else calls it healthy. Endpoints classified `rotating` are not given
+# lanes in this mode -- they hand out a different address per request, some of
+# them v6, so no measurement at swap time can vouch for the next request.
+#
+# true = accept both families. The rotation bench lifts with it; the evidence is
+# still recorded, and state/endpoints-rotating.txt is still written.
+allow_ipv6_exits: false
+exit_samples: 3
+exit_sample_budget: 8
+rotation_distinct_threshold: 3
+
 # Timeouts
 drain_wait_seconds: 60
 verify_timeout_seconds: 60

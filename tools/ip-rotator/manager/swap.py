@@ -69,6 +69,9 @@ class Swapper:
             settle_seconds=self.cfg.probe_settle_seconds,
             sleep=self._sleep, clock=self._clock, session=self.session,
             checker=self.checker,
+            # A swap is often an endpoint's first real measurement, and it is
+            # the last moment before it carries production traffic.
+            samples=self.state.samples_for(host, self.cfg),
         )
 
     def _apply(self, lane: int, host: str, now: float, score: float = 0.0) -> bool:
@@ -91,7 +94,8 @@ class Swapper:
 
         self.state.record_probe(host, result.status, result.latency_ms, result.exit_ip,
                                 result.discogs_remaining, now, self.cfg,
-                                detail=result.detail, context="swap-verify", lane=lane)
+                                detail=result.detail, context="swap-verify", lane=lane,
+                                exit_ips=result.exit_ips)
         if result.status != "ok":
             log.warning("lane %s verification failed on %s: %s (%s)",
                         lane, host, result.status, result.detail)

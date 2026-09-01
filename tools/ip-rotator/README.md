@@ -486,6 +486,11 @@ The knobs most likely to matter on a new host:
 | `sweep_batch` | 1 | **leave it at 1.** A dead endpoint costs the full `probe_verify_seconds`, so a larger batch blocks `tick_fast` for minutes — the exact problem the incremental sweep exists to prevent. |
 | `cooloff_seconds` | 180 | a provider invariant, not a tuning knob; see *Two invariants that must not be removed* |
 | `max_upgrades_per_hour` | 2 | caps opportunistic churn; failure-driven swaps ignore it by design |
+| `allow_ipv6_exits` | `false` | **the address-family gate.** `false` = IPv4-only lanes; rotating endpoints are benched. `true` = accept both, bench lifted. See *Exit address family* below. |
+| `exit_samples` | 3 | trace fetches per probe. `check_exit` already took 3 for the median latency; the rotation signal is free. |
+| `exit_sample_budget` | 8 | samples a new endpoint accumulates before it stops bursting. Paid **once per endpoint**, not per pass. |
+| `rotation_distinct_threshold` | 3 | distinct addresses that make an endpoint rotating on accumulated evidence. 3, not 2 — a server re-addressed once is not a pool. |
+| `rotating_list_path` | `/state/endpoints-rotating.txt` | the operator's list. Under `/state` because `/vpn-confs` is mounted read-only and holds the private key. |
 
 Paths (`state_path`, `wg_dir`, `template_path`, `endpoints_path`,
 `haproxy_socket`) are container-side and match the compose mounts. Changing one
@@ -494,6 +499,111 @@ manages nothing.
 
 `ROTATOR_BIND_IP` is **not** one of these — it is read by compose, not by the
 manager, and sets the host address both published ports bind to.
+
+## Exit address family, and rotating endpoints
+
+**MusicBrainz has no IPv6 service.** A lane egressing over v6 fails every MB
+request while a reachability check aimed anywhere else calls it perfectly
+healthy, so `allow_ipv6_exits` defaults to `false` and the lanes are IPv4-only.
+Set it `true` to accept both families; nothing else has to change.
+
+The endpoints that serve IPv6 are the same three that **rotate**: `auau`,
+`au-stream` and `hng` are residential exit pools that hand out a different
+address per request. That is what makes a per-request family check useless on
+its own — such an endpoint can verify on a working IPv4 address at the moment it
+wins a lane and serve IPv6 on the very next request. So the manager classifies
+the *behaviour*, not the single address it happened to see.
+
+### The four signals
+
+An endpoint is flagged `rotating` by any one of these. All are **sticky**: a
+rotating pool answering one tidy address proves nothing about the next request,
+so nothing here is cleared by a later clean probe.
+
+| Signal | What it means | When it fires |
+| --- | --- | --- |
+| `within-probe` | two different addresses inside ONE probe | first probe, usually |
+| `off-a-record` | the exit is not among the endpoint's own A records | first successful probe |
+| `ipv6` | any IPv6 address observed | whenever it happens |
+| `distinct-exits` | ≥ `rotation_distinct_threshold` distinct addresses accumulated | over hours |
+
+`off-a-record` is the earliest and cheapest. Measured across the live pool: of
+the 43 endpoints holding both a measured exit and A records, **40 egress from
+their own A record and the 3 that do not are exactly the known pools** — zero
+false positives, on two independent runs. One caveat for a future pool: this is
+measured against a single provider, and a genuinely multi-homed or NAT-ed server
+would trip it honestly. Every entry carries its reason, so that is visible at a
+glance rather than being a mystery bench.
+
+### What a flag does, and does not do
+
+A rotating endpoint is **never assigned a lane** while `allow_ipv6_exits` is
+false, and a lane found holding one is replaced (reason `rotating`, or `ipv6`
+when the verify itself came back v6). Neither reason is in
+`swap.ROLLBACK_REASONS` — rolling back would reinstate exactly what was removed.
+
+It is **not** penalty-boxed, and this matters: an `ipv6` verdict is deliberately
+neither a success nor a failure. A penalty makes `is_available()` false, which
+makes the sweep skip the endpoint, which would end the very watching this
+feature exists to do. Flagged endpoints stay in `endpoints.txt`, are swept every
+pass, keep their reliability counters and keep their census row — so a provider
+re-homing one onto a fixed datacentre address shows up as `probes_since_rotation`
+climbing.
+
+Read that counter carefully, though: it stays at **0** for as long as a signal
+keeps firing, and `off-a-record` fires on *every* probe while the exit is not
+the endpoint's own A record. So 0 does not mean "just flagged" — it is the
+normal reading for a still-rotating endpoint. `last_signal_at` is the freshness
+field; `probes_since_rotation` only starts climbing once the endpoint stops
+tripping every signal, which is exactly the re-homing case.
+
+Two other columns mean less than their names suggest, so they say so:
+`exits_counted` is exact up to the retained-address cap and an over-estimate
+beyond it (an evicted address seen again is counted twice), and `last_ok_exit`
+is the last address that *passed* a probe — measured live on 2026-09-01 the file
+read `203.0.113.11` while the most recent probe had seen `203.0.113.12`.
+
+Nothing lifts a flag automatically. `probes_since_rotation` and `last_signal_at`
+are the evidence for that decision, not the decision:
+
+```bash
+# Stop first -- a live manager overwrites the file within ~30s. See Stopping.
+sudo docker stop -t 90 ip_rotator-manager
+sudo jq '.endpoints["auau.vpn-provider.example"] |= (.rotating = false
+  | .rotating_reason = null | .rotating_since = null | .last_signal_at = null
+  | .exit_ips_seen = [] | .distinct_exits = 0 | .exit_off_a_record = false)' \
+  state/rotator-state.json > /tmp/s.json && sudo mv /tmp/s.json state/rotator-state.json
+sudo docker compose up -d rotator-manager
+```
+
+### The list
+
+`state/endpoints-rotating.txt` is rewritten after **every completed sweep pass**
+— re-derived from the whole pool, never appended, so a re-homed endpoint drops
+out of it on its own. It is tab-separated with a comment header, so the whole
+recipe for feeding these endpoints to something else is:
+
+```bash
+grep -v '^#' state/endpoints-rotating.txt | cut -f1
+```
+
+The same data is on `/status` as `rotating_endpoints`, next to
+`allow_ipv6_exits` so the mode that explains the bench is beside the list.
+`census.py` marks these rows `ROTATING (reason)` and — deliberately — never
+drops them: they are the candidates to re-point at idle VPS capacity or hand to
+another project. They are also excluded from the census's "verdict incomplete"
+gate, since an endpoint benched for IPv6 records neither a success nor a failure
+and would otherwise hold that verdict open forever.
+
+### Cost of the burst
+
+A new endpoint's probes take `exit_sample_budget` trace samples instead of
+`exit_samples` until the budget is filled — 5 extra fetches, **once per
+endpoint**, never per pass. Against the measured latency distribution (p50
+106 ms, p90 264 ms, max 1082 ms) that is +0.5 s typically and +5.4 s worst case,
+on a probe that already costs a container restart plus a 10 s settle and up to a
+45 s retry budget. A fetch that fails during the burst fails the probe like any
+other: at that point it is evidence about the endpoint, not noise.
 
 ## Operating
 

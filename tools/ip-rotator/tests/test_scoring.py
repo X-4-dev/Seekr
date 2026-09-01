@@ -207,3 +207,42 @@ def test_the_discogs_budget_uses_the_unauthenticated_ceiling():
     # same as an endpoint whose budget we could not read at all.
     unknown = ok_record(100.0, "203.0.113.4", remaining=None)
     assert score(fresh) == score(unknown)
+
+
+def rotating_record(latency, ip, **kw):
+    rec = ok_record(latency, ip, **kw)
+    rec.rotating = True
+    rec.rotating_reason = "within-probe"
+    return rec
+
+
+CFG_V6_OK = load_config(None, env={"ROTATOR_ALLOW_IPV6_EXITS": "true"})
+
+
+def test_a_rotating_endpoint_never_wins_a_lane_while_ipv4_only():
+    """It cannot be vouched for: the address that verified is not the address
+    the next request gets, and some of them are IPv6."""
+    state = State()
+    state.endpoints["auau"] = rotating_record(50.0, "203.0.113.1")
+    assert pick_candidate(state, T0, CFG, exclude_exit_ips=set()) is None
+
+
+def test_a_rotating_endpoint_loses_to_nothing_but_is_not_preferred():
+    state = State()
+    state.endpoints["auau"] = rotating_record(50.0, "203.0.113.1")
+    state.endpoints["uk-01"] = ok_record(900.0, "203.0.113.2")
+    assert pick_candidate(state, T0, CFG, exclude_exit_ips=set()) == "uk-01"
+
+
+def test_allowing_ipv6_makes_rotating_endpoints_candidates_again():
+    state = State()
+    state.endpoints["auau"] = rotating_record(50.0, "203.0.113.1")
+    assert pick_candidate(state, T0, CFG_V6_OK, exclude_exit_ips=set()) == "auau"
+
+
+def test_an_upgrade_never_moves_a_lane_onto_a_rotating_endpoint():
+    state = State()
+    state.endpoints["uk-01"] = ok_record(900.0, "203.0.113.9", success=2, fail=8)
+    state.endpoints["auau"] = rotating_record(30.0, "203.0.113.1")
+    state.lanes[1] = LaneRecord(endpoint="uk-01", exit_ip="203.0.113.9", state="ready")
+    assert find_upgrade(state, T0, CFG, sustain={}) is None

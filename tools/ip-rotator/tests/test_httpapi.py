@@ -52,3 +52,38 @@ def test_lane_with_an_unknown_endpoint_scores_zero():
     state = State()
     state.lanes[1] = LaneRecord(endpoint="never-probed", exit_ip=None)
     assert build_status(CFG, state, T0)["lanes"][0]["score"] == 0.0
+
+
+def test_status_lists_the_rotating_endpoints():
+    """One curl has to answer 'which endpoints are benched and why' -- reading
+    it out of rotator-state.json means touching a file the manager owns."""
+    state = State()
+    state.record_probe("auau", "ok", 100.0, "203.0.113.3", 25, T0, CFG,
+                       exit_ips=("203.0.113.1", "203.0.113.2", "203.0.113.3"))
+    state.record_probe("de-dus1", "ok", 100.0, "203.0.113.9", 25, T0, CFG,
+                       exit_ips=("203.0.113.9",) * 3)
+
+    status = build_status(CFG, state, T0)
+
+    assert [e["host"] for e in status["rotating_endpoints"]] == ["auau"]
+
+
+def test_status_says_why_an_endpoint_was_benched():
+    state = State()
+    state.record_probe("auau", "ok", 100.0, "203.0.113.3", 25, T0, CFG,
+                       exit_ips=("203.0.113.1", "203.0.113.2", "203.0.113.3"))
+
+    entry = build_status(CFG, state, T0)["rotating_endpoints"][0]
+
+    assert entry["reason"] == "within-probe"
+    # `exits_counted`, not `distinct_exits`: counted against a capped list, so
+    # exact up to the cap and an over-estimate beyond it. The name has to carry
+    # that, because /status is read by a human deciding what to do about it.
+    assert entry["exits_counted"] == 3
+    assert entry["last_signal_at"] is not None
+
+
+def test_status_reports_whether_ipv6_lanes_are_accepted():
+    """The bench only applies while lanes are IPv4-only, so the mode has to be
+    visible next to the list it explains."""
+    assert build_status(CFG, State(), T0)["allow_ipv6_exits"] is False
