@@ -46,7 +46,7 @@ def checker_returning(results):
     """results: host -> ProbeResult. Records which hosts were checked."""
     seen = []
 
-    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None):
+    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None, samples=None):
         seen.append(host)
         return results[host]
 

@@ -164,3 +164,36 @@ def test_an_unresolved_endpoint_is_never_called_rotating():
                                latency_ewma_ms=50.0, resolved_ips=[]),
     }}
     assert "ROTATING" not in render(state, lane_count=1)
+
+
+def test_the_managers_own_verdict_marks_a_row_as_rotating():
+    """census.py inferred this from exit_ip vs resolved_ips. The manager now
+    decides it from evidence the census cannot see -- variation WITHIN a probe --
+    so its verdict is the one that counts."""
+    from census import rows
+    state = {"endpoints": {"auau": rec(5, 0, last="ok", exit_ip="203.0.113.1",
+                                       resolved_ips=["203.0.113.1"], rotating=True,
+                                       rotating_reason="within-probe")}}
+    assert rows(state)[0]["rotating"] is True
+
+
+def test_an_older_state_file_still_falls_back_to_the_a_record_tell():
+    from census import rows
+    state = {"endpoints": {"hng": rec(5, 0, last="ok", exit_ip="203.0.113.13",
+                                      resolved_ips=["203.0.113.14"])}}
+    assert rows(state)[0]["rotating"] is True
+
+
+def test_a_benched_rotator_does_not_hold_the_verdict_open_forever():
+    """A v6-only rotator records neither a success nor a failure, so it sits at
+    zero attempts. Counted as UNPROBED it would make the census report
+    'incomplete' on every run, for an endpoint that is already decided."""
+    state = {"endpoints": {
+        "auau": rec(0, 0, last="ipv6", rotating=True, rotating_reason="ipv6"),
+        **{f"ok-{i}": rec(9, 0, last="ok", exit_ip=f"203.0.113.{i}",
+                          resolved_ips=[f"203.0.113.{i}"]) for i in range(20)},
+    }}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        report(state, lane_count=14)
+    assert "census incomplete" not in out.getvalue()

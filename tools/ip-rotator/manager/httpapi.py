@@ -29,6 +29,24 @@ def build_status(cfg, state, now: float) -> dict:
             "score": round(score(endpoint_rec), 4) if endpoint_rec else 0.0,
         })
 
+    # The benched pool, with the evidence that benched it. This is the same
+    # data as state/endpoints-rotating.txt, served so that answering "which
+    # endpoints rotate, and why" needs one curl rather than reading a file the
+    # manager owns and rewrites every tick.
+    rotating = [
+        {
+            "host": host,
+            "reason": rec.rotating_reason,
+            "since": rec.rotating_since,
+            "distinct_exits": rec.distinct_exits,
+            "probes_since_rotation": rec.probes_since_rotation,
+            "ipv6_hits": rec.ipv6_hits,
+            "last_ipv6_exit": rec.last_ipv6_exit,
+            "exit_off_a_record": rec.exit_off_a_record,
+        }
+        for host, rec in sorted(state.rotating_endpoints().items())
+    ]
+
     return {
         "now": iso(now),
         "lane_count": len(lanes),
@@ -37,6 +55,10 @@ def build_status(cfg, state, now: float) -> dict:
         "recent_swaps": state.swaps[-20:],
         "upgrades_last_hour": state.upgrades_in_last_hour(now),
         "endpoints_known": len(state.endpoints),
+        # The bench applies only while lanes are IPv4-only, so the mode belongs
+        # next to the list it explains.
+        "allow_ipv6_exits": cfg.allow_ipv6_exits,
+        "rotating_endpoints": rotating,
     }
 
 

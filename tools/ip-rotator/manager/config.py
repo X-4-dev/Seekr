@@ -13,6 +13,9 @@ import yaml
 
 ENV_PREFIX = "ROTATOR_"
 
+TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+FALSE_WORDS = frozenset({"0", "false", "no", "off"})
+
 
 @dataclass(frozen=True)
 class Config:
@@ -59,6 +62,28 @@ class Config:
     penalty_ladder_seconds: tuple[int, ...] = (900, 1800, 3600, 7200, 14400, 28800, 86400)
     blocked_penalty_floor_seconds: int = 7200
 
+    # Exit address family and rotation detection
+    #
+    # IPv4-only lanes are the default because MusicBrainz is not reachable over
+    # IPv6: a lane that egresses v6 fails every MB request while looking
+    # perfectly healthy to a reachability check aimed anywhere else. Setting
+    # this true accepts both families and lifts the rotation bench with it.
+    allow_ipv6_exits: bool = False
+    # Trace fetches per probe. check_exit has always taken 3 (it needs a median
+    # latency) and discarded two of the three exit addresses; keeping them is
+    # what makes rotation detection free.
+    exit_samples: int = 3
+    # Samples an endpoint must accumulate before it stops bursting. A fresh
+    # endpoint's probes take up to this many instead of exit_samples, which is
+    # what catches a rotator BEFORE it can hold a lane. 8 is the sample size
+    # that separated auau/au-stream (8 different addresses in 8 requests) from
+    # de-dus1/cz-01 (one address 8/8) on the live stack. Paid once per endpoint.
+    exit_sample_budget: int = 8
+    # Distinct exit addresses that make an endpoint rotating on accumulated
+    # evidence alone. 3, not 2: a server legitimately re-addressed once shows
+    # two addresses across its lifetime, and that is not rotation.
+    rotation_distinct_threshold: int = 3
+
     # Timeouts
     drain_wait_seconds: int = 60
     verify_timeout_seconds: int = 60
@@ -75,6 +100,10 @@ class Config:
     wg_dir: str = "/wireguard"
     template_path: str = "/vpn-confs/wg0.conf"
     endpoints_path: str = "/vpn-confs/endpoints.txt"
+    # NOT under /vpn-confs: that mount is read-only in the manager and holds the
+    # WireGuard template with the private key. /state is writable and is what
+    # snapshot-state.sh already collects.
+    rotating_list_path: str = "/state/endpoints-rotating.txt"
     lane_container_prefix: str = "ip_rotator-vpn"
     lane_server_prefix: str = "vpn"
     probe_container: str = "ip_rotator-vpn-probe"
@@ -90,6 +119,22 @@ def _coerce(name: str, raw):
     declared = _FIELDS[name].type
     if isinstance(declared, str):  # from __future__ annotations
         declared = declared.split("|")[0].strip()
+    if declared == "bool":
+        # Every other field falls through to str() below, and bool("false") is
+        # True -- so without this branch ROTATOR_ALLOW_IPV6_EXITS=false would
+        # ENABLE what it was written to disable. YAML hands us a real bool
+        # already; an env var is always a string.
+        if isinstance(raw, bool):
+            return raw
+        word = str(raw).strip().lower()
+        if word in TRUE_WORDS:
+            return True
+        if word in FALSE_WORDS:
+            return False
+        raise ValueError(
+            f"{name}: expected a boolean (one of "
+            f"{sorted(TRUE_WORDS | FALSE_WORDS)}), got {raw!r}"
+        )
     if declared.startswith("tuple"):
         return tuple(int(x) for x in raw)
     if declared == "int":

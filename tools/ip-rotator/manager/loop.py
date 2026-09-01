@@ -16,6 +16,7 @@ import time
 
 from .exitcheck import check_exit
 from .probe import load_endpoints, resolve_ips
+from .rotatinglist import write_rotating_list
 from .scoring import find_upgrade, pick_candidate
 from .state import iso
 
@@ -115,7 +116,8 @@ class RotatorLoop:
         for _ in range(self.cfg.verify_failure_confirmations + 1):
             result = self.checker(self._lane_proxy_url(lane), host,
                                   host_egress_ip=self.host_egress_ip, cfg=self.cfg,
-                                  session=self.session)
+                                  session=self.session,
+                                  samples=self.state.samples_for(host, self.cfg))
             if result.status == "ok":
                 return result
         return result
@@ -187,10 +189,27 @@ class RotatorLoop:
             self.state.record_probe(rec.endpoint, result.status, result.latency_ms,
                                     result.exit_ip, result.discogs_remaining,
                                     now, self.cfg, detail=result.detail,
-                                    context="lane-verify", lane=lane)
+                                    context="lane-verify", lane=lane,
+                                    exit_ips=result.exit_ips)
 
             if result.status == "leak":
                 self._replace(lane, "leak", now)
+                continue
+            if result.status == "ipv6":
+                log.warning("lane %s egressed IPv6 on %s; MusicBrainz does not "
+                            "answer over v6, so the lane is replaced", lane, rec.endpoint)
+                self._replace(lane, "ipv6", now)
+                continue
+            # Checked even when the verify PASSED, which is the dangerous case:
+            # a rotating pool answered a working IPv4 address on the one request
+            # we measured, and owes us nothing on the next. The flag is whatever
+            # the record_probe above just concluded, so a lane is moved on the
+            # first pass that identifies its endpoint.
+            if not self.cfg.allow_ipv6_exits and self.state.record(rec.endpoint).rotating:
+                log.warning("lane %s holds %s, classified rotating (%s); replacing",
+                            lane, rec.endpoint,
+                            self.state.record(rec.endpoint).rotating_reason)
+                self._replace(lane, "rotating", now)
                 continue
             if result.status != "ok":
                 # Judged after the loop, against the lanes that did verify.
@@ -283,6 +302,18 @@ class RotatorLoop:
             return  # pass still in progress; upgrades are judged on a full pass
 
         self._last_sweep = now
+        # A completed pass is the only moment the pool has been looked at as a
+        # whole, so it is the honest point to re-derive the report. Written
+        # every pass, not only when it changes: the file's own mtime is then
+        # evidence that a pass finished, and probes_since_rotation -- the case
+        # for a re-homed endpoint -- has moved on every row anyway.
+        write_rotating_list(self.cfg.rotating_list_path, self.state, now)
+        rotating = self.state.rotating_endpoints()
+        if rotating:
+            log.info("sweep pass complete; %d rotating endpoint(s) benched: %s",
+                     len(rotating), ", ".join(sorted(rotating)),
+                     extra={"fields": {"event": "sweep-complete",
+                                       "rotating": sorted(rotating)}})
         upgrade = find_upgrade(self.state, now, self.cfg, self.sustain)
         if upgrade is None:
             self.sustain.clear()

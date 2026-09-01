@@ -16,6 +16,8 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+from .exitcheck import is_ipv6
+
 log = logging.getLogger("rotator.state")
 
 EWMA_ALPHA = 0.3
@@ -50,6 +52,37 @@ class EndpointRecord:
     penalty_level: int = 0
     penalty_until: float | None = None
     cooloff_until: float | None = None
+
+    # ---- exit-address evidence --------------------------------------
+    # Sticky. A rotating pool answers a different address per request, so it can
+    # verify clean on the request that wins it a lane and serve IPv6 on the
+    # next: no instant measurement can vouch for one, and "it looked fine this
+    # time" is not grounds to un-bench it. Cleared by an operator, not by code.
+    rotating: bool = False
+    rotating_reason: str | None = None
+    rotating_since: str | None = None
+    # Probes recorded since rotation evidence was last seen. This is the case
+    # for "the provider re-homed it onto a fixed datacentre address" -- it
+    # informs that decision and never lifts the bench by itself.
+    probes_since_rotation: int = 0
+    # Distinct addresses, most recent last, capped. A rotator mints a new one
+    # per request and this file is rewritten every tick.
+    exit_ips_seen: list[str] = field(default_factory=list)
+    # Monotonic count of distinct addresses. Approximate once the cap above
+    # starts evicting -- an evicted address seen again counts twice -- which
+    # only ever pushes towards "rotating", and an endpoint minting that many
+    # addresses is rotating.
+    distinct_exits: int = 0
+    # Trace samples ever recorded, which is what the admission burst spends
+    # against cfg.exit_sample_budget.
+    exit_samples: int = 0
+    exit_off_a_record: bool = False
+    last_ipv6_exit: str | None = None
+    last_ipv6_at: str | None = None
+    ipv6_hits: int = 0
+
+    # Not a dataclass field: shared policy, not per-endpoint state.
+    EXIT_IPS_SEEN_LIMIT = 12
 
 
 @dataclass
@@ -139,13 +172,114 @@ class State:
     def record(self, host: str) -> EndpointRecord:
         return self.endpoints.setdefault(host, EndpointRecord())
 
+    def samples_for(self, host: str, cfg) -> int:
+        """Trace samples the next probe of `host` should take.
+
+        A new endpoint bursts to cfg.exit_sample_budget so a rotator is caught
+        BEFORE it can hold a lane -- 8 was the sample size that separated
+        auau/au-stream (8 addresses in 8 requests) from de-dus1/cz-01 (one
+        address 8/8) on the live stack. Once the budget is spent every later
+        probe is back to the samples check_exit already takes for free, so the
+        cost is bounded by the size of the pool, not by the number of passes.
+        """
+        rec = self.endpoints.get(host)
+        recorded = rec.exit_samples if rec else 0
+        if recorded >= cfg.exit_sample_budget:
+            return cfg.exit_samples
+        return max(cfg.exit_samples, cfg.exit_sample_budget - recorded)
+
+    def _record_exit_samples(self, host: str, rec: EndpointRecord, samples,
+                             now: float, cfg) -> None:
+        """Fold one probe's observed addresses into the endpoint's evidence.
+
+        Four signals, any one of which is rotation. All are evaluated on EVERY
+        probe -- not only the first -- because an endpoint that stops tripping
+        them is exactly the re-homing case probes_since_rotation is there to
+        make visible.
+        """
+        if not samples:
+            rec.probes_since_rotation += 1
+            return
+
+        signal: str | None = None
+
+        for address in samples:
+            if is_ipv6(address):
+                rec.last_ipv6_exit = address
+                rec.last_ipv6_at = iso(now)
+                rec.ipv6_hits += 1
+                signal = "ipv6"
+
+        # Two addresses inside ONE probe is the definitive signal: a fixed exit
+        # cannot produce it, and no accumulation or threshold is needed.
+        if signal is None and len(set(samples)) > 1:
+            signal = "within-probe"
+
+        fresh = [a for a in samples if a not in rec.exit_ips_seen]
+        for address in fresh:
+            if address not in rec.exit_ips_seen:
+                rec.exit_ips_seen.append(address)
+                rec.distinct_exits += 1
+        del rec.exit_ips_seen[:-EndpointRecord.EXIT_IPS_SEEN_LIMIT]
+        rec.exit_samples += len(samples)
+
+        # An endpoint egressing from an address that is not its own A record is
+        # not the machine you dialled. Measured across the live pool: 40 of the
+        # 43 endpoints with both an exit and A records match their own record,
+        # and the 3 that do not are exactly the known rotating pools -- zero
+        # false positives on two independent runs. It is also the EARLIEST
+        # signal, firing on the first successful probe.
+        #
+        # Guarded on resolved_ips being known: it was empty for 9 of 14 lane
+        # endpoints before _ensure_resolved existed, and benching on an empty
+        # list would condemn an endpoint for a DNS gap. Absence of evidence.
+        #
+        # Caveat for a future pool: this is measured against one provider. A
+        # genuinely multi-homed or NAT-ed server would trip it honestly, so the
+        # reason is reported per endpoint to make that visible at a glance.
+        if rec.resolved_ips and any(a not in rec.resolved_ips for a in samples):
+            rec.exit_off_a_record = True
+            signal = signal or "off-a-record"
+
+        # Only on the TRANSITION -- a probe that adds no new address is not new
+        # evidence, and treating it as such would keep probes_since_rotation
+        # pinned at zero and hide a re-homed endpoint forever.
+        if signal is None and fresh and rec.distinct_exits >= cfg.rotation_distinct_threshold:
+            signal = "distinct-exits"
+
+        if signal is None:
+            rec.probes_since_rotation += 1
+            return
+
+        rec.probes_since_rotation = 0
+        if not rec.rotating:
+            rec.rotating = True
+            rec.rotating_reason = signal
+            rec.rotating_since = iso(now)
+            # rec.exit_ip is None on an endpoint whose FIRST probe classified
+            # it -- the common case -- so the host is the only usable identifier.
+            log.warning("endpoint %s classified rotating (%s); it will not be "
+                        "assigned a lane while lanes are IPv4-only",
+                        host, signal,
+                        extra={"fields": {"event": "rotating", "host": host,
+                                          "reason": signal,
+                                          "distinct_exits": rec.distinct_exits,
+                                          "ipv6_hits": rec.ipv6_hits}})
+
     def record_probe(self, host: str, status: str, latency_ms: float | None,
                      exit_ip: str | None, discogs_remaining: int | None,
                      now: float, cfg, *, detail: str = "",
-                     context: str = "probe", lane: int | None = None) -> None:
+                     context: str = "probe", lane: int | None = None,
+                     exit_ips: tuple[str, ...] = ()) -> None:
         rec = self.record(host)
         rec.last_probe_at = iso(now)
         rec.last_result = status
+
+        # Folded in ahead of the outcome branches, and for every status: a probe
+        # that died at sample 4 still proved what the first three addresses
+        # were, and an endpoint that fails often would otherwise never
+        # accumulate the evidence that benches it.
+        self._record_exit_samples(host, rec, exit_ips, now, cfg)
 
         if status == "ok":
             rec.success_count += 1
@@ -158,6 +292,14 @@ class State:
                 )
             rec.penalty_level = 0
             rec.penalty_until = None
+        elif status == "ipv6":
+            # Neither a success nor a failure. The endpoint is not broken -- it
+            # answered on the wrong address family -- and charging it a penalty
+            # would make is_available() false, which makes the sweep skip it,
+            # which ends the ongoing measurement that would otherwise show the
+            # provider re-homing it. The bench comes from `rotating`, which
+            # _record_exit_samples has already set from the v6 sighting.
+            pass
         else:
             rec.fail_count += 1
             rec.penalty_level = min(rec.penalty_level + 1, len(cfg.penalty_ladder_seconds))
@@ -179,7 +321,7 @@ class State:
         # propagates all the way out.
         try:
             self._log_probe(host, rec, status, latency_ms, exit_ip,
-                            discogs_remaining, detail, context, lane)
+                            discogs_remaining, detail, context, lane, exit_ips)
         except Exception as exc:  # noqa: BLE001 - deliberately total
             # Reported the way logging reports its own handler failures: direct
             # to stderr, never back through logging, which could recurse.
@@ -189,7 +331,8 @@ class State:
     def _log_probe(self, host: str, rec: EndpointRecord, status: str,
                    latency_ms: float | None, exit_ip: str | None,
                    discogs_remaining: int | None, detail: str,
-                   context: str, lane: int | None) -> None:
+                   context: str, lane: int | None,
+                   exit_ips: tuple[str, ...] = ()) -> None:
         """The only per-probe record that outlives the tick.
 
         Every counter this class keeps is cumulative and the state file holds
@@ -238,6 +381,12 @@ class State:
             "penalty_until": iso(rec.penalty_until) if rec.penalty_until else None,
             "success_count": rec.success_count,
             "fail_count": rec.fail_count,
+            "rotating": rec.rotating,
+            "rotating_reason": rec.rotating_reason,
+            # Only when this probe actually saw more than one address. Logged
+            # unconditionally it would add up to 8 addresses to every one of
+            # ~5,100 lines a day to say "the same address, again".
+            "exit_ips": sorted(set(exit_ips)) if len(set(exit_ips)) > 1 else None,
         }})
 
     def start_cooloff(self, host: str, now: float, cfg) -> None:
@@ -257,6 +406,9 @@ class State:
 
     def lane(self, lane: int) -> LaneRecord:
         return self.lanes.setdefault(lane, LaneRecord())
+
+    def rotating_endpoints(self) -> dict[str, EndpointRecord]:
+        return {h: r for h, r in self.endpoints.items() if r.rotating}
 
     def live_endpoints(self) -> set[str]:
         return {rec.endpoint for rec in self.lanes.values() if rec.endpoint}

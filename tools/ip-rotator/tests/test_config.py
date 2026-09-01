@@ -64,3 +64,46 @@ def test_config_is_frozen():
     except Exception:
         return
     raise AssertionError("Config should be immutable")
+
+
+def test_ipv4_only_lanes_are_the_default():
+    cfg = load_config(None, env={})
+    assert cfg.allow_ipv6_exits is False
+
+
+def test_exit_sampling_defaults():
+    cfg = load_config(None, env={})
+    assert cfg.exit_samples == 3
+    assert cfg.exit_sample_budget == 8
+
+
+def test_yaml_can_allow_ipv6_exits(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("allow_ipv6_exits: true")
+    assert load_config(str(p), env={}).allow_ipv6_exits is True
+
+
+def test_env_string_false_does_not_enable_ipv6():
+    """The trap: every other field coerces through str(), and bool("false") is True.
+
+    Getting this wrong silently turns IPv4-only lanes -- the whole point of the
+    setting -- into accept-anything for an operator who wrote the word "false".
+    """
+    cfg = load_config(None, env={"ROTATOR_ALLOW_IPV6_EXITS": "false"})
+    assert cfg.allow_ipv6_exits is False
+
+
+def test_env_string_true_enables_ipv6():
+    cfg = load_config(None, env={"ROTATOR_ALLOW_IPV6_EXITS": "true"})
+    assert cfg.allow_ipv6_exits is True
+
+
+def test_unparseable_bool_is_rejected(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("allow_ipv6_exits: sometimes")
+    try:
+        load_config(str(p), env={})
+    except ValueError as exc:
+        assert "allow_ipv6_exits" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for an unparseable bool")
