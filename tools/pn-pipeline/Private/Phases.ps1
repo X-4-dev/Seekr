@@ -106,14 +106,30 @@ function Invoke-PnAssemblePhase {
             }
             if ([string]::IsNullOrWhiteSpace($r)) { "$_" } else { "$_ ($r)" }
         })
+        # The LINE every tick, like the skipped-sources warning: a fault that is
+        # not said is the failure this exists to prevent.
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Message (
             "$($faulted.Count) source(s) FAULTED rather than being unreachable: " +
             (($detail -join '; ')) + " - this looks like a defect in the pipeline, " +
             "not a host that is down. Their albums are NOT in this batch.")
-        Add-PnPendingAlert -Config $Config -Message (
-            "Assemble faulted on $($faulted.Count) source(s): " + (($detail -join '; ')) +
-            ". This is a pipeline defect rather than an unreachable host - check the log, " +
-            "not the server.")
+
+        # The ALERT only on CHANGE. Alerts reach ntfy, and a defect persists
+        # until someone fixes it -- one push per poll would train the operator to
+        # mute the channel, which costs every future alert too. Same rule the
+        # unstageable set follows, and for the same reason.
+        $faultKey = (@($faulted | Sort-Object) -join '|')
+        if ($faultKey -ne $script:PnLastFaulted) {
+            $script:PnLastFaulted = $faultKey
+            Add-PnPendingAlert -Config $Config -Message (
+                "Assemble faulted on $($faulted.Count) source(s): " + (($detail -join '; ')) +
+                ". This is a pipeline defect rather than an unreachable host - check the " +
+                "log, not the server.")
+        }
+    }
+    elseif ($script:PnLastFaulted -ne '') {
+        # Recovered. Cleared so a fault that comes back alerts again rather than
+        # being swallowed as "already reported".
+        $script:PnLastFaulted = ''
     }
 
     # Which route ran is worth saying: 'inventory' is one command for the whole source,
