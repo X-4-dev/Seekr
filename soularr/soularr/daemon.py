@@ -215,8 +215,18 @@ def _run_continuous():
     # the windowed monitor's per-poll apply_control, since this single long cycle
     # blocks here until shutdown.
     soularr.apply_control()
+    # ...and evaluate the disk-headroom gate for the same reason, BEFORE the
+    # first claim below. The gate is otherwise first evaluated inside the
+    # windowed poll loop, which this stream does not reach until after
+    # collect_wanted_records has leased a full window — so a stack started on an
+    # already-full disk (the likeliest way to meet one) claimed albums it then
+    # immediately paused on and held for the duration. _claim_limit returns 0
+    # while either pause is set, so evaluating here is the whole fix.
+    disk_paused = soularr.check_disk_gate()
     soularr.update_status(
-        state="paused" if soularr.pause_event.is_set() else "running", cycle=1
+        state=("paused" if (soularr.pause_event.is_set() or disk_paused)
+               else "running"),
+        cycle=1, **soularr.disk_pause_fields()
     )
     try:
         soularr.reset_failure_list()
@@ -392,8 +402,13 @@ def run_daemon():
         # sleep starts fresh.
         soularr.apply_control()
         soularr.wake_event.clear()
-        paused = soularr.pause_event.is_set()
-        soularr.update_status(state="paused" if paused else "running", cycle=cycle)
+        # Disk-headroom gate, evaluated once per cycle here as the windowed driver
+        # evaluates it once per poll. The batch path admits everything it fetches up
+        # front, so — exactly as for an operator pause — a disk-paused cycle must not
+        # fetch the wanted list at all (see `wanted` below).
+        paused = soularr.pause_event.is_set() or soularr.check_disk_gate()
+        soularr.update_status(state="paused" if paused else "running", cycle=cycle,
+                              **soularr.disk_pause_fields())
         # Pick up any config.ini edits made since the last cycle (mtime watch), so a
         # long-lived daemon honours edits without a restart — as the old run-once
         # path did by relaunching each cycle.

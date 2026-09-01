@@ -134,6 +134,25 @@ class Backlog:
                     added += 1
         return added
 
+    def drain_pending(self):
+        """
+        Remove and return every QUEUED album record, leaving checked-out ids alone.
+
+        The give-back half of the pause path (see release_unstarted): the deque is
+        exactly what this stack has never handed to slskd, while _checked_out is an
+        album a background admit worker is searching/matching/enqueueing right now.
+        Draining that too would release the lease on an album mid-admission, and the
+        enqueue would land moments later against a lease this stack no longer holds.
+
+        Ids leave _ids as well as the deque, so a later merge of the same album (once
+        it is re-claimed) is not mistaken for a duplicate and silently dropped.
+        """
+        with self._lock:
+            drained = list(self._deque)
+            self._deque = deque()
+            self._ids.clear()
+        return drained
+
     def retain_ids(self, keep_ids):
         """
         Drop every pending album whose id is NOT in `keep_ids` (rebuilding the
@@ -367,6 +386,89 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
             f"{len(backlog)} pending."
         )
     return added, removed
+
+
+def release_unstarted(backlog, grab_list, state_by_id):
+    """
+    Give back every album this stack has not actually started. Returns how many.
+
+    A pause suspends admission, so anything not already moving is work this stack
+    is SITTING ON rather than doing — and a lease is not renewed by a reaper, it is
+    renewed by us, every 60s, for as long as the daemon lives. Without this a pause
+    freezes a whole window of the queue for its duration, which on the disk gate can
+    be days.
+
+    The line is slskd. Two things go back:
+
+      - the pending backlog: claimed, never handed to slskd at all;
+      - albums ADMITTED but still classified "not_started" — no file has
+        transferred a byte, is InProgress, or has reached a terminal state.
+
+    and three things stay: an album mid-admission (checked out of the backlog —
+    being searched, matched, enqueued), one downloading or stalled (bytes moved;
+    the stall handler owns it), and one importing (downloaded, mid-beets — releasing
+    it would make claims.may_import refuse to publish what this stack actually
+    finished, stranding the files).
+
+    Returning an ADMITTED album means cancelling its slskd transfers first. It has
+    transfers registered at a peer, and leaving them queued while another stack is
+    handed the same album is exactly the double-download the lease exists to
+    prevent. That is the existing not-started reclaim's first step
+    (_apply_not_started_grace) — but NOT its accounting: no retry is burned, no
+    failure recorded, nothing un-wanted and no peer blocked. Nothing has been
+    learned about the album, only that this stack has stopped working; recording
+    that as a failure is the failure-converted-into-a-plausible-value shape
+    claims.py's "abandonment is NOT failure" warns about.
+
+    An album ABSENT from `state_by_id` is kept. A poll that could not read an
+    album's status says nothing about it, and reading "unknown" as "not started"
+    would cancel a live download over a transient slskd blip.
+
+    Order is deliberate: the backlog drain happens under the Backlog's lock BEFORE
+    any lease is released, so the driver cannot pop an album out from under a
+    release in flight; and grab_list.json is rewritten as soon as anything leaves
+    grab_list, so a crash cannot resurrect an album whose lease is already gone.
+    """
+    returned_ids = [album["id"] for album in backlog.drain_pending()
+                    if album.get("id") is not None]
+    pending_count = len(returned_ids)
+
+    # Snapshot keys under the lock (a background admit worker may be inserting);
+    # the deletes below are by key, which is safe against concurrent inserts of
+    # other keys — same pattern as _apply_not_started_grace.
+    with soularr.grab_list_lock:
+        album_ids = list(grab_list.keys())
+    dropped = 0
+    for album_id in album_ids:
+        # One .get() snapshot: an import thread can pop an entry between a
+        # membership test and a subscript.
+        entry = grab_list.get(album_id)
+        if entry is None or entry.get("import_state"):
+            continue
+        if state_by_id.get(album_id) != "not_started":
+            continue
+        soularr.cancel_and_delete(entry.get("files") or [])
+        soularr._release_album_load(entry)
+        del grab_list[album_id]
+        dropped += 1
+        returned_ids.append(album_id)
+    if dropped:
+        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+
+    if not returned_ids:
+        return 0
+    # Only what this stack actually holds: a deployment that never claimed (or an
+    # album whose lease was already lost to a renew) must not generate a release.
+    held = claims.held()
+    to_release = [album_id for album_id in returned_ids if album_id in held]
+    if to_release:
+        claims.release(to_release)
+    logger.info(
+        f"Paused: returned {len(returned_ids)} album(s) this stack had not started "
+        f"({pending_count} queued, {dropped} admitted but not transferring) so "
+        f"another stack can work them. Nothing was failed or un-wanted."
+    )
+    return len(returned_ids)
 
 
 def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, interval):

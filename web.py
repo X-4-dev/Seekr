@@ -4839,6 +4839,23 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
     # one. annotate_status leaves heartbeat_age None in that case.
     has_heartbeat = result.get("heartbeat_age") is not None
     state = (result.get("state") or "").lower()
+    # Soularr reports state="paused" for BOTH an operator pause and its own
+    # disk-headroom pause, so the reason is what tells them apart. A build that
+    # predates the gate sends no reason at all, and the only pause those have is
+    # the operator's -- so a reasonless pause reads as one, exactly as before.
+    reason = (result.get("pause_reason") or "").lower()
+    operator_paused = state == "paused" and reason in ("", "operator", "operator+disk")
+    # ...but only speak for the WHOLE panel when the panel speaks for one stack.
+    # fleet.status builds the pool payload by copying one representative worker's
+    # result, so pause_reason and disk_free_gb are that stack's alone. Measured on
+    # the two-stack test environment: stack 1 disk-paused, stack 2 downloading
+    # normally, and the pool carried pause_reason="disk" -- which would have put
+    # "admission paused, 17.3GB free" across a panel for a fleet that was half
+    # working. Once there is more than one stack and the panel is not scoped to
+    # one, the per-stack rows carry it instead.
+    _one_stack = (result.get("worker_count") or 0) <= 1
+    disk_paused = (reason in ("disk", "operator+disk")
+                   and (_one_stack or bool(result.get("selected_worker"))))
 
     if not configured:
         label, badge = "Not configured", ""
@@ -4854,6 +4871,11 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         label, badge = state.capitalize(), "running"
     elif state in _DOWNLOADER_HEALTHY_STATES:
         label, badge = state.capitalize(), "owned"
+    elif state == "paused" and disk_paused:
+        # Named, because the two pauses need different actions from the operator:
+        # this one clears itself when space is freed and no button will hurry it.
+        label, badge = ("Paused - low disk" if not operator_paused
+                        else "Paused - operator + low disk"), ""
     elif state:
         label, badge = state.capitalize(), ""
     else:
@@ -4876,10 +4898,18 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         "state": state,
         "label": label,
         "badge_class": badge,
-        # Offer Resume only for a live (heartbeat-confirmed), non-stale paused
-        # daemon; Pause otherwise.
+        # Offer Resume only for a live (heartbeat-confirmed), non-stale daemon
+        # the OPERATOR paused; Pause otherwise. A purely disk-paused daemon still
+        # offers Pause: Resume clears only the operator's pause, so offering it
+        # here would be a button that visibly does nothing while the disk stays
+        # full -- and would hide the Pause an operator may still want.
         "paused": (reachable and exists and not stale and has_heartbeat
-                   and state == "paused"),
+                   and operator_paused),
+        # Admission suspended by Soularr's own disk-headroom gate, and the free
+        # space it last measured. Both absent on Soularr builds predating the
+        # gate, which render as they did before.
+        "disk_paused": disk_paused,
+        "disk_free_gb": result.get("disk_free_gb"),
         "can_command": has_key,
         "heartbeat_age_text": _downloader_age_text(result.get("heartbeat_age")),
         "error": result.get("error"),
@@ -4938,6 +4968,13 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
         return []
     live = result.get("workers") or {}
     claims = db.claim_counts_by_worker()
+
+    def _disk_paused(status):
+        # Per stack, because with a fleet "which one" is the whole question: one
+        # stack pausing on a full disk while the others download is exactly the
+        # case the pool headline cannot express.
+        return (status.get("pause_reason") or "").lower() in ("disk", "operator+disk")
+
     rows = []
     for row in registered:
         name = row["name"]
@@ -4948,6 +4985,8 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
             "configured": bool((row["base_url"] or "").strip()),
             "reachable": bool(status.get("reachable")),
             "paused": (status.get("state") or "").lower() == "paused",
+            "disk_paused": _disk_paused(status),
+            "disk_free_gb": status.get("disk_free_gb"),
             "heartbeat_age": status.get("heartbeat_age"),
             "claims": claims.get(name, 0),
             "last_seen": row["last_seen"],
@@ -4961,6 +5000,8 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
                 "name": name, "enabled": True, "configured": True,
                 "reachable": bool(status.get("reachable")),
                 "paused": (status.get("state") or "").lower() == "paused",
+                "disk_paused": _disk_paused(status),
+                "disk_free_gb": status.get("disk_free_gb"),
                 "heartbeat_age": status.get("heartbeat_age"),
                 "claims": claims.get(name, 0),
                 "last_seen": None, "error": status.get("error"),

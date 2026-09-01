@@ -161,6 +161,15 @@ max_transferring_albums = None
 # cap. 0 = unset. When > 0 it (with max_transferring_albums) supersedes
 # max_active_albums for the windowed driver; see monitor._resolve_window.
 max_admitted_albums = None
+# === Disk-headroom admission gate ===
+# Free space (GB) on the slskd download volume at or below which admission of NEW
+# albums is suspended; 0 = the gate is off (the default, so an install that does
+# not set it behaves exactly as before). disk_resume_gb is the higher threshold
+# admission resumes at, giving the gate a hysteresis band so a disk hovering at
+# the floor can't flap admission on and off every poll; 0 = resume at the headroom.
+# See diskguard.check_disk_gate.
+disk_headroom_gb = None
+disk_resume_gb = None
 # === Phase 4.4: pooled enqueue ===
 # Number of background admit workers for the windowed driver. 1 (default) = the
 # Phase 1 inline behaviour (no pool; _refill runs synchronously inside the
@@ -292,6 +301,13 @@ shutdown_event = threading.Event()
 # shutdown_event.
 pause_event = threading.Event()
 wake_event = threading.Event()
+# The disk-headroom gate's pause, deliberately SEPARATE from pause_event above.
+# Both suspend admission (the drivers OR them together), but keeping them apart is
+# what stops freeing disk space from clearing an operator's deliberate pause, stops
+# an operator's Resume from admitting into a disk still below its floor, and keeps
+# tasks.py's force-import _pause_was_set bookkeeping restoring exactly the pause it
+# found. Set/cleared only by diskguard.check_disk_gate. See soularr/diskguard.py.
+disk_pause_event = threading.Event()
 # Path of the control command file (set in setup_file_paths as <var_dir>/control.json).
 control_file_path = None
 # Nonce of the most recently applied control command. Commands are edge-triggered
@@ -425,6 +441,7 @@ from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
 from soularr.status import *  # noqa: E402,F401,F403
 from soularr.control import *  # noqa: E402,F401,F403
+from soularr.diskguard import *  # noqa: E402,F401,F403
 from soularr.backlog import *  # noqa: E402,F401,F403
 from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403

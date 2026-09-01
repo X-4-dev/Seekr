@@ -104,6 +104,44 @@ class TestBacklog:
 
 
 # --------------------------------------------------------------------------- #
+# Backlog.drain_pending
+# --------------------------------------------------------------------------- #
+class TestDrainPending:
+    """Take back everything QUEUED without disturbing what is in flight.
+
+    The deque is the albums this stack has never handed to slskd; _checked_out is
+    the ones a background admit worker is searching/matching/enqueueing right now.
+    A drain that took the checked-out ones too would release the lease on an album
+    mid-admission, and the enqueue would land moments later on a lease this stack
+    no longer holds.
+    """
+
+    def test_it_empties_the_deque_and_returns_the_records(self, s):
+        b = s.Backlog([_album(1), _album(2)])
+        drained = b.drain_pending()
+        assert [a["id"] for a in drained] == [1, 2]
+        assert len(b) == 0
+        assert b.snapshot_ids() == set()
+
+    def test_it_leaves_checked_out_ids_alone(self, s):
+        b = s.Backlog([_album(1), _album(2)])
+        b.popleft_batch(1)                      # album 1 is mid-admission
+        drained = b.drain_pending()
+        assert [a["id"] for a in drained] == [2]
+        assert b.snapshot_ids() == {1}          # still the backlog's responsibility
+
+    def test_an_empty_backlog_drains_nothing(self, s):
+        assert s.Backlog([]).drain_pending() == []
+
+    def test_a_drained_album_can_be_merged_back(self, s):
+        # Nothing may linger in _ids after a drain, or the refresher would treat a
+        # re-claimed album as a duplicate and never re-queue it.
+        b = s.Backlog([_album(1)])
+        b.drain_pending()
+        assert b.merge([_album(1)]) == 1
+
+
+# --------------------------------------------------------------------------- #
 # _refresh_backlog_once
 # --------------------------------------------------------------------------- #
 class TestRefreshBacklogOnce:

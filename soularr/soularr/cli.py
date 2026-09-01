@@ -42,7 +42,31 @@ def _claim_limit() -> int:
 
     max_albums_per_run only ever LOWERS the result -- it is a cap, not a
     target, so it must never raise a smaller free capacity.
+
+    ZERO WHILE PAUSED, for either kind of pause. Free capacity while admission
+    is suspended IS zero -- nothing can be started -- and the D4 argument above
+    then applies at full force: the albums would be leased to a stack that
+    cannot begin them, starving one that could. A full window at least clears
+    itself as downloads complete; a pause does not, and while paused nothing
+    completes, so nothing is released either. Held claims are renewed every
+    RENEW_INTERVAL_SECONDS against Seekr's 600s TTL for as long as the daemon
+    lives, so they never lapse: without this a stack paused on a full disk
+    accumulates a whole window of the queue and holds it for days, while still
+    reading as healthy to the fleet (fleet.py counts a renewal as activity).
+
+    This is the chokepoint both claim paths consult -- collect_wanted_records
+    below and backlog._refresh_backlog_once, the continuous-mode refresher that
+    claims on its own schedule and knows nothing of the driver's gates. It is
+    the refresher that made this matter: the discrete path already skips its
+    fetch entirely while paused.
+
+    Note this only stops NEW leases. Albums claimed BEFORE the pause stay held
+    for its duration; releasing those is a separate change, because a lease may
+    not be dropped while its album is in flight or mid-admit without inviting a
+    double download.
     """
+    if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
+        return 0
     ceiling, _target = monitor._resolve_window()
     if ceiling <= 0:
         ceiling = DEFAULT_CLAIM_LIMIT

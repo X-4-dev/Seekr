@@ -553,6 +553,15 @@ def load_settings(cfg):
     # size so admission overlaps the poll instead of stalling it. Clamped to >= 1 so
     # a bad value can't disable admission entirely.
     soularr.enqueue_workers = max(1, cfg.getint("Download Settings", "enqueue_workers", fallback=1))
+    # Disk-headroom admission gate. disk_headroom_gb is the free space (GB) on the
+    # slskd download volume at or below which admission of new albums stops;
+    # disk_resume_gb is where it starts again. Both floored at 0 and default 0 (=
+    # off), so an existing config.ini is unaffected. Read as floats so fractional
+    # sizes work. A disk_resume_gb below disk_headroom_gb is clamped up at use (see
+    # diskguard.check_disk_gate) rather than here, so the clamp still holds for a
+    # value set any other way.
+    soularr.disk_headroom_gb = max(0.0, cfg.getfloat("Download Settings", "disk_headroom_gb", fallback=0.0))
+    soularr.disk_resume_gb = max(0.0, cfg.getfloat("Download Settings", "disk_resume_gb", fallback=0.0))
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)

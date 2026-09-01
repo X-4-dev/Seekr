@@ -82,10 +82,24 @@
     {% if dl.version %}{% set _ = meta.append('version ' ~ dl.version) %}{% endif %}
     {% if dl.cycle is not none %}{% set _ = meta.append('cycle ' ~ dl.cycle) %}{% endif %}
     {% if dl.slskd_healthy is not none %}{% set _ = meta.append('slskd ' ~ ('up' if dl.slskd_healthy else 'down')) %}{% endif %}
+    {% if dl.disk_free_gb is not none %}{% set _ = meta.append(dl.disk_free_gb ~ 'GB free') %}{% endif %}
     {% if dl.last_cycle_outcome %}{% set _ = meta.append('last cycle ' ~ dl.last_cycle_outcome) %}{% endif %}
     {% if meta %}
     <p class="muted dl-meta">{{ meta | join(' · ') }}</p>
     {% endif %}
+  {% endif %}
+
+  {# Admission stopped by Soularr's own disk-headroom gate. Worth its own
+     notice rather than only a badge: the panel's Pause/Resume buttons cannot
+     clear this one, and an operator who doesn't know that reads a downloader
+     that has stopped taking work for no visible reason. #}
+  {% if dl.disk_paused %}
+  <div class="notice">
+    Admission paused: only <strong>{{ dl.disk_free_gb if dl.disk_free_gb is not none else '?' }}GB</strong>
+    free on the download volume. Downloads already in flight are finishing;
+    new albums resume automatically once enough space is freed
+    (see <code>disk_resume_gb</code> in Soularr's config).
+  </div>
   {% endif %}
 
   {# The failure a reachability check cannot see: a stack whose API still
@@ -121,6 +135,7 @@
           {%- if not w.enabled %}disabled
           {%- elif not w.configured %}no URL set
           {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
+          {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}
           {%- elif w.paused %}paused
           {%- else %}running{% endif -%}
         </td>

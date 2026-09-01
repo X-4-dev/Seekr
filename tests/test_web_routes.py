@@ -6723,6 +6723,117 @@ class DownloaderViewAllowlistTest(unittest.TestCase):
             "as empty/false rather than erroring")
 
 
+class DownloaderDiskPauseViewTest(unittest.TestCase):
+    """Soularr reports state="paused" for BOTH an operator pause and its own
+    disk-headroom pause, so the panel has to read `pause_reason` to tell them
+    apart. It matters for one button: Resume clears only the operator's pause,
+    so offering it for a disk pause is a control that visibly does nothing while
+    the disk stays full."""
+
+    def _view(self, **status):
+        payload = {"configured": True, "reachable": True, "exists": True,
+                   "stale": False, "heartbeat_age": 4.0, "state": "paused"}
+        payload.update(status)
+        return web._downloader_view(payload, has_key=True)
+
+    def test_a_disk_pause_does_not_offer_resume(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2)
+        self.assertFalse(v["paused"])
+        self.assertTrue(v["disk_paused"])
+
+    def test_a_disk_pause_is_named_in_the_label(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2)
+        self.assertIn("disk", v["label"].lower())
+
+    def test_an_operator_pause_still_offers_resume(self):
+        v = self._view(pause_reason="operator")
+        self.assertTrue(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_a_pause_with_no_reason_reads_as_an_operator_pause(self):
+        # Backwards compatibility: a Soularr predating the gate sends no reason,
+        # and the only pause it has is the operator's. Without this the Resume
+        # button would vanish from every older stack in the fleet.
+        v = self._view()
+        self.assertTrue(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_both_pauses_offer_resume_and_report_the_disk(self):
+        # The operator paused during a disk pause: Resume is still theirs to
+        # press (it clears their half), and the disk notice must still show.
+        v = self._view(pause_reason="operator+disk", disk_free_gb=8.2)
+        self.assertTrue(v["paused"])
+        self.assertTrue(v["disk_paused"])
+
+    def test_free_space_is_passed_through(self):
+        self.assertEqual(self._view(pause_reason="disk",
+                                    disk_free_gb=8.2)["disk_free_gb"], 8.2)
+
+    def test_a_running_daemon_is_neither(self):
+        v = self._view(state="running")
+        self.assertFalse(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_a_pool_does_not_inherit_one_stacks_disk_pause(self):
+        """fleet.status builds the pool payload by COPYING one representative
+        worker's whole result, so scalar fields like pause_reason belong to that
+        stack alone. Measured live on the two-stack test environment: stack 1
+        disk-paused, stack 2 running, and the pool payload carried
+        pause_reason='disk'. Rendering the panel's "admission paused, N GB free"
+        notice off that would tell an operator the whole fleet had stopped when
+        half of it was downloading normally. The per-stack rows are where this
+        belongs once there is more than one."""
+        v = self._view(pause_reason="disk", disk_free_gb=8.2,
+                       worker_count=2, workers_up=2)
+        self.assertFalse(v["disk_paused"])
+
+    def test_scoping_the_panel_to_one_stack_shows_its_disk_pause(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2,
+                       worker_count=2, workers_up=2, selected_worker="soularr")
+        self.assertTrue(v["disk_paused"])
+
+    def test_a_single_stack_deployment_still_shows_it(self):
+        # The common case, and the pre-fleet one: nothing to misattribute.
+        v = self._view(pause_reason="disk", disk_free_gb=8.2, worker_count=1)
+        self.assertTrue(v["disk_paused"])
+
+
+class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
+    """With a fleet, WHICH stack is disk-paused is the useful fact, and the rows
+    are the only place it can be said."""
+
+    class _DB:
+        def list_workers(self):
+            return [{"name": "soularr", "enabled": 1,
+                     "base_url": "http://soularr:8265", "last_seen": "t"},
+                    {"name": "soularr2", "enabled": 1,
+                     "base_url": "http://soularr2:8265", "last_seen": "t"}]
+
+        def claim_counts_by_worker(self):
+            return {"soularr": 1, "soularr2": 30}
+
+    def _rows(self):
+        result = {"workers": {
+            "soularr": {"reachable": True, "state": "paused",
+                        "pause_reason": "disk", "disk_free_gb": 17.3,
+                        "heartbeat_age": 3.0},
+            "soularr2": {"reachable": True, "state": "running",
+                         "heartbeat_age": 2.0},
+        }}
+        return {r["name"]: r for r in web._fleet_worker_rows(self._DB(), result)}
+
+    def test_the_disk_paused_stack_is_marked(self):
+        rows = self._rows()
+        self.assertTrue(rows["soularr"]["paused"])
+        self.assertTrue(rows["soularr"]["disk_paused"])
+        self.assertEqual(rows["soularr"]["disk_free_gb"], 17.3)
+
+    def test_the_healthy_stack_is_not(self):
+        rows = self._rows()
+        self.assertFalse(rows["soularr2"]["paused"])
+        self.assertFalse(rows["soularr2"]["disk_paused"])
+
+
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class QueueWorkerColumnTest(_RouteFixture):
     """"Which stack is pulling this album" — the question the Queue page

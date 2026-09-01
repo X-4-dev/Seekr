@@ -144,6 +144,55 @@ class TestClaimLimit:
         s.max_albums_per_run = 3
         assert cli._claim_limit() == 3
 
+
+class TestClaimLimitWhilePaused:
+    """A paused stack must not take NEW leases.
+
+    Same argument as test_it_asks_only_for_the_FREE_capacity, taken to its
+    conclusion: free capacity while admission is suspended is zero, because
+    nothing can be started. Claiming anyway leases albums to a stack that cannot
+    begin them and starves one that could -- and unlike a full window, a pause
+    does not clear itself as downloads complete. Held claims are renewed every
+    60s against a 600s TTL for as long as the daemon lives, so they never lapse:
+    without this guard a stack paused for days sits on a full window of the
+    queue that no other stack can touch.
+
+    It is enforced HERE because _claim_limit is the one place both claim paths
+    consult -- cli.collect_wanted_records and backlog._refresh_backlog_once, the
+    background refresher that made this matter.
+    """
+
+    def _window(self, s):
+        s.max_admitted_albums = 10
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+
+    def test_an_operator_pause_claims_nothing(self, s):
+        from soularr import cli, claims
+        claims.reset()
+        self._window(s)
+        s.pause_event.set()
+        assert cli._claim_limit() == 0
+
+    def test_a_disk_pause_claims_nothing(self, s):
+        from soularr import cli, claims
+        claims.reset()
+        self._window(s)
+        s.disk_pause_event.set()
+        assert cli._claim_limit() == 0
+
+    def test_claiming_resumes_when_the_pause_clears(self, s):
+        # The guard must not be a latch: an unpaused stack asks for its free
+        # capacity again, with no restart.
+        from soularr import cli, claims
+        claims.reset()
+        self._window(s)
+        s.disk_pause_event.set()
+        assert cli._claim_limit() == 0
+        s.disk_pause_event.clear()
+        assert cli._claim_limit() == 10
+
     def test_max_albums_per_run_does_not_raise_the_ceiling(self, s):
         from soularr import cli, claims
         claims.reset()

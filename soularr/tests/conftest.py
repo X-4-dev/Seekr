@@ -72,6 +72,10 @@ _DEFAULT_GLOBALS = {
     "not_started_grace_polls": 60,
     "queued_grace_polls": 60,
     "max_admit_retries": 2,
+    # Disk-headroom admission gate. 0 = off, so the existing suite never measures
+    # a disk and never sees a disk pause; the gate's own tests set them explicitly.
+    "disk_headroom_gb": 0,
+    "disk_resume_gb": 0,
     # Phase 4.1 transferring-target + admit ceiling. Both 0 (= fall back to the
     # Phase 1 max_active_albums mapping) so the existing suite is unaffected.
     "max_transferring_albums": 0,
@@ -239,6 +243,12 @@ def reset_state(monkeypatch, tmp_path):
     # state into later tests.
     soularr.pause_event.clear()
     soularr.wake_event.clear()
+    # The disk-headroom gate's pause is a persistent module-level Event too, and it
+    # caches its last free-space measurement — reset both, or one test's full disk
+    # silently suspends admission (and reports a stale disk_free_gb) in every test
+    # that runs after it.
+    soularr.disk_pause_event.clear()
+    soularr.diskguard.reset()
     monkeypatch.setattr(soularr, "_last_control_nonce", None)
     # tasks.py keeps the force-import state machine in module globals, so a test
     # that queues a pass would otherwise leave every later test "already queued"

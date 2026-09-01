@@ -1243,6 +1243,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     import_backlog_warned = False
     # Same, for the slskd availability gate below.
     slskd_down_warned = False
+    # Tracks the pause across polls so the resume EDGE can wake the refresher. A
+    # pause gives the pending backlog away (release_unstarted), so on resume this
+    # stack has nothing to admit until the refresher re-claims — up to
+    # wanted_refresh_interval (30 min by default) of an idle stack on a healthy
+    # disk. Starts False: a driver that starts paused has nothing to resume from.
+    was_paused = False
     # Visibility for the window gates (transferring target / admit ceiling).
     # Deliberately NOT a transition latch like the two above: those gates closing
     # means something is wrong, but a full window is this one's whole purpose —
@@ -1281,7 +1287,26 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                     grab_list, import_threads=import_threads,
                     pending_enqueues=pending_enqueues,
                 )
-            paused = soularr.pause_event.is_set()
+            # Disk-headroom gate: re-evaluated every poll like the slskd probe
+            # below, so a disk that fills mid-stream stops admission within one poll
+            # and one that frees up starts it again without a restart. ORed with the
+            # operator's pause rather than folded into it — see diskguard — so from
+            # here down a pause is a pause however it was imposed: admission is
+            # skipped, in-flight downloads keep being polled and imported, and the
+            # discrete cycle exits rather than wedging on a backlog it may not admit.
+            disk_paused = soularr.check_disk_gate()
+            paused = soularr.pause_event.is_set() or disk_paused
+            if was_paused and not paused:
+                # wake_event is the existing run-now primitive _interruptible_sleep
+                # already waits on (SIGUSR1 / the "run" control command), and the
+                # refresher clears it at the top of each iteration — so this simply
+                # collapses its idle sleep and it re-claims at once.
+                soularr.wake_event.set()
+                logger.info(
+                    "Admission resumed; waking the wanted-list refresher to "
+                    "re-claim work."
+                )
+            was_paused = paused
             # Phase 4.1: split the window into a transferring target + an admit
             # ceiling (a lone max_active_albums maps to ceiling == target,
             # reproducing Phase 1). Re-resolved every poll so a daemon config reload
@@ -1478,6 +1503,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 state="paused" if paused else "running", admitted=admitted_now,
                 transferring=transferring, pending=len(backlog),
                 importing=importing_now,
+                # Which pause, and how much room is left. `state` stays "paused" for
+                # either kind so every existing reader is unaffected; without the
+                # reason a disk pause is indistinguishable from an operator one and
+                # the panel offers a Resume that cannot help.
+                **soularr.disk_pause_fields(),
                 # Republished every poll, not just at daemon startup. A continuous
                 # stream never returns to run_daemon's loop, so without this the
                 # startup's slskd_healthy=True stands for the life of the process —
@@ -1496,6 +1526,15 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # (threaded_import -> _remove_album_downloads), so a continuous stream no
             # longer needs a mid-loop bulk sweep — and never risks wiping the succeeded
             # tracks of an album still downloading its remaining ones.
+            # --- GIVE BACK WHAT WE ARE NOT WORKING (windowed only) ---
+            # A paused stack holds leases it is not acting on, and it renews them
+            # itself for as long as it lives, so nothing else frees them. Hand back
+            # everything not already with slskd; what is in flight stays ours. Runs
+            # every poll rather than on the pause edge because the not-started grace
+            # below re-queues reclaimed albums into the backlog mid-pause. Costs one
+            # lock acquisition once the backlog is empty.
+            if paused:
+                soularr.release_unstarted(backlog, grab_list, state_by_id)
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:
                 soularr._apply_not_started_grace(
