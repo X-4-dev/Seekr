@@ -120,3 +120,46 @@ class TestResumeClaimsRemote:
             raise AssertionError("should not have been called")
         monkeypatch.setattr(s.seekr.requests, "post", _post)
         assert s.resume_claims_remote([]) == []
+
+
+class TestDropFromWantedOrdering:
+    """The lease is released AFTER the album leaves the wanted list, not before.
+
+    Releasing first opens a window in which the album is unclaimed and still
+    wanted, so another stack can claim it -- and then this stack's DELETE lands
+    and un-wants it underneath the new holder. The other stack has already spent
+    a claim slot, and will spend a search, on an album that was leaving the queue
+    the whole time.
+
+    MEASURED 2026-09-01: album 340686 was claimed by stack 2 at 05:16:33 and
+    un-wanted by stack 1 at 05:17:51, from exactly this window.
+
+    Holding the lease a few hundred milliseconds longer is the whole cost. The
+    release still happens whichever way the DELETE goes -- this worker is
+    finished with the album either way -- which is what stops a failed DELETE
+    pinning the lease until it expires.
+    """
+
+    def _run(self, s, monkeypatch, delete_ok):
+        order = []
+        monkeypatch.setattr(s.claims, "release",
+                            lambda ids: order.append(("release", list(ids))))
+        monkeypatch.setattr(s, "delete_from_wanted",
+                            lambda aid: order.append(("delete", aid)) or delete_ok)
+        monkeypatch.setattr(s, "record_failed_wanted_delete", lambda aid: None)
+        album = {"album_id": 7, "artist": "A", "title": "T"}
+        result = s.importer._drop_from_wanted(album, "imported")
+        return order, result
+
+    def test_the_delete_happens_before_the_release(self, s, monkeypatch):
+        order, result = self._run(s, monkeypatch, delete_ok=True)
+        assert [step for step, _ in order] == ["delete", "release"], order
+        assert result is True
+
+    def test_the_release_still_happens_when_the_delete_fails(self, s, monkeypatch):
+        """A failed DELETE must not pin the lease until it expires: this worker
+        is done with the album either way, and the album stays wanted for
+        whoever picks it up next."""
+        order, result = self._run(s, monkeypatch, delete_ok=False)
+        assert [step for step, _ in order] == ["delete", "release"], order
+        assert result is False

@@ -671,11 +671,23 @@ def _drop_from_wanted(album_data, disposition):
     already in, with nothing in the log connecting the two. Returns True when
     Seekr no longer wants the album.
     """
-    # Release the claim whichever way the DELETE goes: this worker is finished
-    # with the album either way, and holding the lease on an album that is still
-    # wanted would stop any other stack picking it up until the lease expired.
+    # DELETE FIRST, then release. The order is the whole point.
+    #
+    # Releasing first left the album unclaimed and still wanted for as long as
+    # the DELETE took, so another stack could claim it in that window -- and
+    # then this stack's DELETE landed and un-wanted it underneath the new
+    # holder, which had already spent a claim slot and was about to spend a
+    # search on an album that was leaving the queue the whole time. MEASURED
+    # 2026-09-01: album 340686, claimed by stack 2 at 05:16:33 and un-wanted by
+    # stack 1 at 05:17:51.
+    #
+    # The release still happens whichever way the DELETE goes: this worker is
+    # finished with the album either way, and holding a lease on an album that
+    # is STILL wanted (a failed DELETE) would stop any other stack picking it up
+    # until the lease expired -- which is the opposite failure and a longer one.
+    dropped = soularr.delete_from_wanted(album_data["album_id"])
     claims.release([album_data["album_id"]])
-    if soularr.delete_from_wanted(album_data["album_id"]):
+    if dropped:
         return True
     soularr.record_failed_wanted_delete(album_data["album_id"])
     logger.warning(

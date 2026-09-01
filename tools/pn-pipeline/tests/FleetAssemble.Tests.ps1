@@ -126,6 +126,37 @@ Describe 'Assemble gathers from every source' {
         $tracks | Should -BeLessOrEqual 1000
     }
 
+    It 'tells a FAULTED source apart from an unreachable one' {
+        # Every exception used to read as "unreachable", so a defect in the
+        # pipeline presented as a dead stack -- for ever, since the operator's
+        # response to a dead stack is to go and look at the host. The fleet is
+        # still not stopped by it (one bad source must not halt the others), but
+        # it is reported separately and at ERROR.
+        $bug = New-PnFakeSource -Name 'stack2'
+        $bug | Add-Member ScriptMethod ListUnitNames {
+            throw (New-Object System.NullReferenceException 'boom')
+        } -Force
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+            stack2 = $bug
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @($sel.FaultedSources) | Should -Contain 'stack2'
+        @($sel.SkippedSources) | Should -Not -Contain 'stack2'
+        # and the live source still produced a batch
+        @(@($sel.Units).Albums).Count | Should -Be 1
+    }
+
+    It 'still calls a genuinely unreachable source SKIPPED, not faulted' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'A' = @((New-PnAlbumRow -RelPath 'A/One')) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Unreachable)
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
+        @($sel.SkippedSources) | Should -Contain 'stack2'
+        @($sel.FaultedSources) | Should -Not -Contain 'stack2'
+    }
+
     It 'counts what earlier sources contributed against the LATER source budget' {
         # The sharper version of the test above, which only ever exercised the case where
         # source 1 fills the batch on its own and source 2 is never asked.

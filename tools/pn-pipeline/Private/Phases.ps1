@@ -91,6 +91,31 @@ function Invoke-PnAssemblePhase {
             (($why -join '; ')) + " - their albums are NOT in this batch")
     }
 
+    # A FAULTED source is a different message and a different level, because it
+    # sends the operator somewhere else. "unreachable" means go and look at the
+    # host; this means go and look at the log and the code. Reported as an ERROR
+    # and as an alert, since it will otherwise repeat silently on every tick and
+    # look exactly like a stack that is merely down.
+    $faulted = @()
+    if ($picked.PSObject.Properties['FaultedSources']) { $faulted = @($picked.FaultedSources) }
+    if ($faulted.Count -gt 0) {
+        $detail = @($faulted | ForEach-Object {
+            $r = ''
+            if ($picked.PSObject.Properties['SkippedReasons'] -and $picked.SkippedReasons) {
+                $r = [string]$picked.SkippedReasons[$_]
+            }
+            if ([string]::IsNullOrWhiteSpace($r)) { "$_" } else { "$_ ($r)" }
+        })
+        Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Message (
+            "$($faulted.Count) source(s) FAULTED rather than being unreachable: " +
+            (($detail -join '; ')) + " - this looks like a defect in the pipeline, " +
+            "not a host that is down. Their albums are NOT in this batch.")
+        Add-PnPendingAlert -Config $Config -Message (
+            "Assemble faulted on $($faulted.Count) source(s): " + (($detail -join '; ')) +
+            ". This is a pipeline defect rather than an unreachable host - check the log, " +
+            "not the server.")
+    }
+
     # Which route ran is worth saying: 'inventory' is one command for the whole source,
     # 'walk' is a round trip per directory, and a source that quietly stops answering the
     # first would otherwise go back to costing minutes a batch with nothing to show for it.
@@ -145,9 +170,14 @@ function Invoke-PnAssemblePhase {
         # that would not answer failed Assemble outright.
         $answered = 1
         if ($picked.PSObject.Properties['SourcesAnswered']) { $answered = [int]$picked.SourcesAnswered }
-        if ($answered -eq 0 -and @($picked.SkippedSources).Count -gt 0) {
+        # Faulted sources count here too: if NOTHING answered, an empty batch is a
+        # failure whether the sources were down or the pipeline broke on them.
+        # Leaving faults out would let a defect that hits every source read as an
+        # idle pipeline, which is the same silence this branch exists to remove.
+        $unanswered = @($picked.SkippedSources) + $faulted
+        if ($answered -eq 0 -and $unanswered.Count -gt 0) {
             return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message (
-                "no source could be listed: " + ((@($picked.SkippedSources) -join ', '))))
+                "no source could be listed: " + ((@($unanswered) -join ', '))))
         }
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
     }

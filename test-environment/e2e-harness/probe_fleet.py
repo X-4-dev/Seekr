@@ -232,24 +232,26 @@ def cmd_disjoint() -> int:
             ["docker", "compose", "logs", name, "--since", "30m"],
             cwd=str(TESTENV), capture_output=True, **_TEXT)
         lines = out.stdout.splitlines()
-        # Albums THIS stack downloaded and imported in the window. An import is
-        # a legitimate reason to un-want an album you no longer hold: a stack
-        # that restarts finishes the albums already in its .staging tree, and it
-        # released those leases when it stopped. Counting that as trespass makes
-        # the probe cry wolf on every restart, which is worse than not checking.
+        # NO EXCEPTIONS ANY MORE. This used to excuse albums the stack had a
+        # `.staging/<id>/` import line for, because two real behaviours made
+        # honest un-wants look like trespass:
         #
-        # (The re-download it exposes -- another stack claiming an album this one
-        # is about to import -- is real, but it is a separate question about the
-        # import seam, not a stack working albums it never claimed.)
-        imported = {int(m.group(1)) for line in lines
-                    for m in [re.search(r"[.]staging[/\\]([0-9]+)[/\\]", line)] if m}
+        #   - a restart resumed an import whose lease had already been released,
+        #     and the import seam did not notice; and
+        #   - _drop_from_wanted released the lease BEFORE the DELETE, so another
+        #     stack could claim the album in that window and have it un-wanted
+        #     underneath it.
+        #
+        # Both are fixed -- the seam re-claims (4b543a4) and the drop is now
+        # delete-then-release -- so the exception is no longer a kindness, it is
+        # a hole: it would hide a regression of exactly the thing it was working
+        # around. If a future run makes you want it back, the honest move is
+        # almost certainly to fix the seam it would be excusing.
         for line in lines:
             m = re.search(r"Removed album (\d+) from Seekr wanted list", line)
             if not m:
                 continue
             aid = int(m.group(1))
-            if aid in imported:
-                continue
             holder = leases.get(aid)
             if holder is not None and holder != name:
                 trespass.append((name, aid, holder))

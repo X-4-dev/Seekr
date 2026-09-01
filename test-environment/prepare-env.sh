@@ -67,6 +67,14 @@ for d in slskd_downloads completed to_review duplicates; do
     mkdir -p "/media/$d"
     chown 1000:1000 "/media/$d" 2>/dev/null || true
     chmod 0775 "/media/$d" 2>/dev/null || true
+    # Write-probe leftovers from THIS script, including the older .wtest name.
+    # A run killed between the touch and the rm leaves one behind for ever, and
+    # a zero-byte dotfile in a media tree is the kind of thing someone later
+    # spends ten minutes deciding is not a real file. Harmless where they land
+    # (PN never removes a completed ROOT, so a stray dotfile there blocks
+    # nothing) -- removed because unexplained files cost attention, not because
+    # they break anything.
+    rm -f "/media/$d/.writetest" "/media/$d/.wtest" 2>/dev/null || true
 done
 # Prove it: a container running as 1000 must be able to create a file in each.
 '

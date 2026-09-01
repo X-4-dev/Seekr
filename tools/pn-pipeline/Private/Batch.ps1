@@ -39,6 +39,70 @@ function Select-PnBatchUnit {
     return @($chosen)
 }
 
+function Test-PnFaultException {
+    <#
+        Does this exception look like a DEFECT in the pipeline rather than a
+        source that will not answer?
+
+        The distinction matters because the two need opposite responses. "stack2
+        is unreachable" sends an operator to stack2; "stack2 faulted" sends them
+        to the log and the code. Reporting a defect as an unreachable host is a
+        diagnosis that never resolves, because there is nothing wrong with the
+        host.
+
+        Classified BY HAND with -is, never with a typed `catch [T]` clause: a
+        typed catch has been MEASURED in this codebase matching sibling
+        exception types while -is answered correctly.
+
+        The list is deliberately short and errs towards "unreachable". These
+        types essentially cannot be produced by a remote host being down --
+        they are what a null, a missing property or a bad argument looks like --
+        whereas the reverse mistake (calling a dead host a defect) would send
+        someone hunting a bug that is not there. A plain `throw 'message'`, which
+        is how this module reports a bad source root, is a RuntimeException and
+        is deliberately NOT in the list.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()][object]$Exception)
+
+    if ($null -eq $Exception) { return $false }
+
+    # Classify the INNERMOST exception -- the original cause. MEASURED in
+    # Windows PowerShell 5.1, an exception thrown from a ScriptMethod arrives
+    # wrapped twice:
+    #
+    #   throw (New-Object NullReferenceException) ->
+    #       MethodInvocationException -> RuntimeException -> NullReferenceException
+    #   throw 'connection refused'                ->
+    #       MethodInvocationException -> RuntimeException -> RuntimeException
+    #
+    # So the two are told apart ONLY at the bottom of the chain, and an unwrap
+    # that stops at the first non-MethodInvocationException link sees
+    # RuntimeException for both and calls everything unreachable -- which is
+    # what the first version of this did.
+    #
+    # Innermost rather than "any link in the chain": a transport exception may
+    # legitimately carry an ArgumentException somewhere inside it, and treating
+    # that as a defect is the reverse mistake -- an operator sent hunting a bug
+    # while the host is simply down.
+    $ex = $Exception
+    $hops = 0
+    while ($ex.InnerException -and $hops -lt 16) {
+        $ex = $ex.InnerException
+        $hops++
+    }
+
+    return (
+        ($ex -is [System.NullReferenceException]) -or
+        ($ex -is [System.ArgumentException]) -or
+        ($ex -is [System.IndexOutOfRangeException]) -or
+        ($ex -is [System.InvalidCastException]) -or
+        ($ex -is [System.MissingMemberException]) -or
+        ($ex -is [System.Management.Automation.PropertyNotFoundException]) -or
+        ($ex -is [System.Management.Automation.ParameterBindingException])
+    )
+}
+
 function Get-PnBatchSelection {
     <#
         One batch, gathered across EVERY source.
@@ -70,6 +134,9 @@ function Get-PnBatchSelection {
     $units       = New-Object System.Collections.ArrayList
     $unstageable = New-Object System.Collections.ArrayList
     $skipped     = New-Object System.Collections.ArrayList
+    # A source that FAULTED, as opposed to one that would not answer. Kept apart
+    # so Assemble can say which machine the operator should be looking at.
+    $faulted     = New-Object System.Collections.ArrayList
     $routes      = New-Object System.Collections.ArrayList
     # Name -> why. A skip with no reason sends an operator to check a stack with nothing
     # to go on: 'connection refused', 'no such directory' and 'permission denied' are
@@ -96,7 +163,20 @@ function Get-PnBatchSelection {
                                             -TracksSoFar $tracks -BytesSoFar $bytes
         }
         catch {
-            [void]$skipped.Add([string]$name)
+            # A DEFECT IS NOT A DEAD HOST, and reporting one as the other sends
+            # the operator to the wrong machine -- for ever, because the response
+            # to "stack2 unreachable" is to go and look at stack2. Everything
+            # used to land in Skipped.
+            #
+            # Either way the fleet carries on: one bad source must never stop
+            # the others gathering (design 10.3). What changes is which list it
+            # lands in and how loudly Assemble says it.
+            if (Test-PnFaultException -Exception $_.Exception) {
+                [void]$faulted.Add([string]$name)
+            }
+            else {
+                [void]$skipped.Add([string]$name)
+            }
             $reasons[[string]$name] = [string]$_.Exception.Message
             continue
         }
@@ -118,6 +198,7 @@ function Get-PnBatchSelection {
         Unstageable    = @($unstageable)
         Units          = @($units)
         SkippedSources = @($skipped)
+        FaultedSources = @($faulted)
         SkippedReasons = $reasons
         # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
         # down" from "the fleet has nothing to do": both produce an empty unit list, and
