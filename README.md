@@ -150,6 +150,7 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_DEDUPE_ACROSS_SAME_NAMED` | No | When on (default), that same dedupe pass may also collapse a release held under a **same-named artist row**. MusicBrainz carries duplicate entities for one artist and the discovery importers add them by MBID, so the same release can end up under two rows — one marked owned by the scan, the other left unowned and re-wanted forever. A row must share a *multi-track* release before it is paired, so two genuinely different same-named artists (who can each have a single of the same name) are not merged. Set to `0` to keep the per-artist behaviour only. Applies live. |
 | `SEEKR_PROVE_IDENTITY` | No | The **identity gate**, on by default. Attach a cross-reference id to a new artist only when the evidence it arrived with *proves* that id; an unproven id is attached provisionally with its catalogue quarantined, and an id nothing supports is not attached at all. Off, an id is taken from a name search and attached unless an existing row provably contradicts it — which is how one artist's discography ends up under a same-named artist's row. **This is the only setting that can cause an artist not to be added at all.** Prefer editing it in the UI (a DB override beats this file and applies live). Applies live. See [Artist identity](#artist-identity-proving-a-cross-reference-id). |
 | `SEEKR_B2_REPORT_NAME_ORIGIN` | No | Report-only diagnostic, off by default. **It never writes.** On a re-POST of an artist seekr already holds, also re-prove the cross-reference ids that came from the old path's name search and log whether the evidence agrees with the id held or names a different one. Costs a full identity proof per source for most of the library, so turn it on for a deliberate scan or `import-collection` pass and off again. Needs `SEEKR_PROVE_IDENTITY` on and a reference set, which only the CLI builds. Applies live. |
+| `MUSICBRAINZ_API_BASE` | No | Base URL for MusicBrainz. Empty (the default) uses `musicbrainz.org`. Point it at a private mirror's **forwarder** — e.g. `http://100.64.10.3:5001/ws/2` — to serve artist discographies and entity lookups from a local database instead of the rate-limited public API. **The forwarder, never the mirror itself**: artist *searches* still need the public API, and only the forwarder routes those. Applies after restart. |
 | `SEEKR_NTFY_URL` | No | Full [ntfy](https://ntfy.sh) topic URL for alerts, e.g. `https://ntfy.sh/my-seekr-alerts`. Blank (the default) disables alerting entirely — the panel still shows a stalled download stack, but nothing is sent. Applies live. |
 | `SEEKR_NTFY_TOKEN` | No | Bearer token for a **private** ntfy topic. Blank posts to an unprotected one, which is ntfy's own default and fine for an unguessable topic name — but a public topic is readable *and writable* by anyone who learns it. Env-only (secret). |
 | `SEEKR_ALERT_ON_WORKER_DOWN` | No | Alert when a registered, enabled [download stack](#more-than-one-download-stack) has not claimed, renewed or released an album for 30 minutes, and again when it returns. Default `0` (**off**), so setting a notification URL for anything else does not silently start paging you about download stacks. Needs `SEEKR_NTFY_URL` too. Applies live. |
@@ -620,6 +621,30 @@ Three further fields govern how the row is created:
 Importers use this to recover from races without losing track of which artist they intended to add.
 
 > **Path parameter naming:** the `{artist_id}` in routes above is the **local DB primary key** assigned at insert time, returned in the `id` field on `/artists` and in the `artist_id` field on the `POST /artists` response. It is **not** the Discogs ID. The one exception is `/artists/search/releases/{discogs_id}` which is a raw passthrough to the Discogs API — that route takes a Discogs ID because Discogs's API does.
+
+### Local (placeholder) artists
+
+One route, for one job: hold a **blocked** name as a local placeholder that still carries the albums found in its folder. The filesystem scan calls it for a bucket folder — "Various Artists", "Soundtrack", "Unknown Artist" — that it used to skip outright, so those albums become browsable, downloadable and auditionable instead of invisible. See [Blocked artists](#blocked-artists).
+
+The whole folder goes in one call — the row, the albums, their paths, their file manifests and their genres. That is deliberate: the alternative is a general "create an album from nothing" primitive, which nothing in seekr should have. A placeholder album is written through the same bulk writers the scan uses, so it is indistinguishable from any other owned album to the download and audition paths.
+
+```bash
+curl -X POST http://localhost:8000/artists/local \
+  -H "Content-Type: application/json" \
+  -d '{
+        "name": "Various Artists",
+        "albums": [{
+          "title": "Ministry Of Sound: The Annual 1999",
+          "year": 1998,
+          "path": "/music/Various Artists/Ministry Of Sound",
+          "release_type": "Album",
+          "files": [{"relpath": "01 - Intro.flac", "size": 24117248, "mtime": 1699999999}]
+        }]
+      }'
+# => {"status": "ok", "artist_id": 4210, "created": true, "albums": 1}
+```
+
+**Refused with `409` unless the name really is on the block list**, and that gate is the point rather than a formality: the CLI falls back to a built-in list when it cannot reach the server, so an offline scan run against a list you have since edited could otherwise create placeholder rows for artists seekr is perfectly able to sync properly. A blank `name` is a `400`.
 
 ### Source-direct artist lookup
 
