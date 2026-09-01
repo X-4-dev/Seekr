@@ -82,3 +82,15 @@ soularr2/*
 # PN's gather destination: where the fleet's output converges. Audio, so ignored.
 media/music_download/*
 !media/music_download/.gitkeep
+
+# beets_staging is where beets files an album before Soularr renames it into
+# processed_dir (config.ini beets_staging_dir). It holds real audio mid-import
+# and is created at runtime, so there is no .gitkeep to preserve -- ignore the
+# whole directory. It escaped the rules above for BOTH stacks until 2026-09-01
+# simply because it happened to be empty whenever anyone looked.
+media/beets_staging/
+media2/beets_staging/
+
+# Somewhere to park a stale download rather than delete it while working out
+# whether it is a real one (see the mtime trap in the fleet notes). Audio.
+media/_orphans/
