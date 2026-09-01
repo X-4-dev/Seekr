@@ -35,6 +35,15 @@ def make(d: Database) -> list[int]:
     for source, sid in SOURCE_IDS:
         artist_id, _created = d.add_artist(
             source=source, source_artist_id=sid, name=NAME, monitor_mode="all")
+        # HEAD OF THE QUEUE. _WANTED_ORDER_BY sorts
+        # `(ar.priority IS NULL) ASC, ar.priority ASC` first, so a non-NULL
+        # priority outranks every FIFO row. Without it the fixture is the
+        # NEWEST artist and therefore LAST, so a claim would only reach it
+        # while the wanted list happened to be shorter than the endpoint's
+        # limit cap of 500 -- the probe would pass today and start failing
+        # on a bigger queue, for a reason unrelated to the guard.
+        with d._tx() as conn:
+            conn.execute("UPDATE artists SET priority = 0 WHERE id = ?", (artist_id,))
         d.upsert_albums(artist_id, [{
             "title": TITLE, "year": 2000, "thumb": None,
             "release_type": "Album", "source": source, "source_priority": 0,

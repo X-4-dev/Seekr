@@ -29,6 +29,12 @@ STACKS = {"soularr": "http://soularr:8265", "soularr2": "http://soularr2:8265"}
 
 FIXTURE_NAME = "ZZZ Probe Collision Artist"
 
+# main.ClaimRequest bounds limit with Field(ge=1, le=500); anything larger is a
+# 422, not a bigger claim. The fixture artists are given priority 0 so they sort
+# to the HEAD of the wanted order and one claim of this size always reaches them,
+# however long the queue is.
+CLAIM_LIMIT_MAX = 500
+
 
 def api(path: str, method: str = "GET", body: dict | None = None):
     """One JSON call. Returns whatever the endpoint returns.
@@ -228,7 +234,7 @@ def cmd_guard() -> int:
     try:
         # The fixture must be CLAIMABLE, or the guard is never consulted and
         # every assertion below passes for the wrong reason.
-        seed = api("/wanted/claim", "POST", {"worker": "probeSeed", "limit": 5000})
+        seed = api("/wanted/claim", "POST", {"worker": "probeSeed", "limit": CLAIM_LIMIT_MAX})
         offered_ids = {a["id"] for a in seed.get("albums", [])}
         api("/wanted/claim/release", "POST",
             {"worker": "probeSeed", "album_ids": sorted(offered_ids)})
@@ -240,7 +246,7 @@ def cmd_guard() -> int:
         print("ok    the fixture albums are claimable")
 
         # Worker A takes one, through the real endpoint.
-        got_a = api("/wanted/claim", "POST", {"worker": "probeA", "limit": 5000})
+        got_a = api("/wanted/claim", "POST", {"worker": "probeA", "limit": CLAIM_LIMIT_MAX})
         all_a = {a["id"] for a in got_a.get("albums", [])}
         held_a = all_a & set(album_ids)
         if not held_a:
@@ -253,7 +259,7 @@ def cmd_guard() -> int:
             print(f"ok    probeA holds {keep}; its twin is {twin}")
 
             # Worker B must never be offered the twin.
-            got_b = api("/wanted/claim", "POST", {"worker": "probeB", "limit": 5000})
+            got_b = api("/wanted/claim", "POST", {"worker": "probeB", "limit": CLAIM_LIMIT_MAX})
             offered_b = {a["id"] for a in got_b.get("albums", [])}
             if twin in offered_b:
                 fails.append(f"probeB was offered album {twin}, whose Artist/Album "
@@ -267,7 +273,7 @@ def cmd_guard() -> int:
             # ...but the SAME worker may hold both, and must keep being able to:
             # its own atomic beets publish already handles that case, and
             # refusing it would make a single stack worse than it is today.
-            got_a2 = api("/wanted/claim", "POST", {"worker": "probeA", "limit": 5000})
+            got_a2 = api("/wanted/claim", "POST", {"worker": "probeA", "limit": CLAIM_LIMIT_MAX})
             offered_a2 = {a["id"] for a in got_a2.get("albums", [])}
             if twin not in offered_a2:
                 fails.append(f"probeA was NOT offered album {twin}; one worker "
@@ -365,7 +371,7 @@ def cmd_expiry() -> int:
         # starvation _claim_limit exists to prevent, caused by the probe.
         try:
             got = api("/wanted/claim", "POST",
-                      {"worker": "probeExpiry", "limit": 5000})
+                      {"worker": "probeExpiry", "limit": CLAIM_LIMIT_MAX})
             offered = {a["id"] for a in got.get("albums", [])}
             if victim in offered:
                 print("ok    another worker can claim it now")
