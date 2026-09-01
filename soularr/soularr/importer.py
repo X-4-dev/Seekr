@@ -564,13 +564,23 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     # The downloaded files are LEFT WHERE THEY ARE, unstaged. They cost disk
     # until the orphan sweep takes them; deleting bytes on the strength of a lost
     # connection is the more dangerous mistake.
+    # `may_import`, not `not is_abandoned`. The two differ exactly where it
+    # matters: _abandoned is set only by a RENEW reporting an album lost, and a
+    # RESTART is not that case -- claims.reset() clears _held and _abandoned
+    # alike, so a resumed album is not abandoned, it is simply not held. Asking
+    # is_abandoned let a restarting stack import albums whose leases it had
+    # released on the way down, while another stack was already downloading
+    # them. may_import asks for the lease back and skips the album if Seekr
+    # will not give it.
     album_id = album_data.get("album_id")
-    if soularr.is_abandoned(album_id):
+    if not soularr.claims.may_import(album_id):
         logger.warning(
-            f"NOT importing abandoned album {album_data.get('artist')} - "
-            f"{album_data.get('title')} (ID: {album_id}): its claim could not be "
-            f"renewed, so Seekr may have reassigned it. The album stays wanted "
-            f"and its downloaded files are left in place, unimported."
+            f"NOT importing {album_data.get('artist')} - "
+            f"{album_data.get('title')} (ID: {album_id}): this worker does not "
+            f"hold its claim and Seekr would not grant it back, so another "
+            f"stack has it or it has already left the wanted list. The album "
+            f"stays wanted and its downloaded files are left in place, "
+            f"unimported."
         )
         return
     release_type = album_data.get("release_type", "Album")

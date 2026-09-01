@@ -286,6 +286,38 @@ _WANTED_ORDER_BY = """
                  al.added_at ASC, al.year ASC, al.title ASC
 """
 
+def _claim_select_sql(id_count: int = 0) -> str:
+    """The claim SELECT, optionally narrowed to specific album ids.
+
+    ONE string with one optional predicate, rather than two SQL statements: the
+    resume path (claim_specific_albums) must apply exactly the same eligibility
+    rules as the ordinary path -- still wanted, still monitored, not owned, not
+    blocked, not held by another worker, and not the twin of an album another
+    worker holds. A second hand-written statement would drift from this one
+    silently, and the drift would show up as a stack importing an album it was
+    no longer entitled to, which is the failure the resume path exists to stop.
+
+    `id_count` > 0 adds `AND al.id IN (?, ?, ...)` and DROPS the LIMIT: a resume
+    is bounded by the ids asked for, and it is finishing work already paid for
+    rather than starting new work, so the admission window does not apply.
+
+    Parameters, in order:
+        id_count == 0:  now_epoch, worker, now_epoch, limit
+        id_count  > 0:  now_epoch, worker, worker, now_epoch, *album_ids
+
+    (The resume form takes `worker` twice: once to let this worker past its OWN
+    live claim, once for the collision guard's `c2.worker <> ?`.)
+    """
+    body = _CLAIM_SELECT_BODY
+    if id_count <= 0:
+        return (body.replace("/*OWN_CLAIM_FILTER*/", "")
+                + f"\n{_WANTED_ORDER_BY}                LIMIT ?\n")
+    placeholders = ", ".join("?" for _ in range(id_count))
+    return (body.replace("/*OWN_CLAIM_FILTER*/", "AND c.worker <> ?")
+            + f"\n                  AND al.id IN ({placeholders})"
+            + f"\n{_WANTED_ORDER_BY}")
+
+
 # The claim SELECT, as ONE named string, so tests can assert its query plan
 # against the real statement instead of a copy that silently rots.
 #
@@ -295,7 +327,7 @@ _WANTED_ORDER_BY = """
 # tests/test_album_claims.py::QueryPlanTest pins it.
 #
 # Parameters, in order: now_epoch, worker, now_epoch, limit.
-CLAIM_SELECT_SQL = f"""
+_CLAIM_SELECT_BODY = f"""
                 SELECT al.id, al.title, al.year, al.release_type,
                        al.mb_release_group_id,
                        ar.id AS artist_id, ar.name AS artist_name,
@@ -308,9 +340,19 @@ CLAIM_SELECT_SQL = f"""
                   AND al.monitored = 1 AND al.owned = 0
                   AND NOT {_blocked_predicate('ar')}
                   -- Already leased to someone (possibly this worker).
+                  --
+                  -- The RESUME form narrows this to someone ELSE, by replacing
+                  -- the marker below. The two questions genuinely differ: the
+                  -- ordinary claim asks "give me albums I do not have", so
+                  -- re-offering one this worker already holds would waste a
+                  -- slot of its admission window; the resume asks "may I still
+                  -- have these particular albums", and must answer yes to one
+                  -- it is already holding, or a retry of the resume refuses the
+                  -- album the first attempt just granted.
                   AND NOT EXISTS (
                       SELECT 1 FROM album_claims c
                       WHERE c.album_id = al.id AND c.expires_at > ?
+                      /*OWN_CLAIM_FILTER*/
                   )
                   -- Spec 5.2.1. Two rows naming the same `Artist/Album` handed
                   -- to two workers is a guaranteed collision at the gather
@@ -334,10 +376,10 @@ CLAIM_SELECT_SQL = f"""
                         AND c2.expires_at > ?
                         AND ar2.normalized_name = ar.normalized_name
                         AND a2.normalized_title = al.normalized_title
-                  )
-{_WANTED_ORDER_BY}
-                LIMIT ?
-"""
+                  )"""
+
+# The whole-queue form, unchanged, and still the string QueryPlanTest pins.
+CLAIM_SELECT_SQL = _claim_select_sql()
 
 
 class Database:
@@ -3587,6 +3629,65 @@ class Database:
             # missing key here silently deletes albums from the queue.
             # tests/test_album_claims.py::ClaimPayloadContractTest pins the two
             # shapes together.
+            return self._hydrate_albums_with_tracks(conn, rows)
+
+    def claim_specific_albums(
+        self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
+    ) -> list[dict]:
+        """Lease these PARTICULAR albums to `worker`, and say which it got.
+
+        For a stack RESUMING work it already did. A stack that restarts finishes
+        the albums sitting in its own staging tree, but a clean stop released
+        those leases, so by the time it imports another stack may hold them --
+        and the import is the irreversible act. It has to ask for the lease back
+        rather than assume it, and skip the album if it cannot have it.
+
+        MEASURED 2026-09-01 in the two-stack test environment: stack 1 imported
+        album 340686 eight seconds after stack 2 claimed it, so stack 2 went on
+        to re-download an album stack 1 had just filed.
+
+        The eligibility rules are the ordinary claim's, not a relaxed set --
+        same SQL body, so they cannot drift. An album that is no longer wanted
+        is REFUSED, and that refusal is the point: it means some other stack
+        already delivered it, and importing this copy would file a duplicate.
+
+        Returns the granted albums, hydrated, in wanted order. Ids it could not
+        grant are simply absent; the caller compares.
+        """
+        album_ids = [int(a) for a in album_ids]
+        if not album_ids:
+            return []
+        now = _now()
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
+        with self._tx() as conn:
+            rows = conn.execute(
+                _claim_select_sql(len(album_ids)),
+                (now_epoch, worker, worker, now_epoch, *album_ids),
+            ).fetchall()
+            if not rows:
+                return []
+            # The same upsert the ordinary claim uses, including the
+            # compare-against-NOW take-over guard. A worker re-claiming an album
+            # it already holds hits the ON CONFLICT branch with its own name,
+            # which is what makes a resume idempotent.
+            conn.executemany(
+                """
+                INSERT INTO album_claims
+                    (album_id, worker, claimed_at, renewed_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    worker = excluded.worker,
+                    claimed_at = excluded.claimed_at,
+                    renewed_at = excluded.renewed_at,
+                    expires_at = excluded.expires_at
+                WHERE album_claims.expires_at <= ?
+                   OR album_claims.worker = excluded.worker
+                """,
+                [(r["id"], worker, now, now, expires, now_epoch) for r in rows],
+            )
+            # Hydrated, for the same reason the ordinary claim is: this payload
+            # reaches Soularr's matcher, which indexes album["media"].
             return self._hydrate_albums_with_tracks(conn, rows)
 
     def renew_claims(

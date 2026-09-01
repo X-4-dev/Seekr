@@ -122,6 +122,70 @@ def heartbeat_once():
     return lost
 
 
+def may_import(album_id):
+    """May this worker publish `album_id` into the collection right now?
+
+    The import is the irreversible act, and this is the question that binds it.
+    It replaces `not is_abandoned(id)`, which asked the wrong thing: _abandoned
+    is set only when a RENEW reports an album lost, and a RESTART is not that
+    case -- reset() clears _held and _abandoned alike, so a resumed album is not
+    abandoned, it is simply not held.
+
+    MEASURED 2026-09-01: stack 1 imported album 340686 eight seconds after
+    stack 2 claimed it, and stack 2 then re-downloaded an album stack 1 had
+    just filed.
+
+    Three answers, in order:
+      - held        -> yes, and no network call: this is the common path.
+      - abandoned   -> no. A renew already told us Seekr reassigned it; asking
+                       for it back would take it from the stack that has it.
+      - neither     -> ASK. This is the restart case. Seekr grants it only if
+                       it is still wanted and nobody else holds it.
+
+    FAIL CLOSED on an outage. A worker that cannot reach Seekr goes idle rather
+    than rogue; importing on the strength of an unanswered question is the
+    failure-converted-into-a-plausible-value shape. The downloaded files stay
+    where they are and the next run asks again.
+
+    A missing album_id is allowed through: not every import path carries one
+    (older records, manual force-imports), and refusing those would break
+    importing outright for a case that is not the fleet's.
+    """
+    if album_id is None:
+        return True
+    with _lock:
+        if album_id in _held:
+            return True
+        if album_id in _abandoned:
+            abandoned = True
+        else:
+            abandoned = False
+    if abandoned:
+        return False
+
+    try:
+        granted = soularr.resume_claims_remote([album_id])
+    except Exception as ex:                          # noqa: BLE001
+        logger.warning(
+            f"Could not ask Seekr to re-claim album {album_id} before importing "
+            f"it ({ex}). NOT importing: another stack may hold it now. The "
+            f"downloaded files are left in place and the next run will ask again.")
+        return False
+
+    ids = {a.get("id") for a in granted if isinstance(a, dict)}
+    if album_id not in ids:
+        logger.warning(
+            f"Seekr did not grant album {album_id} back to this worker, so it "
+            f"is no longer ours to import -- another stack holds it, or it has "
+            f"already left the wanted list. Leaving the downloaded files in "
+            f"place, unimported.")
+        return False
+
+    # Held again, so the heartbeat renews it for the rest of the import.
+    track([album_id])
+    return True
+
+
 def release(album_ids):
     """Release specific claims and stop holding them locally.
 

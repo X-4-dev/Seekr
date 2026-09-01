@@ -2118,6 +2118,39 @@ def claim_wanted(req: ClaimRequest):
             "ttl_seconds": CLAIM_TTL_SECONDS}
 
 
+class ResumeClaimRequest(BaseModel):
+    """A worker asking for particular albums back, having already downloaded them.
+
+    Bounded like every other list this API takes: a resume is a staging tree's
+    worth of albums, not a queue's.
+    """
+    worker: str = Field(min_length=1, max_length=128)
+    album_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@app.post("/wanted/claim/resume")
+def resume_wanted_claims(req: ResumeClaimRequest):
+    """Re-lease albums this worker already downloaded, and say which it got.
+
+    A stack that restarts finishes the albums in its own staging tree, but a
+    clean stop released those leases -- so by the time it imports, another stack
+    may hold them. The import is the irreversible act (design 5.4), so it asks
+    for the lease back rather than assuming it, and skips any album it cannot
+    have. An album that is no longer wanted is refused too, and that refusal is
+    the point: it means another stack already delivered it.
+
+    Returns the GRANTED albums, in the same hydrated shape /wanted/claim
+    returns -- this payload reaches the same matcher, which indexes
+    album["media"]. Ids not granted are simply absent.
+    """
+    db.touch_worker(req.worker)
+    albums = db.claim_specific_albums(
+        req.worker, _resolved_claim_ids(req.album_ids),
+        ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"albums": [_clean_album(a) for a in albums],
+            "ttl_seconds": CLAIM_TTL_SECONDS}
+
+
 @app.post("/wanted/claim/renew")
 def renew_wanted_claims(req: ClaimIdsRequest):
     db.touch_worker(req.worker)

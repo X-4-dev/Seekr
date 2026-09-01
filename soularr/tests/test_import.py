@@ -5,6 +5,23 @@ from unittest.mock import MagicMock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _this_worker_holds_the_album(s, monkeypatch):
+    """Production state: an album reaching process_completed_album was claimed
+    by THIS worker and is still held -- claims.track happens at claim time and
+    the release only after the import.
+
+    These tests build album_data by hand, and conftest resets claims before
+    every test, so without this the import seam's may_import() would correctly
+    refuse to import an album this worker does not hold and try to re-claim it
+    over a network that is not there. That is the seam working, not these tests
+    failing; the seam has its own coverage in test_claims.py and
+    test_resume_claim.py. Here it is held out of the way so these tests stay
+    about importing.
+    """
+    monkeypatch.setattr(s.claims, "may_import", lambda album_id: True)
+
+
 def _staging(tmp_path, name="Artist - Album (2020)", album_id=1):
     """
     Where process_completed_album stages an album: below the download dir (so a peer

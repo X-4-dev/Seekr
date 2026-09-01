@@ -249,6 +249,25 @@ class ClaimPayloadContractTest(_QueueFixture):
         claimed = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
         self.assertIn("media", claimed[0])
 
+    def test_the_RESUME_payload_matches_too(self):
+        """The resume path is a second producer of the same payload, reaching
+        the same matcher. It has to be pinned separately: a contract test that
+        only covers one producer passes while the other degrades, which is
+        exactly how the original defect reached a live run."""
+        for album_id in (self.alpha1, self.alpha2):
+            self._seed_tracks(album_id)
+        wanted = {a["id"]: a for a in self.db.get_all_wanted_missing()}
+        granted = self.db.claim_specific_albums(
+            "w1", [self.alpha1, self.alpha2], ttl_seconds=_TTL)
+        self.assertTrue(granted)
+        for album in granted:
+            self.assertIn("media", album)          # absolutely, not by comparison
+            self.assertEqual(
+                sorted(album.keys()),
+                sorted(wanted[album["id"]].keys()),
+                "resume-claim payload drifted from the /wanted payload",
+            )
+
 
 class ExpiryStorageTest(_QueueFixture):
     """expires_at is an INTEGER epoch, not one of the schema's TEXT ISO stamps.
@@ -754,3 +773,80 @@ class ReaperWiringTest(_QueueFixture):
         client.__enter__()
         client.__exit__(None, None, None)
         self.assertTrue(main._claim_reaper_stop.is_set())
+
+
+class ResumeClaimTest(_DBFixture):
+    """Claiming SPECIFIC albums back, for a stack resuming a download it already made.
+
+    A stack that restarts finishes the albums already in its staging tree, but a
+    clean stop released those leases -- so by the time it imports, another stack
+    may hold them. The import is the irreversible act; it must ask for the lease
+    back rather than assume it, and skip the album if it cannot have it.
+
+    MEASURED 2026-09-01: stack 1 imported album 340686 eight seconds after stack 2
+    claimed it, so stack 2 went on to re-download an album stack 1 had just filed.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.artist = self._artist("Resume Artist")
+        self.a1 = self._album(self.artist, "Resume One")
+        self.a2 = self._album(self.artist, "Resume Two")
+
+    def test_grants_albums_nobody_holds(self):
+        got = self.db.claim_specific_albums("stack1", [self.a1, self.a2])
+        self.assertEqual({r["id"] for r in got}, {self.a1, self.a2})
+
+    def test_refuses_an_album_another_worker_holds(self):
+        self.db.claim_specific_albums("stack2", [self.a1])
+        got = self.db.claim_specific_albums("stack1", [self.a1, self.a2])
+        # a1 belongs to stack2 now; a2 is free.
+        self.assertEqual({r["id"] for r in got}, {self.a2})
+
+    def test_regrants_an_album_this_worker_already_holds(self):
+        """Idempotent: a resume that runs twice, or an album still held from
+        before the restart, must not be refused."""
+        self.db.claim_specific_albums("stack1", [self.a1])
+        got = self.db.claim_specific_albums("stack1", [self.a1])
+        self.assertEqual({r["id"] for r in got}, {self.a1})
+
+    def test_refuses_an_album_that_is_no_longer_wanted(self):
+        """Another stack already delivered it. Importing our copy would file a
+        duplicate, which is the whole thing this is preventing."""
+        self.db.set_album_wanted(self.a1, False)
+        got = self.db.claim_specific_albums("stack1", [self.a1, self.a2])
+        self.assertEqual({r["id"] for r in got}, {self.a2})
+
+    def test_never_writes_the_albums_table(self):
+        """A claim is a lease, not a state change (design D5)."""
+        before = self.db.get_albums_for_artist(self.artist)
+        self.db.claim_specific_albums("stack1", [self.a1, self.a2])
+        after = self.db.get_albums_for_artist(self.artist)
+        self.assertEqual([dict(r) for r in before], [dict(r) for r in after])
+
+    def test_the_payload_carries_media(self):
+        """The claim-payload contract. A missing `media` raises KeyError in
+        Soularr's matcher, _admit_one catches it as a crash, and the crash path
+        accounts the album as a miss -- which UN-WANTS it. Asserted absolutely,
+        not by comparison: a test comparing two payloads passes when BOTH degrade.
+        """
+        got = self.db.claim_specific_albums("stack1", [self.a1])
+        self.assertEqual(len(got), 1)
+        self.assertIn("media", got[0])
+
+    def test_an_empty_request_is_a_no_op(self):
+        self.assertEqual(self.db.claim_specific_albums("stack1", []), [])
+
+    def test_honours_the_cross_stack_collision_guard(self):
+        """Two duplicate artist rows, one album title: the resume path must not
+        hand a stack the twin of an album another stack holds, or the gather gets
+        the cross-stack collision the guard exists to prevent."""
+        dup_a = self._artist("Twin Name", source="musicbrainz",
+                             source_artist_id="twin-a")
+        dup_b = self._artist("Twin Name", source="discogs",
+                             source_artist_id="twin-b")
+        t1 = self._album(dup_a, "Twin Album", source="musicbrainz")
+        t2 = self._album(dup_b, "Twin Album")
+        self.db.claim_specific_albums("stack2", [t1])
+        got = self.db.claim_specific_albums("stack1", [t2])
+        self.assertEqual(got, [])
