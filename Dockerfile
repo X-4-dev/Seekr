@@ -58,7 +58,7 @@ RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
 # Application code. Only server-side files — the `seekr` CLI is shipped
 # separately and runs on the user's host, not inside the container.
 WORKDIR /app
-COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py storage.py pathsafe.py ./
+COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py storage.py pathsafe.py ./
 COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/

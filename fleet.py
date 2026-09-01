@@ -224,6 +224,19 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None) -> list[dict]:
 
     sent = []
     for row in rows:
+        # ONLY WORKERS THE OPERATOR REGISTERED. touch_worker creates a row for
+        # any name that calls a claim endpoint -- enabled, with an EMPTY
+        # base_url -- so one typo'd worker name in one API call would otherwise
+        # alert for ever. MEASURED 2026-09-01: two rows left by ad-hoc curl
+        # calls while testing an endpoint were being reported as stalled
+        # download stacks.
+        #
+        # Narrowed HERE and not in stale_workers: the panel should keep showing
+        # them, because a stack that is claiming but was never registered is
+        # exactly what an operator needs to see. It is only worth WAKING
+        # somebody for a stack they deployed.
+        if not (row.get("base_url") or "").strip():
+            continue
         name = row["name"]
         key = _worker_alert_key(name)
         try:

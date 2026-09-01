@@ -468,8 +468,115 @@ def cmd_expiry() -> int:
     return 1 if fails else 0
 
 
+def _sweep() -> list:
+    """Run one alert_sweep in the container, capturing what it would send.
+
+    The notifier is replaced with a lambda that just says yes, so no ntfy topic
+    is needed and nothing is pushed at anybody -- the DECISION is what this
+    probe is about. Task 5 step 5 of the plan is what proves a real message
+    actually leaves the building.
+    """
+    # Joined rather than written with escapes: a "\n" inside this file has been
+    # eaten twice by shell heredocs while editing it, producing a raw newline in
+    # a string literal and a syntax error. Nothing here needs an escape now.
+    script = "\n".join([
+        "import json, fleet, main",
+        "sent = fleet.alert_sweep(main.db, main.settings_catalog,",
+        "                         notifier=lambda *a, **k: True)",
+        "print(json.dumps(sent))",
+    ])
+    out = subprocess.run(
+        ["docker", "compose", "exec", "-T", "-e", "PYTHONPATH=/app",
+         "seekr", "python", "-c", script],
+        cwd=str(TESTENV), check=True, capture_output=True, **_TEXT)
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def cmd_stale() -> int:
+    """A stopped stack becomes stale, and alerts exactly once.
+
+    Everything in tests/test_fleet_alerts.py runs against a hand-written
+    last_seen. What only a live run can show is that a REAL registry row parses
+    back and that the sweep reaches it through the deployed code path.
+    """
+    fails = []
+    # THE SWEEP'S OWN PRECONDITION. alert_sweep returns [] immediately when
+    # SEEKR_NTFY_URL is unset -- correctly, since there is nowhere to send --
+    # and the test environment does not set it. Without this the probe watches
+    # the sweep decline to do anything and reports that as a failure to alert.
+    #
+    # Set as a DB OVERRIDE, which is what the Settings page writes, so the real
+    # resolve_effective path is exercised rather than bypassed. Removed in the
+    # finally below; the notifier is captured either way, so nothing is sent to
+    # the URL and it need not exist.
+    sql("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES "
+        "('config.SEEKR_NTFY_URL', 'https://ntfy.invalid/probe', datetime('now'));")
+    try:
+        return _stale_body(fails)
+    finally:
+        sql("DELETE FROM settings WHERE key = 'config.SEEKR_NTFY_URL';")
+
+
+def _stale_body(fails: list) -> int:
+    # Backdate rather than wait 30 minutes. last_seen is what stale_workers
+    # reads, so a backdated stamp is indistinguishable from a stack that
+    # genuinely went quiet -- the same shortcut cmd_expiry takes.
+    sql("UPDATE download_workers SET last_seen = "
+        "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-45 minutes') || '+00:00' "
+        "WHERE name = 'soularr2';")
+    sql("DELETE FROM fleet_alerts WHERE key = 'worker:soularr2';")
+
+    first = _sweep()
+    # Asserted as "soularr2 is among them", not "it is the only one": a real
+    # fleet can legitimately have another stack down at the same moment, and a
+    # probe that demands an otherwise-perfect fleet fails for reasons that have
+    # nothing to do with what it is testing.
+    mine = [a for a in first if a["key"] == "worker:soularr2"]
+    if not mine:
+        fails.append(f"soularr2 did not alert; the sweep decided "
+                     f"{[a['key'] for a in first]}")
+    elif mine[0]["kind"] != "down":
+        fails.append(f"soularr2 alerted as {mine[0]['kind']!r}, expected 'down'")
+    elif "soularr2" not in mine[0]["message"]:
+        fails.append(f"the alert does not name the worker: {mine[0]['message']}")
+    else:
+        print(f"ok    a stalled stack alerts: {mine[0]['message'][:70]}...")
+
+    second = _sweep()
+    if second:
+        fails.append(f"the second sweep alerted again: {second} -- a stack stays "
+                     f"down until somebody fixes it, and one alert per sweep is "
+                     f"how an operator learns to mute the channel")
+    else:
+        print("ok    a second sweep says nothing")
+
+    # Recovery: let the REAL daemon stamp last_seen again by claiming.
+    subprocess.run(["docker", "compose", "restart", "soularr2"],
+                   cwd=str(TESTENV), check=True, capture_output=True, **_TEXT)
+    print("      restarted soularr2; waiting for it to claim")
+    deadline = time.time() + 240
+    recovered = False
+    while time.time() < deadline:
+        rec = _sweep()
+        if rec:
+            if [a["kind"] for a in rec] == ["recovered"]:
+                print("ok    recovery alerts once")
+                recovered = True
+            else:
+                fails.append(f"recovery sweep decided {[a['kind'] for a in rec]}")
+            break
+        time.sleep(10)
+    if not recovered and not fails:
+        fails.append("soularr2 never came back within 240s, so recovery was "
+                     "not exercised")
+
+    for f in fails:
+        print(f"FAIL  {f}")
+    return 1 if fails else 0
+
+
 COMMANDS = {"workers": cmd_workers, "disjoint": cmd_disjoint,
-            "guard": cmd_guard, "expiry": cmd_expiry}
+            "guard": cmd_guard, "expiry": cmd_expiry, "stale": cmd_stale}
 
 
 def main(argv: list[str]) -> int:

@@ -807,10 +807,18 @@ async def lifespan(app: FastAPI):
     _claim_reaper_stop.clear()
     threading.Thread(target=_claim_reaper_loop, name="claim-reaper",
                      daemon=True).start()
+
+    # Tell somebody when a stack stops taking work. The panel already shows it;
+    # this is what reaches an operator who is NOT looking at the panel, which is
+    # the only state in which it matters (design 11, phase 5).
+    _fleet_alert_stop.clear()
+    threading.Thread(target=_fleet_alert_loop, name="fleet-alert",
+                     daemon=True).start()
     try:
         yield
     finally:
         _claim_reaper_stop.set()
+        _fleet_alert_stop.set()
         sources.close()
 
 
@@ -2198,6 +2206,39 @@ def _claim_reaper_loop() -> None:
     # process does not wait out a full interval before exiting.
     while not _claim_reaper_stop.wait(CLAIM_REAP_INTERVAL_SECONDS):
         _reap_claims_once()
+
+
+# Five minutes: frequent enough that a stack down for the 30-minute threshold is
+# announced promptly, rare enough that a sweep costs nothing. It MUST stay well
+# under fleet.STALE_WORKER_SECONDS -- a sweep slower than the threshold lets a
+# stack be silent for two thresholds before anyone hears.
+FLEET_ALERT_INTERVAL_SECONDS = 300
+_fleet_alert_stop = threading.Event()
+
+
+def _fleet_alert_once() -> int:
+    """One alert sweep. Never raises.
+
+    Same rule as _reap_claims_once, for the same reason: a background thread
+    that dies takes the feature with it for the life of the process, and here
+    that means the fleet silently loses the one signal that says a stack has
+    stopped working -- which is precisely what this exists to report.
+    """
+    try:
+        sent = fleet.alert_sweep(db, settings_catalog)
+    except Exception:
+        log.exception("fleet alert sweep failed")
+        return 0
+    for alert in sent:
+        log.info("fleet alert (%s): %s", alert["kind"], alert["message"])
+    return len(sent)
+
+
+def _fleet_alert_loop() -> None:
+    # Event.wait doubles as the sleep and the shutdown signal, so a stopping
+    # process does not wait out a full interval before exiting.
+    while not _fleet_alert_stop.wait(FLEET_ALERT_INTERVAL_SECONDS):
+        _fleet_alert_once()
 
 
 # ---------------------------------------------------------------------------

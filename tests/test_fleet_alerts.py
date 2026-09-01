@@ -172,6 +172,42 @@ class AlertSweepTest(_DBFixture):
         self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**_ON),
                                            notifier=_boom), [])
 
+    def test_a_worker_the_operator_never_REGISTERED_does_not_alert(self):
+        """touch_worker creates a row for ANY name that calls a claim endpoint,
+        enabled, with an empty base_url. Those belong in the PANEL -- an
+        unexpected stack is exactly what an operator needs to see -- but one
+        typo'd worker name in one API call would otherwise alert for ever.
+
+        MEASURED 2026-09-01: two rows named `x` and `probeResume`, left by
+        ad-hoc curl calls while testing an endpoint, were being reported as
+        stalled download stacks. An alert that fires for something nobody
+        deployed is how people learn to ignore the alert.
+        """
+        self._worker("stack2", silent_minutes=45)
+        # A row as touch_worker leaves it: enabled, silent, NO base_url.
+        self.db.touch_worker("typo-in-a-curl")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers SET last_seen = ? "
+                         "WHERE name = 'typo-in-a-curl'",
+                         ((datetime.now(timezone.utc)
+                           - timedelta(minutes=90)).isoformat(),))
+        n = _Notifier()
+        sent = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual([a["key"] for a in sent], ["worker:stack2"])
+
+    def test_stale_workers_itself_still_reports_the_unregistered_one(self):
+        """The PANEL keeps showing it. Only alerting is narrowed -- narrowing
+        the detection too would hide a stack that is claiming but was never
+        registered, which is a thing an operator wants to see."""
+        self.db.touch_worker("typo-in-a-curl")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers SET last_seen = ? "
+                         "WHERE name = 'typo-in-a-curl'",
+                         ((datetime.now(timezone.utc)
+                           - timedelta(minutes=90)).isoformat(),))
+        names = [w["name"] for w in fleet.stale_workers(self.db)]
+        self.assertIn("typo-in-a-curl", names)
+
     def test_the_message_names_the_worker_and_how_long(self):
         self._worker("stack2", silent_minutes=45)
         n = _Notifier()
@@ -179,3 +215,30 @@ class AlertSweepTest(_DBFixture):
         _title, message = n.sent[0]
         self.assertIn("stack2", message)
         self.assertIn("45", message)          # minutes of silence, rounded
+
+
+class SweepLoopTest(unittest.TestCase):
+    """The daemon thread that runs the sweep, modelled on the claim reaper."""
+
+    def test_a_sweep_that_raises_does_not_propagate(self):
+        """_reap_claims_once's rule: a background thread that dies takes the
+        feature with it for the life of the process, and nothing says so."""
+        import main
+        with unittest.mock.patch("main.fleet.alert_sweep",
+                                 side_effect=RuntimeError("boom")):
+            self.assertEqual(main._fleet_alert_once(), 0)
+
+    def test_it_reports_how_many_alerts_it_sent(self):
+        import main
+        with unittest.mock.patch("main.fleet.alert_sweep",
+                                 return_value=[{"kind": "down", "message": "a"},
+                                               {"kind": "down", "message": "b"}]):
+            self.assertEqual(main._fleet_alert_once(), 2)
+
+    def test_the_interval_is_shorter_than_the_silence_threshold(self):
+        """A sweep slower than the threshold would let a stack be down for two
+        thresholds before anybody heard. Pinned as a relationship, not a
+        number, so tuning one forces a look at the other."""
+        import main
+        self.assertLess(main.FLEET_ALERT_INTERVAL_SECONDS,
+                        fleet.STALE_WORKER_SECONDS)
