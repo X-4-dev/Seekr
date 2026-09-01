@@ -208,6 +208,28 @@ class AlertSweepTest(_DBFixture):
         names = [w["name"] for w in fleet.stale_workers(self.db)]
         self.assertIn("typo-in-a-curl", names)
 
+    def test_forgetting_a_DOWN_worker_does_not_silence_it_for_ever(self):
+        """A worker forgotten while marked down leaves its fleet_alerts row
+        behind. Re-register that name later and the sweep reads `was == "down"`
+        for a worker nobody has heard from since -- so the transition never
+        happens again and it NEVER alerts, silently, for the life of the
+        deployment. The registry row is gone; the memory of what was said about
+        it must go too.
+        """
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual(len(n.sent), 1)
+
+        # The operator removes the stack, then later puts it back.
+        self.db.forget_worker("stack2")
+        self.assertIsNone(self.db.get_alert_state("worker:stack2"))
+
+        self._worker("stack2", silent_minutes=45)
+        again = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual([a["kind"] for a in again], ["down"])
+        self.assertEqual(len(n.sent), 2)
+
     def test_the_message_names_the_worker_and_how_long(self):
         self._worker("stack2", silent_minutes=45)
         n = _Notifier()

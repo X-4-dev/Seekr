@@ -3859,8 +3859,18 @@ class Database:
         stay until they expire, and the reaper frees them exactly as it would
         for a worker that went quiet. Deleting them here would hand the albums
         to another stack while the forgotten one may still be downloading.
+
+        DOES remove what has been alerted about it. The alert state records
+        what was last SAID about a subject so an alert fires on transitions
+        only -- and a worker forgotten while marked "down" would leave that row
+        behind, so re-registering the same name later reads as "already
+        announced" and it would NEVER alert again, silently, for the life of
+        the deployment. The registry row is going; the memory of what was said
+        about it goes with it.
         """
         with self._tx() as conn:
+            conn.execute("DELETE FROM fleet_alerts WHERE key = ?",
+                         (f"worker:{name}",))
             return conn.execute(
                 "DELETE FROM download_workers WHERE name = ?", (name,)
             ).rowcount > 0
