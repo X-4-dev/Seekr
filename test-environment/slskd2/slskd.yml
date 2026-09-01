@@ -1,0 +1,61 @@
+# Stack 2 of the download fleet. Same shape as ../slskd/slskd.yml with two
+# deliberate differences:
+#
+#   1. NO soulseek: username/password. The second Soulseek account is supplied
+#      by SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD from test-environment/.env,
+#      which is git-ignored. Stack 1's account sits in its own tracked config
+#      for historical reasons; a second real credential is not added to the
+#      repo to match it.
+#
+#      Soulseek has no registration step: slskd claims an unused username on
+#      first login. So a wrong or taken username does not fail loudly here --
+#      it fails as a login that never succeeds, while slskd runs happily and
+#      every search returns nothing. CHECK THE LOG after first boot.
+#
+#   2. Its own API key. Sharing stack 1's would work, and is exactly the sort
+#      of sharing that makes a two-stack misconfiguration invisible: with
+#      distinct keys, a Soularr pointed at the wrong slskd fails loudly with
+#      401 instead of quietly driving its neighbour's downloads.
+web:
+  authentication:
+    disabled: false
+    username: slskd
+    password: slskd
+    jwt:
+      key: ~
+      ttl: 604800000
+    api_keys:
+      my_api_key:
+        key: example-slskd-api-key-for-local-testing-2
+        cidr: 0.0.0.0/0,::/0
+
+soulseek:
+  connection:
+    timeout:
+      connect: 15000
+      inactivity: 20000
+      transfer: 30000
+
+  buffer:
+    read: 16384
+    write: 16384
+    transfer: 262144
+    write_queue: 250
+
+retention:
+  search: 720 # 12 hours
+  transfers:
+    upload:
+      succeeded: 720 # 12 hours
+      errored: 30
+      cancelled: 5
+    download:
+      succeeded: 1440 # 1 day
+      errored: 20160 # 2 weeks
+      cancelled: 5
+
+transfers:
+  upload:
+    slots: 5
+  download:
+    slots: 100

@@ -57,3 +57,28 @@ e2e-harness/*.bak.*
 !media/slskd_downloads/.gitkeep
 !media/completed/.gitkeep
 !media/to_review/.gitkeep
+
+# --- fleet stack 2 -----------------------------------------------------------
+# Same rules as stack 1, one block per stack. Adding stack 3 is a copy of this
+# block; nothing here generalises over N, deliberately, because a glob that
+# covers every future stack also covers a typo'd directory nobody meant to make.
+media2/slskd_downloads/*
+!media2/slskd_downloads/.gitkeep
+media2/completed/*
+!media2/completed/.gitkeep
+media2/to_review/*
+!media2/to_review/.gitkeep
+media2/duplicates/*
+!media2/duplicates/.gitkeep
+
+slskd2/*
+!slskd2/slskd.yml
+!slskd2/.gitkeep
+
+soularr2/*
+!soularr2/config.ini
+!soularr2/.gitkeep
+
+# PN's gather destination: where the fleet's output converges. Audio, so ignored.
+media/music_download/*
+!media/music_download/.gitkeep
