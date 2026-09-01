@@ -62,8 +62,8 @@ function Get-PnConfig {
     Resolve-PnSourceTopology -Config $raw
 
     # The connection is NOT validated here: a Local-transfer run has no use for SSH
-    # settings. New-PnWinScpTransfer validates them, which still happens at watcher
-    # startup and so keeps the failure early.
+    # settings. New-PnTransferSet validates every endpoint when the kind is WinScp,
+    # which happens at watcher startup and so keeps the failure early.
 
     # [IO.Path]::Combine, not Join-Path: Join-Path resolves the drive qualifier through
     # the PowerShell provider and throws DriveNotFoundException when the drive is not
@@ -132,11 +132,23 @@ function Resolve-PnSourceTopology {
             throw ('Every entry in Sources needs a Name; it is the key that records ' +
                    'which host an album came from.')
         }
-        if ($seen.ContainsKey($name)) {
-            throw ("Sources has a duplicate Name '$name'. Two sources answering to one " +
-                   "name make the manifest's Source field ambiguous.")
+        # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
+        # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses
+        # with '_', which keeps a bad name from throwing three phases later -- but it also
+        # maps 'a/b' and 'a_b' onto ONE staging directory, re-merging the two releases the
+        # scoping exists to keep apart. Refused here, where it is a config mistake with a
+        # name attached, rather than absorbed there into a silent collision.
+        if ($name -match '[\\/:*?"<>|]' -or $name -ne $name.Trim()) {
+            throw ("Source name '$name' cannot be used as a directory name. It becomes " +
+                   "the staging folder _src_$name, so it must not contain \ / : * ? "" < > | " +
+                   "or lead or trail with whitespace.")
         }
-        $seen[$name] = $true
+        if ($seen.ContainsKey($name.ToLowerInvariant())) {
+            throw ("Sources has a duplicate Name '$name'. Two sources answering to one " +
+                   "name make the manifest's Source field ambiguous, and they would share " +
+                   "one staging directory.")
+        }
+        $seen[$name.ToLowerInvariant()] = $true
         if ([string]::IsNullOrWhiteSpace([string]$s['CompletedPath'])) {
             throw "Source '$name' is missing CompletedPath."
         }
@@ -185,6 +197,50 @@ function Get-PnEndpointConfig {
     }
     $out['EndpointName'] = [string]$Endpoint['Name']
     return $out
+}
+
+function Get-PnSourceSummary {
+    <#
+        The sources, for an operator-facing line.
+
+        A fleet config has NO top-level CompletedPath -- it lives on each source -- so
+        every message built from $Config.CompletedPath read with an empty hole where the
+        path should be. Measured 2026-09-01: "enumerating  - target 500 track(s)".
+
+        Falls back to the top-level key for a config that has not been through
+        Resolve-PnSourceTopology, which is what the phase tests hand in.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $sources = @()
+    if ($Config.ContainsKey('Sources')) { $sources = @($Config.Sources) }
+
+    # The single-host shape says just the path, exactly as it always has: 'default' is a
+    # name the normaliser invented and no operator ever wrote, so printing it would put a
+    # word in the log that appears nowhere in their config.
+    if ($sources.Count -eq 1 -and [string]$sources[0].Name -eq 'default') {
+        return [string]$sources[0].CompletedPath
+    }
+    if ($sources.Count -gt 0) {
+        return ((@($sources) | ForEach-Object { "$($_.Name):$($_.CompletedPath)" }) -join ', ')
+    }
+    return [string]$Config['CompletedPath']
+}
+
+function Get-PnDestinationPath {
+    <#
+        Where albums ship to. Under Destination in a fleet config, at the top level in a
+        single-host one, and read for log lines and alerts either way.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ($Config.ContainsKey('Destination') -and $Config.Destination) {
+        $p = [string]$Config.Destination['MusicDownloadPath']
+        if (-not [string]::IsNullOrWhiteSpace($p)) { return $p }
+    }
+    return [string]$Config['MusicDownloadPath']
 }
 
 function Test-PnUsesSavedSession {

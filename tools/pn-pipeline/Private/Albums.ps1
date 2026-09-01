@@ -243,20 +243,51 @@ function Get-PnAlbumIdentity {
     return ($s + "`0" + $RelPath)
 }
 
+function Get-PnStageRelPath {
+    <#
+        An album's path WITHIN the local staging trees -- the one relative path that
+        PnInputDir, PnOutputDir and FailedDir all hang off.
+
+        This is the album's local identity and it belongs to the album, not to Pull.
+        Pull scoped the input directory and every phase after it went on recomputing
+        Combine(PnInputDir, RelPath), so a fleet album staged at `_src_stack2\A\B` was
+        invisible to Process, produced no outputs, and killed the batch at Collect with
+        "no outputs found" -- after Pull had already deleted it from its stack. Measured
+        2026-09-01 by driving a two-source batch through the whole cycle.
+
+        'default' -- the name a single-host config's one source gets -- keeps the plain
+        path it has always had. That is not cosmetic: Pull reconciles an already-present
+        copy by testing this path, so changing it for existing deployments would make
+        every in-flight batch across the upgrade re-pull everything it had already
+        fetched.
+
+        Any other source gets a directory of its own, because two stacks can both hold
+        `Artist/Album` and staging them together merges two different releases into one
+        album of mixed tracks -- silent, and wrong in the library rather than merely
+        stuck. PN is the only component that can see both copies.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default') { return $RelPath }
+
+    # A source name is operator-chosen config, not a validated path segment.
+    # Resolve-PnSourceTopology refuses a name that is not one, so this is the second
+    # line of defence rather than the first -- but a manifest can outlive the config
+    # that made it, and anything Windows cannot put in a directory name becomes '_'
+    # here rather than throwing three phases later inside Path.Combine.
+    $safe = ($Source -replace '[\\/:*?"<>|]', '_')
+    return [System.IO.Path]::Combine("_src_$safe", $RelPath)
+}
+
 function Get-PnSourceStagePath {
     <#
-        Where one source's copy of an album is staged locally.
-
-        'default' -- the name a single-host config's one source gets -- keeps the
-        plain path it has always had. That is not cosmetic: Pull reconciles an
-        already-present copy by testing this path, so changing it for existing
-        deployments would make every in-flight batch across the upgrade re-pull
-        everything it had already fetched.
-
-        Any other source gets a directory of its own, because two stacks can both
-        hold `Artist/Album` and staging them together merges two different releases
-        into one album of mixed tracks -- silent, and wrong in the library rather
-        than merely stuck. PN is the only component that can see both copies.
+        Where one source's copy of an album lives under a given staging root. The same
+        relative path is used under PnInputDir, PnOutputDir and FailedDir, so every
+        phase reaches the same directory Pull created.
     #>
     [CmdletBinding()]
     param(
@@ -265,15 +296,22 @@ function Get-PnSourceStagePath {
         [Parameter(Mandatory)][string]$RelPath
     )
 
-    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default') {
-        return [System.IO.Path]::Combine($InputDir, $RelPath)
-    }
+    return [System.IO.Path]::Combine($InputDir, (Get-PnStageRelPath -Source $Source -RelPath $RelPath))
+}
 
-    # A source name is operator-chosen config, not a validated path segment. Anything
-    # Windows cannot put in a directory name becomes '_' rather than throwing three
-    # phases later inside Path.Combine.
-    $safe = ($Source -replace '[\\/:*?"<>|]', '_')
-    return [System.IO.Path]::Combine($InputDir, "_src_$safe", $RelPath)
+function Get-PnAlbumSource {
+    <#
+        An album's source name, with the single-host default applied once instead of at
+        the twenty call sites that need it. A manifest written before the field existed
+        has no Source at all, and that world had exactly one source, named 'default'.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()][object]$Album)
+
+    if ($null -eq $Album) { return 'default' }
+    $s = [string]$Album.Source
+    if ([string]::IsNullOrWhiteSpace($s)) { return 'default' }
+    return $s
 }
 
 function Get-PnSourceInventoryCommand {

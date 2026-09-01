@@ -134,6 +134,25 @@ Describe 'Get-PnConfig normalises both shapes' {
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*duplicate*'
     }
 
+    It 'rejects two sources whose names differ only in case' {
+        # A source name becomes a staging DIRECTORY name, and Windows directories are
+        # case-insensitive: 'Stack1' and 'stack1' would share _src_stack1 and merge the
+        # very albums the scoping exists to keep apart.
+        $body = (Get-PnFleetBody) -replace "Name = 'stack2'", "Name = 'STACK1'"
+        $p = New-PnTempConfigFile -Body $body
+        { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*duplicate*'
+    }
+
+    It 'rejects a source name that cannot be a directory name' {
+        # Get-PnStageRelPath replaces \ / : * ? " < > | with '_' so a bad name cannot
+        # throw three phases later inside Path.Combine -- but that also maps 'a/b' and
+        # 'a_b' onto ONE staging directory. Refused here, where it is a config mistake
+        # with a name attached, rather than absorbed there into a silent collision.
+        $body = (Get-PnFleetBody) -replace "Name = 'stack2'", "Name = 'a/b'"
+        $p = New-PnTempConfigFile -Body $body
+        { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*directory name*'
+    }
+
     It 'rejects a source with no name' {
         $body = (Get-PnFleetBody) -replace "Name = 'stack2'; ", ''
         $p = New-PnTempConfigFile -Body $body
@@ -196,6 +215,35 @@ Describe 'Connection validation covers every endpoint' {
         {
             InModuleScope PnPipeline -Parameters @{ c = $cfg } {
                 param($c) Assert-PnConnectionConfig -Config $c
+            }
+        } | Should -Not -Throw
+    }
+
+    It 'runs at STARTUP, when the transfer set is built' {
+        # Every transfer in the set is built lazily, on first use -- which moved the
+        # connection assertion from watcher startup into Assemble, where
+        # Get-PnBatchSelection catches a throwing source and reports it SKIPPED. A
+        # missing fingerprint would then present as an unreachable stack, for ever, on
+        # every tick. New-PnTransferSet asserts up front; it reads config and opens
+        # nothing, so this costs no session.
+        $body = (Get-PnFleetBody -KeyPath $script:Key) `
+                -replace "SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:BBBB'", ''
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $body)
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+                param($c) New-PnTransferSet -Config $c -Kind 'WinScp'
+            }
+        } | Should -Throw -ExpectedMessage '*stack2*'
+    }
+
+    It 'does not demand SSH settings from a Local-seam run' {
+        # The phase tests and the verification script drive real sources over the
+        # filesystem. They have no SSH settings at all and must not need any.
+        $cfg = @{ Sources = @(@{ Name = 'stack1'; CompletedPath = 'C:\a' })
+                  Destination = @{ MusicDownloadPath = 'C:\b' } }
+        {
+            InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+                param($c) New-PnTransferSet -Config $c -Kind 'Local'
             }
         } | Should -Not -Throw
     }

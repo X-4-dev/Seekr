@@ -126,6 +126,29 @@ Describe 'Assemble gathers from every source' {
         $tracks | Should -BeLessOrEqual 1000
     }
 
+    It 'counts what earlier sources contributed against the LATER source budget' {
+        # The sharper version of the test above, which only ever exercised the case where
+        # source 1 fills the batch on its own and source 2 is never asked.
+        #
+        # Get-PnBoundedBatchUnit ASSIGNED the running total at the first unit of each
+        # source instead of adding to it, so every source after the first measured a
+        # fresh budget of its own. Here stack1 brings 300 of a 500-track target and
+        # stack2 could then bring 400 more.
+        $script:SelCfg2 = @{ BatchTargetTracks = 500; BatchMaxGB = 60; StateDir = $env:TEMP }
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{
+                'A' = @(1..3 | ForEach-Object { New-PnAlbumRow -RelPath "A/$_" -Tracks 100 -Bytes 10 }) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Units @{
+                'B' = @((New-PnAlbumRow -RelPath 'B/1' -Tracks 100 -Bytes 10))
+                'C' = @((New-PnAlbumRow -RelPath 'C/1' -Tracks 100 -Bytes 10))
+                'D' = @((New-PnAlbumRow -RelPath 'D/1' -Tracks 100 -Bytes 10))
+                'E' = @((New-PnAlbumRow -RelPath 'E/1' -Tracks 100 -Bytes 10)) })
+        })
+        $sel = Invoke-PnSelect -Config $script:SelCfg2 -Set $set
+        $tracks = (@(@($sel.Units).Albums) | Measure-Object -Property TrackCount -Sum).Sum
+        $tracks | Should -BeLessOrEqual 500
+    }
+
     It 'does not open a session to a source the batch has no room for' {
         # The laziness that makes a dead stack cost nothing when the batch is full.
         $big = @(1..60 | ForEach-Object { New-PnAlbumRow -RelPath "A/$_" -Tracks 10 -Bytes 10 })

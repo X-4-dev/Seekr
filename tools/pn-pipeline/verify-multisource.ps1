@@ -8,9 +8,14 @@
     per-source selection, source-scoped staging, per-source deletes, the manifest
     Source field, and the same-RelPath collision that is the whole point of the phase.
 
+    The last section drives the WHOLE cycle -- Assemble through Housekeep -- with the
+    Mock worker, which mirrors the input tree exactly as Platinum Notes does. That
+    section exists because its absence hid the phase's worst defect: everything before
+    it stops after Pull and then calls PushAlbum by hand, so nothing crossed the seam
+    where the source-scoped staging path was being dropped.
+
     NOT covered here, and stated rather than implied: the WinSCP seam's own session
-    handling (no SSH endpoint on this box), and Stage/Process, which need the real
-    Platinum Notes application.
+    handling (no SSH endpoint on this box), and Platinum Notes itself.
 
     Run:  powershell.exe -NoProfile -File .\verify-multisource.ps1
 #>
@@ -184,6 +189,77 @@ Check 'the first copy took the plain path' { (Split-Path -Leaf $ship1.RemotePath
 Check 'the second copy took Album (2)' { (Split-Path -Leaf $ship2.RemotePath) -eq 'Album (2)' }
 Check 'neither destination is source-scoped' {
     ($ship1.RemotePath -notmatch '_src_') -and ($ship2.RemotePath -notmatch '_src_')
+}
+
+Write-Host "`n== The WHOLE cycle, not just Assemble and Pull =="
+# The gap that hid the phase's worst defect. Everything above drives Assemble and Pull
+# and then calls PushAlbum BY HAND, so it never crossed the seam between Pull and the
+# phases after it -- where the source-scoped staging path was dropped and every fleet
+# album became invisible to Process, produced no outputs, and killed the batch at
+# Collect with "no outputs found", after Pull had deleted it from its stack.
+#
+# The Mock worker mirrors the input tree exactly as Platinum Notes does, so Stage,
+# Process and Collect are all really exercised. Only PN ITSELF is still out of reach.
+$root2 = Join-Path $env:TEMP ("pn-verify-cycle-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$c1 = Join-Path $root2 'stack1'
+$c2 = Join-Path $root2 'stack2'
+$cd = Join-Path $root2 'music_download'
+foreach ($d in @($c1, $c2, $cd)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+New-Album -Path (Join-Path $c1 'Radiohead\Kid A')  -Files @{ '01.mp3' = 100; '02.mp3' = 100 }
+New-Album -Path (Join-Path $c2 'Portishead\Dummy') -Files @{ '01.mp3' = 100 }
+New-Album -Path (Join-Path $c1 'Shared\Album')     -Files @{ 's1a.mp3' = 50; 's1b.mp3' = 50 }
+New-Album -Path (Join-Path $c2 'Shared\Album')     -Files @{ 's2a.mp3' = 70 }
+
+$cfg3 = @{
+    Root = $root2; BatchesDir = (Join-Path $root2 'batches'); FailedDir = (Join-Path $root2 'failed')
+    StateDir = (Join-Path $root2 'state'); LogDir = (Join-Path $root2 'logs')
+    PnInputDir = (Join-Path $root2 '2process'); PnOutputDir = (Join-Path $root2 'processed')
+    NtfyUrl = ''; BatchTargetTracks = 500; BatchMaxGB = 60
+    MaxTransientAttempts = 3; CleanEmptySourceDirs = $true
+    MaxAlbumDisambiguation = 20; MaxOutputPathLength = 0
+    Sources = @(
+        @{ Name = 'stack1'; CompletedPath = $c1; LocalCompletedRoot = $c1 }
+        @{ Name = 'stack2'; CompletedPath = $c2; LocalCompletedRoot = $c2 }
+    )
+    Destination = @{ MusicDownloadPath = $cd; LocalMusicDownloadRoot = $cd }
+}
+foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+    New-Item -ItemType Directory -Path $cfg3[$k] -Force | Out-Null
+}
+
+$cycle = InModuleScope PnPipeline -Parameters @{ c = $cfg3 } {
+    param($c)
+    $set    = New-PnTransferSet -Config $c -Kind 'Local'
+    $worker = New-PnWorker -Config $c -Kind 'Mock'
+    try {
+        $a = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)
+        if (-not $a.Success) { return [PSCustomObject]@{ Result = $a; Manifest = $null } }
+        $r = Invoke-PnBatchCycle -Config $c -TransferSet $set -Worker $worker -Manifest $a.Manifest
+        return [PSCustomObject]@{ Result = $r; Manifest = $a.Manifest }
+    }
+    finally { $set.Dispose() }
+}
+
+Check 'the batch ran every phase to done' {
+    ($cycle.Result.Outcome -eq 'ok') -and ($cycle.Manifest.Phase -eq 'done')
+}
+Check 'all four albums are marked shipped' {
+    @(@($cycle.Manifest.Albums) | Where-Object { $_.Status -eq 'shipped' }).Count -eq 4
+}
+Check 'each stack copy of the shared path shipped its OWN tracks' {
+    (Test-Path -LiteralPath (Join-Path $cd 'Shared\Album\s1a_pn.mp3')) -and
+    (Test-Path -LiteralPath (Join-Path $cd 'Shared\Album (2)\s2a_pn.mp3')) -and
+    -not (Test-Path -LiteralPath (Join-Path $cd 'Shared\Album\s2a_pn.mp3'))
+}
+Check 'no source name reached the destination' {
+    @(Get-ChildItem -LiteralPath $cd -Recurse -Force | Where-Object { $_.Name -like '_src_*' }).Count -eq 0
+}
+Check 'Housekeep emptied both staging trees, scoped directories included' {
+    (@(Get-ChildItem -LiteralPath $cfg3.PnInputDir  -Recurse -Force).Count -eq 0) -and
+    (@(Get-ChildItem -LiteralPath $cfg3.PnOutputDir -Recurse -Force).Count -eq 0)
+}
+if ($cycle.Result.Outcome -ne 'ok') {
+    Write-Host "  note  cycle said: $($cycle.Result.Outcome) - $($cycle.Result.Message)"
 }
 
 Write-Host ""

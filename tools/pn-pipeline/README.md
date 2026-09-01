@@ -165,11 +165,25 @@ selects the connection a pull uses, and it scopes the local staging directory. T
 can both hold `Artist/Album`; without that scoping they pull into one directory and merge
 into a single album of mixed tracks.
 
+Because it becomes a directory name, a source `Name` must not contain `\ / : * ? " < > |`
+or lead or trail with whitespace, and two names may not differ only in case — the config
+is refused if they do. Albums from a named source stage under
+`<PnInputDir>\_src_<name>\Artist\Album` and are mastered to the matching path under
+`PnOutputDir`; the source named `default` (what a single-host config produces) keeps the
+plain `<PnInputDir>\Artist\Album` it has always had, so an upgrade does not re-pull
+everything already in flight. Note that `_src_<name>\` adds to the path length Platinum
+Notes has to open — see `MaxOutputPathLength` below, which measures the scoped path.
+
+`.\pn-pipeline.ps1 scan-hostkey` prints a fingerprint for **every** endpoint — each source
+and the destination — with the line to paste into that endpoint's own block. An endpoint
+that will not answer is reported and the rest are still scanned.
+
 **An unreachable source is skipped, not treated as empty.** Assemble logs
-`skipped N unreachable source(s): <names> - their albums are NOT in this batch` and builds
-the batch from the rest. That line is worth watching for: a stack that quietly stops
+`skipped N unreachable source(s): <name> (<why>) - their albums are NOT in this batch` and
+builds the batch from the rest. That line is worth watching for: a stack that quietly stops
 answering is the one fleet failure with no other symptom — batches still ship, just from
-half the stacks, and nothing else in the pipeline notices.
+half the stacks, and nothing else in the pipeline notices. If *no* source answers, Assemble
+fails the tick outright rather than reporting an idle pipeline.
 
 The destination rule is deliberately **source-blind**: both stacks' copies of one album
 ship into the same `/music_download` and take `Album` / `Album (2)`, exactly as two local

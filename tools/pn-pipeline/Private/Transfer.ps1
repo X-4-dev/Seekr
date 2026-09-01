@@ -121,6 +121,28 @@ function New-PnTransfer {
     return New-PnWinScpTransfer -Config $Config
 }
 
+function Get-PnTransferItemKey {
+    <#
+        What identifies one item of transfer work, and one result of it.
+
+        RelPath, unless the caller supplied a Key of its own. Ship is the caller that
+        has to: two stacks delivering `Artist/Album` give it two albums with one
+        RelPath, and every map keyed on the path then applies one transfer's verdict to
+        both -- marking an album shipped that was never sent.
+
+        Both transfer seams echo the key back on their results, so a caller can map a
+        result to the album that produced it. A seam that predates this echoes only the
+        path, which is exactly what a single-source batch needs.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Item)
+
+    if ($Item.PSObject.Properties['Key'] -and -not [string]::IsNullOrWhiteSpace([string]$Item.Key)) {
+        return [string]$Item.Key
+    }
+    return [string]$Item.RelPath
+}
+
 function ConvertTo-PnTransferSet {
     <#
         Accept either a transfer set or a single transfer, and always return a set.
@@ -178,6 +200,17 @@ function New-PnTransferSet {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind
     )
+
+    # EAGERLY, even though the transfers themselves are lazy, and the two are not in
+    # tension: this reads config and opens nothing.
+    #
+    # New-PnWinScpTransfer asserts its own endpoint at construction, and while the
+    # pipeline built one transfer up front that ran at watcher startup -- a missing
+    # fingerprint or a key path pointing nowhere was a startup error, by design. Once
+    # every transfer became lazy that assertion moved inside Assemble, where
+    # Get-PnBatchSelection catches a throwing source and reports it SKIPPED. A config
+    # mistake would then present as an unreachable stack, for ever, on every tick.
+    if ($Kind -eq 'WinScp') { Assert-PnConnectionConfig -Config $Config }
 
     $obj = [PSCustomObject]@{
         Config = $Config
@@ -338,7 +371,9 @@ function New-PnLocalTransfer {
             try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $why })
+            [void]$out.Add([PSCustomObject]@{
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $ok; Reason = $why })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -369,7 +404,8 @@ function New-PnLocalTransfer {
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the destination copy did not verify against the local original' }
             [void]$out.Add([PSCustomObject]@{
-                RelPath = $i.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $ok; Reason = $why; RemotePath = $where })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -588,8 +624,14 @@ function Invoke-PnParallelTransfer {
     # worked: the callback read THIS map and threw casting an item object to a long.
     # Anything declared here that a callback might also name needs a name a caller would
     # never pick.
+    #
+    # Keyed on the item's KEY, not its RelPath. Ship can hold two albums with one
+    # RelPath -- two stacks delivering `Artist/Album` -- and a path-keyed map hands the
+    # progress callback the wrong one of the pair, so its bytes are billed twice to one
+    # album and never to the other. An item with no Key of its own keys on its path,
+    # which is what every caller but Ship has.
     $pnItemByRel = @{}
-    foreach ($i in $ordered) { $pnItemByRel[[string]$i.RelPath] = $i }
+    foreach ($i in $ordered) { $pnItemByRel[(Get-PnTransferItemKey -Item $i)] = $i }
 
     $total = @($ordered).Count
     $count = [Math]::Min($workers, $total)
@@ -650,9 +692,18 @@ function Invoke-PnParallelTransfer {
                 }
                 else { $why = 'no session could be opened for this worker' }
 
-                # Exactly one result per item taken, whatever happened.
+                # Exactly one result per item taken, whatever happened. Key is echoed
+                # because RelPath is not unique across a fleet -- see the note on
+                # $pnItemByRel. Read inline: this block runs in a runspace with no
+                # module loaded, so Get-PnTransferItemKey does not exist here.
+                $itemKey = [string]$item.RelPath
+                if ($item.PSObject.Properties['Key'] -and
+                    -not [string]::IsNullOrWhiteSpace([string]$item.Key)) {
+                    $itemKey = [string]$item.Key
+                }
                 $Results.Enqueue([PSCustomObject]@{
-                    RelPath = $item.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
+                    RelPath = $item.RelPath; Key = $itemKey
+                    Success = $ok; Reason = $why; RemotePath = $where })
 
                 if (-not $ok) {
                     if ($rebuilds -ge $maxRebuilds) { continue }   # keep going on this one
@@ -728,7 +779,7 @@ function Invoke-PnParallelTransfer {
                 $done++
                 if ($OnItemDone) {
                     # A reporting fault must never sink a transfer that is working.
-                    try { & $OnItemDone $done $total $pnItemByRel[[string]$r.RelPath] $r.Success }
+                    try { & $OnItemDone $done $total $pnItemByRel[(Get-PnTransferItemKey -Item $r)] $r.Success }
                     catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
                 }
             }
@@ -771,11 +822,12 @@ function Invoke-PnParallelTransfer {
         # Anything no worker could take -- every session refused, say. One result per item
         # is the contract Pull's delete decision rests on.
         $seen = @{}
-        foreach ($r in $out) { $seen[[string]$r.RelPath] = $true }
+        foreach ($r in $out) { $seen[(Get-PnTransferItemKey -Item $r)] = $true }
         foreach ($i in $ordered) {
-            if ($seen.ContainsKey([string]$i.RelPath)) { continue }
+            if ($seen.ContainsKey((Get-PnTransferItemKey -Item $i))) { continue }
             [void]$out.Add([PSCustomObject]@{
-                RelPath = $i.RelPath; Success = $false; RemotePath = ''
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $false; RemotePath = ''
                 Reason  = 'no worker ever took this item (every session refused, or the pool was abandoned)' })
             $done++
             if ($OnItemDone) {

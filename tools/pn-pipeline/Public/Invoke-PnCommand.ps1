@@ -30,13 +30,41 @@ function Invoke-PnCommand {
             return
         }
         'scan-hostkey' {
-            $fp = Get-PnHostKeyFingerprint -Config $Config
+            # EVERY endpoint, not just the top-level connection.
+            #
+            # Assert-PnConnectionConfig requires a pinned fingerprint for each source and
+            # for the destination, and this is the only command that produces one -- so
+            # scanning only the top-level host left a fleet operator with a config the
+            # pipeline refuses and no way to satisfy it. Each endpoint prints the line to
+            # paste into its own block.
+            $endpoints = New-Object System.Collections.ArrayList
+            if ($Config.ContainsKey('Sources')) {
+                foreach ($s in @($Config.Sources)) {
+                    [void]$endpoints.Add([PSCustomObject]@{ Label = "source '$($s.Name)'"; Endpoint = $s })
+                }
+                [void]$endpoints.Add([PSCustomObject]@{ Label = 'the destination'; Endpoint = $Config.Destination })
+            }
+            else {
+                [void]$endpoints.Add([PSCustomObject]@{ Label = 'the Download Server'; Endpoint = @{} })
+            }
+
             Write-Host ''
-            Write-Host "Host key fingerprint for $($Config.SshHost):$($Config.SshPort)"
-            Write-Host "  $fp"
-            Write-Host ''
-            Write-Host 'Verify this against the server itself before trusting it, then put it in'
-            Write-Host "config.psd1 as:  SshHostKeyFingerprint = '$fp'"
+            foreach ($e in $endpoints) {
+                $c = Get-PnEndpointConfig -Config $Config -Endpoint ([hashtable]$e.Endpoint)
+                Write-Host "$($e.Label) - $($c.SshHost):$($c.SshPort)"
+                try {
+                    $fp = Get-PnHostKeyFingerprint -Config $c
+                    Write-Host "  SshHostKeyFingerprint = '$fp'"
+                }
+                catch {
+                    # One unreachable stack must not stop the others being scanned: an
+                    # operator adding a host wants the fingerprints of the ones that answer.
+                    Write-Host "  could not read it: $($_.Exception.Message)"
+                }
+                Write-Host ''
+            }
+            Write-Host 'Verify each against the server itself before trusting it, then paste the'
+            Write-Host 'line into that endpoint in config.psd1.'
             return
         }
         'retry' {
@@ -85,7 +113,21 @@ function Invoke-PnCommand {
             $saved = @(Get-ChildItem -LiteralPath $Config.FailedDir -Directory -Recurse -Filter 'input' -ErrorAction SilentlyContinue |
                        Where-Object { $_.FullName.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase) })
             foreach ($s in $saved) {
-                $dest = [System.IO.Path]::Combine($Config.PnInputDir, $Album)
+                # BACK WHERE IT WAS STAGED, which is not always PnInputDir\<album>.
+                #
+                # A fleet album stages under _src_<source>\, and Move-PnAlbumToFailed
+                # saved it under failed\<batch>\_src_<source>\<album>\input. Restoring it
+                # to the plain path would put it somewhere Process never looks, so the
+                # retry would appear to work and the album would vanish again -- with the
+                # source copy already deleted. The saved path already encodes the scope,
+                # so it is read back off the path rather than looked up: the manifest that
+                # knew the source may be long retired.
+                $rel = $s.Parent.FullName.Substring($Config.FailedDir.Length).TrimStart('\', '/')
+                # Drop the leading batch-id segment; what remains is the staging path.
+                $cut = $rel.IndexOfAny([char[]]@('\', '/'))
+                if ($cut -ge 0) { $rel = $rel.Substring($cut + 1) } else { $rel = $Album }
+
+                $dest = [System.IO.Path]::Combine($Config.PnInputDir, $rel)
                 Copy-PnDirectoryFile -SourcePath $s.FullName -DestinationPath $dest
                 $restored = $true
             }

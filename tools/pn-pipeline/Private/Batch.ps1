@@ -71,11 +71,17 @@ function Get-PnBatchSelection {
     $unstageable = New-Object System.Collections.ArrayList
     $skipped     = New-Object System.Collections.ArrayList
     $routes      = New-Object System.Collections.ArrayList
+    # Name -> why. A skip with no reason sends an operator to check a stack with nothing
+    # to go on: 'connection refused', 'no such directory' and 'permission denied' are
+    # three different mornings, and this is the only place that still holds the
+    # difference between them.
+    $reasons     = @{}
 
-    $tracks = 0
-    $bytes  = [long]0
-    $target = [int]$Config.BatchTargetTracks
-    $maxB   = [long]$Config.BatchMaxGB * 1GB
+    $tracks   = 0
+    $bytes    = [long]0
+    $answered = 0
+    $target   = [int]$Config.BatchTargetTracks
+    $maxB     = [long]$Config.BatchMaxGB * 1GB
 
     foreach ($name in @($TransferSet.SourceNames())) {
         # Room left, measured across the union so far. Nothing to gain from opening a
@@ -91,9 +97,11 @@ function Get-PnBatchSelection {
         }
         catch {
             [void]$skipped.Add([string]$name)
+            $reasons[[string]$name] = [string]$_.Exception.Message
             continue
         }
 
+        $answered++
         [void]$routes.Add([string]$picked.Source)
         foreach ($u in @($picked.Units)) {
             [void]$units.Add($u)
@@ -110,6 +118,11 @@ function Get-PnBatchSelection {
         Unstageable    = @($unstageable)
         Units          = @($units)
         SkippedSources = @($skipped)
+        SkippedReasons = $reasons
+        # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
+        # down" from "the fleet has nothing to do": both produce an empty unit list, and
+        # only one of them is a failure.
+        SourcesAnswered = $answered
     }
 }
 
@@ -318,9 +331,17 @@ function Get-PnBoundedBatchUnit {
         $unit = @(Group-PnPackingUnit -Albums $albums)[0]
 
         if ($chosen.Count -eq 0) {
+            # ADDED to what earlier sources contributed, not assigned over it. Assigning
+            # reset the running total at the first unit of every source, so on an N-stack
+            # fleet each source measured its own fresh budget and the batch could reach N
+            # times BatchTargetTracks -- past the disk-headroom sizing Assemble does on
+            # the result, and past what one Platinum Notes run is meant to hold.
+            #
+            # Take-at-least-one still holds: a source is only asked at all while the batch
+            # has room, so this cannot be the unit that overflows it by itself.
             [void]$chosen.Add($unit)
-            $tracks = [int]$unit.TrackCount
-            $bytes  = [long]$unit.Bytes
+            $tracks = $TracksSoFar + [int]$unit.TrackCount
+            $bytes  = $BytesSoFar  + [long]$unit.Bytes
             continue
         }
         if (($tracks + [int]$unit.TrackCount) -gt $targetTracks) { break }
