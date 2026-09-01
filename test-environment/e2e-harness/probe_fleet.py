@@ -500,9 +500,10 @@ def cmd_stale() -> int:
     back and that the sweep reaches it through the deployed code path.
     """
     fails = []
-    # THE SWEEP'S OWN PRECONDITION. alert_sweep returns [] immediately when
-    # SEEKR_NTFY_URL is unset -- correctly, since there is nowhere to send --
-    # and the test environment does not set it. Without this the probe watches
+    # THE SWEEP'S OWN PRECONDITIONS, both of them. alert_sweep returns []
+    # immediately without a URL (nowhere to send) AND without the switch, which
+    # now defaults OFF so that setting a notification URL for anything else does
+    # not start paging about download stacks. The test environment sets neither. Without this the probe watches
     # the sweep decline to do anything and reports that as a failure to alert.
     #
     # Set as a DB OVERRIDE, which is what the Settings page writes, so the real
@@ -510,11 +511,13 @@ def cmd_stale() -> int:
     # finally below; the notifier is captured either way, so nothing is sent to
     # the URL and it need not exist.
     sql("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES "
-        "('config.SEEKR_NTFY_URL', 'https://ntfy.invalid/probe', datetime('now'));")
+        "('config.SEEKR_NTFY_URL', 'https://ntfy.invalid/probe', datetime('now')), "
+        "('config.SEEKR_ALERT_ON_WORKER_DOWN', '1', datetime('now'));")
     try:
         return _stale_body(fails)
     finally:
-        sql("DELETE FROM settings WHERE key = 'config.SEEKR_NTFY_URL';")
+        sql("DELETE FROM settings WHERE key IN "
+            "('config.SEEKR_NTFY_URL', 'config.SEEKR_ALERT_ON_WORKER_DOWN');")
 
 
 def _stale_body(fails: list) -> int:

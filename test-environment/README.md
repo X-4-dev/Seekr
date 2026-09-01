@@ -89,10 +89,13 @@ anything.
 > row with an *empty* `base_url` from `touch_worker`, and such a row is deliberately not
 > a worker.
 
-**A stack that stops taking work is alerted on, not just displayed.** A worker that
-has not claimed, renewed or released for 30 minutes produces one ntfy notification,
-and one more when it comes back — set `SEEKR_NTFY_URL` to a topic to receive them,
-and nothing is sent with it blank. This catches the failure a reachability check
+**A stack that stops taking work can be alerted on, not just displayed.** A worker
+that has not claimed, renewed or released for 30 minutes produces one ntfy
+notification, and one more when it comes back. **Off by default:** set
+`SEEKR_NTFY_URL` to a topic *and* `SEEKR_ALERT_ON_WORKER_DOWN=1`, so setting a
+notification URL for anything else does not start paging you about download stacks.
+`SEEKR_NTFY_TOKEN` sends a bearer token for a private topic; blank posts to an
+unprotected one. This catches the failure a reachability check
 cannot: a stack whose API still answers while its daemon has stopped claiming.
 Only stacks with a registered `base_url` alert; a row `touch_worker` created for
 some name that once called a claim endpoint stays on the panel but never wakes

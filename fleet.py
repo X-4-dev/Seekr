@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple
 
 import downloader
@@ -192,7 +192,16 @@ def _deliver(send, db, settings_catalog, title, message, **kw) -> bool:
         return False
 
 
-def alert_sweep(db, settings_catalog, *, notifier=None, now=None) -> list[dict]:
+# How long one sweep may hold the lock before another process assumes it died.
+# Generously longer than a sweep takes (a handful of DB reads and at most a few
+# HTTP posts, each capped at notify._TIMEOUT_SECONDS) and far shorter than
+# STALE_WORKER_SECONDS, so a crashed holder costs at most one missed sweep.
+_SWEEP_LOCK_SECONDS = 120
+_SWEEP_LOCK_KEY = "sweep:lock"
+
+
+def alert_sweep(db, settings_catalog, *, notifier=None, now=None,
+                release_lock=True) -> list[dict]:
     """Say a stack has stopped taking work -- once -- and say when it comes back.
 
     ON TRANSITIONS ONLY. A stack stays down until somebody fixes it, so one
@@ -210,11 +219,42 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None) -> list[dict]:
 
     if not notify.configured(db, settings_catalog):
         return []
+    # OFF UNLESS SWITCHED ON. Tested positively, not by excluding falsy
+    # spellings: an operator who sets SEEKR_NTFY_URL for some other purpose
+    # must not silently start being paged about download stacks, and an unset
+    # or unrecognised value has to mean off rather than on.
     enabled = (settings_catalog.resolve_effective(
         db, "SEEKR_ALERT_ON_WORKER_DOWN") or "").strip().lower()
-    if enabled in ("0", "false", "no", "off"):
+    if enabled not in ("1", "true", "yes", "on"):
         return []
 
+    # ONE SWEEP AT A TIME. Two Seekr processes against one database would each
+    # see the same transition and each send, paging the operator N times for
+    # one event. `release_lock=False` lets a test hold it and watch the next
+    # sweep decline.
+    moment = now or datetime.now(timezone.utc)
+    try:
+        if not db.try_take_alert_lock(
+                _SWEEP_LOCK_KEY, moment.isoformat(),
+                (moment - timedelta(seconds=_SWEEP_LOCK_SECONDS)).isoformat()):
+            return []
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert sweep could not take its lock")
+        return []
+
+    try:
+        return _alert_sweep_locked(db, settings_catalog, send, now, [])
+    finally:
+        if release_lock:
+            try:
+                db.clear_alert_state(_SWEEP_LOCK_KEY)
+            except Exception:                             # noqa: BLE001
+                log.exception("fleet alert sweep could not release its lock")
+
+
+def _alert_sweep_locked(db, settings_catalog, send, now, sent) -> list[dict]:
+    """The sweep proper, with the lock held. Split out so the lock is released
+    on every path out, including a raise."""
     try:
         rows = db.list_workers(enabled_only=True)
         stale = {w["name"]: w for w in stale_workers(db, now=now, rows=rows)}
@@ -222,7 +262,6 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None) -> list[dict]:
         log.exception("fleet alert sweep could not read the worker registry")
         return []
 
-    sent = []
     for row in rows:
         # ONLY WORKERS THE OPERATOR REGISTERED. touch_worker creates a row for
         # any name that calls a claim endpoint -- enabled, with an EMPTY

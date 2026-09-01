@@ -134,6 +134,16 @@ class AlertSweepTest(_DBFixture):
         self.assertEqual(fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n), [])
         self.assertEqual(n.sent, [])
 
+    def test_alerting_is_OFF_unless_switched_on(self):
+        """The default is off. Setting SEEKR_NTFY_URL for some other purpose
+        must not silently start paging somebody about download stacks."""
+        self._worker("stack2", silent_minutes=45)
+        n = _Notifier()
+        unset = {"SEEKR_NTFY_URL": "https://ntfy.sh/x"}   # no switch at all
+        self.assertEqual(
+            fleet.alert_sweep(self.db, _FakeSettings(**unset), notifier=n), [])
+        self.assertEqual(n.sent, [])
+
     def test_the_feature_switch_turns_it_off(self):
         self._worker("stack2", silent_minutes=45)
         n = _Notifier()
@@ -229,6 +239,53 @@ class AlertSweepTest(_DBFixture):
         again = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
         self.assertEqual([a["kind"] for a in again], ["down"])
         self.assertEqual(len(n.sent), 2)
+
+    def test_two_processes_sweeping_at_once_alert_ONCE(self):
+        """Two Seekr processes against one DB would each see the transition and
+        each send, so the operator gets the same page twice -- and N times for
+        N processes. The sweep takes a short lock; the loser does nothing.
+
+        Simulated by running two sweeps with no intervening state change, which
+        is what concurrency looks like from the DB's point of view: the second
+        sweep must find the lock held and decline.
+        """
+        self._worker("stack2", silent_minutes=45)
+
+        # The first sweep's notifier FAILS, so it records nothing -- the state
+        # is exactly as it was and the second sweep has every reason to alert.
+        # That is what makes this a test of the LOCK: with the lock removed the
+        # second sweep does alert, which an already-announced first sweep would
+        # have hidden. (Checked: the first version of this test passed with the
+        # lock deleted, because the second sweep had nothing left to say.)
+        failed = _Notifier(ok=False)
+        fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=failed,
+                          release_lock=False)
+        self.assertEqual(len(failed.sent), 1)
+        self.assertIsNone(self.db.get_alert_state("worker:stack2"))
+
+        working = _Notifier()
+        second = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=working)
+        self.assertEqual(second, [], "a concurrent sweep ran while one held the lock")
+        self.assertEqual(working.sent, [])
+
+    def test_a_lock_left_behind_by_a_crash_is_reclaimed(self):
+        """A process that dies holding the lock must not silence alerting for
+        ever. The lock ages out; it is a guard against a stampede, not a
+        distributed mutex."""
+        self._worker("stack2", silent_minutes=45)
+        # A lock stamped long ago, as a crashed process would leave.
+        self.db.set_alert_state(
+            "sweep:lock",
+            (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat())
+        n = _Notifier()
+        got = fleet.alert_sweep(self.db, _FakeSettings(**_ON), notifier=n)
+        self.assertEqual([a["kind"] for a in got], ["down"])
+
+    def test_the_lock_is_released_so_the_next_sweep_runs(self):
+        self._worker("stack1", silent_minutes=1)
+        s = _FakeSettings(**_ON)
+        fleet.alert_sweep(self.db, s, notifier=_Notifier())
+        self.assertIsNone(self.db.get_alert_state("sweep:lock"))
 
     def test_the_message_names_the_worker_and_how_long(self):
         self._worker("stack2", silent_minutes=45)

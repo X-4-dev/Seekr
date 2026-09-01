@@ -435,14 +435,25 @@ SECTIONS = (
                 value_type="url",
             ),
             Setting(
-                "SEEKR_ALERT_ON_WORKER_DOWN", KIND_PLAIN, "on",
+                "SEEKR_NTFY_TOKEN", KIND_SECRET, "unprotected topic",
+                "Bearer token for a PRIVATE ntfy topic. Leave blank for an "
+                "unprotected one, which is ntfy's own default and fine for an "
+                "unguessable topic name -- but a public topic is readable and "
+                "writable by anyone who learns it, so set this if the topic "
+                "carries anything you would not publish.",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_ALERT_ON_WORKER_DOWN", KIND_PLAIN, "off",
                 "Alert when a registered, enabled download stack has not "
-                "claimed, renewed or released for 30 minutes. At two stacks a "
-                "silently dead one halves throughput while every panel reads "
-                "healthy, so this is on by default. Needs SEEKR_NTFY_URL.",
+                "claimed, renewed or released for 30 minutes -- at two stacks "
+                "a silently dead one halves throughput while every panel reads "
+                "healthy. OFF by default, so setting SEEKR_NTFY_URL for "
+                "anything else does not start paging you about download "
+                "stacks. Needs SEEKR_NTFY_URL as well as this.",
                 editable=True,
                 value_type="bool",
-                default="1",
+                default="0",
             ),
         ),
     },

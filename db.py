@@ -3805,6 +3805,35 @@ class Database:
         with self._tx() as conn:
             conn.execute("DELETE FROM fleet_alerts WHERE key = ?", (key,))
 
+    def try_take_alert_lock(self, key: str, stamp: str,
+                            stale_before: str) -> bool:
+        """Take a short lock, or say somebody else holds it. Atomic.
+
+        Two Seekr processes against one database would each see the same
+        transition and each send, so the operator is paged N times for one
+        event. One INSERT-or-conditional-UPDATE settles it: SQLite serialises
+        the write, so exactly one caller sees rowcount 1.
+
+        A GUARD AGAINST A STAMPEDE, NOT A DISTRIBUTED MUTEX. A process that
+        dies holding it must not silence alerting for ever, so a lock stamped
+        before `stale_before` is taken anyway. The cost of being wrong is one
+        duplicate notification; the cost of a permanent lock is every future
+        alert.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO fleet_alerts (key, state, changed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    state = excluded.state,
+                    changed_at = excluded.changed_at
+                WHERE fleet_alerts.state < ?
+                """,
+                (key, stamp, stamp, stale_before),
+            )
+            return cur.rowcount > 0
+
     # ------------------------------------------------------------------
     # Worker registry (fleet phase 2)
     #

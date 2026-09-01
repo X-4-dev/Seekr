@@ -61,6 +61,18 @@ def send(db, settings_catalog, title: str, message: str, *,
     if tags:
         headers["Tags"] = tags
 
+    # A PRIVATE topic, when the operator wants one. Default is unprotected,
+    # which is ntfy's own default and fine for an unguessable topic name --
+    # but a public topic is readable AND writable by anyone who learns it, so
+    # the option has to exist.
+    #
+    # Omitted entirely when unset rather than sent empty: an empty
+    # Authorization header is not the same as no header, and some servers
+    # reject it outright rather than ignoring it.
+    token = (settings_catalog.resolve_effective(db, "SEEKR_NTFY_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
     try:
         resp = requests.post(url, data=message.encode("utf-8"),
                              headers=headers, timeout=_TIMEOUT_SECONDS)

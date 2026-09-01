@@ -64,6 +64,36 @@ class SendTest(unittest.TestCase):
             ok = notify.send(None, s, "t", "m")
         self.assertFalse(ok)
 
+    def test_a_token_becomes_a_bearer_header(self):
+        """ntfy protects a topic with a bearer token. Without this there is no
+        way to alert to a private topic at all -- and a public one is readable
+        and writable by anybody who guesses the name."""
+        s = _FakeSettings(SEEKR_NTFY_URL="https://ntfy.sh/x",
+                          SEEKR_NTFY_TOKEN="tk_secret")
+        with patch("notify.requests.post") as post:
+            post.return_value = MagicMock(status_code=200)
+            notify.send(None, s, "t", "m")
+        _args, kwargs = post.call_args
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tk_secret")
+
+    def test_no_token_sends_NO_authorization_header(self):
+        """The default is an unprotected topic. An empty Authorization header
+        is not the same as none: some servers reject it outright."""
+        s = _FakeSettings(SEEKR_NTFY_URL="https://ntfy.sh/x")
+        with patch("notify.requests.post") as post:
+            post.return_value = MagicMock(status_code=200)
+            notify.send(None, s, "t", "m")
+        _args, kwargs = post.call_args
+        self.assertNotIn("Authorization", kwargs["headers"])
+
+    def test_a_blank_token_sends_NO_authorization_header(self):
+        s = _FakeSettings(SEEKR_NTFY_URL="https://ntfy.sh/x", SEEKR_NTFY_TOKEN="   ")
+        with patch("notify.requests.post") as post:
+            post.return_value = MagicMock(status_code=200)
+            notify.send(None, s, "t", "m")
+        _args, kwargs = post.call_args
+        self.assertNotIn("Authorization", kwargs["headers"])
+
     def test_the_title_is_ascii_folded_for_the_header(self):
         """ntfy carries Title as an HTTP HEADER, and a raw non-ASCII header
         raises in requests or is silently mangled by the server. The BODY is
