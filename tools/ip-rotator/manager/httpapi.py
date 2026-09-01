@@ -38,7 +38,10 @@ def build_status(cfg, state, now: float) -> dict:
             "host": host,
             "reason": rec.rotating_reason,
             "since": rec.rotating_since,
-            "distinct_exits": rec.distinct_exits,
+            "last_signal_at": rec.last_signal_at,
+            # Named as in endpoints-rotating.txt: counted against a capped list,
+            # so exact up to the cap and an over-estimate beyond it.
+            "exits_counted": rec.distinct_exits,
             "probes_since_rotation": rec.probes_since_rotation,
             "ipv6_hits": rec.ipv6_hits,
             "last_ipv6_exit": rec.last_ipv6_exit,

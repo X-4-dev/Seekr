@@ -97,9 +97,17 @@ def check_exit_settled(proxy_url: str, host: str, *, host_egress_ip: str | None,
         sleep(settle_seconds)
 
     deadline = clock() + budget_seconds
+    attempt = 0
     while True:
+        # Only the FIRST attempt spends the admission burst. Every attempt but
+        # the last is discarded -- record_probe sees just the returned result --
+        # so re-sampling 8 addresses per retry buys evidence that is thrown
+        # away, while a lane still handshaking can retry several times inside
+        # the budget. Retries drop to the samples check_exit takes anyway.
         result = checker(proxy_url, host, host_egress_ip=host_egress_ip, cfg=cfg,
-                         session=session, samples=samples)
+                         session=session,
+                         samples=samples if attempt == 0 else cfg.exit_samples)
+        attempt += 1
         if result.status == "ok" or clock() >= deadline:
             return result
         sleep(settle_seconds or 1)

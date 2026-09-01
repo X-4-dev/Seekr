@@ -7,7 +7,7 @@ why every signal here is STICKY: once seen, it stands until an operator clears
 it, not until the next probe happens to look tidy.
 """
 from manager.config import load_config
-from manager.state import EndpointRecord, State
+from manager.state import EndpointRecord, State, iso
 
 CFG = load_config(None, env={})
 CFG_V6_OK = load_config(None, env={"ROTATOR_ALLOW_IPV6_EXITS": "true"})
@@ -242,3 +242,45 @@ def test_the_classification_warning_names_the_endpoint(caplog):
     with caplog.at_level("WARNING"):
         probe_ok(state, "auau.vpn-provider.example", [V4A, V4B, V4C])
     assert "auau.vpn-provider.example" in caplog.text
+
+
+def test_the_time_of_the_latest_signal_is_recorded():
+    """probes_since_rotation reads 0 forever for an endpoint that keeps tripping
+    a signal (off-a-record does, every probe), so on its own it cannot say
+    whether evidence is fresh or the endpoint was flagged months ago."""
+    state = State()
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0)
+    assert state.record("auau").last_signal_at is not None
+
+
+def test_a_later_signal_moves_that_time_while_the_original_since_stands():
+    state = State()
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0)
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0 + 7200)
+    rec = state.record("auau")
+    assert rec.rotating_since != rec.last_signal_at
+    assert rec.last_signal_at == iso(T0 + 7200)
+
+
+def test_a_quiet_probe_leaves_the_signal_time_alone():
+    state = State()
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0)
+    probe_ok(state, "auau", [V4A, V4A, V4A], now=T0 + 7200)
+    assert state.record("auau").last_signal_at == iso(T0)
+
+
+def test_a_probe_that_saw_no_addresses_is_not_evidence_of_stability():
+    """Seen live: hng's probes_since_rotation went to 1 on a probe that died
+    before the trace stage. A dead endpoint would drift towards looking settled
+    while actually being unreachable -- the counter must move only on evidence."""
+    state = State()
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0)
+    state.record_probe("auau", "dead", None, None, None, T0 + 60, CFG, exit_ips=())
+    assert state.record("auau").probes_since_rotation == 0
+
+
+def test_a_probe_that_saw_addresses_and_no_rotation_still_counts():
+    state = State()
+    probe_ok(state, "auau", [V4A, V4B, V4C], now=T0)
+    probe_ok(state, "auau", [V4A, V4A, V4A], now=T0 + 60)
+    assert state.record("auau").probes_since_rotation == 1

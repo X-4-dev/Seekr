@@ -7,7 +7,14 @@ one request and then black-hole the next -- so what is measured here is the
 SAMPLES, not a single address.
 """
 from manager.config import load_config
-from manager.exitcheck import DISCOGS_URL, MB_URL, TRACE_URL, check_exit
+from manager.exitcheck import (
+    DISCOGS_URL,
+    MB_URL,
+    TRACE_URL,
+    ProbeResult,
+    check_exit,
+    check_exit_settled,
+)
 
 CFG = load_config(None, env={})
 CFG_V6_OK = load_config(None, env={"ROTATOR_ALLOW_IPV6_EXITS": "true"})
@@ -148,3 +155,24 @@ def test_a_leak_is_still_a_leak_ahead_of_the_family_check():
     result = check_exit("http://p:8888", "uk-01", host_egress_ip="198.51.100.1",
                         cfg=CFG, session=session)
     assert result.status == "leak"
+
+
+def test_a_retry_does_not_repeat_the_admission_burst():
+    """The burst buys evidence, and a failed attempt's evidence is discarded --
+    only the final attempt's samples are recorded. So repeating 8 samples on
+    every retry inside the settle budget spends fetches that cannot be used."""
+    asked = []
+
+    def checker(proxy_url, host, *, host_egress_ip, cfg, session=None, samples=None):
+        asked.append(samples)
+        return ProbeResult(host, "dead", detail="still handshaking")
+
+    # Advances past the deadline on the third read, so the loop makes 3 attempts.
+    clock = iter([0.0, 1.0, 2.0, 999.0, 1000.0]).__next__
+    check_exit_settled("http://p:8888", "new-endpoint", host_egress_ip=None, cfg=CFG,
+                       budget_seconds=10, settle_seconds=0, sleep=lambda _s: None,
+                       clock=clock, checker=checker, samples=8)
+
+    assert asked[0] == 8, "the first attempt still fills the evidence budget"
+    assert all(a == CFG.exit_samples for a in asked[1:]), \
+        f"retries must drop to the free sample count, got {asked}"

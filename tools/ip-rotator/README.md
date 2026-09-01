@@ -550,15 +550,28 @@ pass, keep their reliability counters and keep their census row — so a provide
 re-homing one onto a fixed datacentre address shows up as `probes_since_rotation`
 climbing.
 
-Nothing lifts a flag automatically. `probes_since_rotation` is the evidence for
-that decision, not the decision:
+Read that counter carefully, though: it stays at **0** for as long as a signal
+keeps firing, and `off-a-record` fires on *every* probe while the exit is not
+the endpoint's own A record. So 0 does not mean "just flagged" — it is the
+normal reading for a still-rotating endpoint. `last_signal_at` is the freshness
+field; `probes_since_rotation` only starts climbing once the endpoint stops
+tripping every signal, which is exactly the re-homing case.
+
+Two other columns mean less than their names suggest, so they say so:
+`exits_counted` is exact up to the retained-address cap and an over-estimate
+beyond it (an evicted address seen again is counted twice), and `last_ok_exit`
+is the last address that *passed* a probe — measured live on 2026-09-01 the file
+read `203.0.113.11` while the most recent probe had seen `203.0.113.12`.
+
+Nothing lifts a flag automatically. `probes_since_rotation` and `last_signal_at`
+are the evidence for that decision, not the decision:
 
 ```bash
 # Stop first -- a live manager overwrites the file within ~30s. See Stopping.
 sudo docker stop -t 90 ip_rotator-manager
 sudo jq '.endpoints["auau.vpn-provider.example"] |= (.rotating = false
-  | .rotating_reason = null | .rotating_since = null | .exit_ips_seen = []
-  | .distinct_exits = 0 | .exit_off_a_record = false)' \
+  | .rotating_reason = null | .rotating_since = null | .last_signal_at = null
+  | .exit_ips_seen = [] | .distinct_exits = 0 | .exit_off_a_record = false)' \
   state/rotator-state.json > /tmp/s.json && sudo mv /tmp/s.json state/rotator-state.json
 sudo docker compose up -d rotator-manager
 ```

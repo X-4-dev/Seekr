@@ -61,6 +61,12 @@ class EndpointRecord:
     rotating: bool = False
     rotating_reason: str | None = None
     rotating_since: str | None = None
+    # When a signal LAST fired, as opposed to when the endpoint was first
+    # flagged. These differ, and the difference is the point: an endpoint that
+    # keeps tripping a signal (off-a-record trips on every probe while the exit
+    # stays off its A record) holds probes_since_rotation at 0 forever, so that
+    # counter alone cannot say whether the evidence is fresh or months old.
+    last_signal_at: str | None = None
     # Probes recorded since rotation evidence was last seen. This is the case
     # for "the provider re-homed it onto a fixed datacentre address" -- it
     # informs that decision and never lifts the bench by itself.
@@ -198,7 +204,11 @@ class State:
         make visible.
         """
         if not samples:
-            rec.probes_since_rotation += 1
+            # No addresses observed at all -- the probe died before the trace,
+            # which is absence of evidence, not evidence of stability. Counting
+            # it would drift an unreachable endpoint towards looking settled,
+            # which is the exact misreading probes_since_rotation exists to
+            # avoid. Seen live 2026-09-01 on hng.
             return
 
         signal: str | None = None
@@ -252,6 +262,7 @@ class State:
             return
 
         rec.probes_since_rotation = 0
+        rec.last_signal_at = iso(now)
         if not rec.rotating:
             rec.rotating = True
             rec.rotating_reason = signal

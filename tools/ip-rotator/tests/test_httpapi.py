@@ -76,7 +76,11 @@ def test_status_says_why_an_endpoint_was_benched():
     entry = build_status(CFG, state, T0)["rotating_endpoints"][0]
 
     assert entry["reason"] == "within-probe"
-    assert entry["distinct_exits"] == 3
+    # `exits_counted`, not `distinct_exits`: counted against a capped list, so
+    # exact up to the cap and an over-estimate beyond it. The name has to carry
+    # that, because /status is read by a human deciding what to do about it.
+    assert entry["exits_counted"] == 3
+    assert entry["last_signal_at"] is not None
 
 
 def test_status_reports_whether_ipv6_lanes_are_accepted():

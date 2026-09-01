@@ -125,3 +125,28 @@ def test_a_later_pass_refreshes_the_file(tmp_path):
     body = path.read_text()
     assert "off-a-record" in body
     assert "within-probe" not in body
+
+
+def test_the_exit_column_says_it_is_the_last_GOOD_exit():
+    """Measured live: the file read 203.0.113.11 while the most recent probe
+    had seen 203.0.113.12 -- exit_ip only updates on a successful probe. A
+    column called `last_exit` invites reading it as the latest observation."""
+    assert "last_ok_exit" in COLUMNS
+    assert "last_exit" not in COLUMNS
+
+
+def test_the_distinct_count_does_not_claim_to_be_exact():
+    """It is counted against a capped list, so a re-seen address that has been
+    evicted counts twice. Exact up to the cap, an over-estimate past it."""
+    assert "exits_counted" in COLUMNS
+    assert "distinct_exits" not in COLUMNS
+
+
+def test_the_time_of_the_latest_signal_is_a_column():
+    assert "last_signal_at" in COLUMNS
+
+
+def test_the_header_explains_a_permanently_zero_probes_since_rotation():
+    body = render(rotating_state(), T0)
+    header = "\n".join(l for l in body.splitlines() if l.startswith("#"))
+    assert "probes_since_rotation" in header and "off-a-record" in header

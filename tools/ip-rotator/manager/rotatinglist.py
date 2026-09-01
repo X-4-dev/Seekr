@@ -23,11 +23,20 @@ COLUMNS = (
     "host",
     "reason",
     "since",
-    "distinct_exits",
+    "last_signal_at",
+    # NOT "distinct_exits": counted against a capped list, so an address that
+    # was evicted and later seen again counts twice. Exact up to the cap, an
+    # over-estimate past it -- which only ever overstates rotation, and an
+    # endpoint minting that many addresses is rotating anyway.
+    "exits_counted",
     "probes_since_rotation",
     "ipv6_hits",
     "last_ipv6_exit",
-    "last_exit",
+    # NOT "last_exit": exit_ip is written only by a SUCCESSFUL probe, so this is
+    # the last address that actually worked, not the last one observed. Measured
+    # live 2026-09-01, the file read 203.0.113.11 while the most recent probe
+    # had seen 203.0.113.12 -- the old name invited exactly that misreading.
+    "last_ok_exit",
 )
 
 
@@ -36,6 +45,7 @@ def _row(host: str, rec) -> str:
         host,
         rec.rotating_reason or "?",
         rec.rotating_since or "?",
+        rec.last_signal_at or "-",
         rec.distinct_exits,
         rec.probes_since_rotation,
         rec.ipv6_hits,
@@ -64,6 +74,17 @@ def render(state, now: float) -> str:
         "#",
         "# The flag is sticky and is never cleared automatically: a rotating pool",
         "# answering one tidy address proves nothing about the next request.",
+        "#",
+        "# Reading the columns:",
+        "#   probes_since_rotation stays 0 for as long as a signal keeps firing,",
+        "#     and off-a-record fires on EVERY probe while the exit is not the",
+        "#     endpoint's own A record. So 0 does not mean 'just flagged' -- use",
+        "#     last_signal_at for freshness, and watch this climb if a provider",
+        "#     re-homes the endpoint onto a fixed datacentre address.",
+        "#   exits_counted is exact up to the retained-address cap and an",
+        "#     over-estimate beyond it (an evicted address seen again recounts).",
+        "#   last_ok_exit is the last address that PASSED a probe, which is not",
+        "#     necessarily the last address seen.",
         "#",
         f"# Rewritten after each completed sweep pass. Last: {iso(now)}",
         f"# columns: {'  '.join(COLUMNS)}  (tab-separated)",
