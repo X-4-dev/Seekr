@@ -150,6 +150,9 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_DEDUPE_ACROSS_SAME_NAMED` | No | When on (default), that same dedupe pass may also collapse a release held under a **same-named artist row**. MusicBrainz carries duplicate entities for one artist and the discovery importers add them by MBID, so the same release can end up under two rows — one marked owned by the scan, the other left unowned and re-wanted forever. A row must share a *multi-track* release before it is paired, so two genuinely different same-named artists (who can each have a single of the same name) are not merged. Set to `0` to keep the per-artist behaviour only. Applies live. |
 | `SEEKR_PROVE_IDENTITY` | No | The **identity gate**, on by default. Attach a cross-reference id to a new artist only when the evidence it arrived with *proves* that id; an unproven id is attached provisionally with its catalogue quarantined, and an id nothing supports is not attached at all. Off, an id is taken from a name search and attached unless an existing row provably contradicts it — which is how one artist's discography ends up under a same-named artist's row. **This is the only setting that can cause an artist not to be added at all.** Prefer editing it in the UI (a DB override beats this file and applies live). Applies live. See [Artist identity](#artist-identity-proving-a-cross-reference-id). |
 | `SEEKR_B2_REPORT_NAME_ORIGIN` | No | Report-only diagnostic, off by default. **It never writes.** On a re-POST of an artist seekr already holds, also re-prove the cross-reference ids that came from the old path's name search and log whether the evidence agrees with the id held or names a different one. Costs a full identity proof per source for most of the library, so turn it on for a deliberate scan or `import-collection` pass and off again. Needs `SEEKR_PROVE_IDENTITY` on and a reference set, which only the CLI builds. Applies live. |
+| `SEEKR_NTFY_URL` | No | Full [ntfy](https://ntfy.sh) topic URL for alerts, e.g. `https://ntfy.sh/my-seekr-alerts`. Blank (the default) disables alerting entirely — the panel still shows a stalled download stack, but nothing is sent. Applies live. |
+| `SEEKR_NTFY_TOKEN` | No | Bearer token for a **private** ntfy topic. Blank posts to an unprotected one, which is ntfy's own default and fine for an unguessable topic name — but a public topic is readable *and writable* by anyone who learns it. Env-only (secret). |
+| `SEEKR_ALERT_ON_WORKER_DOWN` | No | Alert when a registered, enabled [download stack](#more-than-one-download-stack) has not claimed, renewed or released an album for 30 minutes, and again when it returns. Default `0` (**off**), so setting a notification URL for anything else does not silently start paging you about download stacks. Needs `SEEKR_NTFY_URL` too. Applies live. |
 | `SEEKR_POPULAR_TRACKS_DEFAULT` | No | Default top-track count for the "popular releases only" want scope on the Add and Last.fm (tag/similar) importers: the albums containing the artist's N most-streamed tracks (Last.fm, Deezer fallback) are marked wanted. Range 1–100. Default: `10`. Applies live. |
 | `SEEKR_BUILD_SIMILAR_GRAPH` | No | When on (default), each artist sync stores that artist's Last.fm + ListenBrainz similar-artists list, powering the artist page's **Related Artists** strip and the **Discover** page. Set to `0` to skip the fetch and leave those lists empty. Applies live. See [Related artists & discovery](#related-artists--discovery). |
 | `SEEKR_SIMILAR_TTL_DAYS` | No | How long stored similar-artist edges stay fresh: a sync or backfill re-fetches an artist's related artists only once they're older than this, so re-syncs inside the window cost no extra API calls. Range 1–3650. Default: `30`. Applies live. |
@@ -933,9 +936,58 @@ curl -X POST http://localhost:8000/downloader/run
 curl -X POST http://localhost:8000/downloader/pause
 curl -X POST http://localhost:8000/downloader/resume
 # => {"ok": true, "command": "run", "signalled": true}
+
+# Queue a force import: Soularr pauses admission, waits for in-flight transfers
+# to reach a terminal state, imports everything staged, then restores whatever
+# pause state it found. Progress appears under `force_import` in the status.
+curl -X POST http://localhost:8000/downloader/import
 ```
 
 If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit with a "not configured" message; a Soularr 401/403 (key mismatch / no key configured on Soularr) or an unreachable host map to a `502` with an admin-facing reason rather than a generic error. `owned` state is **not** affected by any of this — it is reconciled by `seekr scan`, never by Soularr.
+
+### Download fleet
+
+The claim protocol and the worker registry behind [more than one download stack](#more-than-one-download-stack). Downloaders call the claim routes; the registry routes are operator-only.
+
+```bash
+# Lease up to `limit` wanted albums to a worker, in wanted order. Never leases
+# the same album to two workers. The album stays WANTED -- a claim is a lease,
+# not a state change -- so a lease that expires returns the album to the pool.
+curl -X POST http://localhost:8000/wanted/claim \
+     -H "Content-Type: application/json" \
+     -d '{"worker": "soularr2", "limit": 20}'
+# => {"albums": [...], "ttl_seconds": 600}
+
+# Keep holding them. Returns the ids seekr no longer agrees you hold, so a
+# partitioned worker can stop working albums that have been reassigned.
+curl -X POST http://localhost:8000/wanted/claim/renew \
+     -H "Content-Type: application/json" \
+     -d '{"worker": "soularr2", "album_ids": [11, 12]}'
+# => {"lost": [12], "ttl_seconds": 600}
+
+# Ask for particular albums back before importing them (the restart case:
+# downloaded, but this worker no longer holds the lease). Granted only if still
+# wanted and unheld -- which is what stops two stacks filing the same album.
+curl -X POST http://localhost:8000/wanted/claim/resume \
+     -H "Content-Type: application/json" \
+     -d '{"worker": "soularr2", "album_ids": [11]}'
+
+# Give them back -- finished, or paused and not going to start them.
+curl -X POST http://localhost:8000/wanted/claim/release \
+     -H "Content-Type: application/json" \
+     -d '{"worker": "soularr2", "album_ids": [11, 12]}'
+
+# The registry. Admin-only: worker identity is asserted, not authenticated, so
+# only an operator may set the base_url seekr's control plane will talk to.
+curl http://localhost:8000/downloader/workers
+curl -X PUT http://localhost:8000/downloader/workers/soularr2 \
+     -H "Content-Type: application/json" \
+     -d '{"base_url": "http://stack2:8265", "enabled": true}'
+# Forgetting a stack leaves its live claims alone: the reaper frees them on
+# expiry, exactly as for a worker that went quiet. Deleting them here would
+# hand the albums to another stack while the first is still downloading them.
+curl -X DELETE http://localhost:8000/downloader/workers/soularr2
+```
 
 ---
 
@@ -1504,13 +1556,35 @@ The control wiring is additive and removable without touching the data path:
 ### What the panel shows
 
 - **Liveness from the heartbeat, not the reported state.** A crashed daemon leaves its last `state` (e.g. `running`) frozen in its status file, so the panel keys off heartbeat *age* instead: a stale heartbeat renders as **Down** regardless of `state`. The threshold is generous (~15 min) because an idle daemon only heartbeats once per its poll interval (Soularr's default is 300s).
-- **Counts**: `admitted` (albums handed to slskd, downloading or queued), `transferring` (actively moving bytes), and `pending` (wanted backlog awaiting admission), plus version, cycle, slskd health, and last-cycle outcome when Soularr sends them.
+- **Counts**: `admitted` (albums handed to slskd, downloading or queued), `transferring` (actively moving bytes), `pending` (wanted backlog awaiting admission), and `importing` (downloaded, waiting on or inside the beets import — deliberately *not* counted in `admitted`, since an importing album holds no slskd slot), plus version, cycle, slskd health, and last-cycle outcome when Soularr sends them.
+- **Why it is paused, when it is.** Soularr reports `state: paused` for both an operator pause and its own disk-headroom gate, so the panel reads `pause_reason` to tell them apart: a disk pause is labelled as one, shows the free space left, and offers **Pause** rather than a **Resume** that could not help — it clears itself when space is freed. With more than one stack the pool headline reports capacity ("2 of 2 stacks up") instead, and the per-stack table names the one that is disk-paused.
 - **Not-configured / unreachable / run-once** states each render a friendly message rather than a blank panel — Soularr may legitimately be down, or in run-once/cron mode with no daemon reporting.
 
 ### What the controls do
 
 - **Run now** collapses Soularr's idle sleep and starts a cycle promptly.
-- **Pause** suspends admission of *new* albums; in-flight downloads finish and import normally (so after a pause you'll see `admitted`/`transferring` drain while `pending` holds). **Resume** re-enables admission.
+- **Pause** suspends admission of *new* albums; in-flight downloads finish and import normally (so after a pause you'll see `admitted`/`transferring` drain). **Resume** re-enables admission. A paused stack also stops claiming and hands back the albums it has not started, so the rest of the fleet can work them.
+- **Force import** pauses admission, waits for in-flight transfers to reach a terminal state, runs the import over everything staged, and then restores whatever pause state it found.
+
+### More than one download stack
+
+Soulseek allows one live session per account, and how many peers you can reach is bounded by your exit IP — so downloading faster means **more stacks**, not more threads. A **stack** is one slskd + one Soularr + one media tree, with its own Soulseek account and its own `worker_name`, all pointed at this one seekr. seekr stays the single source of truth for what is wanted; only the scarce things are multiplied.
+
+**Work is handed out by claim, not by fetching.** Each stack leases only what it can start now, and seekr never leases the same album to two stacks. A lease is renewed while the stack works and expires if it goes quiet, so an album whose stack dies or is stopped goes back in the pool **still wanted** — nothing is lost and nothing is downloaded twice. A stack that pauses (an operator, or its own disk-headroom gate) stops claiming and hands back what it has not started, so the rest of the fleet picks that work up instead of waiting behind it.
+
+**Register each stack** so the panel can see and drive it. Registration is operator-only and deliberately separate from claiming: a worker asserts its own name when it claims, so a worker that could also set its own `base_url` could point seekr's control plane at a host of its choosing.
+
+```bash
+curl -X PUT -H "X-API-Key: $SEEKR_API_KEY" -H "Content-Type: application/json" \
+     -d '{"base_url":"http://stack2:8265","enabled":true}' \
+     http://localhost:8000/downloader/workers/soularr2
+```
+
+An unregistered stack still claims and downloads, but it is invisible to the panel and to alerting — so register every one, or the fan-out silently stops covering it. With a fleet the panel's headline reports **capacity** ("2 of 2 stacks up") rather than one stack's state, a switcher scopes it to a single stack, and a per-stack table shows each one's state, heartbeat and live claim count.
+
+**A stack that stops taking work is the failure with no other symptom** — its API still answers, the wanted list still drains, just at half rate. Set `SEEKR_NTFY_URL` and `SEEKR_ALERT_ON_WORKER_DOWN=1` to be told once when a registered stack has not claimed, renewed or released for 30 minutes, and once more when it returns.
+
+**Four things must never be shared between stacks**, and each fails silently: the Soulseek account (one live session per username — the stacks disconnect each other and flap), the media tree (each imports the other's half-finished albums), Soularr's `/data` (its verification beets library and lock are per-stack by design), and `worker_name` (two stacks under one name renew and release each other's claims).
 
 The control buttons are admin-only and CSRF-protected like every other state-changing form. Under the hood the panel calls a small admin-only JSON proxy (`GET /downloader/status`, `POST /downloader/{run,pause,resume}`) that forwards to Soularr with the `X-API-Key` header — see the [API reference](#downloader-control). The status read never fails the page: an unreachable or misconfigured downloader comes back as a structured result, not a 500.
 

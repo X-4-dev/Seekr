@@ -9,7 +9,7 @@ This is a fork of [mrusse/soularr](https://github.com/mrusse/soularr) with subst
 ## How it works
 
 ```
-Seekr  ──(wanted list)──►  Soularr  ──(search)──►  SLSKD / Soulseek
+Seekr  ──(claimed albums)─►  Soularr  ──(search)──►  SLSKD / Soulseek
                                │                          │
                                │◄──(download progress)───┘
                                │
@@ -20,7 +20,13 @@ Seekr  ──(wanted list)──►  Soularr  ──(search)──►  SLSKD / S
 
 Each cycle:
 
-1. **Fetch** — pull the current wanted list from Seekr.
+1. **Claim** — lease a batch of wanted albums from Seekr, up to this stack's free
+   admission capacity. A claim is a *lease*, not a state change: the album stays wanted
+   until step 6 removes it, so a stack that dies returns its albums to the pool rather
+   than losing them. Soularr no longer pulls the whole wanted list to work from — with
+   more than one stack that made each of them work albums leased to another (see
+   [Running more than one stack](#running-more-than-one-stack)). The full list is still
+   fetched, but only to notice albums that have since been un-wanted.
 2. **Search** — for each album, run a Soulseek search via SLSKD and find matching peer directories. Select the best peer (lowest load, free upload slot, highest speed).
 3. **Enqueue** — send the download to SLSKD.
 4. **Monitor** — poll every 5 seconds. Classify each album as `not_started`, `downloading`, or `stalled`. Cancel and re-queue stalled albums; defer queued-but-not-started albums to the next run.
@@ -164,6 +170,12 @@ host_url = http://localhost:5000
 # Optional. Sent as X-API-Key on every outbound Seekr call. Required when
 # your Seekr instance enforces SEEKR_API_KEY; leave unset when it does not.
 # api_key = your_seekr_api_key
+# THIS STACK'S NAME IN THE FLEET. Identifies the worker that holds each claim,
+# so Seekr can tell one stack's leases from another's. Defaults to the container
+# hostname, which is usually right -- but state it explicitly if you run more
+# than one stack, because two stacks sharing a name renew and release each
+# other's claims and each keeps losing albums it is still downloading.
+# worker_name = soularr
 
 [Import]
 # Optional beets import backend. When true, completed albums are autotagged and
@@ -733,6 +745,34 @@ both lines to `<beets_config_dir>/config.yaml`:
 
 Soularr checks this at the first beets import of each run and logs a WARNING
 naming these exact lines when the plugin is not loaded.
+
+---
+
+## Running more than one stack
+
+Soulseek permits one live session per account, and peer diversity is bounded by your
+exit IP -- so the way to download faster is more stacks, not more threads. A **stack**
+is one slskd + one Soularr + one media tree, with its own Soulseek account and its own
+`worker_name`, all pointed at the same Seekr.
+
+Seekr hands work out by **claim**: each stack leases only what it can start now, and
+Seekr never leases the same album to two stacks. A lease is renewed while the stack is
+working and expires if it goes quiet, so an album whose stack dies returns to the pool
+still wanted. Register each stack with Seekr
+(`PUT /downloader/workers/<worker_name>`) so its panel can show and control it.
+
+**Four things must never be shared between stacks**, and each fails silently:
+
+| Shared by mistake | What happens |
+|---|---|
+| The Soulseek account | One live session per username: each stack's login disconnects the other and both flap. |
+| The media tree | Each stack imports the other's half-finished albums. |
+| Soularr's `/data` | The verification beets library and its lock are per-stack by design; sharing re-introduces the cross-host lock. |
+| `worker_name` | Two stacks renew and release each other's claims, so each keeps losing albums it is still downloading. |
+
+A paused stack -- whether an operator paused it or the disk-headroom gate did -- stops
+claiming and hands back everything it has not started, so the queue stays available to
+the stacks that can work it. See **Disk headroom** under [Daemon Mode](#daemon-mode).
 
 ---
 
