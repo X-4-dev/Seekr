@@ -94,6 +94,90 @@ services:
       - profile-net
 
   # --------------------------------------------------------------------------
+  # slskd2 — the fleet's SECOND Soulseek daemon (spec phase 4).
+  #
+  # Its own account, its own API key, its own state and download tree. It shares
+  # this host's IP with slskd, so this pair does NOT give the peer-set diversity
+  # the fleet exists for — that needs separate servers and comes with the
+  # production stack. What it does give is the thing that cannot be faked: two
+  # real workers claiming from one broker, and two real /completed trees for the
+  # PN pipeline to gather.
+  #
+  # SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD are slskd's environment names for
+  # soulseek.username / soulseek.password. VERIFY the login in the log after
+  # first boot; if slskd does not log in as the second account, put the
+  # credentials in slskd2/slskd.yml's soulseek: block instead. Do not leave it
+  # half-configured — slskd runs happily while logged out, and every search
+  # simply returns nothing, which reads as "the fleet found no matches".
+  # --------------------------------------------------------------------------
+  slskd2:
+    image: slskd/slskd:latest
+    container_name: slskd2
+    hostname: slskd2
+    environment:
+      - TZ=Etc/UTC
+      - SLSKD_REMOTE_CONFIGURATION=true
+      - SLSKD_DOWNLOADS_DIR=/app/downloads
+      - SLSKD_INCOMPLETE_DIR=/app/incomplete
+      - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
+      - SLSKD_SLSK_USERNAME=${SLSKD2_SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSKD2_SLSK_PASSWORD:-}
+    user: "1000:1000"
+    volumes:
+      - ./slskd2:/app:rw
+      - ./media2/slskd_downloads:/app/downloads
+      - ./slskd2/incomplete:/app/incomplete
+    restart: unless-stopped
+    networks:
+      - profile-net
+
+  # --------------------------------------------------------------------------
+  # soularr2 — the second download stack's Soularr. Same image as soularr; the
+  # whole difference is which slskd it drives, which media tree it writes, and
+  # the worker_name it claims under.
+  #
+  # /media is ./media2 here. The CONTAINER paths are identical on every stack on
+  # purpose: config.ini is then the same file bar three lines, and stack 3 is a
+  # copy of this block rather than a new path scheme.
+  # --------------------------------------------------------------------------
+  soularr2:
+    build:
+      context: ../soularr
+      dockerfile: Dockerfile
+    image: seekr-soularr:latest
+    container_name: soularr2
+    hostname: soularr2
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - DAEMON_MODE=true
+      - SCRIPT_INTERVAL=300
+      - API_ENABLED=true
+      - DISCOGS_TOKEN=${DISCOGS_TOKEN:-}
+    user: "1000:1000"
+    # 8266 on the host, 8265 in the container: Seekr reaches it over profile-net
+    # at http://soularr2:8265, and this publish is for host-side verification
+    # only, exactly as soularr's 8265 is.
+    ports:
+      - "127.0.0.1:8266:8265"
+    stop_grace_period: 60s
+    volumes:
+      - ./media2:/media
+      - ./soularr2:/data
+    depends_on:
+      - slskd2
+      - seekr
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - profile-net
+
+  # --------------------------------------------------------------------------
   # Seekr — built from local source. Serves the wanted list to Soularr and reads
   # Soularr's status/stats (SOULARR_URL). Runtime settings mirror the prod
   # docker-compose.yaml (loopback bind, healthcheck, cap_drop, limits). The DB
