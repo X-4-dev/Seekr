@@ -369,6 +369,38 @@ class QueryPlanTest(_QueueFixture):
         artist-table scan per candidate album."""
         self.assertIn("idx_artists_normalized_name", self._plan())
 
+    def _resume_plan(self, n=3) -> str:
+        """The RESUME query's plan, from the real string too.
+
+        A second query needs its own pin: it has a different shape (an IN list,
+        no LIMIT) and it runs on every resumed import, so it can regress
+        independently of the one above and would do so just as invisibly.
+        """
+        import db as db_module
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "EXPLAIN QUERY PLAN " + db_module._claim_select_sql(n),
+                (0, "w", "w", 0, *range(1, n + 1)),
+            ).fetchall()
+        return " | ".join(" ".join(str(c) for c in tuple(r)) for r in rows)
+
+    def test_the_resume_query_is_not_full_scanned(self):
+        plan = self._resume_plan()
+        for alias in ("SCAN al", "SCAN ar", "SCAN a2", "SCAN ar2", "SCAN c"):
+            self.assertNotIn(alias, plan, f"{alias} in resume plan: {plan}")
+
+    def test_the_resume_query_reaches_albums_by_primary_key(self):
+        """It is asked for specific ids, so it must SEARCH albums by rowid --
+        not walk the wanted index and filter. The whole point of the by-id form
+        is that it touches a handful of rows."""
+        plan = self._resume_plan()
+        self.assertTrue(
+            "al USING INTEGER PRIMARY KEY" in plan or "SEARCH al" in plan,
+            f"resume plan does not reach albums by id: {plan}")
+
+    def test_the_resume_query_still_uses_the_collision_guard_index(self):
+        self.assertIn("idx_artists_normalized_name", self._resume_plan())
+
 
 class ClaimRaceTest(_QueueFixture):
     def test_two_workers_claiming_at_once_never_both_get_one_album(self):

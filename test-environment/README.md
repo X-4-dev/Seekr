@@ -186,7 +186,7 @@ test-environment/
 ├── slskd2/slskd.yml         # stack 2's slskd — NO account here; it comes from .env (§1.1)
 ├── soularr2/config.ini      # stack 2's Soularr: worker_name soularr2, drives slskd2
 ├── agent-music/.gitkeep     # drop real music here for the collection-agent overlay (§12)
-├── e2e-harness/             # browser-driven E2E tests + live probes (53 files) — see §9.1
+├── e2e-harness/             # browser-driven E2E tests + live probes (60 files) — see §9.1
 └── README.md                # this file
 ```
 
@@ -572,7 +572,7 @@ docker compose logs -f soularr
 
 ### 9.1 `e2e-harness/` — driving the running stack
 
-The unit suite runs on the host against fakes. `e2e-harness/` is the other half: **53
+The unit suite runs on the host against fakes. `e2e-harness/` is the other half: **60
 tracked scripts that drive the stack you just started**, in a real browser or against
 the real source APIs. Nothing here is collected by pytest — each file is a standalone
 script with a `main()`, run deliberately, because each one costs real time, real
@@ -620,6 +620,10 @@ docker compose exec -e PYTHONPATH=/app:/tmp seekr python /tmp/test_core_ui.py
 | `test_identity.py` | The admin **Identity** page — the identity gate's four logs. Checks the rendered counts against the DB, and two things a unit test structurally cannot: that the page renders in **milliseconds at 2.4M `album_provenance` rows** (it took 3.1–7.5 s before m031's partial index), and that it holds **zero** forms/buttons/inputs *counted in the DOM* rather than grepped from the HTML. |
 | `test_remaining_paths.py` | The UI actions nothing else covers. |
 | `recon.py` | Dumps the actionable controls on each page, so a targeted test can be written against real selectors instead of guessed ones. |
+| `check_fleet_config.py` | **Fleet.** Static, no containers: does any stack share a Soulseek account, media tree, slskd, API key or worker_name? Run before bringing a stack up. See [§1.1](#11-the-fleet-more-than-one-download-stack). |
+| `probe_fleet.py` | **Fleet.** `workers` / `disjoint` / `guard` / `expiry` against the running stacks. `disjoint` also cross-references each stack's log against who holds the lease. |
+| `fleet_fixture.py` | **Fleet.** Runs *inside* the seekr container; builds and drops the duplicate-artist collision fixture through `db`'s own helpers. Driven by `probe_fleet.py guard`. |
+| `probe_import_fence.py` | **Fleet.** Runs *inside* a soularr container; drives the real import seam (`claims.may_import`) against the real Seekr. |
 | `reset_pw.py` | Resets a test account's password when you've locked yourself out. |
 
 #### Live probes (`probe_*.py`, `adjudicate_*.py`, `disamb.py`)
