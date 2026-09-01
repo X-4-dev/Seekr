@@ -50,6 +50,98 @@ If you've never seen this pipeline, here is the whole thing in one picture:
 load you profile.** Changing the load = changing which rows are flagged (see
 [§6 Controlling the load](#6-controlling-the-load)).
 
+### 1.1 The fleet: more than one download stack
+
+This stack runs **two** download stacks against one Seekr, because that is what the
+[multi-stack fleet design](../docs/superpowers/specs/2026-08-31-multi-stack-download-fleet-design.md)
+delivers: Soulseek accounts and IPs are the scarce resource, so those are multiplied and
+nothing else is.
+
+**A stack is** one slskd + one Soularr + one verification beets + one media tree, with
+its own Soulseek account and its own `worker_name`. Here:
+
+| Stack | slskd | Soularr | media tree | worker_name | Soularr API |
+|---|---|---|---|---|---|
+| 1 | `slskd` | `soularr` | `media/` | `soularr` | http://127.0.0.1:8265 |
+| 2 | `slskd2` | `soularr2` | `media2/` | `soularr2` | http://127.0.0.1:8266 |
+
+**Shared:** Seekr, the wanted list, `SEEKR_API_KEY`. **Never shared, and the four ways a
+fleet breaks silently:**
+
+- **The Soulseek account.** Soulseek permits one live session per username, so two stacks
+  on one account do not run slowly — each login disconnects the other and both flap.
+- **The media tree.** Two stacks under one `/media` import each other's half-finished
+  albums.
+- **The Soularr `/data`** (and so the verification beets library). Each stack's beets
+  pass is verification-only and ephemeral by design; sharing one re-introduces the
+  cross-host beets lock the whole design exists to avoid.
+- **The `worker_name`.** Two stacks under one name renew and release each other's claims,
+  so each keeps losing albums it is still downloading.
+
+`e2e-harness/check_fleet_config.py` refuses all four, statically, before you start
+anything.
+
+> **THE REGISTRATION TRAP.** `fleet.resolve_workers` returns the `download_workers` rows
+> only when at least one carries a `base_url`, and otherwise falls back to `SOULARR_URL`
+> as a worker named `default`. **Register every stack, or the unregistered ones vanish
+> from the fan-out** — they keep claiming and downloading while Seekr stops polling them
+> and the panel stops showing them. A stack that claims before being registered gets a
+> row with an *empty* `base_url` from `touch_worker`, and such a row is deliberately not
+> a worker.
+
+```bash
+# Register both (the test stacks' Soularr API is keyless; production's is not).
+for w in soularr soularr2; do
+  curl -s -X PUT -H "X-API-Key: example-seekr-api-key" -H "Content-Type: application/json" \
+       -d "{\"base_url\":\"http://$w:8265\",\"enabled\":true}" \
+       "http://127.0.0.1:8000/downloader/workers/$w"; echo
+done
+```
+
+#### The probes
+
+| Command | Answers |
+|---|---|
+| `python e2e-harness/check_fleet_config.py` | Static, no containers: does any stack share an account, a media tree, an slskd, an API key or a name? Run it before bringing a new stack up. |
+| `python e2e-harness/probe_fleet.py workers` | Are both stacks registered, reachable and in the fan-out? |
+| `python e2e-harness/probe_fleet.py disjoint` | Is any album claimed twice, is every stack actually taking work, and does `GET /wanted` still list claimed albums? |
+| `python e2e-harness/probe_fleet.py guard` | Two duplicate *artist* rows with one album title: is the twin withheld from a second worker while one worker may still hold both? Also pins that claimed albums carry `media`. |
+| `python e2e-harness/probe_fleet.py expiry` | Does a silent stack's lease expire, leaving the album **still wanted** and claimable by another stack? |
+
+All run on the **host** with the repo venv (`./.venv/Scripts/python.exe`), against the
+loopback ports. `probe_fleet.py guard` copies `e2e-harness/fleet_fixture.py` into the
+seekr container to build its fixture through `db`'s own helpers.
+
+#### Adding stack 3
+
+Nothing here hardcodes 2. In order:
+
+1. One entry in `STACKS` in `e2e-harness/check_fleet_config.py`.
+2. One entry in `STACKS` in `prepare-env.sh`.
+3. One `slskd3/slskd.yml` (no `soulseek:` block — the account goes in `.env`) and one
+   `soularr3/config.ini` (copy stack 2's; change `worker_name`, `[Slskd] host_url` and
+   `[Slskd] api_key`).
+4. `media3/{slskd_downloads,completed,to_review,duplicates}/.gitkeep`.
+5. One `.gitignore` block, copied from stack 2's.
+6. One `slskd3` + `soularr3` service pair in `docker-compose.yml` (host port 8267).
+7. `SLSKD3_SLSK_USERNAME` / `SLSKD3_SLSK_PASSWORD` in `.env` — a **new** unused Soulseek
+   username; slskd claims it on first login.
+8. `./prepare-env.sh` **before** the first `up`, then
+   `PUT /downloader/workers/soularr3`, then one more `Sources` entry in PN's config.
+
+#### Two deltas worth stating
+
+- **No stack's `/completed` is the collection.** This stack wires Seekr's
+  `SEEKR_MUSIC_ROOT` at `media/completed`, which is stack 1's `processed_dir` — the
+  pre-fleet shortcut. Under a fleet, `/completed` is what PN *gathers from*; the
+  collection is what the importing beets writes after PN ships into
+  `media/music_download`. **That importing beets is not modelled here**, so
+  `tools/pn-pipeline/verify-fleet-gather.ps1` asserts on the gathered destination tree
+  directly rather than through Seekr.
+- **Both stacks share this host's IP**, so this pair does not reproduce the peer-set
+  diversity the fleet exists for. It proves the *mechanism*; production provides the
+  separate servers and IPs.
+
 ---
 
 ## 2. Prerequisites
@@ -89,8 +181,10 @@ test-environment/
 ├── mark-wanted.sh           # curate the wanted list against the live container (repeatable)
 ├── mark_wanted.py           # the marker that runs *inside* the seekr container (invoked by ↑)
 ├── wanted-artists.txt       # the artist list mark-wanted.sh reads
-├── slskd/slskd.yml          # slskd config: real test Soulseek account + api key + slots
-├── soularr/config.ini       # Soularr config: pre-wired to seekr + slskd, prod-shaped tuning
+├── slskd/slskd.yml          # stack 1's slskd: real test Soulseek account + api key + slots
+├── soularr/config.ini       # stack 1's Soularr: pre-wired to seekr + slskd, prod-shaped tuning
+├── slskd2/slskd.yml         # stack 2's slskd — NO account here; it comes from .env (§1.1)
+├── soularr2/config.ini      # stack 2's Soularr: worker_name soularr2, drives slskd2
 ├── agent-music/.gitkeep     # drop real music here for the collection-agent overlay (§12)
 ├── e2e-harness/             # browser-driven E2E tests + live probes (53 files) — see §9.1
 └── README.md                # this file
@@ -99,9 +193,11 @@ test-environment/
 Generated at runtime (git-ignored; safe to delete when the stack is down):
 
 ```
-├── media/{slskd_downloads,completed,to_review,duplicates}/  # downloaded / imported / review-queue / already-in-library audio
-├── slskd/  (everything except slskd.yml)           # slskd's own db, logs, shares, state
-├── soularr/ (everything except config.ini)         # stats.db, caches, logs, beets config, lock
+├── media/{slskd_downloads,completed,to_review,duplicates}/  # stack 1: downloaded / imported / review-queue / already-in-library audio
+├── media2/{slskd_downloads,completed,to_review,duplicates}/ # stack 2: the same, on its own tree (§1.1)
+├── media/music_download/                           # where PN gathers BOTH stacks' output
+├── slskd/, slskd2/  (everything except slskd.yml)  # each slskd's own db, logs, shares, state
+├── soularr/, soularr2/ (except config.ini)         # stats.db, caches, logs, beets config, lock
 ├── agent-music/  (everything except .gitkeep)       # real music you serve via the §12 overlay
 └── build.log, *.log
 ```
@@ -256,8 +352,9 @@ Then confirm it's actually working — see [§8 Verifying end-to-end](#8-verifyi
 | Seekr web UI | http://127.0.0.1:8000/ui | user `admin` / password `seekr-dev-admin` |
 | Seekr API docs | http://127.0.0.1:8000/docs | — (`SEEKR_ENABLE_DOCS=1`) |
 | Seekr API | `http://127.0.0.1:8000` | header `X-API-Key: example-seekr-api-key` |
-| Soularr API/UI | http://127.0.0.1:8265 | keyless (see [delta #6](#production-fidelity-deltas)) |
-| slskd | **not published** — `docker exec slskd ...` only | web login `slskd`/`slskd` |
+| Soularr API/UI (stack 1) | http://127.0.0.1:8265 | keyless (see [delta #6](#production-fidelity-deltas)) |
+| Soularr API/UI (stack 2) | http://127.0.0.1:8266 | keyless — same daemon, second stack ([§1.1](#11-the-fleet-more-than-one-download-stack)) |
+| slskd | **not published** — `docker exec slskd ...` / `docker exec slskd2 ...` only | web login `slskd`/`slskd` |
 
 All host ports bind to `127.0.0.1` (loopback), matching prod. slskd is internal-only by
 design ([delta #2](#production-fidelity-deltas)).
