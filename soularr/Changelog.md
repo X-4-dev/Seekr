@@ -732,6 +732,22 @@ This stops NEW leases only; giving back the ones already held is the change belo
 
 ---
 
+### Fix: The documented "run now" signal killed the API sidecar (2026-09-01)
+
+Found while driving the disk-headroom gate live in the test environment, and unrelated to it.
+
+`docker kill -s USR1 <container>` is the documented low-latency "run now" wake, and `soularr.api._signal_daemon` sends the same signal. It works — the daemon wakes and refreshes — but `tini -g` delivers signals to the whole **process group**, which includes `run.sh`'s API-supervisor subshell and the `soularr.api` server it watches. Neither handles SIGUSR1, so the default disposition terminated **both**. The supervisor dying with its child is what made it permanent: nothing logged `soularr.api exited`, nothing restarted anything, and the API Seekr polls on :8265 stayed dead for the life of the container while the daemon carried on working normally. The panel then reports that stack "unreachable" — indistinguishable from Soularr itself being down, and precisely the failure the supervision was added to prevent.
+
+MEASURED on the test environment before the fix: `:8266` answered `200`, `docker kill -s USR1 soularr2`, then `000`, with `grep -c "soularr.api exited"` returning **0**.
+
+**The supervisor subshell now ignores USR1 and USR2.** Ignoring rather than trapping is the whole point: a signal set to ignore is inherited across `exec`, so the `python -u -m soularr.api` child is immune too. A *handler* would be reset to the default in the child, which would keep dying — just noisily, and with a 5s outage each time. USR2 is included because nothing uses it, so the first person to send one would have hit exactly the same silent death. The daemon is unaffected: the trap is scoped to that subshell, and the daemon installs a real USR1 handler of its own.
+
+Verified after the fix on the same stack: `200` before the signal, `200` after, zero restarts needed, and the daemon still logged `Received signal 10; waking daemon to run a cycle now`. `tests/test_startup.py::TestDaemonArgv::test_the_api_supervisor_survives_the_run_now_signal` runs the actual supervisor block out of `run.sh` against a group-delivered USR1, and fails if the guard is removed.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
 ### Feature: A paused stack gives back the work it has not started (2026-09-01)
 
 The other half of the fix above. Not claiming stops the leak growing; it does not free the window's worth of queue a stack is already holding when it pauses — and nothing else will, because a lease is renewed by the worker itself every 60s for as long as it lives.

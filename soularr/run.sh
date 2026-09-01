@@ -55,6 +55,27 @@ case "$(echo "${API_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" in
             #subshell and its current child. The trap runs once that child has
             #returned, which is what stops the loop restarting it on the way out.
             trap 'exit 0' TERM INT
+            #...and that same group delivery is why USR1/USR2 must be IGNORED here.
+            #SIGUSR1 is the documented low-latency "run now" wake for the DAEMON
+            #(`docker kill -s USR1 <container>`, api._signal_daemon), but tini -g
+            #delivers it to every process in the group -- including this supervisor
+            #and its child. Neither handles USR1, so the default disposition
+            #terminated BOTH: the subshell died with the server, so nothing logged
+            #"soularr.api exited" and nothing ever restarted it. One documented
+            #run-now silently removed the API Seekr polls for the life of the
+            #container, leaving /downloader/status reporting "unreachable" -- the
+            #exact failure the supervision above exists to prevent.
+            #MEASURED 2026-09-01: :8266 answered 200, `docker kill -s USR1` -> 000,
+            #with zero "exited" lines in the log.
+            #IGNORE rather than trap, deliberately: a signal set to ignore is
+            #inherited across exec, so `python -u -m soularr.api` below is immune
+            #too. A handler would be reset to the default in the child, which would
+            #keep dying (just noisily, and with a 5s outage each time).
+            #USR2 for the same reason: nothing uses it, so it would kill the sidecar
+            #exactly as silently the first time anyone sent one.
+            #The daemon is unaffected -- this trap is scoped to this subshell, and
+            #the daemon installs a real USR1 handler of its own regardless.
+            trap '' USR1 USR2
             while true; do
                 python -u -m soularr.api "$@"
                 status=$?
