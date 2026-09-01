@@ -206,13 +206,18 @@ Describe 'Remove-PnEmptySourceDirectory' {
         $t.Ended | Should -Be 1
     }
 
-    It 'closes the scan session even when a listing throws' {
+    It 'closes the scan session, and REPORTS, when a listing throws' {
+        # The contract changed with the fleet. A listing failure used to propagate out
+        # of the sweep; with N sources that would let one dead stack stop the others
+        # being swept at all. It is now reported as a skipped source, and the session
+        # is still closed on the way out.
         $t = New-FakeSourceTransfer -Tree @{ '' = @('A/') }
         $t.ThrowOnList = 'A'
-        { InModuleScope PnPipeline -Parameters @{ tt = $t } {
+        $r = InModuleScope PnPipeline -Parameters @{ tt = $t } {
             param($tt); Remove-PnEmptySourceDirectory -Transfer $tt -DeepRoots @('A')
-        } } | Should -Throw
-        $t.Ended | Should -Be 1
+        }
+        @($r.Skipped) | Should -Be @('default')
+        $t.Ended      | Should -Be 1
     }
 
     It 'counts a removal it could not make and carries on to the next entry' {

@@ -202,3 +202,131 @@ def get_records(raise_on_error=False) -> list:
         logger.info(f"Truncating to first {soularr.max_albums_per_run} record(s) per max_albums_per_run setting")
         records = records[:soularr.max_albums_per_run]
     return records
+
+
+def claim_records(limit, raise_on_error=False) -> list:
+    """Lease up to `limit` wanted albums from Seekr for this worker.
+
+    Replaces get_records' fetch-everything model: with more than one stack
+    running, an unclaimed list means every stack downloads every album.
+
+    `limit` is the caller's free admission-window capacity, so a worker asks
+    for exactly what it can start now. That is what keeps dispatch
+    work-conserving across process boundaries without anyone having to declare
+    which stack is faster.
+
+    On failure this returns [] by default, matching get_records. Pass
+    raise_on_error=True where an outage must stay distinguishable from an empty
+    result -- under claiming, empty is ALSO the normal answer when other
+    workers hold everything, so a caller that evicts state on empty needs the
+    distinction MORE than it did before, not less.
+    """
+    if limit <= 0:
+        return []
+    url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim"
+    payload = {"worker": soularr.worker_name, "limit": limit}
+    try:
+        response = requests.post(
+            url, headers=_seekr_headers(), json=payload, timeout=30)
+        response.raise_for_status()
+        body = response.json()
+    except requests.exceptions.RequestException as ex:
+        logger.error(f"Failed to claim records from Seekr at {url}: {ex}")
+        if raise_on_error:
+            raise
+        return []
+    except ValueError as ex:
+        logger.error(f"Seekr returned invalid JSON from {url}: {ex}")
+        if raise_on_error:
+            raise
+        return []
+    albums = body.get("albums") if isinstance(body, dict) else None
+    if not isinstance(albums, list):
+        # NOT an empty queue. Reading a malformed body as "no work available"
+        # would idle the stack silently, which is the failure-as-plausible-value
+        # shape this codebase keeps getting bitten by.
+        logger.error(
+            f"Seekr returned an unexpected claim payload from {url}: "
+            f"{type(body).__name__}")
+        if raise_on_error:
+            raise ValueError("Seekr returned an unexpected claim payload")
+        return []
+    logger.info(
+        f"Claimed {len(albums)} album(s) from Seekr as {soularr.worker_name}")
+    return albums
+
+
+def resume_claims_remote(album_ids):
+    """Ask Seekr for these PARTICULAR albums back. Returns the granted ones.
+
+    For a stack resuming a download it already made: a clean stop released the
+    lease, so by the time this worker imports, another stack may hold it. Seekr
+    applies the ordinary eligibility rules -- still wanted, not held by anyone
+    else, not the twin of an album another stack holds -- so an album that is no
+    longer wanted is refused, which is the point: some other stack delivered it,
+    and importing this copy would file a duplicate.
+
+    RAISES on transport failure, deliberately, exactly like renew_claims_remote.
+    The caller must be able to tell "Seekr says another stack holds it" from
+    "Seekr could not be reached". Returning [] for both would make an outage
+    look like a refusal, and every resumed album would be silently stranded.
+    """
+    album_ids = [int(a) for a in album_ids]
+    if not album_ids:
+        return []
+    url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim/resume"
+    response = requests.post(
+        url, headers=_seekr_headers(),
+        json={"worker": soularr.worker_name, "album_ids": album_ids},
+        timeout=30)
+    response.raise_for_status()
+    body = response.json()
+    albums = body.get("albums") if isinstance(body, dict) else None
+    if not isinstance(albums, list):
+        # NOT "nothing granted". A malformed body read as a refusal would
+        # strand an album this worker had every right to import.
+        raise ValueError(
+            f"Seekr returned an unexpected resume-claim payload from {url}: "
+            f"{type(body).__name__}")
+    return albums
+
+
+def renew_claims_remote(album_ids):
+    """Renew this worker's claims. Returns the ids Seekr says it does NOT hold.
+
+    RAISES on transport failure, deliberately. The caller must be able to tell
+    "Seekr says you lost album 7" from "Seekr could not be reached": the safe
+    response to the second is to abandon everything, and returning [] for both
+    would silently disable fencing across the whole fleet while looking
+    perfectly healthy.
+    """
+    url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim/renew"
+    response = requests.post(
+        url, headers=_seekr_headers(),
+        json={"worker": soularr.worker_name, "album_ids": sorted(album_ids)},
+        timeout=15)
+    response.raise_for_status()
+    body = response.json()
+    lost = body.get("lost") if isinstance(body, dict) else None
+    if not isinstance(lost, list):
+        raise ValueError("Seekr returned an unexpected renew payload")
+    return lost
+
+
+def release_claims_remote(album_ids):
+    """Release claims. Never raises -- a failed release costs one lease
+    interval of delay before the reaper does it anyway."""
+    if not album_ids:
+        return True
+    url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim/release"
+    try:
+        response = requests.post(
+            url, headers=_seekr_headers(),
+            json={"worker": soularr.worker_name,
+                  "album_ids": sorted(album_ids)},
+            timeout=15)
+        response.raise_for_status()
+        return True
+    except (requests.exceptions.RequestException, ValueError) as ex:
+        logger.warning(f"Failed to release {len(album_ids)} claim(s): {ex}")
+        return False

@@ -1,0 +1,204 @@
+<#
+    Phase 4: PN gathers TWO REAL download stacks into one destination.
+
+    verify-multisource.ps1 drives the same code against synthetic albums it
+    creates itself. This drives it against the real output of the two
+    test-environment stacks -- real artist and album names, real audio, real
+    directory shapes -- which is the last stage of the fleet that nothing has
+    exercised on real data.
+
+    DESTRUCTIVE, deliberately: PN's Pull deletes an album from its source
+    /completed as soon as a local copy verifies, which is exactly what
+    production does. It moves the two stacks' completed trees into
+    test-environment/media/music_download. Never point this at production.
+
+    Run:  powershell.exe -NoProfile -File C:\Users\you\PycharmProjects\seekr\tools\pn-pipeline\verify-fleet-gather.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+Import-Module "$PSScriptRoot\PnPipeline.psd1" -Force
+
+$fails = 0
+function Check {
+    param([string]$What, [scriptblock]$Test)
+    try {
+        $r = & $Test
+        if ($r) { Write-Host "  PASS  $What" -ForegroundColor Green }
+        else { Write-Host "  FAIL  $What" -ForegroundColor Red; $script:fails++ }
+    }
+    catch {
+        Write-Host "  FAIL  $What -- $($_.Exception.Message)" -ForegroundColor Red
+        $script:fails++
+    }
+}
+
+$repo    = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$testEnv = Join-Path $repo 'test-environment'
+$src1 = Join-Path $testEnv 'media\completed'
+$src2 = Join-Path $testEnv 'media2\completed'
+$dest = Join-Path $testEnv 'media\music_download'
+foreach ($p in @($src1, $src2, $dest)) {
+    if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p" }
+}
+
+# What each stack is holding BEFORE the gather, as leaf album names, so the
+# assertions below can name what should have moved.
+# Get-PnSourceStagePath is module-private, and the checks below run OUTSIDE
+# InModuleScope. Same rule, restated once here rather than reaching into the
+# module for one path: 'default' keeps the plain path, anything else is scoped.
+function Get-PnSourceStagePathLocal {
+    param([string]$InputDir, [string]$Source, [string]$RelPath)
+    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default') {
+        return [System.IO.Path]::Combine($InputDir, $RelPath)
+    }
+    $safe = ($Source -replace '[\\/:*?"<>|]', '_')
+    return [System.IO.Path]::Combine($InputDir, "_src_$safe", $RelPath)
+}
+
+function Get-AlbumLeaves {
+    param([string]$Root)
+    $out = New-Object System.Collections.ArrayList
+    foreach ($artist in @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue)) {
+        foreach ($alb in @(Get-ChildItem -LiteralPath $artist.FullName -Directory -ErrorAction SilentlyContinue)) {
+            [void]$out.Add("$($artist.Name)\$($alb.Name)")
+        }
+    }
+    return @($out)
+}
+
+$before1 = Get-AlbumLeaves -Root $src1
+$before2 = Get-AlbumLeaves -Root $src2
+Write-Host "stack1 holds $($before1.Count) album(s); stack2 holds $($before2.Count)"
+if (($before1.Count + $before2.Count) -eq 0) {
+    Write-Host "NOTHING TO GATHER. Let both stacks finish an album first." -ForegroundColor Yellow
+    exit 1
+}
+
+$root = Join-Path $env:TEMP ("pn-fleet-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$cfg = @{
+    Root = $root
+    BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+    StateDir   = (Join-Path $root 'state');   LogDir    = (Join-Path $root 'logs')
+    PnInputDir = (Join-Path $root '2process'); PnOutputDir = (Join-Path $root 'processed')
+    NtfyUrl = ''; BatchTargetTracks = 5000; BatchMaxGB = 500
+    MaxTransientAttempts = 3; CleanEmptySourceDirs = $true
+    MaxAlbumDisambiguation = 20; MaxOutputPathLength = 0
+    Sources = @(
+        @{ Name = 'stack1'; CompletedPath = $src1; LocalCompletedRoot = $src1 }
+        @{ Name = 'stack2'; CompletedPath = $src2; LocalCompletedRoot = $src2 }
+    )
+    Destination = @{ MusicDownloadPath = $dest; LocalMusicDownloadRoot = $dest }
+}
+foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+    New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
+}
+
+Write-Host "`n== Assemble across both stacks =="
+$sel = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+    param($c)
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try { Get-PnBatchSelection -Config $c -TransferSet $set } finally { $set.Dispose() }
+}
+$albums = @(@($sel.Units).Albums)
+Check 'no source was skipped' { @($sel.SkippedSources).Count -eq 0 }
+Check 'every album carries the stack it came from' {
+    @($albums | Where-Object { [string]::IsNullOrWhiteSpace($_.Source) }).Count -eq 0
+}
+Check 'each stack contributed exactly what it held' {
+    $s1 = @($albums | Where-Object { $_.Source -eq 'stack1' }).Count
+    $s2 = @($albums | Where-Object { $_.Source -eq 'stack2' }).Count
+    Write-Host "        stack1 $s1/$($before1.Count), stack2 $s2/$($before2.Count)"
+    ($s1 -eq $before1.Count) -and ($s2 -eq $before2.Count)
+}
+
+Write-Host "`n== Pull, then Ship, through the real phases =="
+$m = InModuleScope PnPipeline -Parameters @{ c = $cfg; u = @($sel.Units) } {
+    param($c, $u)
+    $mm = New-PnManifest -BatchId 'FLEET' -Units $u -Now (Get-Date)
+    Save-PnManifest -Config $c -Manifest $mm
+    $set = New-PnTransferSet -Config $c -Kind 'Local'
+    try {
+        $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $mm
+        # Platinum Notes is not available here, so the mastering step is skipped
+        # and the STAGED copies are shipped. The gather -- which stack an album
+        # came from, where it staged, and where it lands -- is what this
+        # verifies; PN itself is exercised by the production runbook.
+        foreach ($a in @($mm.Albums)) {
+            if ($a.Status -ne 'pending') { continue }
+            $src = Get-PnSourceStagePath -InputDir $c.PnInputDir `
+                       -Source ([string]$a.Source) -RelPath $a.RelPath
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $r = $set.Destination().PushAlbum($src, $a.RelPath)
+            Add-PnManifestProperty -Manifest $a -Name 'ShippedTo' -Value ([string]$r.RemotePath)
+        }
+        Save-PnManifest -Config $c -Manifest $mm
+    }
+    finally { $set.Dispose() }
+    return $mm
+}
+
+Check 'each stack staged into its own directory' {
+    $scoped = @(Get-ChildItem -LiteralPath $cfg.PnInputDir -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like '_src_*' })
+    $sources = @(@($m.Albums) | ForEach-Object { $_.Source } | Sort-Object -Unique)
+    Write-Host "        staged under: $((@($scoped | ForEach-Object { $_.Name }) -join ', '))"
+    $scoped.Count -eq $sources.Count
+}
+Check 'every album reached the destination' {
+    @(@($m.Albums) | Where-Object { [string]::IsNullOrWhiteSpace($_.ShippedTo) }).Count -eq 0
+}
+Check 'no stack name reached the destination' {
+    @(Get-ChildItem -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like '_src_*' }).Count -eq 0
+}
+Check 'both stacks emptied their completed trees' {
+    ((Get-AlbumLeaves -Root $src1).Count -eq 0) -and ((Get-AlbumLeaves -Root $src2).Count -eq 0)
+}
+Check 'where two albums shared a destination, they are the SAME release' {
+    # NOT "landed.Count >= before1 + before2". Two sources delivering the same
+    # release is the DUPLICATION case, and the design's 8.5 says so explicitly --
+    # converging them on one directory is the right outcome, not a loss. Both
+    # merges in the first real run were exactly that: stack1 had 5 of Pinups'
+    # 7 tracks and stack2 had all 7, so the gather ended on the complete copy;
+    # and both stacks held the same 31-track Homework.
+    #
+    # What must never happen is two DIFFERENT releases in one directory. Their
+    # track names would be disjoint, which is precisely what
+    # Test-PnDestinationFree keys on, so that is what this asserts.
+    $groups = @($m.Albums | Where-Object { $_.ShippedTo } |
+                Group-Object -Property ShippedTo | Where-Object { $_.Count -gt 1 })
+    Write-Host "        $($groups.Count) destination(s) received more than one album"
+    $bad = 0
+    foreach ($g in $groups) {
+        $sets = @()
+        foreach ($a in $g.Group) {
+            $staged = Get-PnSourceStagePathLocal -InputDir $cfg.PnInputDir `
+                          -Source ([string]$a.Source) -RelPath $a.RelPath
+            $names = @(@(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue) |
+                       ForEach-Object { $_.Name.ToLowerInvariant() })
+            $sets += , $names
+        }
+        $shared = @($sets[0] | Where-Object { $sets[1] -contains $_ })
+        $who = (@($g.Group | ForEach-Object { "$($_.Source):$($_.RelPath)" }) -join '  +  ')
+        if ($shared.Count -eq 0) {
+            Write-Host "        DIFFERENT RELEASES MERGED: $who" -ForegroundColor Red
+            $bad++
+        }
+        else {
+            Write-Host "        same release ($($shared.Count) shared track name(s)): $who"
+        }
+    }
+    $bad -eq 0
+}
+Check 'no album was lost: every one has a destination that exists' {
+    $missing = @($m.Albums | Where-Object {
+        (-not $_.ShippedTo) -or (-not (Test-Path -LiteralPath $_.ShippedTo)) })
+    $missing.Count -eq 0
+}
+
+Write-Host ""
+if ($fails -eq 0) { Write-Host "ALL CHECKS PASSED" -ForegroundColor Green }
+else { Write-Host "$fails CHECK(S) FAILED" -ForegroundColor Red }
+Write-Host "workspace left at $root for inspection"
+Write-Host "destination: $dest"
+exit $fails

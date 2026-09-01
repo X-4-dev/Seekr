@@ -1,0 +1,676 @@
+"""The download fleet: who the workers are, and calling all of them at once.
+
+`downloader.py` already talks to ONE Soularr and needs no changes -- every
+function there takes `base_url` as a parameter. This module supplies the list
+and folds the answers, so the two concerns stay apart: downloader.py knows how
+to talk to a stack, fleet.py knows how many there are.
+"""
+
+from __future__ import annotations
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from typing import Callable, NamedTuple
+
+import downloader
+import notify
+
+log = logging.getLogger("seekr.fleet")
+
+# Fan-out is parallel. Sequentially, N workers each with downloader.py's 5s read
+# timeout would make the status panel's worst case N x 5s, and the panel polls.
+_MAX_FANOUT_WORKERS = 8
+
+
+class Worker(NamedTuple):
+    name: str
+    base_url: str
+    api_key: str
+
+
+def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
+    """The stacks Seekr should talk to, in name order.
+
+    Registry rows that carry a base_url ARE the fleet. When there are none, the
+    single SOULARR_URL / SOULARR_API_KEY pair stands in as a worker called
+    `default`, so a deployment that never touches the registry behaves exactly
+    as it did before phase 2 -- that back-compat is a hard requirement, not a
+    convenience.
+
+    A row with an EMPTY base_url is deliberately not a worker. touch_worker
+    creates such rows for stacks that start claiming before an operator
+    registers them: they belong in the fleet view (an unexpected stack is
+    exactly what an operator needs to see) but they cannot be queried, and
+    including them would render them as permanently unreachable.
+    """
+    # `rows` lets a caller that already read the registry pass it in, so one
+    # status poll does not read the same handful of rows three times over.
+    if rows is None:
+        rows = db.list_workers(enabled_only=True)
+    workers = [
+        Worker(r["name"], r["base_url"], r["api_key"])
+        for r in rows if r["enabled"] and (r["base_url"] or "").strip()
+    ]
+    if workers:
+        return workers
+    base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
+    if not base_url:
+        return []
+    api_key = settings_catalog.resolve_effective(db, "SOULARR_API_KEY") or ""
+    return [Worker("default", base_url, api_key)]
+
+
+def fan_out(workers: list[Worker], call: Callable[[Worker], dict]) -> dict:
+    """Run `call` for every worker in parallel; return {name: result}.
+
+    A worker whose call RAISES gets a rendered error rather than taking the
+    whole fan-out down. downloader.py's functions are already written never to
+    raise, so this is a backstop for a bug in them -- but the panel polls, and
+    one malformed worker must not blank the page for the rest.
+    """
+    if not workers:
+        return {}
+
+    def _one(worker: Worker) -> tuple[str, dict]:
+        try:
+            return worker.name, call(worker)
+        except Exception as exc:                      # noqa: BLE001
+            log.exception("fleet call failed for worker %s", worker.name)
+            return worker.name, {
+                "configured": True,
+                "reachable": False,
+                "error": f"seekr failed to query this worker: {exc}",
+            }
+
+    with ThreadPoolExecutor(
+        max_workers=min(_MAX_FANOUT_WORKERS, len(workers)),
+        thread_name_prefix="fleet",
+    ) as pool:
+        return dict(pool.map(_one, workers))
+
+
+# The live gauges the status panel renders. Summed across reachable workers so
+# the pool's numbers describe the POOL: at N=2 one stack's `pending` is half the
+# answer, and the panel has nowhere else to say so. A gauge no reachable worker
+# reports is left ABSENT rather than set to 0 -- the panel renders absent as
+# '—' and 0 as '0', and a Soularr build predating a field must not be made to
+# claim an empty queue.
+_POOL_GAUGES = ("admitted", "transferring", "pending", "importing")
+
+
+def _representative(results: dict, up: list[str]) -> str:
+    """The worker whose flat keys stand in for the pool's.
+
+    The freshest healthy one: `state`, `version`, `cycle`, `slskd_healthy` and
+    `force_import` describe a single daemon and cannot be aggregated, so the
+    pool answers with the stack most likely to be telling the truth right now.
+    Falls back to any worker when none is up, purely so the shape stays whole.
+    """
+    candidates = up or sorted(results)
+
+    def key(name: str):
+        age = results[name].get("heartbeat_age")
+        has_age = isinstance(age, (int, float)) and not isinstance(age, bool)
+        return (not has_age, age if has_age else 0.0, name)
+
+    return min(candidates, key=key)
+
+
+def _numbers(results: dict, names, key: str) -> list:
+    """Every numeric value of `key` across `names`. Bools are not numbers here:
+    bool is an int in Python, and a flag folded into a sum reads as a count."""
+    out = []
+    for name in names:
+        value = results[name].get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        out.append(value)
+    return out
+
+
+# A worker claims or renews at least every claim_renew_interval (60s), so half
+# an hour of silence is ~30 missed heartbeats: comfortably not a blip, and well
+# short of the point where an operator would rather have found out sooner.
+STALE_WORKER_SECONDS = 1800
+
+
+def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
+                  now=None, rows=None) -> list[dict]:
+    """Enabled workers that have not claimed, renewed or released recently.
+
+    This catches the failure a reachability check CANNOT: a stack whose API
+    still answers but whose daemon has stopped taking work. At two stacks that
+    is half the fleet's throughput gone while every panel reads healthy and the
+    wanted list still drains -- just at half rate, with nothing saying why.
+
+    Disabled workers are never reported: an operator who took a stack out does
+    not want to be told about it on every poll, and an alert that fires for an
+    intended state teaches people to ignore the alert.
+    """
+    now = now or datetime.now(timezone.utc)
+    if rows is None:
+        rows = db.list_workers(enabled_only=True)
+    out = []
+    for row in rows:
+        if not row["enabled"]:
+            continue
+        try:
+            seen = datetime.fromisoformat(row["last_seen"])
+        except (TypeError, ValueError):
+            # An unparseable stamp is not evidence of silence. Skip it rather
+            # than alerting on a formatting bug.
+            log.warning("worker %s has an unparseable last_seen: %r",
+                        row["name"], row.get("last_seen"))
+            continue
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        silent = (now - seen).total_seconds()
+        if silent > max_silence_seconds:
+            out.append({"name": row["name"], "last_seen": row["last_seen"],
+                        "silent_for": silent})
+    return sorted(out, key=lambda w: w["name"])
+
+
+# The subject key for a worker's alert state. Prefixed so fleet_alerts can hold
+# other subjects later without a migration.
+def _worker_alert_key(name: str) -> str:
+    return f"worker:{name}"
+
+
+def _deliver(send, db, settings_catalog, title, message, **kw) -> bool:
+    """Call the notifier, swallowing anything it throws.
+
+    A FAILED SEND IS NOT RECORDED AS SAID. If it were, one ntfy blip would lose
+    the alert for ever: the state would read 'down' as though announced, and
+    the transition that triggers it never happens again.
+    """
+    try:
+        return bool(send(db, settings_catalog, title, message, **kw))
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert notifier raised")
+        return False
+
+
+# How long one sweep may hold the lock before another process assumes it died.
+# Generously longer than a sweep takes (a handful of DB reads and at most a few
+# HTTP posts, each capped at notify._TIMEOUT_SECONDS) and far shorter than
+# STALE_WORKER_SECONDS, so a crashed holder costs at most one missed sweep.
+_SWEEP_LOCK_SECONDS = 120
+_SWEEP_LOCK_KEY = "sweep:lock"
+
+
+def alert_sweep(db, settings_catalog, *, notifier=None, now=None,
+                release_lock=True) -> list[dict]:
+    """Say a stack has stopped taking work -- once -- and say when it comes back.
+
+    ON TRANSITIONS ONLY. A stack stays down until somebody fixes it, so one
+    notification per sweep would train the operator to mute the channel, and
+    that costs every future alert including the ones about something else. The
+    last state announced per worker lives in fleet_alerts, which survives a
+    restart so a reboot does not re-announce a stack already known to be down.
+
+    Returns what it decided to send, so a caller (and a test) can see the
+    decision without reading the notifier. NEVER RAISES: this runs on a
+    background thread, and an exception here would kill it and silence every
+    future alert -- the exact failure the alert exists to prevent.
+    """
+    send = notifier or notify.send
+
+    if not notify.configured(db, settings_catalog):
+        return []
+    # OFF UNLESS SWITCHED ON. Tested positively, not by excluding falsy
+    # spellings: an operator who sets SEEKR_NTFY_URL for some other purpose
+    # must not silently start being paged about download stacks, and an unset
+    # or unrecognised value has to mean off rather than on.
+    enabled = (settings_catalog.resolve_effective(
+        db, "SEEKR_ALERT_ON_WORKER_DOWN") or "").strip().lower()
+    if enabled not in ("1", "true", "yes", "on"):
+        return []
+
+    # ONE SWEEP AT A TIME. Two Seekr processes against one database would each
+    # see the same transition and each send, paging the operator N times for
+    # one event. `release_lock=False` lets a test hold it and watch the next
+    # sweep decline.
+    moment = now or datetime.now(timezone.utc)
+    try:
+        if not db.try_take_alert_lock(
+                _SWEEP_LOCK_KEY, moment.isoformat(),
+                (moment - timedelta(seconds=_SWEEP_LOCK_SECONDS)).isoformat()):
+            return []
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert sweep could not take its lock")
+        return []
+
+    try:
+        return _alert_sweep_locked(db, settings_catalog, send, now, [])
+    finally:
+        if release_lock:
+            try:
+                db.clear_alert_state(_SWEEP_LOCK_KEY)
+            except Exception:                             # noqa: BLE001
+                log.exception("fleet alert sweep could not release its lock")
+
+
+def _alert_sweep_locked(db, settings_catalog, send, now, sent) -> list[dict]:
+    """The sweep proper, with the lock held. Split out so the lock is released
+    on every path out, including a raise."""
+    try:
+        rows = db.list_workers(enabled_only=True)
+        stale = {w["name"]: w for w in stale_workers(db, now=now, rows=rows)}
+    except Exception:                                     # noqa: BLE001
+        log.exception("fleet alert sweep could not read the worker registry")
+        return []
+
+    for row in rows:
+        # ONLY WORKERS THE OPERATOR REGISTERED. touch_worker creates a row for
+        # any name that calls a claim endpoint -- enabled, with an EMPTY
+        # base_url -- so one typo'd worker name in one API call would otherwise
+        # alert for ever. MEASURED 2026-09-01: two rows left by ad-hoc curl
+        # calls while testing an endpoint were being reported as stalled
+        # download stacks.
+        #
+        # Narrowed HERE and not in stale_workers: the panel should keep showing
+        # them, because a stack that is claiming but was never registered is
+        # exactly what an operator needs to see. It is only worth WAKING
+        # somebody for a stack they deployed.
+        if not (row.get("base_url") or "").strip():
+            continue
+        name = row["name"]
+        key = _worker_alert_key(name)
+        try:
+            was = db.get_alert_state(key)
+        except Exception:                                 # noqa: BLE001
+            log.exception("could not read alert state for %s", name)
+            continue
+
+        if name in stale and was != "down":
+            minutes = int(stale[name]["silent_for"] // 60)
+            title = "Download stack stopped taking work"
+            message = (
+                f"{name} has not claimed, renewed or released an album for "
+                f"{minutes} minutes (last seen {stale[name]['last_seen']}). "
+                f"The fleet is still running, at reduced capacity, and nothing "
+                f"else will say so."
+            )
+            if _deliver(send, db, settings_catalog, title, message,
+                        priority="high", tags="warning"):
+                db.set_alert_state(key, "down")
+                sent.append({"key": key, "kind": "down",
+                             "title": title, "message": message})
+
+        elif name not in stale and was == "down":
+            title = "Download stack is taking work again"
+            message = f"{name} is claiming again."
+            if _deliver(send, db, settings_catalog, title, message,
+                        tags="white_check_mark"):
+                # CLEARED, not set to "up": absent is the resting state, so a
+                # worker that has never been down and one that recovered are
+                # the same row, and the table stays the size of the problem
+                # rather than the size of the fleet.
+                db.clear_alert_state(key)
+                sent.append({"key": key, "kind": "recovered",
+                             "title": title, "message": message})
+
+    return sent
+
+
+def status(db, settings_catalog, *, status_fn=None) -> dict:
+    """Pool status, with each worker's own status beside it.
+
+    The TOP-LEVEL keys are the pool view and keep the exact shape
+    downloader.status returns for one stack, because web.py's panel reads them
+    flat and an existing deployment must keep rendering unchanged. Per-worker
+    detail is additive, under `workers`.
+
+    The pool is reachable while ANY worker is (spec 7.2). At N=2 reporting a
+    fleet as down because one stack died would call a 50% capacity loss a total
+    outage, and an operator would go looking for the wrong fault.
+    """
+    status_fn = status_fn or downloader.status
+    # ONE registry read, shared with stale_workers below. The panel polls every
+    # 5s and this used to read the same handful of rows three times per poll.
+    rows = db.list_workers(enabled_only=True)
+    workers = resolve_workers(db, settings_catalog, rows=rows)
+    if not workers:
+        return {
+            "configured": False,
+            "reachable": False,
+            "error": "no download workers: set SOULARR_URL or register one",
+            "workers": {},
+            "worker_count": 0,
+            "workers_up": 0,
+            "workers_down": 0,
+            # Always present: web.py's view copies it through an ALLOWLIST, and
+            # an absent key would reach the template as Undefined -- falsy --
+            # hiding the warning forever rather than erroring once.
+            "stale_workers": [],
+        }
+    results = fan_out(workers, lambda w: status_fn(w.base_url))
+    up = sorted(n for n, r in results.items() if r.get("reachable"))
+    down = sorted(n for n in results if n not in up)
+
+    # Start from one worker's whole payload rather than building a fresh dict:
+    # `_downloader_view` is an ALLOWLIST over flat keys (exists, state, version,
+    # force_import, ...), and anything missing reaches the template as Undefined
+    # -- which is falsy, so a pool dict carrying only configured/reachable would
+    # render every fleet as "No daemon" with no error anywhere.
+    pool = dict(results[_representative(results, up)])
+    pool.update({
+        "configured": True,
+        "reachable": bool(up),
+        "workers": results,
+        "worker_count": len(workers),
+        "workers_up": len(up),
+        "workers_down": len(down),
+        "error": None,
+    })
+
+    # A daemon exists if ANY live stack has one, and the pool is stale only when
+    # EVERY live stack is: the panel treats `stale` as Down regardless of state,
+    # so one frozen daemon beside a healthy one must not read as a dead fleet.
+    pool["exists"] = any(results[n].get("exists") for n in up)
+    pool["stale"] = bool(up) and all(results[n].get("stale") for n in up)
+    ages = _numbers(results, up, "heartbeat_age")
+    # The FRESHEST, not the worst: the honest pool-level answer to "is anything
+    # alive" -- the per-worker rows carry each stack's own.
+    pool["heartbeat_age"] = min(ages) if ages else None
+
+    for gauge in _POOL_GAUGES:
+        values = _numbers(results, up, gauge)
+        if values:
+            pool[gauge] = sum(values)
+        else:
+            pool.pop(gauge, None)
+
+    if down:
+        # Name the SHAPE of the degradation, not one worker's message. With a
+        # fleet, "connection refused" from whichever worker answered last tells
+        # an operator nothing about how much capacity is gone.
+        pool["error"] = (
+            f"{len(down)} of {len(workers)} download stack(s) unreachable: "
+            + ", ".join(down)
+        )
+    # Independent of reachability on purpose: a stack whose API answers while
+    # its daemon has stopped claiming is invisible to every other signal here.
+    pool["stale_workers"] = stale_workers(db, rows=rows)
+    return pool
+
+
+def _fold_errors(results: dict) -> str | None:
+    """One message from the workers' own, or None.
+
+    A reachable stack still reports things the pool cannot infer -- a snapshot
+    too old to believe, a Soularr with no /api/queue. Nothing is unreachable in
+    those cases, so the pool has no message of its own, and dropping the
+    worker's would leave the page's notice blank. At N=1 it passes through
+    verbatim, which is what keeps the single-stack wording unchanged.
+    """
+    named = [(n, results[n].get("error")) for n in sorted(results)]
+    named = [(n, e) for n, e in named if e]
+    if not named:
+        return None
+    if len(results) == 1:
+        return named[0][1]
+    return "; ".join(f"{n}: {e}" for n, e in named)
+
+
+def queue(db, settings_catalog, *, queue_fn=None) -> dict:
+    """Every worker's live queue, unioned, each album tagged with its worker.
+
+    `supported` is True when ANY worker answers /api/queue, for the same reason
+    the pool is reachable while any worker is: one old or wedged stack must not
+    hide the live state of the rest. `stale` is the mirror image -- true only
+    when EVERY live worker's snapshot is too old, since one frozen stack must
+    not cost the operator the live column for the others.
+    """
+    queue_fn = queue_fn or downloader.queue
+    workers = resolve_workers(db, settings_catalog)
+    if not workers:
+        # A fleet with no workers IS an unconfigured downloader, and
+        # downloader.py already owns that answer -- shape, wording and all.
+        # Inventing a second phrasing here would give the Queue page two ways
+        # to say the same thing and let them drift apart.
+        result = dict(queue_fn(None, None))
+        result.setdefault("albums", [])
+        result.update({"workers": {}, "worker_count": 0})
+        return result
+    results = fan_out(workers, lambda w: queue_fn(w.base_url, w.api_key))
+    albums = []
+    for name in sorted(results):
+        for album in (results[name].get("albums") or []):
+            # Tagged, not merged blindly: "which stack is pulling this" is the
+            # question the Queue page exists to answer once there is more than
+            # one. Copied so a worker's own result dict is never mutated.
+            albums.append({**album, "worker": name})
+    up = [n for n, r in results.items() if r.get("reachable")]
+    down = sorted(n for n in results if n not in up)
+    return {
+        "configured": True,
+        "reachable": bool(up),
+        "supported": any(r.get("supported") for r in results.values()),
+        "stale": bool(up) and all(results[n].get("stale") for n in up),
+        "albums": albums,
+        "workers": results,
+        "worker_count": len(workers),
+        "error": (f"{len(down)} of {len(workers)} download stack(s) "
+                  f"unreachable: " + ", ".join(down)) if down
+                 else _fold_errors(results),
+    }
+
+
+def _command_error(action, workers, results, failed) -> str | None:
+    """Why a control action did not take, in the terms the operator needs.
+
+    At ONE stack its own message is the whole truth: "1 of 1 stack(s) did not
+    accept 'pause': default" tells an operator nothing they did not already
+    know, and hides the "Soularr unreachable: timed out" that would. With a
+    fleet the shape leads -- how much capacity refused -- with each stack's own
+    reason beside its name.
+    """
+    if not failed:
+        return None
+    details = []
+    for name in failed:
+        body = results[name].get("body") or {}
+        details.append((name, body.get("error") or results[name].get("error")))
+    if len(workers) == 1:
+        return (details[0][1]
+                or f"the download stack did not accept '{action}'")
+    return (f"{len(failed)} of {len(workers)} stack(s) did not accept "
+            f"'{action}': "
+            + ", ".join(f"{n} ({m})" if m else n for n, m in details))
+
+
+def command(db, settings_catalog, action, *, worker=None,
+            command_fn=None) -> tuple[int, dict]:
+    """Send a control action to the whole pool, or to one named worker.
+
+    Status codes carry the fleet-shaped outcome, because "did my pause take
+    effect" now has three answers rather than two:
+      200 - every targeted worker accepted it
+      207 - some did, some did not (partial; the body names which)
+      502 - none did, and at least one blamed its upstream
+      400 - none did, and every one of them said "you have not configured this"
+      404 - the named worker is not a registered, enabled, reachable stack
+
+    404 rather than a silent success matters: an operator pausing a mistyped
+    worker name would otherwise believe a stack was paused while it carried on
+    downloading.
+    """
+    command_fn = command_fn or downloader.command
+    workers = resolve_workers(db, settings_catalog)
+    if worker is not None:
+        workers = [w for w in workers if w.name == worker]
+        if not workers:
+            return 404, {"error": f"no such download worker: {worker}",
+                         "results": {}, "ok": 0, "failed": []}
+    if not workers:
+        # A fleet with no workers IS an unconfigured downloader, and
+        # downloader.command already owns that answer -- its 400, and its
+        # wording. Asking it rather than inventing a second phrasing keeps the
+        # single-stack contract exactly: a configuration fault stays a 400, and
+        # never becomes a 502 that sends an operator hunting a dead host.
+        code, body = command_fn(None, None, action)
+        return code, {**body, "results": {}, "ok": 0, "failed": []}
+
+    def _call(w: Worker) -> dict:
+        code, body = command_fn(w.base_url, w.api_key, action)
+        return {"code": code, "body": body}
+
+    results = fan_out(workers, _call)
+    # fan_out's error backstop returns a dict with NO `code`, so a worker whose
+    # call raised falls into `failed` on its own -- which is the right answer
+    # and needs no extra branch.
+    ok = [n for n, r in results.items() if r.get("code") == 200]
+    failed = sorted(n for n in results if n not in ok)
+    if not ok:
+        # A UNANIMOUS 4xx is carried up rather than flattened to 502: every
+        # stack saying "set SOULARR_API_KEY" is a configuration fault, and
+        # relabelling it as a bad gateway sends the operator to look for a dead
+        # host. A mixed or 5xx outcome is a genuine upstream failure.
+        codes = {r.get("code") for r in results.values()}
+        only = codes.pop() if len(codes) == 1 else None
+        code = only if isinstance(only, int) and 400 <= only < 500 else 502
+    elif failed:
+        code = 207
+    else:
+        code = 200
+    return code, {"results": results, "ok": len(ok), "failed": failed,
+                  "error": _command_error(action, workers, results, failed)}
+
+
+# Time-ordered lists in a stats payload, and the key each entry is dated by.
+# Merged across workers rather than taken from one, because showing a single
+# stack's recent imports as though they were the fleet's silently halves the
+# history an operator is reading.
+_STATS_FEEDS = (("imports", "recorded_at"), ("failures", "recorded_at"))
+
+
+def _merge_feed(results, names, key: str, dated_by: str) -> list:
+    """One worker's entries after another's, newest first, each tagged.
+
+    Capped at the longest single worker's list so a fleet does not make the
+    panel N times taller than the page was designed for -- an operator wants
+    the fleet's most recent activity, not every stack's whole window.
+    """
+    merged, longest = [], 0
+    for name in names:
+        entries = results[name].get(key) or []
+        longest = max(longest, len(entries))
+        merged.extend({**e, "worker": name} for e in entries)
+    if not merged:
+        return []
+    merged.sort(key=lambda e: e.get(dated_by) or "", reverse=True)
+    return merged[:longest]
+
+
+def _merge_quality(results, names) -> list:
+    """Format breakdown, summed per filetype across the fleet."""
+    out: dict = {}
+    for name in names:
+        for row in results[name].get("quality") or []:
+            key = row.get("filetype")
+            acc = out.setdefault(key, {"filetype": key, "albums": 0,
+                                       "bytes": 0})
+            acc["albums"] += row.get("albums") or 0
+            acc["bytes"] += row.get("bytes") or 0
+    return sorted(out.values(), key=lambda r: r["bytes"], reverse=True)
+
+
+def _merge_peers(results, names) -> list:
+    """Top peers, summed per username.
+
+    One peer commonly serves several stacks, and two rows for one username
+    would read as two peers -- leaving the fleet's actual top peer as neither
+    of them. avg_speed is re-derived weighted by files: averaging two averages
+    is only right when both moved the same number of files.
+
+    The weighting divides by the files that actually CARRIED a speed, not by
+    the peer's total. A stack that reports files but no avg_speed would
+    otherwise drag the mean toward zero in proportion to how much it moved --
+    reporting the fleet's fastest peer as its slowest.
+    """
+    out: dict = {}
+    for name in names:
+        for row in results[name].get("peers") or []:
+            key = row.get("username")
+            acc = out.setdefault(key, {"username": key, "files": 0,
+                                       "bytes": 0, "_speed_sum": 0,
+                                       "_speed_files": 0})
+            files = row.get("files") or 0
+            acc["files"] += files
+            acc["bytes"] += row.get("bytes") or 0
+            if row.get("avg_speed") and files:
+                acc["_speed_sum"] += row["avg_speed"] * files
+                acc["_speed_files"] += files
+    peers = []
+    for acc in out.values():
+        total, counted = acc.pop("_speed_sum"), acc.pop("_speed_files")
+        acc["avg_speed"] = (total / counted) if counted else None
+        peers.append(acc)
+    return sorted(peers, key=lambda r: r["bytes"], reverse=True)
+
+
+def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
+    """Fleet stats: the pool's aggregate, with each worker's own beside it.
+
+    Shaped like fleet.status and for the same reason -- templates/_downloader_
+    stats.html reads flat keys (`ok`, `exists`, `auth_error`, `review_dir`) and
+    a dict carrying only totals would render the panel's "not configured"
+    branch. So the pool starts from a representative reachable worker and only
+    the things a POOL answers differently are replaced.
+
+    Only int/float values are summed, and bools are excluded (bool is an int in
+    Python, and summing "enabled" flags produces a number that looks like a
+    count). The lists are merged rather than taken from the representative:
+    summing the numbers while showing one stack's history would be a panel that
+    contradicts itself.
+
+    An unreachable worker still appears under `workers` but contributes
+    nothing. Dropping it would make a stack producing nothing and a stack Seekr
+    cannot reach look identical in the totals, and those are entirely different
+    faults.
+    """
+    stats_fn = stats_fn or downloader.stats
+    workers = resolve_workers(db, settings_catalog)
+    if not workers:
+        # As with queue() and command(): downloader.py owns the wording for an
+        # unconfigured downloader, and a second phrasing here would drift.
+        result = dict(stats_fn(None, None, window=window))
+        # setdefault, never overwrite: delegating means reporting exactly what
+        # the single-stack layer reports, and blanking its `totals` would hand
+        # the template an empty dict whose keys it then reads as Undefined.
+        result.setdefault("totals", {})
+        result.update({"workers": {}, "worker_count": 0})
+        return result
+    results = fan_out(
+        workers, lambda w: stats_fn(w.base_url, w.api_key, window=window))
+    up = sorted(n for n, r in results.items() if r.get("reachable"))
+    down = sorted(n for n in results if n not in up)
+
+    pool = dict(results[_representative(results, up)])
+    totals: dict = {}
+    for name in up:
+        for key, value in (results[name].get("totals") or {}).items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            totals[key] = totals.get(key, 0) + value
+    pool.update({
+        "workers": results,
+        "totals": totals,
+        "worker_count": len(workers),
+        "reachable": bool(up),
+        "error": (f"{len(down)} of {len(workers)} download stack(s) "
+                  f"unreachable: " + ", ".join(down)) if down
+                 else _fold_errors(results),
+    })
+    for key, dated_by in _STATS_FEEDS:
+        merged = _merge_feed(results, up, key, dated_by)
+        if merged or key in pool:
+            pool[key] = merged
+    for key, merge in (("quality", _merge_quality), ("peers", _merge_peers)):
+        merged = merge(results, up)
+        if merged or key in pool:
+            pool[key] = merged
+    return pool

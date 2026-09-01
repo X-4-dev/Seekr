@@ -8,10 +8,11 @@ function Get-PnConfig {
 
     $raw = Import-PowerShellDataFile -LiteralPath $Path
 
-    # One connection only: pull and ship both target the Download Server.
+    # Keys required whichever connection shape the file uses. CompletedPath and
+    # MusicDownloadPath moved into Sources/Destination and are checked there, by
+    # Resolve-PnSourceTopology, which knows which shape it is looking at.
     $required = @(
-        'Root', 'CompletedPath', 'MusicDownloadPath',
-        'PnExePath', 'PnInputDir', 'PnOutputDir', 'NtfyUrl'
+        'Root', 'PnExePath', 'PnInputDir', 'PnOutputDir', 'NtfyUrl'
     )
     foreach ($key in $required) {
         if (-not $raw.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$raw[$key])) {
@@ -55,9 +56,14 @@ function Get-PnConfig {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
     }
 
+    # AFTER the defaults, deliberately: a source inherits its connection from the top
+    # level, and inheriting before SshPort/SshProtocol/SshTimeoutSeconds are defaulted
+    # would hand every source a null port.
+    Resolve-PnSourceTopology -Config $raw
+
     # The connection is NOT validated here: a Local-transfer run has no use for SSH
-    # settings. New-PnWinScpTransfer validates them, which still happens at watcher
-    # startup and so keeps the failure early.
+    # settings. New-PnTransferSet validates every endpoint when the kind is WinScp,
+    # which happens at watcher startup and so keeps the failure early.
 
     # [IO.Path]::Combine, not Join-Path: Join-Path resolves the drive qualifier through
     # the PowerShell provider and throws DriveNotFoundException when the drive is not
@@ -68,6 +74,173 @@ function Get-PnConfig {
     $raw['LogDir']     = [System.IO.Path]::Combine($raw.Root, 'logs')
 
     return $raw
+}
+
+# The connection keys a source or the destination may carry in its own right.
+# Anything not named here is inherited from the top level, so a fleet whose stacks
+# share a key and a port writes them once.
+$script:PnConnectionKeys = @(
+    'SshHost', 'SshPort', 'SshUser', 'SshKeyPath', 'SshKeyPassphrase',
+    'SshPassword', 'SshHostKeyFingerprint', 'AcceptAnySshHostKey',
+    'SshProtocol', 'SshTimeoutSeconds', 'DownloadSession', 'WinScpDllPath'
+)
+
+function Resolve-PnSourceTopology {
+    <#
+        Normalises both config shapes to one: $Config.Sources (an array, each entry
+        named and carrying a CompletedPath) and $Config.Destination.
+
+        The OLD shape -- one host that is both source and destination -- is every
+        deployment that exists today, so it does not merely keep working, it maps onto
+        exactly the same structures: one source called 'default' sharing the host with
+        the destination. Nothing downstream then needs to know which form was written,
+        which is the point: a branch on "is this multi-source" in nine call sites is
+        how the two shapes drift apart.
+
+        Mutates $Config in place, and leaves the top-level CompletedPath /
+        MusicDownloadPath keys alone -- callers still read them and are re-pointed
+        source by source, not in one sweep.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ($Config.ContainsKey('Sources')) {
+        if ($null -eq $Config['Destination']) {
+            throw ('Config declares Sources but no Destination. With more than one ' +
+                   'source, the destination is no longer implied by the connection.')
+        }
+        $sources = @(@($Config['Sources']) | ForEach-Object { [hashtable]$_ })
+        if ($sources.Count -eq 0) { throw 'Config declares Sources but the list is empty.' }
+        $dest = [hashtable]$Config['Destination']
+    }
+    else {
+        # The single-host shape. One connection served both directions, so the source
+        # and the destination are the same host and inherit every connection key.
+        foreach ($key in @('CompletedPath', 'MusicDownloadPath')) {
+            if ([string]::IsNullOrWhiteSpace([string]$Config[$key])) {
+                throw "Config is missing required key: $key"
+            }
+        }
+        $sources = @(@{ Name = 'default'; CompletedPath = [string]$Config['CompletedPath'] })
+        $dest    = @{ MusicDownloadPath = [string]$Config['MusicDownloadPath'] }
+    }
+
+    $seen = @{}
+    foreach ($s in $sources) {
+        $name = [string]$s['Name']
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            throw ('Every entry in Sources needs a Name; it is the key that records ' +
+                   'which host an album came from.')
+        }
+        # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
+        # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses
+        # with '_', which keeps a bad name from throwing three phases later -- but it also
+        # maps 'a/b' and 'a_b' onto ONE staging directory, re-merging the two releases the
+        # scoping exists to keep apart. Refused here, where it is a config mistake with a
+        # name attached, rather than absorbed there into a silent collision.
+        if ($name -match '[\\/:*?"<>|]' -or $name -ne $name.Trim()) {
+            throw ("Source name '$name' cannot be used as a directory name. It becomes " +
+                   "the staging folder _src_$name, so it must not contain \ / : * ? "" < > | " +
+                   "or lead or trail with whitespace.")
+        }
+        if ($seen.ContainsKey($name.ToLowerInvariant())) {
+            throw ("Sources has a duplicate Name '$name'. Two sources answering to one " +
+                   "name make the manifest's Source field ambiguous, and they would share " +
+                   "one staging directory.")
+        }
+        $seen[$name.ToLowerInvariant()] = $true
+        if ([string]::IsNullOrWhiteSpace([string]$s['CompletedPath'])) {
+            throw "Source '$name' is missing CompletedPath."
+        }
+        foreach ($k in $script:PnConnectionKeys) {
+            if (-not $s.ContainsKey($k) -and $Config.ContainsKey($k)) { $s[$k] = $Config[$k] }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$dest['MusicDownloadPath'])) {
+        throw 'Destination is missing MusicDownloadPath.'
+    }
+    foreach ($k in $script:PnConnectionKeys) {
+        if (-not $dest.ContainsKey($k) -and $Config.ContainsKey($k)) { $dest[$k] = $Config[$k] }
+    }
+
+    $Config['Sources']     = @($sources)
+    $Config['Destination'] = $dest
+}
+
+function Get-PnEndpointConfig {
+    <#
+        The base config with ONE endpoint's keys projected over it.
+
+        A copy, never a mutation: a source projection and the destination projection
+        are alive at the same time inside New-PnTransferSet, and sharing one hashtable
+        would make building the second silently rewrite the first -- which reads as
+        "the pull went to the ship host", the least debuggable possible symptom.
+
+        The result is the WHOLE config, not a cut-down bag, because the transfer
+        objects read far more than the connection off it: WinScpDllPath,
+        SshTimeoutSeconds, MaxAlbumDisambiguation, PnInputDir. Projecting keeps every
+        existing `$this.Config.<X>` read working with no change -- which is why this
+        phase touches none of the nine CompletedPath reads in Transfer.ps1.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][hashtable]$Endpoint
+    )
+
+    $out = @{}
+    foreach ($k in $Config.Keys) { $out[$k] = $Config[$k] }
+    foreach ($k in $Endpoint.Keys) {
+        if ($k -eq 'Name') { continue }
+        $out[$k] = $Endpoint[$k]
+    }
+    $out['EndpointName'] = [string]$Endpoint['Name']
+    return $out
+}
+
+function Get-PnSourceSummary {
+    <#
+        The sources, for an operator-facing line.
+
+        A fleet config has NO top-level CompletedPath -- it lives on each source -- so
+        every message built from $Config.CompletedPath read with an empty hole where the
+        path should be. Measured 2026-09-01: "enumerating  - target 500 track(s)".
+
+        Falls back to the top-level key for a config that has not been through
+        Resolve-PnSourceTopology, which is what the phase tests hand in.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $sources = @()
+    if ($Config.ContainsKey('Sources')) { $sources = @($Config.Sources) }
+
+    # The single-host shape says just the path, exactly as it always has: 'default' is a
+    # name the normaliser invented and no operator ever wrote, so printing it would put a
+    # word in the log that appears nowhere in their config.
+    if ($sources.Count -eq 1 -and [string]$sources[0].Name -eq 'default') {
+        return [string]$sources[0].CompletedPath
+    }
+    if ($sources.Count -gt 0) {
+        return ((@($sources) | ForEach-Object { "$($_.Name):$($_.CompletedPath)" }) -join ', ')
+    }
+    return [string]$Config['CompletedPath']
+}
+
+function Get-PnDestinationPath {
+    <#
+        Where albums ship to. Under Destination in a fleet config, at the top level in a
+        single-host one, and read for log lines and alerts either way.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ($Config.ContainsKey('Destination') -and $Config.Destination) {
+        $p = [string]$Config.Destination['MusicDownloadPath']
+        if (-not [string]::IsNullOrWhiteSpace($p)) { return $p }
+    }
+    return [string]$Config['MusicDownloadPath']
 }
 
 function Test-PnUsesSavedSession {
@@ -84,28 +257,60 @@ function Test-PnUsesSavedSession {
 
 function Assert-PnConnectionConfig {
     <#
-        Validates the Download Server connection. Runs at config load so a bad
-        connection is a startup error rather than a failure discovered halfway through
-        the first batch, with albums already deleted from /completed.
+        Validates EVERY connection the pipeline will use -- each source and the
+        destination -- at config load, so a bad one is a startup error rather than a
+        failure discovered halfway through the first batch with albums already deleted
+        from a source's /completed.
+
+        Each failure NAMES ITS ENDPOINT. A fleet has N connections, and "Config needs
+        SshHostKeyFingerprint" without a name sends an operator to check all of them.
+
+        Tolerates a config that has not been through Resolve-PnSourceTopology -- some
+        callers hand it a bare hashtable -- by falling back to validating that
+        hashtable as a single endpoint, which is exactly what it used to do.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
+
+    if (-not $Config.ContainsKey('Sources')) {
+        Assert-PnEndpointConnection -Config $Config -Label 'the Download Server'
+        return
+    }
+
+    foreach ($s in @($Config.Sources)) {
+        Assert-PnEndpointConnection -Config (Get-PnEndpointConfig -Config $Config -Endpoint $s) `
+                                    -Label "source '$($s.Name)'"
+    }
+    Assert-PnEndpointConnection -Config (Get-PnEndpointConfig -Config $Config -Endpoint $Config.Destination) `
+                                -Label 'the destination'
+}
+
+function Assert-PnEndpointConnection {
+    <#
+        One endpoint's connection. $Label is woven into every message so a fleet's
+        failures say which host they are about.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Label
+    )
 
     if (Test-PnUsesSavedSession -Config $Config) { return }
 
     foreach ($key in @('SshHost', 'SshUser')) {
         if ([string]::IsNullOrWhiteSpace([string]$Config[$key])) {
-            throw "Config needs $key (or a DownloadSession naming a WinSCP saved session)."
+            throw "Config needs $key for $Label (or a DownloadSession naming a WinSCP saved session)."
         }
     }
 
     $hasKey      = -not [string]::IsNullOrWhiteSpace([string]$Config['SshKeyPath'])
     $hasPassword = -not [string]::IsNullOrWhiteSpace([string]$Config['SshPassword'])
     if (-not $hasKey -and -not $hasPassword) {
-        throw 'Config needs SshKeyPath (preferred) or SshPassword to authenticate to the Download Server.'
+        throw "Config needs SshKeyPath (preferred) or SshPassword to authenticate to $Label."
     }
     if ($hasKey -and -not (Test-Path -LiteralPath $Config.SshKeyPath)) {
-        throw "SshKeyPath points at '$($Config.SshKeyPath)' but no file is there."
+        throw "SshKeyPath for $Label points at '$($Config.SshKeyPath)' but no file is there."
     }
 
     # Without a pinned host key, SFTP will accept whatever host answers -- which is the
@@ -113,12 +318,13 @@ function Assert-PnConnectionConfig {
     $hasFingerprint = -not [string]::IsNullOrWhiteSpace([string]$Config['SshHostKeyFingerprint'])
     $acceptAny      = [bool]$Config['AcceptAnySshHostKey']
     if (-not $hasFingerprint -and -not $acceptAny) {
-        throw ("Config needs SshHostKeyFingerprint so the server's identity can be verified. " +
-               "Run '.\pn-pipeline.ps1 scan-hostkey' to read it from the server, then paste it in. " +
-               "Setting AcceptAnySshHostKey = `$true skips the check and accepts any host that answers.")
+        throw ("Config needs SshHostKeyFingerprint for $Label so the server's identity can be " +
+               "verified. Run '.\pn-pipeline.ps1 scan-hostkey' to read it from the server, then " +
+               "paste it in. Setting AcceptAnySshHostKey = `$true skips the check and accepts " +
+               "any host that answers.")
     }
     if ($acceptAny -and $hasFingerprint) {
-        throw 'Set either SshHostKeyFingerprint or AcceptAnySshHostKey, not both.'
+        throw "Set either SshHostKeyFingerprint or AcceptAnySshHostKey for $Label, not both."
     }
 }
 

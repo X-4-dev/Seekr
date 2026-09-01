@@ -20,6 +20,13 @@ $script:PnLastAssembleRoute = ''
 # somebody renames them at the source, so it is logged on change rather than every poll.
 $script:PnLastUnstageable = ''
 
+# The set of FAULTED sources Assemble last alerted about. The ERROR line is
+# written every tick, deliberately, like the skipped-sources warning -- but the
+# ALERT goes to ntfy, and a defect that persists would push one on every poll
+# until somebody muted the channel, which is how a real alert stops being read.
+# Alerted on CHANGE, the same rule the unstageable set follows.
+$script:PnLastFaulted = ''
+
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
 

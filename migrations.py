@@ -1607,6 +1607,113 @@ def _m035_artists_sort_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m036_album_claims(conn: sqlite3.Connection) -> None:
+    """Which worker currently holds an album. Fleet phase 1.
+
+    `album_id` is the PRIMARY KEY, not a plain column: one claim per album is
+    then enforced by the schema rather than by application logic, so two workers
+    racing to claim the same album produce an IntegrityError instead of two
+    valid-looking rows. Do not "relax" this into a compound key with `worker`.
+
+    Deliberately NOT a retry ledger. There is no attempt count, no outcome and
+    no backoff column, because failure still un-wants the album exactly as it
+    always has (see the design's D5) -- so the only question this table answers
+    is who holds what right now. A column recording failure here would create a
+    second, competing account of an album's fate.
+
+    ON DELETE CASCADE: a dedupe merge that deletes an album row takes its claim
+    with it. A claim naming a row that no longer exists could never be released
+    by its holder.
+
+    `expires_at` is an INTEGER epoch, NOT the TEXT ISO timestamp the rest of the
+    schema uses, because it is the one column here that is COMPARED rather than
+    displayed. A lexicographic comparison of ISO strings happens to work only
+    while both sides are produced by the identical formatter -- change one to a
+    space separator, or to seconds precision, or to a naive datetime, and every
+    lease silently becomes immortal or already dead, with no test able to catch
+    it because both sides would be equally wrong. An integer cannot be got wrong
+    that way. claimed_at/renewed_at stay TEXT: they are read by humans debugging
+    a fleet, never compared.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_claims (
+            album_id   INTEGER PRIMARY KEY
+                           REFERENCES albums(id) ON DELETE CASCADE,
+            worker     TEXT    NOT NULL,
+            claimed_at TEXT    NOT NULL,
+            renewed_at TEXT    NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_claims_expiry
+            ON album_claims(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_album_claims_worker
+            ON album_claims(worker);
+        """
+    )
+
+
+def _m037_download_workers(conn: sqlite3.Connection) -> None:
+    """The fleet's download stacks. Phase 2.
+
+    `base_url`/`api_key` are OPERATOR-configured and default empty. Worker
+    identity is asserted rather than authenticated (design D6): every stack
+    presents the same SEEKR_API_KEY and simply states its name, so if a claim
+    could write `base_url`, any worker could point Seekr's control plane --
+    its run/pause/import commands and its log stream -- at a host of its
+    choosing. A row may be CREATED by a claim (so an operator can see a stack
+    that has started talking), but its base_url stays empty until a human sets
+    it.
+
+    `enabled` lets an operator take a stack out of the fan-out without deleting
+    its row and losing first_seen. A disabled worker is not queried and not
+    shown as unhealthy; it is simply not part of the pool.
+
+    No foreign key to album_claims.worker on purpose: claims are keyed on a
+    name that may have no registry row yet, and a claim must never fail because
+    the operator has not registered the stack.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS download_workers (
+            name       TEXT    PRIMARY KEY,
+            base_url   TEXT    NOT NULL DEFAULT '',
+            api_key    TEXT    NOT NULL DEFAULT '',
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            first_seen TEXT    NOT NULL,
+            last_seen  TEXT    NOT NULL
+        );
+        """
+    )
+
+
+def _m038_fleet_alerts(conn: sqlite3.Connection) -> None:
+    """What has already been said, so it is not said again. Phase 5b.
+
+    An alert about a condition that persists must fire on the TRANSITION, not
+    on every sweep, or the operator mutes the channel and every future alert
+    goes with it. That needs somewhere to remember the last state announced for
+    each subject, and it has to survive a restart -- otherwise every boot
+    re-announces every stack that was already known to be down.
+
+    Keyed by an opaque string (`worker:<name>`) rather than a foreign key to
+    download_workers: an alert about a worker that has since been forgotten is
+    still a thing that was said, and a CASCADE would erase the record of it and
+    re-announce on re-registration. The prefix also leaves room for other
+    subjects without a migration.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS fleet_alerts (
+            key        TEXT PRIMARY KEY,
+            state      TEXT NOT NULL,
+            changed_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1645,6 +1752,9 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("033_artists_local_source", _m033_artists_local_source, True),
     ("034_album_merges", _m034_album_merges, False),
     ("035_artists_sort_index", _m035_artists_sort_index, False),
+    ("036_album_claims", _m036_album_claims, False),
+    ("037_download_workers", _m037_download_workers, False),
+    ("038_fleet_alerts", _m038_fleet_alerts, False),
 ]
 
 

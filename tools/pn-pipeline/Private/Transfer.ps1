@@ -121,6 +121,154 @@ function New-PnTransfer {
     return New-PnWinScpTransfer -Config $Config
 }
 
+function Get-PnTransferItemKey {
+    <#
+        What identifies one item of transfer work, and one result of it.
+
+        RelPath, unless the caller supplied a Key of its own. Ship is the caller that
+        has to: two stacks delivering `Artist/Album` give it two albums with one
+        RelPath, and every map keyed on the path then applies one transfer's verdict to
+        both -- marking an album shipped that was never sent.
+
+        Both transfer seams echo the key back on their results, so a caller can map a
+        result to the album that produced it. A seam that predates this echoes only the
+        path, which is exactly what a single-source batch needs.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Item)
+
+    if ($Item.PSObject.Properties['Key'] -and -not [string]::IsNullOrWhiteSpace([string]$Item.Key)) {
+        return [string]$Item.Key
+    }
+    return [string]$Item.RelPath
+}
+
+function ConvertTo-PnTransferSet {
+    <#
+        Accept either a transfer set or a single transfer, and always return a set.
+
+        A bare transfer IS a one-source fleet: the single-host config produces exactly
+        one source and names it 'default', so wrapping one under that name is not a
+        compatibility shim, it is the same statement the config normaliser makes.
+
+        Keeping this means every caller that hands a phase one transfer -- and there
+        are many, inside this repo and out -- goes on working with no change, while the
+        phases themselves only ever deal in sets.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$InputObject)
+
+    if ($InputObject.PSObject.Methods['SourceNames']) { return $InputObject }
+
+    $set = [PSCustomObject]@{ Inner = $InputObject }
+    $set | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { return @('default') }
+    $set | Add-Member -MemberType ScriptMethod -Name Built       -Value { return 1 }
+    $set | Add-Member -MemberType ScriptMethod -Name Destination -Value { return $this.Inner }
+    $set | Add-Member -MemberType ScriptMethod -Name Source -Value {
+        param([string]$Name)
+        # Any other name means a manifest built against a fleet config is being run
+        # against a single connection. Saying so beats silently pulling every stack's
+        # albums down one host.
+        if ([string]::IsNullOrWhiteSpace($Name) -or $Name -eq 'default') { return $this.Inner }
+        throw "No download source named '$Name': this run has a single transfer, known as 'default'."
+    }
+    $set | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $set
+}
+
+function New-PnTransferSet {
+    <#
+        Every connection one batch needs: a transfer per source, plus one for the
+        destination.
+
+        Each is the EXISTING transfer object, built over a per-endpoint projection of
+        the config (Get-PnEndpointConfig). That is the whole trick: `$this.Config.
+        CompletedPath` inside a transfer already means "this endpoint's completed
+        path" once the config it holds is the endpoint's. No method signature changes,
+        so every fake transfer in the existing suite stays valid.
+
+        LAZY on purpose. Building a WinSCP transfer runs Assert-PnConnectionConfig and,
+        on first use, opens an SSH session; a batch with no work on stack2 must not
+        open one to stack2, or an unreachable stack fails a batch it had nothing to do
+        with. See the design's 10.3 -- a source that is down is skipped, not fatal.
+
+        CLOSED TOGETHER. Dispose() ends every pinned scan session it opened. Callers
+        bracket a whole batch in try/finally around this, not around each transfer.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind
+    )
+
+    # EAGERLY, even though the transfers themselves are lazy, and the two are not in
+    # tension: this reads config and opens nothing.
+    #
+    # New-PnWinScpTransfer asserts its own endpoint at construction, and while the
+    # pipeline built one transfer up front that ran at watcher startup -- a missing
+    # fingerprint or a key path pointing nowhere was a startup error, by design. Once
+    # every transfer became lazy that assertion moved inside Assemble, where
+    # Get-PnBatchSelection catches a throwing source and reports it SKIPPED. A config
+    # mistake would then present as an unreachable stack, for ever, on every tick.
+    if ($Kind -eq 'WinScp') { Assert-PnConnectionConfig -Config $Config }
+
+    $obj = [PSCustomObject]@{
+        Config = $Config
+        Kind   = $Kind
+        Cache  = @{}
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SourceNames -Value {
+        return @(@($this.Config.Sources) | ForEach-Object { [string]$_.Name })
+    }
+
+    # How many transfers have actually been built. Only the laziness test reads it,
+    # but that property is the difference between one dead stack costing a batch and
+    # costing nothing.
+    $obj | Add-Member -MemberType ScriptMethod -Name Built -Value {
+        return $this.Cache.Count
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Source -Value {
+        param([string]$Name)
+        $key = "source:$Name"
+        if ($this.Cache.ContainsKey($key)) { return $this.Cache[$key] }
+        $spec = @(@($this.Config.Sources) | Where-Object { [string]$_.Name -eq $Name })
+        if ($spec.Count -eq 0) {
+            # Naming it beats a null reference surfacing three frames into Pull. A
+            # manifest can outlive the config that made it: an operator removing a
+            # stack mid-batch lands exactly here.
+            throw ("No download source named '$Name' in this config. Known sources: " +
+                   ((@($this.SourceNames()) -join ', ')) + '.')
+        }
+        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $spec[0]) `
+                            -Kind $this.Kind
+        $this.Cache[$key] = $t
+        return $t
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Destination -Value {
+        if ($this.Cache.ContainsKey('destination')) { return $this.Cache['destination'] }
+        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $this.Config.Destination) `
+                            -Kind $this.Kind
+        $this.Cache['destination'] = $t
+        return $t
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        foreach ($k in @($this.Cache.Keys)) {
+            $t = $this.Cache[$k]
+            # A transfer that never began a scan has nothing pinned; EndSourceScan is
+            # a no-op on the Local seam and idempotent on the WinSCP one. Swallowed per
+            # transfer so one wedged session cannot strand the others.
+            try { if ($t.PSObject.Methods['EndSourceScan']) { $t.EndSourceScan() } } catch { }
+        }
+        $this.Cache = @{}
+    }
+
+    return $obj
+}
+
 function Copy-PnDirectoryFile {
     # Copies the files (not subdirectories) of one directory into another.
     #
@@ -164,7 +312,17 @@ function New-PnLocalTransfer {
 
     $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value {
         $root = $this.Config.LocalCompletedRoot
-        if (-not (Test-Path -LiteralPath $root)) { return @() }
+        # A root that is NOT THERE is a fault, not an empty source. Returning @() for
+        # it is the failure-converted-into-a-plausible-value shape the design's 10.3
+        # forbids: across a fleet, a mistyped or unmounted source root would then
+        # contribute nothing while every batch still looked healthy, and the fleet
+        # would run at reduced capacity with no signal anywhere. Throwing lets
+        # Get-PnBatchSelection report it as a SKIPPED source.
+        #
+        # A root that exists and is empty still lists as empty, which is the truth.
+        if (-not (Test-Path -LiteralPath $root)) {
+            throw "Source root '$root' does not exist."
+        }
         return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
                  ForEach-Object { $_.Name })
     }
@@ -213,7 +371,9 @@ function New-PnLocalTransfer {
             try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
-            [void]$out.Add([PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $why })
+            [void]$out.Add([PSCustomObject]@{
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $ok; Reason = $why })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -244,7 +404,8 @@ function New-PnLocalTransfer {
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the destination copy did not verify against the local original' }
             [void]$out.Add([PSCustomObject]@{
-                RelPath = $i.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $ok; Reason = $why; RemotePath = $where })
             $n++
             # First call unguarded, later ones guarded -- the same rule as Wait-PnOutput,
             # and for the same reason. This seam is what every phase test runs against, so
@@ -463,8 +624,14 @@ function Invoke-PnParallelTransfer {
     # worked: the callback read THIS map and threw casting an item object to a long.
     # Anything declared here that a callback might also name needs a name a caller would
     # never pick.
+    #
+    # Keyed on the item's KEY, not its RelPath. Ship can hold two albums with one
+    # RelPath -- two stacks delivering `Artist/Album` -- and a path-keyed map hands the
+    # progress callback the wrong one of the pair, so its bytes are billed twice to one
+    # album and never to the other. An item with no Key of its own keys on its path,
+    # which is what every caller but Ship has.
     $pnItemByRel = @{}
-    foreach ($i in $ordered) { $pnItemByRel[[string]$i.RelPath] = $i }
+    foreach ($i in $ordered) { $pnItemByRel[(Get-PnTransferItemKey -Item $i)] = $i }
 
     $total = @($ordered).Count
     $count = [Math]::Min($workers, $total)
@@ -525,9 +692,18 @@ function Invoke-PnParallelTransfer {
                 }
                 else { $why = 'no session could be opened for this worker' }
 
-                # Exactly one result per item taken, whatever happened.
+                # Exactly one result per item taken, whatever happened. Key is echoed
+                # because RelPath is not unique across a fleet -- see the note on
+                # $pnItemByRel. Read inline: this block runs in a runspace with no
+                # module loaded, so Get-PnTransferItemKey does not exist here.
+                $itemKey = [string]$item.RelPath
+                if ($item.PSObject.Properties['Key'] -and
+                    -not [string]::IsNullOrWhiteSpace([string]$item.Key)) {
+                    $itemKey = [string]$item.Key
+                }
                 $Results.Enqueue([PSCustomObject]@{
-                    RelPath = $item.RelPath; Success = $ok; Reason = $why; RemotePath = $where })
+                    RelPath = $item.RelPath; Key = $itemKey
+                    Success = $ok; Reason = $why; RemotePath = $where })
 
                 if (-not $ok) {
                     if ($rebuilds -ge $maxRebuilds) { continue }   # keep going on this one
@@ -603,7 +779,7 @@ function Invoke-PnParallelTransfer {
                 $done++
                 if ($OnItemDone) {
                     # A reporting fault must never sink a transfer that is working.
-                    try { & $OnItemDone $done $total $pnItemByRel[[string]$r.RelPath] $r.Success }
+                    try { & $OnItemDone $done $total $pnItemByRel[(Get-PnTransferItemKey -Item $r)] $r.Success }
                     catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
                 }
             }
@@ -646,11 +822,12 @@ function Invoke-PnParallelTransfer {
         # Anything no worker could take -- every session refused, say. One result per item
         # is the contract Pull's delete decision rests on.
         $seen = @{}
-        foreach ($r in $out) { $seen[[string]$r.RelPath] = $true }
+        foreach ($r in $out) { $seen[(Get-PnTransferItemKey -Item $r)] = $true }
         foreach ($i in $ordered) {
-            if ($seen.ContainsKey([string]$i.RelPath)) { continue }
+            if ($seen.ContainsKey((Get-PnTransferItemKey -Item $i))) { continue }
             [void]$out.Add([PSCustomObject]@{
-                RelPath = $i.RelPath; Success = $false; RemotePath = ''
+                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                Success = $false; RemotePath = ''
                 Reason  = 'no worker ever took this item (every session refused, or the pool was abandoned)' })
             $done++
             if ($OnItemDone) {

@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
+import fleet
 import pathsafe
 import referenceset
 import settings as settings_catalog
@@ -798,9 +799,26 @@ async def lifespan(app: FastAPI):
             log.exception("startup cache warm failed; first request will retry")
 
     threading.Thread(target=_warm_db_caches, name="db-cache-warm", daemon=True).start()
+
+    # Expire leases whose download stack went quiet, so its albums become
+    # claimable by another one. The albums stay WANTED -- the reaper never
+    # hears from the worker, so it cannot know an album was unobtainable, only
+    # that a stack went silent (fleet design D5).
+    _claim_reaper_stop.clear()
+    threading.Thread(target=_claim_reaper_loop, name="claim-reaper",
+                     daemon=True).start()
+
+    # Tell somebody when a stack stops taking work. The panel already shows it;
+    # this is what reaches an operator who is NOT looking at the panel, which is
+    # the only state in which it matters (design 11, phase 5).
+    _fleet_alert_stop.clear()
+    threading.Thread(target=_fleet_alert_loop, name="fleet-alert",
+                     daemon=True).start()
     try:
         yield
     finally:
+        _claim_reaper_stop.set()
+        _fleet_alert_stop.set()
         sources.close()
 
 
@@ -1010,15 +1028,28 @@ def _clean_album(album: dict) -> dict:
     return album
 
 
+def _query_str(value) -> Optional[str]:
+    """A query parameter's value, or None when it was not really supplied.
+
+    Keeps an endpoint directly callable in unit tests. FastAPI fills a
+    `Query(...)` default in only when it routes the request; calling the
+    function by hand leaves the FieldInfo sentinel sitting in the parameter,
+    and that object is TRUTHY -- so a plain `if value:` treats "not supplied"
+    as supplied, and a filter or selector built from it silently matches
+    nothing. Every route reading an optional string query param should pass it
+    through here rather than repeating the isinstance check.
+    """
+    return value if isinstance(value, str) else None
+
+
 def _parse_genre_ids(genres: Optional[str]) -> Optional[list[int]]:
     """Parse a comma-separated `genres` query param into a list of genre ids.
 
     Non-integer tokens are ignored rather than rejected so a stray value
     can't 422 the whole listing. Returns None when nothing usable is given
-    (so db.get_artists applies no genre filter). The isinstance guard keeps
-    the endpoint directly callable in unit tests, where an un-passed FastAPI
-    `Query(...)` default arrives as a FieldInfo rather than a str."""
-    if not isinstance(genres, str) or not genres:
+    (so db.get_artists applies no genre filter)."""
+    genres = _query_str(genres)
+    if not genres:
         return None
     ids: list[int] = []
     for tok in genres.split(","):
@@ -2028,6 +2059,189 @@ def get_wanted_artists():
 
 
 # ---------------------------------------------------------------------------
+# Claims (fleet phase 1)
+#
+# A download stack takes work by LEASING albums rather than by reading the whole
+# wanted list: with more than one stack running, an unclaimed list means every
+# stack downloads every album.
+#
+# The lease is a concurrency guard and nothing more. `wanted` stays the queue
+# and DELETE /albums/{id}/wanted stays its only exit, for success and failure
+# alike, so none of this ever writes `albums`. GET /wanted deliberately still
+# returns claimed albums -- it is the operator's and the UI's view of the queue,
+# and filtering it would silently break every other reader.
+# ---------------------------------------------------------------------------
+
+CLAIM_TTL_SECONDS = 600
+
+
+class ClaimRequest(BaseModel):
+    """A worker asking for work.
+
+    `limit` is the worker's free admission-window slots -- it asks for exactly
+    what it can start now, which is what keeps dispatch work-conserving without
+    anyone declaring which stack is faster.
+
+    `worker` must be non-empty: an unnamed worker would share one identity with
+    every other unnamed worker, so its claims could be renewed and released by a
+    different stack.
+    """
+    worker: str = Field(min_length=1, max_length=128)
+    limit: int = Field(ge=1, le=500)
+
+
+class ClaimIdsRequest(BaseModel):
+    worker: str = Field(min_length=1, max_length=128)
+    album_ids: list[int] = Field(default_factory=list, max_length=2000)
+
+
+def _resolved_claim_ids(album_ids: list[int]) -> list[int]:
+    """Follow dedupe merges, the way DELETE /albums/{id}/wanted already does.
+
+    A worker holds an album id for the whole download. If a merge collapses that
+    row mid-flight, the id it renews with is gone -- and an unresolved id reads
+    as "you no longer hold this", fencing the worker off work it is doing
+    correctly. resolve_album_id returns None for an id that never existed, which
+    is left as-is: it stays unheld, which is the right answer.
+    """
+    out = []
+    for album_id in album_ids:
+        resolved = db.resolve_album_id(album_id)
+        out.append(album_id if resolved is None else resolved)
+    return out
+
+
+@app.post("/wanted/claim")
+def claim_wanted(req: ClaimRequest):
+    # Stamped on every claim path, not just this one: a worker holding a
+    # long-running album claims once and then only renews, so stamping on
+    # claim alone would show a busy stack as last seen hours ago -- and
+    # worker-down alerting would fire on a healthy worker. Registers the row
+    # if this stack is new, but NEVER writes base_url: identity here is
+    # asserted, not authenticated (design D6).
+    db.touch_worker(req.worker)
+    albums = db.claim_wanted_albums(
+        req.worker, req.limit, ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"albums": [_clean_album(a) for a in albums],
+            "ttl_seconds": CLAIM_TTL_SECONDS}
+
+
+class ResumeClaimRequest(BaseModel):
+    """A worker asking for particular albums back, having already downloaded them.
+
+    Bounded like every other list this API takes: a resume is a staging tree's
+    worth of albums, not a queue's.
+    """
+    worker: str = Field(min_length=1, max_length=128)
+    album_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@app.post("/wanted/claim/resume")
+def resume_wanted_claims(req: ResumeClaimRequest):
+    """Re-lease albums this worker already downloaded, and say which it got.
+
+    A stack that restarts finishes the albums in its own staging tree, but a
+    clean stop released those leases -- so by the time it imports, another stack
+    may hold them. The import is the irreversible act (design 5.4), so it asks
+    for the lease back rather than assuming it, and skips any album it cannot
+    have. An album that is no longer wanted is refused too, and that refusal is
+    the point: it means another stack already delivered it.
+
+    Returns the GRANTED albums, in the same hydrated shape /wanted/claim
+    returns -- this payload reaches the same matcher, which indexes
+    album["media"]. Ids not granted are simply absent.
+    """
+    db.touch_worker(req.worker)
+    albums = db.claim_specific_albums(
+        req.worker, _resolved_claim_ids(req.album_ids),
+        ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"albums": [_clean_album(a) for a in albums],
+            "ttl_seconds": CLAIM_TTL_SECONDS}
+
+
+@app.post("/wanted/claim/renew")
+def renew_wanted_claims(req: ClaimIdsRequest):
+    db.touch_worker(req.worker)
+    # `lost` is how a worker discovers it has been fenced, and acting on it is
+    # what stops a partitioned stack downloading an album already reassigned.
+    # Never swallow it.
+    lost = db.renew_claims(
+        req.worker, _resolved_claim_ids(req.album_ids),
+        ttl_seconds=CLAIM_TTL_SECONDS)
+    return {"lost": lost}
+
+
+@app.post("/wanted/claim/release")
+def release_wanted_claims(req: ClaimIdsRequest):
+    db.touch_worker(req.worker)
+    return {"released": db.release_claims(
+        req.worker, _resolved_claim_ids(req.album_ids))}
+
+
+CLAIM_REAP_INTERVAL_SECONDS = 60
+_claim_reaper_stop = threading.Event()
+
+
+def _reap_claims_once() -> int:
+    """One reaper pass. Never raises.
+
+    A background thread that dies takes the reaper with it for the life of the
+    process, and every claim then becomes permanent -- the fleet quietly stops
+    being able to reassign anything, with nothing in the log saying so. Failing
+    loudly per pass and continuing is strictly better than a thread that stops
+    existing.
+    """
+    try:
+        n = db.expire_claims()
+    except Exception:
+        log.exception("claim reaper pass failed")
+        return 0
+    if n:
+        log.info("Expired %d stale album claim(s)", n)
+    return n
+
+
+def _claim_reaper_loop() -> None:
+    # Event.wait doubles as the sleep and the shutdown signal, so a stopping
+    # process does not wait out a full interval before exiting.
+    while not _claim_reaper_stop.wait(CLAIM_REAP_INTERVAL_SECONDS):
+        _reap_claims_once()
+
+
+# Five minutes: frequent enough that a stack down for the 30-minute threshold is
+# announced promptly, rare enough that a sweep costs nothing. It MUST stay well
+# under fleet.STALE_WORKER_SECONDS -- a sweep slower than the threshold lets a
+# stack be silent for two thresholds before anyone hears.
+FLEET_ALERT_INTERVAL_SECONDS = 300
+_fleet_alert_stop = threading.Event()
+
+
+def _fleet_alert_once() -> int:
+    """One alert sweep. Never raises.
+
+    Same rule as _reap_claims_once, for the same reason: a background thread
+    that dies takes the feature with it for the life of the process, and here
+    that means the fleet silently loses the one signal that says a stack has
+    stopped working -- which is precisely what this exists to report.
+    """
+    try:
+        sent = fleet.alert_sweep(db, settings_catalog)
+    except Exception:
+        log.exception("fleet alert sweep failed")
+        return 0
+    for alert in sent:
+        log.info("fleet alert (%s): %s", alert["kind"], alert["message"])
+    return len(sent)
+
+
+def _fleet_alert_loop() -> None:
+    # Event.wait doubles as the sleep and the shutdown signal, so a stopping
+    # process does not wait out a full interval before exiting.
+    while not _fleet_alert_stop.wait(FLEET_ALERT_INTERVAL_SECONDS):
+        _fleet_alert_once()
+
+
+# ---------------------------------------------------------------------------
 # Full sync
 # ---------------------------------------------------------------------------
 
@@ -2334,44 +2548,109 @@ def set_user_disabled(user_id: int, body: UserDisabledRequest):
 # ---------------------------------------------------------------------------
 
 
+class WorkerUpsertRequest(BaseModel):
+    """Operator-set connection details for a download stack.
+
+    All optional: a PUT that names only `enabled` must not blank a base_url set
+    earlier, which is why db.upsert_worker treats None as "leave unchanged".
+    """
+    base_url: Optional[str] = Field(default=None, max_length=2048)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    enabled: Optional[bool] = None
+
+
+def _clean_worker(row: dict) -> dict:
+    """Registry row minus its secret.
+
+    api_key is KIND_SECRET in the settings catalogue and does not become
+    readable just because it now lives in a table. `has_api_key` gives the UI
+    what it actually needs -- whether one is set.
+    """
+    out = {k: v for k, v in row.items() if k != "api_key"}
+    out["has_api_key"] = bool((row.get("api_key") or "").strip())
+    return out
+
+
+@app.get("/downloader/workers")
+def list_download_workers():
+    """Every registered stack, including ones with no base_url yet — a worker
+    that started claiming before an operator registered it is exactly what an
+    operator needs to see."""
+    return {"workers": [_clean_worker(r) for r in db.list_workers()]}
+
+
+@app.put("/downloader/workers/{name}")
+def upsert_download_worker(name: str, body: WorkerUpsertRequest):
+    """Register or reconfigure a stack. OPERATOR-only, by design D6: worker
+    identity is asserted rather than authenticated, so a worker able to set its
+    own base_url could point seekr's control plane at a host of its choosing.
+    Nothing on the claim path reaches this."""
+    worker = name.strip()
+    if not worker:
+        raise HTTPException(422, "worker name must not be blank")
+    db.upsert_worker(worker, base_url=body.base_url,
+                     api_key=body.api_key, enabled=body.enabled)
+    return {"status": "ok", "name": worker}
+
+
+@app.delete("/downloader/workers/{name}")
+def forget_download_worker(name: str):
+    """Forget a stack. Its live claims are deliberately left alone — the reaper
+    frees them on expiry exactly as it would for a worker that went quiet, and
+    deleting them here would hand the albums to another stack while the
+    forgotten one may still be downloading them."""
+    if not db.forget_worker(name):
+        raise HTTPException(404, "no such download worker")
+    return {"status": "ok", "name": name}
+
+
 @app.get("/downloader/status")
 def downloader_status():
-    """Proxy Soularr's GET /api/status. Always 200 with a structured dict —
-    an unconfigured/unreachable downloader is a renderable state, not a 500."""
-    base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
-    return downloader.status(base_url)
+    """Pool status plus each worker's own. Always 200 with a structured dict —
+    an unconfigured or wholly unreachable fleet is a renderable state, not a
+    500. Top-level keys keep the single-stack shape so existing renderers are
+    unaffected; `workers` is additive."""
+    return fleet.status(db, settings_catalog)
 
 
-def _downloader_command(action: str) -> JSONResponse:
-    base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
-    api_key = settings_catalog.resolve_effective(db, "SOULARR_API_KEY")
-    code, body = downloader.command(base_url, api_key, action)
+def _downloader_command(action: str, worker: Optional[str]) -> JSONResponse:
+    """200 every stack took it, 207 some did, 502 none did, 404 no such worker.
+    A mistyped ?worker= must never read as success — an operator would believe
+    a stack was paused while it carried on downloading.
+
+    `_query_str` is what keeps these endpoints directly callable in unit tests:
+    an un-passed FastAPI `Query(...)` default arrives as a truthy FieldInfo
+    rather than None, which would otherwise select a worker named after it and
+    404 the whole fleet."""
+    code, body = fleet.command(db, settings_catalog, action,
+                               worker=_query_str(worker))
     return JSONResponse(status_code=code, content=body)
 
 
 @app.post("/downloader/run")
-def downloader_run():
-    """Ask Soularr to run a cycle now (collapse its idle sleep)."""
-    return _downloader_command("run")
+def downloader_run(worker: Optional[str] = Query(None)):
+    """Ask the fleet (or one stack) to run a cycle now."""
+    return _downloader_command("run", worker)
 
 
 @app.post("/downloader/pause")
-def downloader_pause():
-    """Ask Soularr to suspend admitting new albums (in-flight downloads finish)."""
-    return _downloader_command("pause")
+def downloader_pause(worker: Optional[str] = Query(None)):
+    """Ask the fleet (or one stack) to suspend admitting new albums (in-flight
+    downloads finish)."""
+    return _downloader_command("pause", worker)
 
 
 @app.post("/downloader/resume")
-def downloader_resume():
-    """Ask Soularr to resume admitting new albums."""
-    return _downloader_command("resume")
+def downloader_resume(worker: Optional[str] = Query(None)):
+    """Ask the fleet (or one stack) to resume admitting new albums."""
+    return _downloader_command("resume", worker)
 
 
 @app.post("/downloader/import")
-def downloader_import():
-    """Ask Soularr to force an import: stop admitting albums, let in-flight
-    transfers finish, then run beets over everything downloaded but not yet
-    imported. Single-flight downstream, so a repeat is a no-op."""
-    return _downloader_command("import")
+def downloader_import(worker: Optional[str] = Query(None)):
+    """Ask the fleet (or one stack) to force an import: stop admitting albums,
+    let in-flight transfers finish, then run beets over everything downloaded
+    but not yet imported. Single-flight downstream, so a repeat is a no-op."""
+    return _downloader_command("import", worker)
 
 

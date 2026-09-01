@@ -113,11 +113,30 @@ class TestApplyNotStartedGrace:
 # _resolve_window (Phase 4.1)
 # --------------------------------------------------------------------------- #
 class TestResolveWindow:
-    def test_off_when_all_zero(self, s):
+    def test_off_is_a_zero_pair_not_none(self, s):
+        """Always a (ceiling, target) pair, never None.
+
+        The old None-or-tuple return meant every caller had to write
+        `window if window is not None else (0, 0)` -- both production call
+        sites did exactly that -- and one that forgot got a TypeError on
+        unpacking. (0, 0) carries the same information (both ceilings ARE
+        zero when windowing is off), so nothing is lost by making the shape
+        constant. Callers test `ceiling > 0`.
+        """
         s.max_active_albums = 0
         s.max_admitted_albums = 0
         s.max_transferring_albums = 0
-        assert s._resolve_window() is None
+        assert s._resolve_window() == (0, 0)
+
+    def test_it_is_always_unpackable(self, s):
+        """The property the old signature broke."""
+        for active, admitted, transferring in (
+                (0, 0, 0), (3, 0, 0), (9, 4, 2), (0, 4, 0)):
+            s.max_active_albums = active
+            s.max_admitted_albums = admitted
+            s.max_transferring_albums = transferring
+            ceiling, target = s._resolve_window()
+            assert isinstance(ceiling, int) and isinstance(target, int)
 
     def test_lone_max_active_maps_ceiling_eq_target(self, s):
         # Phase 1 back-compat: a lone max_active_albums maps to ceiling == target,

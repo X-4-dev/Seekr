@@ -20,6 +20,7 @@ import threading
 from collections import deque
 
 import soularr
+from soularr import claims
 
 logger = logging.getLogger("soularr")
 
@@ -132,6 +133,25 @@ class Backlog:
                     self._ids.add(aid)
                     added += 1
         return added
+
+    def drain_pending(self):
+        """
+        Remove and return every QUEUED album record, leaving checked-out ids alone.
+
+        The give-back half of the pause path (see release_unstarted): the deque is
+        exactly what this stack has never handed to slskd, while _checked_out is an
+        album a background admit worker is searching/matching/enqueueing right now.
+        Draining that too would release the lease on an album mid-admission, and the
+        enqueue would land moments later against a lease this stack no longer holds.
+
+        Ids leave _ids as well as the deque, so a later merge of the same album (once
+        it is re-claimed) is not mistaken for a duplicate and silently dropped.
+        """
+        with self._lock:
+            drained = list(self._deque)
+            self._deque = deque()
+            self._ids.clear()
+        return drained
 
     def retain_ids(self, keep_ids):
         """
@@ -280,14 +300,22 @@ def _resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_gra
 
 def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     """
-    One reconciliation pass of the live wanted list into the shared backlog:
-      - fetch the current wanted records from Seekr (no lock held — network call),
+    One reconciliation pass of Seekr's state into the shared backlog. It has two
+    halves, and THEY USE DIFFERENT SOURCES ON PURPOSE:
+
+      - NEW WORK comes from a CLAIM. This stack may only work albums Seekr has
+        leased to it.
+      - EVICTION comes from the full wanted list, which is read-only here.
+
+    In order:
+      - claim up to this stack's free admission capacity (no lock held — network),
+      - fetch the current wanted list, for eviction and failure resolution only,
       - resolve failures recorded this stream that are still wanted (give up on
         the exhausted ones, clear the rest for re-queueing — see
         _resolve_stale_failures),
-      - append genuinely-new eligible albums (deduped against admitted + already-
-        pending + accounted-this-run, then run through filter_list for the
-        denylist/blacklist), and
+      - append the claimed albums that are genuinely new (deduped against
+        admitted + already-pending + accounted-this-run, then run through
+        filter_list for the denylist/blacklist), and
       - drop pending albums that are no longer wanted.
     Returns (added, removed) for logging/visibility.
 
@@ -295,7 +323,37 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     failure ids (failed_grab) so the refresher doesn't immediately re-queue an
     album the pipeline just failed/abandoned this run — after the resolution
     pass, what remains excluded is only failures awaiting their Seekr removal.
+
+    WHY THE HALVES DIFFER. This used to merge new work straight out of
+    get_records, and with one stack that looked right: everything wanted was
+    more or less everything this stack had claimed. MEASURED against two real
+    stacks 2026-09-01 -- fifteen minutes into a run, stack 1 had claimed 50
+    albums and this function pulled in 388 more it never claimed, the whole rest
+    of the queue, INCLUDING every album leased to stack 2. It then searched them
+    and un-wanted the ones it could not find: seven of stack 2's 44 leased
+    albums were un-wanted by a stack that did not hold their lease. The claim
+    protocol, the collision guard and work-conserving dispatch were all bypassed
+    for everything after the first cycle, which makes a fleet WORSE than one
+    stack rather than better.
+
+    GET /wanted is deliberately unfiltered (design 5.2 -- it is the operator's
+    and the UI's view of the queue, and filtering it would silently break every
+    other reader), so it is safe for eviction and useless as a source of work. A
+    claim response cannot serve the eviction half either: it only ever contains
+    this worker's NEW albums, so it can never say that something left the queue.
     """
+    # Claim FIRST, and on this thread. The claim is what entitles this stack to
+    # the albums it is about to merge.
+    #
+    # claim_records + claims.track, rather than cli.collect_wanted_records which
+    # wraps the same two calls: that also runs retry_pending_wanted_deletes,
+    # which mutates state the driver thread owns, and this is a BACKGROUND
+    # thread. The cycle path keeps the delete-retry; the refresher must not race
+    # it. A claim that raises lands in _backlog_refresher's catch, exactly as a
+    # failed fetch does, and leaves the backlog untouched.
+    claimed = soularr.claim_records(soularr._claim_limit())
+    claims.track([a["id"] for a in claimed if a.get("id") is not None])
+
     # raise_on_error: get_records' default failure mode (return []) is
     # indistinguishable from a genuinely empty wanted list, and an "empty" list
     # makes retain_ids evict the ENTIRE pending backlog — so a transient Seekr blip
@@ -314,9 +372,10 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
         lambda: {album["id"] for album in list(failed_grab)}
     )
     exclude = in_flight_ids | backlog.snapshot_ids() | accounted
-    # Pre-filter to genuinely-new ids before filter_list so it only logs
-    # denylist/blacklist skips among real candidates, not the whole library.
-    new_candidates = [album for album in wanted if album["id"] not in exclude]
+    # Over CLAIMED, not over `wanted`. Pre-filtered to genuinely-new ids before
+    # filter_list so it only logs denylist/blacklist skips among real
+    # candidates, not the whole library.
+    new_candidates = [album for album in claimed if album["id"] not in exclude]
     eligible = soularr.filter_list(new_candidates) or []
     added = backlog.merge(eligible)
     # Evict still-pending albums that have since left the wanted list.
@@ -327,6 +386,89 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
             f"{len(backlog)} pending."
         )
     return added, removed
+
+
+def release_unstarted(backlog, grab_list, state_by_id):
+    """
+    Give back every album this stack has not actually started. Returns how many.
+
+    A pause suspends admission, so anything not already moving is work this stack
+    is SITTING ON rather than doing — and a lease is not renewed by a reaper, it is
+    renewed by us, every 60s, for as long as the daemon lives. Without this a pause
+    freezes a whole window of the queue for its duration, which on the disk gate can
+    be days.
+
+    The line is slskd. Two things go back:
+
+      - the pending backlog: claimed, never handed to slskd at all;
+      - albums ADMITTED but still classified "not_started" — no file has
+        transferred a byte, is InProgress, or has reached a terminal state.
+
+    and three things stay: an album mid-admission (checked out of the backlog —
+    being searched, matched, enqueued), one downloading or stalled (bytes moved;
+    the stall handler owns it), and one importing (downloaded, mid-beets — releasing
+    it would make claims.may_import refuse to publish what this stack actually
+    finished, stranding the files).
+
+    Returning an ADMITTED album means cancelling its slskd transfers first. It has
+    transfers registered at a peer, and leaving them queued while another stack is
+    handed the same album is exactly the double-download the lease exists to
+    prevent. That is the existing not-started reclaim's first step
+    (_apply_not_started_grace) — but NOT its accounting: no retry is burned, no
+    failure recorded, nothing un-wanted and no peer blocked. Nothing has been
+    learned about the album, only that this stack has stopped working; recording
+    that as a failure is the failure-converted-into-a-plausible-value shape
+    claims.py's "abandonment is NOT failure" warns about.
+
+    An album ABSENT from `state_by_id` is kept. A poll that could not read an
+    album's status says nothing about it, and reading "unknown" as "not started"
+    would cancel a live download over a transient slskd blip.
+
+    Order is deliberate: the backlog drain happens under the Backlog's lock BEFORE
+    any lease is released, so the driver cannot pop an album out from under a
+    release in flight; and grab_list.json is rewritten as soon as anything leaves
+    grab_list, so a crash cannot resurrect an album whose lease is already gone.
+    """
+    returned_ids = [album["id"] for album in backlog.drain_pending()
+                    if album.get("id") is not None]
+    pending_count = len(returned_ids)
+
+    # Snapshot keys under the lock (a background admit worker may be inserting);
+    # the deletes below are by key, which is safe against concurrent inserts of
+    # other keys — same pattern as _apply_not_started_grace.
+    with soularr.grab_list_lock:
+        album_ids = list(grab_list.keys())
+    dropped = 0
+    for album_id in album_ids:
+        # One .get() snapshot: an import thread can pop an entry between a
+        # membership test and a subscript.
+        entry = grab_list.get(album_id)
+        if entry is None or entry.get("import_state"):
+            continue
+        if state_by_id.get(album_id) != "not_started":
+            continue
+        soularr.cancel_and_delete(entry.get("files") or [])
+        soularr._release_album_load(entry)
+        del grab_list[album_id]
+        dropped += 1
+        returned_ids.append(album_id)
+    if dropped:
+        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+
+    if not returned_ids:
+        return 0
+    # Only what this stack actually holds: a deployment that never claimed (or an
+    # album whose lease was already lost to a renew) must not generate a release.
+    held = claims.held()
+    to_release = [album_id for album_id in returned_ids if album_id in held]
+    if to_release:
+        claims.release(to_release)
+    logger.info(
+        f"Paused: returned {len(returned_ids)} album(s) this stack had not started "
+        f"({pending_count} queued, {dropped} admitted but not transferring) so "
+        f"another stack can work them. Nothing was failed or un-wanted."
+    )
+    return len(returned_ids)
 
 
 def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, interval):

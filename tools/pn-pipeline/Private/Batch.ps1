@@ -39,9 +39,177 @@ function Select-PnBatchUnit {
     return @($chosen)
 }
 
+function Test-PnFaultException {
+    <#
+        Does this exception look like a DEFECT in the pipeline rather than a
+        source that will not answer?
+
+        The distinction matters because the two need opposite responses. "stack2
+        is unreachable" sends an operator to stack2; "stack2 faulted" sends them
+        to the log and the code. Reporting a defect as an unreachable host is a
+        diagnosis that never resolves, because there is nothing wrong with the
+        host.
+
+        Classified BY HAND with -is, never with a typed `catch [T]` clause: a
+        typed catch has been MEASURED in this codebase matching sibling
+        exception types while -is answered correctly.
+
+        The list is deliberately short and errs towards "unreachable". These
+        types essentially cannot be produced by a remote host being down --
+        they are what a null, a missing property or a bad argument looks like --
+        whereas the reverse mistake (calling a dead host a defect) would send
+        someone hunting a bug that is not there. A plain `throw 'message'`, which
+        is how this module reports a bad source root, is a RuntimeException and
+        is deliberately NOT in the list.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()][object]$Exception)
+
+    if ($null -eq $Exception) { return $false }
+
+    # Classify the INNERMOST exception -- the original cause. MEASURED in
+    # Windows PowerShell 5.1, an exception thrown from a ScriptMethod arrives
+    # wrapped twice:
+    #
+    #   throw (New-Object NullReferenceException) ->
+    #       MethodInvocationException -> RuntimeException -> NullReferenceException
+    #   throw 'connection refused'                ->
+    #       MethodInvocationException -> RuntimeException -> RuntimeException
+    #
+    # So the two are told apart ONLY at the bottom of the chain, and an unwrap
+    # that stops at the first non-MethodInvocationException link sees
+    # RuntimeException for both and calls everything unreachable -- which is
+    # what the first version of this did.
+    #
+    # Innermost rather than "any link in the chain": a transport exception may
+    # legitimately carry an ArgumentException somewhere inside it, and treating
+    # that as a defect is the reverse mistake -- an operator sent hunting a bug
+    # while the host is simply down.
+    $ex = $Exception
+    $hops = 0
+    while ($ex.InnerException -and $hops -lt 16) {
+        $ex = $ex.InnerException
+        $hops++
+    }
+
+    return (
+        ($ex -is [System.NullReferenceException]) -or
+        ($ex -is [System.ArgumentException]) -or
+        ($ex -is [System.IndexOutOfRangeException]) -or
+        ($ex -is [System.InvalidCastException]) -or
+        ($ex -is [System.MissingMemberException]) -or
+        ($ex -is [System.Management.Automation.PropertyNotFoundException]) -or
+        ($ex -is [System.Management.Automation.ParameterBindingException])
+    )
+}
+
 function Get-PnBatchSelection {
     <#
-        Picks the units for the next batch, by whichever route the source supports, and
+        One batch, gathered across EVERY source.
+
+        The rule is deliberately the simple one from the design's 8.5: merge the
+        sources' listings and apply the existing size/track targets to the UNION. The
+        targets bound one PN run, which processes a whole batch however many hosts it
+        came from -- applying them per source would make a two-stack fleet assemble
+        twice the batch it was configured for. Round-robin across sources is a
+        refinement, not a requirement: batches are minutes apart and no source starves
+        for long.
+
+        AN UNREACHABLE SOURCE IS SKIPPED, NOT EMPTY (design 10.3). A listing that
+        throws is reported in SkippedSources and the other sources still produce a
+        batch. Treating it as "this host has nothing" is the failure-as-plausible-value
+        shape that runs through this whole design, and here it would quietly halve the
+        fleet's gather while every batch still looked healthy.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
+        [scriptblock]$OnProgress
+    )
+
+    # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
+    $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
+
+    $units       = New-Object System.Collections.ArrayList
+    $unstageable = New-Object System.Collections.ArrayList
+    $skipped     = New-Object System.Collections.ArrayList
+    # A source that FAULTED, as opposed to one that would not answer. Kept apart
+    # so Assemble can say which machine the operator should be looking at.
+    $faulted     = New-Object System.Collections.ArrayList
+    $routes      = New-Object System.Collections.ArrayList
+    # Name -> why. A skip with no reason sends an operator to check a stack with nothing
+    # to go on: 'connection refused', 'no such directory' and 'permission denied' are
+    # three different mornings, and this is the only place that still holds the
+    # difference between them.
+    $reasons     = @{}
+
+    $tracks   = 0
+    $bytes    = [long]0
+    $answered = 0
+    $target   = [int]$Config.BatchTargetTracks
+    $maxB     = [long]$Config.BatchMaxGB * 1GB
+
+    foreach ($name in @($TransferSet.SourceNames())) {
+        # Room left, measured across the union so far. Nothing to gain from opening a
+        # session to the next source once the batch is already full.
+        if ($units.Count -gt 0 -and ($tracks -ge $target -or $bytes -ge $maxB)) { break }
+
+        $picked = $null
+        try {
+            $t = $TransferSet.Source($name)
+            $picked = Get-PnSourceSelection -Config $Config -Transfer $t -Source $name `
+                                            -OnProgress $OnProgress `
+                                            -TracksSoFar $tracks -BytesSoFar $bytes
+        }
+        catch {
+            # A DEFECT IS NOT A DEAD HOST, and reporting one as the other sends
+            # the operator to the wrong machine -- for ever, because the response
+            # to "stack2 unreachable" is to go and look at stack2. Everything
+            # used to land in Skipped.
+            #
+            # Either way the fleet carries on: one bad source must never stop
+            # the others gathering (design 10.3). What changes is which list it
+            # lands in and how loudly Assemble says it.
+            if (Test-PnFaultException -Exception $_.Exception) {
+                [void]$faulted.Add([string]$name)
+            }
+            else {
+                [void]$skipped.Add([string]$name)
+            }
+            $reasons[[string]$name] = [string]$_.Exception.Message
+            continue
+        }
+
+        $answered++
+        [void]$routes.Add([string]$picked.Source)
+        foreach ($u in @($picked.Units)) {
+            [void]$units.Add($u)
+            $tracks += [int]$u.TrackCount
+            $bytes  += [long]$u.Bytes
+        }
+        foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
+    }
+
+    return [PSCustomObject]@{
+        # The ROUTE, for the log line that says whether the one-command listing was
+        # available. Distinct sources can differ; the set of routes is what changes.
+        Source         = ((@($routes) | Sort-Object -Unique) -join '+')
+        Unstageable    = @($unstageable)
+        Units          = @($units)
+        SkippedSources = @($skipped)
+        FaultedSources = @($faulted)
+        SkippedReasons = $reasons
+        # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
+        # down" from "the fleet has nothing to do": both produce an empty unit list, and
+        # only one of them is a failure.
+        SourcesAnswered = $answered
+    }
+}
+
+function Get-PnSourceSelection {
+    <#
+        Picks the units ONE SOURCE contributes, by whichever route it supports, and
         says which one it took.
 
         The fast path asks the transfer for a whole-source inventory -- one shell command
@@ -62,7 +230,12 @@ function Get-PnBatchSelection {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Transfer,
-        [scriptblock]$OnProgress
+        [Parameter()][string]$Source = 'default',
+        [scriptblock]$OnProgress,
+        # What earlier sources already contributed, so this one fills the REMAINDER of
+        # the batch rather than a fresh budget of its own.
+        [Parameter()][int]$TracksSoFar = 0,
+        [Parameter()][long]$BytesSoFar = 0
     )
 
     # PSObject.Methods rather than a required method: the Local seam does not implement
@@ -101,6 +274,13 @@ function Get-PnBatchSelection {
             })
         }
 
+        # Stamped at the only point that knows which connection produced this listing.
+        # Everything downstream -- Pull's transfer and local directory, Prune's sweep,
+        # the manifest -- reads it back off the album.
+        foreach ($alb in $albums) {
+            $alb | Add-Member -NotePropertyName Source -NotePropertyValue $Source -Force
+        }
+
         # Group-PnPackingUnit already returns units sorted by OldestWrite.
         $units = @(Group-PnPackingUnit -Albums $albums)
 
@@ -119,12 +299,14 @@ function Get-PnBatchSelection {
             Source      = 'inventory'
             Unstageable = @($unstageable)
             Units       = @(Select-PnBatchUnit -Units $units `
-                               -TargetTracks ([int]$Config.BatchTargetTracks) `
-                               -MaxBytes ([long]$Config.BatchMaxGB * 1GB))
+                               -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
+                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
         }
     }
 
-    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -OnProgress $OnProgress
+    $walk = Get-PnBoundedBatchUnit -Config $Config -Transfer $Transfer -Source $Source `
+                                   -OnProgress $OnProgress `
+                                   -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
     return [PSCustomObject]@{
         Source      = 'walk'
         Unstageable = @($script:PnWalkUnstageable)
@@ -158,17 +340,22 @@ function Get-PnBoundedBatchUnit {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Transfer,
+        [Parameter()][string]$Source = 'default',
         # Called once per top-level entry with (scanned, units, tracks, bytes). Optional so
         # this stays a pure function for the tests; Assemble supplies the throttled logger.
-        [scriptblock]$OnProgress
+        [scriptblock]$OnProgress,
+        # What earlier sources already contributed. The stop conditions below measure the
+        # WHOLE batch, not this source's share of it.
+        [Parameter()][int]$TracksSoFar = 0,
+        [Parameter()][long]$BytesSoFar = 0
     )
 
     $targetTracks = [int]$Config.BatchTargetTracks
     $maxBytes     = [long]$Config.BatchMaxGB * 1GB
 
     $chosen = New-Object System.Collections.ArrayList
-    $tracks = 0
-    $bytes  = [long]0
+    $tracks = $TracksSoFar
+    $bytes  = [long]$BytesSoFar
 
     $scanned = 0
 
@@ -214,15 +401,28 @@ function Get-PnBoundedBatchUnit {
         }
         if ($albums.Count -eq 0) { continue }
 
+        # Stamped at the only point that knows which connection produced this listing.
+        foreach ($alb in $albums) {
+            $alb | Add-Member -NotePropertyName Source -NotePropertyValue $Source -Force
+        }
+
         # Reuse the real aggregation so OldestWrite and the sums cannot drift from
         # what the full-listing path produces. All albums share one top-level entry,
         # so this is always exactly one unit.
         $unit = @(Group-PnPackingUnit -Albums $albums)[0]
 
         if ($chosen.Count -eq 0) {
+            # ADDED to what earlier sources contributed, not assigned over it. Assigning
+            # reset the running total at the first unit of every source, so on an N-stack
+            # fleet each source measured its own fresh budget and the batch could reach N
+            # times BatchTargetTracks -- past the disk-headroom sizing Assemble does on
+            # the result, and past what one Platinum Notes run is meant to hold.
+            #
+            # Take-at-least-one still holds: a source is only asked at all while the batch
+            # has room, so this cannot be the unit that overflows it by itself.
             [void]$chosen.Add($unit)
-            $tracks = [int]$unit.TrackCount
-            $bytes  = [long]$unit.Bytes
+            $tracks = $TracksSoFar + [int]$unit.TrackCount
+            $bytes  = $BytesSoFar  + [long]$unit.Bytes
             continue
         }
         if (($tracks + [int]$unit.TrackCount) -gt $targetTracks) { break }
@@ -254,6 +454,17 @@ function New-PnManifest {
                 TrackCount = [int]$a.TrackCount
                 Bytes      = [long]$a.Bytes
                 Status     = 'pending'
+                # WHICH STACK THIS CAME FROM. Pull needs it to pick a transfer and a
+                # local directory, and Prune needs it to sweep the right host. Absent
+                # only for a unit built before this field existed, which is the
+                # single-source world -- hence 'default', the name a single-host
+                # config's one source gets.
+                #
+                # Added HERE and not in Save-PnManifest: that function's fixed
+                # property list is top-level only and Albums passes through whole, so
+                # a field this literal does not create simply never exists.
+                Source     = $(if ([string]::IsNullOrWhiteSpace([string]$a.Source)) { 'default' }
+                               else { [string]$a.Source })
             })
         }
     }
@@ -471,15 +682,30 @@ function Set-PnManifestPhase {
 }
 
 function Set-PnAlbumStatus {
+    <#
+        `RelPath` alone stopped being a key the moment a batch could hold albums from
+        two stacks. Two sources delivering `Artist/Album` gave one manifest two entries
+        with that path, and marking one shipped marked both -- so the second was never
+        sent and never quarantined, it just left the batch.
+
+        -Source is OPTIONAL, and an empty one means "no source to match on" rather than
+        "match the album whose source is empty": every existing caller passes none, and
+        a caller threading a Source out of a manifest written before this field would
+        otherwise match nothing at all.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Manifest,
         [Parameter(Mandatory)][string]$RelPath,
-        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status
+        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status,
+        [Parameter()][AllowEmptyString()][string]$Source
     )
+    $scoped = -not [string]::IsNullOrWhiteSpace($Source)
     foreach ($a in @($Manifest.Albums)) {
-        if ($a.RelPath -eq $RelPath) { $a.Status = $Status }
+        if ($a.RelPath -ne $RelPath) { continue }
+        if ($scoped -and ([string]$a.Source) -ne $Source) { continue }
+        $a.Status = $Status
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
 }

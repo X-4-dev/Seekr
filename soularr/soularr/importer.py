@@ -10,6 +10,7 @@ import logging
 import music_tag
 
 import soularr
+from soularr import claims
 from soularr.beets_import import _is_audio
 
 logger = logging.getLogger("soularr")
@@ -543,6 +544,45 @@ def write_audio_tags(album_data):
 
 
 def process_completed_album(album_data, failed_grab, recovering=False):
+    # THE MID-FLIGHT FENCE. The claim on this album could not be renewed, so
+    # Seekr may already have handed it to another stack. Importing is the
+    # IRREVERSIBLE act -- it is what puts the album into the collection, and two
+    # stacks importing one album is the cross-stack collision the lease exists to
+    # prevent. matching.filter_list stops an abandoned album being searched; this
+    # stops one that was already downloading when contact was lost.
+    #
+    # Checked HERE rather than upstream on purpose: a completeness check at a
+    # phase boundary does not bind a phase that re-runs, so the question has to
+    # be asked at the moment of the irreversible act (the lesson from the
+    # pn-pipeline partial-album incident).
+    #
+    # NOT a failure. Nothing was learned about whether the album is obtainable,
+    # only that this stack lost contact with Seekr -- so no failed_grab entry, no
+    # stats "download_failed", no denylist, no blocklist, and above all no
+    # delete_from_wanted. The album stays wanted for whoever holds it now.
+    #
+    # The downloaded files are LEFT WHERE THEY ARE, unstaged. They cost disk
+    # until the orphan sweep takes them; deleting bytes on the strength of a lost
+    # connection is the more dangerous mistake.
+    # `may_import`, not `not is_abandoned`. The two differ exactly where it
+    # matters: _abandoned is set only by a RENEW reporting an album lost, and a
+    # RESTART is not that case -- claims.reset() clears _held and _abandoned
+    # alike, so a resumed album is not abandoned, it is simply not held. Asking
+    # is_abandoned let a restarting stack import albums whose leases it had
+    # released on the way down, while another stack was already downloading
+    # them. may_import asks for the lease back and skips the album if Seekr
+    # will not give it.
+    album_id = album_data.get("album_id")
+    if not soularr.claims.may_import(album_id):
+        logger.warning(
+            f"NOT importing {album_data.get('artist')} - "
+            f"{album_data.get('title')} (ID: {album_id}): this worker does not "
+            f"hold its claim and Seekr would not grant it back, so another "
+            f"stack has it or it has already left the wanted list. The album "
+            f"stays wanted and its downloaded files are left in place, "
+            f"unimported."
+        )
+        return
     release_type = album_data.get("release_type", "Album")
     folder_name = album_data["artist"] + " - " + album_data["title"]
     # Year may be blank when the source record had no releaseDate — skip the
@@ -631,7 +671,23 @@ def _drop_from_wanted(album_data, disposition):
     already in, with nothing in the log connecting the two. Returns True when
     Seekr no longer wants the album.
     """
-    if soularr.delete_from_wanted(album_data["album_id"]):
+    # DELETE FIRST, then release. The order is the whole point.
+    #
+    # Releasing first left the album unclaimed and still wanted for as long as
+    # the DELETE took, so another stack could claim it in that window -- and
+    # then this stack's DELETE landed and un-wanted it underneath the new
+    # holder, which had already spent a claim slot and was about to spend a
+    # search on an album that was leaving the queue the whole time. MEASURED
+    # 2026-09-01: album 340686, claimed by stack 2 at 05:16:33 and un-wanted by
+    # stack 1 at 05:17:51.
+    #
+    # The release still happens whichever way the DELETE goes: this worker is
+    # finished with the album either way, and holding a lease on an album that
+    # is STILL wanted (a failed DELETE) would stop any other stack picking it up
+    # until the lease expired -- which is the opposite failure and a longer one.
+    dropped = soularr.delete_from_wanted(album_data["album_id"])
+    claims.release([album_data["album_id"]])
+    if dropped:
         return True
     soularr.record_failed_wanted_delete(album_data["album_id"])
     logger.warning(

@@ -4,16 +4,51 @@
    (a crashed daemon leaves its last state frozen in the file). A flash, when
    present, reports a just-issued command's outcome and clears on the next
    poll. #}
+{# `scope` is the ?worker= suffix every URL in this panel carries. Without it
+   the 5s poll would snap the panel back to the pool view a moment after the
+   operator scoped it to one stack, and the control buttons would silently
+   widen from that stack to the whole fleet. #}
+{% set scope = '?worker=' ~ (dl.selected_worker | urlencode) if dl.selected_worker else '' %}
 <div id="downloader-status" class="env-section dl-status-section"
-     hx-get="/ui/partials/downloader-status"
+     data-selected-worker="{{ dl.selected_worker or '' }}"
+     hx-get="/ui/partials/downloader-status{{ scope }}"
      hx-trigger="every 5s" hx-swap="outerHTML">
   <header class="env-section__head"><h2>Status</h2></header>
+
+  {# The switcher. Only once there IS a fleet: with one stack there is nothing
+     to switch between and the row would be pure chrome.
+
+     Each option is a real /ui/downloader?worker= URL, so it survives a reload,
+     can be shared, and still works with JS off — HTMX intercepts it for the
+     in-place swap, and a plain navigation renders the same scoped panel. #}
+  {% if dl.selectable_workers | length > 1 %}
+  <nav class="dl-switcher" aria-label="Which download stack to show and control">
+    <a class="dl-switcher__opt {{ 'is-active' if not dl.selected_worker }}"
+       hx-get="/ui/partials/downloader-status"
+       hx-target="#downloader-status" hx-swap="outerHTML"
+       href="/ui/downloader"
+       aria-current="{{ 'true' if not dl.selected_worker else 'false' }}">All stacks</a>
+    {% for name in dl.selectable_workers %}
+    <a class="dl-switcher__opt {{ 'is-active' if dl.selected_worker == name }}"
+       hx-get="/ui/partials/downloader-status?worker={{ name | urlencode }}"
+       hx-target="#downloader-status" hx-swap="outerHTML"
+       href="/ui/downloader?worker={{ name | urlencode }}"
+       aria-current="{{ 'true' if dl.selected_worker == name else 'false' }}">{{ name }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
   {% if flash %}
   <div class="dl-flash {{ 'ok' if flash.ok else 'err' }}" role="status">{{ flash.message }}</div>
   {% endif %}
 
   <div class="dl-head">
     <span class="badge {{ dl.badge_class }}">{{ dl.label }}</span>
+    {% if dl.selected_worker %}
+      <span class="muted">showing <strong>{{ dl.selected_worker }}</strong> only —
+        controls below act on this stack</span>
+    {% elif dl.selectable_workers | length > 1 %}
+      <span class="muted">controls below act on every stack</span>
+    {% endif %}
     {% if dl.reachable and dl.exists and dl.heartbeat_age_text %}
       <span class="muted">heartbeat {{ dl.heartbeat_age_text }} ago{% if dl.stale %} — treated as down{% endif %}</span>
     {% endif %}
@@ -47,21 +82,81 @@
     {% if dl.version %}{% set _ = meta.append('version ' ~ dl.version) %}{% endif %}
     {% if dl.cycle is not none %}{% set _ = meta.append('cycle ' ~ dl.cycle) %}{% endif %}
     {% if dl.slskd_healthy is not none %}{% set _ = meta.append('slskd ' ~ ('up' if dl.slskd_healthy else 'down')) %}{% endif %}
+    {% if dl.disk_free_gb is not none %}{% set _ = meta.append(dl.disk_free_gb ~ 'GB free') %}{% endif %}
     {% if dl.last_cycle_outcome %}{% set _ = meta.append('last cycle ' ~ dl.last_cycle_outcome) %}{% endif %}
     {% if meta %}
     <p class="muted dl-meta">{{ meta | join(' · ') }}</p>
     {% endif %}
   {% endif %}
 
+  {# Admission stopped by Soularr's own disk-headroom gate. Worth its own
+     notice rather than only a badge: the panel's Pause/Resume buttons cannot
+     clear this one, and an operator who doesn't know that reads a downloader
+     that has stopped taking work for no visible reason. #}
+  {% if dl.disk_paused %}
+  <div class="notice">
+    Admission paused: only <strong>{{ dl.disk_free_gb if dl.disk_free_gb is not none else '?' }}GB</strong>
+    free on the download volume. Downloads already in flight are finishing;
+    new albums resume automatically once enough space is freed
+    (see <code>disk_resume_gb</code> in Soularr's config).
+  </div>
+  {% endif %}
+
+  {# The failure a reachability check cannot see: a stack whose API still
+     answers while its daemon has stopped taking work. At two stacks that is
+     half the fleet's throughput gone with every panel reading healthy. #}
+  {% if dl.stale_workers %}
+  <div class="notice fleet-stale">
+    <strong>{{ dl.stale_workers | length }}</strong> stack(s) have stopped
+    taking work: {{ dl.stale_workers | map(attribute='name') | join(', ') }}.
+    They may still answer their API &mdash; check the daemon, not the host.
+  </div>
+  {% endif %}
+
+  {# The fleet, when there is one. Empty for a deployment with no registry rows,
+     which then renders exactly as it did before phase 2. Every REGISTERED stack
+     is listed, including ones fleet.status could not query: a disabled stack and
+     one that claimed before an operator registered it are both things an
+     operator needs to see, and a row that silently vanishes is worse than one
+     reading "no URL set". #}
+  {% if dl.worker_rows %}
+  <table class="fleet-workers">
+    <thead>
+      <tr>
+        <th>Worker</th><th>State</th><th>Heartbeat</th>
+        <th>Claims</th><th>Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for w in dl.worker_rows %}
+      <tr class="{{ 'is-down' if w.enabled and w.configured and not w.reachable else '' }}">
+        <td>{{ w.name }}</td>
+        <td>
+          {%- if not w.enabled %}disabled
+          {%- elif not w.configured %}no URL set
+          {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
+          {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}
+          {%- elif w.paused %}paused
+          {%- else %}running{% endif -%}
+        </td>
+        <td>{{ '%.0fs'|format(w.heartbeat_age) if w.heartbeat_age is not none else '—' }}</td>
+        <td>{{ w.claims }}</td>
+        <td>{{ w.last_seen or '—' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
   {% if dl.configured %}
   <div class="controls dl-controls">
     {% if dl.can_command %}
       {% if dl.paused %}
-      <button hx-post="/ui/downloader/resume" hx-target="#downloader-status" hx-swap="outerHTML">Resume</button>
+      <button hx-post="/ui/downloader/resume{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Resume</button>
       {% else %}
-      <button hx-post="/ui/downloader/pause" hx-target="#downloader-status" hx-swap="outerHTML">Pause</button>
+      <button hx-post="/ui/downloader/pause{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Pause</button>
       {% endif %}
-      <button class="ghost" hx-post="/ui/downloader/run" hx-target="#downloader-status" hx-swap="outerHTML">Run now</button>
+      <button class="ghost" hx-post="/ui/downloader/run{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Run now</button>
       {# The panel re-polls every 5s, so a disabled button labelled with the
          live state tracks the pass's progress with no extra wiring. #}
       {% set fi = dl.force_import %}
@@ -70,7 +165,7 @@
         Force import: {{ fi.state }}{% if fi.sweep_total %} ({{ fi.sweep_done }}/{{ fi.sweep_total }}){% endif %}
       </button>
       {% else %}
-      <button class="ghost" hx-post="/ui/downloader/import" hx-target="#downloader-status" hx-swap="outerHTML">Force import</button>
+      <button class="ghost" hx-post="/ui/downloader/import{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Force import</button>
       {% endif %}
     {% else %}
       <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / resume / force import.</p>

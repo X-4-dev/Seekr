@@ -691,3 +691,75 @@ It runs as a thread rather than a per-cycle hook because continuous mode enters 
 Note that answering the captcha does not guarantee an upload: ProveIt can also require a minimum share count and will still refuse a correct codeword if your shares are too small.
 
 - **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Feature: Disk-headroom admission gate (2026-09-01)
+
+Soularr decided what to admit from the wanted list and the download window alone. Neither knows how much room is left on the volume the transfers land in, so a long enough wanted list simply filled the disk — and a full disk fails every in-flight transfer *and* the beets import tail at once, which are the two things that would otherwise have drained the backlog. Recovery meant noticing, pausing by hand, and cleaning up after whatever failed mid-write.
+
+**Two new `[Download Settings]` keys, both 0 (off) by default.** `disk_headroom_gb` is the free space on the `[Slskd] download_dir` volume at or below which admission of new albums stops; `disk_resume_gb` is where it starts again. Both are in GB (1024^3) and accept fractions. While the gate is engaged, in-flight transfers finish and import normally, the wanted list is untouched, and nothing is failed, removed or denylisted — the same semantics as an operator pause, which is what the operator asked for.
+
+**Why two thresholds and not one.** The gap between them is a hysteresis band. With a single threshold a disk sitting at the floor flaps admission on and off every 5s poll: each newly admitted album pushes free space back under the line, each completed import lifts it back over. `disk_resume_gb` below `disk_headroom_gb` is a misconfiguration that would resume into a disk still below its floor and re-pause on the next poll forever, so it is clamped up to the headroom at use rather than at load — the clamp then holds however the value was set.
+
+**The gate has its own event, not `pause_event`.** `soularr.disk_pause_event` is ORed with the operator's pause at the two admission sites (the windowed poll loop, the discrete cycle top) so either alone suspends admission, but neither can clear the other. Sharing one event would have meant a disk auto-resume silently clearing a pause an operator imposed deliberately, an operator's **Resume** admitting into a disk still below its floor, and a collision with `tasks.py`'s force-import bookkeeping, which reads `pause_event` before imposing its own pause and restores exactly what it found.
+
+**The headroom is sized against the window, not the disk.** The gate stops *admission*, but albums already admitted keep writing into the headroom until they finish — up to `max_admitted_albums` of them. With the shipped ceiling of 50 and ~500MB albums that is roughly 25GB still landing after it trips, so a 10GB headroom slows a disk filling rather than preventing it. `config.ini` and the README now say so where the number is actually chosen: the headroom wants to be at least a full window's worth of album, and `disk_resume_gb` above that again. Metering in-flight bytes instead would be tighter, but slskd reports per-file progress rather than a per-album remaining size, so that would be an estimate too.
+
+**It fails OPEN, unlike the slskd availability gate beside it.** That one fails closed because dropping albums from the wanted list is unrecoverable. Here the likely failure is a path that does not exist in the container, and a gate that failed closed on it would suspend admission for good with nothing in the log an operator would think to look for. An unmeasurable volume logs and keeps admitting instead — loudly: an enabled gate that cannot measure warns that it is INERT and names the path, once per outage and re-armed by a successful measurement. Failing open quietly would have been the worst of both, since a headroom set against a path that does not exist inside the container is exactly the case this branch catches, and the operator would have found out when the disk filled anyway. Turning the feature off (a live config reload) also releases a standing pause, so it cannot strand one.
+
+**Both drivers, and the panel.** The windowed driver re-evaluates every poll, so a continuous stream — the production shape — stops and starts again mid-run with no restart. The batch path admits everything it fetches up front, so a disk-paused cycle does not fetch the wanted list at all and the next cycle re-evaluates. `status.json` keeps `state="paused"` for both kinds of pause (every existing reader is unaffected) and adds `pause_reason` (`operator` / `disk` / `operator+disk`) and `disk_free_gb`. Seekr's downloader panel reads the reason: a disk pause is labelled as one, carries a notice saying it clears itself, and offers **Pause** rather than a **Resume** that could not have helped. A Soularr predating the gate sends no reason, and the panel still reads its pause as the operator's.
+
+- **Docker:** rebuild both images — Soularr for the gate, Seekr for the panel.
+
+---
+
+### Fix: A paused stack kept leasing albums it could not work (2026-09-01)
+
+Found while reviewing the disk-headroom gate above, and it predates it — the operator pause has always done this.
+
+In continuous mode the background backlog refresher claims on its own schedule (`wanted_refresh_interval`, default 30 min) and knows nothing of the driver's admission gates. Paused, the driver admits nothing, so nothing completes, so nothing is released — while the refresher kept calling `claim_records(_claim_limit())` every wake. `_claim_limit` is `ceiling − held`, so held claims ratcheted up to a full window and stayed there.
+
+**Those leases do not lapse.** The claim heartbeat renews every 60s against Seekr's 600s TTL for as long as the daemon lives, and a claim is released only by an import, a failure resolution, or `release_all` at shutdown. So a stack paused on a full disk sat on a whole window of the queue — 50 albums with the shipped ceiling — that no other stack could take, for as long as the pause lasted. It also looked perfectly healthy while doing it: `fleet.py`'s stale-worker detector counts a renewal as worker activity, so the only visible trace was the per-worker claim count on the panel.
+
+**`_claim_limit` now returns 0 while either pause is set.** It is the one place both claim paths consult — `collect_wanted_records` and the refresher — so a single guard covers both, and only the *claim* half of a refresh is suspended: the eviction half still reads the wanted list, so a paused stack's backlog does not drift out of sync with Seekr.
+
+**The startup door needed the same guard.** `_run_continuous` takes its first claim before entering the windowed loop, and the loop is where the disk gate is evaluated — so a stream *started* on a full disk (the likeliest way to meet one) leased a window before it had ever measured the volume. The gate is now evaluated beside the `apply_control()` call that already exists to honour a persisted operator pause, which also means the startup status reports the pause instead of "running".
+
+This stops NEW leases only; giving back the ones already held is the change below.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Fix: The documented "run now" signal killed the API sidecar (2026-09-01)
+
+Found while driving the disk-headroom gate live in the test environment, and unrelated to it.
+
+`docker kill -s USR1 <container>` is the documented low-latency "run now" wake, and `soularr.api._signal_daemon` sends the same signal. It works — the daemon wakes and refreshes — but `tini -g` delivers signals to the whole **process group**, which includes `run.sh`'s API-supervisor subshell and the `soularr.api` server it watches. Neither handles SIGUSR1, so the default disposition terminated **both**. The supervisor dying with its child is what made it permanent: nothing logged `soularr.api exited`, nothing restarted anything, and the API Seekr polls on :8265 stayed dead for the life of the container while the daemon carried on working normally. The panel then reports that stack "unreachable" — indistinguishable from Soularr itself being down, and precisely the failure the supervision was added to prevent.
+
+MEASURED on the test environment before the fix: `:8266` answered `200`, `docker kill -s USR1 soularr2`, then `000`, with `grep -c "soularr.api exited"` returning **0**.
+
+**The supervisor subshell now ignores USR1 and USR2.** Ignoring rather than trapping is the whole point: a signal set to ignore is inherited across `exec`, so the `python -u -m soularr.api` child is immune too. A *handler* would be reset to the default in the child, which would keep dying — just noisily, and with a 5s outage each time. USR2 is included because nothing uses it, so the first person to send one would have hit exactly the same silent death. The daemon is unaffected: the trap is scoped to that subshell, and the daemon installs a real USR1 handler of its own.
+
+Verified after the fix on the same stack: `200` before the signal, `200` after, zero restarts needed, and the daemon still logged `Received signal 10; waking daemon to run a cycle now`. `tests/test_startup.py::TestDaemonArgv::test_the_api_supervisor_survives_the_run_now_signal` runs the actual supervisor block out of `run.sh` against a group-delivered USR1, and fails if the guard is removed.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Feature: A paused stack gives back the work it has not started (2026-09-01)
+
+The other half of the fix above. Not claiming stops the leak growing; it does not free the window's worth of queue a stack is already holding when it pauses — and nothing else will, because a lease is renewed by the worker itself every 60s for as long as it lives.
+
+**The line is slskd.** A pause suspends admission, so anything not already moving is work the stack is *sitting on* rather than doing. Two things go back: the pending backlog (claimed, never handed to slskd at all) and albums admitted but still classified `not_started` (no file has transferred a byte, is InProgress, or reached a terminal state). Three things stay: an album mid-admission — checked out of the backlog, being searched, matched and enqueued — one downloading or stalled, and one importing. That last exclusion is load-bearing: releasing an importing album would make `claims.may_import` refuse to publish what this stack actually finished, stranding the files it downloaded.
+
+**Returning an admitted album cancels its slskd transfers first.** It has transfers registered at a peer, and leaving them queued while Seekr hands the same album to another stack is exactly the double-download the lease exists to prevent. That is the existing not-started reclaim's first step — but deliberately *not* its accounting: no retry burned, no failure recorded, nothing un-wanted, no peer blocked. Nothing has been learned about the album, only that this stack stopped working, and recording that as a failure is the failure-converted-into-a-plausible-value shape `claims.py` already warns about.
+
+**An album absent from the poll's classification is kept.** A poll that could not read a status says nothing, and reading "unknown" as "not started" would cancel a live download over a transient slskd blip.
+
+Two ordering rules make it safe. The backlog drain happens under the `Backlog` lock *before* any lease is released, so the driver cannot pop an album out from under a release in flight; and `grab_list.json` is rewritten as soon as anything leaves `grab_list`, so a crash cannot resurrect an album whose lease is already gone. The give-back runs every poll rather than on the pause edge, because the not-started grace re-queues reclaimed albums into the backlog mid-pause; once the backlog is empty it costs one lock acquisition.
+
+**Resuming wakes the refresher.** Having given its backlog away, a resumed stack has nothing to admit until the refresher next re-claims — up to `wanted_refresh_interval` (30 minutes) of an idle stack on a healthy disk. The resume edge sets `wake_event`, the run-now primitive `_interruptible_sleep` already waits on, so the refresher's idle sleep collapses and it re-claims at once.
+
+- **Docker:** rebuild the soularr image to pick this up.

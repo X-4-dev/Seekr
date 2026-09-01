@@ -7,11 +7,25 @@ import sys
 import argparse
 import configparser
 import logging
+import socket
 import threading
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+
+def _resolve_worker_name(cfg) -> str:
+    """This stack's name in the fleet.
+
+    Defaults to the hostname rather than to a constant: Seekr rejects a blank
+    name, and a name SHARED between two stacks is worse than a wrong one --
+    they would renew and release each other's claims, so each would keep
+    losing albums it was still downloading. The hostname is distinct by
+    construction on separate servers, which is where the fleet lives.
+    """
+    return (cfg.get("Seekr", "worker_name", fallback="").strip()
+            or socket.gethostname())
 
 # Default seconds for any single slskd HTTP call. See resolve_slskd_timeout for
 # why this must never be None.
@@ -397,6 +411,7 @@ def load_settings(cfg):
     # None so an unset key preserves the original no-auth behaviour. Required once
     # Seekr enforces SEEKR_API_KEY, or every wanted-list call 403s.
     soularr.seekr_api_key = cfg.get("Seekr", "api_key", fallback="").strip() or None
+    soularr.worker_name = _resolve_worker_name(cfg)
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.
@@ -538,6 +553,15 @@ def load_settings(cfg):
     # size so admission overlaps the poll instead of stalling it. Clamped to >= 1 so
     # a bad value can't disable admission entirely.
     soularr.enqueue_workers = max(1, cfg.getint("Download Settings", "enqueue_workers", fallback=1))
+    # Disk-headroom admission gate. disk_headroom_gb is the free space (GB) on the
+    # slskd download volume at or below which admission of new albums stops;
+    # disk_resume_gb is where it starts again. Both floored at 0 and default 0 (=
+    # off), so an existing config.ini is unaffected. Read as floats so fractional
+    # sizes work. A disk_resume_gb below disk_headroom_gb is clamped up at use (see
+    # diskguard.check_disk_gate) rather than here, so the clamp still holds for a
+    # value set any other way.
+    soularr.disk_headroom_gb = max(0.0, cfg.getfloat("Download Settings", "disk_headroom_gb", fallback=0.0))
+    soularr.disk_resume_gb = max(0.0, cfg.getfloat("Download Settings", "disk_resume_gb", fallback=0.0))
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)

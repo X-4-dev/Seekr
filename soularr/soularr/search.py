@@ -1076,6 +1076,21 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
     so this is safe to run on a background pool thread concurrently with the poll.
     """
     try:
+        # The admission half of the claim fence. filter_list screened this album
+        # when the backlog was ASSEMBLED; the window admits from that backlog
+        # later, so an album abandoned in between would still be searched,
+        # matched and enqueued -- spending bandwidth and a peer slot on work this
+        # stack has already given up. Asking again here is the same "ask at the
+        # moment of the act, not once upstream" rule the import fence follows.
+        #
+        # Returns its own outcome so _record_admit_outcome can record NOTHING:
+        # nothing was learned about the album, only that contact with Seekr was
+        # lost.
+        if soularr.is_abandoned(album["id"]):
+            logger.info(
+                f"Not admitting abandoned album (claim could not be renewed): "
+                f"{album['artistName']} - {album['title']} (ID: {album['id']})")
+            return "abandoned", album
         if not soularr.search_for_album(album):
             soularr.handle_search_failure(album)
             return "failed_search", album
@@ -1109,10 +1124,23 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         per-peer download failure.
       - download_fail: enqueue_plan already appended to failed_grab and accounted it;
         only mark it a no_match here.
+      - abandoned: the claim could not be renewed, so the album was never
+        admitted. Recorded as NOTHING -- see below.
       - failed_grab (worker crash): record + account as a miss.
     """
     if outcome == "queued":
         return 1
+    if outcome == "abandoned":
+        # Deliberately accounted as nothing at all: no failed_grab, no
+        # no_match_ids, no account_failed_album. Nothing was learned about
+        # whether the album is obtainable, only that this stack lost contact
+        # with Seekr, and the album belongs to whoever holds it now.
+        #
+        # This branch is REQUIRED, not tidy: the else-branch below treats an
+        # unrecognised outcome as a worker crash and accounts it as a miss,
+        # which would feed the denylist and could un-want the album on no
+        # evidence.
+        return 0
     if outcome == "failed_search":
         failed_search.append(album)
     elif outcome == "no_match":
@@ -1121,6 +1149,23 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     elif outcome == "download_fail":
         no_match_ids.add(album["id"])
     else:  # failed_grab (worker crash)
+        # NOTE FOR ANYONE ADDING A NEW FAILURE MODE ABOVE: this branch is an
+        # AMPLIFIER. account_failed_album removes the album from Seekr's wanted
+        # list (immediately when the denylist is off, else at
+        # max_search_failures), so ANY unexpected exception in _admit_one --
+        # including one that says nothing about whether the album is obtainable
+        # -- ends with the album deleted from the queue.
+        #
+        # That is not theoretical. A Seekr endpoint once returned albums without
+        # their `media` track listing; _match_album raised KeyError, landed
+        # here, and every claimed album was silently un-wanted while the claim
+        # machinery looked perfectly healthy. See
+        # docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md.
+        #
+        # So: a new outcome that means "this stack is not going to handle the
+        # album" needs its OWN branch returning 0 without accounting (as
+        # "abandoned" does). Falling through to here converts "we could not try"
+        # into "it does not exist".
         failed_grab.append(album)
         no_match_ids.add(album["id"])
         soularr.account_failed_album(album)

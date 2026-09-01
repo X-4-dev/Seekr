@@ -7,8 +7,77 @@ import sys
 import logging
 
 import soularr
+from soularr import claims, monitor
 
 logger = logging.getLogger("soularr")
+
+# The admission ceiling to assume when windowed admission is switched off
+# entirely (_resolve_window returns (0, 0), so there is no configured ceiling).
+# Both obvious answers are wrong: 0 claims nothing and idles the stack for
+# ever, and "unbounded" (the pre-fleet behaviour, which fetched the entire
+# wanted list) lets the first stack claim the whole queue and leaves the second
+# with nothing. So: a bounded default, topped up every cycle, which behaves the
+# same as before for one stack and shares properly between several.
+DEFAULT_CLAIM_LIMIT = 100
+
+
+def _claim_limit() -> int:
+    """How many albums this stack should ask Seekr for RIGHT NOW.
+
+    The FREE admission capacity: the ceiling minus what this stack already
+    holds. Design D4 -- a worker asks for exactly what it can START now, which
+    is what makes refill work-conserving across stacks without anyone declaring
+    which stack is faster.
+
+    Asking for the whole ceiling regardless of what is already held is
+    over-claiming, and it is worse than it looks in a fleet: the surplus albums
+    are leased to a stack that cannot begin them, so the OTHER stack -- which
+    could have started them immediately -- is left with nothing to do until the
+    leases lapse. That defeats the one property this dispatch model exists to
+    provide.
+
+    Held claims are the right measure of "already taken on" because they are
+    exactly what this stack is answerable to Seekr for, and they are maintained
+    on every claim, release and abandonment.
+
+    max_albums_per_run only ever LOWERS the result -- it is a cap, not a
+    target, so it must never raise a smaller free capacity.
+
+    ZERO WHILE PAUSED, for either kind of pause. Free capacity while admission
+    is suspended IS zero -- nothing can be started -- and the D4 argument above
+    then applies at full force: the albums would be leased to a stack that
+    cannot begin them, starving one that could. A full window at least clears
+    itself as downloads complete; a pause does not, and while paused nothing
+    completes, so nothing is released either. Held claims are renewed every
+    RENEW_INTERVAL_SECONDS against Seekr's 600s TTL for as long as the daemon
+    lives, so they never lapse: without this a stack paused on a full disk
+    accumulates a whole window of the queue and holds it for days, while still
+    reading as healthy to the fleet (fleet.py counts a renewal as activity).
+
+    This is the chokepoint both claim paths consult -- collect_wanted_records
+    below and backlog._refresh_backlog_once, the continuous-mode refresher that
+    claims on its own schedule and knows nothing of the driver's gates. It is
+    the refresher that made this matter: the discrete path already skips its
+    fetch entirely while paused.
+
+    Note this only stops NEW leases. Albums claimed BEFORE the pause stay held
+    for its duration; releasing those is a separate change, because a lease may
+    not be dropped while its album is in flight or mid-admit without inviting a
+    double download.
+    """
+    if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
+        return 0
+    ceiling, _target = monitor._resolve_window()
+    if ceiling <= 0:
+        ceiling = DEFAULT_CLAIM_LIMIT
+    free = ceiling - len(claims.held())
+    if free <= 0:
+        # claim_records' own <=0 guard would also make this a no-op, but
+        # relying on that is luck; a negative limit should never leave here.
+        return 0
+    if soularr.max_albums_per_run and soularr.max_albums_per_run > 0:
+        free = min(free, soularr.max_albums_per_run)
+    return free
 
 
 def grab_most_wanted(albums, in_flight=None, continuous=False):
@@ -155,8 +224,7 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
         logger.info(f"Resuming {len(in_flight)} in-progress download(s) from previous run")
     # Report the resolved admit ceiling (Phase 4.1) so the log reflects the active
     # control number whether configured via max_active_albums or max_admitted_albums.
-    _window = soularr._resolve_window()
-    _ceiling = _window[0] if _window is not None else 0
+    _ceiling, _target = soularr._resolve_window()
     logger.info(
         f"Demand-driven window: keeping up to {_ceiling} album(s) "
         f"admitted; {len(albums)} wanted to stream."
@@ -212,15 +280,24 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
     return len(failed_search) + len(failed_grab)
 
 
-def collect_wanted_records():
-    """Fetch the wanted records from Seekr.
+def collect_wanted_records(limit=None):
+    """Claim wanted records from Seekr for this worker.
 
     Retries earlier failed wanted-list removals FIRST, so an album that is
-    finally removed here is absent from the list this cycle works from and is
-    never re-searched. After the fetch it would already be in hand.
+    finally removed here is absent from what this cycle claims and is never
+    re-searched. After the claim it would already be in hand.
+
+    `limit` is the free admission-window capacity; None resolves it here rather
+    than making every caller work it out.
     """
     soularr.retry_pending_wanted_deletes()
-    return soularr.get_records()
+    if limit is None:
+        limit = _claim_limit()
+    records = soularr.claim_records(limit)
+    # Hold them: the heartbeat renews everything tracked here, and anything it
+    # cannot renew is abandoned rather than quietly worked on.
+    claims.track([r["id"] for r in records if r.get("id") is not None])
+    return records
 
 
 def run_grab_cycle(wanted_records, in_flight=None, continuous=False):
@@ -304,6 +381,12 @@ def main():
         if soularr.enable_stats:
             soularr.stats_recorder = soularr.create_stats_recorder(soularr.stats_db_path)
 
+        # Start renewing claims once config is loaded (it needs seekr_host_url
+        # and worker_name) and before any album is claimed. Started for BOTH
+        # modes: a run-once cycle can last hours, which is many lease lengths.
+        claims.reset()
+        claims.start()
+
         try:
             if daemon_mode:
                 # Long-lived process: it owns the per-cycle reset/reconcile/stats
@@ -371,6 +454,13 @@ def main():
             sys.exit(1)
 
     finally:
+        # Stop the heartbeat BEFORE releasing, so it cannot re-renew a claim
+        # between the release and the exit. Releasing on a clean stop means the
+        # fleet does not have to wait out the full lease before this stack's
+        # albums can move -- at two stacks that is ten minutes of halved
+        # capacity for a shutdown that was orderly.
+        claims.stop()
+        claims.release_all()
         soularr.stats_close()
         if folder_cache_loaded:
             # Snapshot under the lock (mirroring _maintain_folder_cache): the

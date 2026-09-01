@@ -6416,6 +6416,478 @@ class SearchPartialTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FleetPanelTest(_RouteFixture):
+    """The downloader panel's per-worker table (fleet phase 2). Every
+    registered stack appears, including the ones fleet.status cannot query --
+    a row that silently vanishes is worse than one reading "no URL set"."""
+
+    def test_the_panel_lists_each_worker(self):
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("stack-alpha", html)
+        self.assertIn("stack-beta", html)
+
+    def test_a_disabled_worker_is_shown_but_marked(self):
+        """It must not simply disappear -- an operator who disabled a stack
+        needs to see that it is disabled, not wonder where it went."""
+        self.db.upsert_worker("paused-stack", base_url="http://a:8265",
+                              enabled=False)
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("paused-stack", html)
+        self.assertIn("disabled", html)
+
+    def test_a_worker_that_claimed_before_being_registered_is_shown(self):
+        """touch_worker creates it with no base_url, so fleet.status never
+        queries it. An unexpected stack is exactly what an operator needs to
+        see."""
+        self.db.touch_worker("surprise")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("surprise", html)
+        self.assertIn("no URL set", html)
+
+    def test_the_api_key_never_reaches_the_page(self):
+        self.db.upsert_worker("s1", base_url="http://a:8265",
+                              api_key="supersecret")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertNotIn("supersecret", html)
+
+    def test_a_workers_claim_count_is_shown(self):
+        """"How much work is this stack holding" is the fleet question the
+        wanted list cannot answer once there is more than one."""
+        artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(artist_id)[0]["id"]
+        self.db.set_album_wanted(album_id, True)
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        self.db.claim_wanted_albums("s1", 1)
+        rows = web._fleet_worker_rows(self.db, {"workers": {}})
+        self.assertEqual(rows[0]["claims"], 1)
+
+    def test_a_single_stack_deployment_grows_no_worker_table(self):
+        """With nothing registered the fleet resolves from SOULARR_URL alone.
+        The panel must read exactly as it did before phase 2 rather than
+        sprouting a one-row table about a stack the operator never named."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value={"configured": True, "reachable": True,
+                                        "exists": True, "state": "running",
+                                        "heartbeat_age": 4.0, "stale": False}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertNotIn("fleet-workers", html)
+
+    _LIVE = {"configured": True, "reachable": True, "exists": True,
+             "state": "running", "heartbeat_age": 4.0, "stale": False,
+             "admitted": 1, "transferring": 1, "pending": 2}
+
+    def _two_stacks(self, **per_worker):
+        """Two registered stacks; `per_worker` overrides one stack's payload."""
+        self.db.upsert_worker("alpha", base_url="http://a:8265")
+        self.db.upsert_worker("beta", base_url="http://b:8265")
+
+        def fn(base_url, **kw):
+            over = per_worker.get(
+                "alpha" if base_url == "http://a:8265" else "beta", {})
+            return dict(self._LIVE, **over)
+        return patch.object(web.downloader, "status", fn)
+
+    def test_the_headline_reports_capacity_not_one_stacks_state(self):
+        """A POOL has no single state. "Running" taken from whichever stack
+        answered first reads as healthy while half the fleet is gone."""
+        with self._two_stacks(beta={"reachable": False, "error": "refused"}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("1 of 2 stacks up", html)
+
+    def test_a_single_stack_keeps_its_state_headline(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value=dict(self._LIVE)):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("Running", html)
+        self.assertNotIn("stacks up", html)
+
+    def test_the_switcher_offers_every_queried_stack(self):
+        with self._two_stacks():
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("dl-switcher", html)
+        self.assertIn("All stacks", html)
+        self.assertIn("worker=alpha", html)
+        self.assertIn("worker=beta", html)
+
+    def test_an_unreachable_stack_is_still_selectable(self):
+        """Scoping to a down stack is HOW an operator reads its error and
+        tries a Run against it. Hiding it would leave the switcher unable to
+        reach the one stack anybody needs to look at."""
+        with self._two_stacks(beta={"reachable": False, "error": "refused"}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("worker=beta", html)
+
+    def test_each_switcher_option_is_a_real_page_url(self):
+        """href="#" would make the options dead without JS and unshareable.
+        /ui/downloader?worker= is a real URL a plain navigation honours."""
+        with self._two_stacks():
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn('href="/ui/downloader?worker=beta"', html)
+        self.assertIn('href="/ui/downloader"', html)
+        self.assertNotIn('href="#"', html)
+
+    def test_the_page_preselects_the_worker_from_its_url(self):
+        """Otherwise a shared link renders the pool view and the selection is
+        lost on the very first fetch."""
+        html = self.client.get("/ui/downloader?worker=beta",
+                               headers=_HEADERS).text
+        self.assertIn(
+            'hx-get="/ui/partials/downloader-status?worker=beta"', html)
+
+    def test_the_page_without_a_worker_asks_for_the_pool(self):
+        html = self.client.get("/ui/downloader", headers=_HEADERS).text
+        self.assertIn('hx-get="/ui/partials/downloader-status"', html)
+
+    def test_a_single_stack_deployment_has_no_switcher(self):
+        """Nothing to switch between; the row would be pure chrome."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status",
+                          return_value=dict(self._LIVE)):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertNotIn("dl-switcher", html)
+
+    def test_scoping_shows_that_stacks_own_state(self):
+        with self._two_stacks(beta={"state": "paused", "pending": 99}):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        self.assertIn("Paused", html)
+        self.assertIn("99", html)
+        # The table still lists everybody: the point of scoping is to act on
+        # one stack while still seeing the rest.
+        self.assertIn("alpha", html)
+
+    def test_a_stray_soularr_key_cannot_replace_the_fleet_view(self):
+        """downloader.status spreads Soularr's body VERBATIM, so a stack whose
+        payload happened to carry `workers` or `stale_workers` would, on a
+        scoped panel, overwrite seekr's own. Same rule downloader.py states for
+        its transport envelope: seekr's answer wins over the upstream body."""
+        hostile = {"workers": "not a mapping", "worker_count": 99,
+                   "stale_workers": [{"name": "invented"}],
+                   "selectable_workers": [], "worker_rows": []}
+        with self._two_stacks(beta=hostile):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        # The switcher and the table survive; the invented warning does not.
+        self.assertIn("worker=alpha", html)
+        self.assertIn("<td>beta</td>", html)
+        self.assertNotIn("invented", html)
+
+    def test_a_scoped_panel_keeps_its_scope_on_every_url_it_emits(self):
+        """The 5s poll and the control buttons must carry the selection, or
+        the panel snaps back to the pool and the buttons silently widen from
+        one stack to the whole fleet."""
+        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            html = self.client.get(
+                "/ui/partials/downloader-status?worker=beta",
+                headers=_HEADERS).text
+        self.assertIn('hx-get="/ui/partials/downloader-status?worker=beta"',
+                      html)
+        self.assertIn('hx-post="/ui/downloader/run?worker=beta"', html)
+        self.assertIn('data-selected-worker="beta"', html)
+
+    def test_an_unscoped_panel_emits_pool_wide_urls(self):
+        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn('hx-post="/ui/downloader/run"', html)
+        self.assertIn('data-selected-worker=""', html)
+
+    def test_a_scoped_command_targets_only_that_stack(self):
+        seen = []
+
+        def fake_command(base_url, api_key, action, **kw):
+            seen.append(base_url)
+            return 200, {"ok": True}
+
+        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.post("/ui/downloader/pause?worker=beta",
+                                 headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, ["http://b:8265"])
+        # And the re-render stays scoped rather than snapping to the pool.
+        self.assertIn('data-selected-worker="beta"', r.text)
+
+    def test_an_unscoped_command_reaches_every_stack(self):
+        seen = []
+
+        def fake_command(base_url, api_key, action, **kw):
+            seen.append(base_url)
+            return 200, {"ok": True}
+
+        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            self.client.post("/ui/downloader/pause", headers=_HEADERS)
+        self.assertEqual(sorted(seen), ["http://a:8265", "http://b:8265"])
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_a_stack_that_stopped_taking_work_is_warned_about(self):
+        """The silent half-capacity failure: the API answers, the daemon does
+        not claim. Only last_seen shows it, so only this warning can."""
+        self.db.upsert_worker("gone-quiet", base_url="http://a:8265")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE download_workers "
+                         "SET last_seen = '2000-01-01T00:00:00+00:00'")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertIn("stopped", html)
+        self.assertIn("gone-quiet", html)
+
+    def test_a_freshly_seen_stack_is_not_warned_about(self):
+        self.db.upsert_worker("busy", base_url="http://a:8265")
+        html = self.client.get("/ui/partials/downloader-status",
+                               headers=_HEADERS).text
+        self.assertNotIn("stopped taking work", html)
+
+    def test_the_stream_route_accepts_a_worker(self):
+        """Per-worker, not merged: interleaving N stacks' logs creates an
+        ordering problem worth more than the convenience (spec 7.2)."""
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        r = self.client.get("/ui/downloader/stream?worker=s1",
+                            headers=_HEADERS)
+        self.assertIn(r.status_code, (200, 502))
+
+    def test_the_stream_route_404s_an_unknown_worker(self):
+        """An empty stream would read as 'this stack is quiet'."""
+        self.db.upsert_worker("s1", base_url="http://a:8265")
+        r = self.client.get("/ui/downloader/stream?worker=nope",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+
+class DownloaderViewAllowlistTest(unittest.TestCase):
+    """`_downloader_view` is an ALLOWLIST, and Jinja's default Undefined is
+    SILENT for the two things this template does with it: `{{ x }}` renders ''
+    and `{% if x %}` is False. So a key the template reads but the view forgets
+    to copy does not error -- it quietly renders the idle/absent branch for
+    ever. That is not a hypothetical: the phase 2 fan-out would have rendered
+    every fleet as "No daemon" for exactly this reason.
+
+    This asserts the two halves stay in step by reading the template itself,
+    so a key added to the markup without a matching copy fails here rather
+    than in production."""
+
+    _TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "_downloader_status.html"
+
+    # Names bound inside the template rather than supplied by the view: Jinja
+    # `{% set %}` locals, and the loop variable of the worker table.
+    _TEMPLATE_LOCALS = {"scope", "meta", "fi", "w"}
+
+    def test_the_view_copies_every_key_the_template_reads(self):
+        markup = self._TEMPLATE.read_text(encoding="utf-8")
+        read = set(re.findall(r"\bdl\.([a-zA-Z_][a-zA-Z0-9_]*)", markup))
+        read -= self._TEMPLATE_LOCALS
+        # A rich payload, so nothing is omitted merely because it was falsy.
+        supplied = set(web._downloader_view(
+            {"configured": True, "reachable": True, "exists": True,
+             "state": "running", "heartbeat_age": 4.0, "stale": False,
+             "admitted": 1, "transferring": 1, "pending": 1, "importing": 1,
+             "version": "v", "cycle": 1, "slskd_healthy": True,
+             "last_cycle_outcome": "ok", "force_import": {"state": "idle"},
+             "workers": {}, "worker_rows": [], "workers_up": 1,
+             "workers_down": 0, "worker_count": 1, "stale_workers": [],
+             "selected_worker": None, "selectable_workers": []},
+            has_key=True))
+        missing = read - supplied
+        self.assertEqual(
+            missing, set(),
+            f"_downloader_status.html reads dl.{{{sorted(missing)}}} but "
+            "_downloader_view does not copy it; Jinja renders that silently "
+            "as empty/false rather than erroring")
+
+
+class DownloaderDiskPauseViewTest(unittest.TestCase):
+    """Soularr reports state="paused" for BOTH an operator pause and its own
+    disk-headroom pause, so the panel has to read `pause_reason` to tell them
+    apart. It matters for one button: Resume clears only the operator's pause,
+    so offering it for a disk pause is a control that visibly does nothing while
+    the disk stays full."""
+
+    def _view(self, **status):
+        payload = {"configured": True, "reachable": True, "exists": True,
+                   "stale": False, "heartbeat_age": 4.0, "state": "paused"}
+        payload.update(status)
+        return web._downloader_view(payload, has_key=True)
+
+    def test_a_disk_pause_does_not_offer_resume(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2)
+        self.assertFalse(v["paused"])
+        self.assertTrue(v["disk_paused"])
+
+    def test_a_disk_pause_is_named_in_the_label(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2)
+        self.assertIn("disk", v["label"].lower())
+
+    def test_an_operator_pause_still_offers_resume(self):
+        v = self._view(pause_reason="operator")
+        self.assertTrue(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_a_pause_with_no_reason_reads_as_an_operator_pause(self):
+        # Backwards compatibility: a Soularr predating the gate sends no reason,
+        # and the only pause it has is the operator's. Without this the Resume
+        # button would vanish from every older stack in the fleet.
+        v = self._view()
+        self.assertTrue(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_both_pauses_offer_resume_and_report_the_disk(self):
+        # The operator paused during a disk pause: Resume is still theirs to
+        # press (it clears their half), and the disk notice must still show.
+        v = self._view(pause_reason="operator+disk", disk_free_gb=8.2)
+        self.assertTrue(v["paused"])
+        self.assertTrue(v["disk_paused"])
+
+    def test_free_space_is_passed_through(self):
+        self.assertEqual(self._view(pause_reason="disk",
+                                    disk_free_gb=8.2)["disk_free_gb"], 8.2)
+
+    def test_a_running_daemon_is_neither(self):
+        v = self._view(state="running")
+        self.assertFalse(v["paused"])
+        self.assertFalse(v["disk_paused"])
+
+    def test_a_pool_does_not_inherit_one_stacks_disk_pause(self):
+        """fleet.status builds the pool payload by COPYING one representative
+        worker's whole result, so scalar fields like pause_reason belong to that
+        stack alone. Measured live on the two-stack test environment: stack 1
+        disk-paused, stack 2 running, and the pool payload carried
+        pause_reason='disk'. Rendering the panel's "admission paused, N GB free"
+        notice off that would tell an operator the whole fleet had stopped when
+        half of it was downloading normally. The per-stack rows are where this
+        belongs once there is more than one."""
+        v = self._view(pause_reason="disk", disk_free_gb=8.2,
+                       worker_count=2, workers_up=2)
+        self.assertFalse(v["disk_paused"])
+
+    def test_scoping_the_panel_to_one_stack_shows_its_disk_pause(self):
+        v = self._view(pause_reason="disk", disk_free_gb=8.2,
+                       worker_count=2, workers_up=2, selected_worker="soularr")
+        self.assertTrue(v["disk_paused"])
+
+    def test_a_single_stack_deployment_still_shows_it(self):
+        # The common case, and the pre-fleet one: nothing to misattribute.
+        v = self._view(pause_reason="disk", disk_free_gb=8.2, worker_count=1)
+        self.assertTrue(v["disk_paused"])
+
+
+class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
+    """With a fleet, WHICH stack is disk-paused is the useful fact, and the rows
+    are the only place it can be said."""
+
+    class _DB:
+        def list_workers(self):
+            return [{"name": "soularr", "enabled": 1,
+                     "base_url": "http://soularr:8265", "last_seen": "t"},
+                    {"name": "soularr2", "enabled": 1,
+                     "base_url": "http://soularr2:8265", "last_seen": "t"}]
+
+        def claim_counts_by_worker(self):
+            return {"soularr": 1, "soularr2": 30}
+
+    def _rows(self):
+        result = {"workers": {
+            "soularr": {"reachable": True, "state": "paused",
+                        "pause_reason": "disk", "disk_free_gb": 17.3,
+                        "heartbeat_age": 3.0},
+            "soularr2": {"reachable": True, "state": "running",
+                         "heartbeat_age": 2.0},
+        }}
+        return {r["name"]: r for r in web._fleet_worker_rows(self._DB(), result)}
+
+    def test_the_disk_paused_stack_is_marked(self):
+        rows = self._rows()
+        self.assertTrue(rows["soularr"]["paused"])
+        self.assertTrue(rows["soularr"]["disk_paused"])
+        self.assertEqual(rows["soularr"]["disk_free_gb"], 17.3)
+
+    def test_the_healthy_stack_is_not(self):
+        rows = self._rows()
+        self.assertFalse(rows["soularr2"]["paused"])
+        self.assertFalse(rows["soularr2"]["disk_paused"])
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueWorkerColumnTest(_RouteFixture):
+    """"Which stack is pulling this album" — the question the Queue page
+    exists to answer once there is more than one (spec §7.3)."""
+
+    def setUp(self):
+        super().setUp()
+        artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self):
+        return {"configured": True, "reachable": True, "supported": True,
+                "error": None, "updated_at": "2026-08-31T00:00:00+00:00",
+                "albums": [{"album_id": self.album_id, "state": "downloading",
+                            "artist": "Radiohead", "title": "Kid A",
+                            "files": 9, "bytes_done": 50, "bytes_total": 100}]}
+
+    def test_a_fleet_labels_the_row_with_its_worker(self):
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            html = self.client.get("/ui/queue", headers=_HEADERS).text
+        self.assertIn("queue-worker", html)
+        self.assertIn("stack-beta", html)
+
+    def test_a_single_stack_deployment_grows_no_worker_label(self):
+        """It would be a column of "default" answering a question nobody can
+        ask yet."""
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            html = self.client.get("/ui/queue", headers=_HEADERS).text
+        self.assertIn("Downloading", html)          # the row still renders
+        self.assertNotIn("queue-worker", html)
+
+    def test_the_15s_tick_agrees_with_the_full_render(self):
+        """The poll patches badges into rows the full render produced. If the
+        two disagreed about which stacks exist, a row would be repainted with
+        another worker's state."""
+        self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
+        self.db.upsert_worker("stack-beta", base_url="http://b:8265")
+        with patch.object(downloader, "queue", return_value=self._live()):
+            states = self.client.get("/ui/partials/queue-states",
+                                     headers=_HEADERS).json()["states"]
+        self.assertEqual(states[str(self.album_id)]["worker"], "stack-beta")
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class QueuePageTest(_RouteFixture):
     """/ui/queue — seekr's wanted rows joined to Soularr's live per-album state
     by album id. The page is seekr data first: a downloader that is missing,

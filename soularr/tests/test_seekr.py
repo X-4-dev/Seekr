@@ -318,13 +318,13 @@ class TestPendingWantedDeletes:
         order = []
         s.record_failed_wanted_delete(7)
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
-        monkeypatch.setattr(s, "get_records", lambda *a, **k: order.append("fetch") or [])
+        monkeypatch.setattr(s, "claim_records", lambda *a, **k: order.append("fetch") or [])
         s.collect_wanted_records()
         assert order == ["delete", "fetch"]
 
     def test_a_clean_cycle_makes_no_extra_calls(self, s, monkeypatch):
         order = []
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
-        monkeypatch.setattr(s, "get_records", lambda *a, **k: order.append("fetch") or [])
+        monkeypatch.setattr(s, "claim_records", lambda *a, **k: order.append("fetch") or [])
         s.collect_wanted_records()
         assert order == ["fetch"]

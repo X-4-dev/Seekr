@@ -286,6 +286,77 @@ Describe 'The Local seam agrees with the WinSCP seam' {
         (Split-Path -Leaf $localLeaf) | Should -Be ($winLeaf -split '/')[-1]
     }
 
+    It 'both send a second SOURCE''s copy of one album to " (2)"' {
+        <#
+            The cross-stack case from the design's 10.1. Stack 1 and stack 2 each hold
+            `A\Album` with DIFFERENT tracks; PN is the only component that can see both,
+            because neither stack's publish can observe the other's.
+
+            The rule is deliberately the SAME one as for two local releases. The
+            destination is a beets INBOX and beets reads one directory as one album
+            candidate, so the second copy needs its own directory -- but NOT a
+            source-named one. `_src_stack2` in a beets inbox would file the library
+            differently depending on which stack happened to win a download. Source
+            scoping stops at the local staging directory.
+        #>
+        $musicDl = Join-Path $script:root 'music'
+        # Stack 1's copy is already at the plain path.
+        New-PnLocalAlbum -Path (Join-Path $musicDl 'A\Album') -Files @{ 'stack1_track_pn.mp3' = 4242 }
+
+        $localLeaf = InModuleScope PnPipeline -Parameters @{ m = $musicDl; l = $script:local } {
+            param($m, $l)
+            $t = New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $m }
+            $r = $t.PushAlbum($l, 'A\Album')
+            return $r.RemotePath
+        }
+        Split-Path -Leaf $localLeaf | Should -Be 'Album (2)'
+
+        $item = [PSCustomObject]@{
+            RelPath = 'A\Album'; LocalDir = $script:local; Remote = '/m/A/Album'
+            Ancestors = @('/m/A'); AudioExtensions = @('.mp3'); MaxDisambiguation = 20
+        }
+        $srv = New-PnFakeServer -Dirs @{
+            '/m/A'       = @{}
+            '/m/A/Album' = @{ 'stack1_track_pn.mp3' = 4242 }
+        }
+        $winLeaf = InModuleScope PnPipeline -Parameters @{ s = $srv; i = $item } {
+            param($s, $i) (& (Get-PnPushWork) $s $i).RemotePath
+        }
+
+        # The agreement itself, and that neither seam invented a source-scoped path.
+        (Split-Path -Leaf $localLeaf) | Should -Be ($winLeaf -split '/')[-1]
+        $winLeaf   | Should -Not -Match '_src_'
+        $localLeaf | Should -Not -Match '_src_'
+    }
+
+    It 'both are idempotent when the same source retries the same album' {
+        # Property 2 of this file's header, restated for the fleet: a push that failed
+        # after choosing a directory must land on that same directory next time, or
+        # every attempt across a batch invents another one.
+        $musicDl = Join-Path $script:root 'music'
+        New-PnLocalAlbum -Path (Join-Path $musicDl 'A\Album') -Files @{ 'foreign_pn.mp3' = 4242 }
+
+        $localTwice = InModuleScope PnPipeline -Parameters @{ m = $musicDl; l = $script:local } {
+            param($m, $l)
+            $t = New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $m }
+            @($t.PushAlbum($l, 'A\Album').RemotePath, $t.PushAlbum($l, 'A\Album').RemotePath)
+        }
+        $localTwice[1] | Should -Be $localTwice[0]
+
+        $item = [PSCustomObject]@{
+            RelPath = 'A\Album'; LocalDir = $script:local; Remote = '/m/A/Album'
+            Ancestors = @('/m/A'); AudioExtensions = @('.mp3'); MaxDisambiguation = 20
+        }
+        $srv = New-PnFakeServer -Dirs @{
+            '/m/A'       = @{}
+            '/m/A/Album' = @{ 'foreign_pn.mp3' = 4242 }
+        }
+        $winTwice = InModuleScope PnPipeline -Parameters @{ s = $srv; i = $item } {
+            param($s, $i) @((& (Get-PnPushWork) $s $i).RemotePath, (& (Get-PnPushWork) $s $i).RemotePath)
+        }
+        $winTwice[1] | Should -Be $winTwice[0]
+    }
+
     It 'both give up at the SAME candidate when every one is taken' {
         # The cap is part of the shared rule, and the two copies could drift on it
         # without any of the tests above noticing.

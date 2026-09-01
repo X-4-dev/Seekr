@@ -377,6 +377,12 @@ not_started_grace_polls = 60
 max_admit_retries = 2
 enqueue_workers = 1
 
+# Disk-headroom gate: pause admission when free space on the download volume
+# falls to disk_headroom_gb, resume when it is back up to disk_resume_gb.
+# Both in GB, both 0 (off) by default. See "Disk headroom" below.
+disk_headroom_gb = 0
+disk_resume_gb = 0
+
 [Logging]
 # Optional. Defaults to INFO with the format shown. Soularr always writes
 # to both console and a rotating log file (soularr.log in var_dir, ~5 MB,
@@ -743,6 +749,16 @@ In Docker this is the recommended mode. Set `DAEMON_MODE=true` in the container 
 **Discrete cycles (default):** Soularr fetches all wanted albums, searches and enqueues them, monitors downloads to completion, then sleeps for `daemon_poll_interval` seconds before repeating.
 
 **Continuous/windowed mode (optional):** Set `max_active_albums` (or the split `max_transferring_albums` + `max_admitted_albums`) to a positive value. Soularr then admits albums incrementally — keeping the window full as slots free — and runs one continuous monitor loop. With `wanted_refresh_interval > 0`, a background thread re-fetches the Seekr wanted list and merges new albums into the live backlog as they become wanted. Each refresh also resolves failures from earlier in the stream that are still wanted: albums past the give-up thresholds are removed from the wanted list right then, and the rest are re-queued for retry — the continuous equivalent of the discrete mode's "retried next run".
+
+**Disk headroom (optional):** Set `[Download Settings] disk_headroom_gb` to stop Soularr filling the volume its downloads land in. Once free space on the `[Slskd] download_dir` volume falls to that many GB, admission of new albums is suspended exactly as an operator pause does it: transfers already in flight finish and import normally, the wanted list is untouched, and nothing is failed or removed. Admission resumes by itself once free space is back up to `disk_resume_gb`.
+
+**Size the headroom against the download window, not the disk.** The gate stops *admission*; albums already admitted keep writing into the headroom until they finish, and there can be up to `max_admitted_albums` of them. With a ceiling of 50 and ~500MB albums, roughly 25GB can still land after the gate trips — so a 10GB headroom slows a disk filling without preventing it. A headroom of at least `max_admitted_albums × your average album size` is what actually holds the line, and `disk_resume_gb` should sit comfortably above *that*, or the first album admitted on resume trips the gate straight back.
+
+Set `disk_resume_gb` **higher** than `disk_headroom_gb` — the gap is a hysteresis band, and it is why there are two settings rather than one. With a single threshold a disk sitting at the floor flaps admission on and off every poll, each newly admitted album pushing it back under and each completed import lifting it back over. A `disk_resume_gb` below `disk_headroom_gb` is clamped up to it.
+
+**In a fleet, a paused stack stops claiming and gives back what it has not started.** While either pause is in effect this stack asks Seekr for no new albums, and it returns the ones it is sitting on: everything still queued in its backlog, plus any album admitted to slskd that has not transferred a byte (whose slskd transfers are cancelled as it goes). What stays is what is actually moving — an album being searched or enqueued, one downloading or stalled, and one importing. Nothing returned is failed, un-wanted, denylisted or counted against a retry: only that this stack stopped working, which says nothing about the album. When admission resumes, the wanted-list refresher is woken to re-claim immediately rather than idling until its next interval.
+
+The gate is independent of the operator's pause: freeing space never resumes a downloader you paused deliberately, and pressing **Resume** never admits into a disk still below its floor. While it is engaged, `status.json` reports `pause_reason` (`disk`, or `operator+disk` if you also paused it) and `disk_free_gb`, and Seekr's downloader panel says so in place of the plain "Paused". A volume that cannot be measured at all — a path that does not exist in the container, an unmounted volume — fails **open**: the gate logs and keeps admitting rather than silently wedging the pipeline.
 
 **Hot reload:** The daemon re-reads `config.ini` whenever it detects a change on disk. Settings that are **not** hot-reloaded and require a container restart: SLSKD connection parameters (`host_url`, `api_key`, `url_base`, `timeout`), `max_concurrent_fetches`, and logging.
 

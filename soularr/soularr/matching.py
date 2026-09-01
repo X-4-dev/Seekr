@@ -308,6 +308,19 @@ def filter_list(albums, in_flight_ids=None):
                 f"Skipping album already in flight from a previous run: "
                 f"{album['artistName']} - {album['title']} (ID: {album['id']})")
             continue
+        if soularr.is_abandoned(album["id"]):
+            # The claim on this album could not be renewed, so Seekr may already
+            # have handed it to another stack. Searching and enqueueing it now is
+            # the double-download the lease exists to prevent.
+            #
+            # NOT a failure: nothing was learned about whether the album is
+            # obtainable, only that this stack lost contact with Seekr. So it
+            # does not touch the denylist, the blocklist, max_download_failures,
+            # or the wanted flag -- it is simply skipped.
+            logger.info(
+                f"Skipping abandoned album (claim could not be renewed): "
+                f"{album['artistName']} - {album['title']} (ID: {album['id']})")
+            continue
         if soularr.is_blacklisted(album["title"]):
             logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
             continue

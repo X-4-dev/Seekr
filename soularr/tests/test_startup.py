@@ -523,8 +523,24 @@ class TestRunGrabCycle:
         assert captured["in_flight"] == {9: {"y": 1}}
 
     def test_collect_wanted_records(self, s, monkeypatch):
-        monkeypatch.setattr(s, "get_records", lambda: [{"id": 1}])
+        monkeypatch.setattr(s, "claim_records", lambda limit, **k: [{"id": 1}])
         assert s.collect_wanted_records() == [{"id": 1}]
+
+    def test_collect_wanted_records_asks_for_the_window_capacity(
+            self, s, monkeypatch):
+        """The claim size IS the free admission capacity -- that is what makes
+        dispatch work-conserving across stacks without anyone declaring which
+        one is faster."""
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 0
+        s.max_active_albums = 0
+        s.max_albums_per_run = 0
+        seen = {}
+        monkeypatch.setattr(
+            s, "claim_records",
+            lambda limit, **k: seen.update(limit=limit) or [])
+        s.collect_wanted_records()
+        assert seen["limit"] == 4
 
 
 class TestReportFinalResults:
@@ -674,6 +690,29 @@ class TestMain:
 # --------------------------------------------------------------------------- #
 # The daemon's recorded argv (run.sh) -> the exec'd tools' config/var dirs
 # --------------------------------------------------------------------------- #
+def _working_posix_shell():
+    """A POSIX shell that actually RUNS, not merely one that is on PATH.
+
+    shutil.which("bash") finds C:\\WINDOWS\\system32\\bash.EXE on a Windows box
+    with the WSL stub but no distro installed; it resolves, and every invocation
+    then fails with "execvpe(/bin/bash) failed". Probing turns that into a skip
+    instead of a failure, and finds Git for Windows' bash, which works.
+    """
+    candidates = [shutil.which("sh"), shutil.which("bash"),
+                  r"C:\Program Files\Git\bin\bash.exe"]
+    for shell in candidates:
+        if not shell or not os.path.exists(shell):
+            continue
+        try:
+            probe = subprocess.run([shell, "-c", "echo ok"], capture_output=True,
+                                   text=True, timeout=20)
+        except Exception:
+            continue
+        if probe.returncode == 0 and "ok" in (probe.stdout or ""):
+            return shell
+    return None
+
+
 class TestDaemonArgv:
     """`docker exec` tools must resolve the dirs the DAEMON resolved.
 
@@ -745,6 +784,53 @@ class TestDaemonArgv:
         s.adopt_daemon_dirs(args, argv=["--config-dir=/somewhere"], path=str(p))
         assert args.config_dir == "/somewhere"
 
+    def test_the_api_supervisor_survives_the_run_now_signal(self, s, tmp_path):
+        """SIGUSR1 is the documented low-latency "run now" wake for the daemon, but
+        `tini -g` delivers it to the WHOLE process group -- including run.sh's API
+        supervisor subshell and the `soularr.api` server it watches. Neither
+        handles USR1, so the default disposition killed both: the supervisor died
+        with the server, so nothing logged "soularr.api exited" and nothing ever
+        restarted it. One documented run-now silently removed the API Seekr polls
+        for the life of the container.
+
+        MEASURED on the test environment 2026-09-01, before the fix: :8266
+        answered 200, `docker kill -s USR1 soularr2` -> 000, zero restart lines.
+
+        Runs the ACTUAL subshell body out of run.sh with the server stood in for by
+        `sleep`, so deleting the guard breaks this."""
+        shell = _working_posix_shell()
+        if shell is None:
+            pytest.skip("no working POSIX shell to run run.sh's supervisor block")
+        body = self._run_sh_api_supervisor_body(s).replace(
+            'python -u -m soularr.api "$@"', "sleep 300")
+        marker = tmp_path / "alive"
+        script = f"""
+        ( {body} ) &
+        sup=$!
+        sleep 1
+        # Emulate tini -g: the signal reaches the supervisor AND its child.
+        kill -USR1 "$sup" 2>/dev/null
+        for c in $(pgrep -P "$sup" 2>/dev/null); do kill -USR1 "$c" 2>/dev/null; done
+        sleep 2
+        kill -0 "$sup" 2>/dev/null && echo alive > "{str(marker).replace(os.sep, '/')}"
+        kill -TERM "$sup" 2>/dev/null
+        """
+        subprocess.run([shell, "-c", script], timeout=60)
+        assert marker.exists(), (
+            "run.sh's API supervisor did not survive a group-delivered SIGUSR1; "
+            "the sidecar would stay dead for the life of the container")
+
+    def _run_sh_api_supervisor_body(self, s):
+        """The ACTUAL supervisor subshell body out of run.sh."""
+        here = os.path.dirname(os.path.dirname(os.path.abspath(s.__file__)))
+        with open(os.path.join(here, "run.sh"), encoding="utf-8") as f:
+            text = f.read()
+        open_at = text.index("        (\n")
+        close_at = text.index("        ) &", open_at)
+        body = text[open_at + len("        (\n"):close_at]
+        assert "soularr.api" in body, body
+        return body
+
     def _run_sh_recording_line(self, s):
         here = os.path.dirname(os.path.dirname(os.path.abspath(s.__file__)))
         with open(os.path.join(here, "run.sh"), encoding="utf-8") as f:
@@ -757,9 +843,9 @@ class TestDaemonArgv:
         # The writer is shell and the reader is Python; nothing else proves they agree
         # on the NUL framing, and a mismatch would silently record nothing. Runs the
         # ACTUAL line out of run.sh, so editing it breaks this.
-        shell = shutil.which("sh") or shutil.which("bash")
+        shell = _working_posix_shell()
         if shell is None:
-            pytest.skip("no POSIX shell available to run run.sh's line")
+            pytest.skip("no working POSIX shell to run run.sh's line")
         out = tmp_path / "argv"
         script = self._run_sh_recording_line(s).replace(
             s.DAEMON_ARGV_PATH, str(out).replace(os.sep, "/"))
@@ -772,9 +858,9 @@ class TestDaemonArgv:
             self, s, tmp_path):
         # printf with no operands still writes one empty field; it must not become a
         # phantom argument that argparse then rejects.
-        shell = shutil.which("sh") or shutil.which("bash")
+        shell = _working_posix_shell()
         if shell is None:
-            pytest.skip("no POSIX shell available to run run.sh's line")
+            pytest.skip("no working POSIX shell to run run.sh's line")
         out = tmp_path / "argv"
         script = self._run_sh_recording_line(s).replace(
             s.DAEMON_ARGV_PATH, str(out).replace(os.sep, "/"))

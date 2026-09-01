@@ -215,6 +215,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _epoch_now() -> int:
+    """Whole seconds since the epoch, UTC. The claim-expiry clock.
+
+    Claim expiry is COMPARED, never displayed, so it is stored and compared as
+    an integer rather than as one of this schema's TEXT ISO timestamps.
+    Comparing ISO strings lexicographically works only while both sides come out
+    of the identical formatter; a space separator, seconds precision or a naive
+    datetime on either side silently misorders every lease -- making them all
+    immortal or all already dead -- and no test can catch that, because both
+    sides would be equally wrong. An integer removes the failure mode instead of
+    guarding it.
+    """
+    return int(datetime.now(timezone.utc).timestamp())
+
+
 def _choose_survivor_keeping_catalogue(
     group: list[dict], catalogue: dict[int, int],
 ) -> dict:
@@ -260,6 +275,111 @@ _ARTIST_COLUMNS = frozenset({
     "id", "source", "source_artist_id", "name", "profile", "thumb",
     "discogs_id", "mb_id", "deezer_id", "monitor_mode", "added_at", "synced_at",
 })
+
+
+# The wanted-queue order, shared by get_all_wanted_missing and the claim query.
+# Manual priority leads; otherwise FIFO by when the artist was first added, so a
+# newly added artist lands at the back rather than jumping ahead by name.
+_WANTED_ORDER_BY = """
+        ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
+                 artist_added ASC, ar.id ASC,
+                 al.added_at ASC, al.year ASC, al.title ASC
+"""
+
+def _claim_select_sql(id_count: int = 0) -> str:
+    """The claim SELECT, optionally narrowed to specific album ids.
+
+    ONE string with one optional predicate, rather than two SQL statements: the
+    resume path (claim_specific_albums) must apply exactly the same eligibility
+    rules as the ordinary path -- still wanted, still monitored, not owned, not
+    blocked, not held by another worker, and not the twin of an album another
+    worker holds. A second hand-written statement would drift from this one
+    silently, and the drift would show up as a stack importing an album it was
+    no longer entitled to, which is the failure the resume path exists to stop.
+
+    `id_count` > 0 adds `AND al.id IN (?, ?, ...)` and DROPS the LIMIT: a resume
+    is bounded by the ids asked for, and it is finishing work already paid for
+    rather than starting new work, so the admission window does not apply.
+
+    Parameters, in order:
+        id_count == 0:  now_epoch, worker, now_epoch, limit
+        id_count  > 0:  now_epoch, worker, worker, now_epoch, *album_ids
+
+    (The resume form takes `worker` twice: once to let this worker past its OWN
+    live claim, once for the collision guard's `c2.worker <> ?`.)
+    """
+    body = _CLAIM_SELECT_BODY
+    if id_count <= 0:
+        return (body.replace("/*OWN_CLAIM_FILTER*/", "")
+                + f"\n{_WANTED_ORDER_BY}                LIMIT ?\n")
+    placeholders = ", ".join("?" for _ in range(id_count))
+    return (body.replace("/*OWN_CLAIM_FILTER*/", "AND c.worker <> ?")
+            + f"\n                  AND al.id IN ({placeholders})"
+            + f"\n{_WANTED_ORDER_BY}")
+
+
+# The claim SELECT, as ONE named string, so tests can assert its query plan
+# against the real statement instead of a copy that silently rots.
+#
+# Index regressions here are invisible by nature -- the query goes on returning
+# correct rows, just slowly -- and this runs on every window refill of every
+# stack in the fleet, so it is the last place that should degrade unnoticed.
+# tests/test_album_claims.py::QueryPlanTest pins it.
+#
+# Parameters, in order: now_epoch, worker, now_epoch, limit.
+_CLAIM_SELECT_BODY = f"""
+                SELECT al.id, al.title, al.year, al.release_type,
+                       al.mb_release_group_id,
+                       ar.id AS artist_id, ar.name AS artist_name,
+                       ar.priority AS artist_priority,
+                       MIN(al.added_at) OVER (PARTITION BY al.artist_id)
+                           AS artist_added
+                FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.wanted = 1
+                  AND al.monitored = 1 AND al.owned = 0
+                  AND NOT {_blocked_predicate('ar')}
+                  -- Already leased to someone (possibly this worker).
+                  --
+                  -- The RESUME form narrows this to someone ELSE, by replacing
+                  -- the marker below. The two questions genuinely differ: the
+                  -- ordinary claim asks "give me albums I do not have", so
+                  -- re-offering one this worker already holds would waste a
+                  -- slot of its admission window; the resume asks "may I still
+                  -- have these particular albums", and must answer yes to one
+                  -- it is already holding, or a retry of the resume refuses the
+                  -- album the first attempt just granted.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c
+                      WHERE c.album_id = al.id AND c.expires_at > ?
+                      /*OWN_CLAIM_FILTER*/
+                  )
+                  -- Spec 5.2.1. Two rows naming the same `Artist/Album` handed
+                  -- to two workers is a guaranteed collision at the gather
+                  -- stage, and neither stack can detect it: they are different
+                  -- filesystems on different hosts. Keyed on the artist NAME,
+                  -- because the collision source is duplicate ARTIST rows --
+                  -- albums' UNIQUE(artist_id, normalized_title) means an
+                  -- id-based key could never fire.
+                  --
+                  -- The c2.worker inequality below is load-bearing: ONE worker
+                  -- holding both is fine and must stay fine, since its own
+                  -- atomic beets publish already handles that case.
+                  -- (Deliberately no '?' in this comment: SQLite ignores one
+                  -- inside a comment, but it makes the placeholder count read
+                  -- wrong to anyone auditing the parameter tuple.)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM album_claims c2
+                      JOIN albums  a2  ON a2.id  = c2.album_id
+                      JOIN artists ar2 ON ar2.id = a2.artist_id
+                      WHERE c2.worker <> ?
+                        AND c2.expires_at > ?
+                        AND ar2.normalized_name = ar.normalized_name
+                        AND a2.normalized_title = al.normalized_title
+                  )"""
+
+# The whole-queue form, unchanged, and still the string QueryPlanTest pins.
+CLAIM_SELECT_SQL = _claim_select_sql()
 
 
 class Database:
@@ -3279,7 +3399,21 @@ class Database:
     @staticmethod
     def _album_summary(row: sqlite3.Row) -> dict:
         """The album fields the wanted/missing views share, minus tracks.
-        ``_hydrate_albums_with_tracks`` builds on this to attach ``media``."""
+        ``_hydrate_albums_with_tracks`` builds on this to attach ``media``.
+
+        **Do not return this from an endpoint the downloader reads.** Soularr's
+        matcher indexes ``album["media"]`` unconditionally, so a summary payload
+        raises ``KeyError`` in its admit worker — and that worker's crash path
+        accounts the album as a miss, which UN-WANTS it. A payload missing this
+        one key therefore deletes albums from the queue, quietly, while every
+        other mechanic looks healthy. It happened once already, to
+        ``claim_wanted_albums``; see
+        ``docs/superpowers/handoffs/2026-08-31-claim-payload-contract-handoff.md``.
+
+        Any new downloader-facing route returns
+        :meth:`_hydrate_albums_with_tracks`, and pins itself against
+        ``get_all_wanted_missing`` with a contract test.
+        """
         return {
             "id": row["id"],
             "title": row["title"],
@@ -3428,6 +3562,383 @@ class Database:
             if with_tracks:
                 return self._hydrate_albums_with_tracks(conn, rows)
             return [self._album_summary(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Claims (fleet phase 1)
+    #
+    # Which worker holds an album right now, and nothing else. The `wanted`
+    # flag stays the queue and DELETE /albums/{id}/wanted stays its only exit,
+    # so none of this may ever write `albums` -- see the fleet design's D5.
+    # ------------------------------------------------------------------
+
+    def claim_wanted_albums(
+        self, worker: str, limit: int, ttl_seconds: int = 600,
+    ) -> list[dict]:
+        """Lease up to `limit` wanted albums to `worker`, in wanted order.
+
+        Selection and insertion happen in ONE write transaction: the select
+        alone would be a race, and album_claims' primary key is what makes the
+        loser of that race fail loudly instead of producing a second
+        valid-looking claim.
+
+        This never writes `albums`. A claim is a lease, not a state change --
+        the album stays wanted until the worker calls DELETE
+        /albums/{id}/wanted exactly as it always has (design D5).
+        """
+        if limit <= 0:
+            return []
+        now = _now()
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
+        with self._tx() as conn:
+            rows = conn.execute(
+                CLAIM_SELECT_SQL,
+                (now_epoch, worker, now_epoch, limit),
+            ).fetchall()
+            if not rows:
+                return []
+            conn.executemany(
+                """
+                INSERT INTO album_claims
+                    (album_id, worker, claimed_at, renewed_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    worker = excluded.worker,
+                    claimed_at = excluded.claimed_at,
+                    renewed_at = excluded.renewed_at,
+                    expires_at = excluded.expires_at
+                -- Take over ONLY a lease that has already run out, compared
+                -- against NOW. Comparing against excluded.expires_at instead
+                -- would weigh the old expiry against the NEW one, which is
+                -- later almost by definition, so a LIVE claim held by another
+                -- worker would be silently stolen. The SELECT above already
+                -- excludes live claims, so this is defence in depth against a
+                -- second Seekr process rather than the primary guard.
+                WHERE album_claims.expires_at <= ?
+                """,
+                [(r["id"], worker, now, now, expires, now_epoch) for r in rows],
+            )
+            # Hydrated, NOT _album_summary. A claim response must be the same
+            # shape GET /wanted returns, because it is the same payload reaching
+            # the same consumer: Soularr's matcher reads album["media"] to score
+            # candidates, and _album_summary is deliberately "minus tracks".
+            #
+            # Getting this wrong is not a soft failure. The matcher raises
+            # KeyError, the admit worker catches it as a crash, and the crash
+            # path accounts the album as a miss -- which UN-WANTS it. So a
+            # missing key here silently deletes albums from the queue.
+            # tests/test_album_claims.py::ClaimPayloadContractTest pins the two
+            # shapes together.
+            return self._hydrate_albums_with_tracks(conn, rows)
+
+    def claim_specific_albums(
+        self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
+    ) -> list[dict]:
+        """Lease these PARTICULAR albums to `worker`, and say which it got.
+
+        For a stack RESUMING work it already did. A stack that restarts finishes
+        the albums sitting in its own staging tree, but a clean stop released
+        those leases, so by the time it imports another stack may hold them --
+        and the import is the irreversible act. It has to ask for the lease back
+        rather than assume it, and skip the album if it cannot have it.
+
+        MEASURED 2026-09-01 in the two-stack test environment: stack 1 imported
+        album 340686 eight seconds after stack 2 claimed it, so stack 2 went on
+        to re-download an album stack 1 had just filed.
+
+        The eligibility rules are the ordinary claim's, not a relaxed set --
+        same SQL body, so they cannot drift. An album that is no longer wanted
+        is REFUSED, and that refusal is the point: it means some other stack
+        already delivered it, and importing this copy would file a duplicate.
+
+        Returns the granted albums, hydrated, in wanted order. Ids it could not
+        grant are simply absent; the caller compares.
+        """
+        album_ids = [int(a) for a in album_ids]
+        if not album_ids:
+            return []
+        now = _now()
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
+        with self._tx() as conn:
+            rows = conn.execute(
+                _claim_select_sql(len(album_ids)),
+                (now_epoch, worker, worker, now_epoch, *album_ids),
+            ).fetchall()
+            if not rows:
+                return []
+            # The same upsert the ordinary claim uses, including the
+            # compare-against-NOW take-over guard. A worker re-claiming an album
+            # it already holds hits the ON CONFLICT branch with its own name,
+            # which is what makes a resume idempotent.
+            conn.executemany(
+                """
+                INSERT INTO album_claims
+                    (album_id, worker, claimed_at, renewed_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    worker = excluded.worker,
+                    claimed_at = excluded.claimed_at,
+                    renewed_at = excluded.renewed_at,
+                    expires_at = excluded.expires_at
+                WHERE album_claims.expires_at <= ?
+                   OR album_claims.worker = excluded.worker
+                """,
+                [(r["id"], worker, now, now, expires, now_epoch) for r in rows],
+            )
+            # Hydrated, for the same reason the ordinary claim is: this payload
+            # reaches Soularr's matcher, which indexes album["media"].
+            return self._hydrate_albums_with_tracks(conn, rows)
+
+    def renew_claims(
+        self, worker: str, album_ids: list[int], ttl_seconds: int = 600,
+    ) -> list[int]:
+        """Extend this worker's claims. Returns the ids it does NOT hold.
+
+        That return value is the fence: a worker calls this on a timer and
+        abandons anything named in the result. An implementation that returns
+        [] unconditionally disables self-fencing fleet-wide and would look
+        correct in every single-worker test, which is why
+        test_renew_reports_ids_this_worker_does_not_hold exists.
+
+        An ALREADY-EXPIRED claim is not renewable. By the time a lease lapses
+        the album may have been handed to someone else, so resurrecting it here
+        would put two workers on one album -- exactly what the lease prevents.
+        The holder is told it lost the album, which is the truth.
+        """
+        if not album_ids:
+            return []
+        now = _now()
+        now_epoch = _epoch_now()
+        expires = now_epoch + ttl_seconds
+        placeholders = ",".join("?" * len(album_ids))
+        with self._tx() as conn:
+            conn.execute(
+                f"""
+                UPDATE album_claims
+                   SET renewed_at = ?, expires_at = ?
+                 WHERE worker = ? AND expires_at > ?
+                   AND album_id IN ({placeholders})
+                """,
+                (now, expires, worker, now_epoch, *album_ids),
+            )
+            held = {
+                r[0] for r in conn.execute(
+                    f"""
+                    SELECT album_id FROM album_claims
+                     WHERE worker = ? AND expires_at > ?
+                       AND album_id IN ({placeholders})
+                    """,
+                    (worker, now_epoch, *album_ids),
+                ).fetchall()
+            }
+        return [i for i in album_ids if i not in held]
+
+    def release_claims(self, worker: str, album_ids: list[int]) -> int:
+        """Drop this worker's claims. Returns how many rows went.
+
+        Carries no outcome on purpose (design D5): whether the album succeeded
+        or could not be obtained is already recorded by whether the worker
+        called DELETE /albums/{id}/wanted. A second account of that here could
+        disagree with the first.
+        """
+        if not album_ids:
+            return 0
+        placeholders = ",".join("?" * len(album_ids))
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"""
+                DELETE FROM album_claims
+                 WHERE worker = ? AND album_id IN ({placeholders})
+                """,
+                (worker, *album_ids),
+            )
+            return cur.rowcount
+
+    def expire_claims(self) -> int:
+        """Drop claims whose lease has run out. Returns how many went.
+
+        Touches album_claims and NOTHING ELSE. The album was and remains
+        wanted; it simply becomes claimable again. Adding an `albums` write to
+        this method -- for any reason -- breaks design D5: the reaper by
+        definition never hears from the worker, so it cannot know whether an
+        album was unobtainable, only that a stack went quiet.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM album_claims WHERE expires_at <= ?",
+                (_epoch_now(),))
+            return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Alert state (fleet phase 5b)
+    #
+    # What has already been announced about a subject. Read and written only
+    # by fleet.alert_sweep, which uses it to alert on TRANSITIONS rather than
+    # on every pass -- a condition that persists would otherwise notify once
+    # per sweep until the operator muted the channel.
+    # ------------------------------------------------------------------
+
+    def get_alert_state(self, key: str) -> Optional[str]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT state FROM fleet_alerts WHERE key = ?", (key,)
+            ).fetchone()
+        return row["state"] if row else None
+
+    def set_alert_state(self, key: str, state: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO fleet_alerts (key, state, changed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    state = excluded.state,
+                    changed_at = excluded.changed_at
+                """,
+                (key, state, _now()),
+            )
+
+    def clear_alert_state(self, key: str) -> None:
+        """Forget a subject. Absent is not an error: the caller clears on
+        recovery and cannot know whether anything was ever recorded."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM fleet_alerts WHERE key = ?", (key,))
+
+    def try_take_alert_lock(self, key: str, stamp: str,
+                            stale_before: str) -> bool:
+        """Take a short lock, or say somebody else holds it. Atomic.
+
+        Two Seekr processes against one database would each see the same
+        transition and each send, so the operator is paged N times for one
+        event. One INSERT-or-conditional-UPDATE settles it: SQLite serialises
+        the write, so exactly one caller sees rowcount 1.
+
+        A GUARD AGAINST A STAMPEDE, NOT A DISTRIBUTED MUTEX. A process that
+        dies holding it must not silence alerting for ever, so a lock stamped
+        before `stale_before` is taken anyway. The cost of being wrong is one
+        duplicate notification; the cost of a permanent lock is every future
+        alert.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO fleet_alerts (key, state, changed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    state = excluded.state,
+                    changed_at = excluded.changed_at
+                WHERE fleet_alerts.state < ?
+                """,
+                (key, stamp, stamp, stale_before),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Worker registry (fleet phase 2)
+    #
+    # Which download stacks exist and where Seekr reaches them. `base_url` and
+    # `api_key` are OPERATOR-set and nothing on the claim path may write them:
+    # worker identity is asserted, not authenticated (design D6), so a worker
+    # able to set its own base_url could point Seekr's run/pause/import calls
+    # and its log stream at a host of its choosing.
+    # ------------------------------------------------------------------
+
+    def list_workers(self, enabled_only: bool = False) -> list[dict]:
+        """Registered download stacks, ordered by name."""
+        sql = "SELECT * FROM download_workers"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY name"
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql).fetchall()]
+
+    def upsert_worker(
+        self, name: str, *, base_url: Optional[str] = None,
+        api_key: Optional[str] = None, enabled: Optional[bool] = None,
+    ) -> None:
+        """Create or update a worker. OPERATOR-facing.
+
+        A None argument means "leave unchanged", so setting `enabled` alone
+        cannot silently blank a base_url the operator configured earlier --
+        which a naive INSERT OR REPLACE would do.
+        """
+        now = _now()
+        flag = None if enabled is None else (1 if enabled else 0)
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_workers
+                    (name, base_url, api_key, enabled, first_seen, last_seen)
+                VALUES (?, COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, 1),
+                        ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    base_url = COALESCE(?, download_workers.base_url),
+                    api_key  = COALESCE(?, download_workers.api_key),
+                    enabled  = COALESCE(?, download_workers.enabled)
+                """,
+                (name, base_url, api_key, flag, now, now,
+                 base_url, api_key, flag),
+            )
+
+    def forget_worker(self, name: str) -> bool:
+        """Remove a worker. Returns True when a row went.
+
+        Deliberately does NOT touch album_claims: a forgotten worker's claims
+        stay until they expire, and the reaper frees them exactly as it would
+        for a worker that went quiet. Deleting them here would hand the albums
+        to another stack while the forgotten one may still be downloading.
+
+        DOES remove what has been alerted about it. The alert state records
+        what was last SAID about a subject so an alert fires on transitions
+        only -- and a worker forgotten while marked "down" would leave that row
+        behind, so re-registering the same name later reads as "already
+        announced" and it would NEVER alert again, silently, for the life of
+        the deployment. The registry row is going; the memory of what was said
+        about it goes with it.
+        """
+        with self._tx() as conn:
+            conn.execute("DELETE FROM fleet_alerts WHERE key = ?",
+                         (f"worker:{name}",))
+            return conn.execute(
+                "DELETE FROM download_workers WHERE name = ?", (name,)
+            ).rowcount > 0
+
+    def touch_worker(self, name: str) -> None:
+        """Stamp last_seen, creating the row if this worker is new.
+
+        Called from the claim path, which is driven by a worker's own assertion
+        of its name (D6). So it may create a row -- an unexpected stack must be
+        VISIBLE to an operator -- but it must never write base_url or api_key,
+        or a worker could point Seekr's control plane at a host of its choosing.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_workers
+                    (name, base_url, api_key, enabled, first_seen, last_seen)
+                VALUES (?, '', '', 1, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen
+                """,
+                (name, now, now),
+            )
+
+    def claim_counts_by_worker(self) -> dict[str, int]:
+        """How many albums each worker holds right now. For the fleet panel.
+
+        LIVE claims only. An expired claim the reaper has not yet swept is not
+        work in progress, and counting it would overstate a dead stack's load
+        at exactly the moment an operator is trying to work out whether it is
+        dead.
+        """
+        with self._ro() as conn:
+            return {
+                r[0]: r[1] for r in conn.execute(
+                    "SELECT worker, COUNT(*) FROM album_claims "
+                    "WHERE expires_at > ? GROUP BY worker",
+                    (_epoch_now(),)).fetchall()
+            }
 
     # ------------------------------------------------------------------
     # Genres (album-level, aggregated to artists)

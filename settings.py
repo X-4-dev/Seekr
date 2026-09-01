@@ -424,6 +424,37 @@ SECTIONS = (
                 "mutating controls need this too.",
                 sensitive=True,
             ),
+            Setting(
+                "SEEKR_NTFY_URL", KIND_URL, "alerts disabled",
+                "Full ntfy topic URL, e.g. https://ntfy.sh/my-seekr-alerts. "
+                "Seekr posts a line here when a download stack stops taking "
+                "work. Blank disables alerting entirely -- the fleet panel "
+                "still shows a stalled stack, but nothing is sent. The PN "
+                "pipeline uses ntfy too, so one topic can carry both.",
+                editable=True,
+                value_type="url",
+            ),
+            Setting(
+                "SEEKR_NTFY_TOKEN", KIND_SECRET, "unprotected topic",
+                "Bearer token for a PRIVATE ntfy topic. Leave blank for an "
+                "unprotected one, which is ntfy's own default and fine for an "
+                "unguessable topic name -- but a public topic is readable and "
+                "writable by anyone who learns it, so set this if the topic "
+                "carries anything you would not publish.",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_ALERT_ON_WORKER_DOWN", KIND_PLAIN, "off",
+                "Alert when a registered, enabled download stack has not "
+                "claimed, renewed or released for 30 minutes -- at two stacks "
+                "a silently dead one halves throughput while every panel reads "
+                "healthy. OFF by default, so setting SEEKR_NTFY_URL for "
+                "anything else does not start paging you about download "
+                "stacks. Needs SEEKR_NTFY_URL as well as this.",
+                editable=True,
+                value_type="bool",
+                default="0",
+            ),
         ),
     },
     {
