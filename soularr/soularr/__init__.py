@@ -456,6 +456,7 @@ from soularr.slskd_client import _probe_slskd  # noqa: E402,F401
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401
+from soularr.cli import _claim_limit  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
 from soularr.importer import (  # noqa: E402,F401

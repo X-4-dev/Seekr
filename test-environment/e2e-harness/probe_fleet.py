@@ -12,6 +12,7 @@ Run from the repo root with the repo venv:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -34,6 +35,14 @@ FIXTURE_NAME = "ZZZ Probe Collision Artist"
 # to the HEAD of the wanted order and one claim of this size always reaches them,
 # however long the queue is.
 CLAIM_LIMIT_MAX = 500
+
+# EXPLICIT UTF-8, never the locale codec. subprocess's text=True decodes with
+# the Windows ANSI codepage (cp1252 here), and album titles are full of things
+# it cannot represent -- a Japanese title in a `docker compose logs` line made
+# the reader thread die with UnicodeDecodeError, and subprocess then handed back
+# stdout=None, so the probe crashed on the one command whose job is to read
+# every stack's log.
+_TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 
 def api(path: str, method: str = "GET", body: dict | None = None):
@@ -83,7 +92,7 @@ def sql(query: str) -> str:
     out = subprocess.run(
         ["docker", "exec", "seekr", "sh", "-c",
          f'sqlite3 "$SEEKR_DB_PATH" {json.dumps(query)}'],
-        capture_output=True, text=True, check=True)
+        capture_output=True, check=True, **_TEXT)
     return out.stdout.strip()
 
 
@@ -183,8 +192,14 @@ def cmd_disjoint() -> int:
     # _blocked_predicate, so a raw count of wanted/monitored/unowned rows is
     # legitimately larger whenever anything is blocked, and a count comparison
     # would fail for a reason that has nothing to do with claiming.
+    # Restricted to claims on albums that are STILL WANTED. A lease can outlive
+    # its album's wanted-ness perfectly legitimately: a stack that imports an
+    # album un-wants it, and any lease another stack holds on it is simply stale
+    # until it expires or is released. That is the album leaving the queue, not
+    # GET /wanted filtering it -- which is the only thing this check is about.
     claimed = {int(x) for x in sql(
-        "SELECT album_id FROM album_claims WHERE expires_at > strftime('%s','now');"
+        "SELECT c.album_id FROM album_claims c JOIN albums a ON a.id = c.album_id "
+        "WHERE c.expires_at > strftime('%s','now') AND a.wanted = 1;"
     ).splitlines() if x.strip()}
     hidden = sorted(claimed - served)
     if hidden:
@@ -193,6 +208,59 @@ def cmd_disjoint() -> int:
     else:
         print(f"ok    GET /wanted still lists all {len(claimed)} claimed album(s) "
               f"among its {len(served)}")
+
+    # THE ASSERTION THAT MATTERS, and the one this probe was missing.
+    #
+    # Everything above checks that CLAIMS are disjoint. They were -- and the
+    # fleet was still broken, because the WORK was not. On 2026-09-01 the
+    # continuous-mode backlog refresher fetched the whole wanted list instead of
+    # claiming, so fifteen minutes into a run each stack was working every album
+    # in the queue and un-wanting the ones it could not find, including albums
+    # leased to the other stack. This probe passed twenty minutes before that was
+    # noticed. Testing the mechanism rather than what the mechanism serves is the
+    # exact trap the design's 12 warns about.
+    #
+    # So: cross-reference each stack's OWN log against who holds the lease.
+    leases = {}
+    for line in sql("SELECT album_id, worker FROM album_claims;").splitlines():
+        if "|" in line:
+            aid, worker = line.rsplit("|", 1)
+            leases[int(aid)] = worker
+    trespass = []
+    for name in STACKS:
+        out = subprocess.run(
+            ["docker", "compose", "logs", name, "--since", "30m"],
+            cwd=str(TESTENV), capture_output=True, **_TEXT)
+        lines = out.stdout.splitlines()
+        # Albums THIS stack downloaded and imported in the window. An import is
+        # a legitimate reason to un-want an album you no longer hold: a stack
+        # that restarts finishes the albums already in its .staging tree, and it
+        # released those leases when it stopped. Counting that as trespass makes
+        # the probe cry wolf on every restart, which is worse than not checking.
+        #
+        # (The re-download it exposes -- another stack claiming an album this one
+        # is about to import -- is real, but it is a separate question about the
+        # import seam, not a stack working albums it never claimed.)
+        imported = {int(m.group(1)) for line in lines
+                    for m in [re.search(r"[.]staging[/\\]([0-9]+)[/\\]", line)] if m}
+        for line in lines:
+            m = re.search(r"Removed album (\d+) from Seekr wanted list", line)
+            if not m:
+                continue
+            aid = int(m.group(1))
+            if aid in imported:
+                continue
+            holder = leases.get(aid)
+            if holder is not None and holder != name:
+                trespass.append((name, aid, holder))
+    if trespass:
+        shown = "; ".join(f"{w} un-wanted album {a} held by {h}"
+                          for w, a, h in trespass[:5])
+        fails.append(f"{len(trespass)} album(s) were worked by a stack that did not "
+                     f"hold the lease: {shown}")
+    else:
+        print(f"ok    no stack un-wanted an album another stack holds "
+              f"({len(leases)} lease(s) checked)")
 
     for f in fails:
         print(f"FAIL  {f}")
@@ -212,7 +280,7 @@ def fixture(action: str) -> list[int]:
     out = subprocess.run(
         ["docker", "compose", "exec", "-T", "-e", "PYTHONPATH=/app:/tmp",
          "seekr", "python", "/tmp/fleet_fixture.py", action],
-        cwd=str(TESTENV), check=True, capture_output=True, text=True)
+        cwd=str(TESTENV), check=True, capture_output=True, **_TEXT)
     return [int(tok) for tok in out.stdout.split() if tok.strip().isdigit()]
 
 

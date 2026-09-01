@@ -20,6 +20,7 @@ import threading
 from collections import deque
 
 import soularr
+from soularr import claims
 
 logger = logging.getLogger("soularr")
 
@@ -280,14 +281,22 @@ def _resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_gra
 
 def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     """
-    One reconciliation pass of the live wanted list into the shared backlog:
-      - fetch the current wanted records from Seekr (no lock held — network call),
+    One reconciliation pass of Seekr's state into the shared backlog. It has two
+    halves, and THEY USE DIFFERENT SOURCES ON PURPOSE:
+
+      - NEW WORK comes from a CLAIM. This stack may only work albums Seekr has
+        leased to it.
+      - EVICTION comes from the full wanted list, which is read-only here.
+
+    In order:
+      - claim up to this stack's free admission capacity (no lock held — network),
+      - fetch the current wanted list, for eviction and failure resolution only,
       - resolve failures recorded this stream that are still wanted (give up on
         the exhausted ones, clear the rest for re-queueing — see
         _resolve_stale_failures),
-      - append genuinely-new eligible albums (deduped against admitted + already-
-        pending + accounted-this-run, then run through filter_list for the
-        denylist/blacklist), and
+      - append the claimed albums that are genuinely new (deduped against
+        admitted + already-pending + accounted-this-run, then run through
+        filter_list for the denylist/blacklist), and
       - drop pending albums that are no longer wanted.
     Returns (added, removed) for logging/visibility.
 
@@ -295,7 +304,37 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     failure ids (failed_grab) so the refresher doesn't immediately re-queue an
     album the pipeline just failed/abandoned this run — after the resolution
     pass, what remains excluded is only failures awaiting their Seekr removal.
+
+    WHY THE HALVES DIFFER. This used to merge new work straight out of
+    get_records, and with one stack that looked right: everything wanted was
+    more or less everything this stack had claimed. MEASURED against two real
+    stacks 2026-09-01 -- fifteen minutes into a run, stack 1 had claimed 50
+    albums and this function pulled in 388 more it never claimed, the whole rest
+    of the queue, INCLUDING every album leased to stack 2. It then searched them
+    and un-wanted the ones it could not find: seven of stack 2's 44 leased
+    albums were un-wanted by a stack that did not hold their lease. The claim
+    protocol, the collision guard and work-conserving dispatch were all bypassed
+    for everything after the first cycle, which makes a fleet WORSE than one
+    stack rather than better.
+
+    GET /wanted is deliberately unfiltered (design 5.2 -- it is the operator's
+    and the UI's view of the queue, and filtering it would silently break every
+    other reader), so it is safe for eviction and useless as a source of work. A
+    claim response cannot serve the eviction half either: it only ever contains
+    this worker's NEW albums, so it can never say that something left the queue.
     """
+    # Claim FIRST, and on this thread. The claim is what entitles this stack to
+    # the albums it is about to merge.
+    #
+    # claim_records + claims.track, rather than cli.collect_wanted_records which
+    # wraps the same two calls: that also runs retry_pending_wanted_deletes,
+    # which mutates state the driver thread owns, and this is a BACKGROUND
+    # thread. The cycle path keeps the delete-retry; the refresher must not race
+    # it. A claim that raises lands in _backlog_refresher's catch, exactly as a
+    # failed fetch does, and leaves the backlog untouched.
+    claimed = soularr.claim_records(soularr._claim_limit())
+    claims.track([a["id"] for a in claimed if a.get("id") is not None])
+
     # raise_on_error: get_records' default failure mode (return []) is
     # indistinguishable from a genuinely empty wanted list, and an "empty" list
     # makes retain_ids evict the ENTIRE pending backlog — so a transient Seekr blip
@@ -314,9 +353,10 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
         lambda: {album["id"] for album in list(failed_grab)}
     )
     exclude = in_flight_ids | backlog.snapshot_ids() | accounted
-    # Pre-filter to genuinely-new ids before filter_list so it only logs
-    # denylist/blacklist skips among real candidates, not the whole library.
-    new_candidates = [album for album in wanted if album["id"] not in exclude]
+    # Over CLAIMED, not over `wanted`. Pre-filtered to genuinely-new ids before
+    # filter_list so it only logs denylist/blacklist skips among real
+    # candidates, not the whole library.
+    new_candidates = [album for album in claimed if album["id"] not in exclude]
     eligible = soularr.filter_list(new_candidates) or []
     added = backlog.merge(eligible)
     # Evict still-pending albums that have since left the wanted list.

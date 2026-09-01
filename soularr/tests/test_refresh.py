@@ -113,10 +113,17 @@ class TestRefreshBacklogOnce:
         # failure resolution stubbed out — it has its own tests below.
         monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
         monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
-        # wanted = ids 1..6 (the refresher fetches via get_records so a Seekr
-        # failure raises instead of masquerading as an empty wanted list)
+        # wanted = ids 1..6, for the EVICTION half (get_records raises on failure
+        # so a Seekr blip cannot masquerade as an empty wanted list).
         monkeypatch.setattr(s, "get_records",
                             lambda raise_on_error=False: [_album(i) for i in range(1, 7)])
+        # New work comes from the CLAIM, not the fetch (fleet phase 4). Seekr is
+        # made to lease all six back so this test still exercises what it is
+        # about: the local dedup against pending, admitted and accounted. In a
+        # real run Seekr would not re-offer an album this worker already holds,
+        # but the dedup is defence in depth against the release/re-offer race.
+        monkeypatch.setattr(s, "claim_records",
+                            lambda limit: [_album(i) for i in range(1, 7)])
         backlog = s.Backlog([_album(1), _album(2)])   # pending
         grab_list = {3: {"x": 1}}                      # admitted / in flight
         no_match_ids = {4}                             # accounted: given up
@@ -136,6 +143,13 @@ class TestRefreshBacklogOnce:
         s.max_download_failures = 5          # neither album is near the give-up
         monkeypatch.setattr(s, "get_records",
                             lambda raise_on_error=False: [_album(4), _album(5), _album(6)])
+        # The failures are released back to the pool, so a later claim can hand
+        # them to ANY stack -- here, back to this one. What the black-hole
+        # regression is really about is that _resolve_stale_failures CLEARS the
+        # accounting, so the album stops being excluded for the daemon's whole
+        # life; which stack picks it up afterwards is the fleet's business.
+        monkeypatch.setattr(s, "claim_records",
+                            lambda limit: [_album(4), _album(5), _album(6)])
         deleted = []
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
         backlog = s.Backlog([])
@@ -502,3 +516,100 @@ class TestContinuousWiring:
                                      shutdown_event=ev, continuous=True)
         # Poll 1 (empty, ev set), then one more cycle observes shutdown and breaks.
         assert polls["n"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# The refresher must CLAIM, not fetch (fleet phase 4)
+# --------------------------------------------------------------------------- #
+class TestRefreshClaimsRatherThanFetches:
+    """The fleet's whole point is that a stack works only what it holds.
+
+    MEASURED 2026-09-01 against two real stacks: the refresher fetched the FULL
+    wanted list and merged all of it, so fifteen minutes into a run stack 1 had
+    claimed 50 albums and pulled in 388 more it never claimed -- including every
+    album leased to stack 2 -- then searched them and un-wanted the ones it
+    could not find. Seven of stack 2's 44 leased albums were un-wanted by a
+    stack that did not hold their lease.
+
+    GET /wanted is deliberately unfiltered (design 5.2: it is the operator's and
+    the UI's view of the queue), so the refresher may keep using it for the
+    read-only EVICTION half. What it must never do is treat it as a source of
+    new work.
+    """
+
+    def test_merges_only_what_this_worker_claimed(self, s, monkeypatch):
+        monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        # The whole queue: six albums, of which five are leased to other stacks.
+        monkeypatch.setattr(s, "get_records",
+                            lambda raise_on_error=False: [_album(i) for i in range(1, 7)])
+        # Seekr leases us exactly one of them.
+        claimed = []
+        monkeypatch.setattr(s, "claim_records",
+                            lambda limit: claimed.append(limit) or [_album(4)])
+        backlog = s.Backlog([])
+        added, removed = s._refresh_backlog_once(backlog, {}, set(), [])
+        assert backlog.snapshot_ids() == {4}, (
+            "the refresher merged albums this worker never claimed; with two "
+            "stacks that means both work the whole queue and the one without "
+            "the lease decides the album's fate")
+        assert added == 1 and removed == 0
+        assert claimed, "the refresher did not claim at all"
+
+    def test_claimed_albums_are_tracked_for_the_heartbeat(self, s, monkeypatch):
+        # A claim nobody renews expires under the album mid-download, and the
+        # next stack picks it up while this one is still working it.
+        monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        monkeypatch.setattr(s, "get_records", lambda raise_on_error=False: [_album(4)])
+        monkeypatch.setattr(s, "claim_records", lambda limit: [_album(4)])
+        s.claims.reset()
+        s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
+        assert 4 in s.claims.held()
+
+    def test_asks_for_free_capacity_not_the_whole_ceiling(self, s, monkeypatch):
+        # Over-claiming starves the OTHER stack: surplus albums are leased to a
+        # worker that cannot begin them, so the one that could sits idle until
+        # the leases lapse. Same rule as cli._claim_limit.
+        monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        monkeypatch.setattr(s, "get_records", lambda raise_on_error=False: [])
+        asked = []
+        monkeypatch.setattr(s, "claim_records", lambda limit: asked.append(limit) or [])
+        monkeypatch.setattr(s, "_claim_limit", lambda: 7)
+        s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
+        assert asked == [7]
+
+    def test_eviction_still_uses_the_full_wanted_list(self, s, monkeypatch):
+        # The read-only half stays on GET /wanted: an album that left the queue
+        # -- because ANY stack un-wanted it, or the operator did -- must still be
+        # dropped from this stack's backlog, and a claim response can never say
+        # so because it only ever contains this worker's NEW albums.
+        monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        monkeypatch.setattr(s, "get_records", lambda raise_on_error=False: [_album(1)])
+        monkeypatch.setattr(s, "claim_records", lambda limit: [])
+        backlog = s.Backlog([_album(1), _album(2)])
+        added, removed = s._refresh_backlog_once(backlog, {}, set(), [])
+        assert added == 0 and removed == 1
+        assert backlog.snapshot_ids() == {1}
+
+    def test_a_claim_failure_leaves_the_backlog_intact(self, s, monkeypatch):
+        # Same rule the fetch already follows: a Seekr blip must not evict the
+        # pending backlog. A claim that raises is caught by _backlog_refresher
+        # and retried next interval.
+        monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        monkeypatch.setattr(s, "get_records",
+                            lambda raise_on_error=False: [_album(1), _album(2)])
+
+        def _boom(limit):
+            raise RuntimeError("seekr down")
+
+        monkeypatch.setattr(s, "claim_records", _boom)
+        backlog = s.Backlog([_album(1), _album(2)])
+        try:
+            s._refresh_backlog_once(backlog, {}, set(), [])
+        except RuntimeError:
+            pass
+        assert backlog.snapshot_ids() == {1, 2}
