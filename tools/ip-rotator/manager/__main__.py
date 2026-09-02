@@ -25,6 +25,7 @@ from .loop import RotatorLoop
 from .probe import Prober, load_endpoints
 from .scoring import find_upgrade, pick_candidate
 from .state import State, iso
+from .staticlanes import StaticLaneMonitor
 from .swap import Swapper
 from .wgconf import (
     endpoint_of,
@@ -247,12 +248,21 @@ def main(argv=None) -> int:
 
     haproxy = HaproxyAdmin(cfg.haproxy_socket, cfg.haproxy_backend)
     swapper = Swapper(cfg, state, haproxy, docker, template, host_egress_ip=host_egress_ip)
-    serve_status(cfg, state)
+    static_monitor = StaticLaneMonitor(cfg, haproxy, host_egress_ip=host_egress_ip)
+    if cfg.static_lanes:
+        # Before the loop, not inside it: `drain` is an admin state that
+        # outranks HAProxy's health check, so a previous manager that died
+        # holding a lane drained would otherwise strand it out of rotation.
+        static_monitor.reset()
+        log.info("managing %d static lane(s): %s",
+                 len(cfg.static_lanes), ", ".join(cfg.static_lanes))
+    serve_status(cfg, state, static_monitor=static_monitor)
     log.info("rotator-manager starting: %d lanes, status on :%d",
              cfg.lane_count, cfg.status_port)
     install_shutdown_handlers(stop)
     RotatorLoop(cfg, state, haproxy, docker, prober, swapper,
-                host_egress_ip=host_egress_ip, stop=stop).run_forever()
+                host_egress_ip=host_egress_ip, stop=stop,
+                static_monitor=static_monitor).run_forever()
     return 0
 
 

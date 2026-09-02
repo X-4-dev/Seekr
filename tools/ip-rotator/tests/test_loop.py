@@ -875,3 +875,61 @@ def probe_fields(caplog):
               if getattr(r, "fields", {}).get("event") == "probe"]
     assert len(probes) == 1, f"expected one probe line, got {len(probes)}"
     return probes[0].fields
+
+
+# ---- the static-lane cadence ---------------------------------------------
+
+
+class FakeStaticMonitor:
+    def __init__(self):
+        self.ticks = []
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+    def tick(self, now):
+        self.ticks.append(now)
+
+
+def test_run_forever_ticks_static_on_the_verify_cadence(tmp_path):
+    """Asserted through run_forever, not by calling tick_static directly: the
+    cadence IS the placement inside tick_verify's interval guard, and calling
+    the method by hand would prove only that it delegates."""
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "state.json"))
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    monitor = FakeStaticMonitor()
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), cfg=cfg,
+                 checker=lambda *a, **k: ProbeResult("a", "ok", exit_ip="203.0.113.1",
+                                                     latency_ms=50.0))
+    loop.static_monitor = monitor
+    # Run exactly one iteration: stop the moment the loop reaches its poll sleep.
+    loop._sleep = lambda _s: loop._stop.set()
+    loop._last_verify = loop._clock() - cfg.verify_interval_seconds
+
+    loop.run_forever()
+
+    assert len(monitor.ticks) == 1
+
+
+def test_run_forever_does_not_tick_static_between_verify_intervals(tmp_path):
+    cfg = dataclasses.replace(CFG, state_path=str(tmp_path / "state.json"))
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+    monitor = FakeStaticMonitor()
+    loop = build(state, FakeHaproxy({}), FakeSwapper(), cfg=cfg)
+    loop.static_monitor = monitor
+    loop._sleep = lambda _s: loop._stop.set()
+    loop._last_verify = loop._clock()  # verify is not due
+
+    loop.run_forever()
+
+    assert monitor.ticks == []
+
+
+def test_tick_static_is_a_no_op_without_a_monitor():
+    """None means the deployment has no static lanes, which must stay valid."""
+    state = State()
+    loop = build(state, FakeHaproxy({}), FakeSwapper())
+    loop.tick_static(T0)  # must not raise

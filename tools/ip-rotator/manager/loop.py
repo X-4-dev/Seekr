@@ -27,7 +27,8 @@ class RotatorLoop:
     def __init__(self, cfg, state, haproxy, docker, prober, swapper, *,
                  checker=check_exit, clock=time.time, sleep=None,
                  host_egress_ip: str | None = None, session=None,
-                 resolver=resolve_ips, stop: threading.Event | None = None):
+                 resolver=resolve_ips, stop: threading.Event | None = None,
+                 static_monitor=None):
         # The poll sleep is where the loop spends nearly all of its time, so a
         # stop request has to be able to interrupt it. Event.wait returns the
         # moment the flag is set; time.sleep would resume after the handler
@@ -45,6 +46,9 @@ class RotatorLoop:
         self._clock = clock
         self.host_egress_ip = host_egress_ip
         self.session = session
+        # Permanent operator-owned exits. None means the deployment has none,
+        # which is why every cadence below tolerates its absence.
+        self.static_monitor = static_monitor
         self.sustain: dict[int, int] = {}
         self._sweep_queue: list[str] = []
         # Back-dated so the first verify lands one STARTUP GRACE from now, not
@@ -248,6 +252,20 @@ class RotatorLoop:
             seen[rec.exit_ip] = lane
         self._last_verify = now
 
+    def tick_static(self, now: float) -> None:
+        """Verify the permanent operator-owned exits.
+
+        Shares tick_verify's cadence and its startup grace: _last_verify is
+        back-dated in __init__ so the first pass lands one startup_grace_seconds
+        after start, and these tunnels need to handshake exactly as the lanes do.
+
+        Nothing here touches state -- see manager/staticlanes.py for why that is
+        load-bearing rather than tidy.
+        """
+        if self.static_monitor is None:
+            return
+        self.static_monitor.tick(now)
+
     def _ensure_resolved(self, host: str) -> None:
         """Record the endpoint's A records once, if nothing has yet.
 
@@ -376,6 +394,12 @@ class RotatorLoop:
                         and now - self._last_verify >= self.cfg.verify_interval_seconds):
                     self.tick_verify(now)
                     self._save()
+                    # After tick_verify, inside its guard: tick_verify sets
+                    # _last_verify at its end, so this shares the cadence rather
+                    # than needing a second one. No _save follows -- static lane
+                    # health is in-memory by design and nothing was written.
+                    if not self._stop.is_set():
+                        self.tick_static(now)
                 if not self._stop.is_set():
                     self.tick_sweep(now)
                     self._save()
