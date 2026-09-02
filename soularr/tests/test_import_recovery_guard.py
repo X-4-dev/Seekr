@@ -136,6 +136,17 @@ class TestRecoveryFailureCeiling:
         assert s.report_parked_imports() == 1
         assert "PARKED" in caplog.text and "1" in caplog.text
 
+    def test_parks_are_reported_even_with_an_empty_journal(self, s, caplog):
+        """One parked album and nothing in flight is the most likely steady
+        state there is. Reporting from INSIDE recover_pending_imports' `if not
+        loaded` early return made the park silent in exactly that case -- the
+        one it exists to make loud."""
+        s.save_parked_imports(s.parked_imports_file_path,
+                              {1: _entry(import_state=s.IMPORT_STATE_FAILED)})
+        caplog.clear()
+        assert s.recover_pending_imports({}) == {}
+        assert "PARKED" in caplog.text
+
     def test_parking_stops_renewing_the_lease(self, s, monkeypatch):
         """A parked album is not being imported, so holding its lease for the
         life of the daemon would keep work from the rest of the fleet. Dropped
@@ -295,6 +306,31 @@ class TestForceImportUnparks:
 
         assert driven == [1]
         # Cleared from the parked store only once it is back in the journal.
+        assert _parked(s) == {}
+
+    def test_un_parking_never_clobbers_a_live_entry(self, s, monkeypatch):
+        """A parked album stays WANTED, so a later cycle can legitimately
+        re-claim, re-download and re-journal it. That live entry describes the
+        NEW download; restoring the parked copy over it would hand the importer
+        stale file records, and would clobber an import thread's own state if one
+        owned the id."""
+        from soularr import tasks
+        driven = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda e, f, recovering=False: driven.append(e["files"]))
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda *a, **k: None)
+        s.save_parked_imports(s.parked_imports_file_path, {
+            1: _entry(files=[{"filename": "STALE.flac"}],
+                      import_state=s.IMPORT_STATE_FAILED)})
+        grab_list = {1: _entry(files=[{"filename": "FRESH.flac"}])}
+
+        tasks.run_journal_half(grab_list)
+
+        # A successful force import legitimately pops the entry, so the entry is
+        # not what to assert on -- WHICH one reached the importer is.
+        assert driven == [[{"filename": "FRESH.flac"}]]
+        # The live copy supersedes the park, so the stale row does not linger and
+        # get re-reported on every start for ever.
         assert _parked(s) == {}
 
     def test_un_parking_clears_the_attempt_budget(self, s, monkeypatch):

@@ -277,7 +277,19 @@ def run_journal_half(grab_list):
     unparked = soularr.load_parked_imports(soularr.parked_imports_file_path)
     if unparked:
         with soularr.grab_list_lock:
+            live = set(grab_list or {}) | set(soularr._import_owned)
             for aid, entry in unparked.items():
+                if aid in live:
+                    # A parked album stays WANTED, so a later cycle can legitimately
+                    # re-claim, re-download and re-journal it. That live entry
+                    # describes the NEW download; restoring the parked copy over it
+                    # would hand the importer stale file records, and would clobber
+                    # an import thread's own state if one owns the id. The live copy
+                    # supersedes the park.
+                    logger.info(
+                        "Force import: album %s is in flight again; discarding "
+                        "its superseded parked entry.", aid)
+                    continue
                 entry["import_state"] = "importing"
                 entry.pop("import_attempts", None)
                 entry.pop("import_error", None)

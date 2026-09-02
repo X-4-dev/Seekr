@@ -1041,9 +1041,13 @@ def recover_pending_imports(loaded):
     Called right beside reconcile_in_flight on every start (run-once and daemon).
     Mutates and returns `loaded`.
     """
+    # BEFORE the empty-journal early return, not after. A stack with one parked
+    # album and nothing in flight is the single most likely steady state, and
+    # reporting inside the `if not loaded` guard made the park silent in exactly
+    # the case it exists to make loud.
+    soularr.report_parked_imports()
     if not loaded:
         return loaded
-    soularr.report_parked_imports()
     pending = [aid for aid, entry in loaded.items()
                if isinstance(entry, dict) and entry.get("import_state") == "importing"]
     if not pending:
