@@ -50,7 +50,9 @@ class Config:
     sweep_batch: int = 1
 
     # Swap policy
-    lane_count: int = 14
+    # 12 rotator lanes, not 14: two backends are now permanent operator-owned
+    # exits (see static_lanes). Total HAProxy backends is unchanged at 15.
+    lane_count: int = 12
     down_polls_before_swap: int = 2
     upgrade_margin: float = 0.7
     upgrade_sustain_sweeps: int = 3
@@ -108,6 +110,11 @@ class Config:
     lane_server_prefix: str = "vpn"
     probe_container: str = "ip_rotator-vpn-probe"
     probe_proxy_url: str = "http://vpn-probe:8888"
+    # HAProxy servers backed by permanent, operator-owned WireGuard configs.
+    # Verified like a lane, but never swapped, never regenerated and never
+    # chosen by scoring -- the manager knows them only by server name and proxy
+    # URL. Empty disables the cadence.
+    static_lanes: tuple[str, ...] = ()
     status_port: int = 9101
 
 
@@ -135,6 +142,22 @@ def _coerce(name: str, raw):
             f"{name}: expected a boolean (one of "
             f"{sorted(TRUE_WORDS | FALSE_WORDS)}), got {raw!r}"
         )
+    if declared.startswith("tuple[str"):
+        # YAML gives a list; an env var is always a string, so a comma-separated
+        # one has to work too. A bare YAML string is accepted as a single name.
+        # Anything else -- a mapping, a number -- is not a name list, and both
+        # the int-tuple branch below and the str() fallthrough would turn it
+        # into nonsense rather than complain.
+        if isinstance(raw, (list, tuple)):
+            items = list(raw)
+        elif isinstance(raw, str):
+            items = raw.split(",")
+        else:
+            raise ValueError(
+                f"{name}: expected a list of names or a comma-separated "
+                f"string, got {raw!r}"
+            )
+        return tuple(str(x).strip() for x in items if str(x).strip())
     if declared.startswith("tuple"):
         return tuple(int(x) for x in raw)
     if declared == "int":

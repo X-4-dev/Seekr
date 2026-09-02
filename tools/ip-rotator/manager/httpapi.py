@@ -14,7 +14,7 @@ from .scoring import score
 from .state import iso
 
 
-def build_status(cfg, state, now: float) -> dict:
+def build_status(cfg, state, now: float, static_monitor=None) -> dict:
     lanes = []
     for lane in sorted(state.lanes):
         rec = state.lanes[lane]
@@ -50,10 +50,30 @@ def build_status(cfg, state, now: float) -> dict:
         for host, rec in sorted(state.rotating_endpoints().items())
     ]
 
+    # Permanent operator-owned exits. Reported beside the lanes but never mixed
+    # into them: they hold no endpoint, are never scored and are never swapped,
+    # so every lane field would be empty or misleading for one.
+    static_lanes = [
+        {
+            "name": health.name,
+            "status": health.status,
+            "exit_ip": health.exit_ip,
+            "drained": health.drained,
+            "consecutive_failures": health.consecutive_failures,
+            "last_checked_at": health.last_checked_at,
+            "detail": health.detail,
+        }
+        for _, health in sorted((static_monitor.lanes if static_monitor else {}).items())
+    ]
+
     return {
         "now": iso(now),
         "lane_count": len(lanes),
         "distinct_exit_ips": len({ln["exit_ip"] for ln in lanes if ln["exit_ip"]}),
+        "static_lanes": static_lanes,
+        # Deliberately NOT folded into distinct_exit_ips, which is derived from
+        # state.lanes and means "rotator lanes".
+        "static_exit_ips": len({ln["exit_ip"] for ln in static_lanes if ln["exit_ip"]}),
         "lanes": lanes,
         "recent_swaps": state.swaps[-20:],
         "upgrades_last_hour": state.upgrades_in_last_hour(now),
@@ -65,13 +85,15 @@ def build_status(cfg, state, now: float) -> dict:
     }
 
 
-def serve_status(cfg, state, clock=time.time) -> threading.Thread:
+def serve_status(cfg, state, clock=time.time, static_monitor=None) -> threading.Thread:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's interface
             if self.path.rstrip("/") == "/healthz":
                 body = b'{"ok": true}'
             elif self.path.rstrip("/") in ("", "/status"):
-                body = json.dumps(build_status(cfg, state, clock()), indent=2).encode()
+                body = json.dumps(
+                    build_status(cfg, state, clock(), static_monitor), indent=2
+                ).encode()
             else:
                 self.send_error(404)
                 return

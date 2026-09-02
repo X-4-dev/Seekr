@@ -25,6 +25,7 @@ from .loop import RotatorLoop
 from .probe import Prober, load_endpoints
 from .scoring import find_upgrade, pick_candidate
 from .state import State, iso
+from .staticlanes import StaticLaneMonitor
 from .swap import Swapper
 from .wgconf import (
     endpoint_of,
@@ -153,6 +154,22 @@ def reconcile_lanes(cfg, state: State) -> int:
     The conf file is authoritative: it is what the lane's container actually
     booted with, whatever state.json remembers.
     """
+    # Lowering lane_count does not retire a lane by itself. tick_fast and
+    # tick_verify iterate state.lanes -- the whole persisted dict -- so an
+    # orphaned record keeps being verified through a proxy URL whose container
+    # no longer exists: check_exit returns `dead`, record_probe charges a
+    # penalty against an innocent endpoint every verify interval and climbs the
+    # ladder to 24h, and a stale exit_ip colliding with a live lane fires a
+    # swap that restarts a container that is not there. Endpoint records are
+    # deliberately untouched -- the state file is a cumulative accumulator and
+    # this prunes lanes, not evidence.
+    orphaned = [lane for lane in state.lanes if lane > cfg.lane_count]
+    for lane in orphaned:
+        del state.lanes[lane]
+    if orphaned:
+        log.info("pruned %d lane record(s) above lane_count %d: %s",
+                 len(orphaned), cfg.lane_count, sorted(orphaned))
+
     adopted = 0
     for lane in range(1, cfg.lane_count + 1):
         path = lane_conf_path(cfg.wg_dir, lane)
@@ -231,12 +248,21 @@ def main(argv=None) -> int:
 
     haproxy = HaproxyAdmin(cfg.haproxy_socket, cfg.haproxy_backend)
     swapper = Swapper(cfg, state, haproxy, docker, template, host_egress_ip=host_egress_ip)
-    serve_status(cfg, state)
+    static_monitor = StaticLaneMonitor(cfg, haproxy, host_egress_ip=host_egress_ip)
+    if cfg.static_lanes:
+        # Before the loop, not inside it: `drain` is an admin state that
+        # outranks HAProxy's health check, so a previous manager that died
+        # holding a lane drained would otherwise strand it out of rotation.
+        static_monitor.reset()
+        log.info("managing %d static lane(s): %s",
+                 len(cfg.static_lanes), ", ".join(cfg.static_lanes))
+    serve_status(cfg, state, static_monitor=static_monitor)
     log.info("rotator-manager starting: %d lanes, status on :%d",
              cfg.lane_count, cfg.status_port)
     install_shutdown_handlers(stop)
     RotatorLoop(cfg, state, haproxy, docker, prober, swapper,
-                host_egress_ip=host_egress_ip, stop=stop).run_forever()
+                host_egress_ip=host_egress_ip, stop=stop,
+                static_monitor=static_monitor).run_forever()
     return 0
 
 
