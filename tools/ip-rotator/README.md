@@ -598,30 +598,58 @@ prune removes lanes, not evidence.
 
 ## Lane DNS
 
-The lane template sets **no `DNS =` line**. Lanes resolve through the Docker
-host's resolvers rather than the provider's in-tunnel DNS, which makes them
-consistent with `host-exit` (which mounts no config at all) and removes a real
-failure mode: a provider DNS outage used to fail every request through a lane
-whose tunnel was perfectly healthy.
+**`PROXY_DNS` is the resolver setting. A `DNS =` line in a WireGuard conf is
+not** — and this is measured against the real image, not inferred. The
+entrypoint does:
 
-Three things that look like they depend on that line and do not:
+```sh
+grep -vi '^[[:space:]]*DNS[[:space:]]*=' "$WG_CONF" > "$runtime_conf"  # stripped
+wg-quick up "$runtime_conf"
+echo "nameserver ${PROXY_DNS:-1.1.1.1}" > /etc/resolv.conf             # after the tunnel
+```
 
-- **Endpoint resolution.** `wg` resolves `Endpoint = host:51820` itself at
-  bring-up, and a fresh container always starts from Docker's `resolv.conf`.
+So the `DNS = 10.8.8.8` the template used to carry **never had any effect** —
+it was stripped on every start, and every lane resolved via `1.1.1.1` through
+the tunnel. The line is gone from the template now because dead config that
+reads like a live setting is worse than none.
+
+Every tunnelled service sets `PROXY_DNS: 127.0.0.11`, so lookups go to Docker's
+embedded resolver, which forwards to the **host's** resolvers — Tailscale's, on
+the production box.
+
+**It has to be `127.0.0.11` and not Tailscale's own address.** Measured inside a
+running lane on 2026-09-02:
+
+```
+$ ip route get 100.100.100.100
+100.100.100.100 dev la1 table 51820 src 10.66.66.2     # into the tunnel
+$ ip route get 127.0.0.11
+local 127.0.0.11 dev lo table local src 127.0.0.1      # never leaves
+```
+
+`AllowedIPs = 0.0.0.0/0` captures MagicDNS's `100.100.100.100` and sends it down
+the tunnel, where it times out — `nslookup musicbrainz.org 100.100.100.100`
+inside a lane returns `connection timed out; no servers could be reached`.
+Setting `PROXY_DNS` to it would break DNS on every lane at once. Loopback is
+the one address wg-quick's routing cannot capture.
+
+Two things that look like they depend on this and do not:
+
+- **Endpoint resolution.** `wg-quick` runs *before* `resolv.conf` is rewritten
+  — deliberately, per the entrypoint's own comment: providers often use
+  split-horizon DNS for the endpoint hostname, and resolving it through a
+  different resolver would send handshakes to the wrong server.
 - **The A-record tell.** `loop._ensure_resolved` runs in the manager container,
   which mounts no WireGuard config.
-- **Docker's embedded resolver** is at `127.0.0.11` — loopback, so
-  `AllowedIPs = 0.0.0.0/0` does not capture it.
 
-What does change: after the tunnel is up, tinyproxy's lookups for
-`musicbrainz.org`, `api.discogs.com` and `www.cloudflare.com` go to the host's
-resolvers. The lookup and the connection now originate on different networks;
-for these three hosts that is immaterial — the Cloudflare trace reports the
-*connection's* source address regardless of which edge answered — but it is the
-thing to suspect if a lane starts failing in a way its exit IP does not
-explain. Note this delivers *your* DNS only if the Docker host's
-`/etc/resolv.conf` points at it; to pin a resolver regardless of host config,
-put `DNS = <address>` back in the template instead.
+**The tradeoff.** Lookups now leave via the host rather than the tunnel — the
+"DNS leak" the image's default of `1.1.1.1` was chosen to avoid. That is
+deliberate: the operator wants the tailnet's DNS. The connection itself is
+unaffected and still egresses through the tunnel, and the Cloudflare trace
+reports the *connection's* source address regardless of which resolver answered.
+
+`host-exit` is left on the image default: it has no tunnel, so its DNS never
+went through one.
 
 ### Applying a template change to lanes already running
 

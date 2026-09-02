@@ -108,20 +108,32 @@ def test_haproxy_waits_for_the_static_lanes(services):
         assert name in services["haproxy"]["depends_on"]
 
 
-def test_the_lane_template_sets_no_dns():
-    """Lanes resolve through the Docker host's resolvers, not the provider's
-    in-tunnel DNS.
+@pytest.mark.parametrize("name", LANES + STATIC + ["vpn-probe"])
+def test_every_tunnelled_service_resolves_via_the_host(services, name):
+    """DNS is set by PROXY_DNS, NOT by the `DNS =` line in a WireGuard conf.
 
-    What does NOT depend on this line, each of which looks like it might:
-    `wg` resolves Endpoint itself at bring-up and a fresh container always
-    starts from Docker's resolv.conf, so endpoint resolution never used it;
-    loop._ensure_resolved runs in the manager container, which mounts no
-    WireGuard config; and Docker's resolver at 127.0.0.11 is loopback, so
-    AllowedIPs = 0.0.0.0/0 does not capture it.
+    Measured 2026-09-02 against the real image: the entrypoint STRIPS any
+    `DNS =` line (`grep -vi '^[[:space:]]*DNS[[:space:]]*='`) before handing
+    the conf to wg-quick, then writes `nameserver ${PROXY_DNS:-1.1.1.1}` over
+    /etc/resolv.conf itself. So the template's DNS line never had any effect,
+    and 1.1.1.1 was the real resolver for every lane.
 
-    What it buys: a provider DNS outage currently fails every request through a
-    lane whose tunnel is perfectly healthy.
+    127.0.0.11 is Docker's embedded resolver, which forwards to the HOST's
+    resolvers -- Tailscale's, on the production box. It has to be that address
+    and not Tailscale's own: `ip route get 100.100.100.100` inside a lane
+    answers `dev la1 table 51820`, i.e. into the tunnel, where it times out.
+    127.0.0.11 routes `local ... dev lo`, which wg-quick's default route never
+    captures.
     """
+    env = services[name].get("environment") or {}
+    assert env.get("PROXY_DNS") == "127.0.0.11", \
+        f"{name} must resolve via the host, not the image default of 1.1.1.1"
+
+
+def test_the_lane_template_sets_no_dns():
+    """Cosmetic, but worth holding: the entrypoint strips this line anyway, so
+    a `DNS =` in the template is dead config that reads as though it were the
+    resolver setting. PROXY_DNS is the real one -- see the test above."""
     template = os.path.join(ROOT, "vpn-confs", "wg0.conf")
     if not os.path.exists(template):
         pytest.skip("vpn-confs/ is gitignored; the template exists only on a host")
