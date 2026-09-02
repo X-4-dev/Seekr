@@ -5,7 +5,7 @@ from manager.config import Config, load_config
 
 def test_defaults_match_spec():
     cfg = load_config(None, env={})
-    assert cfg.lane_count == 14
+    assert cfg.lane_count == 12
     assert cfg.fast_poll_seconds == 30
     assert cfg.verify_interval_seconds == 300
     assert cfg.sweep_interval_seconds == 3600

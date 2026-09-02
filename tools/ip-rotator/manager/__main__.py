@@ -153,6 +153,22 @@ def reconcile_lanes(cfg, state: State) -> int:
     The conf file is authoritative: it is what the lane's container actually
     booted with, whatever state.json remembers.
     """
+    # Lowering lane_count does not retire a lane by itself. tick_fast and
+    # tick_verify iterate state.lanes -- the whole persisted dict -- so an
+    # orphaned record keeps being verified through a proxy URL whose container
+    # no longer exists: check_exit returns `dead`, record_probe charges a
+    # penalty against an innocent endpoint every verify interval and climbs the
+    # ladder to 24h, and a stale exit_ip colliding with a live lane fires a
+    # swap that restarts a container that is not there. Endpoint records are
+    # deliberately untouched -- the state file is a cumulative accumulator and
+    # this prunes lanes, not evidence.
+    orphaned = [lane for lane in state.lanes if lane > cfg.lane_count]
+    for lane in orphaned:
+        del state.lanes[lane]
+    if orphaned:
+        log.info("pruned %d lane record(s) above lane_count %d: %s",
+                 len(orphaned), cfg.lane_count, sorted(orphaned))
+
     adopted = 0
     for lane in range(1, cfg.lane_count + 1):
         path = lane_conf_path(cfg.wg_dir, lane)

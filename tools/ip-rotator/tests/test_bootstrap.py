@@ -26,6 +26,59 @@ def cfg_for(tmp_path, lanes=3):
     return dataclasses.replace(CFG_BASE, wg_dir=str(tmp_path), lane_count=lanes)
 
 
+def write_conf(cfg, lane, host):
+    from manager.wgconf import render_conf, write_conf_atomic
+    write_conf_atomic(lane_conf_path(cfg.wg_dir, lane),
+                      render_conf(TEMPLATE, host, chosen_at="2026-09-02T00:00:00Z", score=0.0))
+
+
+def test_reconcile_prunes_lanes_above_lane_count(tmp_path):
+    """Lowering lane_count does not retire a lane on its own.
+
+    tick_fast and tick_verify iterate state.lanes -- the whole persisted dict --
+    not range(1, lane_count + 1). An orphaned record therefore keeps probing
+    http://vpn13:8888, a container that no longer exists, and charges a `dead`
+    penalty against an innocent endpoint every verify interval.
+    """
+    cfg = cfg_for(tmp_path, lanes=2)
+    state = State()
+    for lane in (1, 2, 3, 4):
+        state.lanes[lane] = LaneRecord(endpoint=f"e{lane}.example")
+        write_conf(cfg, lane, f"e{lane}.example")
+
+    reconcile_lanes(cfg, state)
+
+    assert sorted(state.lanes) == [1, 2]
+
+
+def test_prune_leaves_endpoint_records_untouched(tmp_path):
+    """The state file is a cumulative accumulator spanning many sessions and is
+    never deleted; the prune removes lane records only."""
+    cfg = cfg_for(tmp_path, lanes=1)
+    state = State()
+    state.endpoints["e9.example"] = EndpointRecord(success_count=19, fail_count=0)
+    state.lanes[1] = LaneRecord(endpoint="e1.example")
+    state.lanes[9] = LaneRecord(endpoint="e9.example")
+    write_conf(cfg, 1, "e1.example")
+
+    reconcile_lanes(cfg, state)
+
+    assert sorted(state.lanes) == [1]
+    assert state.endpoints["e9.example"].success_count == 19
+
+
+def test_prune_is_a_no_op_when_nothing_is_orphaned(tmp_path):
+    cfg = cfg_for(tmp_path, lanes=3)
+    state = State()
+    for lane in (1, 2, 3):
+        state.lanes[lane] = LaneRecord(endpoint=f"e{lane}.example")
+        write_conf(cfg, lane, f"e{lane}.example")
+
+    reconcile_lanes(cfg, state)
+
+    assert sorted(state.lanes) == [1, 2, 3]
+
+
 def test_cold_start_seeds_every_lane_conf(tmp_path):
     cfg = cfg_for(tmp_path)
     created = bootstrap(cfg, TEMPLATE, ENDPOINTS, State())

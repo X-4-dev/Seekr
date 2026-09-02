@@ -7,7 +7,10 @@ sweep_interval_seconds: 3600
 sweep_batch: 1
 
 # Swap policy
-lane_count: 14
+# 12, not 14: la1/la2 (static_lanes, below) took two of the fifteen backends.
+# The 2026-08-29 census read `comfortable` with 26 endpoints spare above 14,
+# so the candidate pool is amply supplied at 12.
+lane_count: 12
 down_polls_before_swap: 2
 upgrade_margin: 0.7
 upgrade_sustain_sweeps: 3

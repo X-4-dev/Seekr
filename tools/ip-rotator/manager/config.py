@@ -50,7 +50,9 @@ class Config:
     sweep_batch: int = 1
 
     # Swap policy
-    lane_count: int = 14
+    # 12 rotator lanes, not 14: two backends are now permanent operator-owned
+    # exits (see static_lanes). Total HAProxy backends is unchanged at 15.
+    lane_count: int = 12
     down_polls_before_swap: int = 2
     upgrade_margin: float = 0.7
     upgrade_sustain_sweeps: int = 3
