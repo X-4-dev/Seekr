@@ -247,7 +247,20 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
                 logger.debug(f"Failed to refresh responses for {query}", exc_info=True)
                 harvest_errored = True
                 break
-            if len(refreshed) <= len(search_results):
+            # `refreshed and` is load-bearing. Without it, a payload that has not
+            # STARTED materialising (still 0 after the first one-second sleep)
+            # reads identically to one that has FINISHED growing, so the loop
+            # breaks and throws away nine of its ten seconds.
+            #
+            # MEASURED on the test stack 2026-09-02, query "Daft Punk Homework":
+            # slskd goes terminal at t=7.3s reporting responseCount=100 while
+            # search_responses() still returns 0, and serves 99 of them at t=8.5s.
+            # The poll lands at 1.0s and the payload arrives at ~1.2s, so it was a
+            # coin flip -- the deployed function reported a CONFIRMED MISS on 3 of
+            # 5 consecutive runs, for an album a hundred peers had just offered.
+            # With remove_wanted_on_failure (the shipped default) each of those
+            # permanently deleted the album from Seekr's wanted list.
+            if refreshed and len(refreshed) <= len(search_results):
                 break
             search_results = refreshed
             if len(search_results) >= expected:
@@ -263,6 +276,17 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
         except Exception:
             logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
     if not len(search_results) > 0:
+        if expected > 0:
+            # slskd counted responses it then would not serve, for the whole
+            # settle budget. Whatever that is, it is not the network saying
+            # nobody has the album -- it is slskd contradicting itself, and
+            # reporting it as a miss deletes the album from the wanted list on
+            # the strength of an answer we never actually got. Same reasoning as
+            # the terminal_seen guard below, for a failure one layer further in.
+            raise soularr.SearchDisrupted(
+                f"slskd reported {expected} response(s) but served none within "
+                f"the settle window, so its empty result is not a miss: {query}"
+            )
         if not terminal_seen or harvest_errored:
             # Empty, but slskd never confirmed the search finished (or the fetch
             # broke part-way). That is what an slskd restart mid-search looks
