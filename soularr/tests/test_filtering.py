@@ -16,6 +16,60 @@ class TestSanitizeFolderName:
     def test_sanitize(self, s, raw, expected):
         assert s.sanitize_folder_name(raw) == expected
 
+    # ----------------------------------------------------------------- #
+    # Byte-length cap.
+    #
+    # ext4/XFS/APFS cap one path COMPONENT at 255 *bytes*, not characters, so
+    # a name far under 255 characters is still refused when it is mostly
+    # multi-byte. Album 9961234 stranded a production import for two days
+    # (2026-08-31 -> 2026-09-02): `Artist - Title (Year) [Type]` came to 270
+    # UTF-8 bytes, os.makedirs raised ENAMETOOLONG out of
+    # process_completed_album, and recover_pending_imports caught it and
+    # re-journaled the album "importing" on every single start.
+    # ----------------------------------------------------------------- #
+    LONG_ARTIST = "⣎⡇ꉺლ༽இ•̛)ྀ◞ ༎ຶ ༽ৣৢ؞ৢ؞ؖ ꉺლ"
+    LONG_TITLE = ("̸ ̡ ҉ ҉.·๑ඕั ҉ " * 7).strip()
+
+    @classmethod
+    def _real_folder_name(cls):
+        return f"{cls.LONG_ARTIST} - {cls.LONG_TITLE} (2018) [Single]"
+
+    def test_regression_fixture_is_genuinely_over_the_limit(self):
+        """Pin the fixture itself.
+
+        These literals are combining-mark soup; an editor, a copy-paste or a
+        re-encode that quietly shortens them would leave the regression below
+        passing while testing nothing. Assert the byte count that made the
+        production failure, so the fixture fails loudly instead of silently.
+        """
+        assert len(self._real_folder_name().encode("utf-8")) == 270
+
+    def test_caps_over_long_name_at_255_bytes(self, s):
+        out = s.sanitize_folder_name(self._real_folder_name())
+        assert len(out.encode("utf-8")) <= 255
+
+    def test_truncation_never_splits_a_codepoint(self, s):
+        """A cut mid-sequence writes bytes no filesystem can decode back."""
+        out = s.sanitize_folder_name(self._real_folder_name())
+        # Round-trips strictly: no replacement chars, no partial sequences.
+        assert out.encode("utf-8").decode("utf-8") == out
+        assert "�" not in out
+
+    def test_name_exactly_at_the_limit_is_untouched(self, s):
+        raw = "a" * 255
+        assert s.sanitize_folder_name(raw) == raw
+
+    def test_truncated_name_keeps_the_artist(self, s):
+        """Truncation takes the tail, so beets still gets the leading artist."""
+        out = s.sanitize_folder_name(self._real_folder_name())
+        assert out.startswith(self.LONG_ARTIST)
+
+    def test_no_trailing_whitespace_after_truncation(self, s):
+        """A cut can land on a space; a trailing blank breaks SMB and Windows."""
+        raw = "é" * 100 + " " + "x" * 200  # forces a cut near the space
+        out = s.sanitize_folder_name(raw)
+        assert out == out.strip()
+
 
 # --------------------------------------------------------------------------- #
 # is_resource_fork

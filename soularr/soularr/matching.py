@@ -204,9 +204,53 @@ def album_track_num(directory):
     return return_data
 
 
+# ext4, XFS and APFS all cap a single path COMPONENT at 255 BYTES, and the cap
+# is on the UTF-8 encoding rather than the character count -- a name well under
+# 255 characters is still refused when it is mostly multi-byte. Nothing upstream
+# bounds an artist or a title, so the name importer.process_completed_album
+# builds ("Artist - Title (Year) [Type]") is only as short as the metadata
+# happens to be.
+MAX_FOLDER_NAME_BYTES = 255
+
+
+def _truncate_to_bytes(text, limit):
+    """Longest prefix of `text` fitting `limit` UTF-8 bytes, on a codepoint boundary.
+
+    Slicing the encoded bytes can land mid-sequence, which would write a name no
+    filesystem can decode back; decoding with "ignore" drops that trailing
+    partial sequence instead of splitting it. Only the tail can ever be partial
+    here, because the input is a `str` and so encodes cleanly by construction.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", "ignore")
+
+
 def sanitize_folder_name(folder_name):
     valid_characters = re.sub(r'[<>:."/\\|?*]', "", folder_name)
-    return valid_characters.strip()
+    # Capped HERE rather than at the call site because this is already the
+    # "make this string usable as a directory name" seam, and it is the only
+    # one: importer.py builds every staging folder through it, so one guarantee
+    # covers staging, the parked/processed folders that inherit the basename,
+    # and anything added later.
+    #
+    # An over-long name previously raised ENAMETOOLONG out of os.makedirs, which
+    # propagated through process_completed_album to recover_pending_imports --
+    # and that catches, logs and leaves the album journaled "importing", so the
+    # SAME album failed identically on every start with no way out but hand
+    # surgery on grab_list.json (album 9961234, stranded 2026-08-31 -> 09-02).
+    #
+    # Truncation takes the tail, losing "(Year) [Type]" on the few names long
+    # enough to need it. That is deliberate: the leading artist and title are
+    # what beets matches on, and uniqueness never rested on this string anyway
+    # -- staging folders are already scoped by album_id (importer.py's
+    # album_scope), which is what actually keeps two albums apart.
+    #
+    # Stripped again after the cut, because the cut can land on a space and a
+    # trailing blank in a directory name breaks SMB shares and Windows clients.
+    return _truncate_to_bytes(
+        valid_characters.strip(), MAX_FOLDER_NAME_BYTES).strip()
 
 
 RESOURCE_FORK_PATTERNS = ("@SynoResource", "@eaDir", "._")
