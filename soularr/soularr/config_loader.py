@@ -246,6 +246,8 @@ def setup_file_paths(args):
     soularr.log_file_path = os.path.join(args.var_dir, "soularr.log")
     soularr.failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
     soularr.denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
+    soularr.parked_imports_file_path = os.path.join(
+        args.var_dir, "parked_imports.json")
     soularr.download_blocklist_path = os.path.join(args.var_dir, "download_blocklist.json")
     soularr.rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
     soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")

@@ -282,7 +282,7 @@ class TestDisruptedAlbumSurvivesARestart:
     def deletes(self, s, monkeypatch):
         seen = []
         monkeypatch.setattr(s, "delete_from_wanted",
-                            lambda aid: seen.append(aid) or True)
+                            lambda aid, reason=None: seen.append(aid) or True)
         return seen
 
     def test_account_failed_album_keeps_it_although_slskd_is_up(
@@ -342,7 +342,7 @@ class TestNoRemovalWhileSlskdIsDown:
     def deletes(self, s, monkeypatch):
         seen = []
 
-        def _delete(album_id):
+        def _delete(album_id, reason=None):
             seen.append(album_id)
             return True
 
@@ -359,6 +359,10 @@ class TestNoRemovalWhileSlskdIsDown:
         # Regression guard: the gate must not change behaviour on a healthy slskd.
         s.remove_wanted_on_failure = True
         s.enable_search_denylist = False
+        # The retry budget applies with the denylist off since 2026-09-02, and it
+        # is not what this test is about — spend it in one failure so the assertion
+        # stays "a healthy slskd still drops the album".
+        s.max_search_failures = 1
         s.account_failed_album(_album())
         assert deletes == [7]
 
@@ -534,7 +538,7 @@ class TestOutageDoesNotEmptyTheQueue:
         monkeypatch.setattr(s, "stats_record_wanted", lambda *a, **k: None)
         deleted = []
         monkeypatch.setattr(s, "delete_from_wanted",
-                            lambda aid: deleted.append(aid) or True)
+                            lambda aid, reason=None: deleted.append(aid) or True)
         return deleted
 
     def _albums(self, n=5):
@@ -574,6 +578,9 @@ class TestOutageDoesNotEmptyTheQueue:
         slskd_up.searches.search_text.return_value = {"id": "sid"}
         slskd_up.searches.state.return_value = {"state": "Completed", "responseCount": 0}
         slskd_up.searches.search_responses.return_value = []
+        # One strike is the whole budget here: the retry budget now applies with
+        # the denylist off, and this test is the give-up control, not a budget test.
+        s.max_search_failures = 1
         albums = self._albums(2)
         s.search_and_queue(albums)
         assert _wanted == [0, 1]

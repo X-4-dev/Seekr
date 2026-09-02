@@ -393,8 +393,14 @@ class TestCoverageCheck:
         # stay TRACKED (just absent from disk), so the release is still covered and
         # the album must reach beets to be reconciled — not be re-searched, which
         # would re-download what is already imported.
+        # beets_import_started is the evidence that a beets run actually happened.
+        # Without it "missing from source and staging" is equally the signature of
+        # files deleted by hand, or of an album whose staging folder was never
+        # created — see TestBeetsConsumedPrecondition in
+        # test_import_recovery_guard.py.
         s.use_beets = True
-        album_data, import_folder = self._staged(s, tmp_path, 5, track_count=5)
+        album_data, import_folder = self._staged(
+            s, tmp_path, 5, track_count=5, beets_import_started=True)
         os.remove(tmp_path / "SrcFolder" / "t0.flac")
         _rm_dirs, ok = s.move_files_to_import_folder(
             album_data, str(import_folder), [], recovering=True)
@@ -796,7 +802,7 @@ class TestProcessCompletedAlbum:
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
         deleted, recorded = [], []
         monkeypatch.setattr(s, "delete_from_wanted",
-                            lambda aid: deleted.append(aid) or True)
+                            lambda aid, reason=None: deleted.append(aid) or True)
         monkeypatch.setattr(s, "stats_record_grab",
                             lambda ad, outcome: recorded.append(outcome))
         real_move = s.shutil.move
@@ -823,7 +829,7 @@ class TestProcessCompletedAlbum:
         }]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         s.process_completed_album(_album_data(files), [])
         expected = tmp_path / "Artist - Album (2020)"
         assert expected.exists()
@@ -843,7 +849,7 @@ class TestProcessCompletedAlbum:
         (src_dir / "song.flac").write_text("data")
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: False)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: False)
         with caplog.at_level("WARNING"):
             s.process_completed_album(_album_data(files), [])
         assert "Artist" in caplog.text and "Album" in caplog.text
@@ -861,7 +867,7 @@ class TestProcessCompletedAlbum:
         (src_dir / "song.flac").write_text("data")
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: False)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: False)
         try:
             s.process_completed_album(_album_data(files), [])
             assert s.pending_wanted_delete_count() == 1
@@ -879,7 +885,7 @@ class TestProcessCompletedAlbum:
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac",
                   "size": 4}]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         # Capture the STAGING path: import_folder is rewritten to the album's final
         # home by the time process_completed_album returns.
         seen = {}
@@ -898,7 +904,7 @@ class TestProcessCompletedAlbum:
         # completeness for exactly the stolen track.
         s.slskd_download_dir = str(tmp_path)
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
 
         p_src = tmp_path / "PeerFolder"
         p_src.mkdir()
@@ -949,7 +955,7 @@ class TestProcessCompletedAlbum:
         # parks first relocates the folder out from under the other.
         s.slskd_download_dir = str(tmp_path)
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         staged = []
         monkeypatch.setattr(s, "sweep_staging_folder",
                             lambda ad, folder, q: staged.append((ad["album_id"], folder))
@@ -982,7 +988,7 @@ class TestProcessCompletedAlbum:
             "size": 4,
         }]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         s.process_completed_album(_album_data(files), [])
         # The real track survives into the album's final home; the orphan never got
         # there, and is recoverable in quarantine.
@@ -1006,7 +1012,7 @@ class TestProcessCompletedAlbum:
             "filename": "r\\SrcFolder\\song.flac",
         }]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         album = _album_data(files)
         s.process_completed_album(album, [])
         final = processed / "Artist - Album (2020)"
@@ -1020,14 +1026,14 @@ class TestProcessCompletedAlbum:
     def test_release_type_appended(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         s.process_completed_album(_album_data([], release_type="EP"), [])
         assert (tmp_path / "Artist - Album (2020) [EP]").exists()
 
     def test_blank_year_omits_parens(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         data = _album_data([])
         data["year"] = ""
         s.process_completed_album(data, [])
@@ -1036,7 +1042,7 @@ class TestProcessCompletedAlbum:
     def test_move_failure_aborts_before_delete(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid))
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid))
         monkeypatch.setattr(s, "move_files_to_import_folder",
                             lambda *a, **k: ([], False))
         s.process_completed_album(_album_data([]), [])
@@ -1057,7 +1063,7 @@ class TestProcessCompletedAlbum:
         (src_dir / "song.flac").write_text("data")
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         s.process_completed_album(_album_data(files), [])
         assert s.load_search_denylist(s.denylist_file_path) == {}
 
@@ -1078,7 +1084,7 @@ class TestProcessCompletedAlbumBeets:
         (src / "song.flac").write_text("data")
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         deleted, recorded = [], []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         monkeypatch.setattr(s, "stats_record_grab", lambda ad, outcome: recorded.append(outcome))
         staging = _staging(tmp_path)
         return files, staging, deleted, recorded
@@ -1253,7 +1259,7 @@ class TestProcessCompletedAlbumBeets:
         monkeypatch.setattr(s, "beets_import_album",
                             lambda folder, **_kw: called.append(folder) or "imported")
         monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         src = tmp_path / "SrcFolder"
         src.mkdir()
         (src / "song.flac").write_text("d")
@@ -1267,6 +1273,17 @@ class TestProcessCompletedAlbumBeets:
 # process_completed_album — beets recovery (recovering=True)
 # --------------------------------------------------------------------------- #
 class TestBeetsRecovery:
+    # Every scenario in this class is "a prior beets run consumed these files",
+    # which in production can only happen if _import_with_beets ran — and that
+    # journals beets_import_started. The fixtures said so only in their comments;
+    # since 2026-09-02 move_files_to_import_folder requires the evidence, because
+    # "missing from source and staging" is equally the signature of files deleted
+    # by hand or of staging that was never created (album 9961234). The no-flag
+    # direction is pinned by TestBeetsConsumedPrecondition.
+    @staticmethod
+    def _interrupted(files, **extra):
+        return _album_data(files, beets_import_started=True, **extra)
+
     def _setup(self, s, tmp_path, monkeypatch):
         """Enable beets with processed/review dirs under tmp_path; stub the
         wanted-delete and stats recorder. Returns (deleted, recorded)."""
@@ -1275,7 +1292,7 @@ class TestBeetsRecovery:
         s.processed_dir = str(tmp_path / "processed")
         s.needs_review_dir = str(tmp_path / "review")
         deleted, recorded = [], []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         monkeypatch.setattr(s, "stats_record_grab", lambda ad, outcome: recorded.append(outcome))
         return deleted, recorded
 
@@ -1288,7 +1305,7 @@ class TestBeetsRecovery:
         deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         failed = []
-        s.process_completed_album(_album_data(files), failed, recovering=True)
+        s.process_completed_album(self._interrupted(files), failed, recovering=True)
         assert recorded == ["imported"]
         assert deleted == [1]
         assert failed == []
@@ -1308,7 +1325,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
-        s.process_completed_album(_album_data(files), [], recovering=True)
+        s.process_completed_album(self._interrupted(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
         assert recorded == ["needs_review"]
         assert deleted == [1]
@@ -1331,7 +1348,7 @@ class TestBeetsRecovery:
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("WARNING", logger="soularr"):
-            s.process_completed_album(_album_data(files), [], recovering=True)
+            s.process_completed_album(self._interrupted(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
         assert any("PARTIAL" in r.getMessage() and "1 of 2" in r.getMessage()
                    for r in caplog.records), \
@@ -1352,7 +1369,7 @@ class TestBeetsRecovery:
             files.append({"file_dir": "r\\Src", "filename": "r\\Src\\" + name})
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("INFO", logger="soularr"):
-            s.process_completed_album(_album_data(files), [])
+            s.process_completed_album(self._interrupted(files), [])
         complete = [r.getMessage() for r in caplog.records if "staged COMPLETE" in r.getMessage()]
         assert complete, "a parked album with nothing consumed must be announced COMPLETE"
         # Only the 3 audio files count -- not the 5 tracked files (incl .cue/.log),
@@ -1375,7 +1392,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
-        album = _album_data(files)
+        album = self._interrupted(files)
         album["import_folder"] = str(legacy)
         s.process_completed_album(album, [], recovering=True)
         # The staged track was found and carried through to review, not written off
@@ -1390,7 +1407,7 @@ class TestBeetsRecovery:
         deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         failed = []
-        s.process_completed_album(_album_data(files), failed)
+        s.process_completed_album(self._interrupted(files), failed)
         assert recorded == ["download_failed"]
         assert deleted == []
         assert len(failed) == 1

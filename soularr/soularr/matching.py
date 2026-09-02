@@ -204,9 +204,102 @@ def album_track_num(directory):
     return return_data
 
 
+# ext4, XFS and APFS all cap a single path COMPONENT at 255 BYTES, and the cap
+# is on the UTF-8 encoding rather than the character count -- a name well under
+# 255 characters is still refused when it is mostly multi-byte. Nothing upstream
+# bounds an artist or a title, so the name importer.process_completed_album
+# builds ("Artist - Title (Year) [Type]") is only as short as the metadata
+# happens to be.
+MAX_FOLDER_NAME_BYTES = 255
+
+
+def _truncate_to_bytes(text, limit):
+    """Longest prefix of `text` fitting `limit` UTF-8 bytes, on a codepoint boundary.
+
+    Slicing the encoded bytes can land mid-sequence, which would write a name no
+    filesystem can decode back; decoding with "ignore" drops that trailing
+    partial sequence instead of splitting it. Only the tail can ever be partial
+    here, because the input is a `str` and so encodes cleanly by construction.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", "ignore")
+
+
+# Characters no filesystem in play will accept in a component. `.` is NOT among
+# them: it is legal everywhere mid-name, and stripping it everywhere turned
+# "Vol. 2" into "Vol 2" and "Mr. Blue" into "Mr Blue", weakening the folder-name
+# hint beets matches on for no gain. Only the ENDS of a name are special -- a
+# leading dot hides the directory on Unix, a trailing one is rejected by Windows
+# and silently dropped by SMB -- and _tidy handles exactly those.
+_ILLEGAL_CHARACTERS = re.compile(r'[<>:"/\\|?*]')
+
+# Reserved by Windows as whole components, with or without an extension, and
+# unusable even on a share mounted from elsewhere. Irrelevant on ext4, which is
+# why the collection has never hit one; it costs nothing to not lose an album
+# named "Con" or "Aux" the day processed_dir moves onto SMB.
+_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+# Last resort when a name sanitizes away to nothing (a title of only illegal
+# characters, or only dots). The empty string would make os.path.join collapse to
+# the album's scope directory, so the album's files would be staged directly into
+# it -- and the next album to do the same would mix its tracks into them.
+_FALLBACK_FOLDER_NAME = "_"
+
+
+def _tidy(name):
+    """Trim whitespace, and the dots that are illegal at either end."""
+    return name.strip().strip(".").strip()
+
+
 def sanitize_folder_name(folder_name):
-    valid_characters = re.sub(r'[<>:."/\\|?*]', "", folder_name)
-    return valid_characters.strip()
+    valid_characters = _ILLEGAL_CHARACTERS.sub("", folder_name)
+    # Capped HERE rather than at the call site because this is already the
+    # "make this string usable as a directory name" seam, and it is the only
+    # one: importer.py builds every staging folder through it, so one guarantee
+    # covers staging, the parked/processed folders that inherit the basename,
+    # and anything added later.
+    #
+    # An over-long name previously raised ENAMETOOLONG out of os.makedirs, which
+    # propagated through process_completed_album to recover_pending_imports --
+    # and that catches, logs and leaves the album journaled "importing", so the
+    # SAME album failed identically on every start with no way out but hand
+    # surgery on grab_list.json (album 9961234, stranded 2026-08-31 -> 09-02).
+    #
+    # Truncation takes the tail, losing "(Year) [Type]" on the few names long
+    # enough to need it. That is deliberate: the leading artist and title are
+    # what beets matches on, and this string was never the collision guard --
+    # importer.py stages under a per-album PARENT dir (`album_scope`) precisely
+    # because distinct albums can already produce identical names.
+    #
+    # Note the residual, because it is not zero: `album_scope` is
+    # `album_id or "_"`, so albums arriving WITHOUT an album_id (older records,
+    # manual force-imports) all share the "_" scope. For those, two albums whose
+    # names agree for the first 255 bytes would now share a staging folder where
+    # before they might not have -- and per importer.py's own note that mixes
+    # their tracks while both completeness checks still pass. It takes two
+    # untracked albums by one artist agreeing to byte 255, so this widens an
+    # existing hole rather than opening one; if it ever bites, the fix is to give
+    # the "_" scope a real discriminator, not to lengthen this name.
+    #
+    # Tidied again after the cut, because the cut can land on a space or a dot and
+    # a trailing blank or dot in a directory name breaks SMB and Windows.
+    name = _tidy(_truncate_to_bytes(_tidy(valid_characters), MAX_FOLDER_NAME_BYTES))
+    # Windows reserves these by STEM, so the escape has to land on the stem too:
+    # appending to the whole name turns "aux.txt" into "aux.txt_", whose stem is
+    # still AUX and which Windows still refuses. Suffix rather than replace, so
+    # the name stays recognisable to an operator reading a needs-review folder.
+    # The extra byte cannot re-breach the cap: a reserved stem is at most 4 chars,
+    # so a name containing one is nowhere near 255 bytes.
+    stem, dot, rest = name.partition(".")
+    if stem.upper() in _RESERVED_NAMES:
+        name = stem + "_" + dot + rest
+    return name or _FALLBACK_FOLDER_NAME
 
 
 RESOURCE_FORK_PATTERNS = ("@SynoResource", "@eaDir", "._")

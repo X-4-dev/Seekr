@@ -222,6 +222,79 @@ class TestSearchForAlbum:
         assert s.search_for_album(self._album()) is True
         assert set(s.search_cache[1].keys()) == {"u1", "u2"}
 
+    def test_responses_that_have_not_started_arriving_are_waited_out(
+            self, s, mock_slskd):
+        """The settle loop must keep waiting while the payload is STILL empty.
+
+        test_responses_settle_after_completed_state above covers the easy half:
+        the payload arrives on the first settle poll. Reality is slower.
+
+        MEASURED on the test stack 2026-09-02, "Daft Punk Homework": slskd goes
+        terminal at t=7.3s reporting responseCount=100 while search_responses()
+        returns 0, and serves 99 of them at t=8.5s. The poll lands at 1.0s, so
+        `len(refreshed) <= len(search_results)` compared 0 <= 0, broke, and threw
+        away nine of the loop's ten seconds. The DEPLOYED function reported a
+        CONFIRMED MISS on 3 of 5 consecutive runs for an album a hundred peers
+        had just offered -- and with remove_wanted_on_failure (the shipped
+        default) each of those permanently deleted it from Seekr's wanted list.
+        """
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {
+            "state": "Completed, ResponseLimitReached", "responseCount": 2}
+        populated = [
+            {"username": "u1", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir\\song.flac"}]},
+            {"username": "u2", "uploadSpeed": 400, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir2\\song.flac"}]},
+        ]
+        # Initial fetch empty, and STILL empty on the first settle poll.
+        mock_slskd.searches.search_responses.side_effect = [
+            [], [], populated, populated]
+        assert s.search_for_album(self._album()) is True
+        assert set(s.search_cache[1].keys()) == {"u1", "u2"}
+
+    def test_a_disrupted_search_gives_the_lease_back(self, s, mock_slskd,
+                                                     monkeypatch):
+        """Otherwise the album is stranded: wanted, leased and unsearchable.
+
+        claim_records only ever returns NEWLY claimed albums, so one this worker
+        already holds can never re-enter its own backlog, while the heartbeat
+        renews the lease every 60s for the life of the daemon. MEASURED
+        2026-09-02: album 326768 reached that state on the test stack, and
+        `POST /wanted/claim` for its own holder returned [] -- Seekr will not
+        hand an album back to the worker already holding it.
+        """
+        s.config = _make_config()
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        # Never terminal -> the harvest path raises SearchDisrupted.
+        mock_slskd.searches.state.return_value = {"state": "Completed, Errored"}
+        mock_slskd.searches.search_responses.return_value = []
+        released = []
+        monkeypatch.setattr(s.claims, "release",
+                            lambda ids: released.extend(ids))
+        s.claims.track([1])
+
+        assert s.search_for_album(self._album()) is False
+        assert released == [1], "a disrupted album must not stay leased"
+
+    def test_counted_but_never_served_responses_are_not_a_miss(
+            self, s, mock_slskd):
+        """slskd contradicting itself is not the network saying 'nobody has it'.
+
+        If the whole settle budget passes with slskd still reporting responses it
+        will not serve, the album's absence was never established -- and treating
+        it as a miss deletes it from the wanted list on an answer we never got.
+        """
+        s.config = _make_config()
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {
+            "state": "Completed, ResponseLimitReached", "responseCount": 100}
+        mock_slskd.searches.search_responses.return_value = []
+        with pytest.raises(s.SearchDisrupted):
+            s._run_search("Daft Punk Homework", search_timeout=15000)
+
     def test_empty_search_does_not_wait_for_responses(self, s, mock_slskd):
         # A genuinely empty search (no responseCount) must return promptly, not
         # spin the settle loop.

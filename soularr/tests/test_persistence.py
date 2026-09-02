@@ -869,7 +869,7 @@ class TestPersistedFilesAreUtf8:
     def test_a_non_ascii_failure_line_is_written_as_utf8(self, s, tmp_path, monkeypatch):
         path = tmp_path / "failures.txt"
         monkeypatch.setattr(s, "failure_file_path", str(path))
-        monkeypatch.setattr(s, "delete_from_wanted", lambda _id: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda _id, reason=None: True)
         s.reset_failure_list()
         s.purge_failed_from_wanted(
             [{"id": 1, "artistName": "Sigur Rós", "title": "Ágætis byrjun"}]

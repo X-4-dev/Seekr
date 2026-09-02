@@ -16,6 +16,118 @@ class TestSanitizeFolderName:
     def test_sanitize(self, s, raw, expected):
         assert s.sanitize_folder_name(raw) == expected
 
+    # ----------------------------------------------------------------- #
+    # Dots. `.` is legal mid-name on every filesystem in play; only the
+    # ENDS are special (leading hides the directory on Unix, trailing is
+    # rejected by Windows and dropped by SMB). Stripping it everywhere
+    # cost the folder-name hint beets matches on for no gain.
+    # ----------------------------------------------------------------- #
+    @pytest.mark.parametrize("raw,expected", [
+        ("Vol. 2", "Vol. 2"),
+        ("Mr. Blue Sky", "Mr. Blue Sky"),
+        ("Artist - Album (feat. Someone)", "Artist - Album (feat. Someone)"),
+        (".hidden", "hidden"),        # would be an invisible directory
+        ("trailing.", "trailing"),    # rejected by Windows, dropped by SMB
+        ("...Album...", "Album"),
+        (". spaced .", "spaced"),
+    ])
+    def test_dots_are_kept_except_at_the_ends(self, s, raw, expected):
+        assert s.sanitize_folder_name(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["CON", "nul", "Com1", "LPT9", "aux.txt"])
+    def test_windows_reserved_names_are_escaped(self, s, raw):
+        """Unusable as a whole component on Windows and on a mounted share,
+        with or without an extension. Irrelevant on ext4 — which is why the
+        collection has never hit one — and free to not lose an album over."""
+        out = s.sanitize_folder_name(raw)
+        # Reserved by STEM, so the stem is what must come out clean — appending
+        # to the whole name leaves "aux.txt_", still refused by Windows.
+        assert out.split(".")[0].upper() not in s.matching._RESERVED_NAMES
+        assert out.startswith(raw.split(".")[0]), "must stay recognisable"
+
+    def test_a_name_that_sanitizes_away_gets_a_fallback(self, s):
+        """The empty string would make os.path.join collapse to the album's
+        scope directory, staging the album's files directly into it — and the
+        next album doing the same would mix its tracks into them."""
+        assert s.sanitize_folder_name('<>:"/\\|?*') == "_"
+        assert s.sanitize_folder_name("...") == "_"
+        assert s.sanitize_folder_name("   ") == "_"
+
+    def test_truncation_cannot_leave_a_trailing_dot(self, s):
+        """The cap can cut anywhere, including immediately after a dot."""
+        raw = "é" * 127 + "." + "x" * 50
+        out = s.sanitize_folder_name(raw)
+        assert not out.endswith(".")
+
+    # ----------------------------------------------------------------- #
+    # Byte-length cap.
+    #
+    # ext4/XFS/APFS cap one path COMPONENT at 255 *bytes*, not characters, so
+    # a name far under 255 characters is still refused when it is mostly
+    # multi-byte. Album 9961234 stranded a production import for two days
+    # (2026-08-31 -> 2026-09-02): `Artist - Title (Year) [Type]` came to 270
+    # UTF-8 bytes, os.makedirs raised ENAMETOOLONG out of
+    # process_completed_album, and recover_pending_imports caught it and
+    # re-journaled the album "importing" on every single start.
+    # ----------------------------------------------------------------- #
+    LONG_ARTIST = "⣎⡇ꉺლ༽இ•̛)ྀ◞ ༎ຶ ༽ৣৢ؞ৢ؞ؖ ꉺლ"
+    LONG_TITLE = ("̸ ̡ ҉ ҉.·๑ඕั ҉ " * 7).strip()
+
+    @classmethod
+    def _real_folder_name(cls):
+        return f"{cls.LONG_ARTIST} - {cls.LONG_TITLE} (2018) [Single]"
+
+    def test_regression_fixture_is_genuinely_over_the_limit(self):
+        """Pin the fixture itself.
+
+        These literals are combining-mark soup; an editor, a copy-paste or a
+        re-encode that quietly shortens them would leave the regression below
+        passing while testing nothing. Assert the byte count that made the
+        production failure, so the fixture fails loudly instead of silently.
+        """
+        assert len(self._real_folder_name().encode("utf-8")) == 270
+
+    def test_caps_over_long_name_at_255_bytes(self, s):
+        out = s.sanitize_folder_name(self._real_folder_name())
+        assert len(out.encode("utf-8")) <= 255
+
+    def test_truncation_never_splits_a_codepoint(self, s):
+        """A cut mid-sequence writes bytes no filesystem can decode back."""
+        out = s.sanitize_folder_name(self._real_folder_name())
+        # Round-trips strictly: no replacement chars, no partial sequences.
+        assert out.encode("utf-8").decode("utf-8") == out
+        assert "�" not in out
+
+    @pytest.mark.parametrize("raw,expect_truncated", [
+        ("a" * 255, False),   # exactly at the limit
+        ("a" * 256, True),    # one byte over
+        ("é" * 127, False),   # 254 bytes, 127 chars — multi-byte, just under
+        ("é" * 128, True),    # 256 bytes, 128 chars — under 255 CHARS, still cut
+    ])
+    def test_boundary_is_bytes_not_characters(self, s, raw, expect_truncated):
+        out = s.sanitize_folder_name(raw)
+        assert len(out.encode("utf-8")) <= 255
+        assert (out != raw) is expect_truncated
+
+    def test_truncated_name_keeps_the_artist(self, s):
+        """Truncation takes the tail, so beets still gets the leading artist."""
+        out = s.sanitize_folder_name(self._real_folder_name())
+        assert out.startswith(self.LONG_ARTIST)
+
+    def test_no_trailing_whitespace_after_truncation(self, s):
+        """A cut can land on a space; a trailing blank breaks SMB and Windows.
+
+        The input is built so the cut lands EXACTLY on the space: "é" * 127 is
+        254 bytes, so byte 255 is the space itself. An earlier version of this
+        test used "é" * 100 + " " + "x" * 200, where the cut landed among the
+        trailing x's — it passed with the final .strip() removed, i.e. it
+        proved nothing. Verified red against that implementation.
+        """
+        raw = "é" * 127 + " " + "x" * 50
+        out = s.sanitize_folder_name(raw)
+        assert out == out.strip()
+        assert out == "é" * 127
+
 
 # --------------------------------------------------------------------------- #
 # is_resource_fork

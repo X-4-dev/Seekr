@@ -25,11 +25,21 @@ logger = logging.getLogger("soularr")
 _MAX_WANTED_DELETE_RETRIES = 3
 _MAX_PENDING_WANTED_DELETES = 1000
 _pending_wanted_deletes = {}
+# album_id -> why it was leaving the wanted list, so a retry a cycle later can
+# still say. Parallel to _pending_wanted_deletes and cleared with it.
+_pending_wanted_reasons = {}
 _pending_wanted_lock = threading.Lock()
 
 
-def record_failed_wanted_delete(album_id):
-    """Remember an album whose removal from the wanted list failed."""
+def record_failed_wanted_delete(album_id, reason="reason not recorded"):
+    """Remember an album whose removal from the wanted list failed.
+
+    The reason rides along in a PARALLEL map rather than in the value, so a
+    retry a cycle later still says why the album is leaving ("imported" reads
+    very differently from "gave up"). Kept separate deliberately: the attempts
+    counter is the retry state every caller and test already reasons about, and
+    folding a second field into it would change that shape for a log string.
+    """
     if album_id is None:
         return
     with _pending_wanted_lock:
@@ -41,6 +51,7 @@ def record_failed_wanted_delete(album_id):
             # rest self-heal through the duplicate path.
             return
         _pending_wanted_deletes[album_id] = 0
+        _pending_wanted_reasons[album_id] = reason
 
 
 def pending_wanted_delete_count():
@@ -51,6 +62,7 @@ def pending_wanted_delete_count():
 def clear_pending_wanted_deletes():
     with _pending_wanted_lock:
         _pending_wanted_deletes.clear()
+        _pending_wanted_reasons.clear()
 
 
 def retry_pending_wanted_deletes():
@@ -72,11 +84,14 @@ def retry_pending_wanted_deletes():
         return 0
     logger.info(f"Retrying {len(pending)} failed wanted-list removal(s) from an earlier cycle.")
     for album_id, attempts in pending:
+        with _pending_wanted_lock:
+            reason = _pending_wanted_reasons.get(album_id, "reason not recorded")
         # Not under the lock: this is network I/O, and an import thread must stay
         # free to record its own failure while it runs.
-        if soularr.delete_from_wanted(album_id):
+        if soularr.delete_from_wanted(album_id, reason):
             with _pending_wanted_lock:
                 _pending_wanted_deletes.pop(album_id, None)
+                _pending_wanted_reasons.pop(album_id, None)
             continue
         with _pending_wanted_lock:
             if album_id not in _pending_wanted_deletes:
@@ -84,6 +99,7 @@ def retry_pending_wanted_deletes():
             attempts += 1
             if attempts >= _MAX_WANTED_DELETE_RETRIES:
                 del _pending_wanted_deletes[album_id]
+                _pending_wanted_reasons.pop(album_id, None)
                 give_up = True
             else:
                 _pending_wanted_deletes[album_id] = attempts
@@ -108,7 +124,7 @@ def _seekr_headers() -> dict:
     return {}
 
 
-def delete_from_wanted(album_id):
+def delete_from_wanted(album_id, reason="reason not recorded"):
     """
     Removes an album from Seekr's wanted list. Never raises — a Seekr
     blip should not crash the run. A missed DELETE leaves the album wanted (so
@@ -131,7 +147,13 @@ def delete_from_wanted(album_id):
         try:
             response = requests.delete(url, headers=_seekr_headers(), timeout=10)
             response.raise_for_status()
-            logger.info(f"Removed album {album_id} from Seekr wanted list")
+            # SAY WHY. An album leaves the wanted list for opposite reasons --
+            # "we have it now" and "we gave up on it" -- and this line used to
+            # read identically for both, so a log full of removals was
+            # unreadable: in a four-minute run on the test stack 2026-09-02 it
+            # took cross-referencing download folder mtimes to tell which of 18
+            # removals were successes (three of them) and which were give-ups.
+            logger.info(f"Removed album {album_id} from Seekr wanted list ({reason})")
             return True
         except requests.exceptions.RequestException as ex:
             status = getattr(getattr(ex, "response", None), "status_code", None)

@@ -247,7 +247,20 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
                 logger.debug(f"Failed to refresh responses for {query}", exc_info=True)
                 harvest_errored = True
                 break
-            if len(refreshed) <= len(search_results):
+            # `refreshed and` is load-bearing. Without it, a payload that has not
+            # STARTED materialising (still 0 after the first one-second sleep)
+            # reads identically to one that has FINISHED growing, so the loop
+            # breaks and throws away nine of its ten seconds.
+            #
+            # MEASURED on the test stack 2026-09-02, query "Daft Punk Homework":
+            # slskd goes terminal at t=7.3s reporting responseCount=100 while
+            # search_responses() still returns 0, and serves 99 of them at t=8.5s.
+            # The poll lands at 1.0s and the payload arrives at ~1.2s, so it was a
+            # coin flip -- the deployed function reported a CONFIRMED MISS on 3 of
+            # 5 consecutive runs, for an album a hundred peers had just offered.
+            # With remove_wanted_on_failure (the shipped default) each of those
+            # permanently deleted the album from Seekr's wanted list.
+            if refreshed and len(refreshed) <= len(search_results):
                 break
             search_results = refreshed
             if len(search_results) >= expected:
@@ -263,6 +276,17 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
         except Exception:
             logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
     if not len(search_results) > 0:
+        if expected > 0:
+            # slskd counted responses it then would not serve, for the whole
+            # settle budget. Whatever that is, it is not the network saying
+            # nobody has the album -- it is slskd contradicting itself, and
+            # reporting it as a miss deletes the album from the wanted list on
+            # the strength of an answer we never actually got. Same reasoning as
+            # the terminal_seen guard below, for a failure one layer further in.
+            raise soularr.SearchDisrupted(
+                f"slskd reported {expected} response(s) but served none within "
+                f"the settle window, so its empty result is not a miss: {query}"
+            )
         if not terminal_seen or harvest_errored:
             # Empty, but slskd never confirmed the search finished (or the fetch
             # broke part-way). That is what an slskd restart mid-search looks
@@ -359,6 +383,24 @@ def search_for_album(album):
         # is just "no usable search this time".
         logger.warning(f"Search for {artist_name} - {album_title} was cut short by slskd: {ex}")
         soularr.note_search_disrupted(album_id)
+        # Give the lease back. Nothing was learned about this album, so holding it
+        # buys nothing -- and holding it is NOT neutral. claim_records only ever
+        # returns albums NEWLY claimed, so one this worker already holds can never
+        # re-enter its own backlog, while the heartbeat renews the lease every 60s
+        # for the life of the daemon. The album is then wanted, leased, unsearchable
+        # by its holder and unclaimable by every other stack, until the process
+        # restarts.
+        #
+        # MEASURED 2026-09-02 on the test stack: album 326768 went into exactly that
+        # state, and `POST /wanted/claim` for its own holder returned [] -- confirming
+        # Seekr will not hand an album back to the worker already holding it. Adding
+        # the "counted but never served" disruption made this reachable in the case
+        # that used to (wrongly) delete the album instead, so the release has to come
+        # with it.
+        #
+        # Same reasoning as the "abandoned" admit outcome: nothing was established,
+        # so the album belongs to whoever can pick it up next.
+        soularr.claims.release([album_id])
         return False
     # Any real answer — results, or a confirmed-empty result set — retires an
     # earlier marker, so one disrupted search can't make the album undroppable

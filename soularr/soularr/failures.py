@@ -93,21 +93,42 @@ def account_failed_album(album):
             f"short by slskd, so nothing was established about the album."
         )
         return
+    # The failure TALLY is kept unconditionally, and it is what gives
+    # remove_wanted_on_failure a retry budget. It used to be kept only when
+    # enable_search_denylist was on -- which ships OFF -- so on default settings
+    # max_search_failures was inert and ONE failed search deleted the album from
+    # Seekr for good. Neither setting's documentation said so, and the two read
+    # as if they compose.
+    #
+    # MEASURED on the test stack 2026-09-02: 18 of 23 searched albums were
+    # un-wanted inside four minutes, each on its first attempt, including
+    # Nirvana's Nevermind after a 6.0s search.
+    #
+    # enable_search_denylist still gates the only thing it ever named: whether a
+    # tallied album is SKIPPED on future runs (matching.filter_list, which reads
+    # the tally behind that flag and is unchanged). Off means "keep retrying it",
+    # which is exactly what a budget is for -- not "give up immediately".
     with soularr.search_failure_lock:
-        should_delete = soularr.remove_wanted_on_failure
-        if soularr.enable_search_denylist:
-            denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
-            soularr.update_search_denylist(denylist, album["id"], False)
-            soularr.save_search_denylist(soularr.denylist_file_path, denylist)
-            if should_delete:
-                should_delete = soularr.is_search_denylisted(denylist, album["id"], soularr.max_search_failures)
-            else:
-                logger.info(
-                    f"Search failed for album {album['id']}; left in Seekr wanted list "
-                    f"(remove_wanted_on_failure is off)"
-                )
-        if should_delete:
-            _delete_and_record([album])
+        denylist = soularr.load_search_denylist(
+            soularr.denylist_file_path, soularr.denylist_decay_hours)
+        soularr.update_search_denylist(denylist, album["id"], False)
+        soularr.save_search_denylist(soularr.denylist_file_path, denylist)
+        if not soularr.remove_wanted_on_failure:
+            logger.info(
+                f"Search failed for album {album['id']}; left in Seekr wanted list "
+                f"(remove_wanted_on_failure is off)"
+            )
+            return
+        failures = denylist.get(str(album["id"]), {}).get("failures", 0)
+        if not soularr.is_search_denylisted(
+                denylist, album["id"], soularr.max_search_failures):
+            logger.info(
+                f"Search failed for album {album['id']} "
+                f"({failures}/{soularr.max_search_failures}); left in Seekr's "
+                f"wanted list to be retried."
+            )
+            return
+        _delete_and_record([album])
 
 
 def clear_search_denylist_entry(album_id):
@@ -122,8 +143,12 @@ def clear_search_denylist_entry(album_id):
     from concurrent import threads); a no-op when the denylist is disabled or
     the album has no entry.
     """
-    if not soularr.enable_search_denylist:
-        return
+    # No longer gated on enable_search_denylist: since the tally is kept
+    # unconditionally (it is remove_wanted_on_failure's retry budget), a success
+    # must clear it unconditionally too. Leaving the old gate here would let an
+    # album that fails twice, succeeds, then fails once more be deleted on that
+    # third failure with a budget of three -- the tally would carry across a
+    # success it should have retired.
     with soularr.search_failure_lock:
         denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
         if str(album_id) in denylist:
@@ -173,7 +198,9 @@ def _delete_and_record(albums):
         albums = [a for a in albums if a["id"] not in kept_ids]
     deleted = []
     for album in albums:
-        if soularr.delete_from_wanted(album["id"]):
+        if soularr.delete_from_wanted(
+                album["id"],
+                f"gave up after {soularr.max_search_failures} failed search(es)"):
             deleted.append(album)
     # This worker is done with every album that reached here -- both the ones it
     # dropped and the `keep` ones it deliberately left wanted -- so release their
