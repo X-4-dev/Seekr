@@ -1,0 +1,204 @@
+import dataclasses
+
+from manager.config import load_config
+from manager.exitcheck import ProbeResult
+from manager.staticlanes import StaticLaneMonitor
+
+# verify_failure_confirmations=0 so one tick is exactly one checker call, which
+# is what makes the per-tick result queues below deterministic. The confirmation
+# behaviour has its own test with its own cfg -- leaving the default 1 here would
+# let a queue's second entry be consumed by a RETRY instead of the next tick, and
+# `[dead(), ok()]` would then report ok on the very first tick.
+CFG = dataclasses.replace(load_config(None, env={}), static_lanes=("la1", "la2"),
+                          verify_failure_confirmations=0)
+T0 = 1_756_000_000.0
+
+
+class FakeHaproxy:
+    def __init__(self, fail_on=()):
+        self.states = []
+        self.fail_on = set(fail_on)
+
+    def set_server_state(self, server, state):
+        if server in self.fail_on:
+            raise OSError("admin socket unavailable")
+        self.states.append((server, state))
+
+
+def checker_returning(*by_name):
+    """Build a checker that answers per lane name, advancing one result per
+    tick and holding on the last."""
+    queues = {name: list(results) for name, results in by_name}
+
+    def check(proxy_url, host, **kwargs):
+        queue = queues[host]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    return check
+
+
+def ok(ip="203.0.113.9"):
+    return ProbeResult("x", "ok", exit_ip=ip, latency_ms=50.0)
+
+
+def dead(detail="trace fetch failed"):
+    return ProbeResult("x", "dead", detail=detail)
+
+
+def build(haproxy, checker, cfg=CFG, host_egress_ip=None):
+    return StaticLaneMonitor(cfg, haproxy, host_egress_ip=host_egress_ip,
+                             checker=checker, session=object())
+
+
+def test_proxy_url_is_the_server_name():
+    monitor = build(FakeHaproxy(), checker_returning(("la1", [ok()]), ("la2", [ok()])))
+    assert monitor.proxy_url("la1") == "http://la1:8888"
+
+
+def test_a_passing_check_records_the_exit_and_touches_nothing():
+    haproxy = FakeHaproxy()
+    monitor = build(haproxy, checker_returning(("la1", [ok("198.51.100.1")]),
+                                               ("la2", [ok("198.51.100.2")])))
+    monitor.tick(T0)
+
+    assert monitor.lanes["la1"].status == "ok"
+    assert monitor.lanes["la1"].exit_ip == "198.51.100.1"
+    assert monitor.lanes["la1"].drained is False
+    assert haproxy.states == [], "a healthy lane needs no admin command"
+
+
+def test_a_failed_check_drains_the_lane():
+    haproxy = FakeHaproxy()
+    monitor = build(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor.tick(T0)
+
+    assert ("la1", "drain") in haproxy.states
+    assert monitor.lanes["la1"].drained is True
+    assert monitor.lanes["la1"].consecutive_failures == 1
+
+
+def test_a_leak_drains_the_lane():
+    """The specific failure HAProxy cannot see: the tunnel fell out and the
+    container egresses as the host, which answers generate_204 perfectly."""
+    haproxy = FakeHaproxy()
+    leak = ProbeResult("x", "leak", exit_ip="203.0.113.7",
+                       detail="exit IP equals the host's own egress")
+    monitor = build(haproxy, checker_returning(("la1", [leak]), ("la2", [ok()])),
+                    host_egress_ip="203.0.113.7")
+    monitor.tick(T0)
+
+    assert ("la1", "drain") in haproxy.states
+
+
+def test_a_recovered_lane_is_returned_to_rotation():
+    haproxy = FakeHaproxy()
+    monitor = build(haproxy, checker_returning(("la1", [dead(), ok()]), ("la2", [ok()])))
+    monitor.tick(T0)
+    monitor.tick(T0 + 300)
+
+    assert haproxy.states == [("la1", "drain"), ("la1", "ready")]
+    assert monitor.lanes["la1"].drained is False
+    assert monitor.lanes["la1"].consecutive_failures == 0
+
+
+def test_an_already_drained_lane_is_not_drained_again():
+    haproxy = FakeHaproxy()
+    monitor = build(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor.tick(T0)
+    monitor.tick(T0 + 300)
+
+    assert haproxy.states == [("la1", "drain")]
+    assert monitor.lanes["la1"].consecutive_failures == 2
+
+
+def test_a_failure_is_confirmed_before_it_is_believed():
+    """check_exit is a single shot and fetches MusicBrainz AND Discogs, so one
+    upstream hiccup would otherwise drain both VPS lanes in the same pass."""
+    calls = []
+
+    def check(proxy_url, host, **kwargs):
+        calls.append(host)
+        return ok() if len(calls) > 1 else dead()
+
+    cfg = dataclasses.replace(CFG, static_lanes=("la1",), verify_failure_confirmations=1)
+    haproxy = FakeHaproxy()
+    StaticLaneMonitor(cfg, haproxy, checker=check).tick(T0)
+
+    assert calls == ["la1", "la1"], "a failure must be re-checked once"
+    assert haproxy.states == [], "the retry passed, so nothing was drained"
+
+
+def test_the_check_never_spends_the_admission_burst():
+    """samples_for() would return exit_sample_budget forever for a host that
+    never records samples. That burst identifies a rotating residential pool
+    before it can win a lane; a static lane is never assigned and never benched,
+    so here it buys nothing and costs 8 trace fetches per lane per interval."""
+    seen = {}
+
+    def check(proxy_url, host, **kwargs):
+        seen[host] = kwargs.get("samples")
+        return ok()
+
+    StaticLaneMonitor(CFG, FakeHaproxy(), checker=check).tick(T0)
+
+    assert seen["la1"] == CFG.exit_samples == 3
+
+
+def test_reset_forces_every_lane_ready():
+    """`drain` is an ADMIN state and outranks HAProxy's health check, so a
+    manager that died holding one drained would strand it out of rotation."""
+    haproxy = FakeHaproxy()
+    monitor = build(haproxy, checker_returning(("la1", [ok()]), ("la2", [ok()])))
+    monitor.reset()
+
+    assert haproxy.states == [("la1", "ready"), ("la2", "ready")]
+    assert all(not h.drained for h in monitor.lanes.values())
+
+
+def test_reset_that_cannot_reach_haproxy_leaves_the_lane_marked_drained():
+    """The subtle one. If reset clears the flag after a FAILED command, tick()
+    believes HAProxy already has the lane in rotation and never issues `ready`
+    again -- so a lane HAProxy still has drained stays drained forever. Leaving
+    it marked drained makes the next passing check retry the command."""
+    haproxy = FakeHaproxy(fail_on={"la1"})
+    monitor = build(haproxy, checker_returning(("la1", [ok()]), ("la2", [ok()])))
+    monitor.reset()
+
+    assert monitor.lanes["la1"].drained is True
+    assert monitor.lanes["la2"].drained is False
+
+    monitor.haproxy = FakeHaproxy()
+    monitor.tick(T0)
+    assert ("la1", "ready") in monitor.haproxy.states
+
+
+def test_no_static_lanes_means_no_work():
+    cfg = dataclasses.replace(CFG, static_lanes=())
+    haproxy = FakeHaproxy()
+
+    def check(*a, **k):
+        raise AssertionError("nothing should be checked")
+
+    monitor = StaticLaneMonitor(cfg, haproxy, checker=check)
+    monitor.reset()
+    monitor.tick(T0)
+
+    assert monitor.lanes == {}
+    assert haproxy.states == []
+
+
+def test_a_real_monitor_pass_writes_nothing_to_state():
+    from manager.scoring import pick_candidate
+    from manager.state import State
+
+    state = State()
+    monitor = StaticLaneMonitor(
+        CFG, FakeHaproxy(),
+        checker=checker_returning(("la1", [dead(), ok()]), ("la2", [ok()])),
+    )
+    monitor.tick(T0)
+    monitor.tick(T0 + 300)
+
+    assert state.endpoints == {}
+    assert state.lanes == {}
+    assert pick_candidate(state, T0, CFG, exclude_exit_ips=set()) is None
