@@ -227,8 +227,38 @@ def _truncate_to_bytes(text, limit):
     return encoded[:limit].decode("utf-8", "ignore")
 
 
+# Characters no filesystem in play will accept in a component. `.` is NOT among
+# them: it is legal everywhere mid-name, and stripping it everywhere turned
+# "Vol. 2" into "Vol 2" and "Mr. Blue" into "Mr Blue", weakening the folder-name
+# hint beets matches on for no gain. Only the ENDS of a name are special -- a
+# leading dot hides the directory on Unix, a trailing one is rejected by Windows
+# and silently dropped by SMB -- and _tidy handles exactly those.
+_ILLEGAL_CHARACTERS = re.compile(r'[<>:"/\\|?*]')
+
+# Reserved by Windows as whole components, with or without an extension, and
+# unusable even on a share mounted from elsewhere. Irrelevant on ext4, which is
+# why the collection has never hit one; it costs nothing to not lose an album
+# named "Con" or "Aux" the day processed_dir moves onto SMB.
+_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+# Last resort when a name sanitizes away to nothing (a title of only illegal
+# characters, or only dots). The empty string would make os.path.join collapse to
+# the album's scope directory, so the album's files would be staged directly into
+# it -- and the next album to do the same would mix its tracks into them.
+_FALLBACK_FOLDER_NAME = "_"
+
+
+def _tidy(name):
+    """Trim whitespace, and the dots that are illegal at either end."""
+    return name.strip().strip(".").strip()
+
+
 def sanitize_folder_name(folder_name):
-    valid_characters = re.sub(r'[<>:."/\\|?*]', "", folder_name)
+    valid_characters = _ILLEGAL_CHARACTERS.sub("", folder_name)
     # Capped HERE rather than at the call site because this is already the
     # "make this string usable as a directory name" seam, and it is the only
     # one: importer.py builds every staging folder through it, so one guarantee
@@ -257,10 +287,19 @@ def sanitize_folder_name(folder_name):
     # existing hole rather than opening one; if it ever bites, the fix is to give
     # the "_" scope a real discriminator, not to lengthen this name.
     #
-    # Stripped again after the cut, because the cut can land on a space and a
-    # trailing blank in a directory name breaks SMB shares and Windows clients.
-    return _truncate_to_bytes(
-        valid_characters.strip(), MAX_FOLDER_NAME_BYTES).strip()
+    # Tidied again after the cut, because the cut can land on a space or a dot and
+    # a trailing blank or dot in a directory name breaks SMB and Windows.
+    name = _tidy(_truncate_to_bytes(_tidy(valid_characters), MAX_FOLDER_NAME_BYTES))
+    # Windows reserves these by STEM, so the escape has to land on the stem too:
+    # appending to the whole name turns "aux.txt" into "aux.txt_", whose stem is
+    # still AUX and which Windows still refuses. Suffix rather than replace, so
+    # the name stays recognisable to an operator reading a needs-review folder.
+    # The extra byte cannot re-breach the cap: a reserved stem is at most 4 chars,
+    # so a name containing one is nowhere near 255 bytes.
+    stem, dot, rest = name.partition(".")
+    if stem.upper() in _RESERVED_NAMES:
+        name = stem + "_" + dot + rest
+    return name or _FALLBACK_FOLDER_NAME
 
 
 RESOURCE_FORK_PATTERNS = ("@SynoResource", "@eaDir", "._")

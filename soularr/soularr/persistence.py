@@ -249,6 +249,68 @@ def _load_guarded_json(file_path, what):
     return None if state == ABSENT else value
 
 
+def load_parked_imports(file_path):
+    """Albums parked after repeatedly failing to import.
+
+    A SEPARATE store from grab_list.json, not a state within it, and the
+    separation is load-bearing. grab_list is the live in-flight working set: the
+    monitor polls every entry it does not recognise as "importing"
+    (monitor._poll_cycle), so a parked album left in there would be re-polled,
+    re-classified as complete and re-imported on EVERY poll -- the same unbounded
+    retry the ceiling exists to stop, only faster.
+
+    Unlike grab_list, an unreadable file here is NOT fatal. Nothing in flight
+    depends on it: losing it returns the albums to ordinary retrying, which is
+    exactly the behaviour that predates parking. It goes through the same
+    don't-overwrite-what-you-could-not-read guard as the other accumulated-state
+    files.
+    """
+    # Unconfigured is a legitimate caller state, not an error: report_parked_imports
+    # runs on every recovery pass, including run-once invocations and embedded uses
+    # that never resolved a var_dir. Nothing can be parked without a path to park
+    # into, so the honest answer is "none".
+    if not file_path:
+        return {}
+    parked = _load_guarded_json(file_path, "parked imports")
+    if not isinstance(parked, dict):
+        return {}
+    try:
+        # JSON keys are strings; album ids are ints everywhere else, exactly as
+        # load_grab_list coerces them.
+        return {int(k): v for k, v in parked.items() if isinstance(v, dict)}
+    except (TypeError, ValueError) as ex:
+        logger.warning(
+            f"The parked-import store at {file_path} has a non-numeric album id "
+            f"({ex}). Starting empty; those albums return to ordinary retrying."
+        )
+        return {}
+
+
+def save_parked_imports(file_path, parked):
+    """Returns True only if the store now holds `parked`.
+
+    The caller REMOVES a parked album from the live journal, so a silent failure
+    here would drop the album out of both stores — losing the very thing parking
+    exists to preserve. Every failure path therefore returns False, and the
+    album stays journaled and retrying instead.
+    """
+    if not file_path:
+        logger.error(
+            "No parked-import store is configured, so %d album(s) cannot be "
+            "parked. They stay in the journal and keep retrying.",
+            len(parked or {}),
+        )
+        return False
+    if _save_refused(file_path, "parked imports"):
+        return False
+    try:
+        _atomic_write(file_path, lambda file: json.dump(parked, file, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving parked imports: {ex}")
+        return False
+    return True
+
+
 def load_search_denylist(file_path, decay_hours=0):
     denylist = _load_guarded_json(file_path, "search denylist")
     if denylist is None:

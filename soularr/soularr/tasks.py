@@ -269,6 +269,24 @@ def run_journal_half(grab_list):
     the entry is dropped from grab_list. Only an unexpected raise leaves it
     marked "importing", which is exactly what makes it retryable.
     """
+    # A force import is the operator saying "I fixed the cause, try again", so it
+    # is also the UN-PARK button: albums the failure ceiling parked come back into
+    # the journal with a clean attempt count. Without this the only way back from a
+    # park is hand-editing JSON, which is the situation the ceiling was added to
+    # end, not to relocate.
+    unparked = soularr.load_parked_imports(soularr.parked_imports_file_path)
+    if unparked:
+        with soularr.grab_list_lock:
+            for aid, entry in unparked.items():
+                entry["import_state"] = "importing"
+                entry.pop("import_attempts", None)
+                entry.pop("import_error", None)
+                entry.pop("parked_at", None)
+                grab_list[aid] = entry
+                logger.info("Force import: un-parking album %s for another try.", aid)
+        # Cleared only after they are back in the journal, so a crash in between
+        # leaves them parked (recoverable) rather than in neither store (lost).
+        soularr.save_parked_imports(soularr.parked_imports_file_path, {})
     with soularr.grab_list_lock:
         pending = [
             aid for aid, entry in (grab_list or {}).items()
@@ -289,11 +307,21 @@ def run_journal_half(grab_list):
         entry["album_id"] = album_id
         try:
             soularr.process_completed_album(entry, [], recovering=True)
-        except Exception:
-            logger.exception(
-                "Force import: could not complete album %s; leaving it marked "
-                "importing to retry.", album_id,
+        except soularr.claims.ClaimUnavailable as ex:
+            # Seekr unreachable: nothing learned, so no attempt is counted and no
+            # album is parked. Every remaining one would pay the same connect
+            # timeout for the same non-answer, so stop the pass.
+            logger.warning(
+                "Force import: Seekr is unreachable (%s); stopping after album "
+                "%s with the rest left journaled.", ex, album_id,
             )
+            _bump("failed")
+            return
+        except Exception as ex:                      # noqa: BLE001
+            if soularr.count_failed_import_attempt(
+                    entry, album_id, "force import", ex):
+                with soularr.grab_list_lock:
+                    grab_list.pop(album_id, None)
             _bump("failed")
             continue
         with soularr.grab_list_lock:

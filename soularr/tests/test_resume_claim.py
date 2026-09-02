@@ -14,6 +14,7 @@ comes back saying the album was lost. A restart is not that case: claims.reset()
 clears _held AND _abandoned, so the album is not abandoned, it is simply not
 held. The fence was asking the wrong question.
 """
+import pytest
 
 
 class TestReclaimForImport:
@@ -48,12 +49,52 @@ class TestReclaimForImport:
         """Fail CLOSED. The whole design is that a worker which cannot reach
         Seekr goes idle rather than rogue; importing on the strength of an
         unanswered question is exactly the failure-converted-into-a-plausible-
-        value shape. The bytes stay on disk and the next run retries."""
+        value shape. The bytes stay on disk and the next run retries.
+
+        RAISES rather than returning False since 2026-09-02. Returning False said
+        "Seekr answered no", which let recover_pending_imports treat the album as
+        cleanly finished and reach `del loaded[album_id]` -- so an outage silently
+        dropped every interrupted import from the journal and orphaned its staged
+        bytes, making the "next run retries" sentence above untrue.
+        """
         def _boom(ids):
             raise RuntimeError("seekr down")
         monkeypatch.setattr(s, "resume_claims_remote", _boom)
         s.claims.reset()
-        assert s.claims.may_import(7) is False
+        with pytest.raises(s.claims.ClaimUnavailable):
+            s.claims.may_import(7)
+
+    def test_a_second_album_does_not_pay_another_connect_timeout(self, s, monkeypatch):
+        """One outage answers for the whole pass.
+
+        resume_claims_remote carries a 30s connect timeout and may_import asks per
+        album, so N journaled imports against a dead Seekr cost N x 30s of serial
+        dead time before the daemon does any work (MEASURED 2026-09-02: two
+        albums, sixty seconds). The breaker makes that one timeout, not N.
+        """
+        asked = []
+
+        def _boom(ids):
+            asked.append(list(ids))
+            raise RuntimeError("seekr down")
+        monkeypatch.setattr(s, "resume_claims_remote", _boom)
+        s.claims.reset()
+        for album_id in (7, 8, 9):
+            with pytest.raises(s.claims.ClaimUnavailable):
+                s.claims.may_import(album_id)
+        assert asked == [[7]], "only the first album may touch the network"
+
+    def test_an_answer_closes_the_breaker_immediately(self, s, monkeypatch):
+        """A blip must not idle the stack for the whole breaker window."""
+        s.claims.reset()
+        s.claims._block_resume()
+        monkeypatch.setattr(s, "resume_claims_remote", lambda ids: [{"id": 7}])
+        # Still blocked, so this album is refused without a call...
+        with pytest.raises(s.claims.ClaimUnavailable):
+            s.claims.may_import(7)
+        # ...but an operator/heartbeat success reopens the road.
+        s.claims._unblock_resume()
+        assert s.claims.may_import(7) is True
 
     def test_an_abandoned_album_is_refused_without_asking(self, s, monkeypatch):
         """A renew already told us we lost it. Re-claiming would take it back

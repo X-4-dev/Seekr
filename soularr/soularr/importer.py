@@ -37,6 +37,19 @@ logger = logging.getLogger("soularr")
 # Staying under download_dir keeps every move an intra-filesystem rename.
 STAGING_SUBDIR = ".staging"
 
+# A journaled import that raises is re-driven on every start, and nothing counted
+# how often. That is an unbounded loop over a deterministic failure: album 9961234
+# raised ENAMETOOLONG on a 270-byte folder name and retried identically from
+# 2026-08-31 to 2026-09-02, surfacing only because an operator read the log.
+#
+# After this many failed attempts the album is PARKED: kept, with its downloaded
+# files, in the journal under IMPORT_STATE_FAILED, out of the retry rotation and
+# named loudly. Parking is NOT un-wanting -- nothing was learned about whether the
+# album is obtainable, so it stays wanted and its bytes stay on disk. A force
+# import un-parks it, which is the operator's "I fixed the cause, try again".
+MAX_IMPORT_RECOVERY_ATTEMPTS = 5
+IMPORT_STATE_FAILED = "import_failed"
+
 TICKS_PATTERN = r"\d{17,19}"
 _TICKS_RE = re.compile(r"^(?P<stem>.+)_(?P<ticks>" + TICKS_PATTERN + r")(?P<ext>\.[^.]+)$")
 
@@ -218,7 +231,26 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
             # files consumed => beets_import_album's idempotent already-imported path;
             # some staged => beets retries just the remainder). Requires dst to be
             # truly absent — a partial file at dst still fails below.
-            if recovering and soularr.use_beets and not os.path.exists(dst_file):
+            #
+            # AND requires evidence that a beets import actually ran for this album
+            # (journaled by _import_with_beets). "Missing from source and staging"
+            # on its own is not that evidence: it is equally the signature of files
+            # deleted by hand, or of an album whose staging folder was NEVER created
+            # because an earlier step raised. Album 9961234 was exactly the latter --
+            # os.makedirs had failed on every attempt, so no beets run could
+            # possibly have consumed anything, yet this branch would have marked all
+            # of its files consumed, passed the completeness check on an EMPTY
+            # folder, and let _import_with_beets drop it from the wanted list ("in
+            # BOTH outcomes the album is dropped"). That silently un-wants an album
+            # that was never imported and whose bytes are gone.
+            #
+            # Unflagged albums fall through to the rollback below: re-searched and
+            # re-downloaded. Wasteful when a beets import really did consume them
+            # and the flag was lost to an unlucky crash, but wasteful in the safe
+            # direction -- the album survives.
+            if (recovering and soularr.use_beets
+                    and album_data.get("beets_import_started")
+                    and not os.path.exists(dst_file)):
                 logger.info(
                     f"File absent from source and staging during import recovery "
                     f"(consumed by a prior beets import): {os.path.basename(dst_file)}"
@@ -757,6 +789,18 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # SHORT. beets weights missing_tracks at 99.0, which alone is enough to park it --
     # and a manual `beet import` on the remainder will hit the same wall. Say so
     # explicitly rather than leaving the operator hunting for absent tracks.
+    # Journal that a beets import was ATTEMPTED for this album, before it runs.
+    # This is the evidence move_files_to_import_folder requires before reading
+    # "file missing from source and staging" as "a prior beets run consumed it";
+    # without it that inference is unfalsifiable. album_data IS the grab_list
+    # entry, so this rides out on the monitor's next journal save.
+    #
+    # Set BEFORE the import rather than after: the case being recorded is a crash
+    # DURING beets, so a flag written afterwards would never exist when it is
+    # needed. The cost of being early is that a crash between here and beets
+    # actually moving anything leaves the flag set with nothing consumed -- which
+    # only returns the album to the behaviour it had before this guard.
+    album_data["beets_import_started"] = True
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
     # Tier A: when Seekr knows this album's release GROUP, resolve it against the
     # local mirror and hand beets the member RELEASE ids. beets then takes the
@@ -896,6 +940,83 @@ def has_pending_imports(loaded):
                for entry in (loaded or {}).values())
 
 
+def count_failed_import_attempt(entry, album_id, where, exc):
+    """Count one failed re-drive; park the album once retrying is pointless.
+
+    Returns True if the album was parked, in which case the caller must leave the
+    entry in the journal (parked, not pending) rather than dropping it.
+
+    Deliberately does NOT touch the wanted list, the failure list, the denylist or
+    the download blocklist, and does not delete a single byte. An import that
+    keeps raising says nothing about whether the album is obtainable -- the same
+    reasoning that makes claim abandonment not a failure. The bytes stay for the
+    operator (or the orphan sweep), and the album stays wanted.
+
+    The local claim is dropped WITHOUT a network call: a parked album is not being
+    imported, so renewing its lease for the rest of the daemon's life would hold
+    work away from the rest of the fleet. Seekr's reaper expires it, leaving the
+    album wanted, which is exactly the intended end state.
+    """
+    attempts = entry.get("import_attempts", 0) + 1
+    entry["import_attempts"] = attempts
+    if attempts < MAX_IMPORT_RECOVERY_ATTEMPTS:
+        logger.exception(
+            f"Failed to recover interrupted import for album {album_id} "
+            f"(attempt {attempts}/{MAX_IMPORT_RECOVERY_ATTEMPTS}); leaving it "
+            f"marked importing to retry next {where}."
+        )
+        return False
+    # Built as a copy and committed to the store BEFORE the journal entry is
+    # disowned. The caller removes a parked album from the live journal, so if the
+    # store could not be written and this still reported success, the album would
+    # be in neither place -- losing exactly what parking exists to preserve.
+    parked_entry = dict(entry)
+    parked_entry["import_state"] = IMPORT_STATE_FAILED
+    parked_entry["import_error"] = repr(exc)
+    parked_entry["parked_at"] = soularr.time.time()
+    parked = soularr.load_parked_imports(soularr.parked_imports_file_path)
+    parked[album_id] = parked_entry
+    if not soularr.save_parked_imports(soularr.parked_imports_file_path, parked):
+        logger.exception(
+            f"Album {album_id} has now failed {attempts} import attempts and "
+            f"should be parked, but the parked-import store could not be "
+            f"written. Leaving it journaled and retrying: a noisy retry loop is "
+            f"recoverable, an album in neither store is not."
+        )
+        return False
+    logger.exception(
+        f"PARKING album {album_id} after {attempts} failed import attempts: the "
+        f"failure is deterministic, not transient, and retrying it every start "
+        f"has been costing a full import attempt for nothing. Its downloaded "
+        f"files are LEFT IN PLACE and the album is STILL WANTED -- nothing here "
+        f"says it is unobtainable. Fix the cause and run a force import to "
+        f"un-park it."
+    )
+    soularr.claims.untrack([album_id])
+    return True
+
+
+def report_parked_imports():
+    """Name the parked albums on every start. Returns how many there are.
+
+    A park nobody is told about is the same silence the ceiling exists to break;
+    it would just fail quietly instead of loudly.
+    """
+    parked = soularr.load_parked_imports(soularr.parked_imports_file_path)
+    if not parked:
+        return 0
+    logger.error(
+        f"{len(parked)} album(s) are PARKED after repeated import failures and "
+        f"will NOT be retried: "
+        f"{', '.join(str(a) for a in sorted(parked))}. They are still wanted and "
+        f"their files are still on disk. Each entry in "
+        f"{soularr.parked_imports_file_path} records the import_error that "
+        f"stopped it; fix the cause and run a force import to un-park them."
+    )
+    soularr.update_status(parked_imports=len(parked))
+    return len(parked)
+
+
 def recover_pending_imports(loaded):
     """
     Re-drive imports interrupted before they finished (Phase 4.8).
@@ -922,6 +1043,7 @@ def recover_pending_imports(loaded):
     """
     if not loaded:
         return loaded
+    soularr.report_parked_imports()
     pending = [aid for aid, entry in loaded.items()
                if isinstance(entry, dict) and entry.get("import_state") == "importing"]
     if not pending:
@@ -934,11 +1056,26 @@ def recover_pending_imports(loaded):
         thread_failed = []
         try:
             soularr.process_completed_album(entry, thread_failed, recovering=True)
-        except Exception:
-            logger.exception(
-                f"Failed to recover interrupted import for album {album_id}; "
-                f"leaving it marked importing to retry next start."
+        except claims.ClaimUnavailable as ex:
+            # NOT an import failure: Seekr could not be reached, so nothing was
+            # learned about this album and no attempt is counted against it.
+            # Every remaining album would pay the same connect timeout to be told
+            # the same nothing (claims rate-limits that), so stop the pass here
+            # and leave the rest journaled exactly as they are.
+            logger.warning(
+                f"Stopping import recovery after album {album_id}: {ex} "
+                f"{len(pending) - pending.index(album_id) - 1} further "
+                f"interrupted import(s) stay journaled for the next start."
             )
+            return loaded
+        except Exception as ex:                      # noqa: BLE001
+            if soularr.count_failed_import_attempt(entry, album_id, "start", ex):
+                # Parked: it now lives in the parked store, and must leave the
+                # journal. Left here it would be re-polled and re-imported by the
+                # monitor on EVERY poll (monitor._poll_cycle only skips entries
+                # marked "importing"), which is the retry loop the ceiling exists
+                # to stop -- at poll speed instead of restart speed.
+                del loaded[album_id]
             continue
         # Terminal (staged or cleanly failed): drop it so the resume path doesn't
         # also treat it as an in-flight download.

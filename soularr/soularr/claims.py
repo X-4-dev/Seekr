@@ -27,21 +27,52 @@ logger = logging.getLogger("soularr")
 RENEW_INTERVAL_SECONDS = 60
 MAX_RENEW_FAILURES = 3
 
+# How long may_import refuses to re-ask after Seekr proved unreachable.
+#
+# resume_claims_remote carries a 30s connect timeout and may_import asks per
+# album, so a recovery pass over N journaled imports against a dead Seekr costs
+# N x 30s of serial dead time before the daemon does any work at all. MEASURED
+# 2026-09-02: two albums, sixty seconds, on a stack that had nothing to show for
+# it. The answer is the same for every album in that window, so pay for it once.
+#
+# Time-bounded rather than latched: a latched breaker would refuse every import
+# for the life of a daemon that saw one blip. Any answer from Seekr closes it
+# immediately.
+RESUME_BREAKER_SECONDS = 60
+
 _lock = threading.Lock()
 _held: set = set()
 _abandoned: set = set()
 _consecutive_failures = 0
+_resume_blocked_until = 0.0
 _stop = threading.Event()
 _thread = None
 
 
+class ClaimUnavailable(Exception):
+    """Seekr could not be reached, so the question went UNANSWERED.
+
+    Distinct from may_import returning False, which is Seekr ANSWERING that this
+    worker may not import. Both stop the import; only this one means the album
+    must stay journaled, because nothing was learned about who holds it.
+
+    may_import used to return False for this case too, and its own docstring
+    promised "the downloaded files are left in place and the next run will ask
+    again". That promise was FALSE: a clean return let recover_pending_imports
+    reach its `del loaded[album_id]`, so an outage silently dropped every
+    interrupted import from the journal, orphaning the staged bytes on disk. An
+    exception is what routes it to the keep-and-retry path.
+    """
+
+
 def reset():
     """Drop all state. For tests, and for a daemon restarting cleanly."""
-    global _consecutive_failures, _thread
+    global _consecutive_failures, _thread, _resume_blocked_until
     with _lock:
         _held.clear()
         _abandoned.clear()
         _consecutive_failures = 0
+        _resume_blocked_until = 0.0
     _stop.clear()
     _thread = None
 
@@ -74,6 +105,20 @@ def held():
 def is_abandoned(album_id):
     with _lock:
         return album_id in _abandoned
+
+
+def _block_resume():
+    """Stop re-asking for the breaker window; Seekr just proved unreachable."""
+    global _resume_blocked_until
+    with _lock:
+        _resume_blocked_until = soularr.time.monotonic() + RESUME_BREAKER_SECONDS
+
+
+def _unblock_resume():
+    """Seekr answered, so the next album asks for real however recent the blip."""
+    global _resume_blocked_until
+    with _lock:
+        _resume_blocked_until = 0.0
 
 
 def _abandon(album_ids):
@@ -147,6 +192,16 @@ def may_import(album_id):
     failure-converted-into-a-plausible-value shape. The downloaded files stay
     where they are and the next run asks again.
 
+    An outage RAISES ClaimUnavailable rather than returning False, because those
+    two are different answers and the caller acts on the difference: False is
+    Seekr saying no (terminal -- unjournal the album), while unreachable means
+    nothing was learned (keep it journaled and retry). Returning False for both
+    is what made the "next run asks again" sentence above untrue from the day
+    this function was written; see the ClaimUnavailable docstring.
+
+    Repeated outages are also rate-limited here rather than at each call site, so
+    a recovery pass pays ONE connect timeout instead of one per album.
+
     A missing album_id is allowed through: not every import path carries one
     (older records, manual force-imports), and refusing those would break
     importing outright for a case that is not the fleet's.
@@ -163,14 +218,24 @@ def may_import(album_id):
     if abandoned:
         return False
 
+    with _lock:
+        blocked_for = _resume_blocked_until - soularr.time.monotonic()
+    if blocked_for > 0:
+        raise ClaimUnavailable(
+            f"Seekr was unreachable moments ago, so album {album_id} is not "
+            f"being asked about for another {blocked_for:.0f}s: the answer "
+            f"would be the same and each ask costs a full connect timeout.")
+
     try:
         granted = soularr.resume_claims_remote([album_id])
     except Exception as ex:                          # noqa: BLE001
-        logger.warning(
+        _block_resume()
+        raise ClaimUnavailable(
             f"Could not ask Seekr to re-claim album {album_id} before importing "
             f"it ({ex}). NOT importing: another stack may hold it now. The "
-            f"downloaded files are left in place and the next run will ask again.")
-        return False
+            f"downloaded files are left in place and the next run will ask "
+            f"again.") from ex
+    _unblock_resume()
 
     ids = {a.get("id") for a in granted if isinstance(a, dict)}
     if album_id not in ids:

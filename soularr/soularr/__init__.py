@@ -251,6 +251,7 @@ config_file_path = None
 log_file_path = None
 failure_file_path = None
 denylist_file_path = None
+parked_imports_file_path = None
 download_blocklist_path = None
 search_blacklist = []
 title_blacklist = []

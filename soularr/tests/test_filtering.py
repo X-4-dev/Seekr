@@ -17,6 +17,49 @@ class TestSanitizeFolderName:
         assert s.sanitize_folder_name(raw) == expected
 
     # ----------------------------------------------------------------- #
+    # Dots. `.` is legal mid-name on every filesystem in play; only the
+    # ENDS are special (leading hides the directory on Unix, trailing is
+    # rejected by Windows and dropped by SMB). Stripping it everywhere
+    # cost the folder-name hint beets matches on for no gain.
+    # ----------------------------------------------------------------- #
+    @pytest.mark.parametrize("raw,expected", [
+        ("Vol. 2", "Vol. 2"),
+        ("Mr. Blue Sky", "Mr. Blue Sky"),
+        ("Artist - Album (feat. Someone)", "Artist - Album (feat. Someone)"),
+        (".hidden", "hidden"),        # would be an invisible directory
+        ("trailing.", "trailing"),    # rejected by Windows, dropped by SMB
+        ("...Album...", "Album"),
+        (". spaced .", "spaced"),
+    ])
+    def test_dots_are_kept_except_at_the_ends(self, s, raw, expected):
+        assert s.sanitize_folder_name(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["CON", "nul", "Com1", "LPT9", "aux.txt"])
+    def test_windows_reserved_names_are_escaped(self, s, raw):
+        """Unusable as a whole component on Windows and on a mounted share,
+        with or without an extension. Irrelevant on ext4 — which is why the
+        collection has never hit one — and free to not lose an album over."""
+        out = s.sanitize_folder_name(raw)
+        # Reserved by STEM, so the stem is what must come out clean — appending
+        # to the whole name leaves "aux.txt_", still refused by Windows.
+        assert out.split(".")[0].upper() not in s.matching._RESERVED_NAMES
+        assert out.startswith(raw.split(".")[0]), "must stay recognisable"
+
+    def test_a_name_that_sanitizes_away_gets_a_fallback(self, s):
+        """The empty string would make os.path.join collapse to the album's
+        scope directory, staging the album's files directly into it — and the
+        next album doing the same would mix its tracks into them."""
+        assert s.sanitize_folder_name('<>:"/\\|?*') == "_"
+        assert s.sanitize_folder_name("...") == "_"
+        assert s.sanitize_folder_name("   ") == "_"
+
+    def test_truncation_cannot_leave_a_trailing_dot(self, s):
+        """The cap can cut anywhere, including immediately after a dot."""
+        raw = "é" * 127 + "." + "x" * 50
+        out = s.sanitize_folder_name(raw)
+        assert not out.endswith(".")
+
+    # ----------------------------------------------------------------- #
     # Byte-length cap.
     #
     # ext4/XFS/APFS cap one path COMPONENT at 255 *bytes*, not characters, so

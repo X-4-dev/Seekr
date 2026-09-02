@@ -393,8 +393,14 @@ class TestCoverageCheck:
         # stay TRACKED (just absent from disk), so the release is still covered and
         # the album must reach beets to be reconciled — not be re-searched, which
         # would re-download what is already imported.
+        # beets_import_started is the evidence that a beets run actually happened.
+        # Without it "missing from source and staging" is equally the signature of
+        # files deleted by hand, or of an album whose staging folder was never
+        # created — see TestBeetsConsumedPrecondition in
+        # test_import_recovery_guard.py.
         s.use_beets = True
-        album_data, import_folder = self._staged(s, tmp_path, 5, track_count=5)
+        album_data, import_folder = self._staged(
+            s, tmp_path, 5, track_count=5, beets_import_started=True)
         os.remove(tmp_path / "SrcFolder" / "t0.flac")
         _rm_dirs, ok = s.move_files_to_import_folder(
             album_data, str(import_folder), [], recovering=True)
@@ -1267,6 +1273,17 @@ class TestProcessCompletedAlbumBeets:
 # process_completed_album — beets recovery (recovering=True)
 # --------------------------------------------------------------------------- #
 class TestBeetsRecovery:
+    # Every scenario in this class is "a prior beets run consumed these files",
+    # which in production can only happen if _import_with_beets ran — and that
+    # journals beets_import_started. The fixtures said so only in their comments;
+    # since 2026-09-02 move_files_to_import_folder requires the evidence, because
+    # "missing from source and staging" is equally the signature of files deleted
+    # by hand or of staging that was never created (album 9961234). The no-flag
+    # direction is pinned by TestBeetsConsumedPrecondition.
+    @staticmethod
+    def _interrupted(files, **extra):
+        return _album_data(files, beets_import_started=True, **extra)
+
     def _setup(self, s, tmp_path, monkeypatch):
         """Enable beets with processed/review dirs under tmp_path; stub the
         wanted-delete and stats recorder. Returns (deleted, recorded)."""
@@ -1288,7 +1305,7 @@ class TestBeetsRecovery:
         deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         failed = []
-        s.process_completed_album(_album_data(files), failed, recovering=True)
+        s.process_completed_album(self._interrupted(files), failed, recovering=True)
         assert recorded == ["imported"]
         assert deleted == [1]
         assert failed == []
@@ -1308,7 +1325,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
-        s.process_completed_album(_album_data(files), [], recovering=True)
+        s.process_completed_album(self._interrupted(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
         assert recorded == ["needs_review"]
         assert deleted == [1]
@@ -1331,7 +1348,7 @@ class TestBeetsRecovery:
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("WARNING", logger="soularr"):
-            s.process_completed_album(_album_data(files), [], recovering=True)
+            s.process_completed_album(self._interrupted(files), [], recovering=True)
         assert files[0].get("beets_consumed") is True
         assert any("PARTIAL" in r.getMessage() and "1 of 2" in r.getMessage()
                    for r in caplog.records), \
@@ -1352,7 +1369,7 @@ class TestBeetsRecovery:
             files.append({"file_dir": "r\\Src", "filename": "r\\Src\\" + name})
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
         with caplog.at_level("INFO", logger="soularr"):
-            s.process_completed_album(_album_data(files), [])
+            s.process_completed_album(self._interrupted(files), [])
         complete = [r.getMessage() for r in caplog.records if "staged COMPLETE" in r.getMessage()]
         assert complete, "a parked album with nothing consumed must be announced COMPLETE"
         # Only the 3 audio files count -- not the 5 tracked files (incl .cue/.log),
@@ -1375,7 +1392,7 @@ class TestBeetsRecovery:
             {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
         ]
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "needs_review")
-        album = _album_data(files)
+        album = self._interrupted(files)
         album["import_folder"] = str(legacy)
         s.process_completed_album(album, [], recovering=True)
         # The staged track was found and carried through to review, not written off
@@ -1390,7 +1407,7 @@ class TestBeetsRecovery:
         deleted, recorded = self._setup(s, tmp_path, monkeypatch)
         files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
         failed = []
-        s.process_completed_album(_album_data(files), failed)
+        s.process_completed_album(self._interrupted(files), failed)
         assert recorded == ["download_failed"]
         assert deleted == []
         assert len(failed) == 1
