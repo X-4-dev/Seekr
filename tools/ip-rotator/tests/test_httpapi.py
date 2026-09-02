@@ -87,3 +87,54 @@ def test_status_reports_whether_ipv6_lanes_are_accepted():
     """The bench only applies while lanes are IPv4-only, so the mode has to be
     visible next to the list it explains."""
     assert build_status(CFG, State(), T0)["allow_ipv6_exits"] is False
+
+
+def test_status_reports_static_lanes():
+    from manager.staticlanes import StaticLaneHealth
+
+    class FakeMonitor:
+        lanes = {
+            "la1": StaticLaneHealth(name="la1", status="ok", exit_ip="198.51.100.1",
+                                    last_checked_at="2026-09-02T00:00:00Z"),
+            "la2": StaticLaneHealth(name="la2", status="dead", drained=True,
+                                    consecutive_failures=3, detail="trace fetch failed",
+                                    last_checked_at="2026-09-02T00:00:00Z"),
+        }
+
+    status = build_status(CFG, State(), T0, static_monitor=FakeMonitor())
+
+    by_name = {row["name"]: row for row in status["static_lanes"]}
+    assert by_name["la1"]["status"] == "ok"
+    assert by_name["la1"]["exit_ip"] == "198.51.100.1"
+    assert by_name["la1"]["drained"] is False
+    assert by_name["la2"]["drained"] is True
+    assert by_name["la2"]["consecutive_failures"] == 3
+    assert by_name["la2"]["detail"] == "trace fetch failed"
+
+
+def test_static_exit_ips_are_counted_separately_from_lane_exits():
+    """distinct_exit_ips and lane_count are derived from state.lanes and mean
+    "rotator lanes". Widening them would make an existing field's name promise
+    more than it holds."""
+    from manager.staticlanes import StaticLaneHealth
+
+    class FakeMonitor:
+        lanes = {
+            "la1": StaticLaneHealth(name="la1", status="ok", exit_ip="198.51.100.1"),
+            "la2": StaticLaneHealth(name="la2", status="dead", exit_ip=None),
+        }
+
+    state = State()
+    state.lanes[1] = LaneRecord(endpoint="a", exit_ip="203.0.113.1")
+
+    status = build_status(CFG, state, T0, static_monitor=FakeMonitor())
+
+    assert status["distinct_exit_ips"] == 1
+    assert status["lane_count"] == 1
+    assert status["static_exit_ips"] == 1
+
+
+def test_status_without_a_static_monitor_is_still_valid():
+    status = build_status(CFG, State(), T0)
+    assert status["static_lanes"] == []
+    assert status["static_exit_ips"] == 0
