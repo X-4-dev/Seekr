@@ -40,3 +40,11 @@ verify_timeout_seconds: 60
 probe_settle_seconds: 10
 probe_verify_seconds: 45
 http_timeout_seconds: 10
+
+# Permanent operator-owned exits. These are HAProxy backends whose WireGuard
+# configs live in vps-confs/ and belong to the operator, not the VPN provider.
+# The manager verifies them exactly as it verifies a lane -- proving the exit
+# address is the VPS, and that MusicBrainz and Discogs specifically answer --
+# and drains them when they fail, but it never swaps, restarts or regenerates
+# them. Empty disables the cadence.
+static_lanes: [la1, la2]

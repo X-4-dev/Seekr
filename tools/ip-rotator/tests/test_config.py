@@ -107,3 +107,54 @@ def test_unparseable_bool_is_rejected(tmp_path):
         assert "allow_ipv6_exits" in str(exc)
     else:
         raise AssertionError("expected ValueError for an unparseable bool")
+
+
+def test_static_lanes_default_to_none():
+    """An empty tuple disables the static cadence entirely, which is what keeps
+    the manager correct for a deployment that has no operator-owned exits."""
+    cfg = load_config(None, env={})
+    assert cfg.static_lanes == ()
+
+
+def test_static_lanes_from_a_yaml_list(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("static_lanes: [la1, la2]")
+    assert load_config(str(p), env={}).static_lanes == ("la1", "la2")
+
+
+def test_static_lanes_from_a_bare_yaml_string(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("static_lanes: la1")
+    assert load_config(str(p), env={}).static_lanes == ("la1",)
+
+
+def test_static_lanes_from_a_comma_separated_env_value():
+    """An env var is always a string, so the list form has to survive one."""
+    cfg = load_config(None, env={"ROTATOR_STATIC_LANES": "la1, la2"})
+    assert cfg.static_lanes == ("la1", "la2")
+
+
+def test_empty_static_lanes_env_disables_the_cadence():
+    cfg = load_config(None, env={"ROTATOR_STATIC_LANES": ""})
+    assert cfg.static_lanes == ()
+
+
+def test_static_lanes_rejects_a_mapping(tmp_path):
+    """The trap this branch exists to avoid: the int-tuple branch above would
+    coerce with int() and the str() fallthrough would produce one lane named
+    "{'la1': 'x'}". Neither is a name list; say so instead of guessing."""
+    p = tmp_path / "config.yaml"
+    p.write_text("static_lanes: {la1: x}")
+    try:
+        load_config(str(p), env={})
+    except ValueError as exc:
+        assert "static_lanes" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for a mapping")
+
+
+def test_penalty_ladder_still_coerces_to_ints(tmp_path):
+    """Guard the branch this change sits in front of."""
+    p = tmp_path / "config.yaml"
+    p.write_text("penalty_ladder_seconds: [10, 20]")
+    assert load_config(str(p), env={}).penalty_ladder_seconds == (10, 20)
