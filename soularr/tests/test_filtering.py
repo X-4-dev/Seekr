@@ -55,9 +55,16 @@ class TestSanitizeFolderName:
         assert out.encode("utf-8").decode("utf-8") == out
         assert "�" not in out
 
-    def test_name_exactly_at_the_limit_is_untouched(self, s):
-        raw = "a" * 255
-        assert s.sanitize_folder_name(raw) == raw
+    @pytest.mark.parametrize("raw,expect_truncated", [
+        ("a" * 255, False),   # exactly at the limit
+        ("a" * 256, True),    # one byte over
+        ("é" * 127, False),   # 254 bytes, 127 chars — multi-byte, just under
+        ("é" * 128, True),    # 256 bytes, 128 chars — under 255 CHARS, still cut
+    ])
+    def test_boundary_is_bytes_not_characters(self, s, raw, expect_truncated):
+        out = s.sanitize_folder_name(raw)
+        assert len(out.encode("utf-8")) <= 255
+        assert (out != raw) is expect_truncated
 
     def test_truncated_name_keeps_the_artist(self, s):
         """Truncation takes the tail, so beets still gets the leading artist."""
@@ -65,10 +72,18 @@ class TestSanitizeFolderName:
         assert out.startswith(self.LONG_ARTIST)
 
     def test_no_trailing_whitespace_after_truncation(self, s):
-        """A cut can land on a space; a trailing blank breaks SMB and Windows."""
-        raw = "é" * 100 + " " + "x" * 200  # forces a cut near the space
+        """A cut can land on a space; a trailing blank breaks SMB and Windows.
+
+        The input is built so the cut lands EXACTLY on the space: "é" * 127 is
+        254 bytes, so byte 255 is the space itself. An earlier version of this
+        test used "é" * 100 + " " + "x" * 200, where the cut landed among the
+        trailing x's — it passed with the final .strip() removed, i.e. it
+        proved nothing. Verified red against that implementation.
+        """
+        raw = "é" * 127 + " " + "x" * 50
         out = s.sanitize_folder_name(raw)
         assert out == out.strip()
+        assert out == "é" * 127
 
 
 # --------------------------------------------------------------------------- #

@@ -243,9 +243,19 @@ def sanitize_folder_name(folder_name):
     #
     # Truncation takes the tail, losing "(Year) [Type]" on the few names long
     # enough to need it. That is deliberate: the leading artist and title are
-    # what beets matches on, and uniqueness never rested on this string anyway
-    # -- staging folders are already scoped by album_id (importer.py's
-    # album_scope), which is what actually keeps two albums apart.
+    # what beets matches on, and this string was never the collision guard --
+    # importer.py stages under a per-album PARENT dir (`album_scope`) precisely
+    # because distinct albums can already produce identical names.
+    #
+    # Note the residual, because it is not zero: `album_scope` is
+    # `album_id or "_"`, so albums arriving WITHOUT an album_id (older records,
+    # manual force-imports) all share the "_" scope. For those, two albums whose
+    # names agree for the first 255 bytes would now share a staging folder where
+    # before they might not have -- and per importer.py's own note that mixes
+    # their tracks while both completeness checks still pass. It takes two
+    # untracked albums by one artist agreeing to byte 255, so this widens an
+    # existing hole rather than opening one; if it ever bites, the fix is to give
+    # the "_" scope a real discriminator, not to lengthen this name.
     #
     # Stripped again after the cut, because the cut can land on a space and a
     # trailing blank in a directory name breaks SMB shares and Windows clients.
