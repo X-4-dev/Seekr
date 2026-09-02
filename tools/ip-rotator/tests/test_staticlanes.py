@@ -50,15 +50,33 @@ def build(haproxy, checker, cfg=CFG, host_egress_ip=None):
                              checker=checker, session=object())
 
 
+def build_ready(haproxy, checker, cfg=CFG, host_egress_ip=None):
+    """A monitor in the state main() leaves it in: the startup `ready` applied,
+    so a steady healthy state issues no further commands.
+
+    Without the reset, `applied` is None -- unknown -- and the monitor asserts
+    the desired state on its first tick, which is correct but is not the
+    steady state these tests are about.
+    """
+    monitor = build(haproxy, checker, cfg, host_egress_ip)
+    monitor.reset()
+    haproxy.states.clear()
+    return monitor
+
+
 def test_proxy_url_is_the_server_name():
     monitor = build(FakeHaproxy(), checker_returning(("la1", [ok()]), ("la2", [ok()])))
     assert monitor.proxy_url("la1") == "http://la1:8888"
 
 
 def test_a_passing_check_records_the_exit_and_touches_nothing():
+    """reset() first, because that is how main() drives it: the startup ready
+    is what makes a healthy steady state issue no commands at all."""
     haproxy = FakeHaproxy()
     monitor = build(haproxy, checker_returning(("la1", [ok("198.51.100.1")]),
                                                ("la2", [ok("198.51.100.2")])))
+    monitor.reset()
+    haproxy.states.clear()
     monitor.tick(T0)
 
     assert monitor.lanes["la1"].status == "ok"
@@ -92,7 +110,7 @@ def test_a_leak_drains_the_lane():
 
 def test_a_recovered_lane_is_returned_to_rotation():
     haproxy = FakeHaproxy()
-    monitor = build(haproxy, checker_returning(("la1", [dead(), ok()]), ("la2", [ok()])))
+    monitor = build_ready(haproxy, checker_returning(("la1", [dead(), ok()]), ("la2", [ok()])))
     monitor.tick(T0)
     monitor.tick(T0 + 300)
 
@@ -103,7 +121,7 @@ def test_a_recovered_lane_is_returned_to_rotation():
 
 def test_an_already_drained_lane_is_not_drained_again():
     haproxy = FakeHaproxy()
-    monitor = build(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor = build_ready(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
     monitor.tick(T0)
     monitor.tick(T0 + 300)
 
@@ -122,7 +140,10 @@ def test_a_failure_is_confirmed_before_it_is_believed():
 
     cfg = dataclasses.replace(CFG, static_lanes=("la1",), verify_failure_confirmations=1)
     haproxy = FakeHaproxy()
-    StaticLaneMonitor(cfg, haproxy, checker=check).tick(T0)
+    monitor = StaticLaneMonitor(cfg, haproxy, checker=check)
+    monitor.reset()
+    haproxy.states.clear()
+    monitor.tick(T0)
 
     assert calls == ["la1", "la1"], "a failure must be re-checked once"
     assert haproxy.states == [], "the retry passed, so nothing was drained"
@@ -153,23 +174,70 @@ def test_reset_forces_every_lane_ready():
 
     assert haproxy.states == [("la1", "ready"), ("la2", "ready")]
     assert all(not h.drained for h in monitor.lanes.values())
+    assert all(h.applied == "ready" for h in monitor.lanes.values())
 
 
-def test_reset_that_cannot_reach_haproxy_leaves_the_lane_marked_drained():
-    """The subtle one. If reset clears the flag after a FAILED command, tick()
-    believes HAProxy already has the lane in rotation and never issues `ready`
-    again -- so a lane HAProxy still has drained stays drained forever. Leaving
-    it marked drained makes the next passing check retry the command."""
+def test_reset_that_cannot_reach_haproxy_leaves_the_state_unknown():
+    """A failed command means the lane's HAProxy state is UNKNOWN -- which is
+    neither `ready` nor `drain`, and must not be recorded as either.
+
+    This matters on a cold start: rotator-manager depends on haproxy with
+    `service_started`, not healthy, so the admin socket may not be bound when
+    reset() runs.
+    """
     haproxy = FakeHaproxy(fail_on={"la1"})
     monitor = build(haproxy, checker_returning(("la1", [ok()]), ("la2", [ok()])))
     monitor.reset()
 
+    assert monitor.lanes["la1"].applied is None
+    assert monitor.lanes["la2"].applied == "ready"
+
+
+def test_a_failed_reset_still_lets_a_later_failure_drain():
+    """The defect this exists to prevent, and the reason `applied` is not a
+    bool.
+
+    A failed reset used to mark the lane `drained`, so that a later PASSING
+    check would retry the `ready`. That fixed recovery and broke the opposite
+    direction: tick() then believed HAProxy already had the lane out of
+    rotation, skipped the drain, and left a BROKEN lane serving production
+    traffic while reporting it as drained.
+    """
+    haproxy = FakeHaproxy(fail_on={"la1"})
+    monitor = build(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor.reset()
+
+    monitor.haproxy = FakeHaproxy()   # the socket comes back
+    monitor.tick(T0)
+
+    assert ("la1", "drain") in monitor.haproxy.states
     assert monitor.lanes["la1"].drained is True
-    assert monitor.lanes["la2"].drained is False
+
+
+def test_a_failed_reset_still_lets_a_later_pass_restore():
+    """The direction the old code did get right; keep it."""
+    haproxy = FakeHaproxy(fail_on={"la1"})
+    monitor = build(haproxy, checker_returning(("la1", [ok()]), ("la2", [ok()])))
+    monitor.reset()
 
     monitor.haproxy = FakeHaproxy()
     monitor.tick(T0)
+
     assert ("la1", "ready") in monitor.haproxy.states
+    assert monitor.lanes["la1"].drained is False
+
+
+def test_a_failed_drain_is_retried_on_the_next_tick():
+    """A command that never reached HAProxy must not be recorded as applied."""
+    haproxy = FakeHaproxy(fail_on={"la1"})
+    monitor = build(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor.reset()
+    monitor.tick(T0)                  # drain attempted, fails
+    assert monitor.lanes["la1"].applied is None
+
+    monitor.haproxy = FakeHaproxy()
+    monitor.tick(T0 + 300)
+    assert ("la1", "drain") in monitor.haproxy.states
 
 
 def test_no_static_lanes_means_no_work():

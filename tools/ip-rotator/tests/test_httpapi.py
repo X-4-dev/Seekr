@@ -96,7 +96,7 @@ def test_status_reports_static_lanes():
         lanes = {
             "la1": StaticLaneHealth(name="la1", status="ok", exit_ip="198.51.100.1",
                                     last_checked_at="2026-09-02T00:00:00Z"),
-            "la2": StaticLaneHealth(name="la2", status="dead", drained=True,
+            "la2": StaticLaneHealth(name="la2", status="dead", applied="drain",
                                     consecutive_failures=3, detail="trace fetch failed",
                                     last_checked_at="2026-09-02T00:00:00Z"),
         }

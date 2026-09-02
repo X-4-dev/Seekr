@@ -22,7 +22,6 @@ and nothing here is worth persisting.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 
 from .exitcheck import check_exit
@@ -36,21 +35,33 @@ class StaticLaneHealth:
     name: str
     status: str = "unknown"
     exit_ip: str | None = None
-    drained: bool = False
+    # The state HAProxy is KNOWN to hold, because a command setting it
+    # succeeded. `None` means unknown -- no command has landed yet, or the last
+    # one failed -- and unknown is neither "ready" nor "drain".
+    #
+    # This is deliberately not a bool. A bool conflates "what I want" with
+    # "what HAProxy has", and the two diverge exactly when a command fails: a
+    # failed startup `ready` recorded as `drained = True` made tick() skip the
+    # drain a later failure called for, leaving a BROKEN lane serving traffic
+    # while reporting it as drained.
+    applied: str | None = None
     consecutive_failures: int = 0
     last_checked_at: str | None = None
     detail: str = ""
 
+    @property
+    def drained(self) -> bool:
+        return self.applied == "drain"
+
 
 class StaticLaneMonitor:
     def __init__(self, cfg, haproxy, *, host_egress_ip: str | None = None,
-                 checker=check_exit, session=None, clock=time.time):
+                 checker=check_exit, session=None):
         self.cfg = cfg
         self.haproxy = haproxy
         self.host_egress_ip = host_egress_ip
         self.checker = checker
         self.session = session
-        self._clock = clock
         self.lanes: dict[str, StaticLaneHealth] = {
             name: StaticLaneHealth(name=name) for name in cfg.static_lanes
         }
@@ -58,25 +69,36 @@ class StaticLaneMonitor:
     def proxy_url(self, name: str) -> str:
         return f"http://{name}:8888"
 
+    def _apply(self, health: StaticLaneHealth, desired: str) -> None:
+        """Move HAProxy to `desired`, unless it is already known to be there.
+
+        A failed command leaves `applied` unknown rather than assumed, so the
+        next tick issues whatever the state then calls for -- in EITHER
+        direction. This is the whole reason the field is not a bool.
+        """
+        if health.applied == desired:
+            return
+        try:
+            self.haproxy.set_server_state(health.name, desired)
+            health.applied = desired
+        except Exception:
+            health.applied = None
+            log.warning("could not set static lane %s to %s; the next tick retries",
+                        health.name, desired)
+
     def reset(self) -> None:
         """Force every static lane back into rotation, once, at startup.
 
         `drain` is an ADMIN state and outranks HAProxy's health check, so a
         manager that died holding a lane drained would strand it out of
         rotation with HAProxy insisting it is fine.
+
+        This can legitimately fail: rotator-manager depends on haproxy with
+        `service_started`, not healthy, so the admin socket may not be bound
+        yet. That is why a failure here has to leave the state unknown.
         """
         for health in self.lanes.values():
-            try:
-                self.haproxy.set_server_state(health.name, "ready")
-                health.drained = False
-            except Exception:
-                # Left marked drained deliberately. Clearing the flag after a
-                # FAILED command would make tick() believe HAProxy already has
-                # the lane in rotation, so it would never issue `ready` again
-                # and a lane HAProxy still has drained would stay drained.
-                health.drained = True
-                log.warning("could not force static lane %s ready at startup; "
-                            "the next passing check will retry", health.name)
+            self._apply(health, "ready")
 
     def _check_once(self, name: str):
         """Check, re-checking a FAILURE before believing it.
@@ -108,16 +130,14 @@ class StaticLaneMonitor:
             if result.status == "ok":
                 health.exit_ip = result.exit_ip
                 health.consecutive_failures = 0
-                if health.drained:
-                    log.info("static lane %s recovered on %s; returning it to rotation",
+                if health.applied != "ready":
+                    log.info("static lane %s verified on %s; returning it to rotation",
                              name, result.exit_ip)
-                    self.haproxy.set_server_state(name, "ready")
-                    health.drained = False
+                self._apply(health, "ready")
                 continue
 
             health.consecutive_failures += 1
-            if not health.drained:
+            if health.applied != "drain":
                 log.warning("static lane %s failed verification: %s (%s); draining",
                             name, result.status, result.detail)
-                self.haproxy.set_server_state(name, "drain")
-                health.drained = True
+            self._apply(health, "drain")

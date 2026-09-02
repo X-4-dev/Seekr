@@ -546,10 +546,23 @@ reports its per-IP budget; and the exit is IPv4.
 
 `drain` is an **administrative** state and outranks HAProxy's health check, so
 a manager that died holding a lane drained would strand it out of rotation with
-HAProxy insisting it is fine. The forced `ready` at startup is what closes
-that. If that command cannot reach HAProxy, the lane stays *marked* drained on
-purpose — clearing the flag after a failed command would make the monitor
-believe HAProxy already had it in rotation and never issue `ready` again.
+HAProxy insisting it is fine. The forced `ready` at startup is what closes that.
+
+**That startup command can legitimately fail**, and how the failure is recorded
+is load-bearing. `rotator-manager` depends on `haproxy` with `service_started`,
+not healthy, so the admin socket may not be bound yet. The monitor therefore
+tracks `applied` — *the state HAProxy is known to hold* — as `"ready"`,
+`"drain"` or `None` for unknown, and issues a command whenever the state it
+wants differs from that. A failed command sets it back to `None`.
+
+It is deliberately **not** a boolean, and the first version got this wrong. A
+bool conflates "what I want" with "what HAProxy has", and the two diverge
+exactly when a command fails. Recording a failed startup `ready` as
+`drained = True` fixed the recovery direction and broke the other one: a later
+failing check found `drained` already true, skipped the drain, and left a
+**broken lane serving production traffic** while `/status` reported it drained.
+Unknown is neither state, so it retries in whichever direction the next check
+calls for.
 
 ### Two invariants
 
