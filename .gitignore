@@ -53,5 +53,6 @@ tools/pn-pipeline/production_logs/
 tools/mb-server/
 
 tools/ip-rotator/vpn-confs
+tools/ip-rotator/vps-confs
 tools/ip-rotator/wireguard
 tools/ip-rotator/state
