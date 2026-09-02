@@ -383,6 +383,24 @@ def search_for_album(album):
         # is just "no usable search this time".
         logger.warning(f"Search for {artist_name} - {album_title} was cut short by slskd: {ex}")
         soularr.note_search_disrupted(album_id)
+        # Give the lease back. Nothing was learned about this album, so holding it
+        # buys nothing -- and holding it is NOT neutral. claim_records only ever
+        # returns albums NEWLY claimed, so one this worker already holds can never
+        # re-enter its own backlog, while the heartbeat renews the lease every 60s
+        # for the life of the daemon. The album is then wanted, leased, unsearchable
+        # by its holder and unclaimable by every other stack, until the process
+        # restarts.
+        #
+        # MEASURED 2026-09-02 on the test stack: album 326768 went into exactly that
+        # state, and `POST /wanted/claim` for its own holder returned [] -- confirming
+        # Seekr will not hand an album back to the worker already holding it. Adding
+        # the "counted but never served" disruption made this reachable in the case
+        # that used to (wrongly) delete the album instead, so the release has to come
+        # with it.
+        #
+        # Same reasoning as the "abandoned" admit outcome: nothing was established,
+        # so the album belongs to whoever can pick it up next.
+        soularr.claims.release([album_id])
         return False
     # Any real answer — results, or a confirmed-empty result set — retires an
     # earlier marker, so one disrupted search can't make the album undroppable

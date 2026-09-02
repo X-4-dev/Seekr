@@ -255,6 +255,30 @@ class TestSearchForAlbum:
         assert s.search_for_album(self._album()) is True
         assert set(s.search_cache[1].keys()) == {"u1", "u2"}
 
+    def test_a_disrupted_search_gives_the_lease_back(self, s, mock_slskd,
+                                                     monkeypatch):
+        """Otherwise the album is stranded: wanted, leased and unsearchable.
+
+        claim_records only ever returns NEWLY claimed albums, so one this worker
+        already holds can never re-enter its own backlog, while the heartbeat
+        renews the lease every 60s for the life of the daemon. MEASURED
+        2026-09-02: album 326768 reached that state on the test stack, and
+        `POST /wanted/claim` for its own holder returned [] -- Seekr will not
+        hand an album back to the worker already holding it.
+        """
+        s.config = _make_config()
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        # Never terminal -> the harvest path raises SearchDisrupted.
+        mock_slskd.searches.state.return_value = {"state": "Completed, Errored"}
+        mock_slskd.searches.search_responses.return_value = []
+        released = []
+        monkeypatch.setattr(s.claims, "release",
+                            lambda ids: released.extend(ids))
+        s.claims.track([1])
+
+        assert s.search_for_album(self._album()) is False
+        assert released == [1], "a disrupted album must not stay leased"
+
     def test_counted_but_never_served_responses_are_not_a_miss(
             self, s, mock_slskd):
         """slskd contradicting itself is not the network saying 'nobody has it'.
