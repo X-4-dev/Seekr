@@ -1,23 +1,38 @@
 #!/bin/sh
-# Characterise a host's path to the upstreams the rotator actually depends on.
+# Characterise a host's path to the upstreams the rotator depends on, and tell
+# a degraded UPSTREAM apart from a bad PATH.
 #
-# WHY THIS EXISTS
-# ---------------
-# On 2026-09-02 the la2 VPS (203.0.113.17) answered MusicBrainz 1 request in
-# 5 -- curl exit 28 (timeout), 35 (SSL connect) and 56 (recv failure) -- while
-# its WireGuard tunnel stayed up with a fresh handshake and 36 KB received, and
-# https://www.cloudflare.com/cdn-cgi/trace succeeded every single time. Lowering
-# the tunnel MTU to 1280 changed nothing, so it is not fragmentation.
+# WHY THIS EXISTS -- including the wrong answer it was written to reach
+# --------------------------------------------------------------------
+# On 2026-09-02 the la2 VPS answered MusicBrainz 1 request in 5 -- curl exit 28
+# (timeout), 35 (SSL connect) and 56 (recv failure) -- while its WireGuard
+# tunnel held a fresh handshake and the Cloudflare control succeeded every
+# single time. Lowering the tunnel MTU to 1280 changed nothing.
 #
-# A single failing curl proves nothing to a provider. This runs many rounds
-# against several targets at once, so the answer is a RATE per target with the
-# error classes named -- which is the difference between "musicbrainz is
-# sometimes slow" and "this host loses long-haul TLS sessions to Europe while
-# its CDN path is perfect".
+# The first hypothesis was that this host had a bad long-haul path to
+# MusicBrainz's European origin, and it was WRONG. The operator measured the
+# same rates from a European server: MusicBrainz itself is degraded, not the
+# geography and not the provider. Both LA hosts are fine and are in service.
 #
-# RUN IT ON THE VPS ITSELF, with no VPN in the path, so the result describes the
-# server's own connectivity and nothing else. Running it through the tunnel
-# measures the tunnel too and muddies exactly the question you are asking.
+# The script is kept because that is precisely the question it answers, and
+# getting it wrong the first time is what its design defends against:
+#
+#   - `cloudflare` is a CONTROL, not a target of interest. Near-100% there
+#     while a real upstream is far below it means the host's link is healthy.
+#   - HTTP refusals are classified SEPARATELY from transport failures:
+#     `http-503` is not `timeout`. An upstream refusing you is not a path
+#     fault, and reporting them together sends a provider hunting a problem
+#     they do not have.
+#   - Every target runs in the same round, so the comparison is simultaneous
+#     rather than one rate now against another rate later.
+#
+# AND THE STEP THAT ACTUALLY SETTLED IT: run it from a SECOND host on a
+# different network. One host's numbers can never separate "this host is bad"
+# from "the upstream is bad for everybody". Nothing in a single run does.
+#
+# Run it on the host in question with no VPN in the path, so the result
+# describes that host's connectivity and nothing else. Running it through the
+# tunnel measures the tunnel too.
 #
 # USAGE
 #   ./diagnose_vps_path.sh                 # 200 rounds, 5s apart (~17 min)
@@ -40,7 +55,10 @@ PROXY=""
 TIMEOUT=30
 
 usage() {
-    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
+    # Every comment line after the shebang, stopping at the first line that is
+    # not one. A hard-coded line range rots the moment the header is edited --
+    # and it was, the day after this was written.
+    awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"
     exit "${1:-0}"
 }
 
