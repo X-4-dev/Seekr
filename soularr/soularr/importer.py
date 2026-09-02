@@ -717,11 +717,11 @@ def _drop_from_wanted(album_data, disposition):
     # finished with the album either way, and holding a lease on an album that
     # is STILL wanted (a failed DELETE) would stop any other stack picking it up
     # until the lease expired -- which is the opposite failure and a longer one.
-    dropped = soularr.delete_from_wanted(album_data["album_id"])
+    dropped = soularr.delete_from_wanted(album_data["album_id"], disposition)
     claims.release([album_data["album_id"]])
     if dropped:
         return True
-    soularr.record_failed_wanted_delete(album_data["album_id"])
+    soularr.record_failed_wanted_delete(album_data["album_id"], disposition)
     logger.warning(
         f"Still wanted in Seekr: {album_data['artist']} - {album_data['title']} "
         f"({disposition}), but removing it from the wanted list FAILED. Seekr will "

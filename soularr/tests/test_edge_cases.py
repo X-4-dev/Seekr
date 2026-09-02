@@ -183,7 +183,7 @@ def test_grab_most_wanted_blocklist_gives_up_at_threshold(s, monkeypatch):
     monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], []))
     monkeypatch.setattr(s, "monitor_downloads", lambda g, f: f.append(dl_album))
     deleted = []
-    monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+    monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
     s.grab_most_wanted([{"id": 3}])
     assert deleted == [3]
 

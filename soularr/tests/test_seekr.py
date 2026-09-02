@@ -275,7 +275,7 @@ class TestPendingWantedDeletes:
     def test_a_failed_delete_is_retried_and_then_forgotten(self, s, monkeypatch):
         s.record_failed_wanted_delete(7)
         tried = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: tried.append(aid) or True)
         s.retry_pending_wanted_deletes()
         assert tried == [7]
         # It succeeded, so a second cycle must not ask again.
@@ -285,7 +285,7 @@ class TestPendingWantedDeletes:
     def test_a_still_failing_delete_is_kept_for_the_next_cycle(self, s, monkeypatch):
         s.record_failed_wanted_delete(7)
         tried = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) and False)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: tried.append(aid) and False)
         s.retry_pending_wanted_deletes()
         s.retry_pending_wanted_deletes()
         assert tried == [7, 7]
@@ -296,7 +296,7 @@ class TestPendingWantedDeletes:
         # for the life of the process.
         s.record_failed_wanted_delete(7)
         tried = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: tried.append(aid) and False)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: tried.append(aid) and False)
         with caplog.at_level("WARNING"):
             for _ in range(10):
                 s.retry_pending_wanted_deletes()
@@ -317,14 +317,14 @@ class TestPendingWantedDeletes:
         # download, not the first.
         order = []
         s.record_failed_wanted_delete(7)
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: order.append("delete") or True)
         monkeypatch.setattr(s, "claim_records", lambda *a, **k: order.append("fetch") or [])
         s.collect_wanted_records()
         assert order == ["delete", "fetch"]
 
     def test_a_clean_cycle_makes_no_extra_calls(self, s, monkeypatch):
         order = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: order.append("delete") or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: order.append("delete") or True)
         monkeypatch.setattr(s, "claim_records", lambda *a, **k: order.append("fetch") or [])
         s.collect_wanted_records()
         assert order == ["fetch"]

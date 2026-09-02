@@ -189,7 +189,7 @@ class TestRefreshBacklogOnce:
         monkeypatch.setattr(s, "claim_records",
                             lambda limit: [_album(4), _album(5), _album(6)])
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         backlog = s.Backlog([])
         no_match_ids = {4}                             # no-match whose DELETE blipped
         failed_grab = [_album(4), _album(5)]           # 5 = transfer failure
@@ -250,7 +250,7 @@ class TestResolveStaleFailures:
         s.max_download_failures = 5
         s.download_blocklist = self._blocks(1, "a", "b")   # 2 < 5 distinct peers
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
         assert failed_grab == []     # cleared -> the merge re-queues it
@@ -262,7 +262,7 @@ class TestResolveStaleFailures:
         s.max_download_failures = 3
         s.download_blocklist = self._blocks(1, "a", "b", "c")   # 3 distinct peers
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
         assert deleted == [1]                          # give-up backstop fired mid-stream
@@ -278,7 +278,7 @@ class TestResolveStaleFailures:
         s.max_download_failures = 3
         s.download_blocklist = self._blocks(1, "a", "b", "c")
         attempts = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: attempts.append(aid) and False)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: attempts.append(aid) and False)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
         assert [a["id"] for a in failed_grab] == [1]   # still tracked/excluded
@@ -292,7 +292,7 @@ class TestResolveStaleFailures:
         s.remove_wanted_on_failure = True
         s.enable_download_blocklist = True
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         no_match_ids = {1}
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, no_match_ids, failed_grab)
@@ -303,7 +303,7 @@ class TestResolveStaleFailures:
         # Defensive: an id in no_match_ids with no failed_grab entry still
         # resolves (the album record comes from the wanted list itself).
         s.remove_wanted_on_failure = True
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: True)
         no_match_ids = {1}
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, no_match_ids, [])
         assert no_match_ids == set()
@@ -312,7 +312,7 @@ class TestResolveStaleFailures:
         s.remove_wanted_on_failure = False
         s.enable_download_blocklist = True
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
         assert failed_grab == [] and deleted == []
@@ -324,7 +324,7 @@ class TestResolveStaleFailures:
         s.enable_download_blocklist = False
         s.enable_search_denylist = False
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
         assert deleted == [1]
@@ -332,7 +332,7 @@ class TestResolveStaleFailures:
 
     def test_in_flight_and_pending_failures_untouched(self, s, monkeypatch):
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         no_match_ids = {2}
         failed_grab = [_album(1), _album(2)]
         # id 1 is admitted (in grab_list); id 2 is already pending in the backlog.
@@ -343,7 +343,7 @@ class TestResolveStaleFailures:
 
     def test_no_longer_wanted_failures_untouched(self, s, monkeypatch):
         deleted = []
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: deleted.append(aid) or True)
         failed_grab = [_album(1)]
         s._resolve_stale_failures([], s.Backlog([]), {}, set(), failed_grab)
         assert [a["id"] for a in failed_grab] == [1] and deleted == []

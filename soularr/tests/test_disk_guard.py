@@ -631,7 +631,7 @@ class TestReleaseUnstarted:
         from soularr import claims
         accounted = []
         monkeypatch.setattr(s, "account_failed_album", lambda a: accounted.append(a))
-        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: accounted.append(aid))
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid, reason=None: accounted.append(aid))
         claims.track([7])
         grab_list = {7: self._entry(7)}
         no_match_ids, failed_grab = set(), []

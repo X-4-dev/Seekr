@@ -186,8 +186,8 @@ class TestDropFromWantedOrdering:
         monkeypatch.setattr(s.claims, "release",
                             lambda ids: order.append(("release", list(ids))))
         monkeypatch.setattr(s, "delete_from_wanted",
-                            lambda aid: order.append(("delete", aid)) or delete_ok)
-        monkeypatch.setattr(s, "record_failed_wanted_delete", lambda aid: None)
+                            lambda aid, reason=None: order.append(("delete", aid)) or delete_ok)
+        monkeypatch.setattr(s, "record_failed_wanted_delete", lambda aid, reason=None: None)
         album = {"album_id": 7, "artist": "A", "title": "T"}
         result = s.importer._drop_from_wanted(album, "imported")
         return order, result
