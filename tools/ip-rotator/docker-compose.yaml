@@ -4,9 +4,10 @@
 #   docker build -t registry.example/proxy-vpn:latest .
 #   docker push registry.example/proxy-vpn:latest
 #
-# A vpn lane mounts a WireGuard config and tunnels its egress; host-exit mounts
-# no WG config and so egresses directly. HAProxy load-balances tinyproxy (:8888)
-# across all of them.
+# A vpn lane mounts a WireGuard config the manager generates and tunnels its
+# egress; la1/la2 mount an operator-owned config the manager never rewrites;
+# host-exit mounts no WG config and so egresses directly. HAProxy load-balances
+# tinyproxy (:8888) across all of them.
 
 services:
   haproxy:
@@ -33,9 +34,9 @@ services:
       vpn10: { condition: service_started }
       vpn11: { condition: service_started }
       vpn12: { condition: service_started }
-      vpn13: { condition: service_started }
-      vpn14: { condition: service_started }
       host-exit: { condition: service_started }
+      la1: { condition: service_started }
+      la2: { condition: service_started }
 
   vpn1:
     image: registry.example/proxy-vpn:latest
@@ -349,64 +350,64 @@ services:
       rotator-init:
         condition: service_completed_successfully
 
-  vpn13:
-    image: registry.example/proxy-vpn:latest
-    container_name: ip_rotator-vpn13
-    restart: unless-stopped
-    cap_add: [NET_ADMIN, SYS_MODULE]
-    sysctls:
-      - net.ipv4.conf.all.src_valid_mark=1
-      - net.ipv6.conf.all.disable_ipv6=1
-    environment:
-      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
-      # back to direct egress when it is absent -- a lane that proxies via the
-      # host with no tunnel, which the nc healthcheck cannot detect.
-      WG_CONF: /etc/wireguard/wg13.conf
-    volumes:
-      - ./wireguard/wg13.conf:/etc/wireguard/wg13.conf:ro
-      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
-    healthcheck:
-      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    depends_on:
-      rotator-init:
-        condition: service_completed_successfully
-
-  vpn14:
-    image: registry.example/proxy-vpn:latest
-    container_name: ip_rotator-vpn14
-    restart: unless-stopped
-    cap_add: [NET_ADMIN, SYS_MODULE]
-    sysctls:
-      - net.ipv4.conf.all.src_valid_mark=1
-      - net.ipv6.conf.all.disable_ipv6=1
-    environment:
-      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
-      # back to direct egress when it is absent -- a lane that proxies via the
-      # host with no tunnel, which the nc healthcheck cannot detect.
-      WG_CONF: /etc/wireguard/wg14.conf
-    volumes:
-      - ./wireguard/wg14.conf:/etc/wireguard/wg14.conf:ro
-      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
-    healthcheck:
-      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
-      interval: 20s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    depends_on:
-      rotator-init:
-        condition: service_completed_successfully
-
   host-exit:
     image: registry.example/proxy-vpn:latest
     container_name: ip_rotator-host-exit
     restart: unless-stopped
     volumes:
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+
+  # Permanent operator-owned exits, on two VPS the operator controls. Unlike a
+  # vpn lane, the config here is NOT generated: it is placed by hand in
+  # vps-confs/ and never rewritten, so these services do not wait on
+  # rotator-init the way a lane does. The endpoint manager verifies them on the
+  # verify cadence and drains them through the admin socket when they fail, but
+  # never swaps or restarts them.
+  la1:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-la1
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- an exit that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/la1.conf
+    volumes:
+      - ./vps-confs/la1.conf:/etc/wireguard/la1.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  la2:
+    image: registry.example/proxy-vpn:latest
+    container_name: ip_rotator-la2
+    restart: unless-stopped
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      # The entrypoint defaults to /etc/wireguard/wg0.conf and SILENTLY falls
+      # back to direct egress when it is absent -- an exit that proxies via the
+      # host with no tunnel, which the nc healthcheck cannot detect.
+      WG_CONF: /etc/wireguard/la2.conf
+    volumes:
+      - ./vps-confs/la2.conf:/etc/wireguard/la2.conf:ro
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for i in 1 2 3; do if nc -z -w3 1.1.1.1 443; then echo 'OK'; exit 0; else sleep 5; fi; done; exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
   # ---------------------------------------------------------------------------
   # Endpoint manager. See docs/superpowers/specs/2026-08-29-ip-rotator-endpoint-

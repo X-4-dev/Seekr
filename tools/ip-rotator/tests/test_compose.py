@@ -11,7 +11,8 @@ import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-LANES = [f"vpn{i}" for i in range(1, 15)]
+LANES = [f"vpn{i}" for i in range(1, 13)]
+STATIC = ["la1", "la2"]
 
 
 @pytest.fixture(scope="module")
@@ -34,7 +35,7 @@ def haproxy_cfg():
 # ---- the silent-leak guard ------------------------------------------------
 
 
-@pytest.mark.parametrize("name", LANES + ["vpn-probe"])
+@pytest.mark.parametrize("name", LANES + STATIC + ["vpn-probe"])
 def test_every_tunnelled_service_declares_its_wg_conf(services, name):
     """The entrypoint defaults to /etc/wireguard/wg0.conf.
 
@@ -48,7 +49,7 @@ def test_every_tunnelled_service_declares_its_wg_conf(services, name):
     assert env.get("WG_CONF"), f"{name} must set WG_CONF or it will not tunnel"
 
 
-@pytest.mark.parametrize("name", LANES + ["vpn-probe"])
+@pytest.mark.parametrize("name", LANES + STATIC + ["vpn-probe"])
 def test_wg_conf_matches_the_mounted_file(services, name):
     env = services[name].get("environment") or {}
     declared = env["WG_CONF"]
@@ -70,8 +71,54 @@ def test_probe_is_not_in_the_haproxy_backend(haproxy_cfg):
     assert "vpn-probe" not in haproxy_cfg and "vpn_probe" not in haproxy_cfg
 
 
-def test_haproxy_has_exactly_the_fourteen_lanes(haproxy_cfg):
-    assert haproxy_cfg.count("server vpn") == 14
+def test_haproxy_backend_is_twelve_lanes_plus_the_static_exits(haproxy_cfg):
+    assert haproxy_cfg.count("server vpn") == 12
+    for name in STATIC:
+        assert f"server {name} {name}:8888" in haproxy_cfg
+    assert "server host_exit" in haproxy_cfg
+
+
+def test_retired_lanes_are_gone_from_both_files(services, haproxy_cfg):
+    """lane_count dropped to 12. A leftover container would hold a provider
+    tunnel while serving nothing, and a leftover backend would be checked
+    forever against a host that does not resolve."""
+    for name in ("vpn13", "vpn14"):
+        assert name not in services
+        assert f"server {name} " not in haproxy_cfg
+        assert name not in (services["haproxy"].get("depends_on") or {})
+
+
+def test_static_lanes_mount_the_operator_supplied_conf(services):
+    for name in STATIC:
+        assert f"./vps-confs/{name}.conf:/etc/wireguard/{name}.conf:ro" \
+            in services[name]["volumes"]
+
+
+def test_static_lanes_do_not_wait_for_rotator_init(services):
+    """rotator-init exists to guarantee wgN.conf files exist before a lane
+    starts, because Compose binds a missing file as a DIRECTORY. It does not
+    create these -- their configs are operator-supplied and must be in place
+    before `up` -- so gating on it would only delay them."""
+    for name in STATIC:
+        assert "rotator-init" not in (services[name].get("depends_on") or {})
+
+
+def test_haproxy_waits_for_the_static_lanes(services):
+    for name in STATIC:
+        assert name in services["haproxy"]["depends_on"]
+
+
+def test_the_manager_cannot_name_a_static_lane_container(services):
+    """The structural half of the isolation invariant: DockerControl builds
+    container names from lane_container_prefix, so the swap path can never
+    produce ip_rotator-la1 however lane numbering changes."""
+    from manager.config import load_config
+    from manager.dockerctl import DockerControl
+
+    cfg = load_config(None, env={})
+    names = {DockerControl.lane_container(cfg, n) for n in range(0, 40)}
+    for name in STATIC:
+        assert f"ip_rotator-{name}" not in names
 
 
 # ---- boot ordering --------------------------------------------------------
