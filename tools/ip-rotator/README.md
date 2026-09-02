@@ -1,7 +1,8 @@
 # IP Rotator
 
-15 egress addresses for Seekr: 14 WireGuard lanes plus the host's own IP,
-load-balanced by HAProxy at `100.64.10.14:3128`.
+15 egress addresses for Seekr: 12 managed WireGuard lanes, 2 permanent
+operator-owned VPS lanes, and the host's own IP, load-balanced by HAProxy at
+`100.64.10.14:3128`.
 
 ## Layout
 
@@ -12,9 +13,10 @@ swapping cheap.
 | Service | Role |
 | --- | --- |
 | `haproxy` | `:3128` frontend, `leastconn` across all 15 exits |
-| `vpn1..vpn14` | WireGuard + tinyproxy lanes |
-| `host-exit` | tinyproxy with no tunnel — the 15th, host-IP exit |
-| `vpn-probe` | the 15th VPN connection, reserved for probing, **never** in the backend |
+| `vpn1..vpn12` | WireGuard + tinyproxy lanes, endpoints chosen by the manager |
+| `la1`, `la2` | **static lanes** — permanent operator-owned VPS exits, never swapped |
+| `host-exit` | tinyproxy with no tunnel — the host-IP exit |
+| `vpn-probe` | the 13th VPN connection, reserved for probing, **never** in the backend |
 | `rotator-init` | one-shot: guarantees every lane conf exists before lanes start |
 | `rotator-manager` | monitors, ranks, and swaps endpoints |
 
@@ -43,11 +45,13 @@ Current state and how to review a run:
 
 ## Secrets
 
-`vpn-confs/` (the `wg0.conf` key template and `endpoints.txt`) and `wireguard/`
-(the generated lane confs) are gitignored and exist **only on the deployment
-host**. `wg0.conf` is the single hand-maintained source of key material: the
-manager copies every line of it verbatim except `Endpoint`, so rotating keys is
-still a one-file edit.
+`vpn-confs/` (the `wg0.conf` key template and `endpoints.txt`), `vps-confs/`
+(the static lanes' own configs) and `wireguard/` (the generated lane confs) are
+gitignored and exist **only on the deployment host**. `wg0.conf` is the single
+hand-maintained source of key material for the lanes: the manager copies every
+line of it verbatim except `Endpoint`, so rotating keys is still a one-file
+edit. The `vps-confs/` files are separate key material entirely — their own
+keypairs and tunnel addresses — which is why those exits cannot be lanes.
 
 ## Deploying
 
@@ -87,7 +91,7 @@ dev box uses `ROTATOR_BIND_IP=127.0.0.1`.
 | Image | Where it comes from |
 | --- | --- |
 | `registry.example/ip-rotator-manager:latest` | built and pushed by `./build_manager.sh` from `./manager`. `rotator-init` runs the **same** image with `--bootstrap`, so the two can never drift. |
-| `registry.example/proxy-vpn:latest` | WireGuard + tinyproxy; used by all 14 lanes, `host-exit` and `vpn-probe`. **It is not built from this repo.** It predates this work and changing it is an explicit non-goal of the design. |
+| `registry.example/proxy-vpn:latest` | WireGuard + tinyproxy; used by all 12 lanes, the static lanes `la1`/`la2`, `host-exit` and `vpn-probe`. **It is not built from this repo.** It predates this work and changing it is an explicit non-goal of the design. |
 
 The `proxy-vpn` note is a real gap, not an omission from this guide: the header
 comment in `docker-compose.yaml` still says the image is built "from the
@@ -111,18 +115,19 @@ docker run --rm --entrypoint sh registry.example/ip-rotator-manager:latest -c \
 
 The two listings must match. **Strip CR before hashing** — a checkout made with
 `core.autocrlf=true` holds CRLF while the image holds LF, and a plain `md5sum`
-then reports *all 14 files* as different. A real mismatch names one or two
+then reports *every file* as different. A real mismatch names one or two
 files; CRLF names every one of them. If they differ, run `./build_manager.sh`
 (from a machine with registry push rights) before going any further.
 
 ### Files that must exist before the first start
 
-`vpn-confs/`, `wireguard/` and `state/` are all gitignored, so **a fresh
-checkout has none of them** and `rotator-init` fails immediately.
+`vpn-confs/`, `vps-confs/`, `wireguard/` and `state/` are all gitignored, so
+**a fresh checkout has none of them** and `rotator-init` fails immediately.
 
 | Path | Provided by | If it is missing |
 | --- | --- | --- |
 | `vpn-confs/wg0.conf` | you, by hand — the single source of key material | `rotator-init` cannot render any lane conf |
+| `vps-confs/la1.conf`, `la2.conf` | you, by hand — the static lanes' own key material, never rewritten | compose binds each as a *file*: absent, Docker creates a **directory** and the exit silently egresses as the host |
 | `vpn-confs/endpoints.txt` | you, by hand — one hostname per line; blank lines and `#` comments are skipped | bootstrap raises: it needs at least `lane_count` endpoints |
 | `state/` | create it; the manager writes `rotator-state.json` into it | Docker creates it root-owned, which is fine for the manager and a problem for the snapshot cron |
 | `wireguard/` | **`rotator-init` generates it** — never hand-write `wgN.conf` | compose binds each `wgN.conf` as a *file*: if it is absent Docker creates a **directory** there and the lane fails confusingly |
@@ -277,13 +282,13 @@ What to expect, from the dev-box drive:
 
 Two things about step 5 that are easy to misread. `docker compose run` starts
 the service's **dependencies**, so on a cold host the dry run brings HAProxy,
-the 14 lanes and the probe up — that is what it needs, not a way to test
+the 12 lanes, the two static lanes and the probe up — that is what it needs, not a way to test
 without touching the stack. And "changes nothing" means *no lane changes*: the
 dry run sweeps, so it does re-point `wg-probe.conf` and restart the probe
-container. `wireguard/wg1..wg14.conf` mtimes must be unchanged afterwards, and
+container. `wireguard/wg1..wg12.conf` mtimes must be unchanged afterwards, and
 `git status` must be clean.
 
-18 running containers is `14 lanes + host-exit + vpn-probe + haproxy + manager`.
+18 running containers is `12 lanes + la1 + la2 + host-exit + vpn-probe + haproxy + manager`.
 `rotator-init` is a one-shot and has already exited, so it shows up under
 `docker ps -a` as `Exited (0)`, never under a plain `docker ps`.
 
@@ -342,7 +347,7 @@ In Seekr's `.env` (see `env.example` for the full text of each):
 | `PROXY_IP_COUNT` | **must EQUAL the real number of distinct exit IPs** |
 
 `PROXY_IP_COUNT` is the one that needs care. Production ran a pool measured at
-**13**; this stack offers **15** (14 lanes + `host-exit`). Setting it above the
+**13**; this stack offers **15** (12 lanes + `la1` + `la2` + `host-exit`). Setting it above the
 real count over-subscribes — two lanes share one IP at twice its rate, which is
 the ban risk the whole design exists to avoid — while setting it below merely
 idles IPs. So 13 is the safe direction: deploy at 13, then raise it to 15 only
@@ -480,7 +485,8 @@ The knobs most likely to matter on a new host:
 
 | Key | Default | Why you would touch it |
 | --- | --- | --- |
-| `lane_count` | 14 | must match `haproxy.cfg` and the compose services — see the table above |
+| `lane_count` | 12 | must match `haproxy.cfg` and the compose services — see the table above. **Lowering it is not enough on its own to retire a lane**: see *Static lanes* below. |
+| `static_lanes` | `[la1, la2]` | HAProxy servers backed by permanent operator-owned configs. Verified but never swapped. Empty disables the cadence. See *Static lanes* below. |
 | `startup_grace_seconds` | 120 | both reactive cadences hold fire this long after start. Must outlast a handshake (87 s measured worst case) and stay well under `verify_interval_seconds`. |
 | `sweep_interval_seconds` | 3600 | 0 means "sweep continuously" — the census overlay, not a production setting |
 | `sweep_batch` | 1 | **leave it at 1.** A dead endpoint costs the full `probe_verify_seconds`, so a larger batch blocks `tick_fast` for minutes — the exact problem the incremental sweep exists to prevent. |
@@ -499,6 +505,140 @@ manages nothing.
 
 `ROTATOR_BIND_IP` is **not** one of these — it is read by compose, not by the
 manager, and sets the host address both published ports bind to.
+
+## Static lanes — permanent operator-owned exits
+
+`la1` and `la2` are HAProxy backends whose WireGuard configs the operator owns
+and the manager never touches. They live in `vps-confs/`, are **never
+regenerated**, and are never swapped onto another endpoint. They leave the
+load-balancing pool only while they are actually down.
+
+They cannot join the endpoint pool: every rotator lane is rendered from the one
+`vpn-confs/wg0.conf` template, sharing a single keypair and `Address` with only
+the `Endpoint` line varying. A VPS config carries its own key material, so no
+endpoint selection could ever produce it.
+
+### Why the manager checks them at all
+
+HAProxy checks every backend with `GET http://www.google.com/generate_204`
+through tinyproxy. That proves tinyproxy is alive and *something* reached the
+internet. It does **not** prove the traffic left through the tunnel — the
+`proxy-vpn` entrypoint falls back to direct egress when its config is missing,
+which on 2026-08-29 had all 14 lanes silently egressing as the host with every
+healthcheck reporting healthy.
+
+HAProxy cannot be made to check them harder in place: health-check parameters
+(`option httpchk`, `http-check send`, `http-check expect`) are **per-backend,
+not per-server**, so a stronger check would apply to all 15 backends at once.
+
+So `StaticLaneMonitor` (`manager/staticlanes.py`) runs `check_exit` against
+`http://la1:8888` on the `verify_interval_seconds` cadence, inside
+`tick_verify`'s interval guard. That proves four things `generate_204` cannot:
+the exit address is really the VPS (status `leak` fires when it equals the
+host's own egress); MusicBrainz specifically answers; Discogs answers and
+reports its per-IP budget; and the exit is IPv4.
+
+| Event | Action |
+| --- | --- |
+| Confirmed failure (after `verify_failure_confirmations`) | `set server state <la> drain` |
+| A check passes while drained | `set server state <la> ready` |
+| Manager startup, before the first check | forced `ready` |
+
+`drain` is an **administrative** state and outranks HAProxy's health check, so
+a manager that died holding a lane drained would strand it out of rotation with
+HAProxy insisting it is fine. The forced `ready` at startup is what closes
+that. If that command cannot reach HAProxy, the lane stays *marked* drained on
+purpose — clearing the flag after a failed command would make the monitor
+believe HAProxy already had it in rotation and never issue `ready` again.
+
+### Two invariants
+
+**Nothing about a static lane is written to `State`.** `scoring._eligible`
+iterates `state.endpoints`, so a record there would make `la1` a candidate
+*rotator* endpoint and could put `Endpoint = la1:51820` into a lane conf;
+`state.lanes` is iterated by `tick_fast` and `tick_verify`, which would try to
+swap it. Health is in-memory and rebuilt on restart — the forced `ready` plus
+the next check re-establish it within one verify interval.
+
+**The check does not reuse `loop._verify_once`.** That one passes
+`state.samples_for(host)`, which returns the `exit_sample_budget` admission
+burst *forever* for a host that never records samples. The burst exists to
+identify a rotating residential pool before it can win a lane; a static lane is
+never assigned and never benched, so it would buy nothing and cost 8 trace
+fetches per lane per interval, permanently.
+
+### `/status`
+
+`static_lanes` carries name, status, exit IP, drained, consecutive failures,
+last-checked and detail. `static_exit_ips` counts their distinct addresses and
+is deliberately **not** folded into `distinct_exit_ips` or `lane_count`, which
+are derived from `state.lanes` and mean "rotator lanes".
+
+### Lowering `lane_count` requires the prune
+
+`bootstrap` and `reconcile_lanes` iterate `range(1, lane_count + 1)`, but
+**`tick_fast` and `tick_verify` iterate `state.lanes` — the whole persisted
+dict.** So dropping `lane_count` does not retire a lane on its own; lane
+records above it survive in `rotator-state.json` and keep working:
+
+- `tick_verify` probes `http://vpn13:8888`, a container that no longer exists,
+  gets `dead`, and `record_probe` charges a penalty against an innocent
+  endpoint every 5 minutes, climbing the ladder to 24h and corrupting what
+  `census.py` reads.
+- A stale `exit_ip` colliding with a live lane then fires
+  `_replace(13, "duplicate-unverified")`, writing `wg13.conf` and restarting a
+  container that is not there.
+- `tick_fast` is the quiet one: `server_status("vpn13")` finds no row and
+  returns `UNKNOWN`, which is never `DOWN`.
+
+`reconcile_lanes` therefore drops and logs any lane record above `lane_count`
+before the first tick (`pruned N lane record(s) above lane_count 12`). Endpoint
+records are untouched — the state file is a cumulative accumulator and the
+prune removes lanes, not evidence.
+
+## Lane DNS
+
+The lane template sets **no `DNS =` line**. Lanes resolve through the Docker
+host's resolvers rather than the provider's in-tunnel DNS, which makes them
+consistent with `host-exit` (which mounts no config at all) and removes a real
+failure mode: a provider DNS outage used to fail every request through a lane
+whose tunnel was perfectly healthy.
+
+Three things that look like they depend on that line and do not:
+
+- **Endpoint resolution.** `wg` resolves `Endpoint = host:51820` itself at
+  bring-up, and a fresh container always starts from Docker's `resolv.conf`.
+- **The A-record tell.** `loop._ensure_resolved` runs in the manager container,
+  which mounts no WireGuard config.
+- **Docker's embedded resolver** is at `127.0.0.11` — loopback, so
+  `AllowedIPs = 0.0.0.0/0` does not capture it.
+
+What does change: after the tunnel is up, tinyproxy's lookups for
+`musicbrainz.org`, `api.discogs.com` and `www.cloudflare.com` go to the host's
+resolvers. The lookup and the connection now originate on different networks;
+for these three hosts that is immaterial — the Cloudflare trace reports the
+*connection's* source address regardless of which edge answered — but it is the
+thing to suspect if a lane starts failing in a way its exit IP does not
+explain. Note this delivers *your* DNS only if the Docker host's
+`/etc/resolv.conf` points at it; to pin a resolver regardless of host config,
+put `DNS = <address>` back in the template instead.
+
+### Applying a template change to lanes already running
+
+`render_conf` copies the template verbatim except the `Endpoint` line, so
+existing `wireguard/wgN.conf` files keep whatever the template said when they
+were written and only pick up a change when next swapped. To apply one now:
+
+1. `docker compose down` — deleting bind-mounted files under running
+   containers is the thing to avoid.
+2. Delete every `wireguard/wg*.conf`, including `wg-probe.conf` and, on a host
+   that ran at `lane_count` 14, `wg13.conf` and `wg14.conf`.
+3. `docker compose up -d`.
+
+`bootstrap` re-renders each missing conf from `state.lanes[lane].endpoint`
+before falling back to seeds, so **endpoint assignments are preserved, not
+reshuffled**, and it iterates `range(1, lane_count + 1)`, so 13 and 14 are not
+recreated.
 
 ## Exit address family, and rotating endpoints
 

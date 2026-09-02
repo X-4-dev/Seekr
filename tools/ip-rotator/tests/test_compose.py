@@ -108,6 +108,31 @@ def test_haproxy_waits_for_the_static_lanes(services):
         assert name in services["haproxy"]["depends_on"]
 
 
+def test_the_lane_template_sets_no_dns():
+    """Lanes resolve through the Docker host's resolvers, not the provider's
+    in-tunnel DNS.
+
+    What does NOT depend on this line, each of which looks like it might:
+    `wg` resolves Endpoint itself at bring-up and a fresh container always
+    starts from Docker's resolv.conf, so endpoint resolution never used it;
+    loop._ensure_resolved runs in the manager container, which mounts no
+    WireGuard config; and Docker's resolver at 127.0.0.11 is loopback, so
+    AllowedIPs = 0.0.0.0/0 does not capture it.
+
+    What it buys: a provider DNS outage currently fails every request through a
+    lane whose tunnel is perfectly healthy.
+    """
+    template = os.path.join(ROOT, "vpn-confs", "wg0.conf")
+    if not os.path.exists(template):
+        pytest.skip("vpn-confs/ is gitignored; the template exists only on a host")
+    with io.open(template, encoding="utf-8") as fh:
+        body = fh.read()
+    assert "Endpoint" in body, "a template with no Endpoint line is not a template"
+    for line in body.splitlines():
+        assert not line.strip().startswith("DNS"), \
+            f"the lane template still pins a resolver: {line.strip()!r}"
+
+
 def test_the_manager_cannot_name_a_static_lane_container(services):
     """The structural half of the isolation invariant: DockerControl builds
     container names from lane_container_prefix, so the swap path can never
