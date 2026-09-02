@@ -69,20 +69,17 @@ def test_proxy_url_is_the_server_name():
     assert monitor.proxy_url("la1") == "http://la1:8888"
 
 
-def test_a_passing_check_records_the_exit_and_touches_nothing():
-    """reset() first, because that is how main() drives it: the startup ready
-    is what makes a healthy steady state issue no commands at all."""
+def test_a_passing_check_records_the_exit_and_keeps_the_lane_ready():
     haproxy = FakeHaproxy()
-    monitor = build(haproxy, checker_returning(("la1", [ok("198.51.100.1")]),
-                                               ("la2", [ok("198.51.100.2")])))
-    monitor.reset()
-    haproxy.states.clear()
+    monitor = build_ready(haproxy, checker_returning(("la1", [ok("198.51.100.1")]),
+                                                     ("la2", [ok("198.51.100.2")])))
     monitor.tick(T0)
 
     assert monitor.lanes["la1"].status == "ok"
     assert monitor.lanes["la1"].exit_ip == "198.51.100.1"
     assert monitor.lanes["la1"].drained is False
-    assert haproxy.states == [], "a healthy lane needs no admin command"
+    # `ready` is re-asserted rather than assumed -- see _apply's docstring.
+    assert haproxy.states == [("la1", "ready"), ("la2", "ready")]
 
 
 def test_a_failed_check_drains_the_lane():
@@ -108,25 +105,116 @@ def test_a_leak_drains_the_lane():
     assert ("la1", "drain") in haproxy.states
 
 
+def test_an_ipv6_exit_drains_a_static_lane():
+    """`ipv6` is a status with special meaning elsewhere, and the difference is
+    deliberate.
+
+    For a ROTATOR endpoint it is neither success nor failure: a penalty would
+    make is_available() false, the sweep would stop probing it, and the ongoing
+    measurement that would reveal a re-homed endpoint would stop. A static lane
+    has no penalty ladder, is never swept and is never chosen -- so there is
+    nothing to protect, and MusicBrainz has no IPv6 service, so the lane cannot
+    serve. Drain it.
+    """
+    haproxy = FakeHaproxy()
+    v6 = ProbeResult("x", "ipv6", exit_ip="2a01:4f8::1",
+                     detail="exit is IPv6 and lanes are IPv4-only")
+    monitor = build_ready(haproxy, checker_returning(("la1", [v6]), ("la2", [ok()])))
+    monitor.tick(T0)
+
+    assert ("la1", "drain") in haproxy.states
+    assert monitor.lanes["la1"].status == "ipv6"
+
+
+def test_a_blocked_exit_drains_a_static_lane():
+    """429/403 from an upstream means the lane cannot serve, whatever the
+    tunnel is doing."""
+    haproxy = FakeHaproxy()
+    blocked = ProbeResult("x", "blocked", exit_ip="203.0.113.16",
+                          detail="trace returned 429")
+    monitor = build_ready(haproxy, checker_returning(("la1", [blocked]), ("la2", [ok()])))
+    monitor.tick(T0)
+
+    assert ("la1", "drain") in haproxy.states
+
+
 def test_a_recovered_lane_is_returned_to_rotation():
     haproxy = FakeHaproxy()
     monitor = build_ready(haproxy, checker_returning(("la1", [dead(), ok()]), ("la2", [ok()])))
     monitor.tick(T0)
     monitor.tick(T0 + 300)
 
-    assert haproxy.states == [("la1", "drain"), ("la1", "ready")]
+    assert haproxy.states == [("la1", "drain"), ("la2", "ready"),
+                              ("la1", "ready"), ("la2", "ready")]
     assert monitor.lanes["la1"].drained is False
     assert monitor.lanes["la1"].consecutive_failures == 0
 
 
-def test_an_already_drained_lane_is_not_drained_again():
+def test_a_still_failing_lane_re_asserts_the_drain_every_tick():
+    """Idempotent by design, not wasteful.
+
+    HAProxy's admin states live in its process, not on disk, so a restarted
+    HAProxy comes back with every server `ready`. If the monitor skipped the
+    command because it believed the lane was already drained, that broken lane
+    would be back in rotation until the DESIRED state changed -- which for a
+    permanently broken lane never happens. See the restart test below.
+    """
     haproxy = FakeHaproxy()
     monitor = build_ready(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
     monitor.tick(T0)
     monitor.tick(T0 + 300)
 
-    assert haproxy.states == [("la1", "drain")]
+    assert haproxy.states == [("la1", "drain"), ("la2", "ready"),
+                              ("la1", "drain"), ("la2", "ready")]
     assert monitor.lanes["la1"].consecutive_failures == 2
+
+
+def test_the_drain_survives_a_haproxy_restart():
+    """The gap this closes, found while writing the live verification script.
+
+    Recreating the HAProxy container resets every server to `ready`. The
+    monitor cannot observe that, so the only safe behaviour is to keep
+    asserting the state it wants.
+    """
+    haproxy = FakeHaproxy()
+    monitor = build_ready(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+    monitor.tick(T0)
+    assert ("la1", "drain") in haproxy.states
+
+    # HAProxy restarts: a brand new process that has forgotten every admin state.
+    restarted = FakeHaproxy()
+    monitor.haproxy = restarted
+    monitor.tick(T0 + 300)
+
+    assert ("la1", "drain") in restarted.states, \
+        "a broken lane silently returned to rotation after HAProxy restarted"
+
+
+def test_the_log_stays_quiet_while_nothing_changes():
+    """Re-asserting the command must not also re-emit the warning every tick --
+    that is what `applied` is for."""
+    import logging
+    haproxy = FakeHaproxy()
+    monitor = build_ready(haproxy, checker_returning(("la1", [dead()]), ("la2", [ok()])))
+
+    logger = logging.getLogger("rotator.static")
+    records = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = Collect()
+    logger.addHandler(handler)
+    try:
+        monitor.tick(T0)
+        monitor.tick(T0 + 300)
+        monitor.tick(T0 + 600)
+    finally:
+        logger.removeHandler(handler)
+
+    drains = [r for r in records if "failed verification" in r.getMessage()]
+    assert len(drains) == 1, f"expected one drain warning, got {len(drains)}"
 
 
 def test_a_failure_is_confirmed_before_it_is_believed():
@@ -146,7 +234,8 @@ def test_a_failure_is_confirmed_before_it_is_believed():
     monitor.tick(T0)
 
     assert calls == ["la1", "la1"], "a failure must be re-checked once"
-    assert haproxy.states == [], "the retry passed, so nothing was drained"
+    assert haproxy.states == [("la1", "ready")], \
+        "the retry passed, so the lane stays ready and is never drained"
 
 
 def test_the_check_never_spends_the_admission_burst():

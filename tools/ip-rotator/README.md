@@ -564,6 +564,21 @@ failing check found `drained` already true, skipped the drain, and left a
 Unknown is neither state, so it retries in whichever direction the next check
 calls for.
 
+**The command is re-asserted every tick, not only on change.** HAProxy's admin
+states live in its process, not on disk, so a restarted HAProxy comes back with
+every server `ready` — and the manager cannot observe that. Issuing the command
+only when the desired state changed would leave a drained, broken lane back in
+rotation until the desired state changed again, which for a permanently broken
+lane is never. Re-asserting also heals a command lost to a transient socket
+error, or one overridden by hand. It costs one line on a unix socket per lane
+per verify interval. `applied` still gates the *log*, so a lane that stays
+broken warns once rather than every five minutes.
+
+A consequence worth knowing: **the manager owns these two servers' admin
+state.** Setting `la1` to `drain` or `maint` by hand will be overridden within
+one verify interval. Stop the manager first if you need to hold one out
+manually.
+
 ### Two invariants
 
 **Nothing about a static lane is written to `State`.** `scoring._eligible`
@@ -674,12 +689,28 @@ were written and only pick up a change when next swapped. To apply one now:
    containers is the thing to avoid.
 2. Delete every `wireguard/wg*.conf`, including `wg-probe.conf` and, on a host
    that ran at `lane_count` 14, `wg13.conf` and `wg14.conf`.
-3. `docker compose up -d`.
+3. **`docker compose up rotator-init`** — on its own, and wait for it to exit 0.
+4. `docker compose up -d`.
+
+**Step 3 is not optional, and skipping it fails in a confusing way.** Going
+straight to `up -d` with the confs deleted makes `rotator-init` die with
+`IsADirectoryError: '/wireguard/wg1.conf'`, and then every lane restart-loops on
+its `depends_on`. The `depends_on: rotator-init: service_completed_successfully`
+does **not** protect you: Compose **creates** all containers before starting
+any, and creating a container whose bind-mount source is missing is what makes
+Docker create a **directory** at that path. By the time `rotator-init` runs,
+thirteen directories are already sitting where its files should go. Measured
+2026-09-02, doing exactly this.
+
+Bringing `rotator-init` up alone creates no lane containers, so nothing else can
+claim those paths first. Same reason a genuinely fresh host must run it before
+the first full `up`.
 
 `bootstrap` re-renders each missing conf from `state.lanes[lane].endpoint`
 before falling back to seeds, so **endpoint assignments are preserved, not
-reshuffled**, and it iterates `range(1, lane_count + 1)`, so 13 and 14 are not
-recreated.
+reshuffled** — verified on 2026-09-02, all 12 lanes came back on the endpoints
+they held. It iterates `range(1, lane_count + 1)`, so 13 and 14 are not
+recreated and their endpoints return to the candidate pool.
 
 ## Exit address family, and rotating endpoints
 
@@ -863,6 +894,44 @@ lane is **left drained** rather than returned to service.
 Failure-driven swaps ignore the hourly upgrade budget — a dead lane must always
 be replaceable. Opportunistic upgrades are capped (default 2/hour) and require
 the margin to hold across 3 consecutive sweeps.
+
+## Backend hostname re-resolution
+
+`haproxy.cfg` has a `resolvers docker` section pointed at Docker's embedded
+resolver, and **every** `server` line carries
+`resolvers docker init-addr libc,none`. Without it HAProxy resolves each
+`server <name> <name>:8888` exactly once, at config-parse time, and keeps that
+address for the life of the process.
+
+That is not merely stale — it is dangerous, because Docker **reuses** a stopped
+container's IP. Measured 2026-09-02 during the static-lane drive:
+
+1. `la1`'s container was stopped.
+2. Docker freed its address, `172.20.0.5`.
+3. The sweep restarted the probe container, and it was given `172.20.0.5`.
+4. HAProxy went on reporting `la1` as **UP** with `check_status=L7OK` — it was
+   health-checking the probe, and would have routed production traffic into it.
+
+The probe is deliberately absent from the backend and must never carry
+production traffic; it would also have had its own measurements contaminated.
+`test_probe_is_not_in_the_haproxy_backend` cannot catch this, because the
+config was innocent — the *binding* drifted at runtime.
+
+**The static lanes make this far more reachable.** Nothing ever restarts
+`la1`/`la2` — that is the whole point of them — so a stopped one stays stopped
+and its address stays reusable indefinitely. A vpn lane's exposure is short only
+because the manager restarts it quickly.
+
+The `hold` values are deliberately short (10s): the objective is to *notice* a
+name that stopped resolving, and long holds would preserve exactly the stale
+mapping the section exists to end. `init-addr libc,none` lets HAProxy **start**
+when a name does not resolve yet — it logs `could not resolve address 'la1',
+disabling server` and boots — instead of refusing to start, which is what makes
+bringing up part of the stack possible.
+
+**What caught it anyway:** the manager's own check resolves `http://la1:8888`
+per request, so it saw the truth while HAProxy did not, and drained the lane.
+For four minutes HAProxy said `UP` about a container that was not running.
 
 ## The HAProxy admin socket
 

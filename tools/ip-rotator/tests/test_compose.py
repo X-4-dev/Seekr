@@ -71,6 +71,33 @@ def test_probe_is_not_in_the_haproxy_backend(haproxy_cfg):
     assert "vpn-probe" not in haproxy_cfg and "vpn_probe" not in haproxy_cfg
 
 
+def test_every_backend_re_resolves_its_hostname(haproxy_cfg):
+    """Otherwise HAProxy keeps whatever address a name had at config-parse time,
+    forever -- and Docker reuses a stopped container's IP.
+
+    Measured 2026-09-02: la1 was stopped, Docker freed 172.20.0.5, the sweep
+    restarted the probe container and it took that address. HAProxy went on
+    reporting `la1` UP with check_status=L7OK while checking the PROBE, which
+    is deliberately absent from this backend and must never carry production
+    traffic. `test_probe_is_not_in_the_haproxy_backend` above cannot see that,
+    because the config was innocent -- the binding drifted at runtime.
+
+    Worst for the static lanes: nothing ever restarts la1/la2, so a stopped one
+    stays stopped and its address stays reusable indefinitely.
+    """
+    assert "resolvers docker" in haproxy_cfg, "no resolvers section"
+    assert "nameserver dns 127.0.0.11:53" in haproxy_cfg, \
+        "must use Docker's embedded resolver"
+    servers = [ln for ln in haproxy_cfg.splitlines() if ln.strip().startswith("server ")]
+    assert servers, "no server lines found"
+    for line in servers:
+        assert "resolvers docker" in line, f"server never re-resolves: {line.strip()!r}"
+        # `none` as the last init-addr fallback lets HAProxy START when a name
+        # does not resolve yet, instead of refusing to boot -- which is what
+        # makes bringing up a partial stack possible at all.
+        assert "init-addr libc,none" in line, f"server has no init-addr: {line.strip()!r}"
+
+
 def test_haproxy_backend_is_twelve_lanes_plus_the_static_exits(haproxy_cfg):
     assert haproxy_cfg.count("server vpn") == 12
     for name in STATIC:

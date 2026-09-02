@@ -70,14 +70,23 @@ class StaticLaneMonitor:
         return f"http://{name}:8888"
 
     def _apply(self, health: StaticLaneHealth, desired: str) -> None:
-        """Move HAProxy to `desired`, unless it is already known to be there.
+        """Assert `desired` on HAProxy, EVERY tick, whatever we think it holds.
 
-        A failed command leaves `applied` unknown rather than assumed, so the
-        next tick issues whatever the state then calls for -- in EITHER
-        direction. This is the whole reason the field is not a bool.
+        Deliberately not conditional on `health.applied`. HAProxy's admin states
+        live in its process, not on disk, so a restarted HAProxy comes back with
+        every server `ready` -- while this process still believes it drained one.
+        Skipping the command because "it is already drained" would then leave a
+        broken lane back in rotation until the next failure changed the desired
+        state, which for a permanently broken lane is never.
+
+        Re-asserting also heals a command that was lost for any other reason: a
+        transient socket error, or someone setting the state by hand. It costs
+        one line on a unix socket per lane per verify interval.
+
+        `applied` therefore records what HAProxy is KNOWN to hold, for /status
+        and to keep the log quiet, but it never gates the command. A failed
+        command records None -- unknown -- which is neither state.
         """
-        if health.applied == desired:
-            return
         try:
             self.haproxy.set_server_state(health.name, desired)
             health.applied = desired
