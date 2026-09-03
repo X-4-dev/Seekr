@@ -202,6 +202,41 @@ Describe 'Get-PnFleet' {
         }
     }
 
+    It 'FALLS BACK TO THE CACHE with a fleet of TWO, which is what a fleet is' {
+        # THE SINGLE-WORKER FIXTURE ABOVE CANNOT SEE THIS, and that is the point.
+        # ConvertTo-Json writes a one-element array as a bare object, which
+        # round-trips cleanly. A two-element array stays an array -- and reading it
+        # back with an INLINE @(ConvertFrom-Json ...) collects ONE pipeline object,
+        # the whole array, so the fleet came back as a single unusable element and
+        # every cache fallback threw. That is D17's fail-OPEN failing closed, in
+        # exactly the outage it exists for.
+        #
+        # Measured against the live registry 2026-09-04, with both stacks registered.
+        # No unit test in this file caught it, because every fixture had one worker.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Write-PnLog {}
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'stack1'; base_url = 'http://100.64.10.12:8265'
+                       host_key = 'hk1'; enabled = 1; departed_at = $null }
+                    @{ name = 'stack2'; base_url = 'http://100.64.10.13:8265'
+                       host_key = 'hk2'; enabled = 1; departed_at = $null }) } }
+            Get-PnFleet -Config $c | Out-Null
+
+            Mock Invoke-RestMethod { throw 'connection refused' }
+            $fleet = Get-PnFleet -Config $c
+            $fleet.Ok        | Should -BeFalse
+            $fleet.FromCache | Should -BeTrue
+            @($fleet.Sources).Count | Should -Be 2
+            @($fleet.Sources).Name  | Should -Be @('stack1', 'stack2')
+            @($fleet.Present).Count | Should -Be 2
+            # Each fingerprint survives the round trip on its own source, which is
+            # what the collapsed shape destroyed.
+            $fleet.Sources[1].SshHostKeyFingerprint | Should -Be 'hk2'
+        }
+    }
+
     It 'reports no fleet when the read fails and there is no cache' {
         # A first-ever start with Seekr down. Correct: PN has never been told
         # any host exists, and inventing one would be worse than saying so.

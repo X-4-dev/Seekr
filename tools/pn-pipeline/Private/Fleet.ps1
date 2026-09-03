@@ -68,7 +68,22 @@ function Get-PnFleet {
         if (Test-Path -LiteralPath $cache) {
             try {
                 $raw = [string](Get-Content -LiteralPath $cache -Raw)
-                $workers = @(ConvertFrom-Json -InputObject $raw)
+                # ASSIGNED FIRST, THEN WRAPPED, and the two lines cannot be folded
+                # into one. ConvertFrom-Json does NOT enumerate: it writes a parsed
+                # JSON array to the pipeline as ONE object. So
+                # `@(ConvertFrom-Json ...)` collects a single item and hands back an
+                # array whose only element is the whole array, while
+                # `$p = ConvertFrom-Json ...; @($p)` sees an Object[] and leaves it
+                # alone.
+                #
+                # MEASURED against the live registry, 2026-09-04. It bites at TWO
+                # workers and not at one -- ConvertTo-Json writes a single-element
+                # array as a bare object, which round-trips correctly -- so a
+                # one-worker test fixture cannot see it and a real fleet always can.
+                # The effect was that every cache fallback threw, which is D17's
+                # fail-OPEN failing closed in precisely the outage it exists for.
+                $parsed  = ConvertFrom-Json -InputObject $raw
+                $workers = @($parsed)
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
                     -Message ("could not read the fleet from Seekr ($err); " +
                               "using the last known fleet from cache. Nothing " +

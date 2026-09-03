@@ -138,16 +138,16 @@ credentials, set `DownloadSession` and the SSH settings above are ignored.
 
 ### Gathering from several download stacks
 
-`Sources` / `Destination` replace the single-host `SshHost` + `CompletedPath` +
-`MusicDownloadPath` keys when the pipeline gathers from a fleet:
+Set `SeekrUrl` and the pipeline gets its stacks **from Seekr**, not from this file. Each
+download stack registers itself on startup and de-registers on shutdown, and PN reads
+`GET /downloader/workers` before every Assemble. Standing a stack up or taking it down is
+`docker compose up -d` / `docker compose down`, and nothing here changes:
 
 ```powershell
-Sources = @(
-    @{ Name = 'stack1'; SshHost = 'one.tailnet.example'; CompletedPath = '/completed'
-       SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...' }
-    @{ Name = 'stack2'; SshHost = 'two.tailnet.example'; CompletedPath = '/completed'
-       SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...' }
-)
+SeekrUrl            = 'http://100.64.10.10:8001'
+SeekrApiKey         = 'the same key the stacks use'
+SeekrTimeoutSeconds = 10
+CompletedPath       = '/completed'          # inherited by every stack
 Destination = @{
     SshHost = 'store.tailnet.example'
     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
@@ -155,10 +155,62 @@ Destination = @{
 }
 ```
 
-Each source needs a `Name` and a `CompletedPath`; anything else it does not state is
-inherited from the top level, so a fleet whose stacks share a key and a port writes them
-once. **The single-host form above keeps working unchanged** — it is read as one source
-called `default` that shares its host with the destination, which is what it always meant.
+Per stack, PN derives what it needs and holds none of it:
+
+| Fact | Where it comes from |
+|---|---|
+| `Name` | the stack's `worker_name` |
+| `SshHost` | the host component of the row's `base_url` |
+| `SshHostKeyFingerprint` | `[Seekr] ssh_host_key_fingerprint` in **that stack's** `config.ini`, sent at check-in |
+| `CompletedPath` | the top-level one above |
+| everything else | the shared SSH settings, written once |
+
+Get a new stack's fingerprint **before** it can register — it cannot check in without one,
+and it is not in PN's config to be scanned from:
+
+```powershell
+.\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12
+```
+
+`Sources` still exists as an **optional per-stack override list**, and is normally absent.
+It is not a switch and not a filter: an entry for a stack Seekr does not report produces no
+source at all, because the registry decides membership and this only decides details. It
+exists because deriving `SshHost` from `base_url` couples PN's SSH target to Soularr's API
+address — true on this deployment, and wrong the day a stack's Soularr sits behind a
+reverse proxy.
+
+```powershell
+Sources = @( @{ Name = 'stack1'; SshHost = 'behind-a-proxy.tailnet.example' } )
+```
+
+**A hand-written `Sources` inventory with no `SeekrUrl` also still works**, exactly as it
+did — each entry naming its own `SshHost` and fingerprint — except that `CompletedPath` is
+now inherited from the top level unless the entry states its own. **And the single-host
+form keeps working unchanged**: it is read as one source called `default` that shares its
+host with the destination, which is what it always meant. A config with no `SeekrUrl` never
+contacts Seekr at all.
+
+**A stack that is disabled in Seekr, paused, or held by its disk gate is still gathered
+from.** None of those stop it downloading — they only stop Seekr sending it work — so it
+still holds completed albums that only PN can move. Where the disk gate is what closed
+admission, skipping it would *deadlock* the stack, because the space the gate is waiting
+for is the space PN's gather frees. Assemble names such a stack and says in the same line
+that it is still gathering from it.
+
+**A stack that shuts down is drained, then retired.** Departure is a state, not a delete:
+the container stopped but `/completed` is a host directory and sshd is the host's, so PN
+keeps gathering until a **successful, empty** enumeration proves there is nothing left —
+at which point it says so and stops contacting it. An unreachable source is never read as
+an empty one. If a departed stack cannot be listed **twice running**, it is retired
+`unconfirmed` with a warning that it may still hold albums; starting the stack again is all
+it takes to put it back on the drain list. Retirement is never written to disk, so a
+watcher restart forgets it and costs one listing.
+
+**If Seekr cannot be reached, PN keeps working** from `state\fleet-cache.json` — the last
+fleet it saw — and says so once per tick. Nothing is treated as departed or retired on a
+tick whose registry read failed. Only *facts* are cached: the retired set and the
+failure counter live in memory and never reach that file. A first-ever start with Seekr
+down has no cache and therefore no fleet, and says so rather than inventing one.
 
 **The `Name` is not cosmetic.** It is written onto every album in the batch manifest, it
 selects the connection a pull uses, and it scopes the local staging directory. Two stacks
@@ -174,9 +226,16 @@ plain `<PnInputDir>\Artist\Album` it has always had, so an upgrade does not re-p
 everything already in flight. Note that `_src_<name>\` adds to the path length Platinum
 Notes has to open — see `MaxOutputPathLength` below, which measures the scoped path.
 
-`.\pn-pipeline.ps1 scan-hostkey` prints a fingerprint for **every** endpoint — each source
-and the destination — with the line to paste into that endpoint's own block. An endpoint
-that will not answer is reported and the rest are still scanned.
+`.\pn-pipeline.ps1 scan-hostkey` prints a fingerprint for **every** endpoint it knows
+about, with the line to paste in. An endpoint that will not answer is reported and the rest
+are still scanned. Under a registry-driven config the sources' fingerprints are already on
+their Seekr rows, so what it scans is the destination — use `-SshHost <address>` for a
+stack that has not registered yet.
+
+The string is used **byte for byte**: it is pasted into the stack's `config.ini`, travels
+to Seekr unchanged and is handed to WinSCP unchanged. Nothing reformats it, deliberately —
+an ed25519 key is 255 bits to WinSCP and 256 to `ssh-keygen -lf`, and a conversion is where
+that mismatch would get in.
 
 **An unreachable source is skipped, not treated as empty.** Assemble logs
 `skipped N unreachable source(s): <name> (<why>) - their albums are NOT in this batch` and
