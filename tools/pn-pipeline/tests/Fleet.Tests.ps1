@@ -391,47 +391,77 @@ Describe 'Assemble drains a departed stack, then retires it' {
             SeekrUrl = 'http://100.64.10.10:8001'; SeekrApiKey = 'k'
             SeekrTimeoutSeconds = 10; StateDir = "$TestDrive"
             LogDir = "$TestDrive"; BatchTargetTracks = 500; BatchMaxGB = 60
+            # Assemble runs to its END in the tests whose selection is non-empty --
+            # disk headroom, manifest, save -- so it needs somewhere to measure and
+            # somewhere to write. Without these the phase throws on fixture shape
+            # rather than on anything under test.
+            BatchesDir = (Join-Path "$TestDrive" 'batches')
+            PnInputDir = (Join-Path "$TestDrive" 'in')
+            PnOutputDir = (Join-Path "$TestDrive" 'out')
+            DiskMarginGB = 0
+        }
+        foreach ($d in @($script:cfg.BatchesDir, $script:cfg.PnInputDir, $script:cfg.PnOutputDir)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
         }
         # Get-PnBatchSelection is mocked in every test below, so this is only ever
         # the object Invoke-PnAssemblePhase normalises on the way in.
         $script:ts = [PSCustomObject]@{}
+
+        # A REAL unit shape. The plan's fixtures used bare integers, which reach
+        # `Measure-Object -Property TrackCount` and fail there on the fixture rather
+        # than on anything the test is about.
+        $script:unit = [PSCustomObject]@{
+            TrackCount = 1; Bytes = 1024
+            Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1
+                                          Bytes = 1024; Source = 'stack2' })
+        }
+
+        # BUILT OUT HERE AND PASSED IN, not called from inside InModuleScope: a
+        # function defined in this file's BeforeAll lives in the TEST session state,
+        # and InModuleScope runs in the MODULE's, where it does not exist. The symptom
+        # is "The term 'New-FakeFleet' is not recognized", which reads like a typo.
+        # Rebuilt per test, because several tests mutate what they are handed.
+        $script:fPD   = New-FakeFleet -Present @('stack1') -Departed @('stack2')
+        $script:fBoth = New-FakeFleet -Present @('stack1','stack2') -Departed @()
+        $script:fP1   = New-FakeFleet -Present @('stack1') -Departed @()
     }
 
     It 'GATHERS from a departed stack that still has albums' {
         # THE DRAIN. Indistinguishable from ordinary gathering except in what
         # the log says -- and it is the whole reason departure is a state
         # rather than a delete.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             $script:sawRetired = @('never called')
             Mock Get-PnBatchSelection {
                 $script:sawRetired = @($RetiredSources)
-                [PSCustomObject]@{ Source='inventory'; Units=@(1,2)
+                [PSCustomObject]@{ Source='inventory'; Units=@($u,$u)
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1') -Departed @('stack2')) `
-                -Now (Get-Date) | Out-Null
-            $script:sawRetired | Should -Not -Contain 'stack2'
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2
+                    AnsweredSources=@("stack1","stack2") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fPD -Now (Get-Date) | Out-Null
+            $script:sawRetired | Should -Not -Contain "stack2"
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
         }
     }
 
     It 'RETIRES a departed stack that answered and was empty' {
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@('stack2')
-                    SourcesAnswered=2 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1') -Departed @('stack2')) `
-                -Now (Get-Date) | Out-Null
+                    SkippedReasons=@{}; EmptySources=@("stack2")
+                    SourcesAnswered=2; AnsweredSources=@("stack1","stack2") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fPD -Now (Get-Date) | Out-Null
             (Get-PnRetired)['stack2'] | Should -Be 'drained'
         }
     }
@@ -440,25 +470,27 @@ Describe 'Assemble drains a departed stack, then retires it' {
         # UNREACHABLE IS NOT EMPTY. Reading it as empty retires a stack with
         # albums still on its disk -- the one outcome drain-first exists to
         # prevent, and the only irreversible failure in this design.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@('stack2')
-                    FaultedSources=@(); SkippedReasons=@{stack2='refused'}
-                    EmptySources=@(); SourcesAnswered=1 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1') -Departed @('stack2')) `
-                -Now (Get-Date) | Out-Null
+                    FaultedSources=@(); SkippedReasons=@{stack2="refused"}
+                    EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fPD -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
         }
     }
 
     It 'retires it on the SECOND consecutive failure, as unconfirmed' {
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             $script:lines = New-Object System.Collections.ArrayList
             Mock Write-PnLog { [void]$script:lines.Add($Message) }
             Mock Write-PnHeartbeat {}
@@ -466,9 +498,9 @@ Describe 'Assemble drains a departed stack, then retires it' {
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@('stack2')
-                    FaultedSources=@(); SkippedReasons=@{stack2='refused'}
-                    EmptySources=@(); SourcesAnswered=1 } }
-            $fleet = New-FakeFleet -Present @('stack1') -Departed @('stack2')
+                    FaultedSources=@(); SkippedReasons=@{stack2="refused"}
+                    EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
+            $fleet = $fPD
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
@@ -480,27 +512,30 @@ Describe 'Assemble drains a departed stack, then retires it' {
     It 'RESETS the failure counter on a successful listing' {
         # Otherwise two failures a week apart, with successful drains between
         # them, retire a healthy host that is still yielding albums.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
-            $fleet = New-FakeFleet -Present @('stack1') -Departed @('stack2')
+            $fleet = $fPD
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@('stack2')
-                    FaultedSources=@(); SkippedReasons=@{stack2='x'}
-                    EmptySources=@(); SourcesAnswered=1 } }
+                    FaultedSources=@(); SkippedReasons=@{stack2="x"}
+                    EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             Mock Get-PnBatchSelection {
-                [PSCustomObject]@{ Source='inventory'; Units=@(1)
+                [PSCustomObject]@{ Source="inventory"; Units=@($u)
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2 } }
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2
+                    AnsweredSources=@("stack1","stack2") } }
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@('stack2')
-                    FaultedSources=@(); SkippedReasons=@{stack2='x'}
-                    EmptySources=@(); SourcesAnswered=1 } }
+                    FaultedSources=@(); SkippedReasons=@{stack2="x"}
+                    EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
         }
@@ -509,24 +544,29 @@ Describe 'Assemble drains a departed stack, then retires it' {
     It 'does NOT retire a departed source that was never VISITED' {
         # The batch filled first and the loop broke. Nothing was learned about
         # it, and "not looked at" must never read as "empty".
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Mock Get-PnBatchSelection {
-                [PSCustomObject]@{ Source='inventory'; Units=@(1,2,3)
+                [PSCustomObject]@{ Source="inventory"; Units=@($u,$u,$u)
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1') -Departed @('stack2')) `
-                -Now (Get-Date) | Out-Null
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1
+                    # stack2 is in NEITHER list: the batch filled and the loop
+                    # broke before reaching it. Nothing was learned.
+                    AnsweredSources=@("stack1") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fPD -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
         }
     }
 
     It 'NEVER CONTACTS a retired host again' {
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Set-PnRetired -Name 'stack2' -Reason 'drained'
@@ -535,10 +575,8 @@ Describe 'Assemble drains a departed stack, then retires it' {
                 $script:sawRetired = @($RetiredSources)
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1') -Departed @('stack2')) `
-                -Now (Get-Date) | Out-Null
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fPD -Now (Get-Date) | Out-Null
             $script:sawRetired | Should -Contain 'stack2'
         }
     }
@@ -547,18 +585,18 @@ Describe 'Assemble drains a departed stack, then retires it' {
         # The ONE way back in, and it carries an explicit statement from the
         # fleet. Starting the stack is the operator gesture that means "this
         # host is mine again".
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Set-PnRetired -Name 'stack2' -Reason 'drained'
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2 } }
-            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet (New-FakeFleet `
-                -Present @('stack1','stack2') -Departed @()) `
-                -Now (Get-Date) | Out-Null
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=2; AnsweredSources=@("stack1") } }
+            Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fBoth -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
         }
     }
@@ -566,16 +604,18 @@ Describe 'Assemble drains a departed stack, then retires it' {
     It 'claims NOTHING about the registry when the read failed' {
         # A read that did not happen supports no claim: no source is departed,
         # drained or retired on a tick PN could not read the fleet.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@('stack2')
-                    SourcesAnswered=2 } }
-            $fleet = New-FakeFleet -Present @('stack1') -Departed @('stack2')
+                    SkippedReasons=@{}; EmptySources=@("stack2")
+                    SourcesAnswered=2; AnsweredSources=@("stack1","stack2") } }
+            $fleet = $fPD
             $fleet.Ok = $false
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             (Get-PnRetired).Keys | Should -Not -Contain 'stack2'
@@ -585,8 +625,10 @@ Describe 'Assemble drains a departed stack, then retires it' {
     It 'names a disabled stack AND says it is still being gathered from' {
         # An operator reading "disabled" beside a source name will assume it
         # was skipped and go looking for albums they think were stranded.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             $script:lines = New-Object System.Collections.ArrayList
             Mock Write-PnLog { [void]$script:lines.Add($Message) }
             Mock Write-PnHeartbeat {}
@@ -594,8 +636,8 @@ Describe 'Assemble drains a departed stack, then retires it' {
             Mock Get-PnBatchSelection {
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1 } }
-            $fleet = New-FakeFleet -Present @('stack1') -Departed @()
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
+            $fleet = $fP1
             $fleet.Disabled = @('stack1')
             Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Fleet $fleet -Now (Get-Date) | Out-Null
             $joined = $script:lines -join "`n"
@@ -607,8 +649,10 @@ Describe 'Assemble drains a departed stack, then retires it' {
     It 'still assembles when no Fleet is supplied at all' {
         # A single-host config has no registry. Assemble must behave exactly as it
         # did before chunk 5 -- no drain bookkeeping, no retirement, no new lines.
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts } {
-            param($c, $ts)
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg; ts = $script:ts
+                                                fPD = $script:fPD; fBoth = $script:fBoth
+                                                fP1 = $script:fP1; u = $script:unit } {
+            param($c, $ts, $fPD, $fBoth, $fP1, $u)
             Mock Write-PnLog {}; Mock Write-PnHeartbeat {}
             Clear-PnRetired
             $script:sawRetired = @('never called')
@@ -616,7 +660,7 @@ Describe 'Assemble drains a departed stack, then retires it' {
                 $script:sawRetired = @($RetiredSources)
                 [PSCustomObject]@{ Source='inventory'; Units=@()
                     Unstageable=@(); SkippedSources=@(); FaultedSources=@()
-                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1 } }
+                    SkippedReasons=@{}; EmptySources=@(); SourcesAnswered=1; AnsweredSources=@("stack1") } }
             $r = Invoke-PnAssemblePhase -Config $c -TransferSet $ts -Now (Get-Date)
             $r.Outcome | Should -Be 'idle'
             @($script:sawRetired).Count | Should -Be 0
@@ -640,12 +684,23 @@ Describe 'Regression guards - the shape a revert would take' {
             param($c)
             Clear-PnRetired
             Set-PnRetired -Name 'stack2' -Reason 'drained'
-            Mock Invoke-RestMethod { @{ workers = @() } }
+            # A NON-EMPTY fleet, deliberately. With no workers the writer takes its
+            # empty-list shortcut and the line that serialises the read is never
+            # reached -- so a mutation that appended the retired set to it survived
+            # this guard entirely. The guard has to exercise the path it guards.
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'stack1'; base_url = 'http://100.64.10.12:8265'
+                       host_key = 'hk'; enabled = 1; departed_at = $null }) } }
             Get-PnFleet -Config $c | Out-Null
             $cache = Get-Content -LiteralPath `
                 (Join-Path $c.StateDir 'fleet-cache.json') -Raw
+            # The FACTS are there...
+            $cache | Should -Match 'stack1'
+            # ...and the DECISIONS are not.
             $cache | Should -Not -Match 'stack2'
             $cache | Should -Not -Match 'retired'
+            $cache | Should -Not -Match 'drained'
         }
     }
 
@@ -657,5 +712,94 @@ Describe 'Regression guards - the shape a revert would take' {
             (Get-Command Remove-PnEmptySourceDirectory).Parameters.Keys |
                 Should -Not -Contain 'RetiredSources'
         }
+    }
+}
+
+Describe 'Get-PnBatchSelection keeps the three states apart' {
+    <#
+        Against the REAL function, not a mock. The Assemble tests above verify how
+        the three states are READ; nothing there could catch Get-PnBatchSelection
+        producing them wrongly, because they mock it away entirely -- and it is here
+        that "unreachable is not empty" is actually enforced, by a `continue` in the
+        catch that keeps a throwing source out of the empty bookkeeping.
+
+        If that distinction is lost HERE, every guard downstream is reading a lie,
+        and a stack with albums still on its disk is retired. It is the only
+        irreversible outcome in this design.
+    #>
+    BeforeEach {
+        $script:cfg = @{ BatchTargetTracks = 500; BatchMaxGB = 60
+                         StateDir = "$TestDrive"; LogDir = "$TestDrive" }
+        $script:touched = New-Object System.Collections.ArrayList
+
+        # BUILT OUT HERE and passed in, for the reason recorded above: a helper
+        # defined in this file lives in the TEST session state, and InModuleScope
+        # runs in the MODULE's.
+        $script:mkSet = {
+            param([hashtable]$Spec, [System.Collections.ArrayList]$Touched)
+            $set = [PSCustomObject]@{ Spec = $Spec; Touched = $Touched }
+            $set | Add-Member ScriptMethod SourceNames { @($this.Spec.Keys | Sort-Object) }
+            $set | Add-Member ScriptMethod Dispose { }
+            $set | Add-Member ScriptMethod Source {
+                param([string]$Name)
+                if ($null -ne $this.Touched) { [void]$this.Touched.Add($Name) }
+                $want = $this.Spec[$Name]
+                $t = [PSCustomObject]@{ Want = $want }
+                $t | Add-Member ScriptMethod TryGetSourceInventory {
+                    if ($this.Want -is [string] -and $this.Want -eq "throw") {
+                        throw "connection refused"
+                    }
+                    return [PSCustomObject]@{ Albums = @($this.Want) }
+                }
+                return $t
+            }
+            return $set
+        }
+    }
+
+    It 'puts a source that THREW in SkippedSources and NOT in EmptySources' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; mk = $script:mkSet } {
+            param($c, $mk)
+            $set = & $mk @{ dead = "throw"; quiet = @() } $null
+            Get-PnBatchSelection -Config $c -TransferSet $set
+        }
+        @($r.SkippedSources) | Should -Contain 'dead'
+        @($r.EmptySources)   | Should -Not -Contain 'dead'
+        # ...while the source that genuinely answered with nothing IS empty.
+        @($r.EmptySources)   | Should -Contain 'quiet'
+        @($r.AnsweredSources) | Should -Be @('quiet')
+    }
+
+    It 'puts a source that answered with albums in NEITHER list' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; mk = $script:mkSet } {
+            param($c, $mk)
+            $set = & $mk @{ busy = @([PSCustomObject]@{ RelPath = 'Artist\Album'
+                                                  TrackCount = 3; Bytes = 3000 }) } $null
+            Get-PnBatchSelection -Config $c -TransferSet $set
+        }
+        @($r.EmptySources)    | Should -Not -Contain 'busy'
+        @($r.SkippedSources)  | Should -Not -Contain 'busy'
+        @($r.AnsweredSources) | Should -Contain 'busy'
+        @($r.Units).Count     | Should -BeGreaterThan 0
+    }
+
+    It 'never opens a session to a RETIRED source' {
+        # The exclusion has to happen before the transfer is asked for anything,
+        # not after: a retired host may have withdrawn the key PN would present.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; mk = $script:mkSet } {
+            param($c, $mk)
+            $touch = New-Object System.Collections.ArrayList
+            $set = & $mk @{ gone = @(); here = @() } $touch
+            $sel = Get-PnBatchSelection -Config $c -TransferSet $set -RetiredSources @("gone")
+            [PSCustomObject]@{ Touched = @($touch)
+                               Answered = @($sel.AnsweredSources)
+                               Empty = @($sel.EmptySources) }
+        }
+        $r.Touched  | Should -Not -Contain 'gone'
+        # And it is not silently reported as drained either: a source that was never
+        # contacted is in none of the three lists.
+        $r.Empty    | Should -Not -Contain 'gone'
+        $r.Answered | Should -Not -Contain 'gone'
+        $r.Touched  | Should -Contain 'here'
     }
 }

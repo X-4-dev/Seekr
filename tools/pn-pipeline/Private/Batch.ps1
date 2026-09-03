@@ -120,12 +120,30 @@ function Get-PnBatchSelection {
         batch. Treating it as "this host has nothing" is the failure-as-plausible-value
         shape that runs through this whole design, and here it would quietly halve the
         fleet's gather while every batch still looked healthy.
+
+        THREE STATES A SOURCE CAN LAND IN, and D14's retirement rule turns on telling
+        them apart. Two of them look identical from outside:
+
+          SkippedSources / FaultedSources  did not answer          NOT empty
+          EmptySources                     answered, gave nothing  empty
+          in none of the three             never visited -- the    NOTHING WAS LEARNED
+                                           loop broke once the
+                                           batch was full
+
+        That third row is not hypothetical: the loop below breaks as soon as the batch
+        is full, so on a busy tick a source at the end of the list is never reached at
+        all. A SUCCESSFUL, EMPTY ENUMERATION IS THE ONLY EVIDENCE OF DRAINED, and
+        reading either of the other two as empty retires a stack with albums still on
+        its disk -- the one irreversible outcome in this design.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
-        [scriptblock]$OnProgress
+        [scriptblock]$OnProgress,
+        # Sources PN has FINISHED with: departed, drained, and never to be contacted
+        # again until Seekr reports them present. See Invoke-PnAssemblePhase.
+        [string[]]$RetiredSources = @()
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -143,6 +161,12 @@ function Get-PnBatchSelection {
     # three different mornings, and this is the only place that still holds the
     # difference between them.
     $reasons     = @{}
+    # Sources that ANSWERED at all -- reached, listed, no exception. The set the
+    # never-visited state is defined by ABSENCE from.
+    $answeredNames = New-Object System.Collections.ArrayList
+    # Sources that ANSWERED and contributed nothing. Distinct from $skipped, which
+    # did not answer, and from the sources this loop never reaches at all.
+    $empty       = New-Object System.Collections.ArrayList
 
     $tracks   = 0
     $bytes    = [long]0
@@ -151,10 +175,19 @@ function Get-PnBatchSelection {
     $maxB     = [long]$Config.BatchMaxGB * 1GB
 
     foreach ($name in @($TransferSet.SourceNames())) {
+        # THE ONLY LEGITIMATE EXCLUSION, and it is not -OnlySources wearing a hat. An
+        # -OnlySources filter excludes a source because a flag says so; -RetiredSources
+        # excludes one because its stack announced it was leaving and PN then FINISHED
+        # with it -- drained it, or twice failed to reach it. Nothing else may ever be
+        # filtered here: `enabled`, an operator pause and a closed disk gate all leave
+        # albums on a stack that only PN can move.
+        if ($RetiredSources -contains $name) { continue }
+
         # Room left, measured across the union so far. Nothing to gain from opening a
         # session to the next source once the batch is already full.
         if ($units.Count -gt 0 -and ($tracks -ge $target -or $bytes -ge $maxB)) { break }
 
+        $before = $units.Count
         $picked = $null
         try {
             $t = $TransferSet.Source($name)
@@ -182,6 +215,7 @@ function Get-PnBatchSelection {
         }
 
         $answered++
+        [void]$answeredNames.Add([string]$name)
         [void]$routes.Add([string]$picked.Source)
         foreach ($u in @($picked.Units)) {
             [void]$units.Add($u)
@@ -189,6 +223,11 @@ function Get-PnBatchSelection {
             $bytes  += [long]$u.Bytes
         }
         foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
+
+        # It answered. Whether it had anything is the OTHER half of what D14 needs,
+        # and it is measured here rather than inferred later, because by the time the
+        # units are merged there is no longer any way to tell whose they were.
+        if ($units.Count -eq $before) { [void]$empty.Add([string]$name) }
     }
 
     return [PSCustomObject]@{
@@ -200,6 +239,14 @@ function Get-PnBatchSelection {
         SkippedSources = @($skipped)
         FaultedSources = @($faulted)
         SkippedReasons = $reasons
+        # ANSWERED AND CONTRIBUTED NOTHING -- the only evidence of "drained" there is.
+        # A source that is absent from this list AND from the skipped/faulted lists was
+        # never visited, and "not looked at" must never read as "empty".
+        EmptySources   = @($empty)
+        # WHICH sources answered, by name. A departed source that is in neither this
+        # list nor the skipped/faulted ones was NEVER VISITED -- the batch filled and
+        # the loop broke -- and nothing may be concluded about it, in either direction.
+        AnsweredSources = @($answeredNames)
         # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
         # down" from "the fleet has nothing to do": both produce an empty unit list, and
         # only one of them is a failure.

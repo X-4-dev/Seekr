@@ -1,4 +1,4 @@
-﻿function New-PnPhaseResult {
+function New-PnPhaseResult {
     param(
         [Parameter(Mandatory)][bool]$Success,
         [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
@@ -70,8 +70,26 @@ function Invoke-PnAssemblePhase {
             $scanned, $units, $tracks, [math]::Round($bytes/1GB, 2), ((Get-Date) - $prog.Started).TotalSeconds)
     }
 
-    try { $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -OnProgress $onProgress }
+    # THE DRAIN LIST: present + (departed - retired).
+    #
+    # A DEPARTED STACK IS STILL GATHERED FROM. That is the whole reason departure is a
+    # state rather than a delete -- the container stopped, but /completed is a host
+    # directory and sshd is the host's, so the ordinary departure lists perfectly and
+    # drains cleanly. Only a source PN has FINISHED with is excluded.
+    $retiredNames = @()
+    if ($null -ne $Fleet) {
+        # Seekr reporting a name present un-retires it, before anything is excluded.
+        Sync-PnRetired -Present @($Fleet.Present)
+        $retiredNames = @((Get-PnRetired).Keys)
+    }
+
+    try {
+        $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
+                                       -OnProgress $onProgress -RetiredSources $retiredNames
+    }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
+
+    Update-PnFleetDisposition -Config $Config -Fleet $Fleet -Picked $picked
 
     $selected = @($picked.Units)
 

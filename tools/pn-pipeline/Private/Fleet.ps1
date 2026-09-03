@@ -310,3 +310,206 @@ function Get-PnFleetSignature {
     } | Sort-Object)
     return ($parts -join "`n")
 }
+
+# ---------------------------------------------------------------------------------------
+# The retired set, and the failure counter. D14 as amended by spec 14.5.
+#
+# WHY IN MEMORY. A persisted retirement outlives the thing it describes: it would
+# survive the stack's return and strand it silently. This codebase has already been
+# bitten by exactly that -- control.json re-triggering a run on restart. A watcher
+# restart forgets the set and costs ONE listing per departed host, which is one retry
+# rather than repeated retrying, and is the right price. PN logs a retirement when it
+# happens, so a restart is not a silent period in which a drained host merely looks
+# forgotten.
+#
+# CACHE FACTS, NEVER DECISIONS (D17). Both of these are decisions and neither ever
+# reaches fleet-cache.json. Fleet.Tests.ps1 asserts it.
+
+function Get-PnRetired {
+    # name -> 'drained' | 'unconfirmed'.
+    if ($null -eq $script:PnRetired) { $script:PnRetired = @{} }
+    return $script:PnRetired
+}
+
+function Set-PnRetired {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('drained','unconfirmed')][string]$Reason
+    )
+    (Get-PnRetired)[$Name] = $Reason
+}
+
+function Clear-PnRetired {
+    $script:PnRetired      = @{}
+    $script:PnListFailures = @{}
+}
+
+function Get-PnListFailures {
+    if ($null -eq $script:PnListFailures) { $script:PnListFailures = @{} }
+    return $script:PnListFailures
+}
+
+function Sync-PnRetired {
+    <#
+        A name Seekr reports PRESENT is no longer retired, and its failure counter is
+        forgotten.
+
+        THE ONE WAY BACK IN, and it carries an explicit statement from the fleet
+        rather than a timer: starting the stack is the operator gesture that means
+        "this host is mine again". A retired host is never contacted again until that
+        happens -- no probe, no periodic re-check. The reasoning is operational rather
+        than about albums: a host that has left the fleet may be serving a different
+        purpose, and its SSH keys may have been withdrawn.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()][string[]]$Present)
+
+    $retired  = Get-PnRetired
+    $failures = Get-PnListFailures
+    foreach ($n in @($Present)) {
+        if ($retired.ContainsKey($n))  { $retired.Remove($n) }
+        if ($failures.ContainsKey($n)) { $failures.Remove($n) }
+    }
+}
+
+function Update-PnFleetDisposition {
+    <#
+        What this Assemble learned about each DEPARTED source, and what it says.
+
+        The rule, whole:
+
+            answered and empty  -> retired[name] = 'drained'   INFO, once
+            answered with units -> failures[name] = 0          INFO, draining
+            failed to list      -> failures[name]++
+                                   2nd consecutive -> retired[name] = 'unconfirmed'  WARN
+            never visited       -> nothing at all
+
+        A SUCCESSFUL, EMPTY ENUMERATION IS THE ONLY EVIDENCE OF DRAINED. Unreachable
+        is not empty, and reading it as empty retires a stack with albums still on its
+        disk -- the one irreversible outcome in this design.
+
+        RETIRED ON THE SECOND CONSECUTIVE FAILURE, not the first, because of an
+        asymmetry the one-failure rule did not address: a PRESENT host that fails to
+        list is retried every Assemble indefinitely, while a DEPARTED one would be
+        forgotten permanently -- and which of the two a stack is depends on whether a
+        best-effort check-out happened to arrive. So the stack that shut down CLEANLY
+        was the one where a single blip abandoned its albums for good. The counter is
+        per-name, in memory, and reset by any successful listing.
+
+        A TICK THAT COULD NOT READ THE REGISTRY CONCLUDES NOTHING. $Fleet.Ok false
+        means the read failed and this tick's sources came off the cache or from the
+        set already in hand; no source is departed, drained or retired on the strength
+        of a read that did not happen.
+
+        FOUR SENTENCES, deliberately not folded into Assemble's existing "skipped N
+        unreachable source(s)" vocabulary. A departed host that does not answer is
+        EXPECTED, and warning about it in the same words is how the warning that
+        matters stops being read.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [object]$Fleet,
+        [Parameter(Mandatory)][object]$Picked
+    )
+
+    # No registry, nothing to conclude. Every single-host and hand-written-inventory
+    # deployment lands here and behaves exactly as it did before chunk 5.
+    if ($null -eq $Fleet) { return }
+
+    # Said even on a failed read, because it is a fact about Seekr's own state that
+    # was true when the row was last seen, and an operator reading "disabled" beside a
+    # source name will otherwise assume it was skipped and go looking for albums they
+    # think were stranded.
+    $disabled = @()
+    if ($Fleet.PSObject.Properties['Disabled']) { $disabled = @($Fleet.Disabled) }
+    if ($disabled.Count -gt 0) {
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' -Message (
+            "$(($disabled -join ', ')) disabled in Seekr, and still gathering from " +
+            "it. Being disabled does not stop a stack downloading -- it only stops " +
+            "Seekr sending it work -- so it still holds completed albums only PN " +
+            "can move.")
+    }
+
+    if (-not $Fleet.Ok) { return }
+
+    $retired  = Get-PnRetired
+    $failures = Get-PnListFailures
+
+    $empty    = @()
+    if ($Picked.PSObject.Properties['EmptySources']) { $empty = @($Picked.EmptySources) }
+    $unanswered = @($Picked.SkippedSources)
+    if ($Picked.PSObject.Properties['FaultedSources']) {
+        $unanswered = $unanswered + @($Picked.FaultedSources)
+    }
+    # WHICH SOURCES WERE ACTUALLY REACHED. Without this, "answered with albums" and
+    # "never visited because the batch filled first" are indistinguishable from the
+    # outside -- and they are different things: the first is a successful listing that
+    # must reset the failure counter, the second taught PN nothing at all and must
+    # leave every counter exactly as it was.
+    #
+    # A $Picked from something that does not report it -- an older fake, a caller
+    # outside this module -- falls back to the conservative reading: anything that did
+    # not visibly fail is treated as having answered, which can only ever cost an
+    # extra listing, never an early retirement.
+    $answered = $null
+    if ($Picked.PSObject.Properties['AnsweredSources']) {
+        $answered = @($Picked.AnsweredSources)
+    }
+
+    foreach ($name in @($Fleet.Departed)) {
+        if ($retired.ContainsKey($name)) { continue }
+
+        if ($unanswered -contains $name) {
+            $n = 0
+            if ($failures.ContainsKey($name)) { $n = [int]$failures[$name] }
+            $n++
+            $failures[$name] = $n
+
+            if ($n -lt 2) {
+                # INFO, not WARN. A departed host that does not answer is the expected
+                # case -- the machine went away with the container -- and one more
+                # listing settles it.
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' -Message (
+                    "'$name' has departed and could not be listed; trying once more " +
+                    "before retiring it.")
+                continue
+            }
+
+            Set-PnRetired -Name $name -Reason 'unconfirmed'
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message (
+                "'$name' has departed and could not be listed twice running, so it " +
+                "is retired UNCONFIRMED: it may still hold albums. Check it before " +
+                "decommissioning. Starting the stack again is all it takes to put it " +
+                "back on the drain list.")
+            continue
+        }
+
+        if ($empty -contains $name) {
+            # THE ONLY EVIDENCE OF DRAINED there is.
+            Set-PnRetired -Name $name -Reason 'drained'
+            if ($failures.ContainsKey($name)) { $failures.Remove($name) }
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' -Message (
+                "'$name' has departed and is drained -- nothing left in its " +
+                "completed directory. It will not be contacted again, and its Seekr " +
+                "row can now be deleted.")
+            continue
+        }
+
+        # NEVER VISITED. The batch filled and the loop broke before reaching it, so
+        # nothing was learned -- and "not looked at" must never read as "empty", nor
+        # as a successful listing that clears a failure. Silence is the whole of the
+        # correct behaviour here.
+        $wasAnswered = $true
+        if ($null -ne $answered) { $wasAnswered = ($answered -contains $name) }
+        if (-not $wasAnswered) { continue }
+
+        # It answered, and it had albums. This is THE DRAIN -- indistinguishable from
+        # ordinary gathering except in what this line says, and it is the whole reason
+        # departure is a state rather than a delete.
+        if ($failures.ContainsKey($name)) { $failures.Remove($name) }
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' -Message (
+            "draining '$name': it has departed and still has albums.")
+    }
+}

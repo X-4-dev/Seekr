@@ -30,4 +30,12 @@ $script:PnLastFaulted = ''
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
 
+# D14's retired set (name -> 'drained' | 'unconfirmed') and its per-name counter of
+# CONSECUTIVE failed listings. Both are DECISIONS, so both live here in memory and
+# neither is ever written to fleet-cache.json -- only facts are cached. A persisted
+# retirement would outlive the thing it describes and strand a returning stack in
+# silence, which is control.json's failure in a new place.
+$script:PnRetired      = @{}
+$script:PnListFailures = @{}
+
 Export-ModuleMember -Function 'Start-PnPipeline', 'Invoke-PnCommand'
