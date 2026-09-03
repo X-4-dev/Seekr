@@ -20,6 +20,19 @@ log = logging.getLogger(__name__)
 # these run on the daemon's startup path and then on a timer for the life of
 # the process -- an unbounded one would hang a stack on a Seekr that accepts
 # the connection and never answers.
+#
+# 10s is generous for the call itself: MEASURED at 0.0s against a warm Seekr in
+# the test environment, 2026-09-03. It is NOT generous during a Seekr COLD
+# START -- the same run saw three consecutive read timeouts while Seekr was
+# running migrations and warming its cache over a 1.27M-album database, and
+# only then a 200.
+#
+# That is the RIGHT outcome and the reason not to raise this number: a slow
+# cold Seekr is exactly the transient case, the retry loop rode it out with a
+# countdown in the log, and the stack joined by itself with no restart. Raising
+# the timeout to cover a cold start would instead make every genuinely-hung
+# Seekr hold a registration thread open for that much longer, and it is the
+# BACKOFF that is supposed to absorb slowness, not the timeout.
 _TIMEOUT_SECONDS = 10
 
 
