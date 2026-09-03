@@ -152,6 +152,44 @@ def _numbers(results: dict, names, key: str) -> list:
 # short of the point where an operator would rather have found out sooner.
 STALE_WORKER_SECONDS = 1800
 
+# How long a registered stack may go without checking in before Seekr treats
+# it as departed. Design D16.
+#
+# GENEROUSLY longer than Soularr's REASSERT_INTERVAL_SECONDS (300), because
+# the cost of being wrong is asymmetric: departing a healthy stack takes it out
+# of the fan-out and hands it to PN's drain path, while being slow to depart a
+# dead one costs nothing but a stale panel row. Six missed check-ins.
+WORKER_CHECKIN_EXPIRY_SECONDS = 1800
+
+
+def expire_stale_checkins(db, *, now=None,
+                          max_silence_seconds=None) -> list[str]:
+    """Depart rows that stopped checking in. Design D16. Returns the names.
+
+    NOTHING EXPIRED A REGISTRY ROW BEFORE THIS. departed_at was written only by
+    an explicit check-out, so a stack that died hard -- SIGKILL, power cut, host
+    crash -- stayed PRESENT for ever: never retired, never drained off the end
+    of the pipeline, and visible only as a stale_workers alert to a human.
+
+    AN EXPIRY IS A DEPARTURE, NOT A DELETION, and it reaches D14's drain-first
+    path exactly as a clean departure does. That is the outcome that matters:
+    the crashed stack's albums are drained off a host which is still perfectly
+    reachable (the containers died; sshd and /completed are the HOST's), with
+    no operator action, and the stack rejoins by registering.
+
+    Reads last_checkin and NEVER last_seen. They mean different things and the
+    distinction is load-bearing -- see db.checkin_worker's docstring.
+    """
+    if max_silence_seconds is None:
+        max_silence_seconds = WORKER_CHECKIN_EXPIRY_SECONDS
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=max_silence_seconds)).isoformat()
+    try:
+        return db.expire_stale_checkins(cutoff)
+    except Exception:                                     # noqa: BLE001
+        log.exception("check-in expiry sweep failed")
+        return []
+
 
 def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
                   now=None, rows=None) -> list[dict]:
@@ -389,6 +427,28 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None,
 def _alert_sweep_locked(db, settings_catalog, send, now, sent) -> list[dict]:
     """The sweep proper, with the lock held. Split out so the lock is released
     on every path out, including a raise."""
+    # Depart anything that stopped checking in, BEFORE reading the rows the
+    # rest of this sweep works from -- so a stack expired on this pass is not
+    # then reported as a stalled worker on the same pass. Two notifications for
+    # one event, one of which would be wrong.
+    #
+    # Runs HERE rather than on its own timer because this is the one place in
+    # the codebase that periodically reconciles fleet state under a
+    # cross-process lock; a second timer would need a second lock and could
+    # interleave with this one.
+    try:
+        if settings_catalog.resolve_effective(db, "SEEKR_EXPIRE_STALE_CHECKINS"):
+            for name in expire_stale_checkins(db, now=now):
+                log.warning(
+                    "worker %s has not checked in for %ds; marked departed. "
+                    "Its albums will be drained by the PN pipeline and it "
+                    "will rejoin automatically when it next registers.",
+                    name, WORKER_CHECKIN_EXPIRY_SECONDS)
+    except Exception:                                     # noqa: BLE001
+        # Never let the expiry take the alert sweep down with it: alerting on
+        # a stalled stack is the more important of the two jobs here.
+        log.exception("check-in expiry step of the alert sweep failed")
+
     try:
         rows = db.list_workers(enabled_only=True)
         stale = {w["name"]: w for w in stale_workers(db, now=now, rows=rows)}

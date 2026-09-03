@@ -456,6 +456,23 @@ SECTIONS = (
                 default="0",
             ),
             Setting(
+                "SEEKR_EXPIRE_STALE_CHECKINS", KIND_PLAIN, "on",
+                "Mark a self-registered stack as DEPARTED when it stops "
+                "checking in for 30 minutes (six missed check-ins). Nothing "
+                "else expires a registry row, so without this a stack that "
+                "died hard -- SIGKILL, power cut, host crash -- stays listed "
+                "as present for ever and is never drained off the end of the "
+                "pipeline. A departure is not a deletion: the stack rejoins "
+                "automatically the next time it registers. ON by default; it "
+                "is a switch rather than a constant because this is the one "
+                "path that departs a row without the stack asking, and an "
+                "operator debugging a flapping network needs to turn it off "
+                "without a rebuild.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
                 "SEEKR_CHECKIN_HOST_ALLOWLIST", KIND_PLAIN, "tailnet only",
                 "Extra hosts or CIDRs a self-registering download stack may "
                 "advertise itself at, beyond the tailnet range 100.64.0.0/10. "

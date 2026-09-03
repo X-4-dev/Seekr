@@ -7,6 +7,7 @@ from pathlib import Path
 import db as db_module
 import fleet
 import migrations
+from datetime import datetime, timezone
 
 
 class _DBFixture(unittest.TestCase):
@@ -508,6 +509,76 @@ class TestDepartedConsumers(_DBFixture):
 def _fleet_rows(web, db):
     """_fleet_worker_rows with an empty live-status result."""
     return web._fleet_worker_rows(db, {"workers": {}})
+
+
+class TestCheckinExpiry(_DBFixture):
+    """D16. Nothing expired a registry row before this."""
+
+    def test_a_stack_that_stopped_checking_in_is_departed(self):
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        departed = fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))
+        self.assertEqual(departed, ["stack1"])
+        self.assertIsNotNone(self.row("stack1")["departed_at"])
+
+    def test_a_stack_still_checking_in_is_left_alone(self):
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        departed = fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc))
+        self.assertEqual(departed, [])
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_a_row_that_has_NEVER_checked_in_is_never_departed(self):
+        # THE DEPLOY-DAY GUARD. An operator row, or one touch_worker left, has
+        # a NULL last_checkin -- and an absence of history is not evidence of
+        # silence. Without this, the first sweep after deploy departs every
+        # pre-existing row and empties the fan-out.
+        self.db.upsert_worker("legacy", base_url="http://100.64.0.9:8265",
+                              api_key="k")
+        departed = fleet.expire_stale_checkins(
+            self.db, now=datetime(2030, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(departed, [])
+        self.assertIsNone(self.row("legacy")["departed_at"])
+
+    def test_an_already_departed_row_keeps_its_original_stamp(self):
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        self.db.checkout_worker("stack1", instance_id="uuid-a",
+                                now="2026-01-01T00:10:00+00:00")
+        fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 5, 0, tzinfo=timezone.utc))
+        self.assertEqual(self.row("stack1")["departed_at"],
+                         "2026-01-01T00:10:00+00:00")
+
+    def test_an_expired_stack_rejoins_on_its_next_checkin(self):
+        # An expiry is a DEPARTURE, not a deletion. The stack comes back by
+        # registering, with no operator step.
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_the_expiry_window_is_much_longer_than_the_reassert_interval(self):
+        # A window near Soularr's REASSERT_INTERVAL_SECONDS (300) departs
+        # healthy stacks on any slow network. Six missed check-ins is the
+        # intended margin, and the cost of being wrong is asymmetric: departing
+        # a healthy stack takes it out of the fan-out and hands it to PN's
+        # drain path, while being slow to depart a dead one costs a stale row.
+        self.assertGreaterEqual(fleet.WORKER_CHECKIN_EXPIRY_SECONDS, 1800)
 
 
 if __name__ == "__main__":
