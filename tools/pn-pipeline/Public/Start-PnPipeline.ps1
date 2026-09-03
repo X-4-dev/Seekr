@@ -1,4 +1,4 @@
-﻿function Get-PnDrainPath {
+function Get-PnDrainPath {
     param([Parameter(Mandatory)][hashtable]$Config)
     return ([System.IO.Path]::Combine($Config.StateDir, 'drain'))
 }
@@ -279,8 +279,28 @@ function Start-PnPipeline {
         # built on first use and all of them disposed together in the finally below,
         # because the scan sessions are pinned per source and a wedged one must not
         # strand the rest.
-        $transferSet = New-PnTransferSet -Config $Config -Kind $TransferKind
-
+        #
+        # REGISTRY-DRIVEN CONFIGS ARE THE EXCEPTION, and only they. With SeekrUrl set
+        # the source list comes from Seekr and can change while the watcher runs, so
+        # the set is reconciled at the top of each tick instead. A config without
+        # SeekrUrl -- every single-host deployment, and any hand-written Sources
+        # inventory -- keeps exactly today's behaviour: built once, here.
+        #
+        # The distinction is not cosmetic. Reconciling unconditionally would hand a
+        # single-host config an EMPTY source list on its first tick, because
+        # Get-PnFleet has no registry to read and correctly reports no fleet.
+        $fleetDriven  = -not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])
+        $transferSet  = $null
+        # LOCAL, not $script:. The plan called for a module-scoped signature reset
+        # "where the other watcher state is reset" -- there is no such place; nothing
+        # resets $script:PnLastFaulted either. A module-scoped signature surviving
+        # into a second Start-PnPipeline in the same session would match on the first
+        # tick, skip the build, and leave $transferSet null -- which is precisely what
+        # the test suite does. A local is correct by construction and needs no reset.
+        $fleetSignature = ''
+        if (-not $fleetDriven) {
+            $transferSet = New-PnTransferSet -Config $Config -Kind $TransferKind
+        }
 
         $worker   = New-PnWorker   -Config $Config -Kind $WorkerKind
         $ticks    = 0
@@ -318,9 +338,43 @@ function Start-PnPipeline {
             Invoke-PnDailySummaryCheck -Config $Config -Now (Get-Date)
 
             if (-not (Get-PnEnabled -Config $Config)) {
-                # Disabled means silent: no SSH, no polling, no traffic.
+                # Disabled means silent: no SSH, no polling, no traffic -- and the
+                # fleet read below is traffic, so it stays under this guard.
                 if ($MaxTicks -le 0) { Start-Sleep -Seconds ([int]$Config.PollIntervalSeconds) }
                 continue
+            }
+
+            # THE FLEET IS NO LONGER FIXED FOR THE LIFE OF THE RUN. Sources come
+            # from Seekr's registry, so the set can change while the watcher runs.
+            #
+            # Rebuilt ONLY WHEN IT CHANGES. The transfers pin a scan session per
+            # source and that is deliberate; rebuilding every tick would drop and
+            # reopen every SSH session on every pass, which is exactly the cost the
+            # pinning exists to avoid. The fleet changes rarely, so steady state is
+            # identical to before this change.
+            $fleet = $null
+            if ($fleetDriven) {
+                $fleet = Get-PnFleet -Config $Config
+
+                # A READ THAT DID NOT HAPPEN CHANGES NOTHING. With Seekr down and no
+                # cache, Get-PnFleet correctly reports no sources -- and tearing the
+                # working set down on that would strand an in-flight batch, whose
+                # Pull would then fail with "No download source named ...". The
+                # existing set is kept and PN goes on draining exactly what it was
+                # draining. The one exception is the first build, where keeping
+                # nothing is not an option.
+                $haveFacts = ($fleet.Ok -or $fleet.FromCache -or $null -eq $transferSet)
+                $signature = Get-PnFleetSignature -Sources $fleet.Sources
+                if ($haveFacts -and ($null -eq $transferSet -or $signature -ne $fleetSignature)) {
+                    if ($null -ne $transferSet) {
+                        Write-PnLog -Config $Config -Level 'INFO' -Event 'fleet' `
+                            -Message 'the fleet changed; rebuilding transfers'
+                        try { $transferSet.Dispose() } catch { }
+                    }
+                    $Config['Sources'] = @($fleet.Sources)
+                    $transferSet    = New-PnTransferSet -Config $Config -Kind $TransferKind
+                    $fleetSignature = $signature
+                }
             }
 
             $manifest = Get-PnActiveManifest -Config $Config
@@ -330,7 +384,8 @@ function Start-PnPipeline {
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Message 'drained, stopping'
                     break
                 }
-                $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet -Now (Get-Date)
+                $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet `
+                                            -Fleet $fleet -Now (Get-Date)
                 if (-not $a.Success) {
                     # A failing Assemble used to write NOTHING to the log, so a watcher that
                     # could not reach the source looked exactly like one with no work to do,

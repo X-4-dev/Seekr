@@ -283,3 +283,30 @@ function Merge-PnSourceOverride {
     }
     return $Source
 }
+
+function Get-PnFleetSignature {
+    <#
+        What the transfer set was built FROM. When this changes, the set must
+        be disposed and rebuilt; when it does not, the pinned scan sessions are
+        kept, which is the whole reason the set is built once per run.
+
+        COVERS EVERY FIELD A TRANSFER IS BUILT FROM, not just the names. A
+        name-only signature misses a stack whose advertise_url moved: same
+        stack, same name, different machine -- and PN would go on gathering
+        from the old address through a stale pinned session until someone
+        restarted the watcher.
+
+        Order-insensitive: the registry sorts by name but a cache round-trip
+        need not, and rebuilding the world because a list arrived in a
+        different order is pure cost.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyCollection()][array]$Sources)
+
+    $parts = @(@($Sources) | ForEach-Object {
+        '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.Name, $_.SshHost, $_.SshPort,
+                                     $_.SshUser, $_.CompletedPath,
+                                     $_.SshHostKeyFingerprint
+    } | Sort-Object)
+    return ($parts -join "`n")
+}

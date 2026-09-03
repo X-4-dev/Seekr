@@ -18,7 +18,12 @@ function Invoke-PnAssemblePhase {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
-        [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][datetime]$Now,
+        # The registry read this tick, or $null for a config that has no registry.
+        # $null means every single-host and hand-written-inventory deployment
+        # behaves exactly as it did before chunk 5: no drain bookkeeping, no
+        # retirement, no new log lines.
+        [object]$Fleet = $null
     )
 
     # A single transfer is a one-source fleet named 'default'.

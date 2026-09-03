@@ -4,7 +4,14 @@ function Invoke-PnCommand {
         [Parameter(Mandatory)][string]$ConfigPath,
         [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey')][string]$Command,
         [string]$Album,
-        [string]$Batch
+        [string]$Batch,
+        # scan-hostkey only: one ad-hoc address instead of the config's endpoints.
+        #
+        # NOT named -Host, which is impossible rather than merely unwise: $Host is a
+        # read-only automatic variable, and binding a parameter to it fails at call
+        # time with "Cannot overwrite variable Host because it is read-only or
+        # constant" -- measured 2026-09-04.
+        [string]$SshHost
     )
 
     $Config = Get-PnConfig -Path $ConfigPath
@@ -38,8 +45,30 @@ function Invoke-PnCommand {
             # pipeline refuses and no way to satisfy it. Each endpoint prints the line to
             # paste into its own block.
             $endpoints = New-Object System.Collections.ArrayList
-            if ($Config.ContainsKey('Sources')) {
-                foreach ($s in @($Config.Sources)) {
+
+            # -SshHost: ONE AD-HOC ADDRESS, and without it there is no supported way
+            # to get the value a new stack's config.ini asks for. The config-driven
+            # mode below scans endpoints PN already knows about, and under the
+            # registry design a stack that has not registered is not one of them --
+            # while it cannot register until it has been given this string.
+            # Chicken-and-egg, closed here.
+            #
+            # It reuses the same renderer as every other mode, so the output is
+            # BYTE-IDENTICAL. That matters: the string is pasted into config.ini,
+            # travels to Seekr unchanged and comes back to WinSCP unchanged. Nothing
+            # in this system reformats it, deliberately -- ed25519 is 255 bits to
+            # WinSCP and 256 to `ssh-keygen -lf`, and a conversion is where that
+            # mismatch would enter.
+            if (-not [string]::IsNullOrWhiteSpace($SshHost)) {
+                [void]$endpoints.Add([PSCustomObject]@{
+                    Label = "$SshHost"; Endpoint = @{ SshHost = $SshHost } })
+            }
+            elseif ($Config.ContainsKey('Destination') -and $Config.Destination) {
+                # A fleet config. Its SOURCES come from Seekr and already carry their
+                # fingerprints on the row, so the only endpoint here to scan is the
+                # destination -- plus any per-stack override the operator wrote.
+                foreach ($s in @($Config.Sources) + @($Config['SourceOverrides'])) {
+                    if ($null -eq $s) { continue }
                     [void]$endpoints.Add([PSCustomObject]@{ Label = "source '$($s.Name)'"; Endpoint = $s })
                 }
                 [void]$endpoints.Add([PSCustomObject]@{ Label = 'the destination'; Endpoint = $Config.Destination })
@@ -49,6 +78,13 @@ function Invoke-PnCommand {
             }
 
             Write-Host ''
+            if ([string]::IsNullOrWhiteSpace($SshHost) -and
+                -not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])) {
+                Write-Host 'This config gets its sources from Seekr, so their host keys are already'
+                Write-Host 'on their registry rows. For a stack that has NOT registered yet, scan it'
+                Write-Host 'directly:  .\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12'
+                Write-Host ''
+            }
             foreach ($e in $endpoints) {
                 $c = Get-PnEndpointConfig -Config $Config -Endpoint ([hashtable]$e.Endpoint)
                 Write-Host "$($e.Label) - $($c.SshHost):$($c.SshPort)"

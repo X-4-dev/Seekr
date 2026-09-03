@@ -23,7 +23,17 @@ param(
 
     [string]$Album,
     [string]$Batch,
-    [string]$ConfigPath
+    [string]$ConfigPath,
+
+    # scan-hostkey: read one ad-hoc address instead of the config's endpoints.
+    #
+    #     .\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12
+    #
+    # NOT -Host. $Host is a read-only automatic variable, so a parameter of that
+    # name fails at CALL time -- "Cannot overwrite variable Host because it is
+    # read-only or constant" -- not at parse time, which is what makes it worth
+    # writing down. Measured 2026-09-04.
+    [string]$SshHost
 )
 
 $ErrorActionPreference = 'Stop'
@@ -106,7 +116,8 @@ try {
         return
     }
 
-    Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album -Batch $Batch | Format-List
+    Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album -Batch $Batch `
+                     -SshHost $SshHost | Format-List
 }
 catch {
     if (-not $crashDirs) { $crashDirs = @($PSScriptRoot) }
