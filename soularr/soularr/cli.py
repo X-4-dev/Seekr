@@ -65,6 +65,20 @@ def _claim_limit() -> int:
     not be dropped while its album is in flight or mid-admit without inviting a
     double download.
     """
+    # ZERO WHILE THIS STACK HAS NOT JOINED THE FLEET (design D8). It is not a
+    # member, so it must not behave like one: an unregistered stack that
+    # claimed would be invisible to the fan-out, the panel and worker-down
+    # alerting while holding leases on albums another stack could be working.
+    # That is exactly the trap self-registration exists to close, reintroduced
+    # by the feature meant to remove it.
+    #
+    # THIS IS ONLY HALF THE GATE -- see backlog._refresh_backlog_once, which
+    # reads the wanted list on a path this limit does not govern.
+    #
+    # Always True for a stack with no advertise_url, so a single-stack
+    # deployment is not gated on a feature it does not use.
+    if not registration.has_joined():
+        return 0
     if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
         return 0
     ceiling, _target = monitor._resolve_window()

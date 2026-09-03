@@ -3,6 +3,7 @@
 Design D7-D10, D13, D16.
 """
 import os
+import threading
 
 import pytest
 
@@ -483,3 +484,118 @@ class TestShutdownOrdering:
         body = self._finally_body()
         assert body.index("registration.stop()") < \
             body.index("registration.check_out()")
+
+
+class TestUnjoinedGate:
+    """D8: a stack that has not joined the fleet does NO work.
+
+    TWO GATE POINTS, and the second is the one that is easy to miss. Gating
+    only _claim_limit() is the likely half-fix, and it is half a fix in the
+    direction that LOOKS correct from outside: nothing is claimed, nothing is
+    downloaded, and the stack still pulls the entire wanted list of a fleet it
+    has not joined, on a timer, for ever.
+    """
+
+    def _unjoined(self, monkeypatch):
+        monkeypatch.setattr(registration, "_state",
+                            {"joined": False, "fatal": None})
+
+    def _joined(self, monkeypatch):
+        monkeypatch.setattr(registration, "_state",
+                            {"joined": True, "fatal": None})
+
+    def test_claim_limit_is_ZERO_while_unjoined(self, fleet_cfg, monkeypatch):
+        from soularr import cli
+        self._unjoined(monkeypatch)
+        assert cli._claim_limit() == 0
+
+    def test_claim_limit_is_positive_once_joined(self, fleet_cfg, monkeypatch):
+        # The other half of the assertion above: without this, a _claim_limit
+        # that returned 0 for an unrelated reason would look like a working
+        # gate.
+        from soularr import cli
+        self._joined(monkeypatch)
+        monkeypatch.setattr(soularr, "pause_event", threading.Event())
+        monkeypatch.setattr(soularr, "disk_pause_event", threading.Event())
+        assert cli._claim_limit() > 0
+
+    def test_the_backlog_refresher_NEVER_READS_the_wanted_list_while_unjoined(
+            self, fleet_cfg, monkeypatch):
+        # THE HALF-FIX THIS EXISTS TO CATCH. _refresh_backlog_once calls
+        # get_records(raise_on_error=True) AFTER its claim and
+        # UNCONDITIONALLY, because that read is for EVICTION rather than for
+        # work -- so the claim limit does not govern it at all.
+        from soularr import backlog as backlog_mod
+        self._unjoined(monkeypatch)
+
+        calls = {"get_records": 0, "claim_records": 0}
+
+        def _get_records(*a, **kw):
+            calls["get_records"] += 1
+            return []
+
+        def _claim_records(*a, **kw):
+            calls["claim_records"] += 1
+            return []
+
+        monkeypatch.setattr(soularr, "get_records", _get_records)
+        monkeypatch.setattr(soularr, "claim_records", _claim_records)
+
+        backlog_mod._refresh_backlog_once(
+            _StubBacklog(), {}, set(), [])
+
+        assert calls["get_records"] == 0, (
+            "an unjoined stack pulled the wanted list -- gating _claim_limit() "
+            "alone is the half-fix this test exists to catch")
+        assert calls["claim_records"] == 0
+
+    def test_the_backlog_refresher_DOES_read_once_joined(self, fleet_cfg,
+                                                         monkeypatch):
+        # Pins that the gate is the reason, not an unrelated early return.
+        from soularr import backlog as backlog_mod
+        self._joined(monkeypatch)
+
+        calls = {"get_records": 0}
+
+        def _get_records(*a, **kw):
+            calls["get_records"] += 1
+            return []
+
+        monkeypatch.setattr(soularr, "get_records", _get_records)
+        monkeypatch.setattr(soularr, "claim_records", lambda *a, **kw: [])
+        monkeypatch.setattr(soularr, "_resolve_stale_failures",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr(soularr, "pause_event", threading.Event())
+        monkeypatch.setattr(soularr, "disk_pause_event", threading.Event())
+
+        backlog_mod._refresh_backlog_once(_StubBacklog(), {}, set(), [])
+        assert calls["get_records"] == 1
+
+    def test_the_gate_is_NEVER_ARMED_without_advertise_url(self, fleet_cfg,
+                                                           monkeypatch):
+        # Back-compat: a stack that does not self-register must not be gated on
+        # having self-registered. has_joined() short-circuits on
+        # is_configured(), so a single-stack deployment is unaffected.
+        from soularr import cli
+        monkeypatch.setattr(soularr, "advertise_url", "")
+        self._unjoined(monkeypatch)
+        monkeypatch.setattr(soularr, "pause_event", threading.Event())
+        monkeypatch.setattr(soularr, "disk_pause_event", threading.Event())
+        assert registration.has_joined() is True
+        assert cli._claim_limit() > 0
+
+
+class _StubBacklog:
+    """The minimum _refresh_backlog_once touches before its first Seekr call."""
+
+    def snapshot_ids(self):
+        return set()
+
+    def merge(self, *a, **kw):
+        return 0
+
+    def retain_ids(self, *a, **kw):
+        return 0
+
+    def __len__(self):
+        return 0

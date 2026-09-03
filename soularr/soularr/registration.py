@@ -11,6 +11,7 @@ import requests
 
 import soularr
 from .persistence import _atomic_write
+from .status import update_status
 from .seekr import _seekr_headers
 
 log = logging.getLogger(__name__)
@@ -229,6 +230,7 @@ def _loop():
                 "SEEKR REFUSED THIS STACK: %s  This stack will now stop. "
                 "Fix the cause in config.ini and start it again.", exc.detail)
             _state["fatal"] = exc
+            _report_registered(False)
             # Ask the daemon to wind down through the paths it already has.
             # run_daemon honours shutdown_event everywhere, and cli.main turns
             # the recorded fatal into a non-zero exit -- which is what takes
@@ -242,6 +244,7 @@ def _loop():
             if not _state["joined"]:
                 log.info("joined the fleet as %s at %s",
                          soularr.worker_name, soularr.advertise_url)
+                _report_registered(True)
             _state["joined"] = True
             # Re-assert on the slow timer. This deliberately does NOT clear
             # `joined` if a later attempt fails -- see has_joined's docstring.
@@ -278,6 +281,13 @@ def start():
         log.info("no [Seekr] advertise_url configured; this stack will not "
                  "self-register, and is not gated on having done so")
         return
+    # Say so on the panel BEFORE the first attempt. An unjoined stack is idle
+    # and healthy-looking; without this the panel shows a stack with no claims
+    # and no explanation, which is the question an operator is actually asking.
+    # Reported on TRANSITIONS only, like every other alerting decision here --
+    # writing it on each retry would refresh the heartbeat and mask a hung
+    # daemon behind a stack that is merely unregistered.
+    _report_registered(False)
     _thread = threading.Thread(target=_loop, name="fleet-registration",
                                daemon=True)
     _thread.start()
@@ -290,3 +300,16 @@ def stop():
     if _thread is not None:
         _thread.join(timeout=5)
         _thread = None
+
+
+def _report_registered(joined):
+    """Publish fleet membership to status.json. Never raises.
+
+    The panel otherwise shows an unjoined stack as healthy and empty, with
+    nothing saying why it is idle. update_status is itself a no-op unless the
+    daemon enabled reporting, so this is free for run-once and the test suite.
+    """
+    try:
+        update_status(registered=bool(joined))
+    except Exception:                                     # noqa: BLE001
+        log.debug("could not publish registration status", exc_info=True)
