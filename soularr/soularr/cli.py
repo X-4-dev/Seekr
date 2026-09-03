@@ -7,7 +7,7 @@ import sys
 import logging
 
 import soularr
-from soularr import claims, monitor
+from soularr import claims, monitor, registration
 
 logger = logging.getLogger("soularr")
 
@@ -387,6 +387,19 @@ def main():
         claims.reset()
         claims.start()
 
+        # Join the fleet (design D7). Started here for the same reason claims
+        # is: config is loaded, so seekr_host_url / worker_name /
+        # instance_id_path exist, and nothing has claimed yet.
+        #
+        # NON-BLOCKING. Until the first successful check-in this stack reads
+        # nothing and claims nothing (the D8 gate), so there is nothing to be
+        # gained by waiting here -- and plenty to lose: in-flight downloads
+        # still need monitoring and the API sidecar still needs to answer, so
+        # an operator can tell "this stack cannot join" from "this stack is
+        # gone". A stack with no advertise_url starts no thread and is not
+        # gated at all.
+        registration.start()
+
         try:
             if daemon_mode:
                 # Long-lived process: it owns the per-cycle reset/reconcile/stats
@@ -396,7 +409,17 @@ def main():
                 # healthcheck reading the code sees that, as the run-once path
                 # below already does. SystemExit is a BaseException, so it passes
                 # through the `except Exception` below and still runs the finally.
-                if not soularr.run_daemon():
+                daemon_ok = soularr.run_daemon()
+                # A REFUSED REGISTRATION IS FATAL (design D8), whether it
+                # arrived at boot or hours in. The registration thread sets
+                # shutdown_event, so run_daemon winds down through the paths it
+                # already has and reports a CLEAN stop -- which is true of the
+                # daemon and false of the stack. Checking the recorded refusal
+                # here is what turns it into a non-zero exit, and the non-zero
+                # exit is what takes the CONTAINER down (spec 10.2). Without
+                # it the stack would exit 0 and the container would go on
+                # looking green while the stack was refused.
+                if not daemon_ok or registration.fatal_error() is not None:
                     sys.exit(1)
             else:
                 # Confirm slskd is answering before touching the queue. Run-once is
@@ -461,6 +484,10 @@ def main():
         # capacity for a shutdown that was orderly.
         claims.stop()
         claims.release_all()
+        # Stop RE-ASSERTING before the check-out, or the thread could re-register
+        # this stack a moment after it announced it was leaving -- departed_at
+        # cleared, and PN told the host is present again while it shuts down.
+        registration.stop()
         soularr.stats_close()
         if folder_cache_loaded:
             # Snapshot under the lock (mirroring _maintain_folder_cache): the
@@ -477,3 +504,21 @@ def main():
         # disturbs a concurrently running instance's lock.
         if lock_acquired:
             soularr.release_lock_file()
+
+        # DEPART LAST (design D13). This is the final statement of the whole
+        # process for a reason: "departed" is load-bearing for PN, which drains
+        # a departed stack and then RETIRES it on proof its /completed is
+        # empty. Sent any earlier it would be a lie PN acts on -- PN could
+        # enumerate the directory in that window, find it empty, and retire a
+        # stack that was still writing to it.
+        #
+        # By here claims are released, in-flight imports have finished landing
+        # files, the folder cache is saved and the lock is gone, so this stack
+        # is genuinely done writing. One attempt, bounded, never raises: it
+        # must not be able to delay or fail a shutdown.
+        #
+        # A SIGKILL sends nothing, and that is the SAFE failure: no check-out
+        # means the row stays PRESENT and PN keeps draining it. The dangerous
+        # direction -- departed while still writing -- is the one this ordering
+        # closes.
+        registration.check_out()

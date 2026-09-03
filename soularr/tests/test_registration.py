@@ -301,3 +301,185 @@ class TestCheckOut:
         rec = self._post(monkeypatch, _Recorder(_FakeResponse(200)))
         registration.check_out()
         assert rec.calls == []
+
+
+class TestRetryLoop:
+    """Two cadences, one thread. Design D8.
+
+    Until joined: capped backoff FOR EVER, an ERROR every attempt naming the
+    consequence and the delay. Once joined: a slow re-assert so an address
+    change self-heals and D16's expiry never fires on a healthy stack.
+    """
+
+    def _fast(self, monkeypatch):
+        # Real intervals are 5s..60s and 300s. The loop's SHAPE is what is
+        # under test, not its clock.
+        monkeypatch.setattr(registration, "_BACKOFF_START", 0.01)
+        monkeypatch.setattr(registration, "_BACKOFF_CAP", 0.02)
+        monkeypatch.setattr(registration, "REASSERT_INTERVAL_SECONDS", 0.01)
+
+    def _wait(self, predicate, timeout=5.0):
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_it_NEVER_exits_on_a_transient_failure(self, fleet_cfg,
+                                                   monkeypatch):
+        # Exiting here would crash-loop every stack in the fleet on one routine
+        # Seekr restart, under restart: unless-stopped.
+        import requests as _requests
+        self._fast(monkeypatch)
+        rec = _Recorder(raises=_requests.exceptions.ConnectionError("refused"))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.start()
+        try:
+            assert self._wait(lambda: len(rec.calls) >= 3)
+            assert registration.has_joined() is False
+            assert registration.fatal_error() is None
+        finally:
+            registration.stop()
+
+    def test_it_joins_the_moment_seekr_returns(self, fleet_cfg, monkeypatch):
+        import requests as _requests
+        self._fast(monkeypatch)
+        rec = _Recorder(raises=_requests.exceptions.ConnectionError("refused"))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.start()
+        try:
+            assert self._wait(lambda: len(rec.calls) >= 2)
+            rec.raises = None
+            rec.response = _FakeResponse(200, {"outcome": "created"})
+            assert self._wait(registration.has_joined)
+        finally:
+            registration.stop()
+
+    def test_every_failed_attempt_names_the_CONSEQUENCE_and_the_DELAY(
+            self, fleet_cfg, monkeypatch, caplog):
+        # A countdown is what turns a wall of identical lines into something an
+        # operator can read progress from.
+        import logging
+
+        import requests as _requests
+        self._fast(monkeypatch)
+        caplog.set_level(logging.ERROR)
+        rec = _Recorder(raises=_requests.exceptions.ConnectionError("refused"))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.start()
+        try:
+            assert self._wait(lambda: len(rec.calls) >= 2)
+        finally:
+            registration.stop()
+        errors = " ".join(r.getMessage() for r in caplog.records
+                          if r.levelno >= logging.ERROR).lower()
+        assert "will not read or claim" in errors
+        assert "retrying in" in errors
+
+    def test_the_gate_does_NOT_re_close_when_a_later_re_assert_fails(
+            self, fleet_cfg, monkeypatch):
+        # Once joined, a later unreachable Seekr is the ORDINARY transient
+        # case. claims.py already fences a stack that cannot renew; re-gating
+        # on a blip would stop a healthy stack for no gain.
+        import requests as _requests
+        self._fast(monkeypatch)
+        rec = _Recorder(_FakeResponse(200, {"outcome": "created"}))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.start()
+        try:
+            assert self._wait(registration.has_joined)
+            rec.raises = _requests.exceptions.ConnectionError("gone")
+            before = len(rec.calls)
+            assert self._wait(lambda: len(rec.calls) >= before + 2)
+            assert registration.has_joined() is True
+        finally:
+            registration.stop()
+
+    def test_a_refusal_ARRIVING_WHILE_RUNNING_is_fatal(self, fleet_cfg,
+                                                       monkeypatch):
+        # Seekr was down at boot, came up, refused. A shared name is not
+        # benign: two stacks under one name renew and release each other's
+        # claims, so continuing actively damages the OTHER stack.
+        self._fast(monkeypatch)
+        rec = _Recorder(_FakeResponse(200, {"outcome": "created"}))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        soularr.shutdown_event.clear()
+        registration.start()
+        try:
+            assert self._wait(registration.has_joined)
+            rec.response = _FakeResponse(409, {"detail": "held by another"})
+            assert self._wait(lambda: registration.fatal_error() is not None)
+            # AND IT ASKS THE DAEMON TO STOP. run_daemon honours
+            # shutdown_event everywhere; cli.main then turns the recorded
+            # fatal into a non-zero exit, which is what takes the container
+            # down. Without this the stack would keep running, refused.
+            assert soularr.shutdown_event.is_set()
+        finally:
+            registration.stop()
+            soularr.shutdown_event.clear()
+
+    def test_an_unconfigured_stack_starts_no_thread_and_is_not_gated(
+            self, fleet_cfg, monkeypatch):
+        monkeypatch.setattr(soularr, "advertise_url", "")
+        rec = _Recorder(_FakeResponse(200))
+        monkeypatch.setattr(registration.requests, "post", rec)
+        registration.start()
+        try:
+            assert rec.calls == []
+            assert registration.has_joined() is True
+        finally:
+            registration.stop()
+
+
+class TestShutdownOrdering:
+    """The check-out goes LAST, and no behavioural test can see it.
+
+    "departed" is load-bearing for PN: it drains a departed stack and then
+    RETIRES it on proof that its /completed is empty. Sent before the imports
+    have finished landing files, it is a lie PN acts on -- PN can enumerate the
+    directory in that window, find it empty, and retire a stack that was still
+    writing to it. Those albums are then left on a disk nobody is watching.
+
+    Mocking cli.main to observe call order would pass just as well with the
+    call in the wrong place, because the mock does not know what "done writing"
+    means. So this asserts the SOURCE ORDER of the shutdown sequence, which is
+    the thing that is actually load-bearing.
+    """
+
+    def _finally_body(self):
+        import inspect
+
+        from soularr import cli
+
+        src = inspect.getsource(cli.main)
+        return src[src.rindex("\n    finally:"):]
+
+    def test_check_out_comes_after_claims_are_released(self):
+        body = self._finally_body()
+        assert body.index("claims.release_all()") < \
+            body.index("registration.check_out()")
+
+    def test_check_out_comes_after_the_folder_cache_is_saved(self):
+        # The last thing that writes to disk on this stack's behalf.
+        body = self._finally_body()
+        assert body.index("save_folder_cache") < \
+            body.index("registration.check_out()")
+
+    def test_check_out_is_the_LAST_statement_of_the_shutdown(self):
+        # Anything added after it is, by definition, work happening on a stack
+        # that has already told the fleet it finished.
+        body = self._finally_body()
+        tail = body[body.index("registration.check_out()"):]
+        remaining = [line.strip() for line in tail.splitlines()[1:]
+                     if line.strip() and not line.strip().startswith("#")]
+        assert remaining == []
+
+    def test_re_asserting_STOPS_before_the_check_out(self):
+        # Otherwise the re-assert thread could register this stack a moment
+        # after it announced it was leaving: departed_at cleared, and PN told
+        # the host is present again while it shuts down.
+        body = self._finally_body()
+        assert body.index("registration.stop()") < \
+            body.index("registration.check_out()")

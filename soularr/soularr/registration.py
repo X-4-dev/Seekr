@@ -4,6 +4,7 @@ Everything about joining, re-asserting and leaving lives here, so there is one
 place to read to answer "why is this stack not claiming".
 """
 import logging
+import threading
 import uuid
 
 import requests
@@ -176,3 +177,116 @@ def check_out():
     except Exception as exc:                              # noqa: BLE001
         log.warning("could not check out of the fleet (%s); "
                     "shutting down anyway", exc)
+
+
+# How often a JOINED stack re-asserts. Long enough to be invisible in the log,
+# short enough that an address change self-heals within one batch -- and,
+# since D16, comfortably inside fleet.WORKER_CHECKIN_EXPIRY_SECONDS (1800),
+# which is SIX of these. Changing one without the other departs healthy stacks.
+REASSERT_INTERVAL_SECONDS = 300
+
+_BACKOFF_START = 5
+_BACKOFF_CAP = 60
+
+_state = {"joined": False, "fatal": None}
+_stop = threading.Event()
+_thread = None
+
+
+def has_joined():
+    """Whether this stack is in the fleet. Read by the D8 gate.
+
+    ONCE TRUE, STAYS TRUE for the life of the process. The gate is on having
+    JOINED, not on Seekr being reachable right now: a later blip is the
+    ordinary transient case, and claims.py already fences a stack that cannot
+    renew its claims (abandoning them after MAX_RENEW_FAILURES). Re-gating on
+    a blip would stop a healthy stack for no gain.
+
+    True when this stack does not participate at all -- no advertise_url means
+    no gate, or a single-stack deployment would be gated on a feature it does
+    not use, which is the back-compat break this design must not cause.
+    """
+    if not is_configured():
+        return True
+    return _state["joined"]
+
+
+def fatal_error():
+    """The RegistrationRefused that ended this stack's membership, or None."""
+    return _state["fatal"]
+
+
+def _loop():
+    delay = _BACKOFF_START
+    while not _stop.is_set():
+        try:
+            joined = check_in()
+        except RegistrationRefused as exc:
+            # FATAL, whether it arrives at boot or hours in. A shared name is
+            # not benign: two stacks under one name renew and release each
+            # other's claims, so continuing actively damages the other stack.
+            log.error(
+                "SEEKR REFUSED THIS STACK: %s  This stack will now stop. "
+                "Fix the cause in config.ini and start it again.", exc.detail)
+            _state["fatal"] = exc
+            # Ask the daemon to wind down through the paths it already has.
+            # run_daemon honours shutdown_event everywhere, and cli.main turns
+            # the recorded fatal into a non-zero exit -- which is what takes
+            # the CONTAINER down. Setting a flag nobody reads would leave the
+            # stack running while refused, which is precisely the state D8
+            # exists to prevent.
+            soularr.shutdown_event.set()
+            return
+
+        if joined:
+            if not _state["joined"]:
+                log.info("joined the fleet as %s at %s",
+                         soularr.worker_name, soularr.advertise_url)
+            _state["joined"] = True
+            # Re-assert on the slow timer. This deliberately does NOT clear
+            # `joined` if a later attempt fails -- see has_joined's docstring.
+            _stop.wait(REASSERT_INTERVAL_SECONDS)
+            delay = _BACKOFF_START
+            continue
+
+        if not _state["joined"]:
+            # NAME THE CONSEQUENCE AND THE DELAY. Without the countdown this is
+            # a wall of identical lines an operator cannot read progress from,
+            # and without the consequence it does not say why the stack is
+            # idle -- which is the question they are actually asking.
+            log.error(
+                "this stack has not joined the fleet: it will not read or "
+                "claim any wanted records until it does. Retrying in %ss.",
+                delay)
+        _stop.wait(delay)
+        delay = min(delay * 2, _BACKOFF_CAP)
+
+
+def start():
+    """Begin registering. Does NOT block startup.
+
+    In-flight downloads still need monitoring and the API sidecar still needs
+    to answer while this retries, so it runs on its own thread rather than
+    spinning in main(). An unjoined stack is already prevented from doing work
+    by the D8 gate, so there is nothing to be gained by blocking here.
+    """
+    global _thread
+    _stop.clear()
+    _state["joined"] = False
+    _state["fatal"] = None
+    if not is_configured():
+        log.info("no [Seekr] advertise_url configured; this stack will not "
+                 "self-register, and is not gated on having done so")
+        return
+    _thread = threading.Thread(target=_loop, name="fleet-registration",
+                               daemon=True)
+    _thread.start()
+
+
+def stop():
+    """Stop re-asserting. Safe to call when start() never ran."""
+    global _thread
+    _stop.set()
+    if _thread is not None:
+        _thread.join(timeout=5)
+        _thread = None
