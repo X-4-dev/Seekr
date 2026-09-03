@@ -420,5 +420,95 @@ class TestCheckoutEndpoint(_APIFixture):
         self.assertEqual(r.status_code, 404)
 
 
+class _FakeSettings:
+    """Stands in for settings_catalog: only resolve_effective is used."""
+
+    def __init__(self, **values):
+        self._values = values
+
+    def resolve_effective(self, db, key):
+        return self._values.get(key)
+
+
+class TestDepartedConsumers(_DBFixture):
+    """departed_at's three consumers, which deliberately DISAGREE."""
+
+    def setUp(self):
+        super().setUp()
+        self.catalog = _FakeSettings()
+        for name, ip in (("stack1", "12"), ("stack2", "13")):
+            self.db.checkin_worker(name, instance_id=f"uuid-{name}",
+                                   base_url=f"http://100.64.0.{ip}:8265",
+                                   api_key="k", host_key=_GOOD_KEY)
+
+    def test_resolve_workers_excludes_a_departed_worker(self):
+        # It is gone. Polling it produces a permanently-unreachable row and
+        # control buttons that cannot work.
+        self.db.checkout_worker("stack2", instance_id="uuid-stack2")
+        names = [w.name for w in fleet.resolve_workers(self.db, self.catalog)]
+        self.assertEqual(names, ["stack1"])
+
+    def test_stale_workers_never_reports_a_departed_worker(self):
+        # A stack that announced it was leaving and then stopped taking work
+        # has done nothing wrong. Alerting on an intended state is how the
+        # alert that matters stops being read.
+        self.db.checkout_worker("stack2", instance_id="uuid-stack2")
+        stale = fleet.stale_workers(self.db, max_silence_seconds=0)
+        self.assertNotIn("stack2", [w["name"] for w in stale])
+        # ...and the present one IS still reported, or this test would pass
+        # just as well against a stale_workers that reported nothing at all.
+        self.assertIn("stack1", [w["name"] for w in stale])
+
+    def test_the_panel_still_shows_a_departed_worker(self):
+        # A row that silently vanishes is worse than one that says what
+        # happened -- the rule that already keeps empty-base_url rows visible.
+        import web
+        self.db.checkout_worker("stack2", instance_id="uuid-stack2")
+        rows = {r["name"]: r for r in _fleet_rows(web, self.db)}
+        self.assertIn("stack2", rows)
+        self.assertIsNotNone(rows["stack2"]["departed_at"])
+        self.assertIsNone(rows["stack1"]["departed_at"])
+
+    def test_a_departed_worker_returning_rejoins_the_fan_out(self):
+        self.db.checkout_worker("stack2", instance_id="uuid-stack2")
+        self.db.checkin_worker("stack2", instance_id="uuid-stack2",
+                               base_url="http://100.64.10.13:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+        names = [w.name for w in fleet.resolve_workers(self.db, self.catalog)]
+        self.assertIn("stack2", names)
+
+    def test_the_last_departure_does_not_fall_back_to_SOULARR_URL(self):
+        # THE TRAP IN THIS TASK. resolve_workers falls back to the single
+        # SOULARR_URL pair when NO row qualifies -- correct for a deployment
+        # that never touched the registry, and catastrophic here: taking the
+        # last stack down would silently re-point the whole fan-out at
+        # whatever SOULARR_URL happens to hold. A fleet that has DEPARTED is
+        # an EMPTY fleet, not an unconfigured one.
+        catalog = _FakeSettings(SOULARR_URL="http://legacy:8265",
+                                SOULARR_API_KEY="k")
+        for name in ("stack1", "stack2"):
+            self.db.checkout_worker(name, instance_id=f"uuid-{name}")
+        self.assertEqual(fleet.resolve_workers(self.db, catalog), [])
+
+    def test_an_EMPTY_registry_still_falls_back(self):
+        # The back-compat contract this must not break: a deployment that
+        # never touched the registry behaves exactly as it did before phase 2.
+        empty = db_module.Database(str(Path(self._tmp.name) / "empty.db"))
+        empty.init()
+        try:
+            catalog = _FakeSettings(SOULARR_URL="http://legacy:8265",
+                                    SOULARR_API_KEY="k")
+            self.assertEqual(
+                [w.name for w in fleet.resolve_workers(empty, catalog)],
+                ["default"])
+        finally:
+            empty.close()
+
+
+def _fleet_rows(web, db):
+    """_fleet_worker_rows with an empty live-status result."""
+    return web._fleet_worker_rows(db, {"workers": {}})
+
+
 if __name__ == "__main__":
     unittest.main()

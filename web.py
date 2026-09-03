@@ -4990,6 +4990,12 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
             "heartbeat_age": status.get("heartbeat_age"),
             "claims": claims.get(name, 0),
             "last_seen": row["last_seen"],
+            # A DEPARTED stack STAYS ON THE PAGE, unlike in resolve_workers
+            # (which excludes it) and stale_workers (which never alerts on
+            # it). The three consumers disagree on purpose: a row that
+            # silently vanishes is worse than one that says what happened,
+            # which is the same rule that keeps empty-base_url rows visible.
+            "departed_at": row["departed_at"],
             "error": status.get("error"),
         })
     # A worker resolved from SOULARR_URL has no registry row at all.
@@ -5004,7 +5010,12 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
                 "disk_free_gb": status.get("disk_free_gb"),
                 "heartbeat_age": status.get("heartbeat_age"),
                 "claims": claims.get(name, 0),
-                "last_seen": None, "error": status.get("error"),
+                # Never departed: it has no registry row to depart, so there is
+                # nowhere for a departure to have been recorded. Present as an
+                # explicit None rather than an absent key, so the template can
+                # read one shape for every row.
+                "last_seen": None, "departed_at": None,
+                "error": status.get("error"),
             })
     return rows
 

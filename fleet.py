@@ -51,12 +51,27 @@ def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     # status poll does not read the same handful of rows three times over.
     if rows is None:
         rows = db.list_workers(enabled_only=True)
+    # A DEPARTED worker is excluded (D13). It announced that it was going away,
+    # so polling it produces a permanently-unreachable row on the panel and
+    # control buttons that cannot work.
     workers = [
         Worker(r["name"], r["base_url"], r["api_key"])
-        for r in rows if r["enabled"] and (r["base_url"] or "").strip()
+        for r in rows
+        if r["enabled"] and (r["base_url"] or "").strip()
+        and not r["departed_at"]
     ]
     if workers:
         return workers
+
+    # THE FALLBACK MUST NOT FIRE FOR A FLEET THAT HAS DEPARTED. It exists so a
+    # deployment which never touched the registry behaves as it did before
+    # phase 2 -- that back-compat is a hard requirement, not a convenience. But
+    # an all-departed fleet is an EMPTY fleet, not an unconfigured one, and
+    # falling back here would silently re-point the whole fan-out at whatever
+    # SOULARR_URL holds at the moment the last stack is taken down.
+    if any(r["departed_at"] for r in rows):
+        return []
+
     base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
     if not base_url:
         return []
@@ -157,6 +172,12 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
     out = []
     for row in rows:
         if not row["enabled"]:
+            continue
+        # Never report a DEPARTED worker, for exactly the reason a disabled one
+        # is never reported: an alert that fires for an intended state teaches
+        # people to ignore the alert. A stack that said it was leaving and then
+        # stopped taking work has done nothing wrong.
+        if row["departed_at"]:
             continue
         try:
             seen = datetime.fromisoformat(row["last_seen"])

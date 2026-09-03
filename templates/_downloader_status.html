@@ -129,10 +129,17 @@
     </thead>
     <tbody>
     {% for w in dl.worker_rows %}
-      <tr class="{{ 'is-down' if w.enabled and w.configured and not w.reachable else '' }}">
+      {# A DEPARTED stack is never 'is-down'. It said it was leaving, so it is
+         not a fault and must not be coloured as one -- the same reason
+         stale_workers never alerts on it. #}
+      <tr class="{{ 'is-down' if w.enabled and w.configured and not w.reachable and not w.departed_at else '' }}">
         <td>{{ w.name }}</td>
         <td>
-          {%- if not w.enabled %}disabled
+          {#- Departed comes FIRST: once a stack has left, "unreachable" is the
+              expected state and reporting that instead would send an operator
+              to a machine that is behaving exactly as intended. -#}
+          {%- if w.departed_at %}<span class="muted">departed {{ w.departed_at }}</span>
+          {%- elif not w.enabled %}disabled
           {%- elif not w.configured %}no URL set
           {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
           {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}
