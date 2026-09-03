@@ -159,10 +159,33 @@ Describe 'Get-PnConfig normalises both shapes' {
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*Name*'
     }
 
-    It 'rejects a source with no CompletedPath' {
-        $body = (Get-PnFleetBody) -replace "(?m)^\s+CompletedPath = '/completed' \}$", '           }'
+    It 'rejects a source with no CompletedPath and nothing to inherit' {
+        # CompletedPath became INHERITABLE from the top level in chunk 5, but it did
+        # not become optional: a source that ends up without one has no directory to
+        # enumerate, and would silently read whatever the transfer defaulted to. This
+        # body has no top-level CompletedPath, so there is nothing to inherit and the
+        # refusal stands exactly as it did.
+        #
+        # `\s*$` rather than `$`: this file's line endings are CRLF, and in .NET
+        # multiline mode `$` matches the position before the \n, not before the \r --
+        # so the original `\}$` matched NOTHING, the substitution was a no-op, and
+        # this test asserted a throw against an entirely valid config. It had been
+        # failing on that account since before chunk 5 began.
+        $body = (Get-PnFleetBody) -replace "(?m)^\s+CompletedPath = '/completed' \}\s*$", '           }'
+        $body | Should -Not -Match "CompletedPath = '/completed' \}"
         $p = New-PnTempConfigFile -Body $body
         { Get-PnTestConfig -Path $p } | Should -Throw -ExpectedMessage '*CompletedPath*'
+    }
+
+    It 'INHERITS a top-level CompletedPath onto a source that states none' {
+        # The other half of the same change, and the reason it was made: a fleet whose
+        # stacks all use /completed writes the path once, like every connection key
+        # beside it. Without this, PN could not build a source from a registry row --
+        # there is no per-stack block left for the path to live in.
+        $body = ((Get-PnFleetBody) -replace "(?m)^\s+CompletedPath = '/completed' \}\s*$", '           }') `
+                -replace "(?m)^    Root    = 'C:\\pn'\s*$", "    Root    = 'C:\pn'`r`n    CompletedPath = '/inherited'"
+        $cfg = Get-PnTestConfig -Path (New-PnTempConfigFile -Body $body)
+        @($cfg.Sources).CompletedPath | Should -Be @('/inherited', '/inherited')
     }
 
     It 'rejects a multi-source config with no destination' {

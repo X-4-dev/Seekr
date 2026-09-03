@@ -15,36 +15,66 @@
     CompletedPath        = '/completed'
     MusicDownloadPath    = '/music_download'
 
-    # --- A fleet: several download stacks, one destination -------------------
+    # --- A fleet: the stacks come from Seekr ---------------------------------
     # The single-host form above IS one source, called 'default', that shares its
     # host with the destination -- and it keeps working exactly as it always has.
-    # Uncomment the block below INSTEAD of SshHost/CompletedPath/MusicDownloadPath
-    # to gather from several stacks into one /music_download.
     #
-    # Connection keys a source does not state for itself are inherited from the top
-    # level, so a fleet whose stacks share a key and a port writes them once.
+    # Setting SeekrUrl replaces it with a FLEET, and there is no per-stack block to
+    # write: each download stack registers itself with Seekr on startup, and PN reads
+    # GET /downloader/workers before every Assemble. Standing a stack up or taking it
+    # down is `docker compose up -d` / `docker compose down` and nothing here changes.
     #
-    # Name is LOAD-BEARING. It is recorded on every album in the batch manifest, it
-    # picks the connection a pull uses, and it scopes the local staging directory --
-    # two stacks that both hold `Artist/Album` stage separately and would otherwise
-    # merge into one album of mixed tracks.
+    #   SshHost               <- derived from the row's base_url
+    #   SshHostKeyFingerprint <- the host key the stack declared in ITS config.ini,
+    #                            under [Seekr] ssh_host_key_fingerprint
+    #   CompletedPath         <- the top-level one below, inherited by every stack
+    #   everything else       <- the shared SSH settings above, written once
     #
-    # An unreachable source is SKIPPED, never read as empty: Assemble logs
-    # "skipped N unreachable source(s)" and builds the batch from the rest. A stack
-    # that quietly stops answering is the one fleet failure with no other symptom,
-    # so that line is worth watching for.
+    # Get a new stack's fingerprint BEFORE it can register, with:
+    #     .\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12
     #
-    # Sources = @(
-    #     @{ Name = 'stack1'; SshHost = 'one.tailnet.example'; CompletedPath = '/completed'
-    #        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME' }
-    #     @{ Name = 'stack2'; SshHost = 'two.tailnet.example'; CompletedPath = '/completed'
-    #        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME' }
-    # )
+    # A stack that is DISABLED in Seekr, paused, or held by its disk gate is still
+    # gathered from -- deliberately. None of those stop it downloading; they only
+    # stop Seekr sending it work, so it still holds completed albums that only PN can
+    # move. Where the disk gate closed admission, skipping it would DEADLOCK the
+    # stack, because the space the gate waits for is the space PN's gather frees.
+    #
+    # A stack that shuts down cleanly is DRAINED first and only then retired -- an
+    # unreachable source is never read as an empty one. An unreachable source is
+    # SKIPPED: Assemble logs "skipped N unreachable source(s)" and builds the batch
+    # from the rest. A stack that quietly stops answering is the one fleet failure
+    # with no other symptom, so that line is worth watching for.
+    #
+    # SeekrUrl            = 'http://100.64.10.10:8001'
+    # SeekrApiKey         = 'CHANGE-ME'         # the same key the stacks use
+    # SeekrTimeoutSeconds = 10
     # Destination = @{
     #     SshHost = 'store.tailnet.example'
     #     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
     #     MusicDownloadPath = '/music_download'
     # }
+    #
+    # OPTIONAL, and normally absent. `Sources` is a per-stack OVERRIDE list, never a
+    # switch and never a filter: an entry here for a stack Seekr does not report
+    # produces no source at all, because the registry decides membership and this
+    # only decides details. It exists because deriving SshHost from base_url couples
+    # PN's SSH target to Soularr's API address, which is true on this deployment and
+    # breaks the day a stack's Soularr sits behind a reverse proxy.
+    #
+    # Sources = @(
+    #     @{ Name = 'stack1'; SshHost = 'behind-a-proxy.tailnet.example' }
+    # )
+    #
+    # Name is LOAD-BEARING and now arrives from the registry as the stack's
+    # worker_name. It is recorded on every album in the batch manifest, it picks the
+    # connection a pull uses, and it scopes the local staging directory -- two stacks
+    # that both hold `Artist/Album` stage separately and would otherwise merge into
+    # one album of mixed tracks. A worker_name that cannot be a directory name is
+    # skipped, by name, with the reason.
+    #
+    # A hand-written `Sources` inventory WITHOUT SeekrUrl still works exactly as it
+    # did before: each entry names its own SshHost and fingerprint, and CompletedPath
+    # is inherited from the top level unless the entry states its own.
 
     # `Artist/Album` is not a unique key -- two different releases can arrive under one
     # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
