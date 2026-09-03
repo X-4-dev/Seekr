@@ -511,6 +511,81 @@ def _fleet_rows(web, db):
     return web._fleet_worker_rows(db, {"workers": {}})
 
 
+class TestDepartureAndAlertState(_DBFixture):
+    """A departure must not be announced as a RECOVERY.
+
+    The interaction that produces it is not obvious, and it only exists once
+    stale_workers starts skipping departed rows:
+
+      1. a stack goes silent  -> alerted "stopped taking work", state = "down"
+      2. it departs (check-out, or D16's expiry)
+      3. next sweep: the row is STILL in list_workers(enabled_only=True),
+         which does not filter departed -- but stale_workers now skips it,
+         so `name not in stale`
+      4. `was == "down"` and the name is not stale, which is exactly the
+         RECOVERY condition
+
+    So the operator is told "X is claiming again" about a stack that has
+    departed and is claiming nothing at all. Worse than noise: it is a
+    positive statement that the fleet is healthy when a stack has left it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.catalog = _FakeSettings(SEEKR_ALERT_ON_WORKER_DOWN="1",
+                                     SEEKR_NTFY_URL="http://ntfy.test/t",
+                                     SEEKR_EXPIRE_STALE_CHECKINS="")
+        self.sent = []
+
+        def _notifier(db, catalog, title, message, **kw):
+            self.sent.append({"title": title, "message": message})
+            return True
+
+        self.notifier = _notifier
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+
+    def _sweep(self, now):
+        return fleet.alert_sweep(self.db, self.catalog,
+                                 notifier=self.notifier, now=now)
+
+    def test_a_departed_stack_never_announces_a_RECOVERY(self):
+        # Drive it through the real transition rather than seeding the alert
+        # state by hand: a test that writes "down" directly would still pass
+        # if the down-alert stopped firing, and would then be asserting
+        # nothing about the sequence that actually occurs.
+        far = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self._sweep(far)
+        self.assertEqual([s["title"] for s in self.sent],
+                         ["Download stack stopped taking work"])
+
+        self.db.checkout_worker("stack1", instance_id="uuid-a")
+        self.sent.clear()
+        self._sweep(far)
+        self.assertEqual(
+            self.sent, [],
+            "a departed stack must say nothing -- it did not recover, it left")
+
+    def test_a_stack_that_REALLY_recovers_still_announces_it(self):
+        # The guard must not be a blanket "never alert about this row again":
+        # a stack that departs, comes back and starts claiming HAS recovered,
+        # and suppressing that would leave the alert state stuck at "down"
+        # for the life of the deployment.
+        far = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self._sweep(far)
+        self.sent.clear()
+        self.db.checkout_worker("stack1", instance_id="uuid-a")
+        self._sweep(far)
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+        self.db.touch_worker("stack1")          # it is claiming again
+        self._sweep(datetime.now(timezone.utc))
+        self.assertEqual([s["title"] for s in self.sent],
+                         ["Download stack is taking work again"])
+
+
 class TestCheckinExpiry(_DBFixture):
     """D16. Nothing expired a registry row before this."""
 
@@ -571,6 +646,22 @@ class TestCheckinExpiry(_DBFixture):
                                base_url="http://100.64.10.12:8265",
                                api_key="k", host_key=_GOOD_KEY)
         self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_the_stamp_is_the_last_checkin_not_the_cutoff(self):
+        # departed_at must answer "when do we last KNOW it was here", and the
+        # last check-in is the only moment we actually observed. Stamping the
+        # cutoff instead asserts a departure time nobody saw, and -- worse --
+        # its meaning silently shifts if WORKER_CHECKIN_EXPIRY_SECONDS is
+        # retuned, so identical rows would mean different things across a
+        # config change.
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 4, 0, tzinfo=timezone.utc))
+        self.assertEqual(self.row("stack1")["departed_at"],
+                         "2026-01-01T00:00:00+00:00")
 
     def test_the_expiry_window_is_much_longer_than_the_reassert_interval(self):
         # A window near Soularr's REASSERT_INTERVAL_SECONDS (300) departs

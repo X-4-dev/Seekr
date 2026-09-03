@@ -4022,22 +4022,35 @@ class Database:
         pre-existing row out of the fan-out on the first sweep after deploy.
 
         An already-departed row is left alone so its original stamp survives.
+
+        STAMPS THE ROW'S last_checkin, NOT THE CUTOFF. departed_at answers
+        "when do we last KNOW this stack was here", and the last check-in is
+        the only moment anyone actually observed. The cutoff is a threshold,
+        not an observation: stamping it asserts a departure time nobody saw,
+        and its meaning would shift silently if WORKER_CHECKIN_EXPIRY_SECONDS
+        were ever retuned -- so two identical rows would mean different things
+        either side of a config change.
+
+        NOTE the `AND last_checkin IS NOT NULL` above is REDUNDANT: SQLite's
+        `NULL < value` is NULL, so a never-checked-in row is already excluded
+        by the comparison. It is kept as explicit intent. The regression it
+        guards is rewriting that comparison as COALESCE(last_checkin, ...),
+        which would depart every pre-m039 row on the first sweep after deploy.
         """
         with self._tx() as conn:
             rows = conn.execute(
                 """
-                SELECT name FROM download_workers
+                SELECT name, last_checkin FROM download_workers
                  WHERE departed_at IS NULL
                    AND last_checkin IS NOT NULL
                    AND last_checkin < ?
                  ORDER BY name
                 """, (cutoff_iso,)).fetchall()
-            names = [r["name"] for r in rows]
-            for name in names:
+            for row in rows:
                 conn.execute(
                     "UPDATE download_workers SET departed_at = ?"
-                    " WHERE name = ?", (cutoff_iso, name))
-            return names
+                    " WHERE name = ?", (row["last_checkin"], row["name"]))
+            return [r["name"] for r in rows]
 
     def forget_worker(self, name: str) -> bool:
         """Remove a worker. Returns True when a row went.

@@ -468,7 +468,22 @@ def _alert_sweep_locked(db, settings_catalog, send, now, sent) -> list[dict]:
         # them, because a stack that is claiming but was never registered is
         # exactly what an operator needs to see. It is only worth WAKING
         # somebody for a stack they deployed.
+        #
+        # A DEPARTED WORKER IS SKIPPED ENTIRELY, and the reason is the RECOVERY
+        # branch rather than the down branch. list_workers(enabled_only=True)
+        # does not filter departed rows, and stale_workers now skips them -- so
+        # a stack that was alerted as down and then departed lands in
+        # `not in stale` with `was == "down"`, which is precisely the recovery
+        # condition. Without this the operator is told "X is claiming again"
+        # about a stack that has left the fleet and is claiming nothing.
+        #
+        # The alert state is deliberately LEFT as it is rather than cleared:
+        # if that stack comes back and starts claiming, it is no longer
+        # departed, this skip stops applying, and the recovery fires then --
+        # which is the moment it is actually true.
         if not (row.get("base_url") or "").strip():
+            continue
+        if row["departed_at"]:
             continue
         name = row["name"]
         key = _worker_alert_key(name)
