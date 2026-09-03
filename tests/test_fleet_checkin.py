@@ -291,5 +291,134 @@ class TestHostKeyShape(unittest.TestCase):
                 fleet.validate_host_key(value)
 
 
+try:
+    from starlette.testclient import TestClient
+    _HAS_TESTCLIENT = True
+except ImportError:                                   # pragma: no cover
+    _HAS_TESTCLIENT = False
+
+_GOOD_KEY = "ssh-ed25519 255 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI"
+
+
+_KEY = "testkey"
+_HEADERS = {"X-API-Key": _KEY}
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class _APIFixture(_DBFixture):
+    """The TestClient pattern from tests/test_fleet.py's registry API tests.
+
+    SEEKR_API_KEY must be set: /downloader is in webauth's
+    _PROTECTED_API_PREFIXES, so an unauthenticated call is 403'd before it
+    ever reaches a route -- which reads as "the endpoint does not exist".
+    """
+
+    def setUp(self):
+        super().setUp()
+        import main
+        self._main = main
+        self._saved = (main.db, main.SEEKR_API_KEY)
+        main.db = self.db
+        main.SEEKR_API_KEY = _KEY
+        self.client = TestClient(main.app)
+
+    def tearDown(self):
+        self._main.db, self._main.SEEKR_API_KEY = self._saved
+        super().tearDown()
+
+    def checkin(self, name, instance_id, *, base_url=None,
+                host_key=_GOOD_KEY, api_key="soularr-key", headers=_HEADERS):
+        return self.client.post(
+            f"/downloader/workers/{name}/checkin", headers=headers,
+            json={"instance_id": instance_id,
+                  "base_url": base_url or "http://100.64.10.12:8265",
+                  "api_key": api_key, "host_key": host_key})
+
+    def checkout(self, name, instance_id, headers=_HEADERS):
+        return self.client.post(f"/downloader/workers/{name}/checkout",
+                                headers=headers,
+                                json={"instance_id": instance_id})
+
+
+class TestCheckinEndpoint(_APIFixture):
+    def test_neither_endpoint_is_open_to_an_anonymous_caller(self):
+        # The registry holds every stack's api_key and drives their
+        # run/pause/import. Self-registration relaxes WHO may write a row --
+        # it does not relax the machine-API boundary around the whole prefix.
+        self.assertEqual(self.checkin("stack1", "uuid-a",
+                                      headers={}).status_code, 403)
+        self.assertEqual(self.checkout("stack1", headers={},
+                                       instance_id="uuid-a").status_code, 403)
+
+    def test_a_first_checkin_returns_200_and_creates_the_row(self):
+        r = self.checkin("stack1", "uuid-a")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["outcome"], "created")
+        self.assertEqual(self.row()["base_url"], "http://100.64.10.12:8265")
+
+    def test_a_colliding_checkin_returns_409_naming_the_fix(self):
+        self.checkin("stack1", "uuid-a")
+        r = self.checkin("stack1", "uuid-b", base_url="http://100.64.10.13:8265")
+        self.assertEqual(r.status_code, 409)
+        detail = r.json()["detail"]
+        # THE MESSAGE IS THE WHOLE OPERATOR SURFACE. The refused stack exits,
+        # so it is invisible on the panel; this text and the container log are
+        # all there is.
+        self.assertIn("stack1", detail)
+        self.assertIn("worker_name", detail)
+
+    def test_an_out_of_range_base_url_returns_422(self):
+        r = self.checkin("stack1", "uuid-a", base_url="http://8.8.8.8:8265")
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("advertise_url", r.json()["detail"])
+
+    def test_a_malformed_host_key_returns_422(self):
+        r = self.checkin("stack1", "uuid-a", host_key="nonsense")
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("scan-hostkey", r.json()["detail"])
+
+    def test_a_blank_instance_id_returns_422(self):
+        # '' is the ADOPTABLE sentinel in the stored column. A stack presenting
+        # it would adopt any row it named -- the collision rule inverted.
+        r = self.checkin("stack1", "  ")
+        self.assertEqual(r.status_code, 422)
+
+    def test_a_checkin_against_a_disabled_row_succeeds_and_stays_disabled(self):
+        # A disabled stack that restarts must NOT exit: `enabled` is the
+        # operator's switch, and a 4xx here would crash-loop a stack the
+        # operator deliberately parked.
+        self.db.upsert_worker("stack1", base_url="http://old:8265",
+                              api_key="k", enabled=False)
+        r = self.checkin("stack1", "uuid-a")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.row()["enabled"], 0)
+
+
+class TestCheckoutEndpoint(_APIFixture):
+    def test_a_checkout_returns_200_and_departs_the_row(self):
+        self.checkin("stack1", "uuid-a")
+        r = self.checkout("stack1", "uuid-a")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["outcome"], "departed")
+        self.assertIsNotNone(self.row()["departed_at"])
+
+    def test_a_repeat_checkout_returns_200_already(self):
+        self.checkin("stack1", "uuid-a")
+        self.checkout("stack1", "uuid-a")
+        r = self.checkout("stack1", "uuid-a")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["outcome"], "already")
+
+    def test_another_instance_checking_out_returns_409(self):
+        self.checkin("stack1", "uuid-a")
+        r = self.checkout("stack1", "uuid-b")
+        self.assertEqual(r.status_code, 409)
+        self.assertIsNone(self.row()["departed_at"])
+
+    def test_checking_out_an_unknown_worker_returns_404(self):
+        r = self.checkout("ghost", "uuid-a")
+        self.assertEqual(r.status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
