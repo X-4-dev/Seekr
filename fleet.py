@@ -8,10 +8,13 @@ to talk to a stack, fleet.py knows how many there are.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple
+from urllib.parse import urlsplit
 
 import downloader
 import notify
@@ -176,6 +179,116 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
 # other subjects later without a migration.
 def _worker_alert_key(name: str) -> str:
     return f"worker:{name}"
+
+
+# Tailscale's CGNAT range. D6's boundary -- "the fleet sits on the tailnet" --
+# expressed in code rather than only in prose.
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+# WinSCP's fingerprint rendering: "<keytype> <bits> SHA256:<base64>". This is a
+# SHAPE check and nothing more -- it cannot tell a right key from a wrong one.
+# It exists so a typo fails at REGISTRATION, in the stack's own startup log
+# naming the fix, instead of three hours later as a host-key mismatch on the
+# Windows box, where the operator is not looking and the message names neither
+# the stack nor the file to edit.
+#
+# NOTE THE BIT COUNT: ed25519 is 255 to WinSCP and 256 to `ssh-keygen -lf`.
+# That mismatch is why nothing in this system DERIVES the string -- the
+# operator pastes `pn-pipeline.ps1 scan-hostkey` output, which is already in
+# WinSCP's format, and it travels unchanged from config.ini to the gather.
+_HOST_KEY_RE = re.compile(
+    r"^[A-Za-z0-9@.\-]+ \d{2,5} SHA256:[A-Za-z0-9+/=]{20,}$")
+
+
+class BaseUrlRejected(ValueError):
+    """A self-asserted base_url is outside the permitted range. Design D10."""
+
+
+class HostKeyRejected(ValueError):
+    """A declared SSH host key is not a well-formed fingerprint."""
+
+
+def validate_checkin_base_url(url: str, *, allowlist=()) -> str:
+    """Bound a SELF-ASSERTED base_url to the tailnet. Design D10.
+
+    Returns the URL unchanged when it passes; raises BaseUrlRejected with a
+    message naming the fix when it does not.
+
+    THE OPERATOR PUT IS NOT BOUNDED and must never be routed through this: an
+    operator may legitimately point Seekr at anything, and that path was
+    always operator-only.
+
+    Why this is worth a validator when D9 already refuses a check-in that
+    names another stack's row: downloader.py sends the ROW's api_key to the
+    ROW's base_url on the queue and command paths (though not on status, which
+    sends nothing). So an unbounded assertion is lateral movement BETWEEN
+    stacks, which is a different class from the "this node is compromised" risk
+    D7 accepts. D9 is the effective control; this is the cheap second one.
+
+    A BARE HOSTNAME IS REFUSED unless allowlisted. A name resolves to whatever
+    DNS says at USE time, which is not a bound at all -- it is a bound-shaped
+    thing that an attacker with any influence over resolution can step around.
+    """
+    parts = urlsplit((url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise BaseUrlRejected(
+            f"base_url must be an http(s) URL with a host, got {url!r}. "
+            f"Set [Seekr] advertise_url in the stack's config.ini to this "
+            f"stack's tailnet address, e.g. http://100.64.10.12:8265")
+
+    host = parts.hostname
+    allowed = [a.strip() for a in allowlist if a and a.strip()]
+
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if host in allowed:
+            return url.strip()
+        raise BaseUrlRejected(
+            f"base_url host {host!r} is a name, not a tailnet address. A name "
+            f"resolves to whatever DNS says when Seekr calls it, so it is not "
+            f"a bound. Use the stack's 100.64.0.0/10 address, or add {host!r} "
+            f"to SEEKR_CHECKIN_HOST_ALLOWLIST.") from None
+
+    if addr in _TAILNET:
+        return url.strip()
+    for entry in allowed:
+        try:
+            if addr in ipaddress.ip_network(entry, strict=False):
+                return url.strip()
+        except ValueError:
+            continue
+
+    raise BaseUrlRejected(
+        f"base_url host {host} is outside the tailnet (100.64.0.0/10). Set "
+        f"[Seekr] advertise_url in the stack's config.ini to its tailnet "
+        f"address, or add its range to SEEKR_CHECKIN_HOST_ALLOWLIST.")
+
+
+def validate_host_key(value) -> str:
+    """Shape-check a declared SSH host key. Returns it trimmed.
+
+    NOT a trust decision -- it cannot tell a right key from a wrong one, and
+    must not be documented as though it could. It moves a typo's failure from
+    the PN box (a WinSCP host-key mismatch, hours later, on a machine nobody is
+    watching, in a message that names neither the stack nor the file to edit)
+    to the stack's own startup log, where the fix is one line away.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise HostKeyRejected(
+            "ssh_host_key_fingerprint is required in [Seekr]. Get it with "
+            "`pn-pipeline.ps1 scan-hostkey -Host <this stack's tailnet ip>` "
+            "and paste the line it prints, unchanged.")
+    if not _HOST_KEY_RE.match(text):
+        raise HostKeyRejected(
+            f"ssh_host_key_fingerprint {text!r} is not a WinSCP fingerprint. "
+            f"Expected '<keytype> <bits> SHA256:<base64>', e.g. "
+            f"'ssh-ed25519 255 SHA256:abc...'. Get it with "
+            f"`pn-pipeline.ps1 scan-hostkey -Host <this stack's tailnet ip>` "
+            f"and paste the line unchanged -- do NOT use `ssh-keygen -lf`, "
+            f"which renders ed25519 as 256 bits where WinSCP says 255.")
+    return text
 
 
 def _deliver(send, db, settings_catalog, title, message, **kw) -> bool:

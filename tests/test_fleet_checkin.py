@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import db as db_module
+import fleet
 import migrations
 
 
@@ -213,6 +214,81 @@ class TestCheckoutWorker(_DBFixture):
         self.db.checkout_worker("stack1", instance_id="uuid-a")
         self.db.upsert_worker("stack1", base_url="http://100.64.10.12:8265")
         self.assertIsNone(self.row()["departed_at"])
+
+
+class TestBaseUrlBound(unittest.TestCase):
+    def test_a_tailnet_address_is_accepted(self):
+        self.assertEqual(
+            fleet.validate_checkin_base_url("http://100.64.10.12:8265"),
+            "http://100.64.10.12:8265")
+
+    def test_https_is_accepted(self):
+        # Deviation from spec 5.2, recorded. No reason to refuse TLS on a
+        # tailnet address.
+        fleet.validate_checkin_base_url("https://100.64.10.12:8265")
+
+    def test_the_whole_tailnet_range_is_accepted(self):
+        # 100.64.0.0/10 -- the boundaries matter, and an off-by-one here
+        # rejects real stacks at registration time.
+        for host in ("100.64.0.1", "100.127.255.254", "100.100.100.100"):
+            fleet.validate_checkin_base_url(f"http://{host}:8265")
+
+    def test_a_public_address_is_rejected(self):
+        for host in ("8.8.8.8", "203.0.113.5", "100.63.255.255",
+                     "100.128.0.1"):
+            with self.assertRaises(fleet.BaseUrlRejected,
+                                   msg=f"{host} must be rejected"):
+                fleet.validate_checkin_base_url(f"http://{host}:8265")
+
+    def test_a_hostname_is_rejected_without_an_allowlist(self):
+        # A name resolves to whatever DNS says at USE time, which is not a
+        # bound at all. Named hosts must be opted into explicitly.
+        with self.assertRaises(fleet.BaseUrlRejected):
+            fleet.validate_checkin_base_url("http://stack2.example:8265")
+
+    def test_an_allowlisted_hostname_is_accepted(self):
+        fleet.validate_checkin_base_url("http://stack2.internal:8265",
+                                        allowlist=("stack2.internal",))
+
+    def test_an_allowlisted_cidr_is_accepted(self):
+        fleet.validate_checkin_base_url("http://10.1.2.3:8265",
+                                        allowlist=("10.0.0.0/8",))
+
+    def test_a_non_http_scheme_is_rejected(self):
+        for url in ("ftp://100.64.10.12:8265", "file:///etc/passwd",
+                    "100.64.10.12:8265", ""):
+            with self.assertRaises(fleet.BaseUrlRejected,
+                                   msg=f"{url!r} must be rejected"):
+                fleet.validate_checkin_base_url(url)
+
+
+class TestHostKeyShape(unittest.TestCase):
+    def test_a_winscp_fingerprint_is_accepted(self):
+        value = "ssh-ed25519 255 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI"
+        self.assertEqual(fleet.validate_host_key(value), value)
+
+    def test_rsa_and_ecdsa_shapes_are_accepted(self):
+        fleet.validate_host_key(
+            "ssh-rsa 2048 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI")
+        fleet.validate_host_key(
+            "ecdsa-sha2-nistp256 256 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI")
+
+    def test_an_empty_host_key_is_rejected(self):
+        for value in ("", "   ", None):
+            with self.assertRaises(fleet.HostKeyRejected):
+                fleet.validate_host_key(value)
+
+    def test_a_malformed_host_key_is_rejected(self):
+        # The failure this exists to move EARLIER. Each of these would be
+        # accepted, stored, served to PN, and fail every gather as a WinSCP
+        # host-key mismatch on a machine the operator is not looking at.
+        for value in ("SHA256:abc",                       # no type or bits
+                      "ssh-ed25519 SHA256:abc",           # no bit count
+                      "ssh-ed25519 255 MD5:ab:cd:ef",     # not SHA256
+                      "ssh-ed25519 255 abcdef"):          # no digest prefix
+            with self.assertRaises(fleet.HostKeyRejected,
+                                   msg=f"{value!r} must be rejected"):
+                fleet.validate_host_key(value)
 
 
 if __name__ == "__main__":

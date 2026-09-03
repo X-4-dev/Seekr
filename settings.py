@@ -455,6 +455,18 @@ SECTIONS = (
                 value_type="bool",
                 default="0",
             ),
+            Setting(
+                "SEEKR_CHECKIN_HOST_ALLOWLIST", KIND_PLAIN, "tailnet only",
+                "Extra hosts or CIDRs a self-registering download stack may "
+                "advertise itself at, beyond the tailnet range 100.64.0.0/10. "
+                "Comma-separated; names and CIDRs both accepted. Empty by "
+                "default, which is correct for a tailnet-only fleet. This "
+                "bounds the SELF-ASSERTED base_url a stack sends at check-in "
+                "-- the operator PUT is deliberately unbounded, because an "
+                "operator may legitimately point Seekr anywhere.",
+                editable=True,
+                default="",
+            ),
         ),
     },
     {
