@@ -382,6 +382,24 @@ _CLAIM_SELECT_BODY = f"""
 CLAIM_SELECT_SQL = _claim_select_sql()
 
 
+class WorkerIdentityConflict(Exception):
+    """A worker name is held by a different installation. Design D9.
+
+    Not a validation error and not a race: it means two stacks are configured
+    with one worker_name, which actively damages both -- they renew and release
+    each other's claims, so each keeps losing albums it is still downloading.
+    The presenting stack must exit rather than continue (D8).
+    """
+
+    def __init__(self, name: str, held_by: str, presented: str):
+        super().__init__(
+            f"worker {name!r} is held by instance {held_by!r}, "
+            f"not {presented!r}")
+        self.name = name
+        self.held_by = held_by
+        self.presented = presented
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -3837,11 +3855,12 @@ class Database:
     # ------------------------------------------------------------------
     # Worker registry (fleet phase 2)
     #
-    # Which download stacks exist and where Seekr reaches them. `base_url` and
-    # `api_key` are OPERATOR-set and nothing on the claim path may write them:
-    # worker identity is asserted, not authenticated (design D6), so a worker
-    # able to set its own base_url could point Seekr's run/pause/import calls
-    # and its log stream at a host of its choosing.
+    # Which download stacks exist and where Seekr reaches them.
+    #
+    # SELF-REGISTERED SINCE m039 (design D7): `base_url`, `api_key` and
+    # `host_key` are written by the STACK, through checkin_worker. See m039's
+    # docstring for why the old operator-only prohibition was lifted and which
+    # two controls (D9's collision rule, D10's tailnet bound) replace it.
     # ------------------------------------------------------------------
 
     def list_workers(self, enabled_only: bool = False) -> list[dict]:
@@ -3856,12 +3875,21 @@ class Database:
     def upsert_worker(
         self, name: str, *, base_url: Optional[str] = None,
         api_key: Optional[str] = None, enabled: Optional[bool] = None,
+        instance_id: Optional[str] = None,
     ) -> None:
         """Create or update a worker. OPERATOR-facing.
 
         A None argument means "leave unchanged", so setting `enabled` alone
         cannot silently blank a base_url the operator configured earlier --
         which a naive INSERT OR REPLACE would do.
+
+        CLEARS departed_at UNCONDITIONALLY (design D18), which is the one thing
+        here that is not None-means-unchanged. A PUT is an operator stating
+        that this worker is configured and current, and there is no reading of
+        that which leaves it departed. It is also the only way back for a host
+        PN retired as 'unconfirmed': the documented recovery is to start the
+        stack, and the case that produced that retirement is a host which would
+        not answer.
         """
         now = _now()
         flag = None if enabled is None else (1 if enabled else 0)
@@ -3869,17 +3897,147 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO download_workers
-                    (name, base_url, api_key, enabled, first_seen, last_seen)
+                    (name, base_url, api_key, enabled, first_seen, last_seen,
+                     instance_id)
                 VALUES (?, COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, 1),
-                        ?, ?)
+                        ?, ?, COALESCE(?, ''))
                 ON CONFLICT(name) DO UPDATE SET
-                    base_url = COALESCE(?, download_workers.base_url),
-                    api_key  = COALESCE(?, download_workers.api_key),
-                    enabled  = COALESCE(?, download_workers.enabled)
+                    base_url    = COALESCE(?, download_workers.base_url),
+                    api_key     = COALESCE(?, download_workers.api_key),
+                    enabled     = COALESCE(?, download_workers.enabled),
+                    instance_id = COALESCE(?, download_workers.instance_id),
+                    departed_at = NULL
                 """,
-                (name, base_url, api_key, flag, now, now,
-                 base_url, api_key, flag),
+                (name, base_url, api_key, flag, now, now, instance_id,
+                 base_url, api_key, flag, instance_id),
             )
+
+    def checkin_worker(self, name: str, *, instance_id: str, base_url: str,
+                       api_key: str, host_key: str, now=None) -> str:
+        """A stack registering itself. Design D7/D9. Returns what happened.
+
+        The collision rule lives HERE rather than in the endpoint so it is
+        unit-testable without HTTP and there is exactly one place to get it
+        wrong:
+
+          stored ''       -> ADOPT   (an operator row, or one touch_worker left)
+          stored == given -> UPDATE  (idempotent; the address may move)
+          stored != given -> REFUSE
+
+        WRITES base_url, api_key, host_key, last_checkin, and CLEARS
+        departed_at. Writes NEITHER enabled NOR last_seen:
+
+          - `enabled` is the operator's switch for taking a stack out of the
+            pool without deleting it. A stack re-enabling itself defeats it, so
+            a check-in against a disabled row succeeds and updates the
+            connection details while leaving it disabled.
+          - `last_seen` means LAST TOOK WORK, and fleet.stale_workers reads it.
+            A periodic check-in stamping it would keep a daemon that had
+            stopped claiming looking alive and disable worker-down alerting
+            fleet-wide. Check-in liveness is last_checkin, read only by the
+            expiry sweep.
+
+        A REFUSAL MUST WRITE NOTHING. The whole point of the rule is that a
+        stack cannot move a row it does not hold; a refusal that had already
+        written base_url would be the lateral-movement path D10 exists to close.
+        Hence the SELECT-then-decide inside one transaction rather than an
+        INSERT ... ON CONFLICT.
+        """
+        stamp = now or _now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT instance_id FROM download_workers WHERE name = ?",
+                (name,)).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO download_workers
+                        (name, base_url, api_key, enabled, first_seen,
+                         last_seen, instance_id, host_key, last_checkin)
+                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+                    """,
+                    (name, base_url, api_key, stamp, stamp, instance_id,
+                     host_key, stamp),
+                )
+                return "created"
+
+            held = (row["instance_id"] or "").strip()
+            if held and held != instance_id:
+                raise WorkerIdentityConflict(name, held, instance_id)
+
+            conn.execute(
+                """
+                UPDATE download_workers
+                   SET base_url = ?, api_key = ?, host_key = ?,
+                       instance_id = ?, last_checkin = ?, departed_at = NULL
+                 WHERE name = ?
+                """,
+                (base_url, api_key, host_key, instance_id, stamp, name),
+            )
+            return "adopted" if not held else "updated"
+
+    def checkout_worker(self, name: str, *, instance_id: str,
+                        now=None) -> str:
+        """A stack announcing its departure. Design D13.
+
+        DEPARTURE IS A STATE, NEVER A DELETE. C3's rule is that absent means
+        disabled rather than deleted, and here it is load-bearing beyond that:
+        a deleted row loses first_seen, loses the alert history m038 exists to
+        keep, and loses the very fact PN needs -- that this stack DEPARTED
+        rather than never existing. forget_worker remains the operator's real
+        removal and is unchanged.
+
+        Written by the holding instance ONLY, on the same rule as the check-in:
+        otherwise any stack could retire any other stack's row, which is the
+        D10 problem in a new place.
+
+        A repeat keeps the ORIGINAL stamp, so departed_at answers "when did
+        this stack leave" and not "when did it last say so" -- a restart loop
+        would otherwise walk the stamp forward for ever.
+        """
+        stamp = now or _now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT instance_id, departed_at FROM download_workers"
+                " WHERE name = ?", (name,)).fetchone()
+            if row is None:
+                raise KeyError(name)
+            held = (row["instance_id"] or "").strip()
+            if held and held != instance_id:
+                raise WorkerIdentityConflict(name, held, instance_id)
+            if row["departed_at"]:
+                return "already"
+            conn.execute(
+                "UPDATE download_workers SET departed_at = ? WHERE name = ?",
+                (stamp, name),
+            )
+            return "departed"
+
+    def expire_stale_checkins(self, cutoff_iso: str) -> list[str]:
+        """Depart rows that stopped checking in. Design D16. Returns the names.
+
+        NULL last_checkin is NEVER departed. A row that predates m039, or one
+        an operator created by PUT, has no check-in history -- and an absence of
+        history is not evidence of silence. Departing those would take every
+        pre-existing row out of the fan-out on the first sweep after deploy.
+
+        An already-departed row is left alone so its original stamp survives.
+        """
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT name FROM download_workers
+                 WHERE departed_at IS NULL
+                   AND last_checkin IS NOT NULL
+                   AND last_checkin < ?
+                 ORDER BY name
+                """, (cutoff_iso,)).fetchall()
+            names = [r["name"] for r in rows]
+            for name in names:
+                conn.execute(
+                    "UPDATE download_workers SET departed_at = ?"
+                    " WHERE name = ?", (cutoff_iso, name))
+            return names
 
     def forget_worker(self, name: str) -> bool:
         """Remove a worker. Returns True when a row went.
