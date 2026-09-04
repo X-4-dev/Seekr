@@ -176,6 +176,20 @@ host_url = http://localhost:5000
 # than one stack, because two stacks sharing a name renew and release each
 # other's claims and each keeps losing albums it is still downloading.
 # worker_name = soularr
+# THIS STACK'S ADDRESS, as Seekr should dial it. Setting it turns on
+# SELF-REGISTRATION: the stack registers itself at startup and de-registers on a
+# clean shutdown. Stated, never inferred -- Docker rewrites every request's
+# source IP to the bridge gateway, so Seekr cannot derive it. Bounded to the
+# tailnet unless Seekr's SEEKR_CHECKIN_HOST_ALLOWLIST widens it. Leave unset for
+# a single-stack deployment; when set, a stack that has not joined the fleet
+# reads nothing and claims nothing until it does.
+# advertise_url = http://100.64.10.12:8265
+# THIS HOST'S SSH HOST KEY. SOULARR NEVER USES THIS -- it is declared here and
+# passed to Seekr so the PN pipeline can pin this machine before gathering from
+# processed_dir. Get it with `pn-pipeline.ps1 scan-hostkey -SshHost <ip>` and
+# paste it unchanged; `ssh-keygen -lf` renders ed25519 as 256 bits where WinSCP
+# says 255, and the mismatch fails every gather.
+# ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
 
 [Import]
 # Optional beets import backend. When true, completed albums are autotagged and
@@ -758,21 +772,54 @@ is one slskd + one Soularr + one media tree, with its own Soulseek account and i
 Seekr hands work out by **claim**: each stack leases only what it can start now, and
 Seekr never leases the same album to two stacks. A lease is renewed while the stack is
 working and expires if it goes quiet, so an album whose stack dies returns to the pool
-still wanted. Register each stack with Seekr
-(`PUT /downloader/workers/<worker_name>`) so its panel can show and control it.
+still wanted.
 
-**Four things must never be shared between stacks**, and each fails silently:
+**[DEPLOY.md](DEPLOY.md) is the runbook** for standing a stack up and taking one down.
+
+### Joining the fleet
+
+A stack **registers itself**. Set `[Seekr] advertise_url` to the address Seekr should dial
+this stack at, and it checks in on startup, re-asserts every 300 seconds, and checks out on
+a clean shutdown. There is no operator registration step.
+
+The address is **stated, never inferred**: Docker rewrites every request's source IP to the
+bridge gateway, so Seekr cannot work it out from the connection — every stack would
+register at one unreachable address and the fan-out would collapse onto a host that is none
+of them. It is bounded to the tailnet (`100.64.0.0/10`) unless Seekr's
+`SEEKR_CHECKIN_HOST_ALLOWLIST` widens it.
+
+Leave `advertise_url` **unset** for a single-stack deployment: the stack then behaves
+exactly as it did before this feature. When it *is* set, a stack that has not joined reads
+nothing and claims nothing until it does — and says so, with a countdown, in its own log.
+
+A registration Seekr **refuses** (any 4xx — a name another installation holds, an
+out-of-bounds `advertise_url`, a malformed host key) is fatal: the stack logs the reason and
+the fix, stops, and exits non-zero. A Seekr it merely cannot *reach* is transient and
+retried with backoff, because exiting on that would crash-loop the whole fleet on one
+routine Seekr restart.
+
+`[Seekr] ssh_host_key_fingerprint` is declared here and passed to Seekr at check-in purely
+so the PN pipeline can pin this machine's identity before it gathers from `processed_dir`.
+**Soularr never uses it** — PN never talks to a stack directly, and a stack must never be
+able to push anything at the PN box.
+
+### Five things must never be shared between stacks
+
+Each fails silently.
 
 | Shared by mistake | What happens |
 |---|---|
 | The Soulseek account | One live session per username: each stack's login disconnects the other and both flap. |
 | The media tree | Each stack imports the other's half-finished albums. |
 | Soularr's `/data` | The verification beets library and its lock are per-stack by design; sharing re-introduces the cross-host lock. |
-| `worker_name` | Two stacks renew and release each other's claims, so each keeps losing albums it is still downloading. |
+| `worker_name` | Two stacks renew and release each other's claims, so each keeps losing albums it is still downloading. Caught: the second stack is refused with a 409 naming both installations, and exits. |
+| The `instance_id` file — i.e. a **copied `/data`** used to seed a new stack | Seekr reads two stacks presenting one instance id as *one stack that keeps moving*: the row's `base_url` flaps between them on every re-assert, no error is raised, and the fan-out reaches whichever checked in last. **Not** caught at runtime — it is indistinguishable from the legitimate address change the collision rule exists to permit. Delete the duplicate `instance_id` and restart; it generates its own. |
 
 A paused stack -- whether an operator paused it or the disk-headroom gate did -- stops
 claiming and hands back everything it has not started, so the queue stays available to
 the stacks that can work it. See **Disk headroom** under [Daemon Mode](#daemon-mode).
+A paused, disabled or disk-gated stack is still **gathered from** by the PN pipeline: none
+of those stop it downloading, so it still holds completed albums only PN can move.
 
 ---
 
@@ -911,6 +958,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `search_denylist.json` | Albums with too many search failures. Only consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. |
 | `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Reset at the start of each process invocation. |
+| `instance_id` | This installation's stable fleet id, created on first start. Written only when `[Seekr] advertise_url` is set. It is how Seekr tells "the same stack coming back" (accept the new address) from "a different stack taking the name" (refuse). **Never copy it to another stack** — see [Running more than one stack](#running-more-than-one-stack). A discriminator, not a secret: Seekr withholds it from `GET /downloader/workers`. |
 | `.soularr.lock` | Prevents concurrent runs. Stores the owning PID; a lock left by a crashed process is detected as stale and replaced automatically. Not used in Docker daemon mode. |
 | `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the API server via `/stream`. |
 | `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
