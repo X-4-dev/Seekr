@@ -340,15 +340,19 @@ def update_search_denylist(denylist, album_id, success):
     current_datetime_str = current_datetime.strftime(DENYLIST_TS_FORMAT)
     if success:
         if album_key in denylist:
-            logger.info("Removing album from denylist: %s", denylist[album_key]["album_id"])
+            logger.info("Removing album from denylist: %s",
+                        soularr.album_label(album_key))
             del denylist[album_key]
     else:
         if album_key in denylist:
             denylist[album_key]["failures"] += 1
             denylist[album_key]["last_attempt"] = current_datetime_str
-            logger.info(f"Incremented denylist failures for album {album_key} (now {denylist[album_key]['failures']})")
+            logger.info(
+                f"Incremented denylist failures for album "
+                f"{soularr.album_label(album_key)} (now "
+                f"{denylist[album_key]['failures']})")
         else:
-            logger.info(f"Adding album to denylist: {album_key}")
+            logger.info(f"Adding album to denylist: {soularr.album_label(album_key)}")
             denylist[album_key] = {
                 "failures": 1,
                 "last_attempt": current_datetime_str,
@@ -501,13 +505,14 @@ def block_album_user(blocklist, album_id, username, threshold=1, failures=1):
             }
     if failures >= threshold:
         logger.info(
-            f"Blocking downloads of album {album_id} from peer {username} "
-            f"(transfer failed, {failures}/{threshold})"
+            f"Blocking downloads of album {soularr.album_label(album_id)} from peer "
+            f"{username} (transfer failed, {failures}/{threshold})"
         )
     else:
         logger.info(
-            f"Recorded download failure {failures}/{threshold} for album {album_id} "
-            f"from peer {username} (still eligible for retry)"
+            f"Recorded download failure {failures}/{threshold} for album "
+            f"{soularr.album_label(album_id)} from peer {username} (still eligible "
+            f"for retry)"
         )
 
 
@@ -938,10 +943,15 @@ def load_grab_list(file_path):
     try:
         # JSON keys are always strings; coerce album IDs back to int to match
         # what the Seekr API and the rest of the code expect.
-        return {int(k): v for k, v in raw.items()}
+        loaded = {int(k): v for k, v in raw.items()}
     except (TypeError, ValueError) as ex:
         # One unparseable key used to discard every OTHER in-flight album with it.
         raise RuntimeError(
             f"The in-flight grab list at {file_path} has a non-numeric album id: "
             f"{ex}. Fix the file, or delete it to deliberately start clean."
         ) from ex
+    # On a restart this journal is the ONLY place the names of the in-flight
+    # albums exist yet -- the wanted list has not been fetched -- and the import
+    # and removal log lines for exactly those albums are written before it is.
+    soularr.remember_grab_list(loaded)
+    return loaded

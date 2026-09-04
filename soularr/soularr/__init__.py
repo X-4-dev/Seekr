@@ -460,6 +460,7 @@ slskd_version_supported = None
 
 # === Submodule re-exports ===
 # Public API onto the package namespace so soularr.<func> resolves everywhere.
+from soularr.albumnames import *  # noqa: E402,F401,F403
 from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403

@@ -288,6 +288,11 @@ def reset_state(monkeypatch, tmp_path):
     # entirely, for no reason visible in that test.
     soularr.claims.reset()
 
+    # Remembered album names are module-global too. Clear them, or a name learned
+    # in one test appears in another test's log assertions -- and, worse, a test
+    # that means to exercise the unknown-id fallback silently gets a name.
+    soularr.forget_album_names()
+
     yield
 
     if soularr.utils._lock_fd is not None:

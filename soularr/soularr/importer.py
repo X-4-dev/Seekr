@@ -961,7 +961,8 @@ def count_failed_import_attempt(entry, album_id, where, exc):
     entry["import_attempts"] = attempts
     if attempts < MAX_IMPORT_RECOVERY_ATTEMPTS:
         logger.exception(
-            f"Failed to recover interrupted import for album {album_id} "
+            f"Failed to recover interrupted import for album "
+            f"{soularr.album_label(entry, album_id)} "
             f"(attempt {attempts}/{MAX_IMPORT_RECOVERY_ATTEMPTS}); leaving it "
             f"marked importing to retry next {where}."
         )
@@ -978,19 +979,20 @@ def count_failed_import_attempt(entry, album_id, where, exc):
     parked[album_id] = parked_entry
     if not soularr.save_parked_imports(soularr.parked_imports_file_path, parked):
         logger.exception(
-            f"Album {album_id} has now failed {attempts} import attempts and "
-            f"should be parked, but the parked-import store could not be "
-            f"written. Leaving it journaled and retrying: a noisy retry loop is "
-            f"recoverable, an album in neither store is not."
+            f"Album {soularr.album_label(entry, album_id)} has now failed "
+            f"{attempts} import attempts and should be parked, but the "
+            f"parked-import store could not be written. Leaving it journaled and "
+            f"retrying: a noisy retry loop is recoverable, an album in neither "
+            f"store is not."
         )
         return False
     logger.exception(
-        f"PARKING album {album_id} after {attempts} failed import attempts: the "
-        f"failure is deterministic, not transient, and retrying it every start "
-        f"has been costing a full import attempt for nothing. Its downloaded "
-        f"files are LEFT IN PLACE and the album is STILL WANTED -- nothing here "
-        f"says it is unobtainable. Fix the cause and run a force import to "
-        f"un-park it."
+        f"PARKING album {soularr.album_label(entry, album_id)} after {attempts} "
+        f"failed import attempts: the failure is deterministic, not transient, and "
+        f"retrying it every start has been costing a full import attempt for "
+        f"nothing. Its downloaded files are LEFT IN PLACE and the album is STILL "
+        f"WANTED -- nothing here says it is unobtainable. Fix the cause and run a "
+        f"force import to un-park it."
     )
     soularr.claims.untrack([album_id])
     return True
@@ -1067,7 +1069,8 @@ def recover_pending_imports(loaded):
             # the same nothing (claims rate-limits that), so stop the pass here
             # and leave the rest journaled exactly as they are.
             logger.warning(
-                f"Stopping import recovery after album {album_id}: {ex} "
+                f"Stopping import recovery after album "
+                f"{soularr.album_label(entry, album_id)}: {ex} "
                 f"{len(pending) - pending.index(album_id) - 1} further "
                 f"interrupted import(s) stay journaled for the next start."
             )

@@ -45,14 +45,14 @@ def handle_search_failure(album):
     """
     if not soularr.slskd_available():
         logger.warning(
-            f"Search could not run for album {album['id']} because slskd is "
-            f"unavailable; not counting it as a search failure."
+            f"Search could not run for album {soularr.album_label(album)} because "
+            f"slskd is unavailable; not counting it as a search failure."
         )
         return
     if soularr.search_was_disrupted(album["id"]):
         logger.warning(
-            f"The search for album {album['id']} was cut short by slskd (it has "
-            f"since recovered); not counting it as a search failure."
+            f"The search for album {soularr.album_label(album)} was cut short by slskd "
+            f"(it has since recovered); not counting it as a search failure."
         )
         return
     soularr.stats_record_wanted(album, "search_failed")
@@ -83,14 +83,14 @@ def account_failed_album(album):
     """
     if not soularr.slskd_available():
         logger.warning(
-            f"Not accounting a failure for album {album['id']}: slskd is "
+            f"Not accounting a failure for album {soularr.album_label(album)}: slskd is "
             f"unavailable, so the album has not actually been searched."
         )
         return
     if soularr.search_was_disrupted(album["id"]):
         logger.warning(
-            f"Not accounting a failure for album {album['id']}: its search was cut "
-            f"short by slskd, so nothing was established about the album."
+            f"Not accounting a failure for album {soularr.album_label(album)}: its search "
+            f"was cut short by slskd, so nothing was established about the album."
         )
         return
     # The failure TALLY is kept unconditionally, and it is what gives
@@ -115,15 +115,15 @@ def account_failed_album(album):
         soularr.save_search_denylist(soularr.denylist_file_path, denylist)
         if not soularr.remove_wanted_on_failure:
             logger.info(
-                f"Search failed for album {album['id']}; left in Seekr wanted list "
-                f"(remove_wanted_on_failure is off)"
+                f"Search failed for album {soularr.album_label(album)}; left in Seekr "
+                f"wanted list (remove_wanted_on_failure is off)"
             )
             return
         failures = denylist.get(str(album["id"]), {}).get("failures", 0)
         if not soularr.is_search_denylisted(
                 denylist, album["id"], soularr.max_search_failures):
             logger.info(
-                f"Search failed for album {album['id']} "
+                f"Search failed for album {soularr.album_label(album)} "
                 f"({failures}/{soularr.max_search_failures}); left in Seekr's "
                 f"wanted list to be retried."
             )

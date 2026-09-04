@@ -763,3 +763,29 @@ Two ordering rules make it safe. The backlog drain happens under the `Backlog` l
 **Resuming wakes the refresher.** Having given its backlog away, a resumed stack has nothing to admit until the refresher next re-claims — up to `wanted_refresh_interval` (30 minutes) of an idle stack on a healthy disk. The resume edge sets `wake_event`, the run-now primitive `_interruptible_sleep` already waits on, so the refresher's idle sleep collapses and it re-claims at once.
 
 - **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Change: Album log lines carry the name, not just the id (2026-09-04)
+
+Nearly every piece of this program's state is keyed by album id — the grab list, the search denylist, the download blocklist, the claim leases, the pending wanted-list deletes — so the code that acts on an album usually holds an id and nothing else, and its log lines said nothing else either:
+
+```
+Search failed for album 36950 (2/3); left in Seekr's wanted list to be retried
+Removed album 59247 from Seekr wanted list (already in the beets library)
+Adding album to denylist: 62415
+```
+
+An id is not an answer to the question those lines are read to answer. "Is this album even on the Soulseek network?" is checked by hand, by name — and if it is not there, the point of checking is to stop **every stack in the fleet** re-searching it. The id also cannot be grepped: the same album's other lines name it, so no single search finds them all.
+
+**`soularr/albumnames.py` is a small id → "Artist - Title" registry.** Albums enter this process through four doors — the wanted-list fetch, a claim, a resumed claim, and the persisted in-flight journal on start-up — and each records the name there. Every log site downstream asks `album_label()` for it, passing the album mapping it already holds when it has one and the bare id when it does not. Lines now read `Nirvana - Nevermind (ID: 36950)`: **both**, because the id is what the rest of the state is keyed by and stays the thing to grep the journal, the denylist and Seekr's own API with.
+
+The journal door is the one that is easy to miss. On a restart, recovery imports and their wanted-list removals run *before* anything is fetched from Seekr, so without `load_grab_list` seeding the registry, exactly the albums an operator is most likely to be following would log as bare ids.
+
+A miss is normal and never fatal — an unknown id renders as `ID: n`, the line that was written before — and `album_label` accepts a partial mapping without raising, because a log line must never be the thing that fails inside failure accounting.
+
+Converted: the six search-failure and denylist-accounting lines in `failures.py`; the removal, 404, both removal-failure and give-up lines in `seekr.py`; denylist add/increment/remove and the per-peer block lines in `persistence.py`; the claim-not-granted line in `claims.py`; recovery-stop, recovery-failure, park-store-failure and PARKING in `importer.py`; download-problems and the three "admitted album never started" lines in `monitor.py`; the resume cancel/drop lines in `slskd_ops.py`; and the three force-import lines in `tasks.py`. The `album %s` lines in `beets_import.py` are left alone: that id is a **beets library** album id, not a Seekr one.
+
+Also fixed in passing: naming the album being dropped from the search denylist read the entry's `album_id` field, which a hand-edited or older denylist file need not have — a `KeyError` in a log line, inside the success path that was in the middle of clearing that album's failure tally. The denylist is keyed *by* the album id, so the key is used instead.
+
+- **Docker:** rebuild the soularr image to pick this up.

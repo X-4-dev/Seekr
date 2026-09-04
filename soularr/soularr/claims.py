@@ -240,10 +240,10 @@ def may_import(album_id):
     ids = {a.get("id") for a in granted if isinstance(a, dict)}
     if album_id not in ids:
         logger.warning(
-            f"Seekr did not grant album {album_id} back to this worker, so it "
-            f"is no longer ours to import -- another stack holds it, or it has "
-            f"already left the wanted list. Leaving the downloaded files in "
-            f"place, unimported.")
+            f"Seekr did not grant album {soularr.album_label(album_id)} back to "
+            f"this worker, so it is no longer ours to import -- another stack "
+            f"holds it, or it has already left the wanted list. Leaving the "
+            f"downloaded files in place, unimported.")
         return False
 
     # Held again, so the heartbeat renews it for the rest of the import.

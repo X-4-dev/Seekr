@@ -106,9 +106,10 @@ def retry_pending_wanted_deletes():
                 give_up = False
         if give_up:
             logger.warning(
-                f"Giving up on removing album {album_id} from Seekr's wanted list "
-                f"after {attempts} attempt(s). It stays wanted, so it will be "
-                f"downloaded again and dropped as a duplicate on arrival."
+                f"Giving up on removing album {soularr.album_label(album_id)} from "
+                f"Seekr's wanted list after {attempts} attempt(s). It stays wanted, "
+                f"so it will be downloaded again and dropped as a duplicate on "
+                f"arrival."
             )
     return pending_wanted_delete_count()
 
@@ -153,7 +154,9 @@ def delete_from_wanted(album_id, reason="reason not recorded"):
             # unreadable: in a four-minute run on the test stack 2026-09-02 it
             # took cross-referencing download folder mtimes to tell which of 18
             # removals were successes (three of them) and which were give-ups.
-            logger.info(f"Removed album {album_id} from Seekr wanted list ({reason})")
+            logger.info(
+                f"Removed album {soularr.album_label(album_id)} from Seekr "
+                f"wanted list ({reason})")
             return True
         except requests.exceptions.RequestException as ex:
             status = getattr(getattr(ex, "response", None), "status_code", None)
@@ -168,21 +171,23 @@ def delete_from_wanted(album_id, reason="reason not recorded"):
                 # ever succeed. Calling that a failure leaves the caller
                 # re-downloading the album on every cycle, forever.
                 logger.warning(
-                    f"Album {album_id} does not exist in Seekr (404); treating it "
-                    f"as already removed from the wanted list. Many of these at "
-                    f"once means seekr_host_url is wrong, not that the albums went "
-                    f"away."
+                    f"Album {soularr.album_label(album_id)} does not exist in Seekr "
+                    f"(404); treating it as already removed from the wanted list. "
+                    f"Many of these at once means seekr_host_url is wrong, not that "
+                    f"the albums went away."
                 )
                 return True
             if status is not None and status < 500:
-                logger.warning(f"Failed to remove album {album_id} from Seekr wanted list: {ex}")
+                logger.warning(
+                    f"Failed to remove album {soularr.album_label(album_id)} from "
+                    f"Seekr wanted list: {ex}")
                 return False
             if attempt < attempts:
                 soularr.time.sleep(2 * attempt)
                 continue
             logger.warning(
-                f"Failed to remove album {album_id} from Seekr wanted list "
-                f"after {attempts} attempt(s): {ex}"
+                f"Failed to remove album {soularr.album_label(album_id)} from Seekr "
+                f"wanted list after {attempts} attempt(s): {ex}"
             )
             return False
 
@@ -223,6 +228,10 @@ def get_records(raise_on_error=False) -> list:
     if soularr.max_albums_per_run > 0 and len(records) > soularr.max_albums_per_run:
         logger.info(f"Truncating to first {soularr.max_albums_per_run} record(s) per max_albums_per_run setting")
         records = records[:soularr.max_albums_per_run]
+    # The wanted list is the main door albums come through, and the name is the
+    # only thing that makes the id-keyed log lines downstream (removals, denylist
+    # entries, per-peer blocks) greppable. See albumnames.
+    soularr.remember_albums(records)
     return records
 
 
@@ -273,6 +282,7 @@ def claim_records(limit, raise_on_error=False) -> list:
         if raise_on_error:
             raise ValueError("Seekr returned an unexpected claim payload")
         return []
+    soularr.remember_albums(albums)
     logger.info(
         f"Claimed {len(albums)} album(s) from Seekr as {soularr.worker_name}")
     return albums
@@ -310,6 +320,7 @@ def resume_claims_remote(album_ids):
         raise ValueError(
             f"Seekr returned an unexpected resume-claim payload from {url}: "
             f"{type(body).__name__}")
+    soularr.remember_albums(albums)
     return albums
 
 

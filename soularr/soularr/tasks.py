@@ -288,14 +288,16 @@ def run_journal_half(grab_list):
                     # supersedes the park.
                     logger.info(
                         "Force import: album %s is in flight again; discarding "
-                        "its superseded parked entry.", aid)
+                        "its superseded parked entry.",
+                        soularr.album_label(entry, aid))
                     continue
                 entry["import_state"] = "importing"
                 entry.pop("import_attempts", None)
                 entry.pop("import_error", None)
                 entry.pop("parked_at", None)
                 grab_list[aid] = entry
-                logger.info("Force import: un-parking album %s for another try.", aid)
+                logger.info("Force import: un-parking album %s for another try.",
+                            soularr.album_label(entry, aid))
         # Cleared only after they are back in the journal, so a crash in between
         # leaves them parked (recoverable) rather than in neither store (lost).
         soularr.save_parked_imports(soularr.parked_imports_file_path, {})
@@ -325,7 +327,8 @@ def run_journal_half(grab_list):
             # timeout for the same non-answer, so stop the pass.
             logger.warning(
                 "Force import: Seekr is unreachable (%s); stopping after album "
-                "%s with the rest left journaled.", ex, album_id,
+                "%s with the rest left journaled.",
+                ex, soularr.album_label(entry, album_id),
             )
             _bump("failed")
             return

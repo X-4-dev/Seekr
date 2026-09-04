@@ -726,14 +726,14 @@ def reconcile_in_flight(loaded):
                     soularr.cancel_and_delete(present)
                 except Exception:
                     logger.warning(
-                        f"Resume: failed to cancel survivors of album {album_id}",
+                        f"Resume: failed to cancel survivors of album "
+                        f"{soularr.album_label(entry, album_id)}",
                         exc_info=True,
                     )
             dropped += 1
             logger.info(
-                f"Resume: dropping album {album_id} "
-                f"({entry.get('title')} - {entry.get('artist')}) — transfers no "
-                f"longer in slskd; it will be re-searched."
+                f"Resume: dropping album {soularr.album_label(entry, album_id)} — "
+                f"transfers no longer in slskd; it will be re-searched."
             )
     if dropped:
         logger.info(

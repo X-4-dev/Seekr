@@ -208,7 +208,8 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock):
             soularr.process_completed_album(album_data, thread_failed)
         except Exception:
             logger.exception(
-                f"Import crashed for album {album_id}; "
+                f"Import crashed for album "
+                f"{soularr.album_label(album_data, album_id)}; "
                 f"left marked importing for recovery next start."
             )
             if thread_failed:
@@ -661,7 +662,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
             continue
         # state == "downloading": handle problems or completion normally
         if problems is not None:
-            logger.debug(f"Download problems detected for album_id: {album_id}")
+            logger.debug(
+                f"Download problems detected for album "
+                f"{soularr.album_label(grab_list.get(album_id), album_id)}")
             for file in problems:
                 logger.debug(f"Checking {file['filename']}")
                 match file["status"]["state"]:
@@ -1025,8 +1028,9 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             # and is re-searched on the next run.
             del grab_list[album_id]
             logger.info(
-                f"Admitted album {album_id} never started and has no record to "
-                f"re-admit; dropped (stays wanted, re-searched next run)."
+                f"Admitted album {soularr.album_label(entry, album_id)} never "
+                f"started and has no record to re-admit; dropped (stays wanted, "
+                f"re-searched next run)."
             )
             continue
         if retries < soularr.max_admit_retries:
@@ -1038,9 +1042,9 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             backlog_pending.append(album)
             del grab_list[album_id]
             logger.info(
-                f"Admitted album {album_id} never started after "
-                f"{soularr.not_started_grace_polls} poll(s); re-admitting "
-                f"(retry {retries + 1}/{soularr.max_admit_retries})."
+                f"Admitted album {soularr.album_label(album, album_id)} never "
+                f"started after {soularr.not_started_grace_polls} poll(s); "
+                f"re-admitting (retry {retries + 1}/{soularr.max_admit_retries})."
             )
         else:
             # Account BEFORE dropping from grab_list for the same reason: no_match_ids
@@ -1055,8 +1059,9 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             soularr.stats_record_wanted(album, "no_match")
             soularr.account_failed_album(album)
             logger.info(
-                f"Admitted album {album_id} never started and exhausted "
-                f"{soularr.max_admit_retries} re-admit(s); accounting as a miss."
+                f"Admitted album {soularr.album_label(album, album_id)} never "
+                f"started and exhausted {soularr.max_admit_retries} re-admit(s); "
+                f"accounting as a miss."
             )
 
 
