@@ -46,6 +46,48 @@ Describe 'Progress file' {
         }
     }
 
+    It 'keeps the StartedUtc bytes IDENTICAL across updates, on either host' {
+        # THE REGRESSION GUARD FOR A HOST-DEPENDENT BUG. The preserve/discard
+        # branch used to test `$prev.StartedUtc -is [datetime]`, and
+        # ConvertFrom-Json does not agree with itself about that:
+        #
+        #   Windows PowerShell 5.1 -> System.String    (the deployment host)
+        #   PowerShell 7           -> System.DateTime
+        #
+        # So the guard passed under pwsh and discarded every value under 5.1,
+        # re-stamping the clock on each write. Comparing the RAW FILE BYTES,
+        # rather than two parsed [datetime]s, is what makes this fail on
+        # whichever host has the bug: a re-stamp changes the text even when a
+        # parsed comparison might not.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $read = { ([regex]'"StartedUtc":\s*"([^"]+)"').Match(
+                        (Get-Content -LiteralPath (Get-PnProgressPath -Config $c) -Raw)).Groups[1].Value }
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 1 -Total 10 -BytesDone 1 -BytesTotal 100
+            $first = & $read
+            Start-Sleep -Milliseconds 1100
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 2 -Total 10 -BytesDone 2 -BytesTotal 100
+            $second = & $read
+            $second | Should -BeExactly $first
+            # And it must still be a real marked-UTC value, not merely stable.
+            $second | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$'
+        }
+    }
+
+    It 'still restarts the clock when the PHASE changes' {
+        # The other half of the contract, pinned here because the fix above is
+        # about PRESERVING and it must not start preserving across a boundary
+        # it should not: a rate carried over from Pull is nonsense in Ship.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 1 -Total 10 -BytesDone 1 -BytesTotal 100
+            $pull = (Read-PnProgress -Config $c).StartedUtc
+            Start-Sleep -Milliseconds 1100
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'ship' -Done 1 -Total 10 -BytesDone 1 -BytesTotal 100
+            (Read-PnProgress -Config $c).StartedUtc | Should -Not -Be $pull
+        }
+    }
+
     It 'keeps StartedUtc in ISO-8601 UTC ON DISK across updates' {
         # THE INVARIANT THE TEST ABOVE ONLY CATCHES BY LUCK. It compares two
         # [datetime]s, so it would still pass if a change kept the instant but

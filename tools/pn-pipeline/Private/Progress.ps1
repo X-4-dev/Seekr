@@ -61,12 +61,42 @@ function Write-PnProgress {
         # Heartbeat.ps1 already names this exact trap and guards its READ; this
         # is the same trap on the WRITE side, which no guard downstream can
         # undo once the marker is gone.
-        # ConvertFrom-Json returns a [datetime] for an ISO-8601 value (Kind Utc
-        # for a 'Z' one) and leaves ANYTHING ELSE a plain string. So the type
-        # is itself the test for "was this written correctly".
+        #
+        # THE TEST IS THE VALUE'S SHAPE, NEVER ITS .NET TYPE. ConvertFrom-Json
+        # does not agree with itself across hosts, and this module runs on the
+        # one where the type test is wrong. MEASURED 2026-09-04, same input
+        # string both times:
+        #
+        #   Windows PowerShell 5.1 -> System.String   (ISO text kept verbatim)
+        #   PowerShell 7           -> System.DateTime (parsed, Kind Utc)
+        #
+        # DEPLOY.md step 2 pins the deployment to 5.1 ("Not pwsh"), so testing
+        # `-is [datetime]` classified EVERY value -- including the correct one
+        # this function had just written itself -- as unrecoverable legacy and
+        # discarded it. StartedUtc was therefore re-stamped on every update, so
+        # elapsed never exceeded one write interval, and the rate/ETA line
+        # (gated at >= 15s in Format-PnWatchView) never appeared at all during
+        # a transfer. The suite caught it and it was written off as flaky; it
+        # reproduces 3 runs out of 3 on 5.1 and passes on 7, which is exactly
+        # what a host-dependent guard looks like from the outside.
+        #
+        # Matching the ISO-8601 UTC shape works on both hosts and still refuses
+        # the culture-formatted legacy value, which is the whole point of the
+        # branch below: '09/04/2026 08:00:45' has no 'T' and no leading
+        # four-digit year, so it cannot pass.
         $prevStarted = $prev.StartedUtc
         if ($prevStarted -is [datetime]) {
+            # PowerShell 7 parsed it. Kind is Utc for a 'Z' value (measured),
+            # so this round-trips to the identical instant and format.
             $started = ([datetime]$prevStarted).ToUniversalTime().ToString('o')
+        }
+        elseif ([string]$prevStarted -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$') {
+            # Windows PowerShell 5.1 handed back the text unchanged. Taken
+            # VERBATIM rather than re-rendered: it is already canonical, and a
+            # parse here would be one more place for a zone or a culture to get
+            # in. Verbatim is also what makes the value byte-stable across
+            # updates rather than merely equal as an instant.
+            $started = [string]$prevStarted
         }
         else {
             # A legacy value from the broken writer -- '09/04/2026 08:00:45',
