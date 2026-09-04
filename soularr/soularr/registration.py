@@ -5,6 +5,7 @@ place to read to answer "why is this stack not claiming".
 """
 import logging
 import threading
+import time
 import uuid
 
 import requests
@@ -176,8 +177,16 @@ def check_out():
     have drained -- so "departed" also means "done writing to /completed".
     Sent first, it would be a lie PN acts on: PN could enumerate the directory
     in that window, find it empty, and retire a stack that was still importing.
+
+    ONLY BY A STACK THAT ACTUALLY JOINED. Gating on is_configured() alone was
+    not enough: a process that never joined -- Seekr unreachable at startup, so
+    the D8 gate kept it completely idle -- would still POST this on the way
+    out. Seekr's checkout_worker treats a stored instance_id of '' as UNHELD
+    (that blank is the adoption sentinel), so the departure landed on a row
+    created by an operator PUT or predating m039, retiring a row this process
+    had never registered and handing its host to PN's drain path.
     """
-    if not is_configured():
+    if not is_configured() or not _state["joined"]:
         return
     try:
         response = _post(
@@ -230,6 +239,35 @@ def fatal_error():
     return _state["fatal"]
 
 
+def wait_until_joined(timeout_seconds):
+    """Block until this stack has joined. True = joined (or not participating).
+
+    FOR RUN-ONCE ONLY. The daemon must not call this -- it has in-flight
+    downloads to monitor and a sidecar to answer while registration retries,
+    which is the whole reason start() does not block. A run-once invocation has
+    neither, and without this it runs its entire cycle behind the D8 gate,
+    claims nothing, and exits 0: a silent no-op that a scheduler cannot tell
+    from a fleet with no work.
+
+    Returns False on a REFUSAL as well as on a timeout, which is how the
+    run-once path gets the fatal check the daemon branch does in cli.main.
+    """
+    if not is_configured():
+        return True
+    deadline = time.monotonic() + max(float(timeout_seconds or 0), 0.0)
+    while True:
+        if _state["joined"]:
+            return True
+        if _state["fatal"] is not None:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        # Short poll rather than an Event the loop would have to set: the loop
+        # already owns _state, and one flag with one writer is easier to reason
+        # about than a second synchronisation object beside it.
+        time.sleep(0.25)
+
+
 def _loop():
     delay = _BACKOFF_START
     while not _stop.is_set():
@@ -243,6 +281,12 @@ def _loop():
                 "SEEKR REFUSED THIS STACK: %s  This stack will now stop. "
                 "Fix the cause in config.ini and start it again.", exc.detail)
             _state["fatal"] = exc
+            # NO LONGER A MEMBER, and said so before the shutdown is asked for.
+            # has_joined() is the D8 gate; leaving it True meant that between
+            # the refusal and the daemon actually winding down, the stack went
+            # on claiming under a name another stack holds -- the two-stacks-
+            # one-name damage D8 exists to prevent, in the window D8 opened.
+            _state["joined"] = False
             _report_registered(False)
             # Ask the daemon to wind down through the paths it already has.
             # run_daemon honours shutdown_event everywhere, and cli.main turns

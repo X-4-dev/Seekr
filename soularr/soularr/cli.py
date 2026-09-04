@@ -436,6 +436,39 @@ def main():
                 if not daemon_ok or registration.fatal_error() is not None:
                     sys.exit(1)
             else:
+                # WAIT FOR THE FIRST CHECK-IN, which the daemon deliberately does
+                # not. registration.start() is non-blocking because a daemon has
+                # in-flight downloads to monitor and a sidecar to answer while it
+                # retries -- a run-once invocation has neither, and the D8 gate
+                # means it would otherwise run its whole cycle claiming nothing
+                # (_claim_limit is 0, _refresh_backlog_once returns early) and
+                # then report success. A silent no-op run on a scheduler is
+                # indistinguishable from a fleet with no work.
+                #
+                # BOUNDED BY THE SAME KNOB AS THE slskd WAIT, and the exit code
+                # matches it too -- non-zero "so the scheduler sees the run did
+                # not happen", which is the convention the block below already
+                # set for a dependency that is not there. The knob is named for
+                # slskd but its meaning is "how long to wait for a dependency
+                # at startup", and both waits are that.
+                #
+                # WORST CASE IS THEREFORE 2x IT: 90s on the shipped 45. Only on
+                # a double outage -- a healthy Seekr answers the first check-in
+                # in well under a second (MEASURED at 0.0s warm), so the normal
+                # cost here is nothing.
+                #
+                # A STACK WITH NO advertise_url RETURNS TRUE IMMEDIATELY, so no
+                # single-stack deployment can be delayed or failed by a feature
+                # it does not use. That is the property that makes exiting
+                # non-zero safe to add here at all.
+                if not registration.wait_until_joined(
+                        soularr.slskd_startup_timeout):
+                    logger.error(
+                        "this stack has not joined the fleet; it will claim "
+                        "nothing this run. Exiting without processing the "
+                        "wanted list."
+                    )
+                    sys.exit(1)
                 # Confirm slskd is answering before touching the queue. Run-once is
                 # the scheduled/cron shape, so it can easily fire while slskd is
                 # restarting; a cycle run against a dead slskd searches every wanted

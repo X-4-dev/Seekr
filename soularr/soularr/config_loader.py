@@ -443,8 +443,18 @@ def load_settings(cfg):
     # cleanly and then 403s every control command, which reads as a network
     # fault. There is no existing global for this: api.resolve_control_config
     # reads the file itself, and the FILE wins over the env var.
+    #
+    # THE SAME PRECEDENCE api.resolve_control_config USES, INCLUDING THE
+    # [WebUI] FALLBACK. That fallback exists there so a config predating the
+    # section rename "doesn't silently lose auth" -- and reading only [API]
+    # here reintroduced the loss by another route: the stack would register the
+    # env value or an empty string while the API server enforced the [WebUI]
+    # one, so every fan-out queue and command call 403s. That is the exact
+    # symptom the paragraph above warns about, arriving without anyone having
+    # swapped anything.
     soularr.fanout_api_key = (
         cfg.get("API", "api_key", fallback="").strip()
+        or cfg.get("WebUI", "api_key", fallback="").strip()
         or os.environ.get("SOULARR_API_KEY", "").strip())
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.

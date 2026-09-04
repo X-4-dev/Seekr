@@ -4,6 +4,7 @@ Design D7-D10, D13, D16.
 """
 import os
 import threading
+import time
 
 import pytest
 
@@ -112,6 +113,27 @@ class TestConfigPlumbing:
         cfg, config_loader = self._load()
         config_loader.load_settings(cfg)
         assert not soularr.advertise_url
+
+    def test_the_legacy_WebUI_key_is_read_when_API_is_blank(self):
+        # api.resolve_control_config accepts [WebUI] api_key as the old name
+        # "so existing configs don't silently lose auth". Reading only [API]
+        # here LOST IT BY ANOTHER ROUTE: the stack registers the env value or
+        # an empty string while the API server enforces the [WebUI] one, and
+        # every fan-out queue and command call 403s -- which reads as a network
+        # fault, not a config one.
+        cfg, config_loader = self._load(api_key="")
+        cfg["WebUI"] = {"api_key": "legacy-key"}
+        config_loader.load_settings(cfg)
+        assert soularr.fanout_api_key == "legacy-key"
+
+    def test_API_still_WINS_over_the_legacy_name(self):
+        # Same precedence as resolve_control_config: [API] beats [WebUI].
+        # Reversing it would hand Seekr a stale key on any config that still
+        # carries both sections.
+        cfg, config_loader = self._load(api_key="current-key")
+        cfg["WebUI"] = {"api_key": "legacy-key"}
+        config_loader.load_settings(cfg)
+        assert soularr.fanout_api_key == "current-key"
 
 
 class _FakeResponse:
@@ -261,6 +283,11 @@ class TestCheckOut:
 
     def _post(self, monkeypatch, recorder):
         monkeypatch.setattr(registration.requests, "post", recorder)
+        # A check-out is only sent by a stack that actually JOINED, so every
+        # test below that expects one has to say this stack did. Set here
+        # rather than in each test so the two that assert the OPPOSITE have to
+        # override it explicitly and are visible as doing so.
+        registration._state["joined"] = True
         return recorder
 
     def test_it_posts_to_the_checkout_route(self, fleet_cfg, monkeypatch):
@@ -302,6 +329,52 @@ class TestCheckOut:
         rec = self._post(monkeypatch, _Recorder(_FakeResponse(200)))
         registration.check_out()
         assert rec.calls == []
+
+    def test_a_stack_that_never_JOINED_sends_nothing(self, fleet_cfg,
+                                                     monkeypatch):
+        # Seekr was unreachable at startup, so the D8 gate kept this process
+        # completely idle -- it claimed nothing and downloaded nothing. It has
+        # no departure to announce.
+        #
+        # It cannot be allowed to announce one either: Seekr treats a stored
+        # instance_id of '' as UNHELD (that blank is the adoption sentinel), so
+        # this would have departed a row created by an operator PUT or
+        # predating m039 -- retiring a registration this process never made and
+        # handing that host to PN's drain path.
+        rec = self._post(monkeypatch, _Recorder(_FakeResponse(200)))
+        registration._state["joined"] = False
+        registration.check_out()
+        assert rec.calls == []
+
+
+class TestWaitUntilJoined:
+    """The run-once gate. The daemon must never call this."""
+
+    def test_it_returns_at_once_for_a_stack_that_does_not_participate(
+            self, fleet_cfg, monkeypatch):
+        monkeypatch.setattr(soularr, "advertise_url", "")
+        assert registration.wait_until_joined(30) is True
+
+    def test_it_returns_true_once_joined(self, fleet_cfg):
+        registration._state["joined"] = True
+        assert registration.wait_until_joined(30) is True
+
+    def test_it_returns_FALSE_on_a_refusal_without_waiting_out_the_timeout(
+            self, fleet_cfg):
+        # A refused stack is never going to join, and a run-once invocation
+        # must not spend its whole timeout discovering that. This is also how
+        # the run-once path gets the fatal check the daemon branch does.
+        registration._state["joined"] = False
+        registration._state["fatal"] = registration.RegistrationRefused(
+            409, "held by another instance")
+        started = time.monotonic()
+        assert registration.wait_until_joined(30) is False
+        assert time.monotonic() - started < 5
+
+    def test_it_returns_FALSE_when_the_timeout_expires(self, fleet_cfg):
+        registration._state["joined"] = False
+        registration._state["fatal"] = None
+        assert registration.wait_until_joined(0) is False
 
 
 class TestRetryLoop:
