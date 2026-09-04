@@ -147,6 +147,7 @@ _DEFAULT_GLOBALS = {
     # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
     # the refresher only runs in daemon continuous mode, so it's inert in the suite.
     "wanted_refresh_interval": 1800,
+    "claim_poll_interval": 30,
     # Phase 4.3 status reporting is off unless the daemon turns it on, so the
     # suite never emits status files.
     "_status_enabled": False,
@@ -287,6 +288,19 @@ def reset_state(monkeypatch, tmp_path):
     # leaked claim makes an unrelated test claim fewer albums, or skip an album
     # entirely, for no reason visible in that test.
     soularr.claims.reset()
+
+    # The rest of the claim machinery's cross-test globals, for exactly the
+    # reason above -- each of these makes an unrelated test behave differently
+    # with nothing in that test to explain it:
+    #   - the empty-claim backoff makes the next test's claim a silent no-op;
+    #   - a set claim_wake makes a driver test look like it signalled when it
+    #     did not, which is the assertion two of these tests turn on;
+    #   - a leaked activity source closes over a DEAD test's grab_list, so the
+    #     heartbeat releases claims the current test is holding on purpose.
+    # (claims.reset() clears the activity source; the other two live in
+    # soularr.backlog.)
+    soularr.reset_claim_backoff()
+    soularr.claim_wake_event.clear()
 
     # Remembered album names are module-global too. Clear them, or a name learned
     # in one test appears in another test's log assertions -- and, worse, a test

@@ -106,6 +106,19 @@ class Backlog:
             self._deque.append(album)
             self._ids.add(album["id"])
 
+    def checked_out_count(self):
+        """How many albums are popped for admission but not yet resolved.
+
+        Reported in status.json because it is in NEITHER `pending` (it has left
+        the deque) NOR `admitted` (it is not in grab_list until the enqueue
+        succeeds), and search -> match -> enqueue can take a search timeout
+        each. Without it a stack chewing through a freshly claimed batch reads
+        exactly like one holding leases on nothing -- and that reading is the
+        signature of a stranded lease, so it has to be unambiguous.
+        """
+        with self._lock:
+            return len(self._checked_out)
+
     def snapshot_ids(self):
         """
         Return a copy of every id currently the backlog's responsibility: queued in
@@ -171,6 +184,142 @@ class Backlog:
                     removed += 1
             self._deque = kept
         return removed
+
+
+# How long after a claim that returned nothing before this stack asks again.
+#
+# The driver signals starvation on every 5s poll, and an empty answer is a
+# perfectly normal steady state -- Seekr's queue drained, or every remaining
+# album leased to another stack. Without a backoff that turns into a claim per
+# poll per stack for as long as the fleet has nothing to do, which is the
+# hammering the old fixed interval was incidentally preventing. Short enough
+# that newly-wanted work is picked up promptly, long enough that an idle fleet
+# is quiet.
+CLAIM_EMPTY_BACKOFF_SECONDS = 60
+
+_last_empty_claim_at = None
+
+
+def reset_claim_backoff():
+    """Forget the empty-claim backoff. For tests, and for a fresh stream."""
+    global _last_empty_claim_at
+    _last_empty_claim_at = None
+
+
+def _claim_tracked(limit):
+    """Claim up to `limit` albums and start holding them. Returns the records.
+
+    The track has to happen here, immediately and unconditionally over the whole
+    response: every album in it is leased to this stack the moment Seekr answers,
+    so anything not tracked is a lease nothing will ever renew OR release.
+    """
+    if limit <= 0:
+        return []
+    claimed = soularr.claim_records(limit)
+    claims.track([a["id"] for a in claimed if a.get("id") is not None])
+    return claimed
+
+
+def _merge_claimed(claimed, backlog, in_flight_ids, accounted):
+    """Queue the claimed albums this stack should actually work. Returns how many.
+
+    Shared by the refresher and the demand-driven claim loop so the two cannot
+    disagree about what is eligible -- the exclusion set and filter_list are the
+    rules for "should this stack work it", and a second copy would rot.
+    """
+    exclude = in_flight_ids | backlog.snapshot_ids() | accounted
+    # Over CLAIMED, not over `wanted`. Pre-filtered to genuinely-new ids before
+    # filter_list so it only logs denylist/blacklist skips among real
+    # candidates, not the whole library.
+    new_candidates = [album for album in claimed if album["id"] not in exclude]
+    eligible = soularr.filter_list(new_candidates) or []
+    return backlog.merge(eligible)
+
+
+def _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted):
+    """HAND BACK EVERY CLAIMED ALBUM THAT DID NOT LAND ANYWHERE.
+
+    _claim_tracked holds the whole claim response, but only what filter_list
+    passes reaches the backlog: it drops denylisted albums and blocked artists,
+    and the exclusion drops anything already covered. What is left is claimed,
+    not pending, not in flight and not accounted -- held by a stack that has
+    decided not to work it, which is the strand this module must never create.
+
+    Another stack keeps its own denylist, so releasing is not merely tidy: it is
+    the only way a locally-denylisted album is ever tried again.
+    """
+    covered = backlog.snapshot_ids() | in_flight_ids | accounted
+    orphaned = {a["id"] for a in claimed if a.get("id") is not None} - covered
+    if orphaned:
+        logger.info(
+            f"Releasing {len(orphaned)} claimed album(s) this stack will not "
+            f"work (filtered or already covered) so another stack can.")
+        claims.release_if_held(orphaned)
+
+
+def claim_on_demand(backlog, grab_list, no_match_ids, failed_grab):
+    """One demand-driven claim straight into the backlog. Returns albums added.
+
+    Deliberately WITHOUT the wanted-list read that _refresh_backlog_once does.
+    The two halves answer different questions at different rates: "give me work
+    I can start now" is asked whenever the window has room, while "what has left
+    the queue" is a whole-list fetch (4.8MB and ~3.6s against the live Seekr)
+    whose answer does not change quickly. Fusing them is what capped throughput
+    at one window per refresh interval.
+    """
+    global _last_empty_claim_at
+    if not registration.has_joined():
+        return 0
+    now = soularr.time.monotonic()
+    if (_last_empty_claim_at is not None
+            and now - _last_empty_claim_at < CLAIM_EMPTY_BACKOFF_SECONDS):
+        return 0
+    limit = soularr._claim_limit()
+    if limit <= 0:
+        # Not a reason to back off: the window being full is a state that clears
+        # on its own the moment an album finishes, and the next poll will ask
+        # again. Backing off here would reintroduce a fixed refill interval by
+        # the back door.
+        return 0
+    claimed = _claim_tracked(limit)
+    if not claimed:
+        _last_empty_claim_at = now
+        return 0
+    _last_empty_claim_at = None
+    with soularr.grab_list_lock:
+        in_flight_ids = set(grab_list)
+    accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
+        lambda: {album["id"] for album in list(failed_grab)}
+    )
+    added = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
+    _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted)
+    if added:
+        logger.info(
+            f"Claimed {added} album(s) on demand; {len(backlog)} pending.")
+    return added
+
+
+def _claim_loop(backlog, grab_list, no_match_ids, failed_grab, event, interval):
+    """Background thread: claim whenever the driver says the window has room.
+
+    Waits on soularr.claim_wake_event rather than sleeping a fixed interval, so
+    a window that frees up is refilled within a poll instead of within a refresh
+    interval. `interval` is only a floor -- a periodic retry so a missed or
+    swallowed wake cannot idle the stack for ever.
+
+    A failure here must never kill the thread: this is now the ONLY path that
+    puts new work in the backlog, so a thread that died on one Seekr blip would
+    leave the stack permanently idle while looking healthy.
+    """
+    while not event.is_set():
+        soularr.claim_wake_event.wait(timeout=interval)
+        soularr.claim_wake_event.clear()
+        if event.is_set():
+            break
+        try:
+            soularr.claim_on_demand(backlog, grab_list, no_match_ids, failed_grab)
+        except Exception:                            # noqa: BLE001
+            logger.exception("Demand claim failed; will retry on the next wake.")
 
 
 def _safe_set(fn):
@@ -367,8 +516,7 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     # thread. The cycle path keeps the delete-retry; the refresher must not race
     # it. A claim that raises lands in _backlog_refresher's catch, exactly as a
     # failed fetch does, and leaves the backlog untouched.
-    claimed = soularr.claim_records(soularr._claim_limit())
-    claims.track([a["id"] for a in claimed if a.get("id") is not None])
+    claimed = _claim_tracked(soularr._claim_limit())
 
     # raise_on_error: get_records' default failure mode (return []) is
     # indistinguishable from a genuinely empty wanted list, and an "empty" list
@@ -387,13 +535,8 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
         lambda: {album["id"] for album in list(failed_grab)}
     )
-    exclude = in_flight_ids | backlog.snapshot_ids() | accounted
-    # Over CLAIMED, not over `wanted`. Pre-filtered to genuinely-new ids before
-    # filter_list so it only logs denylist/blacklist skips among real
-    # candidates, not the whole library.
-    new_candidates = [album for album in claimed if album["id"] not in exclude]
-    eligible = soularr.filter_list(new_candidates) or []
-    added = backlog.merge(eligible)
+    added = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
+    _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted)
     # Evict still-pending albums that have since left the wanted list.
     removed = backlog.retain_ids(wanted_ids)
     if added or removed:

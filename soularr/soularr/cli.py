@@ -21,24 +21,66 @@ logger = logging.getLogger("soularr")
 DEFAULT_CLAIM_LIMIT = 100
 
 
+def _free_from_driver(ceiling: int, target: int):
+    """Free admission capacity as the DRIVER sees it, or None if it is not
+    publishing.
+
+    This exists because "how many albums can this stack start right now" was
+    being answered twice, from different inputs, and the two disagreed:
+
+      - the driver admits up to `ceiling - admitted`, where `admitted`
+        EXCLUDES the beets tail, because an importing album has finished every
+        transfer and holds no slskd slot;
+      - _claim_limit used `ceiling - len(held)`, and a lease is held until
+        AFTER the import.
+
+    So a stack with a deep import tail refused to claim while the driver had a
+    window of free slots -- measured at 15 free slots against a claim limit of
+    0. Both numbers were defensible about their own question; nothing ever
+    asked them the same one. Now the driver hands over what it decided and this
+    subtracts, so they cannot drift.
+
+    The two gates that close admission close claiming with it, for the D4
+    reason: an album leased to a stack that cannot begin it is an album taken
+    from a stack that could.
+    """
+    snapshot = monitor.window_snapshot()
+    if snapshot is None:
+        return None
+    if not snapshot["admission_open"]:
+        return 0
+    if snapshot["import_backlogged"]:
+        return 0
+    if target > 0 and snapshot["transferring"] >= target:
+        return 0
+    # Minus what is already queued here as well: the pending backlog is
+    # capacity this stack has already been given and not yet spent, and
+    # claiming over it is how a backlog grows past the window it feeds.
+    return max(0, ceiling - snapshot["admitted"] - snapshot["pending"])
+
+
 def _claim_limit() -> int:
     """How many albums this stack should ask Seekr for RIGHT NOW.
 
-    The FREE admission capacity: the ceiling minus what this stack already
-    holds. Design D4 -- a worker asks for exactly what it can START now, which
-    is what makes refill work-conserving across stacks without anyone declaring
-    which stack is faster.
+    The FREE ADMISSION CAPACITY. Design D4 -- a worker asks for exactly what it
+    can START now, which is what makes refill work-conserving across stacks
+    without anyone declaring which stack is faster.
 
-    Asking for the whole ceiling regardless of what is already held is
+    Asking for the whole ceiling regardless of what is already taken on is
     over-claiming, and it is worse than it looks in a fleet: the surplus albums
     are leased to a stack that cannot begin them, so the OTHER stack -- which
     could have started them immediately -- is left with nothing to do until the
     leases lapse. That defeats the one property this dispatch model exists to
     provide.
 
-    Held claims are the right measure of "already taken on" because they are
-    exactly what this stack is answerable to Seekr for, and they are maintained
-    on every claim, release and abandonment.
+    WHAT "ALREADY TAKEN ON" MEANS comes from _free_from_driver: the window the
+    driver itself just decided on. It used to be `ceiling - len(held)`, which
+    is a different question and gave a different answer in both directions --
+    the ceiling excludes the beets tail while a lease does not, so a stack with
+    a full import tail asked for nothing while the driver had free slots.
+
+    The held-count arithmetic remains the FALLBACK for when no windowed driver
+    is publishing (the discrete path), where it is exactly right.
 
     max_albums_per_run only ever LOWERS the result -- it is a cap, not a
     target, so it must never raise a smaller free capacity.
@@ -54,11 +96,10 @@ def _claim_limit() -> int:
     accumulates a whole window of the queue and holds it for days, while still
     reading as healthy to the fleet (fleet.py counts a renewal as activity).
 
-    This is the chokepoint both claim paths consult -- collect_wanted_records
-    below and backlog._refresh_backlog_once, the continuous-mode refresher that
-    claims on its own schedule and knows nothing of the driver's gates. It is
-    the refresher that made this matter: the discrete path already skips its
-    fetch entirely while paused.
+    This is the chokepoint EVERY claim path consults -- collect_wanted_records
+    below, backlog._refresh_backlog_once, and backlog.claim_on_demand, the
+    continuous stream's demand-driven claimer. None of them knows the driver's
+    gates; this is where those are applied once.
 
     Note this only stops NEW leases. Albums claimed BEFORE the pause stay held
     for its duration; releasing those is a separate change, because a lease may
@@ -81,10 +122,15 @@ def _claim_limit() -> int:
         return 0
     if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
         return 0
-    ceiling, _target = monitor._resolve_window()
+    ceiling, target = monitor._resolve_window()
     if ceiling <= 0:
         ceiling = DEFAULT_CLAIM_LIMIT
-    free = ceiling - len(claims.held())
+    free = _free_from_driver(ceiling, target)
+    if free is None:
+        # No live windowed driver (the discrete path, or a stream that has
+        # stopped publishing): fall back to the original held-count arithmetic,
+        # which is right whenever there is no window to read.
+        free = ceiling - len(claims.held())
     if free <= 0:
         # claim_records' own <=0 guard would also make this a no-op, but
         # relying on that is luck; a negative limit should never leave here.
@@ -261,6 +307,27 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
         logger.info(
             f"Started wanted-list refresher (every {soularr.wanted_refresh_interval}s)."
         )
+    # The demand-driven claim loop. Started for EVERY continuous stream, not
+    # gated on wanted_refresh_interval: it is now the path that puts new work in
+    # the backlog, and the refresher's interval governs only the eviction read.
+    # Setting that interval to 0 used to mean "no mid-stream top-up at all",
+    # which with a claim-based backlog means a stack that works one window and
+    # then idles for ever.
+    claimer = None
+    if continuous:
+        soularr.claim_wake_event.clear()
+        soularr.reset_claim_backoff()
+        claimer = soularr.threading.Thread(
+            target=soularr._claim_loop,
+            args=(backlog_pending, grab_list, no_match_ids, failed_grab,
+                  soularr.shutdown_event, soularr.claim_poll_interval),
+            daemon=True,
+        )
+        claimer.start()
+        logger.info(
+            f"Started demand-driven claiming (on window demand, retried every "
+            f"{soularr.claim_poll_interval}s)."
+        )
     try:
         admitted = soularr.monitor_downloads_windowed(
             grab_list, backlog_pending, failed_grab, failed_search, no_match_ids,
@@ -271,6 +338,12 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
         # a slow get_records can't pin the process (it's a daemon thread regardless).
         if refresher is not None:
             refresher.join(timeout=soularr.shutdown_drain_seconds or 30)
+        # The claim loop blocks on claim_wake_event, which the shutdown handler
+        # does not set -- so wake it explicitly or the join waits out a whole
+        # claim_poll_interval on every stop.
+        if claimer is not None:
+            soularr.claim_wake_event.set()
+            claimer.join(timeout=soularr.shutdown_drain_seconds or 30)
     # Search and monitoring interleave in windowed mode, so a single monitor_seconds
     # (approximate) is recorded rather than the batch path's split search/monitor times.
     soularr.stats_set_run_fields(
@@ -332,6 +405,20 @@ def run_grab_cycle(wanted_records, in_flight=None, continuous=False):
     in_flight_ids = set(in_flight.keys())
     soularr.stats_set_run_fields(wanted_count=len(wanted_records), in_flight_count=len(in_flight))
     filtered = soularr.filter_list(wanted_records, in_flight_ids)
+    # HAND BACK WHAT THIS CYCLE WILL NOT WORK. collect_wanted_records tracked
+    # the whole claim; only `filtered` reaches the stream, so a denylisted or
+    # blacklisted album is leased to a stack that has already decided to skip
+    # it -- wanted, leased, and unclaimable by every other stack.
+    #
+    # Startup is the worst moment for it: the denylist carried over from the
+    # previous run is at its fullest, so this is exactly when filter_list drops
+    # the most. Another stack keeps its own denylist, which is what makes
+    # releasing the difference between "this stack skips it" and "nobody tries
+    # it again".
+    kept = {album["id"] for album in (filtered or [])} | in_flight_ids
+    claims.release_if_held(
+        {album["id"] for album in wanted_records
+         if album.get("id") is not None} - kept)
     if filtered is None:
         soularr.stats_set_run_fields(filtered_count=0)
         if in_flight or continuous:

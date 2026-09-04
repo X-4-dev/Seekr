@@ -113,6 +113,92 @@ def classify_album_state(album_entry):
 # ~5min each), so a healthy window always turns over well inside it.
 _STUCK_WINDOW_POLLS = 120
 
+# How long the driver's published window numbers stay usable.
+#
+# _claim_limit reads them to answer "how many albums can I START right now" with
+# the SAME arithmetic the driver uses to admit. That is only safe while the
+# numbers describe the live window: a stream that exited, or a poll wedged in a
+# long admit, leaves a snapshot that would otherwise go on authorising claims
+# against a window nobody is draining. Generous next to the 5s poll and short
+# next to Seekr's 600s lease, so a stalled driver stops claiming long before
+# anything it already holds could expire.
+WINDOW_SNAPSHOT_MAX_AGE_SECONDS = 120
+
+# The fewest admit workers a CONTINUOUS stream may run with.
+#
+# enqueue_workers == 1 means no pool: _refill runs inline and the driver blocks
+# on the whole batch's search -> match -> enqueue before it can poll again. In a
+# run-once cycle that is harmless (there is no cadence to protect, and _refill
+# parallelises internally with search_workers). In a continuous stream it stops
+# everything the poll does -- completion detection, imports, the not-started
+# grace, the status heartbeat -- for as long as a batch of searches takes.
+# MEASURED on the live fleet: 73.4s and 74.1s consecutive poll cycles against a
+# nominal 5s.
+#
+# 2 is the correctness floor, not a throughput recommendation: it is the
+# smallest value that keeps admission OFF the driver thread. config.ini carries
+# the throughput advice.
+CONTINUOUS_MIN_ENQUEUE_WORKERS = 2
+
+
+def effective_enqueue_workers(configured, *, continuous):
+    """How many albums this run will admit concurrently.
+
+    Raises a continuous stream to the floor above; never LOWERS a configured
+    value, and leaves the discrete path exactly as configured.
+    """
+    workers = max(1, configured or 1)
+    if continuous:
+        workers = max(workers, CONTINUOUS_MIN_ENQUEUE_WORKERS)
+    return workers
+
+# The driver's most recent view of its own window, or None. Written once per
+# poll by monitor_downloads_windowed, read by cli._claim_limit.
+_window_snapshot = None
+
+
+def publish_window_snapshot(*, admitted, transferring, pending, importing,
+                            import_backlogged, admission_open=True):
+    """Publish what the driver just decided about its own window.
+
+    The driver is the only thing that knows `transferring` (it comes out of the
+    poll) and `pending` (the backlog it owns), and it already computes
+    `admitted` as total-minus-the-import-tail. Recomputing any of that in
+    _claim_limit is what let the two answers drift apart, so they are handed
+    over instead.
+    """
+    global _window_snapshot
+    _window_snapshot = {
+        # False whenever the driver is refusing to admit for a reason
+        # _claim_limit cannot see for itself -- an slskd outage or a shutdown.
+        # (A pause it does check, but publishing it here keeps one answer.)
+        "admission_open": admission_open,
+        "admitted": admitted,
+        "transferring": transferring,
+        "pending": pending,
+        "importing": importing,
+        "import_backlogged": import_backlogged,
+        # Through the package namespace, like the read below: the two must use
+        # ONE clock or a test that patches it sees an age computed from both.
+        "at": soularr.time.monotonic(),
+    }
+
+
+def clear_window_snapshot():
+    """Forget the published window. Called when the stream ends, and by tests."""
+    global _window_snapshot
+    _window_snapshot = None
+
+
+def window_snapshot():
+    """The driver's window numbers, or None when stale or never published."""
+    snapshot = _window_snapshot
+    if snapshot is None:
+        return None
+    if soularr.time.monotonic() - snapshot["at"] > WINDOW_SNAPSHOT_MAX_AGE_SECONDS:
+        return None
+    return snapshot
+
 
 def _mark_queue_wedged(album_entry):
     """
@@ -297,6 +383,19 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         })
         soularr.stats_record_grab(grab_list[album_id], "download_failed", album_id=album_id)
         soularr._release_album_load(grab_list[album_id])
+        # GIVE THE LEASE BACK. This album stays WANTED -- the whole point of the
+        # per-peer blocklist is that it is "retried from another peer next run"
+        # -- and that sentence is only true if some stack can claim it. The
+        # holder never can: Seekr's claim SELECT excludes every live lease
+        # including the caller's own, and the heartbeat renews for the life of
+        # the daemon, so an album failed here and kept was wanted, leased and
+        # unreachable by the whole fleet for ever, at the cost of one permanent
+        # claim slot.
+        #
+        # In a fleet the release is better than a local retry as well: another
+        # stack is a different Soulseek account with a different view of the
+        # peers, which is exactly what "from another peer" wants.
+        soularr.claims.release_if_held([album_id])
         # Phase 4.4: del + serialize while a background admit pool may be inserting
         # into grab_list. The del is an atomic single-key op (safe vs. a concurrent
         # insert of a different key under the GIL); save_grab_list_locked deep-copies
@@ -1027,6 +1126,10 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             # no stored record). Cancelled + dropped above; it stays wanted in Seekr
             # and is re-searched on the next run.
             del grab_list[album_id]
+            # Stays wanted, so the lease goes back -- see delete_album. This
+            # branch is the resumed-in-flight album, which usually carries no
+            # claim at all; release_if_held makes that case free.
+            soularr.claims.release_if_held([album_id])
             logger.info(
                 f"Admitted album {soularr.album_label(entry, album_id)} never "
                 f"started and has no record to re-admit; dropped (stays wanted, "
@@ -1194,10 +1297,53 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # pending_enqueues counts admit tasks in flight — an album popped for admission but
     # not yet inserted into grab_list nor accounted — so the ceiling check counts them
     # and the window never over-admits while background enqueues are outstanding.
-    pooled = bool(soularr.enqueue_workers and soularr.enqueue_workers > 1)
-    admit_pool = ThreadPoolExecutor(max_workers=soularr.enqueue_workers) if pooled else None
+    admit_workers = soularr.effective_enqueue_workers(
+        soularr.enqueue_workers, continuous=continuous)
+    if continuous and admit_workers != (soularr.enqueue_workers or 1):
+        logger.warning(
+            "enqueue_workers is %s, which runs admission INLINE and blocks the "
+            "poll loop for the length of every batch of searches; using %s for "
+            "this continuous stream. Set enqueue_workers explicitly -- it, not "
+            "search_workers, is what decides how many albums a windowed stream "
+            "searches at once.",
+            soularr.enqueue_workers, admit_workers,
+        )
+    logger.info(
+        "Admitting up to %s album(s) at a time (enqueue_workers; search_workers "
+        "= %s applies to the batch path, not this one).",
+        admit_workers, soularr.search_workers,
+    )
+    pooled = admit_workers > 1
+    admit_pool = ThreadPoolExecutor(max_workers=admit_workers) if pooled else None
     admit_futures = []
     pending_enqueues = [0]  # mutated only under grab_list_lock
+
+    def _live_work():
+        """Every album this stack currently has in hand.
+
+        The union of the two structures the driver owns:
+          - backlog.snapshot_ids(): queued for admission PLUS checked out
+            mid-admission (popped, being searched/matched/enqueued),
+          - grab_list: admitted -- downloading, stalled, or in the beets tail,
+            which stays in grab_list until the import finishes.
+
+        Anything held but absent from both is an album no part of this stack is
+        working, and claims._stale_claims hands it back. So this set must err
+        WIDE: a missed id is a live download given away, while a spurious extra
+        only delays a release by one heartbeat.
+        """
+        with soularr.grab_list_lock:
+            admitted_ids = set(grab_list)
+            # Imports genuinely in flight. Normally a subset of grab_list (the
+            # entry stays journaled "importing" until the import finishes), but
+            # it is maintained independently and is the authority on "a thread
+            # is publishing this album right now" -- and releasing THAT lease
+            # makes claims.may_import refuse to publish files this stack has
+            # already downloaded. Union, so the two can only widen each other.
+            importing_ids = set(soularr._import_owned)
+        return backlog.snapshot_ids() | admitted_ids | importing_ids
+
+    soularr.claims.set_activity_source(_live_work)
 
     def _admit_task(album):
         try:
@@ -1448,6 +1594,19 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                     # popleft_batch pops up to `free` atomically, so a concurrent
                     # refresher remove can't race a separate len()/popleft().
                     batch = backlog.popleft_batch(free)
+                    if len(batch) < free:
+                        # STARVED: the window has room this backlog cannot fill,
+                        # so ask for more NOW rather than at the next refresh
+                        # interval. This is the signal the whole demand-driven
+                        # claim path exists to carry -- without it the backlog is
+                        # refilled on a timer and the stack's throughput is one
+                        # window per interval however fast albums complete.
+                        #
+                        # Set unconditionally rather than only on an empty
+                        # backlog: partial room is still room, and the claim
+                        # loop's own limit and backoff decide whether asking is
+                        # worth it. Cheap (an already-set Event is a no-op).
+                        soularr.claim_wake_event.set()
                     if batch and admit_pool is None:
                         # Inline (enqueue_workers == 1): the literal Phase 1 path —
                         # _refill runs synchronously and the driver blocks on the whole
@@ -1504,10 +1663,46 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             total_now, importing_now, active_importing_now = soularr._importing_counts(
                 grab_list, run_started_at)
             admitted_now = total_now - importing_now
+            # Publish the same numbers to _claim_limit, every poll -- including
+            # the polls that skipped the top-up. A pause, a shutdown or an slskd
+            # outage all mean this stack can start nothing, and the claim limit
+            # has to hear that: if it only heard from the top-up block the
+            # snapshot would go stale mid-outage, fall back to ceiling-minus-held
+            # and lease albums into a stack that cannot search for them.
+            #
+            # `import_backlogged` is recomputed here from the ACTIVE tail, which
+            # is what the valve meters -- residuals a prior run journaled must
+            # not stop admission for good.
+            soularr.publish_window_snapshot(
+                admission_open=not (paused or shutting_down or slskd_down),
+                # PLUS the admits in flight, matching the top-up's own
+                # `admitted` exactly. An album submitted to the pool is in
+                # neither grab_list nor the backlog, so without this the
+                # snapshot reports an empty window while it is full of albums
+                # being searched, and _claim_limit offers the whole ceiling
+                # again on every poll. MEASURED on the test fleet: a 50-album
+                # ceiling reached 56 live leases in ten minutes.
+                #
+                # Deliberately NOT folded into update_status's `admitted`,
+                # which is the operator-facing "occupying an slskd slot" count
+                # and has its own defined meaning (phase 4.3); `checked_out`
+                # below is what tells a reader about this set.
+                admitted=admitted_now + pending_enqueues[0],
+                transferring=transferring, pending=len(backlog),
+                importing=importing_now,
+                import_backlogged=soularr._import_backlogged(
+                    active_importing_now, ceiling),
+            )
             soularr.update_status(
                 state="paused" if paused else "running", admitted=admitted_now,
                 transferring=transferring, pending=len(backlog),
                 importing=importing_now,
+                # Albums mid-admission: claimed and popped, but not yet in
+                # grab_list. See Backlog.checked_out_count -- without this the
+                # three published counts can all be zero on a stack that is
+                # busy searching a whole claimed batch, which is exactly what a
+                # leaked lease looks like.
+                checked_out=backlog.checked_out_count(),
                 # Which pause, and how much room is left. `state` stays "paused" for
                 # either kind so every existing reader is unaffected; without the
                 # reason a disk pause is indistinguishable from an operator one and
@@ -1626,6 +1821,16 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 soularr.trim_memory()
             time.sleep(5)
     finally:
+        # Unregister BEFORE the drain below. This closure answers for a
+        # grab_list and a backlog that stop being the live ones the moment this
+        # stream ends, and a WRONG activity set does not merely go stale -- it
+        # releases claims the next run is working. Cleared first so nothing can
+        # consult it during the drain.
+        soularr.claims.set_activity_source(None)
+        # Same reasoning for the window numbers: they describe a window that no
+        # longer exists, and _claim_limit would go on authorising claims
+        # against it until the staleness age elapsed.
+        soularr.clear_window_snapshot()
         # Phase 4.4: stop the admit pool and account for any in-flight admits before
         # joining imports. On graceful shutdown cancel admit tasks that haven't started
         # (bounding the wait to the running ones). slskd_do_enqueue no longer has a

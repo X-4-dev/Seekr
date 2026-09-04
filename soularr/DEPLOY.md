@@ -186,6 +186,35 @@ disk_headroom_gb = 50
 disk_resume_gb   = 100
 ```
 
+### Throughput settings — check these on EXISTING stacks too
+
+These are not per-stack deltas; they are shared values whose shipped defaults
+changed, and a stack that already has a `config.ini` will not pick them up.
+
+```ini
+[Download Settings]
+# HOW MANY ALBUMS THIS STACK SEARCHES AT ONCE on the windowed path. Not
+# search_workers -- that applies to the batch path and the inline refill only.
+# Was 2, which against a 20-50 album window meant a claimed burst took ten-plus
+# rounds of search timeout to admit and the window was never full.
+#
+# A continuous stream refuses to run at 1 (inline admission blocks the poll
+# loop; MEASURED at 73s poll cycles in production) and raises itself to 2 with a
+# warning. The stream logs its effective value at start:
+#   "Admitting up to N album(s) at a time (enqueue_workers; ...)"
+enqueue_workers = 8
+
+[Daemon]
+# The floor for the demand-driven claim loop's own retry. New work is claimed
+# the moment the driver reports a window the backlog cannot fill, so this is
+# only a backstop against a missed wake.
+claim_poll_interval = 30
+```
+
+`wanted_refresh_interval` no longer governs throughput. It now paces only the
+whole-wanted-list read that decides what has LEFT the queue, plus the periodic
+folder-cache/config/stats maintenance. Leave it where it is.
+
 ### Seed the beets config before the first start
 
 Soularr's `run.sh` seeds `$BEETSDIR/config.yaml` on **first boot only** and never
@@ -338,6 +367,8 @@ This is a step, not a nicety. On the Seekr UI's **Downloader** page:
 | `skipped N unreachable source(s)` | PN's Assemble log | A stack PN cannot read. The line names the source **and the reason**. This is the one fleet failure with no other symptom: batches still ship, just from half the stacks. |
 | `Album (2)` WARNs | PN's Ship log | Two same-named releases reached the destination. The claim-time guard should have stopped that, so investigate rather than ignore — it is the backstop firing, not the design working. |
 | `Expired N stale album claim(s)` | Seekr's log | Normal after a stack restarts ungracefully. The albums stay wanted; the reaper is deliberately incapable of un-wanting anything. |
+| **Claims held vs work in hand** | the per-worker table's Claims column, against that stack's `/api/status` `admitted + pending + checked_out + importing` | These must track each other. A stack whose claim count sits near the ceiling while it works one or two albums is holding leases on albums nobody can reach — the failure that halved fleet throughput before it was found. `checked_out` is the one that is easy to miss: albums claimed and being searched are in neither `pending` nor `admitted`. |
+| `Releasing N lease(s) on album(s) this stack is no longer working` | the stack's log | The heartbeat's backstop caught a release site that missed one. Self-healing, but it means a code path is not giving leases back on its own — worth chasing rather than tolerating. |
 
 ---
 

@@ -513,13 +513,21 @@ class TestContinuousWiring:
         s.enable_search_denylist = False
         s.remove_wanted_on_failure = False
         started = []
+        claimed = []
         monkeypatch.setattr(s, "_backlog_refresher",
                             lambda *a: started.append(a))   # runs in the thread, returns fast
+        # The claim loop needs stubbing for the same reason, and it is not
+        # optional: the real one exits only when shutdown_event is set, which
+        # nothing here sets, so the join in grab_most_wanted_windowed's finally
+        # waits out the whole drain (conftest's shutdown_drain_seconds = 60).
+        # That is a 60-second unit test -- measured, before this stub.
+        monkeypatch.setattr(s, "_claim_loop", lambda *a: claimed.append(a))
         monkeypatch.setattr(s, "monitor_downloads_windowed", lambda *a, **k: 0)
         monkeypatch.setattr(s, "deduplicate_failed_grab", lambda f: f)
         monkeypatch.setattr(s, "log_failures", lambda fs, fg: None)
         s.grab_most_wanted_windowed([_album(1)], None, continuous=True)
         assert len(started) == 1   # refresher thread was started (and joined cleanly)
+        assert len(claimed) == 1   # so was the demand-driven claim loop
 
     def test_no_refresher_when_not_continuous(self, s, monkeypatch):
         s.max_active_albums = 2
