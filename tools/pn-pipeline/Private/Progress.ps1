@@ -44,7 +44,44 @@ function Write-PnProgress {
     $started = $null
     $prev = Read-PnProgress -Config $Config
     if ($null -ne $prev -and $prev.BatchId -eq $BatchId -and $prev.Phase -eq $Phase) {
-        $started = [string]$prev.StartedUtc
+        # RE-FORMATTED, NEVER JUST STRINGIFIED. ConvertFrom-Json does not hand
+        # back the string that was written: it PARSES an ISO-8601 value into a
+        # [datetime]. `[string]` on that renders it in the CURRENT CULTURE and
+        # drops the 'Z' -- so '2026-09-04T08:00:45.8911846Z' was persisted, on
+        # the second update of a phase, as '09/04/2026 08:00:45'.
+        #
+        # The reader then does [datetime]$Progress.StartedUtc, which parses an
+        # unmarked value as LOCAL, and .ToUniversalTime() adds the offset on
+        # top. MEASURED at UTC+2: elapsed came out 7,203s for a phase 2s old,
+        # so the watch view's rate read 0.28 MB/s against a true ~1024 MB/s and
+        # its ETA was wrong by the same factor. Invisible on a UTC machine,
+        # which is why it survived -- and always shown, because a corrupted
+        # elapsed always clears the >=15s gate the rate line sits behind.
+        #
+        # Heartbeat.ps1 already names this exact trap and guards its READ; this
+        # is the same trap on the WRITE side, which no guard downstream can
+        # undo once the marker is gone.
+        # ConvertFrom-Json returns a [datetime] for an ISO-8601 value (Kind Utc
+        # for a 'Z' one) and leaves ANYTHING ELSE a plain string. So the type
+        # is itself the test for "was this written correctly".
+        $prevStarted = $prev.StartedUtc
+        if ($prevStarted -is [datetime]) {
+            $started = ([datetime]$prevStarted).ToUniversalTime().ToString('o')
+        }
+        else {
+            # A legacy value from the broken writer -- '09/04/2026 08:00:45',
+            # culture-formatted and unmarked. It is NOT recoverable: it may
+            # have been written under a different culture (is 09/04 April or
+            # September?) and its zone is gone. Guessing would be a second bug
+            # on top of the first, so it is DISCARDED and the clock restarts
+            # below.
+            #
+            # Cost: one phase reports a short elapsed, once, on the upgrade.
+            # Against that, propagating it keeps the wrong rate and ETA for the
+            # life of the phase. Restarting is the honest answer and it
+            # self-heals at the next phase change.
+            $started = $null
+        }
     }
     if ([string]::IsNullOrWhiteSpace($started)) {
         $started = (Get-Date).ToUniversalTime().ToString('o')
