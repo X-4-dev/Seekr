@@ -7,7 +7,7 @@ import sys
 import logging
 
 import soularr
-from soularr import claims, monitor
+from soularr import claims, monitor, registration
 
 logger = logging.getLogger("soularr")
 
@@ -65,6 +65,20 @@ def _claim_limit() -> int:
     not be dropped while its album is in flight or mid-admit without inviting a
     double download.
     """
+    # ZERO WHILE THIS STACK HAS NOT JOINED THE FLEET (design D8). It is not a
+    # member, so it must not behave like one: an unregistered stack that
+    # claimed would be invisible to the fan-out, the panel and worker-down
+    # alerting while holding leases on albums another stack could be working.
+    # That is exactly the trap self-registration exists to close, reintroduced
+    # by the feature meant to remove it.
+    #
+    # THIS IS ONLY HALF THE GATE -- see backlog._refresh_backlog_once, which
+    # reads the wanted list on a path this limit does not govern.
+    #
+    # Always True for a stack with no advertise_url, so a single-stack
+    # deployment is not gated on a feature it does not use.
+    if not registration.has_joined():
+        return 0
     if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
         return 0
     ceiling, _target = monitor._resolve_window()
@@ -387,6 +401,19 @@ def main():
         claims.reset()
         claims.start()
 
+        # Join the fleet (design D7). Started here for the same reason claims
+        # is: config is loaded, so seekr_host_url / worker_name /
+        # instance_id_path exist, and nothing has claimed yet.
+        #
+        # NON-BLOCKING. Until the first successful check-in this stack reads
+        # nothing and claims nothing (the D8 gate), so there is nothing to be
+        # gained by waiting here -- and plenty to lose: in-flight downloads
+        # still need monitoring and the API sidecar still needs to answer, so
+        # an operator can tell "this stack cannot join" from "this stack is
+        # gone". A stack with no advertise_url starts no thread and is not
+        # gated at all.
+        registration.start()
+
         try:
             if daemon_mode:
                 # Long-lived process: it owns the per-cycle reset/reconcile/stats
@@ -396,9 +423,52 @@ def main():
                 # healthcheck reading the code sees that, as the run-once path
                 # below already does. SystemExit is a BaseException, so it passes
                 # through the `except Exception` below and still runs the finally.
-                if not soularr.run_daemon():
+                daemon_ok = soularr.run_daemon()
+                # A REFUSED REGISTRATION IS FATAL (design D8), whether it
+                # arrived at boot or hours in. The registration thread sets
+                # shutdown_event, so run_daemon winds down through the paths it
+                # already has and reports a CLEAN stop -- which is true of the
+                # daemon and false of the stack. Checking the recorded refusal
+                # here is what turns it into a non-zero exit, and the non-zero
+                # exit is what takes the CONTAINER down (spec 10.2). Without
+                # it the stack would exit 0 and the container would go on
+                # looking green while the stack was refused.
+                if not daemon_ok or registration.fatal_error() is not None:
                     sys.exit(1)
             else:
+                # WAIT FOR THE FIRST CHECK-IN, which the daemon deliberately does
+                # not. registration.start() is non-blocking because a daemon has
+                # in-flight downloads to monitor and a sidecar to answer while it
+                # retries -- a run-once invocation has neither, and the D8 gate
+                # means it would otherwise run its whole cycle claiming nothing
+                # (_claim_limit is 0, _refresh_backlog_once returns early) and
+                # then report success. A silent no-op run on a scheduler is
+                # indistinguishable from a fleet with no work.
+                #
+                # BOUNDED BY THE SAME KNOB AS THE slskd WAIT, and the exit code
+                # matches it too -- non-zero "so the scheduler sees the run did
+                # not happen", which is the convention the block below already
+                # set for a dependency that is not there. The knob is named for
+                # slskd but its meaning is "how long to wait for a dependency
+                # at startup", and both waits are that.
+                #
+                # WORST CASE IS THEREFORE 2x IT: 90s on the shipped 45. Only on
+                # a double outage -- a healthy Seekr answers the first check-in
+                # in well under a second (MEASURED at 0.0s warm), so the normal
+                # cost here is nothing.
+                #
+                # A STACK WITH NO advertise_url RETURNS TRUE IMMEDIATELY, so no
+                # single-stack deployment can be delayed or failed by a feature
+                # it does not use. That is the property that makes exiting
+                # non-zero safe to add here at all.
+                if not registration.wait_until_joined(
+                        soularr.slskd_startup_timeout):
+                    logger.error(
+                        "this stack has not joined the fleet; it will claim "
+                        "nothing this run. Exiting without processing the "
+                        "wanted list."
+                    )
+                    sys.exit(1)
                 # Confirm slskd is answering before touching the queue. Run-once is
                 # the scheduled/cron shape, so it can easily fire while slskd is
                 # restarting; a cycle run against a dead slskd searches every wanted
@@ -461,6 +531,10 @@ def main():
         # capacity for a shutdown that was orderly.
         claims.stop()
         claims.release_all()
+        # Stop RE-ASSERTING before the check-out, or the thread could re-register
+        # this stack a moment after it announced it was leaving -- departed_at
+        # cleared, and PN told the host is present again while it shuts down.
+        registration.stop()
         soularr.stats_close()
         if folder_cache_loaded:
             # Snapshot under the lock (mirroring _maintain_folder_cache): the
@@ -477,3 +551,21 @@ def main():
         # disturbs a concurrently running instance's lock.
         if lock_acquired:
             soularr.release_lock_file()
+
+        # DEPART LAST (design D13). This is the final statement of the whole
+        # process for a reason: "departed" is load-bearing for PN, which drains
+        # a departed stack and then RETIRES it on proof its /completed is
+        # empty. Sent any earlier it would be a lie PN acts on -- PN could
+        # enumerate the directory in that window, find it empty, and retire a
+        # stack that was still writing to it.
+        #
+        # By here claims are released, in-flight imports have finished landing
+        # files, the folder cache is saved and the lock is gone, so this stack
+        # is genuinely done writing. One attempt, bounded, never raises: it
+        # must not be able to delay or fail a shutdown.
+        #
+        # A SIGKILL sends nothing, and that is the SAFE failure: no check-out
+        # means the row stays PRESENT and PN keeps draining it. The dangerous
+        # direction -- departed while still writing -- is the one this ordering
+        # closes.
+        registration.check_out()

@@ -1,0 +1,271 @@
+<#
+    $transferSet's lifecycle once the source list comes from Seekr.
+
+    It was built ONCE PER RUN, outside the tick loop, and the comment above it said
+    why: the scan sessions are pinned per source and a wedged one must not strand the
+    rest. A registry-driven source set breaks that assumption, because the set can now
+    change while the watcher runs.
+
+    Three things have to hold at once, and the middle one is the reason this file
+    exists rather than a single "it rebuilds" assertion:
+
+      * a fleet that has NOT changed must not rebuild -- rebuilding every tick would
+        drop and reopen every SSH session on every pass, which is the exact cost the
+        pinning exists to avoid;
+      * a config with no SeekrUrl must not read a fleet AT ALL, or every single-host
+        deployment gets an empty source list on its first tick;
+      * a registry read that FAILED must change nothing, or an in-flight batch loses
+        the sources its pending pulls need.
+#>
+
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+}
+
+Describe 'The transfer set is rebuilt only when the fleet changes' {
+    BeforeEach {
+        $script:root    = Join-Path $TestDrive 'pipe'
+        $script:cfgPath = Join-Path $TestDrive 'cfg.psd1'
+        if (Test-Path $script:root) { Remove-Item $script:root -Recurse -Force }
+
+        # A REGISTRY-DRIVEN config: SeekrUrl set, a Destination, no Sources block.
+        @"
+@{
+    Root                 = '$script:root'
+    DownloadSession      = 'x'
+    CompletedPath        = '/completed'
+    SeekrUrl             = 'http://100.64.10.10:8001'
+    SeekrApiKey          = 'k'
+    Destination          = @{ MusicDownloadPath = '/music_download' }
+    PnExePath            = 'C:\nope.exe'
+    PnInputDir           = '$(Join-Path $script:root '2process')'
+    PnOutputDir          = '$(Join-Path $script:root 'processed')'
+    NtfyUrl              = 'https://ntfy.sh/x'
+    PollIntervalSeconds  = 1
+    MaxTransientAttempts = 3
+}
+"@ | Set-Content -Path $script:cfgPath -Encoding UTF8
+
+        # The same file WITHOUT SeekrUrl -- the shape every deployment used before
+        # chunk 5, and the one that must not acquire a dependency on Seekr.
+        $script:legacyPath = Join-Path $TestDrive 'legacy.psd1'
+        @"
+@{
+    Root                 = '$script:root'
+    DownloadSession      = 'x'
+    CompletedPath        = '/completed'
+    MusicDownloadPath    = '/music_download'
+    PnExePath            = 'C:\nope.exe'
+    PnInputDir           = '$(Join-Path $script:root '2process')'
+    PnOutputDir          = '$(Join-Path $script:root 'processed')'
+    NtfyUrl              = 'https://ntfy.sh/x'
+    PollIntervalSeconds  = 1
+    MaxTransientAttempts = 3
+}
+"@ | Set-Content -Path $script:legacyPath -Encoding UTF8
+    }
+
+    It 'builds ONCE across many ticks when the fleet does not change' {
+        # The pinned scan sessions are the point. Steady state must be identical to
+        # what it was before the fleet could change at all.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:builds = 0
+            Mock New-PnTransferSet {
+                $script:builds++
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o
+            }
+            Mock Get-PnFleet {
+                [PSCustomObject]@{ Ok = $true; Present = @('s1'); Departed = @()
+                    Disabled = @(); FromCache = $false; Error = ''
+                    Sources = @(@{ Name='s1'; SshHost='100.64.10.12'; SshPort=22
+                                   SshUser='u'; CompletedPath='/completed'
+                                   SshHostKeyFingerprint='hk' }) }
+            }
+            Mock Invoke-PnAssemblePhase {
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 5
+            $script:builds
+        }
+        $r | Should -Be 1
+    }
+
+    It 'REBUILDS when a stack address moves, and disposes the old set' {
+        # Same stack, same name, different machine. A name-only signature misses this
+        # and PN goes on gathering from the old address through a stale pinned
+        # session until somebody restarts the watcher.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:builds   = 0
+            $script:disposed = 0
+            Mock New-PnTransferSet {
+                $script:builds++
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose `
+                                -Value { $script:disposed++ }
+                $o
+            }
+            $script:tick = 0
+            Mock Get-PnFleet {
+                $script:tick++
+                $addr = '100.64.10.12'
+                if ($script:tick -ge 3) { $addr = '100.64.0.99' }
+                [PSCustomObject]@{ Ok = $true; Present = @('s1'); Departed = @()
+                    Disabled = @(); FromCache = $false; Error = ''
+                    Sources = @(@{ Name='s1'; SshHost=$addr; SshPort=22
+                                   SshUser='u'; CompletedPath='/completed'
+                                   SshHostKeyFingerprint='hk' }) }
+            }
+            Mock Invoke-PnAssemblePhase {
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 4
+            [PSCustomObject]@{ Builds = $script:builds; Disposed = $script:disposed }
+        }
+        $r.Builds | Should -Be 2
+        # Once for the superseded set, once for the run's own teardown in `finally`.
+        $r.Disposed | Should -Be 2
+    }
+
+    It 'KEEPS the working set when the registry read failed' {
+        # A read that did not happen supports no change. Tearing the set down here
+        # would strand an in-flight batch, whose pending pulls would then fail with
+        # "No download source named ..." -- a Seekr outage breaking the component
+        # whose whole job is to drain disks no matter what Seekr is doing.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:builds = 0
+            Mock New-PnTransferSet {
+                $script:builds++
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o
+            }
+            $script:tick = 0
+            Mock Get-PnFleet {
+                $script:tick++
+                if ($script:tick -ge 2) {
+                    # Seekr down, no cache: no sources, and no claim about any of them.
+                    return [PSCustomObject]@{ Ok = $false; Present = @(); Departed = @()
+                        Disabled = @(); Sources = @(); FromCache = $false
+                        Error = 'connection refused' }
+                }
+                [PSCustomObject]@{ Ok = $true; Present = @('s1'); Departed = @()
+                    Disabled = @(); FromCache = $false; Error = ''
+                    Sources = @(@{ Name='s1'; SshHost='100.64.10.12'; SshPort=22
+                                   SshUser='u'; CompletedPath='/completed'
+                                   SshHostKeyFingerprint='hk' }) }
+            }
+            Mock Invoke-PnAssemblePhase {
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 4
+            $script:builds
+        }
+        # Built on tick 1 and never again: the failed reads changed nothing.
+        $r | Should -Be 1
+    }
+
+    It 'a SECOND run in the same session builds its own set' {
+        # The signature must not survive the run it describes. The plan called for a
+        # module-scoped $script:PnFleetSignature reset "where the other watcher state
+        # is reset" -- there is no such place; nothing resets $script:PnLastFaulted
+        # either. A module-scoped one would MATCH on the first tick of the next run,
+        # skip the build, and leave $transferSet null -- and the very next thing that
+        # happens is Assemble being handed it. Two runs in one process is not a
+        # contrivance: it is a `pn-control restart`, and it is what this suite does.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:builds = 0
+            Mock New-PnTransferSet {
+                $script:builds++
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o
+            }
+            Mock Get-PnFleet {
+                [PSCustomObject]@{ Ok = $true; Present = @('s1'); Departed = @()
+                    Disabled = @(); FromCache = $false; Error = ''
+                    Sources = @(@{ Name='s1'; SshHost='100.64.10.12'; SshPort=22
+                                   SshUser='u'; CompletedPath='/completed'
+                                   SshHostKeyFingerprint='hk' }) }
+            }
+            # NOT mocked away: the set it is handed is the thing under test, and a
+            # null one must surface here rather than being tolerated.
+            $script:sawNullSet = $false
+            Mock Invoke-PnAssemblePhase {
+                if ($null -eq $TransferSet) { $script:sawNullSet = $true }
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 2
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 2
+            [PSCustomObject]@{ Builds = $script:builds; NullSet = $script:sawNullSet }
+        }
+        # One per run. An inherited signature would make the second run build none.
+        $r.Builds  | Should -Be 2
+        $r.NullSet | Should -BeFalse
+    }
+
+    It 'a config with NO SeekrUrl never reads a fleet, and still builds its set' {
+        # The regression that would break every deployment that existed before this
+        # work: an unconditional reconcile hands a single-host config an EMPTY source
+        # list on its first tick, because Get-PnFleet correctly reports no fleet when
+        # there is no registry to read.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:legacyPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+
+            $script:builds = 0
+            $script:reads  = 0
+            Mock New-PnTransferSet {
+                $script:builds++
+                $o = [PSCustomObject]@{}
+                $o | Add-Member -MemberType ScriptMethod -Name SourceNames -Value { @() }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o
+            }
+            Mock Get-PnFleet { $script:reads++; throw 'Get-PnFleet must not be called' }
+            $script:sawFleet = 'unset'
+            Mock Invoke-PnAssemblePhase {
+                $script:sawFleet = $Fleet
+                New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to do'
+            }
+
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 3
+            [PSCustomObject]@{ Builds = $script:builds; Reads = $script:reads
+                               Fleet = $script:sawFleet }
+        }
+        $r.Builds | Should -Be 1
+        $r.Reads  | Should -Be 0
+        $r.Fleet  | Should -BeNullOrEmpty
+    }
+}

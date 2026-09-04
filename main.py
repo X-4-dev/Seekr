@@ -37,7 +37,7 @@ import pathsafe
 import referenceset
 import settings as settings_catalog
 import storage
-from db import Database
+from db import Database, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
 from web import router as web_router
 from webauth import (
@@ -2559,15 +2559,50 @@ class WorkerUpsertRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
+class WorkerCheckinRequest(BaseModel):
+    """A stack registering itself. Design D7.
+
+    Every field is REQUIRED, unlike WorkerUpsertRequest's all-optional shape.
+    A check-in is a stack stating everything about itself at once; there is no
+    partial check-in, and None-means-unchanged here would let a stack blank its
+    own host_key by omission and leave PN unable to pin it.
+    """
+    instance_id: str = Field(max_length=128)
+    base_url: str = Field(max_length=2048)
+    api_key: str = Field(max_length=512)
+    host_key: str = Field(max_length=512)
+
+
+class WorkerCheckoutRequest(BaseModel):
+    """A stack announcing its departure. Design D13."""
+    instance_id: str = Field(max_length=128)
+
+
 def _clean_worker(row: dict) -> dict:
-    """Registry row minus its secret.
+    """Registry row minus its secret and minus its discriminator.
 
     api_key is KIND_SECRET in the settings catalogue and does not become
     readable just because it now lives in a table. `has_api_key` gives the UI
     what it actually needs -- whether one is set.
+
+    instance_id IS WITHHELD FOR THE SAME REASON, though it is not a secret and
+    must never be documented as one (m039). It is D9's DISCRIMINATOR: a
+    check-in naming a row held by a different instance_id is refused, and that
+    refusal is the only thing stopping one stack moving another's base_url and
+    api_key. Every stack on the fleet holds the same SEEKR_API_KEY and can call
+    this endpoint, so returning the discriminator here handed the answer to
+    precisely the party the check exists to stop -- read the id, present it,
+    and the collision rule waves you through. D6 already accepts a great deal
+    about a compromised node; D9 was supposed to be the part that still held.
+
+    `has_instance_id` keeps what a caller can legitimately need: whether the
+    row is ADOPTABLE (a blank id, from an operator PUT or touch_worker) or
+    already claimed by a running stack.
     """
-    out = {k: v for k, v in row.items() if k != "api_key"}
+    out = {k: v for k, v in row.items()
+           if k not in ("api_key", "instance_id")}
     out["has_api_key"] = bool((row.get("api_key") or "").strip())
+    out["has_instance_id"] = bool((row.get("instance_id") or "").strip())
     return out
 
 
@@ -2591,6 +2626,84 @@ def upsert_download_worker(name: str, body: WorkerUpsertRequest):
     db.upsert_worker(worker, base_url=body.base_url,
                      api_key=body.api_key, enabled=body.enabled)
     return {"status": "ok", "name": worker}
+
+
+@app.post("/downloader/workers/{name}/checkin")
+def checkin_download_worker(name: str, body: WorkerCheckinRequest):
+    """A stack registering itself. Design D7/D9/D10.
+
+    DISTINCT FROM THE OPERATOR PUT so the relaxed trust sits in one visible
+    place and the PUT keeps its contract -- including its deliberately
+    UNBOUNDED base_url, which this path does not have.
+
+    Every 4xx body names the fix, because it is the only operator surface
+    there is: a refused stack exits (D8), so it is invisible on the panel by
+    definition and the operator may well be looking there.
+    """
+    worker = name.strip()
+    if not worker:
+        raise HTTPException(422, "worker name must not be blank")
+
+    instance_id = (body.instance_id or "").strip()
+    if not instance_id:
+        # '' is the ADOPTABLE sentinel in the stored column, so a stack
+        # presenting it would adopt any row it named -- the collision rule
+        # exactly inverted.
+        raise HTTPException(422, "instance_id must not be blank")
+
+    allowlist = (settings_catalog.resolve_effective(
+        db, "SEEKR_CHECKIN_HOST_ALLOWLIST") or "").split(",")
+    try:
+        base_url = fleet.validate_checkin_base_url(body.base_url,
+                                                   allowlist=allowlist)
+        host_key = fleet.validate_host_key(body.host_key)
+    except (fleet.BaseUrlRejected, fleet.HostKeyRejected) as exc:
+        log.warning("refused check-in from %s: %s", worker, exc)
+        raise HTTPException(422, str(exc)) from None
+
+    try:
+        outcome = db.checkin_worker(worker, instance_id=instance_id,
+                                    base_url=base_url, api_key=body.api_key,
+                                    host_key=host_key)
+    except WorkerIdentityConflict as exc:
+        message = (
+            f"worker name {worker!r} is already held by a different "
+            f"installation (instance {exc.held_by!r}; you presented "
+            f"{exc.presented!r}). Two stacks under one name renew and release "
+            f"each other's claims, so each keeps losing albums it is still "
+            f"downloading. Fix: give this stack its own [Seekr] worker_name in "
+            f"config.ini. If this stack IS the original and its var_dir was "
+            f"lost, clear the row with "
+            f"DELETE /downloader/workers/{worker} and restart it.")
+        log.error("refused check-in: %s", message)
+        raise HTTPException(409, message) from None
+
+    log.info("worker %s checked in (%s) at %s", worker, outcome, base_url)
+    return {"status": "ok", "name": worker, "outcome": outcome}
+
+
+@app.post("/downloader/workers/{name}/checkout")
+def checkout_download_worker(name: str, body: WorkerCheckoutRequest):
+    """A stack announcing its departure. Design D13.
+
+    Stamps departed_at and nothing else. NEVER a delete: PN needs to know this
+    stack DEPARTED rather than never existing, and DELETE
+    /downloader/workers/{name} remains the operator's real removal.
+    """
+    worker = name.strip()
+    instance_id = (body.instance_id or "").strip()
+    if not worker or not instance_id:
+        raise HTTPException(422, "worker name and instance_id are required")
+    try:
+        outcome = db.checkout_worker(worker, instance_id=instance_id)
+    except KeyError:
+        raise HTTPException(404, "no such download worker") from None
+    except WorkerIdentityConflict as exc:
+        raise HTTPException(
+            409, f"worker {worker!r} is held by instance {exc.held_by!r}; a "
+                 f"stack may only retire itself") from None
+    log.info("worker %s checked out (%s)", worker, outcome)
+    return {"status": "ok", "name": worker, "outcome": outcome}
 
 
 @app.delete("/downloader/workers/{name}")

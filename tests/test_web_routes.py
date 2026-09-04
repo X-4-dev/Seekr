@@ -6804,10 +6804,16 @@ class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
 
     class _DB:
         def list_workers(self):
+            # departed_at is present and None: db.list_workers returns real
+            # rows, so every column exists. _fleet_worker_rows reads it
+            # directly rather than with .get(), so a genuinely missing column
+            # stays a loud migration failure instead of rendering as "present".
             return [{"name": "soularr", "enabled": 1,
-                     "base_url": "http://soularr:8265", "last_seen": "t"},
+                     "base_url": "http://soularr:8265", "last_seen": "t",
+                     "departed_at": None},
                     {"name": "soularr2", "enabled": 1,
-                     "base_url": "http://soularr2:8265", "last_seen": "t"}]
+                     "base_url": "http://soularr2:8265", "last_seen": "t",
+                     "departed_at": None}]
 
         def claim_counts_by_worker(self):
             return {"soularr": 1, "soularr2": 30}

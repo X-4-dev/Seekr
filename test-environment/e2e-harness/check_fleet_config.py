@@ -100,6 +100,57 @@ def check_configs() -> None:
                 fail(f"worker_name {name!r} is shared by {', '.join(where)}: two "
                      f"stacks under one name renew and release each other's claims")
 
+    # --- advertise_url: distinct, or the fan-out collapses --------------
+    with checking("each stack advertises its own address"):
+        urls: dict[str, list[str]] = {}
+        for st in STACKS:
+            got = inis[st["name"]].get(
+                "Seekr", "advertise_url", fallback="").strip()
+            if got:
+                urls.setdefault(got, []).append(st["soularr_dir"])
+        for url, where in urls.items():
+            if len(where) > 1:
+                fail(f"advertise_url {url!r} is shared by {', '.join(where)}: "
+                     f"Seekr would reach ONE of these stacks twice and the "
+                     f"other never, whatever their worker_names say")
+
+    # --- instance_id: THE CLONED var_dir GUARD --------------------------
+    #
+    # This is the ONLY control for a cloned var_dir, and it has to be static
+    # because the runtime rule CANNOT catch it. D9 refuses a check-in that
+    # names a row held by a DIFFERENT instance id -- but two stacks sharing an
+    # instance id present the SAME one, which from Seekr's side is
+    # indistinguishable from the legitimate address change that rule exists to
+    # permit. So the row's base_url simply flaps between them on every
+    # re-assert, no error is ever raised, and the fan-out reaches whichever
+    # stack checked in last.
+    #
+    # Copying a stack's /data wholesale to seed a new one is exactly how this
+    # happens, and it is a natural thing for an operator to do.
+    with checking("no two stacks share a fleet instance_id"):
+        ids: dict[str, list[str]] = {}
+        for st in STACKS:
+            path = HERE / st["soularr_dir"] / "instance_id"
+            try:
+                value = path.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                # Not yet started, or self-registration is off. Both fine:
+                # the id is created on first run.
+                continue
+            except OSError as exc:
+                fail(f"{st['soularr_dir']}/instance_id could not be read: {exc}")
+                continue
+            if value:
+                ids.setdefault(value, []).append(st["soularr_dir"])
+        for value, where in ids.items():
+            if len(where) > 1:
+                fail(f"instance_id {value!r} is shared by {', '.join(where)} -- "
+                     f"almost certainly a COPIED var_dir. Seekr reads these as "
+                     f"ONE stack that keeps moving, so its base_url flaps "
+                     f"between them and D9's collision rule never fires. "
+                     f"Delete the duplicate {where[-1]}/instance_id and "
+                     f"restart that stack; it will generate its own.")
+
     # --- Soulseek account: never shared --------------------------------
     # A username set in slskd.yml is a REAL shared-account risk. A username
     # taken from the environment cannot be checked here, so absence is

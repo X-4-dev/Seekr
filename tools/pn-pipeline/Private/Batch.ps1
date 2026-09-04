@@ -120,12 +120,37 @@ function Get-PnBatchSelection {
         batch. Treating it as "this host has nothing" is the failure-as-plausible-value
         shape that runs through this whole design, and here it would quietly halve the
         fleet's gather while every batch still looked healthy.
+
+        THREE STATES A SOURCE CAN LAND IN, and D14's retirement rule turns on telling
+        them apart. Two of them look identical from outside:
+
+          SkippedSources / FaultedSources  did not answer          NOT empty
+          EmptySources                     answered, and its       empty
+                                           directory was bare
+          in none of the three             never visited -- the    NOTHING WAS LEARNED
+                                           loop broke once the
+                                           batch was full
+
+        That third row is not hypothetical: the loop below breaks as soon as the batch
+        is full, so on a busy tick a source at the end of the list is never reached at
+        all. A SUCCESSFUL, EMPTY ENUMERATION IS THE ONLY EVIDENCE OF DRAINED, and
+        reading either of the other two as empty retires a stack with albums still on
+        its disk -- the one irreversible outcome in this design.
+
+        NOTE WHAT "EMPTY" IS MEASURED FROM: the raw album count the source reported
+        (`Listed`), NOT the units it contributed. The two diverge whenever a filter
+        drops an album that is still on the host -- an unstageable name, a spent
+        attempt counter -- and taking the unit count for emptiness retired departed
+        stacks that still held albums.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
-        [scriptblock]$OnProgress
+        [scriptblock]$OnProgress,
+        # Sources PN has FINISHED with: departed, drained, and never to be contacted
+        # again until Seekr reports them present. See Invoke-PnAssemblePhase.
+        [string[]]$RetiredSources = @()
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -143,6 +168,12 @@ function Get-PnBatchSelection {
     # three different mornings, and this is the only place that still holds the
     # difference between them.
     $reasons     = @{}
+    # Sources that ANSWERED at all -- reached, listed, no exception. The set the
+    # never-visited state is defined by ABSENCE from.
+    $answeredNames = New-Object System.Collections.ArrayList
+    # Sources that ANSWERED and contributed nothing. Distinct from $skipped, which
+    # did not answer, and from the sources this loop never reaches at all.
+    $empty       = New-Object System.Collections.ArrayList
 
     $tracks   = 0
     $bytes    = [long]0
@@ -151,10 +182,19 @@ function Get-PnBatchSelection {
     $maxB     = [long]$Config.BatchMaxGB * 1GB
 
     foreach ($name in @($TransferSet.SourceNames())) {
+        # THE ONLY LEGITIMATE EXCLUSION, and it is not -OnlySources wearing a hat. An
+        # -OnlySources filter excludes a source because a flag says so; -RetiredSources
+        # excludes one because its stack announced it was leaving and PN then FINISHED
+        # with it -- drained it, or twice failed to reach it. Nothing else may ever be
+        # filtered here: `enabled`, an operator pause and a closed disk gate all leave
+        # albums on a stack that only PN can move.
+        if ($RetiredSources -contains $name) { continue }
+
         # Room left, measured across the union so far. Nothing to gain from opening a
         # session to the next source once the batch is already full.
         if ($units.Count -gt 0 -and ($tracks -ge $target -or $bytes -ge $maxB)) { break }
 
+        $before = $units.Count
         $picked = $null
         try {
             $t = $TransferSet.Source($name)
@@ -182,6 +222,7 @@ function Get-PnBatchSelection {
         }
 
         $answered++
+        [void]$answeredNames.Add([string]$name)
         [void]$routes.Add([string]$picked.Source)
         foreach ($u in @($picked.Units)) {
             [void]$units.Add($u)
@@ -189,6 +230,33 @@ function Get-PnBatchSelection {
             $bytes  += [long]$u.Bytes
         }
         foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
+
+        # It answered. Whether its DIRECTORY was empty is the OTHER half of what D14
+        # needs, and it is measured here rather than inferred later, because by the time
+        # the units are merged there is no longer any way to tell whose they were.
+        #
+        # CONTRIBUTING NO UNITS IS NOT THE SAME AS BEING EMPTY, and reading it as such
+        # retired a departed stack that still held albums. Get-PnSourceSelection drops
+        # albums BEFORE they can become units, on two paths that both leave the files
+        # exactly where they are:
+        #   - Test-PnStageableRelPath  a name Windows cannot represent. PERMANENT until
+        #                              somebody renames it at the source, so it fires
+        #                              hardest on the hosts that can never drain.
+        #   - Test-PnAttemptExceeded   a pull-attempt counter that is spent.
+        # A source whose whole remainder is either of those answers successfully and
+        # yields zero units from a directory that is NOT empty.
+        #
+        # `Listed` is the raw count from before those filters. Absent -- an older fake,
+        # a caller outside this module -- is read CONSERVATIVELY as "not known to be
+        # empty": an extra listing costs one round trip, and the other direction costs
+        # a host that gets retired with albums on it.
+        $listed = $null
+        if ($null -ne $picked -and $picked.PSObject.Properties['Listed']) {
+            $listed = [int]$picked.Listed
+        }
+        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0) {
+            [void]$empty.Add([string]$name)
+        }
     }
 
     return [PSCustomObject]@{
@@ -200,6 +268,16 @@ function Get-PnBatchSelection {
         SkippedSources = @($skipped)
         FaultedSources = @($faulted)
         SkippedReasons = $reasons
+        # ANSWERED, AND HAD NOTHING IN ITS DIRECTORY -- the only evidence of "drained"
+        # there is. Measured from the raw listing, not from units contributed; see the
+        # decision above. A source that is absent from this list AND from the
+        # skipped/faulted lists was never visited, and "not looked at" must never read
+        # as "empty".
+        EmptySources   = @($empty)
+        # WHICH sources answered, by name. A departed source that is in neither this
+        # list nor the skipped/faulted ones was NEVER VISITED -- the batch filled and
+        # the loop broke -- and nothing may be concluded about it, in either direction.
+        AnsweredSources = @($answeredNames)
         # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
         # down" from "the fleet has nothing to do": both produce an empty unit list, and
         # only one of them is a failure.
@@ -248,6 +326,15 @@ function Get-PnSourceSelection {
 
     if ($null -ne $inv) {
         $albums = @($inv.Albums)
+
+        # WHAT THE HOST ACTUALLY HAD, counted BEFORE any filter below runs. This is the
+        # only number that can answer "is this directory empty", and it is deliberately
+        # not the unit count: every filter below drops albums that are still ON THE DISK,
+        # so a source whose whole remainder is unstageable or attempt-exhausted yields
+        # zero units from a directory that is not empty. Reading that as empty retires a
+        # departed stack that still holds albums -- the one irreversible outcome in this
+        # design. See Get-PnBatchSelection's EmptySources.
+        $listed = @($albums).Count
 
         # Albums Windows cannot represent are dropped before anything else looks at them.
         # Left in, Path.Combine throws in Pull and the whole batch dies over one name.
@@ -298,6 +385,8 @@ function Get-PnSourceSelection {
         return [PSCustomObject]@{
             Source      = 'inventory'
             Unstageable = @($unstageable)
+            # Albums the host reported, before filtering. NOT the unit count.
+            Listed      = [int]$listed
             Units       = @(Select-PnBatchUnit -Units $units `
                                -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
                                -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
@@ -310,6 +399,13 @@ function Get-PnSourceSelection {
     return [PSCustomObject]@{
         Source      = 'walk'
         Unstageable = @($script:PnWalkUnstageable)
+        # Albums the walk SAW, before filtering -- the walk's equivalent of the
+        # inventory path's count, and read for the same reason.
+        #
+        # Safe despite the walk's early break: the break can only fire once a unit has
+        # been chosen (the first unit is always taken), so a walk that stopped early
+        # contributed units and is not a candidate for "empty" in any case.
+        Listed      = [int]$script:PnWalkListed
         Units       = @($walk)
     }
 }
@@ -365,6 +461,8 @@ function Get-PnBoundedBatchUnit {
     # Collected as the walk descends, so Get-PnBatchSelection can report them the same way
     # the inventory path does. Reset per call: this is a report of THIS enumeration.
     $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
+    # Reset per call for the same reason: this counts THIS enumeration.
+    $script:PnWalkListed = 0
 
     # One session for the whole enumeration. The WinSCP seam's OpenSession builds a NEW
     # SSH session per call and disposes it, so without this the loop below pays a full
@@ -377,6 +475,9 @@ function Get-PnBoundedBatchUnit {
         $scanned++
         if ($OnProgress) { & $OnProgress $scanned $chosen.Count $tracks $bytes }
         $albums = @($Transfer.ListUnitAlbums($name))
+        # Counted BEFORE the two filters below, which drop albums that are still on the
+        # host's disk. See the Listed field on this function's caller.
+        $script:PnWalkListed += @($albums).Count
 
         # Same rule as the inventory path: an album Windows cannot represent must never
         # reach a manifest, or Pull dies on Path.Combine and takes the batch with it.

@@ -51,6 +51,12 @@ function Get-PnConfig {
         OutputRecheckMs      = 750
         TransferCeilingMinutes = 720
         HeartbeatStaleMinutes  = 30
+        # Seekr's registry. Setting SeekrUrl is what makes a config REGISTRY-DRIVEN:
+        # the source list then comes from GET /downloader/workers rather than from
+        # this file, and `Sources` becomes an optional per-stack override list.
+        SeekrUrl             = ''
+        SeekrApiKey          = ''
+        SeekrTimeoutSeconds  = 10
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
@@ -85,17 +91,74 @@ $script:PnConnectionKeys = @(
     'SshProtocol', 'SshTimeoutSeconds', 'DownloadSession', 'WinScpDllPath'
 )
 
+function Get-PnSourceNameProblem {
+    <#
+        Why this source Name cannot be used, or '' if it can.
+
+        ONE implementation for two callers that must not drift, because they enforce
+        the same rule for the same reason and only differ in what they do about it:
+        Resolve-PnSourceTopology THROWS, because a name written in config.psd1 is a
+        mistake to fix before anything runs; Get-PnFleet WARNS AND SKIPS, because a
+        name arriving from the registry belongs to one stack and must not stop the
+        rest of the fleet being drained.
+
+        $Seen is a name -> $true map of the names already accepted, lower-cased.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Name,
+        [hashtable]$Seen = @{}
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return ('every source needs a Name; it is the key that records which host an ' +
+                'album came from.')
+    }
+    # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
+    # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses
+    # with '_', which keeps a bad name from throwing three phases later -- but it also
+    # maps 'a/b' and 'a_b' onto ONE staging directory, re-merging the two releases the
+    # scoping exists to keep apart.
+    if ($Name -match '[\\/:*?"<>|]' -or $Name -ne $Name.Trim()) {
+        return ("the name '$Name' cannot be used as a directory name. It becomes the " +
+                "staging folder _src_$Name, so it must not contain \ / : * ? "" < > | " +
+                "or lead or trail with whitespace.")
+    }
+    if ($Seen.ContainsKey($Name.ToLowerInvariant())) {
+        return ("the name '$Name' is a duplicate. Two sources answering to one name " +
+                "make the manifest's Source field ambiguous, and they would share one " +
+                "staging directory.")
+    }
+    return ''
+}
+
 function Resolve-PnSourceTopology {
     <#
-        Normalises both config shapes to one: $Config.Sources (an array, each entry
+        Normalises the config shapes to one: $Config.Sources (an array, each entry
         named and carrying a CompletedPath) and $Config.Destination.
 
-        The OLD shape -- one host that is both source and destination -- is every
-        deployment that exists today, so it does not merely keep working, it maps onto
-        exactly the same structures: one source called 'default' sharing the host with
-        the destination. Nothing downstream then needs to know which form was written,
-        which is the point: a branch on "is this multi-source" in nine call sites is
-        how the two shapes drift apart.
+        THREE shapes now, and the third is the one this comment is here for.
+
+        1. SINGLE-HOST -- one host that is both source and destination. Every
+           deployment that existed before the fleet, mapped onto one source called
+           'default' sharing the host with the destination.
+        2. EXPLICIT MULTI-SOURCE -- a hand-written `Sources` inventory plus a
+           `Destination`. Unchanged, except that CompletedPath is now inheritable
+           from the top level instead of required on every entry.
+        3. REGISTRY-DRIVEN -- `SeekrUrl` is set, and the source list comes from
+           Seekr at runtime. `Sources` is then an OPTIONAL PER-STACK OVERRIDE LIST,
+           not an inventory, so it is moved to $Config.SourceOverrides and
+           $Config.Sources is left empty for Start-PnPipeline to fill from each
+           fleet read.
+
+        Two rules make shape 3 safe and both are load-bearing:
+
+        - The overrides are NOT inherited into. An inherited SshHostKeyFingerprint
+          would silently beat the row's own host_key for every stack named in the
+          file, which is the one value the registry exists to carry.
+        - They live under a DIFFERENT KEY from the live inventory. Sharing `Sources`
+          would make each tick's derived sources the next tick's overrides, pinning
+          a stack whose advertise_url moved to its old address for ever.
 
         Mutates $Config in place, and leaves the top-level CompletedPath /
         MusicDownloadPath keys alone -- callers still read them and are re-pointed
@@ -104,11 +167,56 @@ function Resolve-PnSourceTopology {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    if ($Config.ContainsKey('Sources')) {
+    $registryDriven = -not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])
+
+    if ($Config.ContainsKey('Sources') -and $null -eq $Config['Destination']) {
+        throw ('Config declares Sources but no Destination. With more than one ' +
+               'source, the destination is no longer implied by the connection.')
+    }
+
+    if ($registryDriven) {
         if ($null -eq $Config['Destination']) {
-            throw ('Config declares Sources but no Destination. With more than one ' +
-                   'source, the destination is no longer implied by the connection.')
+            throw ('Config sets SeekrUrl but declares no Destination. The fleet ' +
+                   'supplies the sources; it says nothing about where albums ship to, ' +
+                   'and nothing a stack asserts may decide that.')
         }
+        # Required at the TOP LEVEL, because every source the registry supplies
+        # inherits it and there is no per-source block left to carry it. A fleet with
+        # no CompletedPath would gather nothing, on every stack, for ever.
+        if ([string]::IsNullOrWhiteSpace([string]$Config['CompletedPath'])) {
+            throw ('Config is missing required key: CompletedPath. With SeekrUrl set ' +
+                   'the sources come from Seekr and inherit this one path, so it is ' +
+                   'written once at the top level.')
+        }
+
+        $overrides = @()
+        if ($Config.ContainsKey('Sources')) {
+            $overrides = @(@($Config['Sources']) | ForEach-Object { [hashtable]$_ })
+        }
+        $seenOver = @{}
+        foreach ($o in $overrides) {
+            $problem = Get-PnSourceNameProblem -Name ([string]$o['Name']) -Seen $seenOver
+            if (-not [string]::IsNullOrWhiteSpace($problem)) {
+                throw "Sources (per-stack overrides): $problem"
+            }
+            $seenOver[([string]$o['Name']).ToLowerInvariant()] = $true
+        }
+
+        $Config['SourceOverrides'] = @($overrides)
+        $Config['Sources']         = @()
+
+        $dest = [hashtable]$Config['Destination']
+        if ([string]::IsNullOrWhiteSpace([string]$dest['MusicDownloadPath'])) {
+            throw 'Destination is missing MusicDownloadPath.'
+        }
+        foreach ($k in $script:PnConnectionKeys) {
+            if (-not $dest.ContainsKey($k) -and $Config.ContainsKey($k)) { $dest[$k] = $Config[$k] }
+        }
+        $Config['Destination'] = $dest
+        return
+    }
+
+    if ($Config.ContainsKey('Sources')) {
         $sources = @(@($Config['Sources']) | ForEach-Object { [hashtable]$_ })
         if ($sources.Count -eq 0) { throw 'Config declares Sources but the list is empty.' }
         $dest = [hashtable]$Config['Destination']
@@ -128,32 +236,27 @@ function Resolve-PnSourceTopology {
     $seen = @{}
     foreach ($s in $sources) {
         $name = [string]$s['Name']
-        if ([string]::IsNullOrWhiteSpace($name)) {
-            throw ('Every entry in Sources needs a Name; it is the key that records ' +
-                   'which host an album came from.')
-        }
-        # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
-        # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses
-        # with '_', which keeps a bad name from throwing three phases later -- but it also
-        # maps 'a/b' and 'a_b' onto ONE staging directory, re-merging the two releases the
-        # scoping exists to keep apart. Refused here, where it is a config mistake with a
-        # name attached, rather than absorbed there into a silent collision.
-        if ($name -match '[\\/:*?"<>|]' -or $name -ne $name.Trim()) {
-            throw ("Source name '$name' cannot be used as a directory name. It becomes " +
-                   "the staging folder _src_$name, so it must not contain \ / : * ? "" < > | " +
-                   "or lead or trail with whitespace.")
-        }
-        if ($seen.ContainsKey($name.ToLowerInvariant())) {
-            throw ("Sources has a duplicate Name '$name'. Two sources answering to one " +
-                   "name make the manifest's Source field ambiguous, and they would share " +
-                   "one staging directory.")
-        }
+        # Refused here, where it is a config mistake with a name attached, rather than
+        # absorbed three phases later into a silent staging collision. The rule itself
+        # lives in Get-PnSourceNameProblem, shared with the registry path so the two
+        # cannot drift.
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if (-not [string]::IsNullOrWhiteSpace($problem)) { throw "Sources: $problem" }
         $seen[$name.ToLowerInvariant()] = $true
-        if ([string]::IsNullOrWhiteSpace([string]$s['CompletedPath'])) {
-            throw "Source '$name' is missing CompletedPath."
-        }
+
         foreach ($k in $script:PnConnectionKeys) {
             if (-not $s.ContainsKey($k) -and $Config.ContainsKey($k)) { $s[$k] = $Config[$k] }
+        }
+        # INHERITABLE, like every connection key beside it: a fleet whose stacks all
+        # use /completed writes it once. Still REQUIRED once inheritance has run,
+        # because without it there is no directory to enumerate and the source would
+        # silently read whatever the transfer happened to default to.
+        if (-not $s.ContainsKey('CompletedPath') -and $Config.ContainsKey('CompletedPath')) {
+            $s['CompletedPath'] = [string]$Config['CompletedPath']
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$s['CompletedPath'])) {
+            throw ("Source '$name' is missing CompletedPath, and there is no top-level " +
+                   "CompletedPath to inherit.")
         }
     }
 

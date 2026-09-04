@@ -46,6 +46,56 @@ Describe 'Progress file' {
         }
     }
 
+    It 'keeps StartedUtc in ISO-8601 UTC ON DISK across updates' {
+        # THE INVARIANT THE TEST ABOVE ONLY CATCHES BY LUCK. It compares two
+        # [datetime]s, so it would still pass if a change kept the instant but
+        # degraded the stored FORMAT -- and the format is the whole defect.
+        #
+        # ConvertFrom-Json parses an ISO-8601 value into a [datetime], so the
+        # old `[string]$prev.StartedUtc` re-rendered it in the current culture
+        # and dropped the 'Z'. The reader then parsed that as LOCAL and added
+        # the offset: measured at UTC+2, a 2s-old phase reported 7,203s
+        # elapsed, so the watch view's MB/s was out by ~3,600x and its ETA with
+        # it. Asserted against the raw file, because that is where the marker
+        # is lost.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 1 -Total 10 -BytesDone 1 -BytesTotal 100
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 2 -Total 10 -BytesDone 2 -BytesTotal 100
+            $raw = Get-Content -LiteralPath (Get-PnProgressPath -Config $c) -Raw
+            $onDisk = ([regex]'"StartedUtc":\s*"([^"]+)"').Match($raw).Groups[1].Value
+            $onDisk | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$'
+        }
+    }
+
+    It 'DISCARDS a legacy unmarked StartedUtc instead of propagating it' {
+        # A file left by the broken writer, still on disk at upgrade. Its zone
+        # is gone and its culture is unknown -- '09/04/2026' could be April or
+        # September -- so it cannot be recovered, only guessed at, and a guess
+        # here is a second bug on top of the first.
+        #
+        # The clock restarts instead: one phase reports a short elapsed, once,
+        # against keeping a wrong rate and ETA for the life of that phase.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $legacy = [PSCustomObject]@{
+                BatchId = 'B1'; Phase = 'pull'; Done = 1; Total = 10
+                BytesDone = 1; BytesTotal = 100
+                StartedUtc = '09/04/2026 08:00:45'
+                UpdatedUtc = (Get-Date).ToUniversalTime().ToString('o')
+            } | ConvertTo-Json -Depth 3
+            Set-Content -LiteralPath (Get-PnProgressPath -Config $c) -Value $legacy -Encoding UTF8
+
+            Write-PnProgress -Config $c -BatchId 'B1' -Phase 'pull' -Done 2 -Total 10 -BytesDone 2 -BytesTotal 100
+            $raw = Get-Content -LiteralPath (Get-PnProgressPath -Config $c) -Raw
+            $onDisk = ([regex]'"StartedUtc":\s*"([^"]+)"').Match($raw).Groups[1].Value
+            # Re-anchored to now, in the correct format -- not the 2026 value.
+            $onDisk | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$'
+            $age = ((Get-Date).ToUniversalTime() - ([datetime]$onDisk).ToUniversalTime()).TotalSeconds
+            [math]::Abs($age) | Should -BeLessThan 60
+        }
+    }
+
     It 'restarts StartedUtc when the phase changes' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)

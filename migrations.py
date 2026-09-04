@@ -1657,14 +1657,41 @@ def _m036_album_claims(conn: sqlite3.Connection) -> None:
 def _m037_download_workers(conn: sqlite3.Connection) -> None:
     """The fleet's download stacks. Phase 2.
 
-    `base_url`/`api_key` are OPERATOR-configured and default empty. Worker
-    identity is asserted rather than authenticated (design D6): every stack
-    presents the same SEEKR_API_KEY and simply states its name, so if a claim
-    could write `base_url`, any worker could point Seekr's control plane --
-    its run/pause/import commands and its log stream -- at a host of its
-    choosing. A row may be CREATED by a claim (so an operator can see a stack
-    that has started talking), but its base_url stays empty until a human sets
-    it.
+    SELF-REGISTERED SINCE m039 (design D7). `base_url`, `api_key` and
+    `host_key` are written by the STACK, via
+    POST /downloader/workers/{name}/checkin, not by an operator.
+
+    This deliberately lifts the prohibition this docstring used to state --
+    that a worker may never write its own base_url, because identity is
+    asserted rather than authenticated (D6). D6 ALREADY accepts that a worker
+    can assert its own name and steal another's claims, on the grounds that the
+    fleet sits on the tailnet behind the same boundary that protects the
+    collection agent. The base_url guard was a narrower belt added at
+    implementation time, beyond what D6 itself claimed, and the operator
+    accepted the residual explicitly (2026-09-02): a compromised download node
+    being able to drive Seekr's control functions is not the problem you have
+    once that node is compromised.
+
+    TWO CONTROLS REMAIN, and they are the ones that matter:
+      - D9: a check-in naming a row held by a DIFFERENT instance_id is refused,
+        so a stack cannot move another stack's base_url at all.
+        THIS HOLDS ONLY WHILE instance_id IS NOT READABLE BY A STACK. It is not
+        a secret and must not be treated as one, but it IS the discriminator,
+        and every stack presents the same SEEKR_API_KEY -- so an endpoint that
+        returns it hands the answer to exactly the party the rule exists to
+        stop. main._clean_worker withholds it from GET /downloader/workers for
+        that reason, and any new reader of this table has the same obligation.
+      - D10: a self-asserted base_url is bounded to the tailnet, because
+        downloader.py sends the ROW's api_key to the ROW's base_url on the
+        queue and command paths -- so an unbounded assertion is lateral
+        movement BETWEEN stacks, not merely "this node is compromised".
+    The operator PUT is NOT bounded: an operator may legitimately point Seekr
+    anywhere, and that path was always operator-only.
+
+    A row may still be CREATED by a claim (touch_worker), so an operator can
+    see a stack that has started talking; such a row has an empty base_url and
+    an empty instance_id, which makes it ADOPTABLE by the first check-in that
+    presents its name.
 
     `enabled` lets an operator take a stack out of the fan-out without deleting
     its row and losing first_seen. A disabled worker is not queried and not
@@ -1714,6 +1741,50 @@ def _m038_fleet_alerts(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m039_worker_identity_and_departure(conn: sqlite3.Connection) -> None:
+    """Who a registered stack IS, and whether it is still here. Design D7-D10, D16.
+
+    Self-registration means the stack writes its own row, so Seekr needs to
+    tell "the same stack coming back" (idempotent -- accept the new address)
+    from "a different stack taking the name" (refuse). `instance_id` is that
+    discriminator. It is NOT a secret and must never be documented as one: the
+    moment it is treated as a credential it becomes the enrolment story D7
+    rejected.
+
+    DEFAULT '' IS THE ADOPTION PATH. A row an operator registered by PUT before
+    this migration has an empty instance_id, and the first check-in presenting
+    that name claims it -- keeping first_seen and the alert history m038 exists
+    to preserve. Without the default this migration would strand the existing
+    production stack under a name it could never re-take.
+
+    `departed_at` is NULL = present, a timestamp = this stack announced it was
+    leaving (D13). A STATE, NEVER A DELETE: C3's rule is that absent means
+    disabled, not deleted, and PN specifically needs to know that this stack
+    DEPARTED rather than never existing.
+
+    `host_key` is the SSH host key of the machine this stack runs on, declared
+    in the stack's own config.ini and passed through so PN can pin the host
+    before gathering from it. Soularr never uses it.
+
+    `last_checkin` is liveness for the CHECK-IN, and it is deliberately not
+    last_seen. last_seen means LAST TOOK WORK and fleet.stale_workers reads it;
+    a periodic check-in stamping it would keep a daemon that had stopped
+    claiming looking alive and disable worker-down alerting fleet-wide. NULL
+    means never checked in, which is not evidence of silence -- the expiry
+    sweep (D16) skips a NULL rather than departing a row that predates this.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE download_workers
+            ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE download_workers ADD COLUMN departed_at TEXT;
+        ALTER TABLE download_workers
+            ADD COLUMN host_key TEXT NOT NULL DEFAULT '';
+        ALTER TABLE download_workers ADD COLUMN last_checkin TEXT;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1755,6 +1826,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("036_album_claims", _m036_album_claims, False),
     ("037_download_workers", _m037_download_workers, False),
     ("038_fleet_alerts", _m038_fleet_alerts, False),
+    ("039_worker_identity_and_departure",
+     _m039_worker_identity_and_departure, False),
 ]
 
 

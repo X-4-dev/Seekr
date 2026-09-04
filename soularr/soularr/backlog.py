@@ -20,7 +20,7 @@ import threading
 from collections import deque
 
 import soularr
-from soularr import claims
+from soularr import claims, registration
 
 logger = logging.getLogger("soularr")
 
@@ -342,6 +342,22 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     claim response cannot serve the eviction half either: it only ever contains
     this worker's NEW albums, so it can never say that something left the queue.
     """
+    # THE SECOND D8 GATE POINT, and the one that is easy to miss.
+    #
+    # cli._claim_limit() returning 0 stops every CLAIM, and that is enough for
+    # the discrete path. It is NOT enough here: the get_records call below runs
+    # AFTER the claim and UNCONDITIONALLY, because that read is for EVICTION --
+    # deciding what has left the wanted queue -- and is deliberately not
+    # governed by how much this stack may claim.
+    #
+    # So an unjoined stack would claim nothing, download nothing, and go on
+    # pulling the ENTIRE wanted list of a fleet it has not joined, every
+    # refresh interval, for ever. That is the half-fix in the direction that
+    # looks correct from outside, and returning early here is what closes it:
+    # this covers the function's claim and its read together.
+    if not registration.has_joined():
+        return 0, 0
+
     # Claim FIRST, and on this thread. The claim is what entitles this stack to
     # the albums it is about to merge.
     #

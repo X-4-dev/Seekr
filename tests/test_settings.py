@@ -51,6 +51,8 @@ class CatalogTest(unittest.TestCase):
                 "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
                 "SEEKR_COLLECTION_MODE", "SEEKR_COLLECTION_URL",
                 "SEEKR_NTFY_URL", "SEEKR_ALERT_ON_WORKER_DOWN",
+                "SEEKR_CHECKIN_HOST_ALLOWLIST",
+                "SEEKR_EXPIRE_STALE_CHECKINS",
             ]),
         )
 

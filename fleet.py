@@ -8,10 +8,13 @@ to talk to a stack, fleet.py knows how many there are.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple
+from urllib.parse import urlsplit
 
 import downloader
 import notify
@@ -48,12 +51,46 @@ def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     # status poll does not read the same handful of rows three times over.
     if rows is None:
         rows = db.list_workers(enabled_only=True)
+    # A DEPARTED worker is excluded (D13). It announced that it was going away,
+    # so polling it produces a permanently-unreachable row on the panel and
+    # control buttons that cannot work.
     workers = [
         Worker(r["name"], r["base_url"], r["api_key"])
-        for r in rows if r["enabled"] and (r["base_url"] or "").strip()
+        for r in rows
+        if r["enabled"] and (r["base_url"] or "").strip()
+        and not r["departed_at"]
     ]
     if workers:
         return workers
+
+    # THE FALLBACK MUST NOT FIRE FOR A FLEET THAT HAS DEPARTED. It exists so a
+    # deployment which never touched the registry behaves as it did before
+    # phase 2 -- that back-compat is a hard requirement, not a convenience. But
+    # an all-departed fleet is an EMPTY fleet, not an unconfigured one, and
+    # falling back here would silently re-point the whole fan-out at whatever
+    # SOULARR_URL holds at the moment the last stack is taken down.
+    #
+    # ASKED AGAINST AN UNFILTERED READ, never against `rows`. Every caller that
+    # supplies rows supplies ENABLED-ONLY ones, so a row that is both departed
+    # and disabled is missing from them -- and this test would answer "nothing
+    # departed" and fall through, producing exactly the silent re-point the
+    # paragraph above forbids. Reached by the ordinary operator gesture of
+    # disabling a departed stack to quiet its row on the panel.
+    #
+    # The extra read costs nothing on the hot path: the 5s status poll has
+    # workers and has already returned above. Only an empty fleet gets here.
+    try:
+        all_rows = db.list_workers()
+    except Exception:                                     # noqa: BLE001
+        # Fail towards the safe answer. An unreadable registry is not evidence
+        # that nothing was ever registered, and the fallback is the one branch
+        # here that can point the fan-out somewhere new.
+        log.exception("could not read the worker registry; not falling back "
+                      "to SOULARR_URL")
+        return []
+    if any(r["departed_at"] for r in all_rows):
+        return []
+
     base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
     if not base_url:
         return []
@@ -134,6 +171,44 @@ def _numbers(results: dict, names, key: str) -> list:
 # short of the point where an operator would rather have found out sooner.
 STALE_WORKER_SECONDS = 1800
 
+# How long a registered stack may go without checking in before Seekr treats
+# it as departed. Design D16.
+#
+# GENEROUSLY longer than Soularr's REASSERT_INTERVAL_SECONDS (300), because
+# the cost of being wrong is asymmetric: departing a healthy stack takes it out
+# of the fan-out and hands it to PN's drain path, while being slow to depart a
+# dead one costs nothing but a stale panel row. Six missed check-ins.
+WORKER_CHECKIN_EXPIRY_SECONDS = 1800
+
+
+def expire_stale_checkins(db, *, now=None,
+                          max_silence_seconds=None) -> list[str]:
+    """Depart rows that stopped checking in. Design D16. Returns the names.
+
+    NOTHING EXPIRED A REGISTRY ROW BEFORE THIS. departed_at was written only by
+    an explicit check-out, so a stack that died hard -- SIGKILL, power cut, host
+    crash -- stayed PRESENT for ever: never retired, never drained off the end
+    of the pipeline, and visible only as a stale_workers alert to a human.
+
+    AN EXPIRY IS A DEPARTURE, NOT A DELETION, and it reaches D14's drain-first
+    path exactly as a clean departure does. That is the outcome that matters:
+    the crashed stack's albums are drained off a host which is still perfectly
+    reachable (the containers died; sshd and /completed are the HOST's), with
+    no operator action, and the stack rejoins by registering.
+
+    Reads last_checkin and NEVER last_seen. They mean different things and the
+    distinction is load-bearing -- see db.checkin_worker's docstring.
+    """
+    if max_silence_seconds is None:
+        max_silence_seconds = WORKER_CHECKIN_EXPIRY_SECONDS
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=max_silence_seconds)).isoformat()
+    try:
+        return db.expire_stale_checkins(cutoff)
+    except Exception:                                     # noqa: BLE001
+        log.exception("check-in expiry sweep failed")
+        return []
+
 
 def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
                   now=None, rows=None) -> list[dict]:
@@ -154,6 +229,12 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
     out = []
     for row in rows:
         if not row["enabled"]:
+            continue
+        # Never report a DEPARTED worker, for exactly the reason a disabled one
+        # is never reported: an alert that fires for an intended state teaches
+        # people to ignore the alert. A stack that said it was leaving and then
+        # stopped taking work has done nothing wrong.
+        if row["departed_at"]:
             continue
         try:
             seen = datetime.fromisoformat(row["last_seen"])
@@ -176,6 +257,170 @@ def stale_workers(db, *, max_silence_seconds=STALE_WORKER_SECONDS,
 # other subjects later without a migration.
 def _worker_alert_key(name: str) -> str:
     return f"worker:{name}"
+
+
+# Tailscale's CGNAT range. D6's boundary -- "the fleet sits on the tailnet" --
+# expressed in code rather than only in prose.
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+# WinSCP's fingerprint rendering: "<keytype> <bits> SHA256:<base64>". This is a
+# SHAPE check and nothing more -- it cannot tell a right key from a wrong one.
+# It exists so a typo fails at REGISTRATION, in the stack's own startup log
+# naming the fix, instead of three hours later as a host-key mismatch on the
+# Windows box, where the operator is not looking and the message names neither
+# the stack nor the file to edit.
+#
+# NOTE THE BIT COUNT: ed25519 is 255 to WinSCP and 256 to `ssh-keygen -lf`.
+# That mismatch is why nothing in this system DERIVES the string -- the
+# operator pastes `pn-pipeline.ps1 scan-hostkey` output, which is already in
+# WinSCP's format, and it travels unchanged from config.ini to the gather.
+_HOST_KEY_RE = re.compile(
+    r"^[A-Za-z0-9@.\-]+ \d{2,5} SHA256:[A-Za-z0-9+/=]{20,}$")
+
+
+class BaseUrlRejected(ValueError):
+    """A self-asserted base_url is outside the permitted range. Design D10."""
+
+
+class HostKeyRejected(ValueError):
+    """A declared SSH host key is not a well-formed fingerprint."""
+
+
+def validate_checkin_base_url(url: str, *, allowlist=()) -> str:
+    """Bound a SELF-ASSERTED base_url to the tailnet. Design D10.
+
+    Returns the URL unchanged when it passes; raises BaseUrlRejected with a
+    message naming the fix when it does not.
+
+    THE OPERATOR PUT IS NOT BOUNDED and must never be routed through this: an
+    operator may legitimately point Seekr at anything, and that path was
+    always operator-only.
+
+    Why this is worth a validator when D9 already refuses a check-in that
+    names another stack's row: downloader.py sends the ROW's api_key to the
+    ROW's base_url on the queue and command paths (though not on status, which
+    sends nothing). So an unbounded assertion is lateral movement BETWEEN
+    stacks, which is a different class from the "this node is compromised" risk
+    D7 accepts. D9 is the effective control; this is the cheap second one.
+
+    Note what D9 rests on: instance_id being unreadable by a stack. It is not a
+    secret, but it is the discriminator, and it is withheld from
+    GET /downloader/workers (main._clean_worker) precisely so this sentence
+    stays true. If that ever changes, THIS validator becomes the only bound
+    left -- so keep it even though it reads as belt-and-braces today.
+
+    A BARE HOSTNAME IS REFUSED unless allowlisted. A name resolves to whatever
+    DNS says at USE time, which is not a bound at all -- it is a bound-shaped
+    thing that an attacker with any influence over resolution can step around.
+    """
+    parts = urlsplit((url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise BaseUrlRejected(
+            f"base_url must be an http(s) URL with a host, got {url!r}. "
+            f"Set [Seekr] advertise_url in the stack's config.ini to this "
+            f"stack's tailnet address, e.g. http://100.64.10.12:8265")
+
+    # urlsplit().hostname LOWER-CASES the host, so the allowlist has to be
+    # folded too or an entry with a capital in it silently never matches --
+    # and the rejection below then tells the operator to add a name they have
+    # already added, which is the worst kind of error message there is.
+    # Hostnames are case-insensitive by RFC 4343; only the CIDR arm below is
+    # unaffected, and lower-casing does nothing to a CIDR.
+    host = parts.hostname
+    allowed = [a.strip().lower() for a in allowlist if a and a.strip()]
+
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if host in allowed:
+            return url.strip()
+        raise BaseUrlRejected(
+            f"base_url host {host!r} is a name, not a tailnet address. A name "
+            f"resolves to whatever DNS says when Seekr calls it, so it is not "
+            f"a bound. Use the stack's 100.64.0.0/10 address, or add {host!r} "
+            f"to SEEKR_CHECKIN_HOST_ALLOWLIST.") from None
+
+    if addr in _TAILNET:
+        return url.strip()
+    for entry in allowed:
+        try:
+            if addr in ipaddress.ip_network(entry, strict=False):
+                return url.strip()
+        except ValueError:
+            continue
+
+    raise BaseUrlRejected(
+        f"base_url host {host} is outside the tailnet (100.64.0.0/10). Set "
+        f"[Seekr] advertise_url in the stack's config.ini to its tailnet "
+        f"address, or add its range to SEEKR_CHECKIN_HOST_ALLOWLIST.")
+
+
+def validate_host_key(value) -> str:
+    """Shape-check a declared SSH host key. Returns it trimmed.
+
+    NOT a trust decision -- it cannot tell a right key from a wrong one, and
+    must not be documented as though it could. It moves a typo's failure from
+    the PN box (a WinSCP host-key mismatch, hours later, on a machine nobody is
+    watching, in a message that names neither the stack nor the file to edit)
+    to the stack's own startup log, where the fix is one line away.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise HostKeyRejected(
+            "ssh_host_key_fingerprint is required in [Seekr]. Get it with "
+            "`pn-pipeline.ps1 scan-hostkey -SshHost <this stack's tailnet ip>` "
+            "and paste the line it prints, unchanged.")
+    if not _HOST_KEY_RE.match(text):
+        raise HostKeyRejected(
+            f"ssh_host_key_fingerprint {text!r} is not a WinSCP fingerprint. "
+            f"Expected '<keytype> <bits> SHA256:<base64>', e.g. "
+            f"'ssh-ed25519 255 SHA256:abc...'. Get it with "
+            f"`pn-pipeline.ps1 scan-hostkey -SshHost <this stack's tailnet ip>` "
+            f"and paste the line unchanged -- do NOT use `ssh-keygen -lf`, "
+            f"which renders ed25519 as 256 bits where WinSCP says 255.")
+    return text
+
+
+def _switch_on(db, settings_catalog, name: str) -> bool:
+    """Is this boolean setting switched ON?
+
+    ONE implementation, because the two call sites had drifted and one of them
+    was broken. `resolve_effective` returns a STRING, so `if resolve_effective(
+    db, name):` is `if "0":` -- true for every value a bool setting can hold,
+    including the "0" an operator sets to turn it off. That is how
+    SEEKR_EXPIRE_STALE_CHECKINS became impossible to disable, while its
+    neighbour six lines away tested the string correctly and worked.
+
+    Tested POSITIVELY, not by excluding falsy spellings: an unset or
+    unrecognised value has to mean off rather than on.
+    """
+    raw = (settings_catalog.resolve_effective(db, name) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _expire_checkins_step(db, settings_catalog, now) -> None:
+    """Depart anything that stopped checking in. Design D16. Never raises.
+
+    Runs under the alert sweep's lock rather than on its own timer, because
+    this is the one place in the codebase that periodically reconciles fleet
+    state under a cross-process lock; a second timer would need a second lock
+    and could interleave with this one. It is NOT part of alerting, though, and
+    is deliberately reached whether or not alerting is configured -- see
+    alert_sweep.
+    """
+    try:
+        if not _switch_on(db, settings_catalog, "SEEKR_EXPIRE_STALE_CHECKINS"):
+            return
+        for name in expire_stale_checkins(db, now=now):
+            log.warning(
+                "worker %s has not checked in for %ds; marked departed. "
+                "Its albums will be drained by the PN pipeline and it "
+                "will rejoin automatically when it next registers.",
+                name, WORKER_CHECKIN_EXPIRY_SECONDS)
+    except Exception:                                     # noqa: BLE001
+        # Never let the expiry take the alert sweep down with it: alerting on
+        # a stalled stack is the more important of the two jobs here.
+        log.exception("check-in expiry step of the alert sweep failed")
 
 
 def _deliver(send, db, settings_catalog, title, message, **kw) -> bool:
@@ -217,21 +462,26 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None,
     """
     send = notifier or notify.send
 
-    if not notify.configured(db, settings_catalog):
-        return []
-    # OFF UNLESS SWITCHED ON. Tested positively, not by excluding falsy
-    # spellings: an operator who sets SEEKR_NTFY_URL for some other purpose
-    # must not silently start being paged about download stacks, and an unset
-    # or unrecognised value has to mean off rather than on.
-    enabled = (settings_catalog.resolve_effective(
-        db, "SEEKR_ALERT_ON_WORKER_DOWN") or "").strip().lower()
-    if enabled not in ("1", "true", "yes", "on"):
-        return []
+    # WHETHER TO ALERT IS DECIDED HERE BUT ACTED ON LATER, because the check-in
+    # expiry below is NOT alerting and must not be gated on it.
+    #
+    # It used to be: the expiry lived inside _alert_sweep_locked, which these
+    # two gates return in front of. So on any deployment without ntfy
+    # configured AND worker-down alerting explicitly switched on -- the DEFAULT,
+    # since SEEKR_ALERT_ON_WORKER_DOWN ships "0" -- D16 never ran at all, and a
+    # stack that died hard stayed PRESENT for ever. An on-by-default setting
+    # was silently inert behind an off-by-default one.
+    alerting = (notify.configured(db, settings_catalog)
+                and _switch_on(db, settings_catalog,
+                               "SEEKR_ALERT_ON_WORKER_DOWN"))
 
     # ONE SWEEP AT A TIME. Two Seekr processes against one database would each
     # see the same transition and each send, paging the operator N times for
     # one event. `release_lock=False` lets a test hold it and watch the next
     # sweep decline.
+    #
+    # TAKEN EVEN WHEN ALERTING IS OFF, now that the expiry runs underneath it:
+    # it is the reconciliation that needs serialising, not the notification.
     moment = now or datetime.now(timezone.utc)
     try:
         if not db.try_take_alert_lock(
@@ -243,6 +493,12 @@ def alert_sweep(db, settings_catalog, *, notifier=None, now=None,
         return []
 
     try:
+        # BEFORE the alert pass reads its rows, so a stack expired on this
+        # sweep is not also reported as a stalled worker on the same sweep --
+        # two notifications for one event, one of which would be wrong.
+        _expire_checkins_step(db, settings_catalog, now)
+        if not alerting:
+            return []
         return _alert_sweep_locked(db, settings_catalog, send, now, [])
     finally:
         if release_lock:
@@ -274,7 +530,22 @@ def _alert_sweep_locked(db, settings_catalog, send, now, sent) -> list[dict]:
         # them, because a stack that is claiming but was never registered is
         # exactly what an operator needs to see. It is only worth WAKING
         # somebody for a stack they deployed.
+        #
+        # A DEPARTED WORKER IS SKIPPED ENTIRELY, and the reason is the RECOVERY
+        # branch rather than the down branch. list_workers(enabled_only=True)
+        # does not filter departed rows, and stale_workers now skips them -- so
+        # a stack that was alerted as down and then departed lands in
+        # `not in stale` with `was == "down"`, which is precisely the recovery
+        # condition. Without this the operator is told "X is claiming again"
+        # about a stack that has left the fleet and is claiming nothing.
+        #
+        # The alert state is deliberately LEFT as it is rather than cleared:
+        # if that stack comes back and starts claiming, it is no longer
+        # departed, this skip stops applying, and the recovery fires then --
+        # which is the moment it is actually true.
         if not (row.get("base_url") or "").strip():
+            continue
+        if row["departed_at"]:
             continue
         name = row["name"]
         key = _worker_alert_key(name)

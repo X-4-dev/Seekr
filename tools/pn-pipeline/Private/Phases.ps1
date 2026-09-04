@@ -1,4 +1,4 @@
-﻿function New-PnPhaseResult {
+function New-PnPhaseResult {
     param(
         [Parameter(Mandatory)][bool]$Success,
         [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
@@ -18,7 +18,12 @@ function Invoke-PnAssemblePhase {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
-        [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][datetime]$Now,
+        # The registry read this tick, or $null for a config that has no registry.
+        # $null means every single-host and hand-written-inventory deployment
+        # behaves exactly as it did before chunk 5: no drain bookkeeping, no
+        # retirement, no new log lines.
+        [object]$Fleet = $null
     )
 
     # A single transfer is a one-source fleet named 'default'.
@@ -65,8 +70,36 @@ function Invoke-PnAssemblePhase {
             $scanned, $units, $tracks, [math]::Round($bytes/1GB, 2), ((Get-Date) - $prog.Started).TotalSeconds)
     }
 
-    try { $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -OnProgress $onProgress }
+    # THE DRAIN LIST: present + (departed - retired).
+    #
+    # A DEPARTED STACK IS STILL GATHERED FROM. That is the whole reason departure is a
+    # state rather than a delete -- the container stopped, but /completed is a host
+    # directory and sshd is the host's, so the ordinary departure lists perfectly and
+    # drains cleanly. Only a source PN has FINISHED with is excluded.
+    $retiredNames = @()
+    if ($null -ne $Fleet) {
+        # Seekr reporting a name present un-retires it, before anything is excluded.
+        #
+        # ONLY ON A TICK THAT ACTUALLY READ THE REGISTRY. Un-retiring is a CONCLUSION,
+        # and Sync-PnRetired's own contract is that the way back in "carries an explicit
+        # statement from the fleet rather than a timer". On a cache-fallback tick
+        # $Fleet.Present comes off fleet-cache.json, so this put a host retired as
+        # 'unconfirmed' back on the drain list on the strength of a stale row nobody
+        # had confirmed -- the same "a tick that could not read the registry concludes
+        # nothing" rule Update-PnFleetDisposition already keeps.
+        if ($Fleet.Ok) { Sync-PnRetired -Present @($Fleet.Present) }
+        # Read regardless: a retired source stays excluded whether or not this tick
+        # learned anything new, and that exclusion is not a conclusion.
+        $retiredNames = @((Get-PnRetired).Keys)
+    }
+
+    try {
+        $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
+                                       -OnProgress $onProgress -RetiredSources $retiredNames
+    }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
+
+    Update-PnFleetDisposition -Config $Config -Fleet $Fleet -Picked $picked
 
     $selected = @($picked.Units)
 

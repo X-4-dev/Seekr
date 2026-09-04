@@ -254,6 +254,12 @@ def setup_file_paths(args):
     soularr.chat_captcha_path = os.path.join(args.var_dir, "chat_captcha.json")
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
+    # This installation's fleet identity (design D9). Lives beside grab_list.json
+    # so it shares the var_dir's lifetime -- which is also why COPYING a stack's
+    # /data wholesale to seed a new one is dangerous: the clone presents the same
+    # instance id, so Seekr reads two stacks as ONE that keeps moving and D9's
+    # collision rule never fires. check_fleet_config.py is the control for that.
+    soularr.instance_id_path = os.path.join(args.var_dir, "instance_id")
     soularr.stats_db_path = os.path.join(args.var_dir, "stats.db")
     # Phase 4.3: observable daemon status (written only in daemon mode; read by the
     # API server /api/status endpoint and an optional Docker HEALTHCHECK).
@@ -414,6 +420,42 @@ def load_settings(cfg):
     # Seekr enforces SEEKR_API_KEY, or every wanted-list call 403s.
     soularr.seekr_api_key = cfg.get("Seekr", "api_key", fallback="").strip() or None
     soularr.worker_name = _resolve_worker_name(cfg)
+    # SELF-REGISTRATION (design D7). Setting advertise_url turns it on; leaving
+    # it unset keeps this stack behaving exactly as it did before the feature,
+    # which is a hard back-compat requirement rather than a convenience.
+    #
+    # STATED, NEVER INFERRED: Docker rewrites every request's source IP to the
+    # bridge gateway, so a Seekr that derived this would register every stack
+    # at one unreachable address and collapse the whole fan-out onto a host
+    # that is none of them.
+    soularr.advertise_url = cfg.get(
+        "Seekr", "advertise_url", fallback="").strip()
+    # Declared for PN's benefit and NEVER used by Soularr: PN pins this host's
+    # identity before gathering from /completed, and the stacks must never be
+    # able to push anything at the PN box. Passed through verbatim -- nothing
+    # in this system reformats it, because ed25519 is 255 bits to WinSCP and
+    # 256 to ssh-keygen and a conversion is where that mismatch would enter.
+    soularr.ssh_host_key_fingerprint = cfg.get(
+        "Seekr", "ssh_host_key_fingerprint", fallback="").strip()
+    # THIS STACK'S OWN key, handed to Seekr at check-in so Seekr can call back
+    # on the fan-out's queue and command paths. NOT soularr.seekr_api_key,
+    # which is Seekr's and travels as a header -- swapping the two registers
+    # cleanly and then 403s every control command, which reads as a network
+    # fault. There is no existing global for this: api.resolve_control_config
+    # reads the file itself, and the FILE wins over the env var.
+    #
+    # THE SAME PRECEDENCE api.resolve_control_config USES, INCLUDING THE
+    # [WebUI] FALLBACK. That fallback exists there so a config predating the
+    # section rename "doesn't silently lose auth" -- and reading only [API]
+    # here reintroduced the loss by another route: the stack would register the
+    # env value or an empty string while the API server enforced the [WebUI]
+    # one, so every fan-out queue and command call 403s. That is the exact
+    # symptom the paragraph above warns about, arriving without anyone having
+    # swapped anything.
+    soularr.fanout_api_key = (
+        cfg.get("API", "api_key", fallback="").strip()
+        or cfg.get("WebUI", "api_key", fallback="").strip()
+        or os.environ.get("SOULARR_API_KEY", "").strip())
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.

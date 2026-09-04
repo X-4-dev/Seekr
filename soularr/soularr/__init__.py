@@ -117,6 +117,24 @@ seekr_api_key = None
 # stacks sharing a name renew and release each other's claims, which is worse
 # than either of them having the wrong name. Defaults to the hostname.
 worker_name = None
+# SELF-REGISTRATION (design D7). Where Seekr should reach this stack's API.
+# Setting it turns self-registration on; unset means this stack does not
+# register and is NOT gated on having registered -- back-compat for a
+# single-stack SOULARR_URL deployment is a hard requirement.
+#
+# Stated, never inferred: Docker rewrites every request's source IP to the
+# bridge gateway, so a derived value would register every stack at one
+# unreachable address.
+advertise_url = None
+# This HOST's SSH host key, in WinSCP's format. SOULARR NEVER USES IT -- it is
+# declared in config.ini and relayed to Seekr so the PN pipeline can pin this
+# machine before gathering from /completed. The stacks never talk to PN, so
+# the registry is the only route this fact can travel.
+ssh_host_key_fingerprint = None
+# THIS STACK'S OWN api key, sent in the check-in BODY so Seekr can call back on
+# the fan-out. NOT seekr_api_key, which is Seekr's and travels as a header;
+# swapping them registers cleanly and then 403s every control command.
+fanout_api_key = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
@@ -430,6 +448,11 @@ rejections_path = None
 chat_captcha_path = None
 folder_cache_path = None
 grab_list_file_path = None
+# <var_dir>/instance_id -- this installation's fleet identity (design D9).
+# Created on first start and stable thereafter. A CLONED var_dir clones it, and
+# Seekr then reads two stacks as ONE that keeps moving, so D9's collision rule
+# never fires; check_fleet_config.py is the control for that, not anything here.
+instance_id_path = None
 # Memoized result of the slskd version check. The slskd version cannot change
 # during a single run, so we only query it once instead of on every folder fetch.
 slskd_version_supported = None
