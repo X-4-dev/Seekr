@@ -1675,6 +1675,12 @@ def _m037_download_workers(conn: sqlite3.Connection) -> None:
     TWO CONTROLS REMAIN, and they are the ones that matter:
       - D9: a check-in naming a row held by a DIFFERENT instance_id is refused,
         so a stack cannot move another stack's base_url at all.
+        THIS HOLDS ONLY WHILE instance_id IS NOT READABLE BY A STACK. It is not
+        a secret and must not be treated as one, but it IS the discriminator,
+        and every stack presents the same SEEKR_API_KEY -- so an endpoint that
+        returns it hands the answer to exactly the party the rule exists to
+        stop. main._clean_worker withholds it from GET /downloader/workers for
+        that reason, and any new reader of this table has the same obligation.
       - D10: a self-asserted base_url is bounded to the tailnet, because
         downloader.py sends the ROW's api_key to the ROW's base_url on the
         queue and command paths -- so an unbounded assertion is lateral

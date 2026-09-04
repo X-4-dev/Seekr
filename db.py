@@ -3883,16 +3883,25 @@ class Database:
         cannot silently blank a base_url the operator configured earlier --
         which a naive INSERT OR REPLACE would do.
 
-        CLEARS departed_at UNCONDITIONALLY (design D18), which is the one thing
-        here that is not None-means-unchanged. A PUT is an operator stating
-        that this worker is configured and current, and there is no reading of
-        that which leaves it departed. It is also the only way back for a host
-        PN retired as 'unconfirmed': the documented recovery is to start the
-        stack, and the case that produced that retirement is a host which would
-        not answer.
+        CLEARS departed_at (design D18), which is the one thing here that is
+        not None-means-unchanged. A PUT is an operator stating that this worker
+        is configured and current, and there is no reading of that which leaves
+        it departed. It is also the only way back for a host PN retired as
+        'unconfirmed': the documented recovery is to start the stack, and the
+        case that produced that retirement is a host which would not answer.
+
+        EXCEPT WHEN THE PUT IS DISABLING THE WORKER. `enabled=False` is the
+        operator saying "take this stack OUT of the pool", and D18's reading --
+        "configured and current" -- is the opposite of what that gesture means.
+        Clearing departure there had a real effect on the far side: PN builds
+        its Present set from departed_at alone, with no `enabled` filter (that
+        is deliberate, D11), so disabling a departed row put the host back on
+        PN's drain list and resumed SSH to a machine PN had finished with --
+        possibly one already decommissioned, with its keys withdrawn.
         """
         now = _now()
         flag = None if enabled is None else (1 if enabled else 0)
+        clear_departed = 0 if enabled is False else 1
         with self._tx() as conn:
             conn.execute(
                 """
@@ -3906,10 +3915,11 @@ class Database:
                     api_key     = COALESCE(?, download_workers.api_key),
                     enabled     = COALESCE(?, download_workers.enabled),
                     instance_id = COALESCE(?, download_workers.instance_id),
-                    departed_at = NULL
+                    departed_at = CASE WHEN ? THEN NULL
+                                       ELSE download_workers.departed_at END
                 """,
                 (name, base_url, api_key, flag, now, now, instance_id,
-                 base_url, api_key, flag, instance_id),
+                 base_url, api_key, flag, instance_id, clear_departed),
             )
 
     def checkin_worker(self, name: str, *, instance_id: str, base_url: str,
@@ -4036,6 +4046,16 @@ class Database:
         by the comparison. It is kept as explicit intent. The regression it
         guards is rewriting that comparison as COALESCE(last_checkin, ...),
         which would depart every pre-m039 row on the first sweep after deploy.
+
+        A ROW THAT IS STILL TAKING WORK IS NEVER DEPARTED, whatever its
+        check-in says. last_seen and last_checkin answer different questions
+        (see checkin_worker), but they are two views of the same stack, and a
+        fresh last_seen is direct evidence it is alive and serving the fleet.
+        Departing it anyway drops it from the fan-out and hands a live host to
+        PN's drain path -- and because stale_workers skips departed rows, it
+        does so with worker-down alerting silenced. The `IS NULL` arm keeps a
+        stack that registered and then never claimed departable, which is the
+        case this sweep was built for.
         """
         with self._tx() as conn:
             rows = conn.execute(
@@ -4044,8 +4064,9 @@ class Database:
                  WHERE departed_at IS NULL
                    AND last_checkin IS NOT NULL
                    AND last_checkin < ?
+                   AND (last_seen IS NULL OR last_seen < ?)
                  ORDER BY name
-                """, (cutoff_iso,)).fetchall()
+                """, (cutoff_iso, cutoff_iso)).fetchall()
             for row in rows:
                 conn.execute(
                     "UPDATE download_workers SET departed_at = ?"
@@ -4082,6 +4103,20 @@ class Database:
         of its name (D6). So it may create a row -- an unexpected stack must be
         VISIBLE to an operator -- but it must never write base_url or api_key,
         or a worker could point Seekr's control plane at a host of its choosing.
+
+        CLEARS departed_at, because TAKING WORK IS THE STRONGEST EVIDENCE OF
+        PRESENCE THERE IS -- stronger than the check-in this row may have
+        stopped sending. Without this a departure was a ONE-WAY DOOR for a
+        stack that kept claiming: D16's sweep departs on a stale last_checkin,
+        and nothing on the claim path ever undid it. The row was then dropped
+        from the fan-out (resolve_workers), skipped by worker-down alerting
+        (stale_workers), and handed to PN's drain-and-retire path, while the
+        stack went on downloading normally and no alert ever fired. Reachable
+        by removing [Seekr] advertise_url from a stack that had registered, or
+        by rolling its image back to one without registration.
+
+        Not a hole in D13's clean departure: check_out is sent AFTER
+        claims.release_all(), so a departing stack makes no further claims.
         """
         now = _now()
         with self._tx() as conn:
@@ -4090,7 +4125,8 @@ class Database:
                 INSERT INTO download_workers
                     (name, base_url, api_key, enabled, first_seen, last_seen)
                 VALUES (?, '', '', 1, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen
+                ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen,
+                                                departed_at = NULL
                 """,
                 (name, now, now),
             )

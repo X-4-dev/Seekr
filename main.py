@@ -2579,14 +2579,30 @@ class WorkerCheckoutRequest(BaseModel):
 
 
 def _clean_worker(row: dict) -> dict:
-    """Registry row minus its secret.
+    """Registry row minus its secret and minus its discriminator.
 
     api_key is KIND_SECRET in the settings catalogue and does not become
     readable just because it now lives in a table. `has_api_key` gives the UI
     what it actually needs -- whether one is set.
+
+    instance_id IS WITHHELD FOR THE SAME REASON, though it is not a secret and
+    must never be documented as one (m039). It is D9's DISCRIMINATOR: a
+    check-in naming a row held by a different instance_id is refused, and that
+    refusal is the only thing stopping one stack moving another's base_url and
+    api_key. Every stack on the fleet holds the same SEEKR_API_KEY and can call
+    this endpoint, so returning the discriminator here handed the answer to
+    precisely the party the check exists to stop -- read the id, present it,
+    and the collision rule waves you through. D6 already accepts a great deal
+    about a compromised node; D9 was supposed to be the part that still held.
+
+    `has_instance_id` keeps what a caller can legitimately need: whether the
+    row is ADOPTABLE (a blank id, from an operator PUT or touch_worker) or
+    already claimed by a running stack.
     """
-    out = {k: v for k, v in row.items() if k != "api_key"}
+    out = {k: v for k, v in row.items()
+           if k not in ("api_key", "instance_id")}
     out["has_api_key"] = bool((row.get("api_key") or "").strip())
+    out["has_instance_id"] = bool((row.get("instance_id") or "").strip())
     return out
 
 

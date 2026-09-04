@@ -263,6 +263,36 @@ class TestBaseUrlBound(unittest.TestCase):
                 fleet.validate_checkin_base_url(url)
 
 
+class TestAllowlistIsCaseInsensitive(unittest.TestCase):
+    """RFC 4343: hostnames do not have a case.
+
+    urlsplit().hostname lower-cases the host it returns, so an allowlist entry
+    written with a capital never matched -- and the rejection then told the
+    operator to add a name they had just added. An error message that asks for
+    something already done sends people looking for a fault that is not there.
+    """
+
+    def test_an_allowlist_entry_with_capitals_matches(self):
+        self.assertEqual(
+            fleet.validate_checkin_base_url("http://PN-Box.local:8265",
+                                            allowlist=["PN-Box.local"]),
+            "http://PN-Box.local:8265")
+
+    def test_a_lower_case_entry_still_matches_a_mixed_case_url(self):
+        fleet.validate_checkin_base_url("http://PN-Box.local:8265",
+                                        allowlist=["pn-box.local"])
+
+    def test_a_name_that_is_genuinely_absent_is_still_refused(self):
+        # The fold must not turn the allowlist into a pass-through.
+        with self.assertRaises(fleet.BaseUrlRejected):
+            fleet.validate_checkin_base_url("http://other.local:8265",
+                                            allowlist=["PN-Box.local"])
+
+    def test_a_CIDR_entry_is_unaffected_by_the_fold(self):
+        fleet.validate_checkin_base_url("http://10.1.2.3:8265",
+                                        allowlist=["10.0.0.0/8"])
+
+
 class TestHostKeyShape(unittest.TestCase):
     def test_a_winscp_fingerprint_is_accepted(self):
         value = "ssh-ed25519 255 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI"
@@ -670,6 +700,202 @@ class TestCheckinExpiry(_DBFixture):
         # a healthy stack takes it out of the fan-out and hands it to PN's
         # drain path, while being slow to depart a dead one costs a stale row.
         self.assertGreaterEqual(fleet.WORKER_CHECKIN_EXPIRY_SECONDS, 1800)
+
+    def test_a_stack_that_is_STILL_CLAIMING_is_never_departed(self):
+        # A DEPARTURE USED TO BE A ONE-WAY DOOR for a stack that kept working.
+        # Reachable by removing [Seekr] advertise_url from a stack that had
+        # registered, or rolling its image back to one without registration:
+        # last_checkin goes stale while the stack claims and downloads exactly
+        # as before.
+        #
+        # Departing it drops it from the fan-out, and because stale_workers
+        # skips departed rows it does so with worker-down alerting SILENCED --
+        # so nothing anywhere says the fleet just lost a stack that is sitting
+        # there working.
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        # ...and it is still taking work an hour later.
+        self.db.touch_worker("stack1")
+        departed = fleet.expire_stale_checkins(
+            self.db, now=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))
+        self.assertEqual(departed, [])
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_touch_worker_brings_a_departed_row_BACK(self):
+        # The recovery half. Taking work is the strongest evidence of presence
+        # there is -- stronger than the check-in this row stopped sending --
+        # so a claim un-departs it with no operator step.
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+        self.db.checkout_worker("stack1", instance_id="uuid-a")
+        self.assertIsNotNone(self.row("stack1")["departed_at"])
+        self.db.touch_worker("stack1")
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+
+class TestExpirySwitchAndReachability(_DBFixture):
+    """The two ways D16 was inert. Neither was visible from the settings page.
+
+    Both are about WIRING rather than logic: the sweep itself was correct and
+    tested, and did nothing on a default deployment.
+    """
+
+    def _stale_stack(self):
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY,
+                               now="2026-01-01T00:00:00+00:00")
+
+    def _sweep(self, catalog):
+        fleet.alert_sweep(
+            self.db, catalog, notifier=lambda *a, **k: True,
+            now=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))
+
+    def test_the_expiry_runs_WITHOUT_worker_down_alerting_configured(self):
+        # THE DEFAULT DEPLOYMENT. SEEKR_ALERT_ON_WORKER_DOWN ships "0" and
+        # SEEKR_NTFY_URL is usually unset, and the expiry used to live behind
+        # BOTH -- inside _alert_sweep_locked, which those two gates return in
+        # front of. So an on-by-default setting did nothing at all, and a stack
+        # that died hard stayed PRESENT for ever: never departed, never drained
+        # off the end of the PN pipeline.
+        self._stale_stack()
+        self._sweep(_FakeSettings(SEEKR_EXPIRE_STALE_CHECKINS="1"))
+        self.assertIsNotNone(self.row("stack1")["departed_at"])
+
+    def _alerting_on(self, **extra):
+        """A deployment with alerting fully configured.
+
+        The off-switch tests MUST run with alerting on, or they pass for the
+        wrong reason: with alerting off the old code never reached the expiry
+        at all, so "nothing was departed" was true for both defects at once and
+        the test proved neither.
+        """
+        return _FakeSettings(SEEKR_NTFY_URL="https://ntfy.example/x",
+                             SEEKR_ALERT_ON_WORKER_DOWN="1", **extra)
+
+    def test_the_off_switch_actually_turns_it_OFF(self):
+        # settings.resolve_effective returns a STRING, so the original
+        # `if resolve_effective(db, KEY):` was `if "0":` -- true for every
+        # value a bool setting can hold, including the one an operator sets to
+        # turn it off. The documented gesture for a flapping network did
+        # nothing, and healthy stacks kept being departed.
+        self._stale_stack()
+        self._sweep(self._alerting_on(SEEKR_EXPIRE_STALE_CHECKINS="0"))
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_an_unrecognised_value_means_OFF(self):
+        # Tested positively, like its neighbour: an unset or junk value has to
+        # mean off rather than on.
+        self._stale_stack()
+        self._sweep(self._alerting_on(SEEKR_EXPIRE_STALE_CHECKINS="banana"))
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_it_still_expires_when_alerting_IS_configured(self):
+        # The other half of the pair above: with the switch on and alerting on,
+        # the sweep must still do its job. Pins that the off-switch tests are
+        # measuring the switch and not the sweep being unreachable.
+        self._stale_stack()
+        self._sweep(self._alerting_on(SEEKR_EXPIRE_STALE_CHECKINS="1"))
+        self.assertIsNotNone(self.row("stack1")["departed_at"])
+
+
+class TestDepartedFallbackHole(_DBFixture):
+    """resolve_workers must never fall back for a fleet that has DEPARTED."""
+
+    def test_a_departed_AND_disabled_fleet_does_not_fall_back(self):
+        # THE HOLE. The guard read the caller's rows, and every caller supplies
+        # ENABLED-ONLY ones -- so a row that is both departed and disabled was
+        # missing from them, the guard answered "nothing departed", and the
+        # whole fan-out was silently re-pointed at SOULARR_URL.
+        #
+        # Reached by the ordinary operator gesture of disabling a departed
+        # stack to quiet its row on the panel.
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+        self.db.checkout_worker("stack1", instance_id="uuid-a")
+        self.db.upsert_worker("stack1", enabled=False)
+        catalog = _FakeSettings(SOULARR_URL="http://somewhere-else:8265",
+                                SOULARR_API_KEY="k")
+        self.assertEqual(fleet.resolve_workers(self.db, catalog), [])
+
+    def test_an_UNCONFIGURED_deployment_still_falls_back(self):
+        # The back-compat this guard must not break: no registry rows at all
+        # means a pre-phase-2 deployment, which SOULARR_URL still serves.
+        catalog = _FakeSettings(SOULARR_URL="http://only-stack:8265",
+                                SOULARR_API_KEY="k")
+        workers = fleet.resolve_workers(self.db, catalog)
+        self.assertEqual([w.name for w in workers], ["default"])
+
+
+class TestDisablingDoesNotUndoADeparture(_DBFixture):
+    """upsert_worker clears departed_at -- except when it is DISABLING."""
+
+    def _departed(self):
+        self.db.checkin_worker("stack1", instance_id="uuid-a",
+                               base_url="http://100.64.10.12:8265",
+                               api_key="k", host_key=_GOOD_KEY)
+        self.db.checkout_worker("stack1", instance_id="uuid-a")
+
+    def test_disabling_a_departed_worker_leaves_it_departed(self):
+        # "Take this stack OUT of the pool" is the opposite of D18's reading of
+        # a PUT ("configured and current"), and the far side is what made it
+        # matter: PN builds its Present set from departed_at ALONE, with no
+        # enabled filter (deliberately, D11). So disabling a departed row put
+        # the host back on PN's drain list and resumed SSH to a machine PN had
+        # finished with -- possibly decommissioned, with its keys withdrawn.
+        self._departed()
+        self.db.upsert_worker("stack1", enabled=False)
+        self.assertIsNotNone(self.row("stack1")["departed_at"])
+
+    def test_an_ordinary_PUT_still_clears_it(self):
+        # D18 itself is unchanged, and it is the documented recovery for a host
+        # PN retired as 'unconfirmed'.
+        self._departed()
+        self.db.upsert_worker("stack1", base_url="http://100.64.10.12:8265")
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+    def test_re_ENABLING_clears_it(self):
+        self._departed()
+        self.db.upsert_worker("stack1", enabled=False)
+        self.db.upsert_worker("stack1", enabled=True)
+        self.assertIsNone(self.row("stack1")["departed_at"])
+
+
+class TestInstanceIdIsNotPublished(_APIFixture):
+    """D9's discriminator must not be readable by the stacks D9 guards against."""
+
+    def test_the_worker_list_withholds_instance_id(self):
+        # Every stack on the fleet holds the same SEEKR_API_KEY and can call
+        # this endpoint. Returning the discriminator handed the answer to
+        # exactly the party the collision rule exists to stop: read the id,
+        # present it, and you move that row's base_url and api_key wherever the
+        # tailnet bound allows.
+        self.checkin("stack1", "uuid-secret")
+        body = self.client.get("/downloader/workers", headers=_HEADERS).json()
+        row = [r for r in body["workers"] if r["name"] == "stack1"][0]
+        self.assertNotIn("instance_id", row)
+        self.assertNotIn("uuid-secret", str(body))
+
+    def test_it_still_says_WHETHER_the_row_is_claimed(self):
+        # What a caller can legitimately need: whether the row is ADOPTABLE.
+        self.db.upsert_worker("legacy", base_url="http://100.64.0.9:8265")
+        self.checkin("stack1", "uuid-a")
+        rows = {r["name"]: r for r in self.client.get(
+            "/downloader/workers", headers=_HEADERS).json()["workers"]}
+        self.assertTrue(rows["stack1"]["has_instance_id"])
+        self.assertFalse(rows["legacy"]["has_instance_id"])
+
+    def test_the_api_key_is_still_withheld(self):
+        self.checkin("stack1", "uuid-a", api_key="soularr-secret")
+        body = self.client.get("/downloader/workers", headers=_HEADERS).json()
+        row = [r for r in body["workers"] if r["name"] == "stack1"][0]
+        self.assertNotIn("api_key", row)
+        self.assertTrue(row["has_api_key"])
 
 
 if __name__ == "__main__":
