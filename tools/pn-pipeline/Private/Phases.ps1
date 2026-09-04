@@ -79,7 +79,17 @@ function Invoke-PnAssemblePhase {
     $retiredNames = @()
     if ($null -ne $Fleet) {
         # Seekr reporting a name present un-retires it, before anything is excluded.
-        Sync-PnRetired -Present @($Fleet.Present)
+        #
+        # ONLY ON A TICK THAT ACTUALLY READ THE REGISTRY. Un-retiring is a CONCLUSION,
+        # and Sync-PnRetired's own contract is that the way back in "carries an explicit
+        # statement from the fleet rather than a timer". On a cache-fallback tick
+        # $Fleet.Present comes off fleet-cache.json, so this put a host retired as
+        # 'unconfirmed' back on the drain list on the strength of a stale row nobody
+        # had confirmed -- the same "a tick that could not read the registry concludes
+        # nothing" rule Update-PnFleetDisposition already keeps.
+        if ($Fleet.Ok) { Sync-PnRetired -Present @($Fleet.Present) }
+        # Read regardless: a retired source stays excluded whether or not this tick
+        # learned anything new, and that exclusion is not a conclusion.
         $retiredNames = @((Get-PnRetired).Keys)
     }
 

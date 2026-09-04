@@ -29,6 +29,9 @@ $script:PnLastFaulted = ''
 
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
+# How many albums that walk SAW, before the unstageable and attempt filters. It is the
+# walk's answer to "was this directory empty", which the unit count cannot give.
+$script:PnWalkListed = 0
 
 # D14's retired set (name -> 'drained' | 'unconfirmed') and its per-name counter of
 # CONSECUTIVE failed listings. Both are DECISIONS, so both live here in memory and

@@ -76,12 +76,14 @@ Describe 'Get-PnFleet' {
         # this runs at the top of every Assemble.
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
-            $script:sawTimeout = $null
-            Mock Invoke-RestMethod {
-                $script:sawTimeout = $TimeoutSec
-                @{ workers = @() } }
+            # ASSERTED THROUGH Should -Invoke, not by writing a captured value out of
+            # the mock body. `$script:` inside a mock resolves to the mock's own scope,
+            # not to the InModuleScope block's, so the captured variable read back as
+            # $null here and the test failed against perfectly correct code.
+            Mock Invoke-RestMethod { @{ workers = @() } }
             Get-PnFleet -Config $c | Out-Null
-            $script:sawTimeout | Should -Be 10
+            Should -Invoke Invoke-RestMethod -Times 1 -ParameterFilter {
+                $TimeoutSec -eq 10 }
         }
     }
 
@@ -803,6 +805,107 @@ Describe 'Get-PnBatchSelection keeps the three states apart' {
         # ...while the source that genuinely answered with nothing IS empty.
         @($r.EmptySources)   | Should -Contain 'quiet'
         @($r.AnsweredSources) | Should -Be @('quiet')
+    }
+
+    It 'does NOT call a source empty when its albums were all UNSTAGEABLE' {
+        # THE REGRESSION THIS EXISTS FOR. The host has an album; its name contains a
+        # ':', which is legal on the Linux stack and unrepresentable on Windows, so
+        # selection drops it and the source contributes no units. Reading that as
+        # "empty" retired the stack as DRAINED and told the operator its Seekr row
+        # could be deleted -- with the album still on its disk.
+        #
+        # Unstageable names are PERMANENT until somebody renames them at the source,
+        # so this fires hardest on exactly the hosts that can never drain.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; mk = $script:mkSet } {
+            param($c, $mk)
+            $set = & $mk @{ stuck = @([PSCustomObject]@{
+                RelPath = 'Godspeed You! Black Emperor\F#A#: Infinity'
+                TrackCount = 8; Bytes = 90000000 }) } $null
+            Get-PnBatchSelection -Config $c -TransferSet $set
+        }
+        @($r.Units).Count       | Should -Be 0            # it contributed nothing...
+        @($r.Unstageable).Count | Should -BeGreaterThan 0 # ...because of THIS
+        @($r.AnsweredSources)   | Should -Contain 'stuck' # it did answer
+        @($r.EmptySources)      | Should -Not -Contain 'stuck'
+    }
+
+    It 'does not retire a departed stack whose albums were all unstageable' {
+        # The same case carried through to the decision it used to corrupt.
+        $retired = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; mk = $script:mkSet } {
+            param($c, $mk)
+            Clear-PnRetired
+            Mock Write-PnLog { }
+            $set = & $mk @{ stack2 = @([PSCustomObject]@{
+                RelPath = 'Artist\Album: Deluxe'; TrackCount = 8; Bytes = 90000000 }) } $null
+            $picked = Get-PnBatchSelection -Config $c -TransferSet $set
+            $fleet = [PSCustomObject]@{ Ok = $true; Present = @(); Departed = @('stack2')
+                                        Disabled = @(); Sources = @(); FromCache = $false
+                                        Error = '' }
+            Update-PnFleetDisposition -Config $c -Fleet $fleet -Picked $picked
+            (Get-PnRetired)['stack2']
+        }
+        $retired | Should -BeNullOrEmpty
+    }
+
+    It 'reports Listed on BOTH selection routes' {
+        # THE CONTRACT GUARD, and it exists because the safe reading of a
+        # missing Listed is a SILENT one. Get-PnBatchSelection treats an absent
+        # field as "not known to be empty", which is the right direction -- the
+        # other one retires hosts that still hold albums -- but it means that
+        # if a refactor ever drops Listed, retirement quietly stops happening
+        # instead of breaking. Nothing in production would say so.
+        #
+        # So the field is pinned HERE, on both routes, where dropping it fails
+        # loudly in CI. The walk route is the easy one to forget: it carries
+        # the count in module state ($script:PnWalkListed) rather than in a
+        # return value, exactly like PnWalkUnstageable beside it.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $album = [PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 3; Bytes = 3000 }
+
+            # INVENTORY route: the transfer offers TryGetSourceInventory.
+            $inv = [PSCustomObject]@{}
+            $inv | Add-Member ScriptMethod TryGetSourceInventory {
+                [PSCustomObject]@{ Albums = @($this.A) } } -PassThru |
+                Add-Member NoteProperty A $album -PassThru | Out-Null
+
+            # WALK route: no TryGetSourceInventory, so it descends instead.
+            $walk = [PSCustomObject]@{ A = $album }
+            $walk | Add-Member ScriptMethod BeginSourceScan { }
+            $walk | Add-Member ScriptMethod EndSourceScan { }
+            $walk | Add-Member ScriptMethod ListUnitNames { @('Artist') }
+            $walk | Add-Member ScriptMethod ListUnitAlbums { param($n) @($this.A) }
+
+            [PSCustomObject]@{
+                Inventory = Get-PnSourceSelection -Config $c -Transfer $inv -Source 's1'
+                Walk      = Get-PnSourceSelection -Config $c -Transfer $walk -Source 's2'
+            }
+        }
+        $r.Inventory.Source | Should -Be 'inventory'
+        $r.Walk.Source      | Should -Be 'walk'
+        $r.Inventory.PSObject.Properties['Listed'] | Should -Not -BeNullOrEmpty
+        $r.Walk.PSObject.Properties['Listed']      | Should -Not -BeNullOrEmpty
+        # And it counts what the HOST had, not what survived selection.
+        [int]$r.Inventory.Listed | Should -Be 1
+        [int]$r.Walk.Listed      | Should -Be 1
+    }
+
+    It 'treats a $Picked with NO Listed field as not-known-to-be-empty' {
+        # The conservative default. An older fake or an out-of-module caller produces
+        # no Listed, and the safe reading is "keep listing it" -- one extra round trip,
+        # against a stack retired with albums on it.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Get-PnSourceSelection {
+                [PSCustomObject]@{ Source = 'inventory'; Unstageable = @(); Units = @() } }
+            $set = [PSCustomObject]@{}
+            $set | Add-Member ScriptMethod SourceNames { @('legacy') }
+            $set | Add-Member ScriptMethod Source { param($n) [PSCustomObject]@{} }
+            $set | Add-Member ScriptMethod Dispose { }
+            Get-PnBatchSelection -Config $c -TransferSet $set
+        }
+        @($r.AnsweredSources) | Should -Contain 'legacy'
+        @($r.EmptySources)    | Should -Not -Contain 'legacy'
     }
 
     It 'puts a source that answered with albums in NEITHER list' {

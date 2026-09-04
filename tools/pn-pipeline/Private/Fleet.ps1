@@ -60,7 +60,6 @@ function Get-PnFleet {
                                       -Method Get -TimeoutSec $timeout `
                                       -Headers @{ 'X-API-Key' = [string]$Config['SeekrApiKey'] }
         $workers = @($response.workers)
-        Save-PnFleetCache -Config $Config -Workers $workers
     }
     catch {
         $err = [string]$_.Exception.Message
@@ -103,6 +102,29 @@ function Get-PnFleet {
         }
         return (New-PnFleetResult -Config $Config -Workers $workers `
                                   -Ok $false -FromCache $true -FailureReason $err)
+    }
+
+    # SAVED OUTSIDE THE READ'S try, and this is not tidying. Inside it, a failure
+    # WRITING the cache -- unwritable StateDir, a full disk -- was caught by the
+    # handler for a failure READING Seekr. A successful registry read then landed in
+    # the catch: the live worker list was thrown away, the stale cache substituted,
+    # the log said "could not read the fleet from Seekr (<file write error>)", and the
+    # result carried Ok = $false.
+    #
+    # That last part is what made it more than a bad message. Update-PnFleetDisposition
+    # returns early on -not Ok, so for as long as the disk problem lasted NO departed
+    # host was ever drained, retired or counted -- silently, with the operator pointed
+    # at a Seekr that was answering perfectly.
+    #
+    # A cache we could not write is a cache that is merely older. It costs the next
+    # outage its fallback and nothing else, so it must not disturb THIS tick's facts.
+    try { Save-PnFleetCache -Config $Config -Workers $workers }
+    catch {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+            -Message ("read the fleet from Seekr but could not write the cache at " +
+                      "$(Get-PnFleetCachePath -Config $Config): " +
+                      "$($_.Exception.Message). This tick is unaffected; a later " +
+                      "Seekr outage will have no cache to fall back on.")
     }
 
     return (New-PnFleetResult -Config $Config -Workers $workers `
