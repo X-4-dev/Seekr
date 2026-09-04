@@ -60,6 +60,29 @@ def handle_search_failure(album):
 
 
 def account_failed_album(album):
+    """Wrapper that guarantees the lease goes back, whichever way _account ends.
+
+    Reaching here means this stack could not obtain the album this run, and by
+    then it is out of the backlog and out of grab_list on every path -- so
+    nothing will work it again, whether or not the album stays wanted. Three of
+    the four exits below deliberately LEAVE it wanted (an slskd outage, a
+    disrupted search, and a failure count under the retry budget), and each of
+    those was keeping the lease: wanted, leased, and unclaimable by any stack
+    including this one, for the life of the daemon.
+
+    A try/finally rather than a release before each return, because the thing
+    that made this a bug is that the exits are easy to add and easy to miss --
+    the budget branch alone is unreachable on the production config
+    (max_search_failures = 1) and so was invisible on the live fleet while
+    being the whole failure for anyone who raised it.
+    """
+    try:
+        _account_failed_album(album)
+    finally:
+        claims.release_if_held([album["id"]])
+
+
+def _account_failed_album(album):
     """
     Search-side failure accounting for an album that could not be obtained from
     this run's search results. Covers two cases that are equivalent for the

@@ -299,6 +299,9 @@ cache_flush_interval = None
 # cycles. 0 disables the refresher (daemon keeps Phase 3 discrete cycles). Only
 # active in daemon mode with windowing on; inert otherwise.
 wanted_refresh_interval = None
+# Floor for the demand-driven claim loop's own retry; it normally wakes on
+# claim_wake_event the instant the driver reports a window it cannot fill.
+claim_poll_interval = 30
 # Max seconds to wait for in-flight imports to finish on graceful shutdown before
 # leaving them to complete in the background.
 shutdown_drain_seconds = None
@@ -327,6 +330,14 @@ wake_event = threading.Event()
 # tasks.py's force-import _pause_was_set bookkeeping restoring exactly the pause it
 # found. Set/cleared only by diskguard.check_disk_gate. See soularr/diskguard.py.
 disk_pause_event = threading.Event()
+# The driver telling the claim loop its window has room the backlog cannot fill.
+#
+# Deliberately NOT wake_event: that one means "start a cycle now" and is consumed
+# by the daemon loop and the refresher, so reusing it would drag the whole
+# wanted-list fetch and the folder-cache flush along with every 5s starvation
+# signal. This one carries exactly one meaning, and the claim loop is its only
+# consumer.
+claim_wake_event = threading.Event()
 # Path of the control command file (set in setup_file_paths as <var_dir>/control.json).
 control_file_path = None
 # Nonce of the most recently applied control command. Commands are edge-triggered
@@ -498,6 +509,8 @@ from soularr.slskd_client import _probe_slskd  # noqa: E402,F401
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401
+from soularr.backlog import _claim_loop, _claim_tracked, _merge_claimed  # noqa: E402,F401
+from soularr.backlog import _release_orphaned_claims  # noqa: E402,F401
 from soularr.cli import _claim_limit  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401

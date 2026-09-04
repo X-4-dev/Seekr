@@ -319,6 +319,12 @@ almost no *transfer* load. `mark-wanted.sh` instead flags studio albums by house
 artists that reliably download, which is what you want for transfer-path profiling. See
 [§6](#6-controlling-the-load).
 
+`mark-wanted.sh` can still only pick from what the library already has as unowned, and a
+lot of that is bootlegs and interview discs. If you are testing Soularr itself — downloads,
+claim release, the beets import tail — use `unown-popular.py` instead: it unowns famous
+studio albums so they can be downloaded again, which is the only reliable way to get
+transfers in this environment. See [§6](#unown-popularpy--transfer-load-on-demand-for-testing-soularr).
+
 ### What `prepare-env.sh` fixes
 
 Both are setup faults with no error message — the stack comes up healthy and
@@ -399,7 +405,13 @@ To wipe the DB and start over, re-run `./seed-db.sh`.
 
 ## 6. Controlling the load
 
-The wanted set = the workload. Two tools set it:
+The wanted set = the workload. Three tools set it:
+
+| Tool | Marks wanted | Gives you |
+|---|---|---|
+| `mark-wanted.sh` | albums already `owned=0` | search load, some transfers |
+| `unown-popular.py` | famous albums it **unowns first** | reliable transfer + import load |
+| `seed-db.sh` | first N `owned=0` rows, at seed time | search load only |
 
 ### `mark-wanted.sh` — curated, repeatable, no downtime
 
@@ -422,6 +434,77 @@ household names that reliably return real Soulseek results.
 "studio album" can't be told apart from bootleg/live variants by metadata. Prolific artists
 (Dylan, Miles Davis) will pull in some bootlegs. Trim `wanted-artists.txt`, lower
 `PER_ARTIST`, or prune afterward for a cleaner set.
+
+### `unown-popular.py` — transfer load on demand, for testing Soularr
+
+The other two tools can only flag albums the library **already** says are unowned, and in
+this Discogs-seeded database that residue is bootlegs, live sets and interview discs that
+never match on Soulseek. You get a wanted list that generates searches and almost no
+transfers — which is fine for profiling the search path and useless for testing anything
+downstream of it. The download-failure, claim-release and beets-import paths are only
+reachable by albums that actually *arrive*.
+
+This script manufactures that load the other way round: it takes studio albums by
+household-name artists — the ones that reliably download — and **unowns** them, so the
+same albums can be fetched again.
+
+```bash
+# Runs INSIDE the seekr container; it writes the live DB the server is reading.
+docker compose exec -T seekr python < unown-popular.py
+```
+
+It picks up to `PER_ARTIST` (4) distinct-title `release_type='Album'` rows for each of 18
+artists — up to 72 albums — sets `owned=0, wanted=1, monitored=1` on them, and **clears the
+existing wanted set first**, so the queue afterwards is exactly what the script chose.
+Edit `ARTISTS` / `PER_ARTIST` at the top to resize the run.
+
+**It writes `/db/seekr.db`, not `/data/seekr.db`.** `/data` holds a stale copy and the seed
+backup; writing there changes nothing the running Seekr reads, and the script looks like it
+worked. This is the same path `$SEEKR_DB_PATH` resolves to (see [§8](#8-verifying-end-to-end)).
+
+**It deletes `album_claims` rows for the albums it picks, and that line is load-bearing.** A
+lease left over from an earlier run hides its album from *every* stack, including the one
+holding it — Seekr's claim `SELECT` excludes all live claims, the caller's own included. So
+without the delete, a re-run marks albums wanted that no downloader can ever be handed, and
+the fleet sits idle in front of a full queue for no visible reason.
+
+**Unowning is safe here and only here.** It flips a DB flag; no files are touched, and the
+albums are re-imported by beets when they land. It is still a destructive edit to the
+wanted/owned state, so keep it to this environment — `./seed-db.sh` recreates the volume
+from scratch if you want the seeded ownership back.
+
+#### Why this is the efficient way to test Soularr
+
+A run that downloads real albums exercises the parts that only break under real conditions:
+the window and its admit pool, the per-peer download blocklist, claim release on failure,
+the beets import tail, and the wanted-list removal that follows a successful import. The
+claim-lifecycle work of 2026-09-04 was verified this way, and two of its defects were found
+by *running* it rather than by reading the diff.
+
+Watch the two numbers that have to track each other:
+
+```bash
+# Leases Seekr thinks each stack holds:
+curl -s -H "X-API-Key: example-seekr-api-key" http://127.0.0.1:8000/downloader/workers
+
+# What each stack is actually working. /api/status is keyless; 8265 is stack 1,
+# 8266 is stack 2 (see "Access points").
+for p in 8265 8266; do curl -s "http://127.0.0.1:$p/api/status"; echo; done
+```
+
+A stack's leases should equal `admitted + pending + checked_out + importing`. If leases sit
+near the ceiling while those are near zero, claims are stranded. `checked_out` is the one
+that is easy to miss — albums claimed and being searched are in neither `pending` nor
+`admitted`, so without it a busy stack reads exactly like a stranded one.
+
+`python e2e-harness/probe_fleet.py disjoint` asks a stricter version of the same question
+(no album claimed twice, every stack holding work) and is the faster check when you just
+want a pass/fail; the two commands above are what you watch while a run is in flight.
+
+New wanted albums no longer need `docker compose restart soularr`. Claiming is
+demand-driven, so a stack with a free window picks them up within about a minute (the
+empty-claim backoff); it is the whole-wanted-list *eviction* read that still waits for
+`wanted_refresh_interval`.
 
 ### `seed-db.sh` — baseline, run at seed time
 

@@ -363,12 +363,22 @@ class TestWindowedDriver:
         backlog = s.Backlog([{"id": 0, "title": "T", "artistName": "A"}])
         refilled = []
 
+        # Record admission from BOTH paths. A continuous stream admits through
+        # the pool (_admit_one per album); only a run-once cycle at
+        # enqueue_workers == 1 reaches _refill. This test is about the disk
+        # gate, not about which path admits, so it accepts either.
         def fake_refill(batch, *a, **k):
             refilled.append(len(batch))
-            s.shutdown_event.set()
             return 0
 
+        def fake_admit_one(album, grab_list, failed_grab, retries):
+            refilled.append(1)
+            with s.grab_list_lock:
+                grab_list[album["id"]] = {"files": []}
+            return ("queued", album)
+
         monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_admit_one", fake_admit_one)
 
         polls = []
 
@@ -381,6 +391,17 @@ class TestWindowedDriver:
                 # refresher re-claiming. Merging while still paused would simply
                 # be given back again on the same poll.
                 backlog.merge([{"id": 1, "title": "U", "artistName": "B"}])
+            # STOP THE DRIVER FROM HERE, not from the admit hook. _poll_cycle
+            # runs on every iteration whatever the admit path, so the loop
+            # always terminates. Hanging the exit off _refill is what made this
+            # test spin for ever once continuous streams were forced to pool:
+            # _refill was never called, and conftest stubs time.sleep, so the
+            # driver busy-looped until the box ran out of memory.
+            #
+            # The poll bound is a backstop, not the assertion -- the test still
+            # fails (on the assert below) if admission never resumes.
+            if refilled or len(polls) > 6:
+                s.shutdown_event.set()
             return (False, set(), {})
 
         monkeypatch.setattr(s, "_poll_cycle", fake_poll)
@@ -521,7 +542,11 @@ class TestRefresherClaims:
         claim_calls = []
         self._stub_seekr(s, monkeypatch, claim_calls)
         s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
-        assert claim_calls == [0]
+        # Nothing claimed, and no pointless round trip to ask for nothing: the
+        # limit is resolved before the call. (This used to assert `== [0]`, i.e.
+        # that Seekr WAS asked for zero albums -- the shape of the old code
+        # rather than what the test is named for.)
+        assert claim_calls == []
 
     def test_it_still_evicts_albums_that_left_the_wanted_list(
             self, s, monkeypatch, free_space):

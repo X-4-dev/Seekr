@@ -40,9 +40,22 @@ MAX_RENEW_FAILURES = 3
 # immediately.
 RESUME_BREAKER_SECONDS = 60
 
+# How long after a claim an album is exempt from the activity check below.
+#
+# There is a real gap between claim_records returning and the album reaching the
+# backlog: the refresher tracks the whole claim, then runs it through
+# filter_list, then merges. An id in that gap is genuinely held and genuinely
+# not yet "active", so without a grace the heartbeat could hand back an album
+# the refresher is halfway through queueing -- inventing, in reverse, exactly
+# the strand the check exists to prevent. Two heartbeats is far longer than the
+# gap and far shorter than the lease.
+TRACK_GRACE_SECONDS = 120
+
 _lock = threading.Lock()
 _held: set = set()
 _abandoned: set = set()
+_tracked_at: dict = {}
+_activity_source = None
 _consecutive_failures = 0
 _resume_blocked_until = 0.0
 _stop = threading.Event()
@@ -68,13 +81,74 @@ class ClaimUnavailable(Exception):
 def reset():
     """Drop all state. For tests, and for a daemon restarting cleanly."""
     global _consecutive_failures, _thread, _resume_blocked_until
+    global _activity_source
     with _lock:
         _held.clear()
         _abandoned.clear()
+        _tracked_at.clear()
         _consecutive_failures = 0
         _resume_blocked_until = 0.0
+    _activity_source = None
     _stop.clear()
     _thread = None
+
+
+def set_activity_source(source):
+    """Register what this stack is ACTUALLY working, or None to unregister.
+
+    `source` is called with no arguments and returns the set of album ids the
+    stack currently has in hand: pending in the backlog, checked out
+    mid-admission, downloading, or importing. The continuous driver owns those
+    structures and registers this at stream start; the discrete path registers
+    nothing and keeps the original renew-everything behaviour.
+
+    This exists because the heartbeat is what makes a leaked lease PERMANENT.
+    Seekr reaps a lease after its TTL of silence, so every strand in this
+    codebase's history needed the heartbeat's help to survive -- renewing an
+    album no part of the stack was working. Scoping renewal to live work turns
+    that whole class of bug from permanent into self-healing within one TTL,
+    which no amount of care at the individual release sites can do.
+    """
+    global _activity_source
+    _activity_source = source
+
+
+def snapshot_activity():
+    """What the registered source currently reports, or None if none is set.
+
+    For tests and diagnostics: "is the driver publishing, and what does it
+    say" is the question that separates an inert activity check from a working
+    one, and nothing else exposes it.
+    """
+    if _activity_source is None:
+        return None
+    return set(_activity_source())
+
+
+def _stale_claims():
+    """Held ids that nothing is working and whose track grace has elapsed.
+
+    Empty when no activity source is registered, and empty when the source
+    raises: this decides what to GIVE AWAY, so an unanswered question must mean
+    "keep", never "release". A source that failed would otherwise hand back
+    every album the stack is actively downloading.
+    """
+    if _activity_source is None:
+        return set()
+    try:
+        active = set(_activity_source())
+    except Exception:                                # noqa: BLE001
+        logger.exception(
+            "Could not read what this stack is working; renewing every held "
+            "claim this pass rather than risking a live download.")
+        return set()
+    now = soularr.time.monotonic()
+    with _lock:
+        return {
+            album_id for album_id in _held
+            if album_id not in active
+            and now - _tracked_at.get(album_id, now) > TRACK_GRACE_SECONDS
+        }
 
 
 def track(album_ids):
@@ -84,10 +158,12 @@ def track(album_ids):
     this worker abandoned, and a mark that stuck would make the stack refuse to
     download an album Seekr has just handed it.
     """
+    now = soularr.time.monotonic()
     with _lock:
         for album_id in album_ids:
             _held.add(album_id)
             _abandoned.discard(album_id)
+            _tracked_at[album_id] = now
 
 
 def untrack(album_ids):
@@ -95,6 +171,7 @@ def untrack(album_ids):
     with _lock:
         for album_id in album_ids:
             _held.discard(album_id)
+            _tracked_at.pop(album_id, None)
 
 
 def held():
@@ -136,6 +213,16 @@ def heartbeat_once():
     rule is now load-bearing across stacks rather than merely tidy.
     """
     global _consecutive_failures
+    # Give back anything nothing is working BEFORE renewing, so a stale lease is
+    # never renewed even once more. This is the backstop for every release site:
+    # a path that forgets one now costs a lease until the next heartbeat rather
+    # than for the life of the daemon.
+    stale = _stale_claims()
+    if stale:
+        logger.info(
+            f"Releasing {len(stale)} lease(s) on album(s) this stack is no "
+            f"longer working, rather than renewing them.")
+        release_if_held(stale)
     current = held()
     if not current:
         return set()
@@ -261,8 +348,42 @@ def release(album_ids):
     album_ids = list(album_ids)
     if not album_ids:
         return
-    soularr.release_claims_remote(album_ids)
-    untrack(album_ids)
+    try:
+        soularr.release_claims_remote(album_ids)
+    finally:
+        # In a finally, so the promise above holds for a release that RAISES as
+        # well as one that merely fails: release_claims_remote reaches the
+        # network, and an unreachable Seekr used to leave the local hold in
+        # place, which is the one outcome this function must never produce.
+        untrack(album_ids)
+
+
+def release_if_held(album_ids):
+    """Release only the ids this worker actually holds.
+
+    For the seams that fire on BOTH the claimed and the unclaimed path -- the
+    discrete cycle and resumed in-flight albums carry no lease -- so that giving
+    an album back costs nothing when there was never anything to give.
+    """
+    album_ids = [i for i in album_ids if i is not None]
+    if not album_ids:
+        return
+    current = held()
+    mine = [i for i in album_ids if i in current]
+    if not mine:
+        return
+    try:
+        release(mine)
+    except Exception:                                # noqa: BLE001
+        # BEST EFFORT BY DESIGN. Every caller reaches here having already
+        # finished with the album, on a path that is itself handling a failure;
+        # raising would abort that handling to report a lease this stack no
+        # longer wants. release() drops the local hold in its own finally, so
+        # the worst case is a lease Seekr reaps on the TTL -- which is the
+        # documented cost of a failed release, not a new failure mode.
+        logger.exception(
+            f"Releasing {len(mine)} finished claim(s) failed unexpectedly; "
+            f"the local hold is dropped and Seekr will reap the lease.")
 
 
 def release_all():
@@ -275,6 +396,12 @@ def release_all():
     soularr.release_claims_remote(current)
     with _lock:
         _held.clear()
+        # The track stamps go with the holds. Left behind they would be stale
+        # entries keyed by ids this worker no longer holds -- harmless today
+        # (the grace is only read for HELD ids) but a dict that only ever grows
+        # over a daemon's life, and a trap for anyone who later reads it for
+        # anything else.
+        _tracked_at.clear()
 
 
 def _loop():

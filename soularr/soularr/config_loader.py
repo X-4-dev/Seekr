@@ -719,6 +719,12 @@ def load_settings(cfg):
     # stream. 0 disables it (the daemon keeps Phase 3 discrete cycles). Floored at
     # 0. Default 1800 (30 min). Only takes effect in daemon mode with windowing on.
     soularr.wanted_refresh_interval = max(0, cfg.getint("Daemon", "wanted_refresh_interval", fallback=1800))
+    # Seconds the demand-driven claim loop waits before re-checking on its own.
+    # It normally claims because the DRIVER signalled that the window has room
+    # the backlog cannot fill, so this is only a floor -- a periodic retry so a
+    # missed or swallowed wake cannot idle the stack indefinitely. Floored at 1;
+    # 0 would spin. Default 30.
+    soularr.claim_poll_interval = max(1, cfg.getint("Daemon", "claim_poll_interval", fallback=30))
 
     # === Chat (captcha auto-responder) ===
     load_chat_settings(cfg)

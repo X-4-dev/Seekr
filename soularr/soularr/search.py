@@ -1172,6 +1172,22 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     """
     if outcome == "queued":
         return 1
+    # EVERY OTHER OUTCOME MEANS THE ALBUM IS NO LONGER THIS STACK'S. It has left
+    # the backlog (the driver releases its checkout right after this call) and
+    # it is not in grab_list, so nothing here will look at it again -- and for
+    # the outcomes that deliberately leave it WANTED, that made it wanted,
+    # leased and unclaimable by the whole fleet.
+    #
+    # Done HERE rather than at each accounting site because this function is
+    # already the one single-threaded place an admit outcome is applied, and it
+    # is the branch point a new outcome gets added to. A release per accounting
+    # site is four places to forget; this is one, and it cannot be bypassed by
+    # an outcome that skips accounting on purpose ("abandoned" below) or by one
+    # accounted somewhere else ("no_match", "download_fail").
+    #
+    # "abandoned" is harmless to include: _abandon has already dropped the local
+    # hold, so release_if_held finds nothing and makes no call.
+    soularr.claims.release_if_held([album["id"]])
     if outcome == "abandoned":
         # Deliberately accounted as nothing at all: no failed_grab, no
         # no_match_ids, no account_failed_album. Nothing was learned about
