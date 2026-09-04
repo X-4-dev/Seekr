@@ -274,8 +274,27 @@ _TAILNET = ipaddress.ip_network("100.64.0.0/10")
 # That mismatch is why nothing in this system DERIVES the string -- the
 # operator pastes `pn-pipeline.ps1 scan-hostkey` output, which is already in
 # WinSCP's format, and it travels unchanged from config.ini to the gather.
+# `<keytype> <bits> <digest>`, where the digest is a SHA-256 in base64 and the
+# `SHA256:` marker is OPTIONAL.
+#
+# OPTIONAL BECAUSE WinSCP DOES NOT EMIT IT. `Session.ScanFingerprint(opts,
+# 'SHA-256')` -- which is what `pn-pipeline.ps1 scan-hostkey` calls, and the only
+# supported way to get this value -- returns
+#     ssh-ed25519 255 vxYmDj9UbSCIhia/Ir3A+w8dna5CLy+B/nrgavFv5Jk
+# with no marker at all. Requiring one made this validator reject every
+# fingerprint the tool its own error message tells you to use, and the operator
+# who pasted the line unchanged, exactly as instructed, was refused. MEASURED
+# against two real hosts, 2026-09-04.
+#
+# The marker is still ACCEPTED because WinSCP's GUI and its documentation both
+# render it that way, so an operator who copies it from there is equally right.
+#
+# What this still rejects is what it was always for: `ssh-keygen -lf` output
+# (`256 SHA256:... user@host (ED25519)`) fails on structure -- bits where the
+# keytype belongs -- whether or not the marker is there. MD5 digests fail on the
+# colons, which are outside the base64 class.
 _HOST_KEY_RE = re.compile(
-    r"^[A-Za-z0-9@.\-]+ \d{2,5} SHA256:[A-Za-z0-9+/=]{20,}$")
+    r"^[A-Za-z0-9@.\-]+ \d{2,5} (?:SHA256:)?[A-Za-z0-9+/=]{20,}$")
 
 
 class BaseUrlRejected(ValueError):
@@ -371,13 +390,25 @@ def validate_host_key(value) -> str:
             "`pn-pipeline.ps1 scan-hostkey -SshHost <this stack's tailnet ip>` "
             "and paste the line it prints, unchanged.")
     if not _HOST_KEY_RE.match(text):
+        hint = ""
+        if text[:1] in ("'", '"') or text[-1:] in ("'", '"'):
+            # THE MISTAKE THIS ACTUALLY CATCHES IN PRACTICE. scan-hostkey prints
+            # a config.psd1 assignment, quotes and all, and config.ini is not
+            # PowerShell -- quotes there are part of the value. Named explicitly
+            # because the generic "wrong shape" message sends an operator to
+            # re-scan a fingerprint that was right all along.
+            hint = (" The value is wrapped in QUOTES; config.ini is not "
+                    "PowerShell, so they became part of it. Paste just the "
+                    "fingerprint, with no quotes.")
         raise HostKeyRejected(
             f"ssh_host_key_fingerprint {text!r} is not a WinSCP fingerprint. "
-            f"Expected '<keytype> <bits> SHA256:<base64>', e.g. "
-            f"'ssh-ed25519 255 SHA256:abc...'. Get it with "
+            f"Expected '<keytype> <bits> <base64>' -- e.g. "
+            f"'ssh-ed25519 255 4jVPtdkm...', or with an optional 'SHA256:' "
+            f"before the digest.{hint} Get it with "
             f"`pn-pipeline.ps1 scan-hostkey -SshHost <this stack's tailnet ip>` "
-            f"and paste the line unchanged -- do NOT use `ssh-keygen -lf`, "
-            f"which renders ed25519 as 256 bits where WinSCP says 255.")
+            f"and paste the value it prints -- do NOT use `ssh-keygen -lf`, "
+            f"which puts the bit count first and renders ed25519 as 256 bits "
+            f"where WinSCP says 255.")
     return text
 
 

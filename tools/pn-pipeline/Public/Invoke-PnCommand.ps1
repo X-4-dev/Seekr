@@ -90,7 +90,14 @@ function Invoke-PnCommand {
                 Write-Host "$($e.Label) - $($c.SshHost):$($c.SshPort)"
                 try {
                     $fp = Get-PnHostKeyFingerprint -Config $c
-                    Write-Host "  SshHostKeyFingerprint = '$fp'"
+                    # BOTH FORMS, because there are two destinations for this
+                    # value and only one of them is PowerShell. Printing the
+                    # .psd1 assignment alone got its QUOTES pasted into a
+                    # stack's config.ini, where they are part of the value --
+                    # Seekr then refused the stack for a malformed fingerprint
+                    # that was, apart from the quotes, exactly right.
+                    Write-Host "  config.psd1:  SshHostKeyFingerprint = '$fp'"
+                    Write-Host "  config.ini :  ssh_host_key_fingerprint = $fp"
                 }
                 catch {
                     # One unreachable stack must not stop the others being scanned: an
@@ -100,7 +107,8 @@ function Invoke-PnCommand {
                 Write-Host ''
             }
             Write-Host 'Verify each against the server itself before trusting it, then paste the'
-            Write-Host 'line into that endpoint in config.psd1.'
+            Write-Host 'matching line: config.psd1 here for the destination, config.ini on the'
+            Write-Host 'stack itself for a download host. The quotes belong to the .psd1 form only.'
             return
         }
         'retry' {

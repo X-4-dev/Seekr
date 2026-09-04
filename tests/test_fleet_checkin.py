@@ -294,6 +294,19 @@ class TestAllowlistIsCaseInsensitive(unittest.TestCase):
 
 
 class TestHostKeyShape(unittest.TestCase):
+    def test_what_scan_hostkey_actually_prints_is_accepted(self):
+        # THE REGRESSION. WinSCP's Session.ScanFingerprint(opts, 'SHA-256') --
+        # which pn-pipeline.ps1 scan-hostkey calls, and which is the only
+        # supported way to obtain this value -- emits NO 'SHA256:' marker.
+        # Requiring one rejected every real fingerprint while the error message
+        # told the operator to paste that very output unchanged. Both strings
+        # below are from real hosts, refused in production on 2026-09-04.
+        for value in (
+            "ssh-ed25519 255 vxYmDj9UbSCIhia/Ir3A+w8dna5CLy+B/nrgavFv5Jk",
+            "ssh-ed25519 255 xznkBvhLyckxb7Izz7bNJlkDSG5M4GZOq62wbk2kObA",
+        ):
+            self.assertEqual(fleet.validate_host_key(value), value)
+
     def test_a_winscp_fingerprint_is_accepted(self):
         value = "ssh-ed25519 255 SHA256:oHY3yJo7fj/FnOoFgmyWpB9onEk0K6szFAhFm5srdZI"
         self.assertEqual(fleet.validate_host_key(value), value)
@@ -315,11 +328,29 @@ class TestHostKeyShape(unittest.TestCase):
         # host-key mismatch on a machine the operator is not looking at.
         for value in ("SHA256:abc",                       # no type or bits
                       "ssh-ed25519 SHA256:abc",           # no bit count
-                      "ssh-ed25519 255 MD5:ab:cd:ef",     # not SHA256
-                      "ssh-ed25519 255 abcdef"):          # no digest prefix
+                      "ssh-ed25519 255 MD5:ab:cd:ef",     # an MD5 digest
+                      "ssh-ed25519 255 ab:cd:ef:01:23",   # bare MD5, colons
+                      "ssh-ed25519 255 abcdef",           # digest far too short
+                      # `ssh-keygen -lf` output: the bit count sits where the
+                      # keytype belongs, and it says 256 for a key WinSCP calls
+                      # 255. Structurally wrong with or without the marker,
+                      # which is why making 'SHA256:' optional does not let it
+                      # through.
+                      "256 SHA256:vxYmDj9UbSCIhia/Ir3A+w8dna5CLy+B/nrgavFv5Jk "
+                      "root@nl3 (ED25519)",
+                      # The .psd1 assignment pasted whole into config.ini.
+                      "'ssh-ed25519 255 vxYmDj9UbSCIhia/Ir3A+w8dna5CLy+B/nrgavFv5Jk'"):
             with self.assertRaises(fleet.HostKeyRejected,
                                    msg=f"{value!r} must be rejected"):
                 fleet.validate_host_key(value)
+
+    def test_a_quoted_value_says_so_rather_than_only_wrong_shape(self):
+        # The generic message sends an operator to re-scan a fingerprint that
+        # was correct all along; only the quotes were wrong.
+        with self.assertRaises(fleet.HostKeyRejected) as caught:
+            fleet.validate_host_key(
+                "'ssh-ed25519 255 vxYmDj9UbSCIhia/Ir3A+w8dna5CLy+B/nrgavFv5Jk'")
+        self.assertIn("QUOTES", str(caught.exception))
 
 
 try:
