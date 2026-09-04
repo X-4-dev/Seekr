@@ -547,6 +547,8 @@ Fill in every key. Notes on the ones that bite:
 - **`NtfyUrl`** is a *required* key. Config load fails without it.
 - Leave `LocalCompletedRoot` / `LocalMusicDownloadRoot` out — they are only for the Local
   transfer seam.
+- **If Seekr runs more than one download stack**, the keys above are not the whole config —
+  see **A fleet** below, after the parse check.
 
 `config.psd1` is gitignored, so your credentials will not follow a `git add .` into the
 repo. Do not move it somewhere that is not.
@@ -561,6 +563,118 @@ Import-PowerShellDataFile .\config.psd1
 
 It should echo back every key you set.
 
+### A fleet — when albums come from more than one download stack
+
+**Skip this if you have one download server.** The keys above are then the whole config and
+nothing here applies.
+
+`config.psd1` has three shapes, and the loader picks between them by what you wrote
+(`Private\Config.ps1`, `Resolve-PnSourceTopology`):
+
+| Shape | You write | PN does |
+| --- | --- | --- |
+| **Single-host** | the keys above, no `Sources`, no `Destination` | Synthesises one source called `default` that shares its host with the destination. This is what every deployment before the fleet was, and it still works untouched. |
+| **Registry-driven** | `SeekrUrl` + `Destination` + a top-level `CompletedPath` | Reads `GET /downloader/workers` before every Assemble and builds the whole source list from it. **This is the one you want for a fleet.** |
+| **Explicit multi-source** | a hand-written `Sources` inventory + `Destination`, no `SeekrUrl` | Uses exactly the stacks you listed. Never contacts Seekr. |
+
+**Prefer registry-driven.** Each download stack registers itself with Seekr on startup and
+de-registers on shutdown, so standing a stack up or taking it down is `docker compose up -d`
+/ `docker compose down` and **nothing in this file changes**. The explicit inventory exists
+for a deployment with no Seekr to ask.
+
+Add these to the config you have just written:
+
+```powershell
+    # --- The fleet ---------------------------------------------------------
+    SeekrUrl            = 'http://100.64.10.10:8001'
+    SeekrApiKey         = 'the same key the download stacks use'
+    # SeekrTimeoutSeconds = 10        # optional; this is the default
+
+    # Where albums ship TO. Required as soon as there is more than one source,
+    # because the destination is no longer implied by "the connection".
+    Destination = @{
+        SshHost               = 'store.tailnet.example'
+        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+        MusicDownloadPath     = '/music_download'
+    }
+```
+
+Keep `CompletedPath` at the top level — under a fleet it stops being a single-host leftover
+and becomes the path **every** stack inherits. Keep `SshUser`, `SshKeyPath`, `SshPort` and
+the rest there too: sources and destination both inherit them, which is the "written once"
+part of this design.
+
+Per stack, PN derives the rest and stores none of it:
+
+| Fact | Where it comes from |
+| --- | --- |
+| `Name` | the stack's `worker_name` — and it is load-bearing: it goes on every manifest album, picks the connection a pull uses, and scopes the staging directory |
+| `SshHost` | the host component of the row's `base_url` |
+| `SshHostKeyFingerprint` | `[Seekr] ssh_host_key_fingerprint` in **that stack's** `config.ini`, sent to Seekr at check-in |
+| `CompletedPath` | the top-level one, inherited by every stack |
+| everything else | the shared SSH settings above |
+
+**Four things bite here.** Each one loads cleanly and fails later:
+
+1. **`MusicDownloadPath` must be *on* the `Destination` block.** It is not a connection key,
+   so unlike `SshUser` or `SshKeyPath` it is **not inherited** from the top level. Writing
+   `Destination = @{ SshHost = '...' }` and leaving the path above throws
+   `Destination is missing MusicDownloadPath.` at load — which is the good case.
+2. **`Destination` *does* inherit `SshHostKeyFingerprint`.** It inherits every connection
+   key it does not state, and the top-level fingerprint is the one you scanned in step 7(d)
+   for whatever `SshHost` names. If your destination is a **different host** from that, and
+   the block does not state its own fingerprint, it silently gets the wrong one and every
+   Ship fails host-key verification. Sources are immune — they overwrite theirs from the
+   registry row before inheriting — but `Destination` has no such guard. **State it
+   explicitly**, as the block above does.
+3. **A top-level `CompletedPath` is mandatory once `SeekrUrl` is set**, and it throws with
+   that reason. Every registry-derived stack inherits it and there is no per-stack block
+   left to carry it, so a fleet without it would gather nothing, on every stack, for ever.
+4. **`SeekrApiKey` is not validated, but you need it.** `GET /downloader/workers` is gated
+   by `SEEKR_API_KEY`. Without the key the read 403s, PN falls back to
+   `state\fleet-cache.json`, and on a first-ever start there is no cache — so it reports no
+   fleet rather than inventing one, and gathers nothing.
+
+**`Sources` under a fleet is an override list, not an inventory.** It is normally absent. It
+is not a switch and not a filter: an entry for a stack Seekr does not report produces no
+source at all, because the registry decides membership and this only decides details. Use it
+only where deriving `SshHost` from `base_url` is wrong — a stack whose Soularr sits behind a
+reverse proxy, say:
+
+```powershell
+    # Sources = @( @{ Name = 'stack1'; SshHost = 'behind-a-proxy.tailnet.example' } )
+```
+
+Overrides are deliberately **not** inherited into: an inherited `SshHostKeyFingerprint`
+would silently beat the row's own host key, which is the one value the registry exists to
+carry.
+
+**Getting a stack's fingerprint.** Each stack declares its own host key to Seekr, and a
+stack with none is skipped with a `WARN` naming it. It cannot register without one, and it
+is not in this file to be scanned from — so collect it **before** the stack starts:
+
+```powershell
+.\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12
+```
+
+`-SshHost`, never `-Host`: `$Host` is a read-only automatic variable and a parameter of that
+name fails at *call* time, not parse time. Paste the printed line into that stack's
+`config.ini` as `[Seekr] ssh_host_key_fingerprint`, byte for byte — see
+`soularr/DEPLOY.md`, which is the runbook for the stack side.
+
+**What you will see when it works.** One Assemble names every source:
+
+```
+enumerating stack1:/completed, stack2:/completed - target 500 track(s) / 60GB
+```
+
+and no `skipped N unreachable source(s)` line. That skip line is the one worth watching for
+afterwards: a stack that quietly stops answering is the only fleet failure with no other
+symptom — batches still ship, just from half the stacks.
+
+`README.md`'s **Gathering from several download stacks** covers the rest: how a departed
+stack is drained then retired, and what PN does when Seekr itself is unreachable.
+
 ### What the SSH user must be allowed to do
 
 Read access is not enough, and the pipeline will **not** tell you if it is all you have:
@@ -569,6 +683,10 @@ Read access is not enough, and the pipeline will **not** tell you if it is all y
 | --- | --- | --- |
 | `CompletedPath` | list, read, **and delete** | see below |
 | `MusicDownloadPath` | list, read, write, **and create directories** | Ship fails, retries 5 times, then gives up with an alert — noisy but safe |
+
+**In a fleet, the first row applies on every stack** — `CompletedPath` is a path on each
+download host, and each has its own SSH daemon and its own account. The second row is the
+`Destination` host only.
 
 > **The delete is the dangerous one.** After a verified pull, Pull calls
 > `RemoveRemoteAlbum` and **discards the result** — that delete is what stops Assemble
@@ -646,8 +764,23 @@ before you trust it — a fingerprint fetched over an unverified connection only
 the host that just answered claims to be. Paste it into `config.psd1` as
 `SshHostKeyFingerprint`.
 
+> **Compare the hash, paste the printed line.** `ssh-keygen -lf` is the right way to
+> *check* the key — the `SHA256:` part is identical — but its output is not the value to
+> paste. It renders an ed25519 key as **256** bits where WinSCP says **255**, and that
+> mismatch fails every connection. Use what `scan-hostkey` printed, byte for byte.
+
 Leave `AcceptAnySshHostKey` unset. Setting both it and a fingerprint is a hard error, by
 design.
+
+**With a fleet**, the bare command scans every endpoint it knows about — each source and
+the destination — and prints the line to paste for each. An endpoint that will not answer
+is reported and the rest are still scanned. Under a registry-driven config the sources'
+fingerprints are already on their Seekr rows, so what it has to scan is the destination;
+use `-SshHost <address>` for a stack that has not registered yet:
+
+```powershell
+.\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12
+```
 
 > **Skip this step entirely if your config sets `DownloadSession`.** A WinSCP saved session
 > carries its own stored credentials and its own trusted host key, so
@@ -1980,6 +2113,54 @@ step to perform.
 | Tracks whose mastered path reaches **MAX_PATH** are refused at Stage | A new quarantine reason naming the track and its length. Previously Platinum Notes skipped them silently and the album just came back short |
 | The **disk headroom** check measures `PnInputDir`/`PnOutputDir`, not `Root` | If those are on a different volume from `Root`, the figure it reports will change — it is now measuring the disk that actually receives the batch |
 | Retry counters carry a **release fingerprint** | Existing counter files have none, so they reset **once**. That clears stale counters that were silently excluding albums from every batch; the cost is one extra attempt for anything legitimately capped |
+
+---
+
+## Upgrading a single-host install to a fleet
+
+When Seekr gains a second download stack. **No code change is implied** — the fleet support
+is already in the module; this is a `config.psd1` edit and a watcher restart.
+
+The edit is **additive**. A single-host config has no `Sources` block to remove — that shape
+never had one, and PN synthesises the single source called `default` from your top-level
+keys. If you *do* have a hand-written `Sources` inventory, leave it only if you mean it as a
+per-stack override; as an inventory it stops being one the moment `SeekrUrl` is set.
+
+1. **Stop the watcher** — `pn-control.ps1 stop`. Check `pn-control.ps1 status` for an active
+   batch first; an in-flight batch expects its sources to still be there.
+2. **Collect each new stack's host key** with `scan-hostkey -SshHost <ip>` and put it in
+   that stack's `config.ini` under `[Seekr] ssh_host_key_fingerprint`. A stack cannot
+   register without one. `soularr/DEPLOY.md` is the runbook for the stack side.
+3. **Edit `config.psd1`** — the additions are in step 6's **A fleet** section:
+
+   | Key | Action |
+   | --- | --- |
+   | `SeekrUrl`, `SeekrApiKey` | **Add.** Not optional in practice — the registry read is gated by `SEEKR_API_KEY`. |
+   | `Destination` | **Add**, with `MusicDownloadPath` **and its own `SshHostKeyFingerprint`** on the block. Config load throws without the block once `SeekrUrl` is set. |
+   | `CompletedPath` | **Keep at the top level.** It changes meaning: no longer one host's path, now the path every registry-derived stack inherits — and it is a hard requirement under a fleet. |
+   | `MusicDownloadPath` | **Move onto `Destination`.** It is not a connection key, so it is not inherited from the top level. |
+   | `SshHost` | Now **vestigial for sources** — they derive theirs from each stack's `base_url`. Keep it only if it is genuinely the destination host; otherwise the `Destination` block is where the destination's host belongs. |
+   | `SshUser`, `SshKeyPath`, `SshPort`, `SshProtocol`, … | **Leave at the top level.** Sources and destination both inherit them. |
+
+4. **Check it parses**: `Import-PowerShellDataFile .\config.psd1`.
+5. **Start the watcher** and read the first Assemble.
+
+**Behaviour that changes on the first tick after the edit:**
+
+| Change | What you will see |
+| --- | --- |
+| The source list comes from Seekr | `enumerating stack1:/completed, stack2:/completed - target …`. A stack missing from that line is missing from the **registry** — check the stack's own log, not this config |
+| Albums stage under a per-source directory | `<PnInputDir>\_src_<name>\Artist\Album` for a named stack. The source named `default` — what a single-host config produced — keeps the plain `<PnInputDir>\Artist\Album`, so albums already in flight are not re-pulled. Note `_src_<name>\` adds to the path length PN has to open; see `MaxOutputPathLength` |
+| An unreachable stack is skipped, not fatal | `skipped N unreachable source(s): <name> (<why>)` and the batch builds from the rest. If *no* source answers, Assemble fails the tick outright rather than reporting an idle pipeline |
+| A stack that shuts down is **drained, then retired** | PN keeps gathering until a successful, **empty** listing proves nothing is left. Unreachable is never read as empty. Two consecutive failed listings retire it `unconfirmed`, with a warning that it may still hold albums |
+| Seekr being down no longer stops the pipeline | It works from `state\fleet-cache.json` and says so once per tick. Nothing is treated as departed or retired on a tick whose registry read failed. A first-ever start with Seekr down has no cache, so it reports no fleet rather than inventing one |
+| Both stacks' copies of one album ship to the same place | The destination is deliberately **source-blind**: the second takes `Album (2)`, exactly as two local releases would. Filing by source would put the library in a different place depending on which stack won a download |
+
+**The one thing that is still unproven**: PN's gather over SSH against *several* hosts. The
+fleet logic was driven live against a real two-stack registry, but the test environment has
+no sshd, so the transfers ran through the Local seam. The config shape is unit-tested; the
+per-source WinSCP session handling is not exercised anywhere yet. Watch the first Assemble
+and the first Pull from the new stack closely.
 
 ---
 
