@@ -98,6 +98,13 @@ print(f"  -> RESOLVED {va['RESOLVED']}/{tot_a} = "
 # --------------------------------- B. track -> deezer -> ISRC (the 5.9b bridge)
 sample_b = random.sample(tracks, min(N_TRK, len(tracks)))
 print(f"\n[B] {len(sample_b)} of {len(tracks)} tracks -> Deezer -> ISRC")
+# NOT the production rule, and do not copy it into anything that ships.
+# `\s*-\s*` requires no whitespace around the hyphen, so it strips inside
+# hyphenated words: "Spider-Man Theme - Remix" -> "Spider", "Wolf-Man - Radio
+# Edit" -> "Wolf". The shipped fold is `sync._SONG_VARIANT_TAIL`, built from
+# `trackbridge.MIX_TAIL_WORDS`, which requires the spaces and yields
+# "Spider-Man Theme". Left as-is only so this probe's recorded numbers stay
+# comparable with the runs that produced them.
 _MIX_TAIL = re.compile(
     r"\s*-\s*.*\b(mix|remix|edit|version|remaster(ed)?|dub|instrumental)\b.*$",
     re.IGNORECASE)

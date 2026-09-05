@@ -60,7 +60,13 @@ BRIDGE_DURATION_TOLERANCE_S = 5
 
 #: Suffix words that mark a remix/edit tail rather than part of the title.
 #: The measured failure mode: nearly every playlist miss was one of these.
-_MIX_TAIL_WORDS = (
+#:
+#: PUBLIC because sync's `_SONG_VARIANT_TAIL` builds on the same vocabulary —
+#: the two used to answer "is this hyphen a version tail?" differently, and
+#: the loose one decided which album got marked wanted. Widen this list only
+#: for the Deezer search this module serves; sync keeps its own additions
+#: separately so a change made for one cannot silently retune the other.
+MIX_TAIL_WORDS = (
     "mix", "remix", "edit", "version", "remaster", "remastered", "dub",
     "instrumental", "extended", "rework", "bootleg", "vip", "reprise",
 )
@@ -69,7 +75,7 @@ _MIX_TAIL_WORDS = (
 #: a KNOWN tail word is what keeps "Wolf - Man" intact: a bare hyphen is not
 #: evidence of a remix, and stripping on one would mangle real titles.
 _MIX_TAIL_RE = re.compile(
-    r"\s+-\s+[^-]*\b(?:" + "|".join(re.escape(w) for w in _MIX_TAIL_WORDS)
+    r"\s+-\s+[^-]*\b(?:" + "|".join(re.escape(w) for w in MIX_TAIL_WORDS)
     + r")\b\s*$",
     re.IGNORECASE,
 )

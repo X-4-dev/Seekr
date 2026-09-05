@@ -3262,7 +3262,58 @@ _SONG_VARIANT_BRACKETS = re.compile(r"\s*[\(\[][^\(\)\[\]]*[\)\]]")
 # "Dancing" and loses one of the two. A genuine "(with Tove Lo)" credit is
 # bracketed, so _SONG_VARIANT_BRACKETS already removes it.
 _SONG_VARIANT_FEAT = re.compile(r"\s*\b(?:feat|ft|featuring)\b\.?\s.*$", re.I)
-_SONG_VARIANT_TAIL = re.compile(r"\s+[-–]\s+.+$")
+
+# Version words `trackbridge.MIX_TAIL_WORDS` does not carry, because it is
+# tuned for a Deezer search query and these are not how a release is spelled
+# there. Each one marks a different RENDERING of one song and never a song of
+# its own — that is the bar for adding to this list.
+_EXTRA_TAIL_WORDS = (
+    "live", "acoustic", "unplugged", "demo", "mono", "stereo", "session",
+    "sessions", "mixed", "unmixed", "remixes", "edits", "versions",
+    "alternate", "take", "radio", "single", "original", "karaoke",
+    "acapella", "cappella",
+)
+
+# " - <segment containing a KNOWN version word> ..." to the end.
+#
+# The known-word requirement is `trackbridge._MIX_TAIL_RE`'s rule, and it is
+# here because the two modules used to disagree: this pattern was
+# `\s+[-–]\s+.+$`, stripping ANY hyphen tail, which is exactly what
+# trackbridge's comment warns against ("a bare hyphen is not evidence of a
+# remix"). Harmless while the fold only grouped a source's own top-N list;
+# once `_song_key` became the album matcher's fallback it decided what got
+# marked wanted, and measured over 600 artists it folded "World 1" onto
+# "World 1 - Beach Area", "Intro" onto "Intro - Rosalina Needs Help!" and
+# "Title Screen" onto "Title Screen - Menus" — 37.4% of the risky folds.
+#
+# ONE deliberate difference from trackbridge: the word may sit anywhere in
+# the tail segment rather than at its end. Theirs anchors with `\b...\b\s*$`,
+# which leaves "Imagine - Remastered 2010" whole — fine for a search query,
+# useless for the fold whose whole job is reaching the stored "Imagine".
+# `[^-–]*` still confines the word to the first segment, so
+# "Song - Part 1 - Live" strips only the tail that earned it.
+_SONG_VARIANT_TAIL = re.compile(
+    r"\s+[-–]\s+[^-–]*\b(?:"
+    + "|".join(
+        re.escape(w)
+        for w in (*trackbridge.MIX_TAIL_WORDS, *_EXTRA_TAIL_WORDS)
+    )
+    + r")\b.*$",
+    re.IGNORECASE,
+)
+
+# Cheap pre-check: the alphabet NONE of the three folds above can fire
+# without. A title it does not match folds to exactly `normalize_title(t)`,
+# so the caller can reuse that instead of paying for `_song_key` — measured
+# over 6,000 tracks, the second fold was +182ms, roughly half the whole
+# index build, and most real titles carry no decoration at all.
+#
+# MUST stay the union of the three patterns' trigger characters and words:
+# a marker added above and forgotten here would silently stop folding, and
+# nothing downstream can detect that. `test_song_key_hint_covers_every_fold`
+# is what holds the two in step — false positives here are free, false
+# negatives are the bug.
+_SONG_VARIANT_HINT = re.compile(r"[(\[\-–]|\b(?:feat|ft|featuring)\b", re.I)
 
 # How far past the requested song count to read the popularity list, so that
 # collapsing variants still yields N distinct songs. One request either way —
@@ -3280,9 +3331,13 @@ def _song_key(title: str) -> str:
     parenthetical ("(Nice Dream)") must keep its own identity rather than
     folding onto every other all-bracketed title.
 
-    This keys GROUPING only. It is never matched against the library: the
-    album match itself stays exact-normalized-equality on the real titles, so
-    this cannot widen what gets marked wanted.
+    Two jobs, both in `_want_albums_containing_track_groups`: it groups a
+    source's spellings of one song, and it is the FALLBACK key the album
+    match retries on once exact equality has missed. That second job does
+    widen what gets marked wanted — deliberately, since decoration is the
+    only recoverable share of the misses — so every fold added here must
+    survive the question "would I want the album this now reaches?". The
+    absent bare "with" below is the standing example of one that would not.
     """
     stripped = title
     previous = None
@@ -3413,6 +3468,7 @@ def want_popular_for_artist(
             "tracks_owned": 0,
             "tracks_unmatched": 0,
             "albums_marked": 0,
+            "tracks_resolved_loose": 0,
             "unmatched": [],
             "top_tracks_found": 0,
             "popularity_source": None,
@@ -3435,6 +3491,7 @@ def want_popular_for_artist(
             "tracks_owned": 0,
             "tracks_unmatched": 0,
             "albums_marked": 0,
+            "tracks_resolved_loose": 0,
             "unmatched": [],
             "top_tracks_found": 0,
             "popularity_source": None,
@@ -3593,6 +3650,31 @@ def import_spotify_playlist(
     return summary
 
 
+def _lookup_spellings(
+    index: dict[str, list[dict]],
+    spellings: list[str],
+    *,
+    key=normalize_title,
+) -> list[dict]:
+    """Albums that `index` holds for ANY spelling of one song, deduped.
+
+    Deduped by album id rather than by index hit: two spellings both present
+    on the same album must not make its candidacy look stronger than it is.
+    Order follows the source's ranking, which is what the caller's tie-break
+    resolves ties against last.
+    """
+    seen: set[int] = set()
+    candidates: list[dict] = []
+    for spelling in spellings:
+        if not spelling:
+            continue
+        for album in index.get(key(spelling)) or ():
+            if album["id"] not in seen:
+                seen.add(album["id"])
+                candidates.append(album)
+    return candidates
+
+
 def _want_albums_containing_tracks(
     sources: SourceRegistry,
     db: Database,
@@ -3603,15 +3685,18 @@ def _want_albums_containing_tracks(
     shared by the Spotify importer's tracks mode and the popular-wanted
     scope (want_popular_for_artist).
 
-    Matching is exact-normalized-equality (`normalize_title`) only — track
-    titles are short, and fuzzy tiers risk wanting the wrong album; unmatched
-    counts keep the tradeoff visible. Per title: any owning album already
-    `owned` satisfies it (nothing marked); otherwise the single best
-    containing album (studio release over live/compilation, then oldest) is
-    marked wanted, provided it's monitored.
+    Matching is a two-tier ladder: exact normalized equality
+    (`normalize_title`) first, then — only for a title the first tier
+    missed — the decoration-stripped `_song_key` fold applied to both sides.
+    No tier below that: title-similarity scoring reaches only wrong songs by
+    the same artist, and `tracks_unmatched` / `tracks_resolved_loose` keep the
+    tradeoff visible. Per title: any owning album already `owned` satisfies
+    it (nothing marked); otherwise the single best containing album (studio
+    release over live/compilation, then oldest) is marked wanted, provided
+    it's monitored.
 
     Returns {tracks_matched, tracks_owned, tracks_unmatched, albums_marked,
-    unmatched: [titles]}.
+    tracks_resolved_loose, unmatched: [titles]}.
 
     Every title is counted separately — the Spotify tracks mode needs one
     tally entry per playlist entry. The popular scope wants several spellings
@@ -3639,9 +3724,9 @@ def _want_albums_containing_track_groups(
     radio edit. The tally counts songs; ``unmatched`` reports each missing
     song under its highest-ranked spelling.
 
-    Matching itself is unchanged — still exact normalized equality on real
-    titles, never on the grouping key — so this cannot mark an album that the
-    per-title matcher would have refused.
+    The ladder runs per SONG, not per spelling: the loose tier is consulted
+    only once every spelling has missed exactly, so one spelling matching
+    word-for-word still decides the album for the whole group.
     """
     # Track listings may not exist yet for a freshly-added (or long-idle)
     # artist; fetch them first — same recipe as _want_all_unowned. A failure
@@ -3655,38 +3740,70 @@ def _want_albums_containing_track_groups(
     albums = {a["id"]: a for a in db.get_albums_for_artist(artist_id)}
     media_by_album = db.get_tracks_for_albums(list(albums))
     index: dict[str, list[dict]] = {}
+    loose_index: dict[str, list[dict]] = {}
     for album_id, media in media_by_album.items():
         for medium in media:
             for track in medium["tracks"]:
-                key = normalize_title(track["title"])
+                title = track["title"] or ""
+                key = normalize_title(title)
                 if key:
                     index.setdefault(key, []).append(albums[album_id])
+                # The stored title carries decoration as often as the
+                # source's does ("Good Luck (Feat Lisa Kekaula)"), so the
+                # fold has to be applied to BOTH sides — a one-sided strip
+                # only recovers half the misses. An undecorated title folds
+                # onto `key` itself, and still has to be indexed here: it is
+                # what a decorated *source* title is looking for.
+                loose = (
+                    _song_key(title) if _SONG_VARIANT_HINT.search(title)
+                    else key
+                )
+                if loose:
+                    loose_index.setdefault(loose, []).append(albums[album_id])
 
     stats = {
         "tracks_matched": 0,
         "tracks_owned": 0,
         "tracks_unmatched": 0,
         "albums_marked": 0,
+        "tracks_resolved_loose": 0,
         "unmatched": [],
     }
     marked: set[int] = set()
     for spellings in groups:
         if not spellings:
             continue
-        # Union across every spelling of this one song. Deduped by album id:
-        # two spellings both present on the same album must not make its
-        # candidacy look stronger than it is.
-        seen_albums: set[int] = set()
-        candidates = []
-        for spelling in spellings:
-            for album in index.get(normalize_title(spelling)) or ():
-                if album["id"] not in seen_albums:
-                    seen_albums.add(album["id"])
-                    candidates.append(album)
+        # Tier 1: the union of every spelling's word-for-word hits.
+        candidates = _lookup_spellings(index, spellings)
+        loose = False
+        if not candidates:
+            # Nothing matched word-for-word. Retry on `_song_key`, which
+            # folds "(feat. X)", "[Tune Of The Week]" and a " - <version>"
+            # tail off both sides. Measured 2026-08-27 over 120 long-tail
+            # artists: decoration is 44 of 158 misses, the only share a
+            # title rule can recover — the remaining 58% are the source
+            # attributing another act's record to this artist, which nothing
+            # here can reach because the recording is not in the catalogue.
+            #
+            # Strictly a FALLBACK, never merged into the tier above: an
+            # exact hit is stronger evidence than a stripped one, so a
+            # compilation that holds the real title must beat a studio album
+            # that only holds a decorated spelling, even though the
+            # tie-break below would prefer the studio album.
+            candidates = _lookup_spellings(
+                loose_index, spellings, key=_song_key,
+            )
+            loose = bool(candidates)
         if not candidates:
             stats["tracks_unmatched"] += 1
             stats["unmatched"].append(spellings[0])
             continue
+        if loose:
+            # Counted whatever the outcome below — owned or marked — because
+            # what it reports is how much the fallback recovered, not what
+            # was written. Bounded by tracks_matched + tracks_owned, never a
+            # subset of either alone.
+            stats["tracks_resolved_loose"] += 1
         if any(a["owned"] for a in candidates):
             stats["tracks_owned"] += 1
             continue
