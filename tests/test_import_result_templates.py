@@ -110,6 +110,44 @@ def _namesake_summary():
     )
 
 
+#: The panels carrying the popular-scope block. Not RESULT_TEMPLATES: the
+#: two release-centric importers render through the feed macro, which the
+#: harness cannot render directly, and the block is guarded on
+#: `popular_albums_marked is defined` — under StrictUndefined an undefined
+#: key makes that guard false, which is why _summary() alone renders none of
+#: this and why the block had no rendered coverage at all until now.
+POPULAR_TEMPLATES = [
+    "_lastfm_result.html",
+    "_lastfm_similar_result.html",
+    "_listenbrainz_chart_result.html",
+    "_listenbrainz_library_result.html",
+    "_spotify_result.html",
+]
+
+
+def _popular_summary(**kw):
+    """A summary from an import run with want_scope='popular'.
+
+    These keys are added by `summary.update({...})` rather than the top-level
+    literal, so `SummaryFixtureMatchesTheRealShapeTest` — which scrapes the
+    literal — cannot see them drift. Keep them in step with the update block
+    in `sync._import_artist_list` by hand.
+    """
+    base = {
+        "popular_top_n": 10,
+        "popular_albums_marked": 12,
+        "popular_tracks_matched": 41,
+        "popular_tracks_owned": 17,
+        "popular_tracks_unmatched": 9,
+        "popular_tracks_resolved_loose": 6,
+        "popular_unmatched_tracks": ["DJ Danny — Sexy Chick"],
+        "popular_no_data": 1,
+        "popular_no_data_names": ["Nodata"],
+    }
+    base.update(kw)
+    return _summary(**base)
+
+
 def _ctx_base():
     """Context every panel really renders with.
 
@@ -226,6 +264,109 @@ class NamesakeRowTest(unittest.TestCase):
         for word in ("Failed", "Skipped", "skipped", "could not", "refused"):
             self.assertNotIn(word, block)
         self.assertIn("Imported:", block)
+
+
+class PopularScopeBlockTest(unittest.TestCase):
+    """The popular-scope tallies, rendered.
+
+    "Top tracks not matched to an album" is the number that drove the
+    matcher's loose tier, and the recovery counter beside it is the only
+    thing that says what the tier bought — a tally nobody can see is the
+    exact failure this module exists to catch.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        html = self.env.get_template(name).render(
+            summary=summary, error=None, request=None, **_ctx_base(),
+        )
+        return re.sub(r"\s+", " ", html)
+
+    def test_every_panel_renders_the_whole_popular_block(self):
+        for name in POPULAR_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _popular_summary())
+                self.assertIn("Popular albums marked wanted", html)
+                self.assertIn(
+                    "Top tracks not matched to an album</span><strong>9<",
+                    html,
+                )
+                self.assertIn(
+                    "Top tracks found only after stripping decoration"
+                    "</span><strong>6<",
+                    html,
+                )
+
+    def test_a_run_that_recovered_nothing_still_shows_the_row(self):
+        # Zero is the informative case: it says the misses are catalogue
+        # gaps or source mis-attribution, not decoration. Hiding the row on
+        # zero would leave the operator unable to tell those apart.
+        html = self._render(
+            POPULAR_TEMPLATES[0], _popular_summary(
+                popular_tracks_resolved_loose=0,
+            ),
+        )
+        self.assertIn(
+            "Top tracks found only after stripping decoration"
+            "</span><strong>0<",
+            html,
+        )
+
+    def test_the_unmatched_row_names_the_tracks(self):
+        # A count alone cannot be judged: most of it is the popularity source
+        # attributing another act's record to this artist, and the only way
+        # to see that is to read the titles.
+        for name in POPULAR_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _popular_summary(
+                    popular_tracks_unmatched=2,
+                    popular_unmatched_tracks=["DJ Danny — Sexy Chick",
+                                              "Ultra Shock — The Sound Of E"],
+                ))
+                self.assertIn("DJ Danny — Sexy Chick", html)
+                self.assertIn("Ultra Shock — The Sound Of E", html)
+
+    def test_a_capped_list_says_how_many_it_is_not_showing(self):
+        # The list is capped at 50 while the count stays exact; a panel that
+        # showed 2 of 300 without saying so would disagree with itself.
+        html = self._render(POPULAR_TEMPLATES[0], _popular_summary(
+            popular_tracks_unmatched=300,
+            popular_unmatched_tracks=["A — one", "B — two"],
+        ))
+        self.assertIn("…and 298 more.", html)
+
+    def test_a_complete_list_says_nothing_about_more(self):
+        html = self._render(POPULAR_TEMPLATES[0], _popular_summary(
+            popular_tracks_unmatched=1,
+            popular_unmatched_tracks=["A — one"],
+        ))
+        self.assertNotIn("more.", html)
+
+    def test_spotify_tracks_mode_shows_its_own_recovery_count(self):
+        # The playlist tracks mode runs the same matcher and carries its own
+        # flat tally, rendered from a different block of the same panel.
+        html = self._render("_spotify_result.html", _summary(
+            mode="tracks", tracks_matched=8, tracks_resolved_loose=3,
+            tracks_owned=2, albums_marked=5, tracks_unmatched=1,
+            unmatched_tracks=["Someone — Sexy Chick"],
+        ))
+        self.assertIn("Tracks matched to an album</span><strong>8<", html)
+        self.assertIn(
+            "Tracks found only after stripping decoration"
+            "</span><strong>3<",
+            html,
+        )
+
+    def test_panels_render_without_the_block_when_scope_was_not_popular(self):
+        # The guard: a non-popular run has none of these keys, and under
+        # StrictUndefined a template reading one unguarded would raise here.
+        for name in POPULAR_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _summary())
+                self.assertNotIn("Top tracks not matched to an album", html)
+                self.assertNotIn("stripping decoration", html)
 
 
 class MusicBrainzLinkTest(unittest.TestCase):

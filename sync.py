@@ -3592,6 +3592,7 @@ def import_spotify_playlist(
         "tracks_owned": 0,
         "tracks_unmatched": 0,
         "albums_marked": 0,
+        "tracks_resolved_loose": 0,
         "unmatched_tracks": [],
     }
 
@@ -3610,6 +3611,9 @@ def import_spotify_playlist(
             track_tally["tracks_owned"] += stats["tracks_owned"]
             track_tally["tracks_unmatched"] += stats["tracks_unmatched"]
             track_tally["albums_marked"] += stats["albums_marked"]
+            track_tally["tracks_resolved_loose"] += stats.get(
+                "tracks_resolved_loose", 0,
+            )
             track_tally["unmatched_tracks"].extend(
                 f"{artist['name']} — {title}" for title in stats["unmatched"]
             )
@@ -5132,6 +5136,14 @@ def _import_artist_list(
             "popular_tracks_matched": 0,
             "popular_tracks_owned": 0,
             "popular_tracks_unmatched": 0,
+            "popular_tracks_resolved_loose": 0,
+            # The titles behind popular_tracks_unmatched. Without them the
+            # operator gets a number and no way to judge it — and the number
+            # is mostly the popularity source attributing another act's
+            # record to this artist, which is only visible by reading the
+            # titles. The Spotify tracks mode has surfaced its equivalent
+            # (`unmatched_tracks`) since it shipped; this path discarded them.
+            "popular_unmatched_tracks": [],
             "popular_no_data": 0,
             "popular_no_data_names": [],
         })
@@ -5524,6 +5536,17 @@ def _import_artist_list(
                 summary["popular_tracks_unmatched"] += (
                     popular["tracks_unmatched"]
                 )
+                # .get, unlike its neighbours: this key is younger than the
+                # stats contract, and a per-artist hook or a caller pinned to
+                # an older shape must not crash the whole import over a
+                # counter that only feeds one reported line.
+                summary["popular_tracks_resolved_loose"] += popular.get(
+                    "tracks_resolved_loose", 0,
+                )
+                summary["popular_unmatched_tracks"].extend(
+                    f"{artist['name']} — {title}"
+                    for title in popular.get("unmatched") or ()
+                )
                 if popular["top_tracks_found"] == 0:
                     summary["popular_no_data"] += 1
                     summary["popular_no_data_names"].append(artist["name"])
@@ -5546,6 +5569,12 @@ def _import_artist_list(
     summary["empty_names"].sort()
     if want_scope == "popular":
         summary["popular_no_data_names"].sort()
+        # Capped so a mostly-unmatched bulk import cannot balloon the panel;
+        # the count beside it stays exact, and the row says how many it is
+        # not showing. Same treatment the Spotify tracks mode gives its own.
+        summary["popular_unmatched_tracks"] = sorted(
+            summary["popular_unmatched_tracks"]
+        )[:50]
     return summary
 
 

@@ -978,6 +978,7 @@ class ImportLastfmTagTest(unittest.TestCase):
                         "popularity_source": None}
             return {"tracks_matched": 4, "tracks_owned": 1,
                     "tracks_unmatched": 1, "albums_marked": 2,
+                    "tracks_resolved_loose": 1,
                     "unmatched": ["x"], "top_tracks_found": 5,
                     "popularity_source": "lastfm"}
 
@@ -1001,6 +1002,12 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(summary["popular_tracks_matched"], 8)
         self.assertEqual(summary["popular_tracks_owned"], 2)
         self.assertEqual(summary["popular_tracks_unmatched"], 2)
+        self.assertEqual(summary["popular_tracks_resolved_loose"], 2)
+        # The titles behind the count, artist-prefixed and sorted — the
+        # popular path used to discard them, leaving a number the operator
+        # could not adjudicate. The no-data artist contributes none.
+        self.assertEqual(summary["popular_unmatched_tracks"],
+                         ["New — x", "Old — x"])
         self.assertEqual(summary["popular_no_data"], 1)
         self.assertEqual(summary["popular_no_data_names"], ["Nodata"])
 

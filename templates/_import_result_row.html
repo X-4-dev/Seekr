@@ -14,6 +14,13 @@
       <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
       <ul class="result-artists">
         {% for n in names %}<li>{{ n }}</li>{% endfor %}
+        {# A caller may cap a very long list (a bulk import's unmatched
+           tracks) while the count stays exact. Silently showing 50 of 300
+           would make the panel disagree with itself, so say so. Rows whose
+           list is complete never reach this branch. #}
+        {% if count > names|length %}
+        <li class="muted">…and {{ count - names|length }} more.</li>
+        {% endif %}
       </ul>
     </details>
   </li>

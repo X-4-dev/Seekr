@@ -25,7 +25,8 @@
     <ul class="results">
       <li class="result"><span class="rname">Popular albums marked wanted (top {{ summary.popular_top_n }} tracks)</span><strong>{{ summary.popular_albums_marked }}</strong></li>
       <li class="result"><span class="rname">Top tracks already owned</span><strong>{{ summary.popular_tracks_owned }}</strong></li>
-      <li class="result"><span class="rname">Top tracks not matched to an album</span><strong>{{ summary.popular_tracks_unmatched }}</strong></li>
+      {{ result_row("Top tracks not matched to an album", summary.popular_tracks_unmatched, summary.popular_unmatched_tracks) }}
+      <li class="result"><span class="rname">Top tracks found only after stripping decoration</span><strong>{{ summary.popular_tracks_resolved_loose }}</strong></li>
       {{ result_row("No popularity data (nothing marked)", summary.popular_no_data, summary.popular_no_data_names) }}
     </ul>
     {% endif %}

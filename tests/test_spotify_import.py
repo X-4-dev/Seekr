@@ -297,7 +297,7 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
             hooked.append((artist_id, list(titles)))
             return {"tracks_matched": len(titles), "tracks_owned": 0,
                     "tracks_unmatched": 0, "albums_marked": 1,
-                    "unmatched": []}
+                    "tracks_resolved_loose": 1, "unmatched": []}
 
         db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist",
@@ -312,6 +312,8 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
         self.assertEqual(sorted(hooked), [(1, ["T1", "T2"]), (2, ["T3"])])
         self.assertEqual(summary["tracks_matched"], 3)
         self.assertEqual(summary["albums_marked"], 2)
+        # Summed across artists like every other tally, not per hook call.
+        self.assertEqual(summary["tracks_resolved_loose"], 2)
         # Tracks mode never floods the Wanted page, whatever scope was posted.
         self.assertEqual(db.wanted_calls, [])
         self.assertNotIn("popular_albums_marked", summary)
