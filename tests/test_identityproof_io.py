@@ -20,7 +20,7 @@ import artistresolve
 import identityproof
 import referenceset
 import sync
-from sources import SourceUnavailable
+from sources import RateLimiter, SourceUnavailable
 from sources.discogs import DiscogsClient
 from sources.musicbrainz import MusicBrainzClient
 
@@ -1107,6 +1107,10 @@ class _FakeSession:
 
 def _over_http(client, outcomes):
     client._pool._lanes[0].session = _FakeSession(outcomes)
+    # Real clients ship min_sleep=1.0, so a faked request still slept a real
+    # second. The throttle is tested in test_base_client; here it only costs.
+    for lane in client._pool._lanes:
+        lane.limiter = RateLimiter(min_sleep=0, max_sleep=0)
     return client
 
 

@@ -18,7 +18,9 @@ from pathlib import Path
 import sync
 from db import Database
 from sources import RemoteAlbum
-from tests.test_sync import _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry
+from tests.test_sync import (
+    _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry, _stub_art_cache,
+)
 
 PUNK = "11111111-1111-4111-8111-111111111111"
 DNB = "22222222-2222-4222-8222-222222222222"
@@ -42,6 +44,10 @@ class SplitAcceptanceTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db = Database(str(Path(self._tmp.name) / "t.db"))
         self.db.init()
+        # sync_artist warms the art cache for real at the end, and these
+        # fixture albums carry MB release-group ids -- so it was making live
+        # HTTPS requests to coverartarchive.org.
+        _stub_art_cache(self)
         self.reg = _FakeRegistry(
             order=("musicbrainz", "deezer"),
             musicbrainz=_PerIdMB({

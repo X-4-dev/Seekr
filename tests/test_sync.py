@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import art_cache
@@ -343,6 +344,26 @@ class CollectHelpersTest(unittest.TestCase):
         self.assertEqual(set(catalog.values()), {55})
 
 
+def _stub_art_cache(case):
+    """Neutralise the art-cache warm-up for a fixture that runs sync_artist.
+
+    `sync_artist` ends in `_warm_art_for_artist`, which builds a REAL
+    `ArtCache` and fetches every album's cover. A fixture album carrying an
+    `mb_release_group_id` gets a Cover Art Archive URL derived from it, so
+    these tests were opening live HTTPS connections to coverartarchive.org --
+    a couple of seconds each (most of it building an SSL context), and a
+    dependency on the internet that no assertion here wants. Warming failures
+    are swallowed, so nothing ever went red to say so.
+
+    Tests that are actually ABOUT warming patch `art_cache.cache_for`
+    themselves inside the test; that patch nests inside this one and wins.
+    """
+    patcher = patch("art_cache.cache_for",
+                    return_value=SimpleNamespace(warm=lambda *a, **kw: 0))
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class _SyncDBFixture(unittest.TestCase):
     def setUp(self):
         # ignore_cleanup_errors: sync_all_artists runs work on pool threads,
@@ -354,6 +375,7 @@ class _SyncDBFixture(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
+        _stub_art_cache(self)
 
     def tearDown(self):
         self.db.close()

@@ -38,6 +38,7 @@ from db import Database
 from sources import RemoteAlbum
 from tests.test_sync import (
     _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry, _mb_candidate,
+    _stub_art_cache,
 )
 
 PUNK = "11111111-1111-4111-8111-111111111111"
@@ -75,6 +76,10 @@ class _LayerFixture(unittest.TestCase):
         # are what an operator falls back to when the gate is off, and the
         # whole point of this module is that each must hold on its own.
         self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+        # These tests drive add_and_sync_artist, whose last step warms the art
+        # cache for real -- the fixture albums carry MB release-group ids, so
+        # it was making live HTTPS requests to coverartarchive.org.
+        _stub_art_cache(self)
 
     def tearDown(self):
         self.db.close()

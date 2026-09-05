@@ -32,6 +32,13 @@ class DbSweepBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db_path = os.path.join(self.tmp.name, "seekr.db")
         conn = sqlite3.connect(self.db_path)
+        # Migration bookkeeping commits once per migration, so on the default
+        # rollback journal a fresh fixture DB costs ~1.8s of fsync -- more than
+        # the checks being tested. `Database.init()` never pays this because it
+        # opens WAL first; do the same here and drop durability entirely, which
+        # a temp-directory fixture has no use for. Measured: 1.77s -> 0.10s.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=OFF")
         migrations.run(conn)
         conn.commit()
         conn.close()

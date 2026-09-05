@@ -42,6 +42,10 @@ ALBUMS = {
 def _make_sqlite_fixture(tmpdir) -> str:
     path = os.path.join(tmpdir, "seekr.db")
     conn = sqlite3.connect(path)
+    # See test_diag_db_checks: WAL + no durability turns a ~1.8s fixture build
+    # into ~0.10s. Nothing here outlives the temp directory.
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=OFF")
     migrations.run(conn)
     for a in ARTISTS:
         conn.execute(
@@ -103,6 +107,11 @@ class ProviderContractTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        # shutdown() only stops serve_forever; without this the listening
+        # socket stays bound for the rest of the session. Confirmed on a full
+        # run: the port was still in LISTEN while test_web_routes ran.
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
         cls.tmp.cleanup()
 
     def providers(self):

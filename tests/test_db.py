@@ -86,6 +86,11 @@ class InitTest(_DBFixture):
             path = Path(tmp) / "test.db"
             conn = sqlite3.connect(str(path))
             try:
+                # Raw connection, so none of Database.init()'s pragmas apply
+                # and every migration's commit fsyncs: ~1.8s for the chain.
+                # A temp-directory fixture has no use for durability.
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=OFF")
                 migrations._ensure_migrations_table(conn)
                 for name, fn, _ in migrations.MIGRATIONS:
                     if name == "011_artists_normalized_name":

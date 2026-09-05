@@ -697,8 +697,16 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
             parse.side_effect = parse_raises
         # Journal lookups are patched rather than left live: unpatched they
         # would read whatever this host happens to have under XDG_CACHE_HOME.
+        # `load_artist_blocks` is patched for a sharper reason: it is the one
+        # step of the wiring that talks to the network. It swallows its own
+        # failures, so left live it does not fail the test -- it just spends
+        # ~40s per test on connect retries to SEEKR_URL whenever `cli._client`
+        # is already warm from an earlier test file. That is invisible when
+        # this file runs alone and was half the suite's runtime in order.
         with patch.object(cli, "_require_collection_deps",
                           return_value=(None, None, None, None)), \
+             patch.object(cli, "load_artist_blocks",
+                          return_value="blocklist: stubbed"), \
              patch.object(cli, "_load_scan_cache", return_value=cached) as load, \
              patch.object(cli, "_load_scan_journal",
                           return_value=journal) as load_journal, \

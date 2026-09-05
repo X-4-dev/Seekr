@@ -115,6 +115,10 @@ class ManifestDriftTest(FilesSweepBase):
     def _make_db(self, relpath="01 track.mp3", size=100):
         db_path = os.path.join(self.tmp.name, "seekr.db")
         conn = sqlite3.connect(db_path)
+        # See test_diag_db_checks: WAL + no durability turns a ~1.8s fixture
+        # build into ~0.10s. Nothing here outlives the temp directory.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=OFF")
         migrations.run(conn)
         cur = conn.execute(
             "INSERT INTO artists (source, source_artist_id, name, "

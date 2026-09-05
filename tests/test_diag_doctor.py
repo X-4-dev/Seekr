@@ -60,6 +60,12 @@ class DoctorBase(unittest.TestCase):
     def make_db(self):
         path = os.path.join(self.tmp.name, "seekr.db")
         conn = sqlite3.connect(path)
+        # See test_diag_db_checks: on the default rollback journal the 39
+        # migrations fsync their way to ~1.8s per fixture DB. WAL plus no
+        # durability makes it ~0.10s, and a temp-directory DB has nothing to
+        # be durable about.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=OFF")
         migrations.run(conn)
         conn.commit()
         conn.close()

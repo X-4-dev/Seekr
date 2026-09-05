@@ -22,6 +22,7 @@ from unittest.mock import patch
 import requests
 
 from sources import SourceUnavailable, musicbrainz
+from sources import RateLimiter
 from sources.lookupcache import clear_all_caches
 from sources.musicbrainz import (
     MusicBrainzClient,
@@ -69,6 +70,12 @@ def _client_over_http(outcomes) -> MusicBrainzClient:
     """
     client = _make_client()
     client._pool._lanes[0].session = _FakeSession(outcomes)
+    # The session is fake but the rate limiter is not: MB ships min_sleep=1.0,
+    # so every faked request still slept a real second. Zero it the way
+    # test_base_client does -- the throttle has its own tests, and paying it
+    # here only measures time.sleep.
+    for lane in client._pool._lanes:
+        lane.limiter = RateLimiter(min_sleep=0, max_sleep=0)
     return client
 
 

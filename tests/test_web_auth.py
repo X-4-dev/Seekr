@@ -9,8 +9,10 @@ covered by the manual smoke test, not here.
 
 from __future__ import annotations
 
+import importlib.util
 import unittest
 
+import webauth
 from webauth import (
     ROLE_ADMIN,
     ROLE_DOWNLOADER,
@@ -197,6 +199,48 @@ class HelperTest(unittest.TestCase):
 
 
 class PasswordHashTest(unittest.TestCase):
+    def test_the_shipped_module_hashes_at_the_owasp_floor(self):
+        """tests/conftest.py rewrites `webauth._hash_iterations` to a token
+        value so the ~3,800 tests that only need a session cookie don't each
+        spend seconds on key stretching. That override must never be able to
+        hide a weakened default, so this loads a PRISTINE copy of the module
+        from source -- untouched by conftest -- and checks what it ships with.
+        """
+        spec = importlib.util.spec_from_file_location(
+            "_webauth_pristine", webauth.__file__)
+        pristine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pristine)
+        self.assertGreaterEqual(pristine._PBKDF2_ITERATIONS, 600_000,
+                                "the shipped work factor is below the OWASP "
+                                "2023 floor for PBKDF2-HMAC-SHA256")
+        self.assertEqual(pristine._hash_iterations,
+                         pristine._PBKDF2_ITERATIONS,
+                         "hash_password's default work factor must be the "
+                         "shipped constant, not something weaker")
+
+    def test_hash_password_reads_the_work_factor_at_call_time(self):
+        """The override in conftest only works because the default is resolved
+        per call rather than bound to the function at import."""
+        saved = webauth._hash_iterations
+        webauth._hash_iterations = 12_345
+        try:
+            stored = hash_password("hunter2longenough")
+        finally:
+            webauth._hash_iterations = saved
+        self.assertEqual(stored.split("$")[1], "12345")
+
+    def test_a_hash_carries_the_work_factor_it_was_made_with(self):
+        """Why lowering the factor for tests is safe at all: verification
+        reads the count out of the stored string rather than a constant, so
+        hashes made at different factors all keep verifying."""
+        for iterations in (1_000, 4_321, 9_999):
+            with self.subTest(iterations=iterations):
+                stored = hash_password("hunter2longenough",
+                                       iterations=iterations)
+                self.assertEqual(stored.split("$")[1], str(iterations))
+                self.assertTrue(verify_password("hunter2longenough", stored))
+                self.assertFalse(verify_password("wrong", stored))
+
     def test_roundtrip_accepts_correct_password(self):
         stored = hash_password("hunter2longenough")
         self.assertTrue(verify_password("hunter2longenough", stored))

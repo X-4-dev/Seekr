@@ -6421,6 +6421,29 @@ class FleetPanelTest(_RouteFixture):
     registered stack appears, including the ones fleet.status cannot query --
     a row that silently vanishes is worse than one reading "no URL set"."""
 
+    def setUp(self):
+        super().setUp()
+        # The fixture workers have hostnames like http://a:8265, so an
+        # unpatched fleet.status spent seconds per test resolving names that
+        # do not exist. This returns exactly what the failed lookup returned,
+        # instantly. Tests below that need a different reachability picture
+        # patch it again inside the test.
+        def _unreachable(base_url, **kw):
+            # Mirrors downloader.status's own two failure shapes rather than
+            # collapsing them: `configured` is what the template reads to say
+            # "no URL set", so a stub that always claimed True would quietly
+            # rewrite the assertion in
+            # test_a_worker_that_claimed_before_being_registered_is_shown.
+            if not base_url:
+                return {"configured": False, "reachable": False,
+                        "error": "downloader not configured: set SOULARR_URL"}
+            return {"configured": True, "reachable": False,
+                    "error": "connection failed"}
+
+        patcher = patch.object(web.downloader, "status", _unreachable)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_panel_lists_each_worker(self):
         self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
         self.db.upsert_worker("stack-beta", base_url="http://b:8265")

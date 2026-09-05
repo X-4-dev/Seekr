@@ -28,7 +28,7 @@ from unittest.mock import patch
 import requests
 
 from matching import normalize_title
-from sources import SourceUnavailable
+from sources import RateLimiter, SourceUnavailable
 from sources.lookupcache import clear_all_caches
 from sources.discogs import (
     DiscogsClient,
@@ -99,6 +99,12 @@ def _client_over_http(outcomes) -> DiscogsClient:
     """
     client = _make_client()
     client._pool._lanes[0].session = _FakeSession(outcomes)
+    # The session is fake but the rate limiter is not: Discogs ships
+    # min_sleep=1.0, so every faked request still slept a real second. Zero it
+    # the way test_base_client does -- the throttle has its own tests, and
+    # paying it here only measures time.sleep.
+    for lane in client._pool._lanes:
+        lane.limiter = RateLimiter(min_sleep=0, max_sleep=0)
     return client
 
 

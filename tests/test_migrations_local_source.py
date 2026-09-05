@@ -23,6 +23,12 @@ class LocalSourceMigrationTest(unittest.TestCase):
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
+        # m033 rebuilds the artists table, so this fixture has to be on disk
+        # rather than :memory: like the other migration tests. That means it
+        # pays the migration runner's per-migration commit: ~1.8s on the
+        # default rollback journal, ~0.10s under WAL with durability off.
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=OFF")
 
     def tearDown(self):
         self.conn.close()

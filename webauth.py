@@ -84,9 +84,19 @@ _PBKDF2_ALGO = "pbkdf2_sha256"
 _PBKDF2_ITERATIONS = 600_000  # OWASP 2023 floor for PBKDF2-HMAC-SHA256
 _SALT_BYTES = 16
 
+#: The work factor `hash_password` actually applies. A separate name from the
+#: constant above so the test suite can lower it: 600k iterations is ~0.8s per
+#: hash, and a route fixture that creates two users and then logs in pays that
+#: three times PER TEST -- measured at ~200s, a fifth of the whole suite. Only
+#: tests/conftest.py rewrites this; production always runs at
+#: `_PBKDF2_ITERATIONS`, and that floor is asserted independently of it.
+_hash_iterations = _PBKDF2_ITERATIONS
 
-def hash_password(password: str, *, iterations: int = _PBKDF2_ITERATIONS) -> str:
+
+def hash_password(password: str, *, iterations: int | None = None) -> str:
     """Return a self-describing PBKDF2 hash string for `password`."""
+    if iterations is None:
+        iterations = _hash_iterations
     salt = secrets.token_bytes(_SALT_BYTES)
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), salt, iterations
