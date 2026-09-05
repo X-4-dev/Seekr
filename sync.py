@@ -525,11 +525,16 @@ def fetch_tracks_only_for_artist(
     artist_id: int,
     *,
     track_scope: str = "missing",
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> int:
     """
     Fetch tracks for an artist's albums (selected by `track_scope`) that
     don't have tracks yet, WITHOUT re-paginating their discography from any
     source.
+
+    `album_executor` is the shared album pool, when the caller has one; None
+    builds a short-lived pool for this artist alone (see
+    `_fetch_tracks_for_artist`).
 
     `track_scope` is one of "missing" (monitored/unowned, the default),
     "owned", or "all" — see db.get_track_candidates.
@@ -569,6 +574,7 @@ def fetch_tracks_only_for_artist(
 
     fetched = _fetch_tracks_for_artist(
         sources, db, artist, missing, deezer_catalog,
+        executor=album_executor,
     )
     # Newly landed tracks may expose same-release duplicates to collapse.
     _dedupe_artist_safe(db, artist_id)
@@ -1950,6 +1956,7 @@ def add_and_sync_artist(
     origins: Optional[dict] = None,
     drop_if_empty: bool = False,
     reference_set: Optional[dict] = None,
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1975,6 +1982,12 @@ def add_and_sync_artist(
     May raise ValueError (via find_artist_by_any_cross_ref) when the supplied
     cross-refs point at conflicting existing rows — callers decide how to
     surface that.
+
+    `album_executor` is handed to the initial sync's track fetch. Supply it
+    from a bulk caller — one shared pool for the whole run, as
+    sync_all_artists does — or the sync builds a fresh short-lived pool for
+    this one artist. A single-artist caller (POST /artists, the Add page)
+    leaves it None, where a per-call pool is the right answer.
 
     `origins` overrides where a *supplied* cross-ref id came from (see
     artistresolve.ORIGINS). Anything passed as an argument defaults to
@@ -2334,7 +2347,9 @@ def add_and_sync_artist(
         }
 
     try:
-        report = sync_artist(sources, db, artist_id)
+        report = sync_artist(
+            sources, db, artist_id, album_executor=album_executor,
+        )
     except Exception:
         db.remove_artist(artist_id)
         log.exception("initial sync failed for %s, rolled back", name)
@@ -3449,6 +3464,7 @@ def want_popular_for_artist(
     artist_id: int,
     *,
     top_n: Optional[int] = None,
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> dict:
     """Mark wanted the albums best containing the artist's top-N most-
     streamed tracks (Last.fm, Deezer fallback).
@@ -3498,7 +3514,7 @@ def want_popular_for_artist(
         }
     groups = _group_title_variants(titles, n)
     stats = _want_albums_containing_track_groups(
-        sources, db, artist_id, groups,
+        sources, db, artist_id, groups, album_executor=album_executor,
     )
     # Distinct SONGS, not raw titles — the over-fetched spellings are an
     # implementation detail and must not inflate what the panel reports.
@@ -3684,6 +3700,8 @@ def _want_albums_containing_tracks(
     db: Database,
     artist_id: int,
     titles: list[str],
+    *,
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> dict:
     """Mark wanted the albums of `artist_id` that best contain `titles` —
     shared by the Spotify importer's tracks mode and the popular-wanted
@@ -3709,6 +3727,7 @@ def _want_albums_containing_tracks(
     """
     return _want_albums_containing_track_groups(
         sources, db, artist_id, [[title] for title in titles],
+        album_executor=album_executor,
     )
 
 
@@ -3717,6 +3736,8 @@ def _want_albums_containing_track_groups(
     db: Database,
     artist_id: int,
     groups: list[list[str]],
+    *,
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> dict:
     """``_want_albums_containing_tracks`` over groups of spellings.
 
@@ -3737,7 +3758,9 @@ def _want_albums_containing_track_groups(
     # is non-fatal: match against whatever listings exist.
     if db.artist_needs_track_sync(artist_id):
         try:
-            fetch_tracks_only_for_artist(sources, db, artist_id)
+            fetch_tracks_only_for_artist(
+                sources, db, artist_id, album_executor=album_executor,
+            )
         except Exception:
             log.exception("track fetch failed for artist %s", artist_id)
 
@@ -5286,7 +5309,9 @@ def _import_artist_list(
         db.set_monitor_mode(artist_id, "all")
         if db.artist_needs_track_sync(artist_id):
             try:
-                fetch_tracks_only_for_artist(sources, db, artist_id)
+                fetch_tracks_only_for_artist(
+                    sources, db, artist_id, album_executor=album_ex,
+                )
             except Exception:
                 log.exception("track fetch failed for %s", name)
         db.set_wanted_for_artist(artist_id, True)
@@ -5304,6 +5329,7 @@ def _import_artist_list(
         db.set_monitor_mode(artist_id, "all")
         return want_popular_for_artist(
             sources, db, artist_id, top_n=popular_top_n,
+            album_executor=album_ex,
         )
 
     def _do(artist: dict) -> dict:
@@ -5325,6 +5351,7 @@ def _import_artist_list(
                 mb_id=artist["mbid"],
                 monitor_mode=monitor_mode,
                 drop_if_empty=True,
+                album_executor=album_ex,
             )
         else:
             # LastFM didn't supply an MBID — try name-based resolution across
@@ -5360,6 +5387,7 @@ def _import_artist_list(
                     monitor_mode=monitor_mode,
                     origins={"mb_id": artistresolve.ORIGIN_NAME},
                     drop_if_empty=True,
+                    album_executor=album_ex,
                 )
             else:
                 # A4b replaces what used to stand here: bare Deezer-then-
@@ -5433,6 +5461,7 @@ def _import_artist_list(
                                if bridged_source == "deezer" else None),
                     monitor_mode=monitor_mode,
                     drop_if_empty=True,
+                    album_executor=album_ex,
                 )
 
         if result["status"] in ("empty", "anchor_refused"):
@@ -5455,7 +5484,10 @@ def _import_artist_list(
         # carry on rather than failing the whole entry.
         if not is_new and resync_existing:
             try:
-                sync_artist(sources, db, result["artist_id"])
+                sync_artist(
+                    sources, db, result["artist_id"],
+                    album_executor=album_ex,
+                )
             except Exception:
                 log.exception("re-sync failed for %s", artist["name"])
         # A monitor-all import lands each artist's unowned albums on the
@@ -5513,7 +5545,26 @@ def _import_artist_list(
             log.exception("import progress callback failed")
 
     _report_progress()
+    # Two pools, the same shape sync_all_artists uses (see its docstring).
+    #
+    # `album_ex` is ONE album-fetch pool for the whole import, handed down to
+    # every add/sync/want call below — the closures above close over it, and
+    # it is bound here, before any of them can run. Without it each artist
+    # built its own short-lived pool inside _fetch_tracks_for_artist: roughly
+    # 13 thread creations per artist at PROXY_IP_COUNT=13, so ~13,000 for a
+    # 1,000-artist import that never needs more than 13 threads at a time.
+    # Sharing it also bounds track-fetch concurrency globally rather than
+    # per artist, which is the point sync_all_artists makes: a single
+    # prolific artist saturates the proxy instead of trickling albums out one
+    # per rate-limit tick.
+    #
+    # The album pool is created OUTSIDE (and so outlives) the artist pool:
+    # the inner `with` drains every artist task before the album pool shuts
+    # down, so no album future is left orphaned. No deadlock is possible
+    # because album tasks never submit back into either pool.
     with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="trk",
+    ) as album_ex, ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="lastfm",
     ) as ex:
         futures = {ex.submit(_do, a): a for a in addable}

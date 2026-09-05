@@ -1168,7 +1168,7 @@ class ImportLastfmTagTest(unittest.TestCase):
 
         calls = []
 
-        def _fake_popular(sources, db, artist_id, *, top_n=None):
+        def _fake_popular(sources, db, artist_id, *, top_n=None, **kw):
             calls.append((artist_id, top_n))
             if artist_id == 11:  # no popularity data anywhere
                 return {"tracks_matched": 0, "tracks_owned": 0,
@@ -1243,7 +1243,7 @@ class ImportLastfmTagTest(unittest.TestCase):
 
         calls = []
 
-        def _fake_popular(sources, db, artist_id, *, top_n=None):
+        def _fake_popular(sources, db, artist_id, *, top_n=None, **kw):
             calls.append(top_n)
             return {"tracks_matched": 0, "tracks_owned": 0,
                     "tracks_unmatched": 0, "albums_marked": 0,

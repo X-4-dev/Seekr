@@ -239,7 +239,7 @@ class ImportSpotifyArtistsModeTest(unittest.TestCase):
         db = _FakeDb()
         calls = []
 
-        def _fake_popular(sources, db_, artist_id, *, top_n=None):
+        def _fake_popular(sources, db_, artist_id, *, top_n=None, **kw):
             calls.append((artist_id, top_n))
             return {"tracks_matched": 1, "tracks_owned": 0,
                     "tracks_unmatched": 0, "albums_marked": 1,

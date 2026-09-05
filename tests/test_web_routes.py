@@ -2732,7 +2732,7 @@ class AddArtistRouteTest(_RouteFixture):
     # monitored, unowned release in so set_wanted_for_artist has something to
     # flip, and returns a report shaped like the real one.
     @staticmethod
-    def _fake_sync(sources, db, artist_id):
+    def _fake_sync(sources, db, artist_id, **kw):
         db.upsert_albums(artist_id, [{
             "title": "Rec", "year": 2020, "thumb": None,
             "release_type": "Album", "source": "discogs", "source_priority": 0,
