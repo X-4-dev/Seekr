@@ -184,6 +184,49 @@ class SummaryFixtureMatchesTheRealShapeTest(unittest.TestCase):
             f"tests/_summary() is missing {sorted(missing)} -- add them, or "
             f"every panel test fails at once for an unrelated-looking reason")
 
+    def test_the_fixture_carries_the_conditional_buckets_too(self):
+        """The blind spot the literal scrape above had.
+
+        `want_scope='popular'` adds its buckets through
+        `summary.update({...})`, at a different indent and outside the
+        literal — so the regex above never saw them, `_summary()` never
+        carried them, and because the panels guard the block on
+        `popular_albums_marked is defined`, StrictUndefined made the guard
+        FALSE rather than raising. The whole popular-scope block therefore
+        rendered in production and in no test at all, silently, for as long
+        as it has existed. Parsed rather than pattern-matched so a reindent
+        cannot reopen the hole.
+        """
+        import ast
+        import inspect
+        import sync
+        tree = ast.parse(inspect.getsource(sync._import_artist_list))
+        update_keys = set()
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "update"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "summary"):
+                continue
+            for arg in node.args:
+                if isinstance(arg, ast.Dict):
+                    update_keys |= {
+                        k.value for k in arg.keys
+                        if isinstance(k, ast.Constant)
+                        and isinstance(k.value, str)
+                    }
+            update_keys |= {kw.arg for kw in node.keywords if kw.arg}
+        self.assertTrue(update_keys, "found no summary.update() call")
+        # These are conditional buckets, so the POPULAR fixture is the one
+        # that must carry them -- _summary() is a run that had no such scope.
+        missing = update_keys - set(_popular_summary())
+        self.assertEqual(
+            missing, set(),
+            f"tests/_popular_summary() is missing {sorted(missing)} -- the "
+            f"panels read them, and under StrictUndefined a missing one "
+            f"silently turns the whole block off instead of failing")
+
 
 class NamesakeRowTest(unittest.TestCase):
     """The quiet half of the ambiguity problem.
