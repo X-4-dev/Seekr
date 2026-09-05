@@ -10,8 +10,12 @@ normal artist-add flow keyed on each artist's MusicBrainz id:
   - "who is similar to this artist?" (`artist.getSimilar`) — the
     similar-artists importer.
 
-Mirrors Lidarr's Last.fm import lists: a single call returning up to `limit`
-artists, each with a name and an (often empty) MusicBrainz id.
+Both answer with a ranked list of artists, each a name and an (often empty)
+MusicBrainz id — the shape Lidarr's Last.fm import lists use. How deep that
+list goes is the one place the two methods differ, and it is not our choice to
+make: `tag.gettopartists` paginates and runs to six figures, while
+`artist.getSimilar` serves 250 per seed and stops. See `PAGE_SIZE` and
+`SIMILAR_MAX`.
 """
 
 from __future__ import annotations
@@ -40,13 +44,24 @@ def _bio_to_text(raw: str) -> str:
 API_BASE = "https://ws.audioscrobbler.com/2.0/"
 SOURCE_NAME = "lastfm"
 
-# tag.gettopartists caps a single page at 1000 results (Lidarr uses the same
-# ceiling with a single, non-paged request). One request fetches everything.
-MAX_LIMIT = 1000
+# tag.gettopartists caps a single *page* at 1000 results — but it does
+# paginate, so the ranking itself is not capped at all. Measured 2026-09-05:
+# tag "rock" reports `@attr.total=126339` over `totalPages=127`, and page 11
+# returns real artists. This is a page size, not a ceiling; `top_artists_for_tag`
+# walks pages when the requested window reaches past the first one.
+PAGE_SIZE = 1000
 
-# The importer makes a single request per tag fetch, so rate limiting is
-# essentially irrelevant — but we still route through the lane/proxy system
-# for consistency with the other clients. Last.fm's own guidance is ~5 req/s;
+# artist.getSimilar is the opposite: a hard server-side ceiling of 250 that no
+# parameter lifts. Measured 2026-09-05 on Radiohead, Metallica, Aphex Twin and
+# The Beatles — limit=1000 and limit=5000 both return exactly 250, and `page=2`
+# returns the same 250 rows as page 1 (the method does not paginate). Asking
+# for more than this is silently truncated by Last.fm, so cap it here where the
+# caller's docstring can say so.
+SIMILAR_MAX = 250
+
+# A tag fetch is one request per 1000 artists, so rate limiting is rarely the
+# binding constraint — but we still route through the lane/proxy system for
+# consistency with the other clients. Last.fm's own guidance is ~5 req/s;
 # a modest floor stays well under that even if a caller loops tags.
 _LASTFM_FLOOR = 0.25
 _RATE_PROFILE_DEFAULT = dict(min_sleep=_LASTFM_FLOOR, max_sleep=2.0, headroom=5)
@@ -135,43 +150,92 @@ class LastfmClient(BaseClient):
 
         ``offset`` skips that many of the most-popular artists before the
         returned window, so a caller can reach lesser-known artists further down
-        the ranking. The single Last.fm request fetches ``offset + limit``
-        artists (capped at ``MAX_LIMIT``) and this returns the slice
-        ``[offset : offset + limit]``; the cap means the reachable ranking ends
-        at ``MAX_LIMIT``, so a large offset can yield fewer than ``limit``
-        artists (or none).
+        the ranking. **There is no ceiling on how deep that window may sit**: a
+        tag's ranking runs to six figures (measured: "rock" is 126,339 artists)
+        and this pages through ``tag.gettopartists`` to reach it.
+
+        The paging is lazy in both directions. A window that fits inside the
+        first page — which is every default-sized import — is still one request
+        for exactly ``offset + limit`` artists, unchanged. A deeper window jumps
+        straight to the page containing ``offset`` (so ``offset=5000`` costs one
+        request, not six) and then pulls whole ``PAGE_SIZE`` pages until the
+        window is covered. Paging stops early on a short page, which is how the
+        end of a tag announces itself, so a window past the end simply yields
+        fewer than ``limit`` artists (or none).
 
         Returns ``[]`` on a transport failure or a response without a usable
-        ``topartists.artist`` array (mirrors Lidarr's null-tolerant parser).
+        ``topartists.artist`` array (mirrors Lidarr's null-tolerant parser). A
+        failure *part way through* paging is not fatal: the pages already in
+        hand are windowed and returned, since a partial ranking is worth more to
+        an importer than nothing.
         """
         tag = (tag or "").strip()
         if not tag:
             return []
         limit = max(1, int(limit))
         offset = max(0, int(offset))
-        fetch = min(offset + limit, MAX_LIMIT)
+        end = offset + limit
 
-        data = self.get_json(
-            API_BASE,
-            params={
-                "method": "tag.gettopartists",
-                "tag": tag,
-                "limit": fetch,
-                "api_key": self._api_key,
-                "format": "json",
-            },
-        )
-        if not data:
-            return []
-
-        container = data.get("topartists")
-        if not isinstance(container, dict):
-            return []
-        artists = container.get("artist")
-        if not isinstance(artists, list):
-            return []
+        # One page is enough for the overwhelming majority of imports; keep that
+        # path byte-identical to the un-paged request it has always made (no
+        # `page` param at all) and only reach for paging when the window
+        # actually crosses the page boundary.
+        paged = end > PAGE_SIZE
+        per = PAGE_SIZE if paged else end
+        page = offset // PAGE_SIZE + 1 if paged else 1
+        # Rank of the first artist on the first page we ask for. The window is
+        # cut relative to this, not to rank 0, because the pages above it were
+        # never fetched.
+        base = (page - 1) * PAGE_SIZE
 
         out: list[dict] = []
+        seen = 0
+        while True:
+            params = {
+                "method": "tag.gettopartists",
+                "tag": tag,
+                "limit": per,
+                "api_key": self._api_key,
+                "format": "json",
+            }
+            if paged:
+                params["page"] = page
+
+            got = self._parse_tag_page(self.get_json(API_BASE, params=params), tag)
+            if got is None:
+                break
+            entries, raw = got
+            out.extend(entries)
+            seen += raw
+            # A page thinner than we asked for is the end of the tag. `raw`
+            # counts what Last.fm sent, not what parsed, so a page carrying a
+            # junk entry or two doesn't read as the end of the ranking.
+            if raw < per or base + seen >= end:
+                break
+            page += 1
+
+        start = offset - base
+        return out[start : start + limit]
+
+    def _parse_tag_page(self, data, tag: str):
+        """Map one ``tag.gettopartists`` body to ``(entries, raw_count)``.
+
+        ``None`` means the response was unusable (transport failure or a body
+        without a ``topartists.artist`` array) and paging should stop.
+        ``raw_count`` is the length of the array Last.fm actually sent, which is
+        what tells a short final page from a full one — ``len(entries)`` can't,
+        because nameless and non-dict entries are dropped.
+        """
+        if not data:
+            return None
+        container = data.get("topartists")
+        if not isinstance(container, dict):
+            return None
+        artists = container.get("artist")
+        if not isinstance(artists, list):
+            return None
+
+        entries: list[dict] = []
         for item in artists:
             if not isinstance(item, dict):
                 continue
@@ -179,7 +243,7 @@ class LastfmClient(BaseClient):
             if not name:
                 continue
             mbid = (item.get("mbid") or "").strip() or None
-            out.append({
+            entries.append({
                 "name": name,
                 "mbid": mbid,
                 # The reference set for an entry with no MBID. Costs nothing:
@@ -188,7 +252,7 @@ class LastfmClient(BaseClient):
                 "tags": [tag],
                 "seed_artist": None,
             })
-        return out[offset : offset + limit]
+        return entries, len(artists)
 
     def similar_artists(
         self, artist: str, limit: int = 25, *, offset: int = 0,
@@ -207,8 +271,13 @@ class LastfmClient(BaseClient):
         ``offset`` skips that many of the most-similar artists before the
         returned window, so a caller can reach lesser-known artists further down
         the ranking (``artist.getSimilar`` does not paginate, so this fetches
-        ``offset + limit`` — capped at ``MAX_LIMIT`` — and slices). The cap
-        means a large offset can yield fewer than ``limit`` artists (or none).
+        ``offset + limit`` — capped at ``SIMILAR_MAX`` — and slices).
+
+        Unlike the tag importer, that cap is **Last.fm's, not ours**, and no
+        amount of paging lifts it: the method serves at most 250 similar
+        artists per seed and ignores ``page`` entirely (see ``SIMILAR_MAX``).
+        A window reaching past rank 250 therefore yields fewer than ``limit``
+        artists, or none — asking for 500 gets you 250, from Last.fm.
 
         Returns ``[]`` on a transport failure or a response without a usable
         ``similarartists.artist`` array.
@@ -218,7 +287,7 @@ class LastfmClient(BaseClient):
             return []
         limit = max(1, int(limit))
         offset = max(0, int(offset))
-        fetch = min(offset + limit, MAX_LIMIT)
+        fetch = min(offset + limit, SIMILAR_MAX)
 
         data = self.get_json(
             API_BASE,
@@ -278,7 +347,7 @@ class LastfmClient(BaseClient):
             "method": "artist.gettoptracks",
             "api_key": self._api_key,
             "format": "json",
-            "limit": max(1, min(int(limit), MAX_LIMIT)),
+            "limit": max(1, min(int(limit), PAGE_SIZE)),
             "autocorrect": 1,
         }
         if mbid:

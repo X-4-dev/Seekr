@@ -19,12 +19,13 @@
   </label>
   <label class="field">
     <span>How many</span>
-    <input type="number" name="count" value="25" min="1" max="1000">
+    <input type="number" name="count" value="25" min="1" max="100000"
+           title="A tag's ranking is not capped — popular tags run well past 10,000 artists. Every artist imported is also fully synced, so a large number is hours of work.">
   </label>
   <label class="field field-narrow"
-         title="Skip this many of the tag's most-popular artists before importing — set it higher to reach lesser-known artists further down the list">
+         title="Skip this many of the tag's most-popular artists before importing — set it higher to reach lesser-known artists further down the list. A tag's ranking has no ceiling, so a skip of several thousand still lands on real artists.">
     <span>Skip</span>
-    <input type="number" name="skip" value="0" min="0" max="999">
+    <input type="number" name="skip" value="0" min="0" max="100000">
   </label>
   {# The options every importer shares become one labelled group, so the row
      reads as "what to import" then "how" rather than seven peers. #}

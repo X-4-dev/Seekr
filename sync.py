@@ -4988,6 +4988,56 @@ def _partition_by_identifier(
     return keep, skipped
 
 
+# Upper bound on `count`/`offset` for every list importer (the Last.fm tag and
+# similar-artists imports, and the two ListenBrainz sitewide charts). It exists
+# to stop a mistyped form field from queueing an unbounded background job, not
+# to express what a source can serve: the deepest real ranking we measured is
+# 126,339 (Last.fm tag "rock"), so this is not a practical constraint on any
+# import someone actually means to run.
+#
+# It is emphatically NOT the old 1000. That number was applied uniformly to
+# every importer while being wrong about all of them — too low for the tag
+# importer, which paginates to six figures, and too *high* for the other three,
+# whose real ceilings are the source's (250 for Last.fm similar artists, 1000
+# for both ListenBrainz sitewide rankings) and are documented on the clients
+# that enforce them. Those importers now return fewer rows than asked for and
+# say so in the summary, rather than being clamped by a number that pretended
+# to be their limit.
+#
+# Note what a large count actually costs: every matched artist is added AND
+# initial-synced against the rate-limited sources, so a 10,000-artist import is
+# hours of work, not a big response.
+MAX_IMPORT_COUNT = 100_000
+
+# How many names one result row lists before it stops and says "…and N more".
+# The counts beside the rows stay exact — only the expandable name list is cut,
+# the same treatment `popular_unmatched_tracks` already gets.
+#
+# This exists because lifting MAX_IMPORT_COUNT lifted the panel's size with it.
+# Measured by rendering the real template: 1,000 added names is a 27 KB panel
+# and 10,000 is 264 KB, with 10,000-plus-500-ambiguous reaching 1.39 MB. (The
+# panel is rendered once, at completion — a mid-run poll returns 204 — so this
+# is page weight and DOM size, not per-poll traffic.) The rows partition the
+# import, so capping each one bounds the whole page whatever the count.
+#
+# 1000 is deliberately not lower: it is exactly the old count ceiling, so no
+# import that was possible before this change displays any differently now.
+MAX_RESULT_NAMES = 1000
+
+# Ambiguity and namesake rows get a much tighter cap because each entry is far
+# heavier than a name — MusicBrainz candidates with disambiguation and release
+# counts, a live Add form carrying eight hidden fields, and a Hide form, about
+# 2.4 KB apiece against ~26 bytes for a name. 200 of them is still a 479 KB
+# page; 50 holds the worst case near 150 KB.
+#
+# 50 is also the honest number for what these rows are: a by-hand to-do list,
+# not a report. Nobody adjudicates 200 ambiguous names in one sitting, and the
+# row now tells the operator how to reach the rest. It matches the cap
+# `popular_unmatched_tracks` already uses for the same "long tail, show a
+# sample" reason.
+MAX_RESULT_DETAILS = 50
+
+
 def _import_artist_list(
     sources: SourceRegistry,
     db: Database,
@@ -5562,13 +5612,25 @@ def _import_artist_list(
         except Exception:
             log.exception("genre enrichment failed")
 
-    # Futures complete out of order; present each bucket alphabetically.
-    summary["added_names"].sort()
-    summary["already_existing_names"].sort()
-    summary["no_mbid_names"].sort()
-    summary["empty_names"].sort()
+    # Futures complete out of order; present each bucket alphabetically, then
+    # cut it to MAX_RESULT_NAMES. Sorting BEFORE the cut is what makes the cut
+    # meaningful: it keeps the alphabetical head rather than whichever names
+    # happened to finish first, so "…and N more" hides a knowable remainder
+    # instead of an arbitrary one. The counts are tallied separately and are
+    # untouched by this, so every row still reports its true size.
+    for key in (
+        "added_names", "already_existing_names", "no_mbid_names",
+        "empty_names", "anchor_refused_names", "blocked_names",
+    ):
+        summary[key] = sorted(summary[key])[:MAX_RESULT_NAMES]
+    summary["ambiguous_details"] = \
+        summary["ambiguous_details"][:MAX_RESULT_DETAILS]
+    summary["namesake_details"] = \
+        summary["namesake_details"][:MAX_RESULT_DETAILS]
     if want_scope == "popular":
-        summary["popular_no_data_names"].sort()
+        summary["popular_no_data_names"] = sorted(
+            summary["popular_no_data_names"]
+        )[:MAX_RESULT_NAMES]
         # Capped so a mostly-unmatched bulk import cannot balloon the panel;
         # the count beside it stays exact, and the row says how many it is
         # not showing. Same treatment the Spotify tracks mode gives its own.

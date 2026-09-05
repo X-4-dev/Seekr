@@ -1,0 +1,205 @@
+"""The UI route and the JSON API model must expose the same knobs.
+
+`web.py` and `main.py` are **parallel** consumers of `sync.py`, not layers: the
+UI does not call the JSON API, it imports `import_lastfm_tag` and friends
+directly, exactly as the API endpoints do. Nothing makes the two surfaces agree
+about which parameters they hand down, so a knob added to one can silently be
+missed on the other -- and was. Both Last.fm models went without an `offset`
+field while the UI route and both ListenBrainz models had one, which meant the
+JSON API could take a prefix of a tag ranking and nothing else. It went
+unnoticed until someone read the two files side by side.
+
+`tests/test_reference_set_contract.py` is the precedent: two hand-kept
+declarations of one thing drift, and nothing notices, so the tripwire has to be
+written by hand.
+
+This test compares the *parameter sets* of each pair. Names differ across the
+surfaces by design (a form field `skip` is the model's `offset`), and a few
+model fields are deliberately pinned by the UI rather than exposed, so both
+kinds of exception are declared below -- and each declaration is itself checked
+for staleness, because an allowlist nobody prunes eventually hides the very
+drift it was written to catch.
+"""
+
+from __future__ import annotations
+
+import inspect
+import unittest
+
+import annotated_types
+
+import main
+import web
+
+#: (label, web.py route function, main.py request model). Every importer that
+#: exists on both surfaces. Adding an importer to one surface and not the other
+#: is itself the bug this file is about, so a new entry here with a missing
+#: half should fail loudly rather than be quietly omitted from the list.
+IMPORTERS = [
+    ("lastfm-tag", "lastfm_import", "LastfmTagImportRequest"),
+    ("lastfm-similar", "lastfm_similar_import", "LastfmSimilarImportRequest"),
+    ("listenbrainz-chart", "listenbrainz_chart_import",
+     "ListenBrainzChartImportRequest"),
+    ("listenbrainz-releases-chart", "listenbrainz_releases_chart_import",
+     "ListenBrainzReleasesChartImportRequest"),
+    ("listenbrainz-library", "listenbrainz_library_import",
+     "ListenBrainzLibraryImportRequest"),
+    ("listenbrainz-fresh", "listenbrainz_fresh_import",
+     "ListenBrainzFreshImportRequest"),
+]
+
+#: Framework plumbing on the UI routes -- not knobs, and they have no model
+#: counterpart by definition. `csrf` is a browser-form concern; the JSON API
+#: authenticates with an API key instead.
+FRAMEWORK_PARAMS = frozenset({"request", "background_tasks", "csrf"})
+
+#: The same knob under two names. The UI says "skip" because that is what the
+#: form label reads; the model says "offset" because that is the importer's
+#: keyword. Mapped rather than renamed: renaming the form field would break
+#: every bookmarked import form, and renaming the model field would break the
+#: published API.
+ALIASES = {"skip": "offset"}
+
+#: Model fields the UI deliberately pins instead of exposing, with why. These
+#: are decisions, not gaps -- but they must be *stated*, because "the UI does
+#: not send this" is indistinguishable from "someone forgot" when you are
+#: reading two files in different directories.
+UI_PINNED = {
+    ("listenbrainz-fresh", "past"): (
+        "web.py hard-codes past=True. Turning it off yields *only* upcoming "
+        "releases, which is a niche mode the form does not offer; the UI "
+        "exposes the `future` checkbox on top of it instead."
+    ),
+}
+
+
+def _web_knobs(fn) -> set[str]:
+    """The UI route's parameters, minus plumbing, under the model's names."""
+    params = set(inspect.signature(fn).parameters) - FRAMEWORK_PARAMS
+    return {ALIASES.get(p, p) for p in params}
+
+
+def _model_knobs(model) -> set[str]:
+    return set(model.model_fields)
+
+
+class ImportSurfaceContractTest(unittest.TestCase):
+    def _pair(self, web_fn: str, model_name: str):
+        fn = getattr(web, web_fn, None)
+        model = getattr(main, model_name, None)
+        self.assertIsNotNone(fn, f"web.{web_fn} is gone -- update IMPORTERS")
+        self.assertIsNotNone(
+            model, f"main.{model_name} is gone -- update IMPORTERS")
+        return fn, model
+
+    def test_both_surfaces_expose_the_same_knobs(self):
+        for label, web_fn, model_name in IMPORTERS:
+            with self.subTest(importer=label):
+                fn, model = self._pair(web_fn, model_name)
+                ui, api = _web_knobs(fn), _model_knobs(model)
+                pinned = {f for (imp, f) in UI_PINNED if imp == label}
+
+                missing_from_api = ui - api
+                self.assertEqual(
+                    missing_from_api, set(),
+                    f"{label}: the UI accepts {sorted(missing_from_api)} but "
+                    f"main.{model_name} has no such field. Add it to the "
+                    f"model (and forward it), or add an alias if the API "
+                    f"already calls it something else.",
+                )
+
+                missing_from_ui = api - ui - pinned
+                self.assertEqual(
+                    missing_from_ui, set(),
+                    f"{label}: main.{model_name} accepts "
+                    f"{sorted(missing_from_ui)} but the UI route does not. "
+                    f"Add it to web.{web_fn}, or record it in UI_PINNED with "
+                    f"the reason the UI fixes it.",
+                )
+
+    def test_the_alias_map_is_still_load_bearing(self):
+        """A stale alias silently excuses a real mismatch. If a form field is
+        renamed to match its model, the alias must go."""
+        used = set()
+        for _, web_fn, _ in IMPORTERS:
+            fn = getattr(web, web_fn, None)
+            if fn is not None:
+                used |= set(inspect.signature(fn).parameters) & set(ALIASES)
+        self.assertEqual(
+            set(ALIASES) - used, set(),
+            "ALIASES maps names no UI route uses any more -- delete them.",
+        )
+
+    def test_the_pinned_list_is_still_load_bearing(self):
+        """Same hazard from the other direction: an exemption for a field the
+        UI has since started exposing (or that no longer exists) would hide the
+        next real omission."""
+        for (label, field), reason in UI_PINNED.items():
+            with self.subTest(importer=label, field=field):
+                entry = [i for i in IMPORTERS if i[0] == label]
+                self.assertTrue(entry, f"UI_PINNED names unknown importer {label}")
+                _, web_fn, model_name = entry[0]
+                fn, model = self._pair(web_fn, model_name)
+                self.assertIn(
+                    field, _model_knobs(model),
+                    f"{label}: UI_PINNED excuses {field!r}, which the model no "
+                    f"longer has. Delete the entry.",
+                )
+                self.assertNotIn(
+                    field, _web_knobs(fn),
+                    f"{label}: UI_PINNED excuses {field!r}, but the UI route "
+                    f"now accepts it. Delete the entry.",
+                )
+                self.assertTrue(reason.strip(), "an exemption needs a reason")
+
+
+class RankedImportBoundsTest(unittest.TestCase):
+    """The four ranked importers must bound `offset` at the depth their source
+    actually ranks to, taken from the shared constant rather than a literal.
+
+    This is the half of the contract a parameter-name comparison cannot see. A
+    hard-coded 249 or 999 in a model would pass every test above and then drift
+    the moment the measured ceiling changes -- and these ceilings are somebody
+    else's service, so they can change without warning. Pinning them to the
+    constants means one edit moves both surfaces together (the UI side is
+    asserted by test_web_routes.test_skip_is_capped_to_each_sources_reachable_depth,
+    which reads the same names).
+    """
+
+    #: model -> the constant its offset ceiling must be derived from. The tag
+    #: import has no source ceiling at all: a Last.fm tag paginates as deep as
+    #: it goes, so only the typo guard applies.
+    EXPECTED_OFFSET_CEILING = {
+        "LastfmTagImportRequest": lambda: main.MAX_IMPORT_COUNT,
+        "LastfmSimilarImportRequest": lambda: main.SIMILAR_MAX - 1,
+        "ListenBrainzChartImportRequest": lambda: main.LB_CHART_DEPTH - 1,
+        "ListenBrainzReleasesChartImportRequest":
+            lambda: main.LB_CHART_DEPTH - 1,
+    }
+
+    def _ceiling(self, model, field: str):
+        meta = model.model_fields[field].metadata
+        le = [m.le for m in meta if isinstance(m, annotated_types.Le)]
+        self.assertEqual(
+            len(le), 1, f"{model.__name__}.{field} has no single upper bound")
+        return le[0]
+
+    def test_offset_is_bounded_at_the_sources_real_depth(self):
+        for name, expected in self.EXPECTED_OFFSET_CEILING.items():
+            with self.subTest(model=name):
+                model = getattr(main, name)
+                self.assertEqual(self._ceiling(model, "offset"), expected())
+
+    def test_count_shares_one_generous_ceiling(self):
+        """`count` is bounded only by the typo guard everywhere, on purpose:
+        over-asking for a count is harmless (the source returns what it has),
+        while over-asking for an offset returns nothing at all."""
+        for name in self.EXPECTED_OFFSET_CEILING:
+            with self.subTest(model=name):
+                model = getattr(main, name)
+                self.assertEqual(
+                    self._ceiling(model, "count"), main.MAX_IMPORT_COUNT)
+
+
+if __name__ == "__main__":
+    unittest.main()

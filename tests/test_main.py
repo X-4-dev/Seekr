@@ -445,6 +445,129 @@ class LastfmImportEndpointsTest(_MainFixture):
         with self.assertRaises(ValidationError):
             main.LastfmSimilarImportRequest(artist="x", popular_top_n=101)
 
+    def test_deep_count_accepted_over_the_old_thousand(self):
+        """A Last.fm tag can hold six figures of artists (measured: 126,339 for
+        "rock"), so a five-figure count is a legitimate request."""
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_tag_endpoint(
+                main.LastfmTagImportRequest(tag="rock", count=10000),
+            )
+        self.assertEqual(imp.call_args.args[-1], 10000)
+
+    def test_count_past_the_ceiling_is_refused_by_the_model(self):
+        """This used to be a hand-rolled 400 raised inside the endpoint, which
+        meant the bound appeared nowhere in the OpenAPI schema and the same
+        mistake returned a different shape here than on the ListenBrainz
+        imports. It is a model constraint now, so it never reaches the
+        handler."""
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.LastfmTagImportRequest(
+                tag="rock", count=main.MAX_IMPORT_COUNT + 1)
+        with self.assertRaises(ValidationError):
+            main.LastfmSimilarImportRequest(
+                artist="Radiohead", count=main.MAX_IMPORT_COUNT + 1)
+        for model, seed in ((main.LastfmTagImportRequest, "tag"),
+                            (main.LastfmSimilarImportRequest, "artist")):
+            with self.subTest(model=model.__name__):
+                with self.assertRaises(ValidationError):
+                    model(**{seed: "x"}, count=0)
+
+    def test_a_blank_seed_is_refused_by_the_model(self):
+        """Whitespace-only too — the constraint strips before it measures, so
+        the endpoint can no longer be handed a seed it must remember to
+        strip."""
+        from pydantic import ValidationError
+        for model, seed in ((main.LastfmTagImportRequest, "tag"),
+                            (main.LastfmSimilarImportRequest, "artist")):
+            with self.subTest(model=model.__name__):
+                for blank in ("", "   ", "\t\n"):
+                    with self.assertRaises(ValidationError):
+                        model(**{seed: blank})
+                # And a real seed arrives already stripped.
+                self.assertEqual(
+                    getattr(model(**{seed: "  rock  "}), seed), "rock")
+
+    def test_offset_is_forwarded_to_both_lastfm_importers(self):
+        """The knob the JSON API never had. Without it a caller could only take
+        a prefix of a ranking that now runs to six figures."""
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_tag_endpoint(main.LastfmTagImportRequest(
+                tag="rock", count=25, offset=5000))
+        self.assertEqual(imp.call_args.kwargs["offset"], 5000)
+
+        with patch.object(main, "import_lastfm_similar",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_similar_endpoint(
+                main.LastfmSimilarImportRequest(
+                    artist="Radiohead", count=25, offset=200))
+        self.assertEqual(imp.call_args.kwargs["offset"], 200)
+
+    def test_offset_defaults_to_zero_so_existing_callers_are_unaffected(self):
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_tag_endpoint(
+                main.LastfmTagImportRequest(tag="rock"))
+        self.assertEqual(imp.call_args.kwargs["offset"], 0)
+
+    def test_offset_is_bounded_by_each_sources_real_depth(self):
+        """A tag paginates without limit, so only the typo guard bounds it.
+        artist.getSimilar serves 250 per seed, so 249 is the deepest rank that
+        exists — asking past it would import nothing."""
+        from pydantic import ValidationError
+        self.assertEqual(
+            main.LastfmTagImportRequest(
+                tag="rock", offset=main.MAX_IMPORT_COUNT).offset,
+            main.MAX_IMPORT_COUNT)
+        with self.assertRaises(ValidationError):
+            main.LastfmTagImportRequest(
+                tag="rock", offset=main.MAX_IMPORT_COUNT + 1)
+
+        self.assertEqual(
+            main.LastfmSimilarImportRequest(
+                artist="R", offset=main.SIMILAR_MAX - 1).offset, 249)
+        with self.assertRaises(ValidationError):
+            main.LastfmSimilarImportRequest(
+                artist="R", offset=main.SIMILAR_MAX)
+
+    def test_every_import_model_states_its_bounds_in_the_schema(self):
+        """The point of moving validation onto the models: a bound enforced by
+        a hand-rolled `if` is invisible to /docs and to generated clients, so
+        they cheerfully send a value the server will reject."""
+        schema = main.app.openapi()["components"]["schemas"]
+        for model in ("LastfmTagImportRequest", "LastfmSimilarImportRequest",
+                      "ListenBrainzChartImportRequest",
+                      "ListenBrainzReleasesChartImportRequest"):
+            with self.subTest(model=model):
+                props = schema[model]["properties"]
+                for field in ("count", "offset"):
+                    self.assertIn(field, props, f"{model}.{field} missing")
+                    self.assertIn("maximum", props[field])
+                    self.assertIn("minimum", props[field])
+
+    def test_listenbrainz_chart_count_and_offset_bounds(self):
+        """count and offset are bounded differently on purpose.
+
+        Over-asking on `count` is harmless — the chart returns everything it
+        has and the panel says how many that was. Over-asking on `offset` is
+        not: ListenBrainz ranks 1000 deep (measured — offset=999 returns one
+        row, offset=1000 returns none), so a larger offset yields an empty
+        import. The model refuses it rather than letting it silently return
+        nothing.
+        """
+        from pydantic import ValidationError
+        for model in (main.ListenBrainzChartImportRequest,
+                      main.ListenBrainzReleasesChartImportRequest):
+            with self.subTest(model=model.__name__):
+                ok = model(count=10000, offset=main.LB_CHART_DEPTH - 1)
+                self.assertEqual((ok.count, ok.offset), (10000, 999))
+                with self.assertRaises(ValidationError):
+                    model(count=main.MAX_IMPORT_COUNT + 1)
+                with self.assertRaises(ValidationError):
+                    model(offset=main.LB_CHART_DEPTH)
+
     def test_genre_backfill_endpoint_forwards_params(self):
         with patch.object(main, "enrich_library_genres",
                           return_value={"albums_tagged": 5}) as e:

@@ -87,7 +87,9 @@ Identifiers:
 
     seekr lastfm-tag-import <tag>            Discover and add the top artists for
                                                 a Last.fm tag (e.g. 'shoegaze').
-                                                --count N (1-1000, default 25);
+                                                --count N (default 25, no
+                                                practical ceiling -- a tag can
+                                                run to six figures);
                                                 --monitor-mode none|all|selected
                                                 (default all); --resync-existing
                                                 re-syncs artists already in the
@@ -171,6 +173,15 @@ from urllib3.util.retry import Retry
 BASE_URL = os.environ.get("SEEKR_URL", "http://localhost:8000").rstrip("/")
 API_KEY = os.environ.get("SEEKR_API_KEY", "")
 MUSIC_ROOT = os.environ.get("SEEKR_MUSIC_ROOT", "")
+
+# Upper bound on --count for the list importers, mirroring sync.MAX_IMPORT_COUNT
+# on the server (this CLI talks HTTP and shares no code with it, so the number
+# is duplicated deliberately -- the server rejects anything above it anyway).
+# It is a guard against a mistyped flag, not a statement about how deep a source
+# ranks: a Last.fm tag can run to six figures, while artist.getSimilar stops at
+# 250 and the ListenBrainz charts at 1000, so those two return fewer artists
+# than asked for and the summary says so.
+MAX_IMPORT_COUNT = 100_000
 
 MUSIC_EXTENSIONS = {
     ".mp3", ".flac", ".m4a", ".ogg", ".opus",
@@ -7126,7 +7137,8 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
     p.add_argument("tag", help="Last.fm tag name, e.g. 'shoegaze'")
     p.add_argument(
         "--count", type=int, default=25,
-        help="number of top artists to import (1-1000, default 25)",
+        help="number of top artists to import "
+             f"(1-{MAX_IMPORT_COUNT}, default 25)",
     )
     p.add_argument(
         "--monitor-mode", default="all",
@@ -7141,15 +7153,30 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
     )
     ns = p.parse_args(args)
 
-    if not (1 <= ns.count <= 1000):
-        error("--count must be between 1 and 1000")
+    if not (1 <= ns.count <= MAX_IMPORT_COUNT):
+        error(f"--count must be between 1 and {MAX_IMPORT_COUNT}")
 
-    # The server adds AND initial-syncs every matched artist in this one
-    # request, which can run well past the client's default 5-minute timeout
-    # for larger counts. Use a dedicated client sized to the import so the
-    # request rides out the whole run rather than timing out (and having the
-    # retry logic re-POST the import). Floor 600s; ~30s/artist; cap 1h.
-    timeout = max(600, min(ns.count * 30, 3600))
+    # The server adds AND initial-syncs every matched artist inside this one
+    # request and sends nothing until it is finished, so the socket read
+    # timeout is effectively a budget for the whole import. Size it to the job
+    # rather than using the client's 5-minute default. Floor 600s; ~30s/artist.
+    #
+    # A timeout here does NOT cancel the import. The endpoint is a sync `def`,
+    # so it runs in the threadpool and a client disconnect never reaches it:
+    # the artists keep landing while the CLI prints "import failed" and throws
+    # away the summary that says which ones were ambiguous or skipped. That is
+    # the failure this cap is sized to avoid -- a lie about the outcome, not a
+    # lost import. (It is not re-POSTed either way: SeekrClient's Retry lists
+    # only GET and DELETE for exactly that reason.)
+    #
+    # The cap was 3600s, which bit at --count 120 -- long before the old 1000
+    # ceiling, so deep-ish imports were already reporting false failures. 86400
+    # covers --count up to 2880. Past that the client still gives up early: a
+    # 10,000-artist import is ~83h of rate-limited work. Sizing a timeout off a
+    # guessed per-artist cost cannot fix that, and raising it further just moves
+    # the number -- the honest fix is for this endpoint to hand back a job id
+    # and let the CLI poll, the way the web UI's panel already does.
+    timeout = max(600, min(ns.count * 30, 86400))
     c = SeekrClient(BASE_URL, api_key=API_KEY, timeout=timeout)
     try:
         result = c.post("/import/lastfm-tag", {
@@ -7182,7 +7209,8 @@ def cmd_lastfm_similar_import(args: list[str]) -> None:
     p.add_argument("artist", help="seed artist name, e.g. 'Radiohead'")
     p.add_argument(
         "--count", type=int, default=25,
-        help="number of similar artists to import (1-1000, default 25)",
+        help="number of similar artists to import "
+             f"(1-{MAX_IMPORT_COUNT}, default 25)",
     )
     p.add_argument(
         "--monitor-mode", default="all",
@@ -7197,13 +7225,19 @@ def cmd_lastfm_similar_import(args: list[str]) -> None:
     )
     ns = p.parse_args(args)
 
-    if not (1 <= ns.count <= 1000):
-        error("--count must be between 1 and 1000")
+    if not (1 <= ns.count <= MAX_IMPORT_COUNT):
+        error(f"--count must be between 1 and {MAX_IMPORT_COUNT}")
 
     # Same long-running, add-and-sync-per-artist shape as the tag import: size
     # the client timeout to the import so it rides out the whole run rather than
-    # timing out mid-flight. Floor 600s; ~30s/artist; cap 1h.
-    timeout = max(600, min(ns.count * 30, 3600))
+    # timing out mid-flight. Floor 600s; ~30s/artist; cap 24h. See the tag
+    # import for what a timeout actually costs here (a false failure, not a
+    # cancelled import) and why the cap is a mitigation rather than a fix.
+    #
+    # This one is bounded in practice anyway: Last.fm serves 250 similar
+    # artists per seed and ListenBrainz 100, so --count above a few hundred
+    # cannot produce more work than the cap already covers.
+    timeout = max(600, min(ns.count * 30, 86400))
     c = SeekrClient(BASE_URL, api_key=API_KEY, timeout=timeout)
     try:
         result = c.post("/import/lastfm-similar", {

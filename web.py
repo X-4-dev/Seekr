@@ -70,6 +70,7 @@ from matching import display_name, normalize_title, strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
+from sources.lastfm import SIMILAR_MAX
 from sources.listenbrainz import (
     DEFAULT_FRESH_SORT,
     DEFAULT_SITEWIDE_RANGE,
@@ -77,7 +78,9 @@ from sources.listenbrainz import (
     MAX_FRESH_DAYS,
     SITEWIDE_RANGES,
 )
+from sources.listenbrainz import MAX_LIMIT as LB_CHART_DEPTH
 from sync import (
+    MAX_IMPORT_COUNT,
     add_and_sync_artist,
     backfill_similar_graph,
     default_parallel_artists,
@@ -1411,10 +1414,12 @@ def lastfm_import(
     if want_scope not in _WANT_SCOPES:
         want_scope = "all"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
-    count = max(1, min(count, 1000))
-    # Skip the first N by popularity; capped at 999 so at least one artist
-    # remains reachable under the source's rank-1000 ceiling.
-    skip = max(0, min(skip, 999))
+    count = max(1, min(count, MAX_IMPORT_COUNT))
+    # Skip the first N by popularity. Bounded only by MAX_IMPORT_COUNT: the
+    # tag ranking paginates as deep as the tag goes (measured: 126,339 artists
+    # for "rock"), so a skip of 5,000 reaches real artists rather than the end
+    # of a truncated list.
+    skip = max(0, min(skip, MAX_IMPORT_COUNT))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
@@ -1491,10 +1496,15 @@ def lastfm_similar_import(
     if want_scope not in _WANT_SCOPES:
         want_scope = "all"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
-    count = max(1, min(count, 1000))
-    # Skip the first N by similarity; capped at 999 so at least one artist
-    # remains reachable under the source's rank-1000 ceiling.
-    skip = max(0, min(skip, 999))
+    count = max(1, min(count, MAX_IMPORT_COUNT))
+    # Skip the first N by similarity, capped one short of the deepest rank
+    # that exists. Last.fm serves at most SIMILAR_MAX (250, measured) similar
+    # artists per seed and ignores `page`, so a larger skip does not reach
+    # lesser-known artists — it reaches nothing at all, and the panel would
+    # say "0 artists returned" with no hint that the number was the problem.
+    # Unlike `count`, over-asking here is not harmless: it is the difference
+    # between a short result and an empty one.
+    skip = max(0, min(skip, SIMILAR_MAX - 1))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     include_lb = include_listenbrainz.strip().lower() in (
@@ -1650,10 +1660,13 @@ def listenbrainz_chart_import(
     if want_scope not in _WANT_SCOPES:
         want_scope = "all"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
-    count = max(1, min(count, 1000))
-    # Skip the first N by listen count; capped at 999 so at least one artist
-    # remains reachable under the source's rank-1000 ceiling.
-    skip = max(0, min(skip, 999))
+    count = max(1, min(count, MAX_IMPORT_COUNT))
+    # Skip the first N by listen count, capped one short of LB's ranking depth
+    # for the same reason as the similar-artists import: LB computes a top
+    # LB_CHART_DEPTH (1000, measured — offset=999 returns one row, offset=1000
+    # returns none) and serves nothing past it, so a deeper skip is an empty
+    # panel rather than a deeper slice.
+    skip = max(0, min(skip, LB_CHART_DEPTH - 1))
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
@@ -1719,10 +1732,10 @@ def listenbrainz_releases_chart_import(
     if want_scope not in _WANT_SCOPES:
         want_scope = "none"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
-    count = max(1, min(count, 1000))
-    # Skip the first N by listen count; capped at 999 so at least one album
-    # remains reachable under the source's rank-1000 ceiling.
-    skip = max(0, min(skip, 999))
+    count = max(1, min(count, MAX_IMPORT_COUNT))
+    # Skip the first N by listen count. Same ListenBrainz ranking depth as the
+    # artist chart, so the same cap: past it there are no albums to reach.
+    skip = max(0, min(skip, LB_CHART_DEPTH - 1))
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 

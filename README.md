@@ -465,8 +465,8 @@ seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   --fallback-report PATH)
 
 seekr lastfm-tag-import <tag>          # Add the top artists for a Last.fm tag
-                                       #   (--count N, --skip N, --monitor-mode
-                                       #   MODE, --resync-existing)
+                                       #   (--count N, --monitor-mode MODE,
+                                       #   --resync-existing)
 seekr lastfm-similar-import <artist>   # Add the artists Last.fm considers
                                        #   similar to a seed artist
                                        #   (same options as lastfm-tag-import)
@@ -839,16 +839,20 @@ Artists anchored on MusicBrainz or Deezer before add-time Discogs resolution exi
 # Importers section for the full behaviour and the CLI equivalent.
 curl -X POST http://localhost:8000/import/lastfm-tag \
   -H "Content-Type: application/json" \
-  -d '{"tag": "shoegaze", "count": 50, "skip": 0, "monitor_mode": "all", "resync_existing": false}'
+  -d '{"tag": "shoegaze", "count": 50, "offset": 0, "monitor_mode": "all", "resync_existing": false}'
 
 # Add the artists Last.fm considers similar to a seed artist (same shape and
 # semantics as the tag import, seeded by a name instead of a tag).
 curl -X POST http://localhost:8000/import/lastfm-similar \
   -H "Content-Type: application/json" \
-  -d '{"artist": "Slowdive", "count": 30, "skip": 0, "monitor_mode": "all", "resync_existing": false}'
+  -d '{"artist": "Slowdive", "count": 30, "offset": 0, "monitor_mode": "all", "resync_existing": false}'
 ```
 
-`skip` (default `0`) pages past the first N results — handy for pulling a second batch from the same tag/seed without re-importing the ones you already have. Both endpoints run the work synchronously in the request and return the same `{requested, added, already_existing, no_mbid, failed}` summary (the similar import also echoes the resolved `seed_artist`).
+`offset` (default `0`) pages past the first N results — handy for pulling a second batch from the same tag/seed without re-importing the ones you already have. It is named `offset` on both endpoints, matching the ListenBrainz imports below; the web UI's form calls the same knob **Skip**.
+
+How deep it can go differs by source, because the ceiling is theirs, not seekr's. A Last.fm **tag** ranking paginates without limit — popular tags run past 100,000 artists — so `offset` is bounded only by the 100,000 typo guard `count` shares. **`artist.getSimilar` serves at most 250 artists per seed and ignores paging**, so `offset` there is capped at `249`; a larger value is refused (422) rather than quietly importing nothing.
+
+Both endpoints run the work synchronously in the request and return the same `{requested, added, already_existing, no_mbid, failed}` summary (the similar import also echoes the resolved `seed_artist`).
 
 ### Related-artists backfill
 
@@ -1277,8 +1281,8 @@ seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
 | Option | Default | Description |
 |---|---|---|
 | `tag` | — | The Last.fm tag to import (required) |
-| `--count` | `25` | How many top artists to import (1–1000) |
-| `--skip` | `0` | Offset into the tag's ranked list — skip the first N artists before taking `--count`. Lets you pull a second batch (`--skip 50 --count 50`) without re-importing the first. |
+| `--count` | `25` | How many top artists to import. Bounded at 100,000 as a typo guard, not by the source: a tag's ranking paginates and popular tags run past 100,000 artists. Every imported artist is also fully synced, so a five-figure count is hours of rate-limited work. |
+| — | — | **There is no `--skip` on the CLI.** To start part-way down a ranking, use the web UI's **Skip** box or the API's `offset` field. |
 | `--monitor-mode` | `all` | Monitor mode for added artists — `none`, `all`, or `selected`. `all` (the default) monitors every album of each imported artist; a large import will therefore mark many albums monitored at once. Use `selected` or `none` to add and sync the artists without auto-monitoring their albums. |
 | `--resync-existing` | off | Re-sync artists that are already in the library (refreshes their discographies to pick up releases added since their last sync). Off by default because each re-sync spends rate-limited source calls. |
 

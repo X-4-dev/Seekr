@@ -1485,7 +1485,10 @@ class LastfmImportRouteTest(_RouteFixture):
         self.assertEqual(imp.call_args.kwargs["offset"], 40)
 
     def test_skip_defaults_zero_and_clamps(self):
-        # Absent skip -> 0; a negative or over-cap value is clamped to [0, 999].
+        # Absent skip -> 0; a negative one clamps to 0. A deep skip is passed
+        # straight through: tag rankings run to six figures (measured 126,339
+        # for "rock"), so rank 5,000 is a real artist, not past the end. Only
+        # MAX_IMPORT_COUNT bounds it, and that is a typo guard.
         with self._no_csrf(), \
              patch.object(web, "import_lastfm_tag",
                           return_value=self._SUMMARY) as imp:
@@ -1502,7 +1505,85 @@ class LastfmImportRouteTest(_RouteFixture):
                 "/ui/lastfm", headers=_HEADERS,
                 data={"tag": "shoegaze", "skip": "5000"},
             )
-            self.assertEqual(imp.call_args.kwargs["offset"], 999)
+            self.assertEqual(imp.call_args.kwargs["offset"], 5000)
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "shoegaze", "skip": "99999999"},
+            )
+            self.assertEqual(
+                imp.call_args.kwargs["offset"], web.MAX_IMPORT_COUNT)
+
+    def test_skip_is_capped_to_each_sources_reachable_depth(self):
+        """Over-asking on `count` is harmless — you get what the source has.
+        Over-asking on `skip` is not: past a source's last rank the import is
+        empty, and the panel says "0 artists returned" without saying why. So
+        the two importers with a real ceiling clamp to it, and the tag import,
+        which has none, does not."""
+        cases = [
+            # url, patched fn, extra form fields, the source's ranking depth
+            # (None = no ceiling, so skip is bounded only by MAX_IMPORT_COUNT)
+            ("/ui/lastfm", "import_lastfm_tag", {"tag": "rock"}, None),
+            ("/ui/lastfm-similar", "import_lastfm_similar",
+             {"artist": "Radiohead"}, web.SIMILAR_MAX),
+            ("/ui/listenbrainz-chart", "import_listenbrainz_chart", {},
+             web.LB_CHART_DEPTH),
+            ("/ui/listenbrainz-releases-chart",
+             "import_listenbrainz_releases_chart", {}, web.LB_CHART_DEPTH),
+        ]
+        for url, fn, extra, depth in cases:
+            with self.subTest(url=url), self._no_csrf(), \
+                 patch.object(web, fn, return_value=self._SUMMARY) as imp:
+                # A skip past the source's last rank clamps back onto it.
+                self.client.post(
+                    url, headers=_HEADERS, data={**extra, "skip": "9999"},
+                )
+                got = imp.call_args.kwargs["offset"]
+                self.assertEqual(got, 9999 if depth is None else depth - 1)
+                # The clamp always leaves at least one rank reachable, which
+                # is the whole point: it must never produce an empty import.
+                if depth is not None:
+                    self.assertLess(got, depth)
+
+                # And nothing escapes the typo guard, ceiling or not.
+                self.client.post(
+                    url, headers=_HEADERS, data={**extra, "skip": "99999999"},
+                )
+                self.assertLessEqual(
+                    imp.call_args.kwargs["offset"], web.MAX_IMPORT_COUNT)
+
+    def test_capped_skip_still_reaches_a_real_rank(self):
+        """The clamped values are one short of each ceiling, so the deepest
+        skip the form allows still returns something."""
+        self.assertEqual(web.SIMILAR_MAX - 1, 249)
+        self.assertEqual(web.LB_CHART_DEPTH - 1, 999)
+
+    def test_count_is_not_capped_at_a_thousand(self):
+        """The cap that prompted this change: a tag with 10,000+ artists must
+        be importable in one run, on every one of the four list importers."""
+        cases = [
+            ("/ui/lastfm", "import_lastfm_tag", {"tag": "rock"}),
+            ("/ui/lastfm-similar", "import_lastfm_similar",
+             {"artist": "Radiohead"}),
+            ("/ui/listenbrainz-chart", "import_listenbrainz_chart", {}),
+            ("/ui/listenbrainz-releases-chart",
+             "import_listenbrainz_releases_chart", {}),
+        ]
+        for url, fn, extra in cases:
+            with self.subTest(url=url), self._no_csrf(), \
+                 patch.object(web, fn, return_value=self._SUMMARY) as imp:
+                self.client.post(
+                    url, headers=_HEADERS, data={**extra, "count": "10000"},
+                )
+                # `count` is the last positional arg on all four importers
+                # (sources, db[, seed], count) — pin that position rather
+                # than asking whether 10000 appears somewhere in the call.
+                self.assertEqual(imp.call_args.args[-1], 10000)
+                # Still bounded, so a mistyped field can't queue an
+                # unbounded background job.
+                self.client.post(
+                    url, headers=_HEADERS, data={**extra, "count": "99999999"},
+                )
+                self.assertEqual(imp.call_args.args[-1], web.MAX_IMPORT_COUNT)
 
     def test_want_scope_junk_and_top_n_out_of_range_fall_back(self):
         # Junk scope pins to "all" (today's implicit behavior); an

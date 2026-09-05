@@ -21,12 +21,13 @@
   </label>
   <label class="field">
     <span>How many</span>
-    <input type="number" name="count" value="25" min="1" max="1000">
+    <input type="number" name="count" value="25" min="1" max="100000"
+           title="Last.fm serves at most 250 similar artists per seed and ListenBrainz 100, so asking for more than a few hundred returns everything there is rather than the number you typed.">
   </label>
   <label class="field field-narrow"
-         title="Skip this many of the most-similar artists before importing — set it higher to reach lesser-known artists further down the list">
+         title="Skip this many of the most-similar artists before importing — set it higher to reach lesser-known artists further down the list. Last.fm ranks 250 similar artists per seed and no deeper, which is why this stops at 249.">
     <span>Skip</span>
-    <input type="number" name="skip" value="0" min="0" max="999">
+    <input type="number" name="skip" value="0" min="0" max="249">
   </label>
   {# The options every importer shares become one labelled group, so the row
      reads as "what to import" then "how" rather than eight peers. #}

@@ -147,6 +147,16 @@
           </form>
         </li>
         {% endfor %}
+        {# Same contract as result_row's: the caller may cap a long list while
+           the count stays exact, so say what is not shown rather than let the
+           panel disagree with itself. It matters more here than on a name row
+           — each entry hidden is an Add button the operator never sees — so
+           this names the re-run that would surface them. #}
+        {% if count > details|length %}
+        <li class="muted">…and {{ count - details|length }} more not shown.
+          Import a narrower slice (a smaller count, or a larger skip) to work
+          through them.</li>
+        {% endif %}
       </ul>
     </details>
   </li>
@@ -193,6 +203,12 @@
           </ul>
         </li>
         {% endfor %}
+        {# As above: a capped list must say so. These imports succeeded, so an
+           unshown entry costs less here than in the ambiguity row — but the
+           count would still contradict the list without this. #}
+        {% if count > details|length %}
+        <li class="muted">…and {{ count - details|length }} more not shown.</li>
+        {% endif %}
       </ul>
     </details>
   </li>

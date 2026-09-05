@@ -44,7 +44,17 @@ DEFAULT_SIMILAR_ALGORITHM = (
     "threshold_10_limit_100_filter_True_skip_30"
 )
 
-# Statistics/popularity pages cap at 1000; a single request fetches a window.
+# How deep the sitewide statistics *ranking itself* goes — not a page size.
+# The distinction matters: a page size can be paged past, and this cannot.
+# Measured 2026-09-05 against the live API: `count` is honoured up to 1000 and
+# `offset` is honoured *within* the first 1000 (offset=900 -> 100 rows,
+# offset=999 -> 1 row), but offset=1000 returns zero rows even though the same
+# payload reports `total_artist_count=10644578`. LB only computes the top 1000.
+# Identical on /1/stats/sitewide/release-groups (total 20685468, served 1000).
+#
+# So unlike the Last.fm tag importer — whose 1000 was a page size we now page
+# through — asking for more than this cannot be satisfied by any number of
+# requests. Raise it only if ListenBrainz starts ranking deeper.
 MAX_LIMIT = 1000
 
 # Time windows the sitewide statistics endpoint accepts. `all_time` is the
@@ -166,12 +176,16 @@ class ListenBrainzClient(BaseClient):
         identity, and this chart carries no tag or seed to fall back on.
 
         ``range_`` selects the time window (see ``SITEWIDE_RANGES``); an
-        unknown value falls back to ``all_time``. As with the Last.fm importers,
-        the request fetches ``offset + limit`` artists (capped at ``MAX_LIMIT``,
-        the top the endpoint computes) and this returns the slice
-        ``[offset : offset + limit]`` — a large offset can therefore yield fewer
-        than ``limit`` artists, or none. Returns ``[]`` on any failure or a
-        response without a usable ``payload.artists`` array.
+        unknown value falls back to ``all_time``. The request fetches
+        ``offset + limit`` artists, capped at ``MAX_LIMIT``, and this returns
+        the slice ``[offset : offset + limit]``.
+
+        That cap is **ListenBrainz's ranking depth, not a page size** — the
+        endpoint computes a top 1000 and serves nothing beyond it, so a window
+        reaching past rank 1000 yields fewer than ``limit`` artists or none, and
+        no amount of paging changes that (see ``MAX_LIMIT`` for the
+        measurement). Returns ``[]`` on any failure or a response without a
+        usable ``payload.artists`` array.
         """
         if range_ not in SITEWIDE_RANGES:
             range_ = DEFAULT_SITEWIDE_RANGE
@@ -237,8 +251,9 @@ class ListenBrainzClient(BaseClient):
 
         ``range_`` selects the time window (see ``SITEWIDE_RANGES``; unknown →
         ``all_time``). As with ``top_artists_sitewide`` the request fetches
-        ``offset + limit`` entries (capped at ``MAX_LIMIT``) and this returns the
-        slice ``[offset : offset + limit]`` — a large offset can yield fewer than
+        ``offset + limit`` entries (capped at ``MAX_LIMIT`` — LB's ranking
+        depth, which paging cannot reach past) and this returns the slice
+        ``[offset : offset + limit]`` — a window past rank 1000 yields fewer than
         ``limit``, or none. Returns ``[]`` on any failure or a response without a
         usable ``payload.release_groups`` array.
         """
@@ -462,8 +477,15 @@ class ListenBrainzClient(BaseClient):
         populated here (measured 100% across three seeds), unlike Last.fm.
 
         ``offset`` skips that many of the most-similar artists before the
-        returned window, matching the Last.fm importer's semantics. Returns
-        ``[]`` on any failure or a non-array response.
+        returned window, matching the Last.fm importer's semantics. There is no
+        ``limit`` to send — the dataset returns a seed's whole neighbour list in
+        one response — but that list is itself bounded by the ``limit_100`` baked
+        into ``DEFAULT_SIMILAR_ALGORITHM``, so a seed yields at most 100
+        neighbours however large ``limit`` is. Measured 2026-09-05: Radiohead
+        returns exactly 100, and substituting ``limit_250``/``limit_500``/
+        ``limit_1000`` into the algorithm string is rejected with HTTP 400 —
+        LB publishes the dataset only at that depth. Returns ``[]`` on any
+        failure or a non-array response.
         """
         mbid = (mbid or "").strip()
         if not mbid:

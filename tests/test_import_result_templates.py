@@ -19,6 +19,7 @@ import unittest
 
 import jinja2
 
+import sync
 import web
 
 # Every panel that RENDERS an _import_artist_list summary. Seven, not six:
@@ -637,6 +638,83 @@ class AmbiguityRowTest(unittest.TestCase):
         not_found = html.index("Not found on any source")
         ambiguous = html.index("Several artists share this name")
         self.assertNotEqual(not_found, ambiguous)
+
+
+class PanelSizeBoundTest(unittest.TestCase):
+    """Lifting the import count ceiling lifted the panel's size with it.
+
+    The rows partition the import, so a per-row cap bounds the whole page.
+    Measured by rendering the real template: 10,000 added names was a 264 KB
+    panel before the cap and 28 KB after; 10,000 added with 500 ambiguous
+    names was 1.39 MB before and 140 KB after. These tests hold that bound.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, summary):
+        return self.env.get_template("_lastfm_result.html").render(
+            summary=summary, error=None, request=None, **_ctx_base(),
+        )
+
+    def _capped(self, added, ambiguous):
+        """A summary the way _import_artist_list hands one over — i.e. already
+        cut to the caps. Rendering an uncapped one would test nothing about
+        what the importer actually produces."""
+        return _summary(
+            added=added,
+            added_names=sorted(f"Artist {i:06d}" for i in range(added))
+            [:sync.MAX_RESULT_NAMES],
+            ambiguous=ambiguous,
+            ambiguous_names=[f"Name {i}" for i in range(ambiguous)]
+            [:sync.MAX_RESULT_DETAILS],
+            ambiguous_details=[{
+                "name": f"Name {i}", "existing": [],
+                "candidates": [
+                    {"mb_id": PUNK, "name": f"Cand {i}", "score": 100,
+                     "exact": True, "release_groups": 12,
+                     "disambiguation": "UK band"},
+                    {"mb_id": DNB, "name": f"Cand {i}", "score": 90,
+                     "exact": True, "release_groups": 9,
+                     "disambiguation": "drum and bass"},
+                ],
+            } for i in range(ambiguous)][:sync.MAX_RESULT_DETAILS],
+        )
+
+    def test_the_panel_is_bounded_however_large_the_import(self):
+        small = len(self._render(self._capped(10_000, 500)))
+        huge = len(self._render(self._capped(100_000, 5_000)))
+        # A 10x import must not make a 10x page. The two differ only by the
+        # digits in "…and N more", so the tolerance is bytes, not a ratio.
+        self.assertLess(
+            abs(huge - small), 100,
+            f"panel size tracks import size: {small} vs {huge} bytes")
+        self.assertLess(huge, 200 * 1024, f"panel grew to {huge/1024:.0f} KB")
+
+    def test_an_import_that_fitted_before_looks_exactly_as_it_did(self):
+        """1000 is the old count ceiling, so nothing that was possible before
+        the ceiling moved may render differently now."""
+        self.assertNotIn("more.", self._render(self._capped(1_000, 0)))
+
+    def test_a_capped_panel_says_what_it_is_not_showing(self):
+        html = self._render(self._capped(10_000, 500))
+        self.assertIn(f"…and {10_000 - sync.MAX_RESULT_NAMES} more.", html)
+        norm = re.sub(r"\s+", " ", html)
+        self.assertIn(
+            f"…and {500 - sync.MAX_RESULT_DETAILS} more not shown.", norm)
+
+    def test_the_ambiguity_row_says_how_to_reach_the_rest(self):
+        """Every hidden ambiguity is an Add button the operator never sees, so
+        the row must not simply swallow them."""
+        norm = re.sub(r"\s+", " ", self._render(self._capped(10, 500)))
+        self.assertIn("Import a narrower slice", norm)
+
+    def test_the_counts_beside_the_rows_stay_exact(self):
+        """Only the list is cut. A panel whose count agreed with its truncated
+        list would under-report the import."""
+        norm = re.sub(r"\s+", " ", self._render(self._capped(10_000, 500)))
+        self.assertIn(">10000<", norm.replace(" ", ""))
+        self.assertIn(">500<", norm.replace(" ", ""))
 
 
 if __name__ == "__main__":

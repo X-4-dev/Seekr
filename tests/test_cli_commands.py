@@ -393,6 +393,38 @@ class LastfmTagImportTest(unittest.TestCase):
     def test_count_out_of_range_exits(self):
         with _silent(), self.assertRaises(SystemExit):
             cli.cmd_lastfm_tag_import(["shoegaze", "--count", "0"])
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_lastfm_tag_import(
+                ["shoegaze", "--count", str(cli.MAX_IMPORT_COUNT + 1)])
+
+    def test_deep_count_is_accepted_and_sized_a_timeout_to_match(self):
+        """A tag can hold six figures of artists, so --count 10000 is a real
+        request — and at ~30s of add-and-sync per artist it needs a client
+        timeout well past the hour the old cap allowed."""
+        captured = {}
+
+        def _record(path, payload):
+            captured["payload"] = payload
+            return {"tag": "rock", "requested": 10000, "added": 0,
+                    "already_existing": 0, "no_mbid": 0, "failed": 0,
+                    "errors": []}
+
+        fake = SimpleNamespace(post=_record, close=lambda: None)
+        made = {}
+
+        def _client(url, **kw):
+            made.update(kw)
+            return fake
+
+        with patch.object(cli, "SeekrClient", side_effect=_client), \
+             patch.object(cli, "request_failed", return_value=False), _silent():
+            cli.cmd_lastfm_tag_import(["rock", "--count", "10000"])
+        self.assertEqual(captured["payload"]["count"], 10000)
+        # 10,000 * 30s is ~83h, so this saturates the cap — the point is that
+        # the cap is now a day rather than the hour it used to be, which a deep
+        # import would blow through in its first few percent.
+        self.assertEqual(made["timeout"], 86400)
+        self.assertGreater(made["timeout"], 3600)
 
     def test_invalid_monitor_mode_exits(self):
         # argparse rejects an out-of-choices value with SystemExit(2).

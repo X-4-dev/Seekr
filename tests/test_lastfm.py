@@ -88,7 +88,7 @@ class TopArtistsParseTest(unittest.TestCase):
             self.assertEqual(c.top_artists_for_tag("   "), [])
         gj.assert_not_called()
 
-    def test_request_params_and_limit_clamp(self):
+    def test_request_params(self):
         c = self._client()
         seen = {}
 
@@ -98,12 +98,15 @@ class TopArtistsParseTest(unittest.TestCase):
             return {"topartists": {"artist": []}}
 
         with patch.object(c, "get_json", side_effect=_capture):
-            c.top_artists_for_tag("post-rock", 99999)
+            c.top_artists_for_tag("post-rock", 25)
         self.assertEqual(seen["params"]["method"], "tag.gettopartists")
         self.assertEqual(seen["params"]["tag"], "post-rock")
         self.assertEqual(seen["params"]["api_key"], "key")
         self.assertEqual(seen["params"]["format"], "json")
-        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+        self.assertEqual(seen["params"]["limit"], 25)
+        # A window inside the first page is not a paged request at all — the
+        # `page` param only appears once it has to.
+        self.assertNotIn("page", seen["params"])
 
     def test_offset_skips_and_windows(self):
         """offset drops the first N ranked artists and limit windows the rest,
@@ -133,18 +136,6 @@ class TopArtistsParseTest(unittest.TestCase):
         # One page, so the request must fetch far enough to include the window.
         self.assertEqual(seen["params"]["limit"], 60)
 
-    def test_offset_plus_limit_capped_at_max(self):
-        c = self._client()
-        seen = {}
-
-        def _capture(url, params=None, **kw):
-            seen["params"] = params
-            return {"topartists": {"artist": []}}
-
-        with patch.object(c, "get_json", side_effect=_capture):
-            c.top_artists_for_tag("post-rock", 50, offset=990)
-        self.assertEqual(seen["params"]["limit"], 1000)  # capped at MAX_LIMIT
-
     def test_negative_offset_clamped_to_zero(self):
         c = self._client()
         payload = {"topartists": {"artist": [
@@ -168,6 +159,183 @@ class TopArtistsParseTest(unittest.TestCase):
     def test_enabled_flag(self):
         self.assertTrue(LastfmClient("key", "ua").enabled)
         self.assertFalse(LastfmClient("", "ua").enabled)
+
+
+class TopArtistsPagingTest(unittest.TestCase):
+    """tag.gettopartists is the one importer whose depth is ours to choose.
+
+    Measured 2026-09-05 against the live API: tag "rock" reports
+    ``@attr.total=126339`` over ``totalPages=127``, and page 11 returns real
+    artists — so a window past rank 1000 is reachable, it just costs more than
+    one request. (The other two importers are capped by the *server*: 250 for
+    artist.getSimilar, 1000 for ListenBrainz's sitewide ranking. No amount of
+    paging moves those.)
+
+    These tests pin the arithmetic: which pages get asked for, and how the
+    window is cut out of them.
+    """
+
+    def _client(self) -> LastfmClient:
+        return LastfmClient("key", "ua")
+
+    def _pager(self, total: int, calls: list):
+        """Stub get_json serving a tag of `total` artists, one page at a time.
+
+        Records every (page, limit) asked for in `calls`, so a test can assert
+        the *request* pattern and not just the returned rows — the whole point
+        of paging is which requests it does and doesn't make.
+        """
+        def _get(url, params=None, **kw):
+            page = int(params.get("page", 1))
+            per = int(params["limit"])
+            calls.append((page, per))
+            start = (page - 1) * per
+            return {"topartists": {"artist": [
+                {"name": f"A{i}", "mbid": f"m{i}"}
+                for i in range(start, min(start + per, total))
+            ]}}
+        return _get
+
+    def test_shallow_window_stays_a_single_request(self):
+        """The default-sized import must not become 1000 rows of traffic."""
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 25)
+        self.assertEqual(calls, [(1, 25)])
+        self.assertEqual(len(out), 25)
+        self.assertEqual(out[0]["name"], "A0")
+
+    def test_window_exactly_filling_the_first_page(self):
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 1000)
+        self.assertEqual(calls, [(1, 1000)])
+        self.assertEqual(len(out), 1000)
+
+    def test_deep_count_pages_through(self):
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 5000)
+        self.assertEqual(calls, [(p, 1000) for p in range(1, 6)])
+        self.assertEqual(len(out), 5000)
+        # Rank order is preserved across the page seam, which is the whole
+        # contract: page 2 continues page 1, it does not restart it.
+        self.assertEqual(_ids(out)[:2], [
+            {"name": "A0", "mbid": "m0"}, {"name": "A1", "mbid": "m1"}])
+        self.assertEqual(out[999]["name"], "A999")
+        self.assertEqual(out[1000]["name"], "A1000")
+        self.assertEqual(out[-1]["name"], "A4999")
+
+    def test_ten_thousand_artists(self):
+        """The case that prompted this: a tag with far more than 1000 artists."""
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 10000)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(out), 10000)
+        self.assertEqual(out[-1]["name"], "A9999")
+
+    def test_deep_offset_jumps_straight_to_its_page(self):
+        """A deep skip must not download everything above it."""
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 25, offset=5000)
+        self.assertEqual(calls, [(6, 1000)])
+        self.assertEqual(_ids(out)[0], {"name": "A5000", "mbid": "m5000"})
+        self.assertEqual(len(out), 25)
+
+    def test_window_spanning_a_page_boundary(self):
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(126339, calls)):
+            out = c.top_artists_for_tag("rock", 50, offset=990)
+        self.assertEqual(calls, [(1, 1000), (2, 1000)])
+        self.assertEqual(len(out), 50)
+        self.assertEqual(out[0]["name"], "A990")
+        self.assertEqual(out[-1]["name"], "A1039")
+
+    def test_short_page_stops_paging(self):
+        """A page thinner than requested is how the end of a tag announces
+        itself; asking for more must not spin on empty pages."""
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(2500, calls)):
+            out = c.top_artists_for_tag("obscure", 100000)
+        self.assertEqual(calls, [(1, 1000), (2, 1000), (3, 1000)])
+        self.assertEqual(len(out), 2500)
+        self.assertEqual(out[-1]["name"], "A2499")
+
+    def test_empty_page_stops_paging(self):
+        """Exact multiple of the page size: the tag ends on a full page, so the
+        stop only comes from the empty page after it."""
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(2000, calls)):
+            out = c.top_artists_for_tag("obscure", 5000)
+        self.assertEqual(calls, [(1, 1000), (2, 1000), (3, 1000)])
+        self.assertEqual(len(out), 2000)
+
+    def test_junk_entries_do_not_read_as_the_end_of_the_tag(self):
+        """Short-page detection counts what Last.fm sent, not what parsed — a
+        page carrying two nameless rows is still a full page."""
+        c = self._client()
+        calls: list = []
+
+        def _get(url, params=None, **kw):
+            page = int(params.get("page", 1))
+            calls.append(page)
+            if page > 2:
+                return {"topartists": {"artist": []}}
+            start = (page - 1) * 1000
+            rows = [{"name": f"A{i}", "mbid": f"m{i}"}
+                    for i in range(start, start + 998)]
+            rows += [{"name": "", "mbid": "x"}, "garbage"]
+            return {"topartists": {"artist": rows}}
+
+        with patch.object(c, "get_json", side_effect=_get):
+            out = c.top_artists_for_tag("rock", 3000)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(len(out), 1996)  # 998 usable per full page
+
+    def test_failure_on_the_first_page_returns_empty(self):
+        c = self._client()
+        with patch.object(c, "get_json", return_value=None):
+            self.assertEqual(c.top_artists_for_tag("rock", 5000), [])
+
+    def test_failure_mid_paging_keeps_what_it_has(self):
+        """A partial ranking is worth more to the importer than nothing."""
+        c = self._client()
+        calls: list = []
+
+        def _get(url, params=None, **kw):
+            page = int(params.get("page", 1))
+            calls.append(page)
+            if page == 3:
+                return None  # transport failure part way down the ranking
+            start = (page - 1) * 1000
+            return {"topartists": {"artist": [
+                {"name": f"A{i}", "mbid": f"m{i}"}
+                for i in range(start, start + 1000)
+            ]}}
+
+        with patch.object(c, "get_json", side_effect=_get):
+            out = c.top_artists_for_tag("rock", 5000)
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(len(out), 2000)
+        self.assertEqual(out[-1]["name"], "A1999")
+
+    def test_deep_window_past_the_end_yields_empty(self):
+        c = self._client()
+        calls: list = []
+        with patch.object(c, "get_json", side_effect=self._pager(2500, calls)):
+            out = c.top_artists_for_tag("obscure", 25, offset=9000)
+        self.assertEqual(calls, [(10, 1000)])
+        self.assertEqual(out, [])
 
 
 class SimilarArtistsParseTest(unittest.TestCase):
@@ -239,7 +407,36 @@ class SimilarArtistsParseTest(unittest.TestCase):
         self.assertEqual(seen["params"]["artist"], "Radiohead")
         self.assertEqual(seen["params"]["api_key"], "key")
         self.assertEqual(seen["params"]["format"], "json")
-        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+        # Clamped to SIMILAR_MAX -- Last.fm's ceiling, not ours. Measured
+        # 2026-09-05: limit=1000 and limit=5000 both return exactly 250, so
+        # asking for more only misleads the caller about what it can get.
+        self.assertEqual(seen["params"]["limit"], 250)
+
+    def test_never_pages_because_the_endpoint_does_not(self):
+        """artist.getSimilar ignores `page` (measured: page=2 returns the same
+        250 rows as page 1), so the client must not pretend otherwise."""
+        c = self._client()
+        calls = []
+
+        def _capture(url, params=None, **kw):
+            calls.append(params)
+            return {"similarartists": {"artist": [
+                {"name": f"S{i}", "mbid": f"m{i}"} for i in range(250)
+            ]}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            out = c.similar_artists("Radiohead", 5000)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("page", calls[0])
+        self.assertEqual(len(out), 250)
+
+    def test_window_past_the_ceiling_yields_nothing(self):
+        c = self._client()
+        payload = {"similarartists": {"artist": [
+            {"name": f"S{i}", "mbid": f"m{i}"} for i in range(250)
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.similar_artists("Radiohead", 25, offset=250), [])
 
     def test_offset_skips_and_windows(self):
         """artist.getSimilar does not paginate, so offset fetches enough and
@@ -277,8 +474,8 @@ class SimilarArtistsParseTest(unittest.TestCase):
             return {"similarartists": {"artist": []}}
 
         with patch.object(c, "get_json", side_effect=_capture):
-            c.similar_artists("Radiohead", 50, offset=990)
-        self.assertEqual(seen["params"]["limit"], 1000)  # capped at MAX_LIMIT
+            c.similar_artists("Radiohead", 50, offset=240)
+        self.assertEqual(seen["params"]["limit"], 250)  # capped at SIMILAR_MAX
 
     def test_negative_offset_clamped_to_zero(self):
         c = self._client()
@@ -320,7 +517,9 @@ class TopTracksParseTest(unittest.TestCase):
         self.assertEqual(seen["params"]["api_key"], "key")
         self.assertEqual(seen["params"]["format"], "json")
         self.assertEqual(seen["params"]["autocorrect"], 1)
-        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+        # top_tracks is a single un-paged request, so PAGE_SIZE is also
+        # its ceiling.
+        self.assertEqual(seen["params"]["limit"], 1000)
 
     def test_mbid_preferred_over_name(self):
         c = self._client()

@@ -16,7 +16,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import (
     BackgroundTasks,
@@ -28,7 +28,7 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
@@ -56,7 +56,10 @@ from webauth import (
     valid_username,
 )
 from sources.listenbrainz import FRESH_SORTS, MAX_FRESH_DAYS, SITEWIDE_RANGES
+from sources.lastfm import SIMILAR_MAX
+from sources.listenbrainz import MAX_LIMIT as LB_CHART_DEPTH
 from sync import (
+    MAX_IMPORT_COUNT,
     SourceRegistry,
     add_and_sync_artist,
     backfill_discogs_ids,
@@ -416,6 +419,16 @@ class MonitorModeRequest(BaseModel):
     monitor_mode: MonitorMode
 
 
+# A seed a caller actually supplied: whitespace-stripped, and empty only if
+# they sent nothing meaningful. Declaring it on the field rather than checking
+# `if not tag.strip()` in the handler buys three things — the constraint shows
+# up in the OpenAPI schema (so a generated client enforces it too), a blank
+# seed is refused with the same 422 shape as every other bad field instead of
+# a bespoke 400, and the endpoint receives an already-stripped value so it
+# cannot forget to strip one.
+SeedName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class LastfmTagImportRequest(BaseModel):
     """Import the top artists of a Last.fm tag (e.g. 'shoegaze').
 
@@ -429,8 +442,14 @@ class LastfmTagImportRequest(BaseModel):
     (refreshing their discographies) instead of leaving them as-is; off by
     default because it spends rate-limited source calls.
     """
-    tag: str
-    count: int = 25
+    tag: SeedName
+    count: int = Field(25, ge=1, le=MAX_IMPORT_COUNT)
+    # A Last.fm tag's ranking has no ceiling -- it paginates, and "rock" is
+    # 126,339 artists deep (measured) -- so the only bound on how far down a
+    # caller may start is the typo guard the count shares. This field existed
+    # on the UI route and both ListenBrainz models but never here, which meant
+    # the JSON API could take a prefix of a tag and nothing else.
+    offset: int = Field(0, ge=0, le=MAX_IMPORT_COUNT)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
@@ -450,8 +469,15 @@ class LastfmSimilarImportRequest(BaseModel):
     (refreshing their discographies) instead of leaving them as-is; off by
     default because it spends rate-limited source calls.
     """
-    artist: str
-    count: int = 25
+    artist: SeedName
+    count: int = Field(25, ge=1, le=MAX_IMPORT_COUNT)
+    # Bounded by Last.fm's own depth, not the typo guard: artist.getSimilar
+    # serves at most SIMILAR_MAX (250, measured) per seed and ignores `page`,
+    # so an offset past that cannot return anything. Over-asking on `count` is
+    # harmless -- you get what exists -- but an offset past the last rank is
+    # an empty import, so it is refused rather than silently answered with
+    # nothing.
+    offset: int = Field(0, ge=0, le=SIMILAR_MAX - 1)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
@@ -495,8 +521,13 @@ class ListenBrainzChartImportRequest(BaseModel):
     `popular_top_n` / `resync_existing` behave as on the other artist imports.
     """
     range: ListenBrainzRange = "all_time"
-    count: int = Field(25, ge=1, le=1000)
-    offset: int = Field(0, ge=0, le=999)
+    # `count` is generous on purpose: over-asking is harmless, the chart
+    # simply returns everything it has. `offset` is not — ListenBrainz
+    # ranks LB_CHART_DEPTH (1000, measured) deep and serves nothing past
+    # it, so an offset beyond that yields an empty import rather than a
+    # deeper slice. Bounding it here says so instead of returning zero.
+    count: int = Field(25, ge=1, le=MAX_IMPORT_COUNT)
+    offset: int = Field(0, ge=0, le=LB_CHART_DEPTH - 1)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
@@ -519,8 +550,13 @@ class ListenBrainzReleasesChartImportRequest(BaseModel):
     `resync_existing` behave as on the other imports.
     """
     range: ListenBrainzRange = "all_time"
-    count: int = Field(25, ge=1, le=1000)
-    offset: int = Field(0, ge=0, le=999)
+    # `count` is generous on purpose: over-asking is harmless, the chart
+    # simply returns everything it has. `offset` is not — ListenBrainz
+    # ranks LB_CHART_DEPTH (1000, measured) deep and serves nothing past
+    # it, so an offset beyond that yields an empty import rather than a
+    # deeper slice. Bounding it here says so instead of returning zero.
+    count: int = Field(25, ge=1, le=MAX_IMPORT_COUNT)
+    offset: int = Field(0, ge=0, le=LB_CHART_DEPTH - 1)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
@@ -1339,19 +1375,23 @@ def _apply_want_scope(result: dict, body: ArtistAddRequest) -> dict:
 def import_lastfm_tag_endpoint(body: LastfmTagImportRequest):
     """Add the top `count` artists of a Last.fm tag.
 
+    `offset` skips that many of the tag's most-popular artists first, so a
+    caller can reach lesser-known artists further down a ranking that runs to
+    six figures — importing ranks 5000-5024 costs one page fetch, not 5,025
+    artists' worth of work.
+
     Returns a summary of how many artists were added, already existed, lacked a
     MusicBrainz id (skipped), or failed. The work runs synchronously — each
     added artist gets a full initial sync — so a large `count` can take a
     while; keep it modest (the default is 25).
-    """
-    tag = body.tag.strip()
-    if not tag:
-        raise HTTPException(400, "tag is required")
-    if not (1 <= body.count <= 1000):
-        raise HTTPException(400, "count must be between 1 and 1000")
 
+    Validation lives entirely on the request model, so a bad `tag`, `count` or
+    `offset` is refused with the same 422 every other endpoint here returns
+    rather than a hand-rolled 400 the schema never mentioned.
+    """
     return import_lastfm_tag(
-        sources, db, tag, body.count,
+        sources, db, body.tag, body.count,
+        offset=body.offset,
         monitor_mode=body.monitor_mode,
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
@@ -1363,19 +1403,21 @@ def import_lastfm_tag_endpoint(body: LastfmTagImportRequest):
 def import_lastfm_similar_endpoint(body: LastfmSimilarImportRequest):
     """Add the top `count` artists Last.fm considers similar to `artist`.
 
+    `offset` skips that many of the most-similar artists first. Last.fm serves
+    250 per seed and no more, so this is bounded at 249 — past that there is
+    nothing to reach, and the model says so instead of returning an empty
+    import.
+
     Returns a summary of how many artists were added, already existed, lacked a
     MusicBrainz id (skipped), or failed. The work runs synchronously — each
     added artist gets a full initial sync — so a large `count` can take a
     while; keep it modest (the default is 25).
-    """
-    artist = body.artist.strip()
-    if not artist:
-        raise HTTPException(400, "artist is required")
-    if not (1 <= body.count <= 1000):
-        raise HTTPException(400, "count must be between 1 and 1000")
 
+    As with the tag import, all validation is on the request model.
+    """
     return import_lastfm_similar(
-        sources, db, artist, body.count,
+        sources, db, body.artist, body.count,
+        offset=body.offset,
         monitor_mode=body.monitor_mode,
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
