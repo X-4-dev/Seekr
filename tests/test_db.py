@@ -2402,3 +2402,76 @@ class SaveTracksDurationTest(_DBFixture):
                         duration_s=320).as_row(),
         ])
         self.assertEqual(self._tracks(), [{"title": "One", "duration_s": 320}])
+
+
+class ThreadConnectionLifetimeTest(_DBFixture):
+    """A worker thread's cached connection must be closed when the thread
+    dies, not left to the cyclic garbage collector.
+
+    Regression test for the crash in the Last.fm tag import. `_connect`
+    caches one connection per thread in thread-local storage, and
+    `Database.close`'s docstring claimed the others "will be released when
+    those threads exit". They are not: the connection is kept alive by a
+    reference cycle, so it survives the thread and is reclaimed only by a
+    *cyclic* GC pass. Each one holds three OS file descriptors under WAL
+    (measured: 3.02 per connection — the database, the -wal and the -shm).
+
+    The import path creates a fresh short-lived pool per artist
+    (sync_artist -> _fetch_tracks_for_artist with executor=None), so the
+    dead-thread connections pile up in proportion to the number of artists
+    imported. Measured on the shape this test reproduces: 225 live
+    connections after 100 artists, 696 after 1,000 — roughly 2,100 file
+    descriptors, against a default container limit of 1,024. That is why
+    the failure surfaced as `unable to open database file` raised by
+    `PRAGMA journal_mode=WAL` (the connect itself got the last descriptor;
+    the -wal and -shm could not), and why art_cache simultaneously refused
+    plainly-public URLs — its getaddrinfo could not get a socket either.
+
+    Deliberately does NOT call gc.collect(): collecting by hand would
+    measure the garbage collector rather than the connection lifecycle.
+    """
+
+    THREADS = 60
+
+    def _run_workers(self):
+        """Touch the DB from THREADS short-lived threads, one pool at a
+        time, so every task runs on a brand-new thread that then dies —
+        the per-artist pool churn the importer produces."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        for _ in range(self.THREADS):
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                ex.submit(self.db.get_artists).result()
+
+    @staticmethod
+    def _is_open(conn) -> bool:
+        try:
+            conn.execute("SELECT 1")
+            return True
+        except sqlite3.ProgrammingError:
+            return False
+
+    def test_dead_threads_do_not_leave_their_connections_open(self):
+        opened = []
+        real_connect = sqlite3.connect
+
+        def _tracking_connect(*a, **kw):
+            conn = real_connect(*a, **kw)
+            opened.append(conn)
+            return conn
+
+        with patch.object(db_module.sqlite3, "connect", _tracking_connect):
+            self._run_workers()
+
+        # One connection per worker thread, plus the fixture's own.
+        self.assertGreaterEqual(len(opened), self.THREADS)
+
+        still_open = [c for c in opened if self._is_open(c)]
+        # The current thread's connection legitimately stays open, and the
+        # most recently dead thread's may not have been swept yet. Anything
+        # beyond that is a leaked descriptor triple.
+        self.assertLessEqual(
+            len(still_open), 3,
+            f"{len(still_open)} of {len(opened)} connections are still open "
+            f"after their threads died — each holds ~3 file descriptors",
+        )

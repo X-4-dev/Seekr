@@ -411,6 +411,24 @@ class Database:
         # connections read concurrently; writes are still serialised by
         # the module-level _write_lock.
         self._tls = threading.local()
+        # Every connection handed out by _connect, paired with the thread it
+        # belongs to, so a dead thread's connection can be closed explicitly.
+        #
+        # Thread-local storage alone does NOT release it. The connection is
+        # held in a reference cycle, so it outlives its thread and is
+        # reclaimed only by a *cyclic* GC pass — and each one holds three OS
+        # file descriptors under WAL (the database, the -wal and the -shm).
+        # Nothing bounds how many pile up between collections, because the
+        # collector is triggered by allocation volume, not by descriptor
+        # pressure. On the import path, which creates a fresh short-lived
+        # pool per artist (sync_artist -> _fetch_tracks_for_artist), the
+        # leak grows with the size of the import: measured at 225 live
+        # connections after 100 artists and 696 after 1,000 — about 2,100
+        # descriptors, against a default container limit of 1,024. The
+        # result was `unable to open database file` raised by the WAL pragma
+        # below, with getaddrinfo failing elsewhere in the same instant.
+        self._conns: list[tuple[threading.Thread, sqlite3.Connection]] = []
+        self._conns_lock = threading.Lock()
         # Cached get_all_genres() result. The genre aggregation only changes
         # when album_genres does — set_album_genres and remove_artist (whose
         # cascade deletes link rows) invalidate it; nothing else writes that
@@ -473,7 +491,47 @@ class Database:
         conn.execute("PRAGMA cache_size=-16000")
         conn.execute("PRAGMA mmap_size=268435456")
         self._tls.conn = conn
+        self._register(conn)
         return conn
+
+    def _register(self, conn: sqlite3.Connection) -> None:
+        """Track `conn` against the calling thread, then sweep.
+
+        Called only on a cache miss — that is, once per thread — so the sweep
+        runs exactly as often as connections are created, and the registry
+        stays bounded by the number of live threads however long the process
+        runs and however many threads pass through it.
+        """
+        with self._conns_lock:
+            self._conns.append((threading.current_thread(), conn))
+        self._sweep_dead()
+
+    def _sweep_dead(self) -> None:
+        """Close every registered connection whose thread is no longer alive.
+
+        Closing another thread's connection is safe: they are opened with
+        check_same_thread=False, the owning thread is gone so nothing can
+        still be using it, and one left mid-transaction rolls back. The
+        calling thread is skipped explicitly rather than by is_alive() so
+        this stays correct if it is ever called off a worker thread.
+        """
+        me = threading.current_thread()
+        dead: list[sqlite3.Connection] = []
+        with self._conns_lock:
+            live = []
+            for thread, cached in self._conns:
+                if thread is me or thread.is_alive():
+                    live.append((thread, cached))
+                else:
+                    dead.append(cached)
+            self._conns = live
+        for cached in dead:
+            try:
+                cached.close()
+            except Exception:
+                # A connection we can't close is a leaked descriptor, not a
+                # reason to fail the caller's query.
+                log.exception("could not close a dead thread's connection")
 
     @contextmanager
     def _ro(self) -> Iterator[sqlite3.Connection]:
@@ -556,15 +614,23 @@ class Database:
     def close(self) -> None:
         """Close the calling thread's cached connection if one is open.
 
-        Safe to call repeatedly. Other threads' cached connections are
-        untouched; they'll be released when those threads exit. Mainly
-        useful for tests that need to delete the underlying DB file —
-        on Windows the file can't be removed while a handle is open.
+        Safe to call repeatedly. Dead threads' connections are swept here
+        too, so a caller that closes its own is left holding nothing but the
+        connections of threads still running. Live threads keep theirs.
+        (This docstring used to say the others were "released when those
+        threads exit" — they are not, which is what _sweep_dead exists to
+        fix.) Mainly useful for tests that need to delete the underlying DB
+        file — on Windows the file can't be removed while a handle is open.
         """
         conn = getattr(self._tls, "conn", None)
         if conn is not None:
             conn.close()
             self._tls.conn = None
+            with self._conns_lock:
+                self._conns = [
+                    entry for entry in self._conns if entry[1] is not conn
+                ]
+        self._sweep_dead()
 
     # ------------------------------------------------------------------
     # Artists
