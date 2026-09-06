@@ -20,7 +20,6 @@ The rules these pin:
 """
 import configparser
 import shutil
-import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -857,6 +856,47 @@ class TestDriverGivesBack:
 
 
 # --------------------------------------------------------------------------- #
+# shared driver stubs for the paused-behaviour classes below
+# --------------------------------------------------------------------------- #
+def _stub_driver(s, monkeypatch, max_iterations=60):
+    """
+    Neutralise everything the windowed driver reaches for, collapse its poll
+    interval, and cap the loop from OUTSIDE the poll.
+
+    The cap hangs off update_status, not off the stubbed _poll_cycle. Several
+    tests below assert the driver KEEPS polling, so a regression that stops it
+    polling would never reach a _poll_cycle-driven stop condition and would hang
+    the suite instead of failing it. update_status runs once per iteration
+    whatever the poll does, which makes the bound independent of the behaviour
+    under test.
+
+    The interval goes through soularr.POLL_INTERVAL_SECONDS rather than by
+    patching stdlib time.sleep: patching the real sleep is process-wide and would
+    reach anything else running during the test.
+    """
+    monkeypatch.setattr(s, "POLL_INTERVAL_SECONDS", 0)
+    iterations = [0]
+
+    def counted_status(**kwargs):
+        iterations[0] += 1
+        if iterations[0] >= max_iterations:
+            s.shutdown_event.set()
+
+    monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
+    monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+    monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+    monkeypatch.setattr(s, "update_status", counted_status)
+    monkeypatch.setattr(s, "update_queue", lambda g, st: None)
+    monkeypatch.setattr(s, "release_unstarted", lambda b, g, st: 0)
+    # Patched on the module, not the package namespace: the driver calls its own
+    # module-local, so patching soularr._remove_completed_downloads would leave the
+    # real one running and add an end-of-run sweep to every count here.
+    monkeypatch.setattr(s.monitor, "_remove_completed_downloads",
+                        lambda ran, gl=None: None)
+    return iterations
+
+
+# --------------------------------------------------------------------------- #
 # a paused stack still finishes what it started
 # --------------------------------------------------------------------------- #
 class TestPausedStillImports:
@@ -873,38 +913,8 @@ class TestPausedStillImports:
     and it does not exit out from under an import that is still running.
     """
 
-    @pytest.fixture(autouse=True)
-    def _bounded_polls(self, monkeypatch):
-        """
-        Collapse the driver's 5s inter-poll sleep AND cap the loop from outside it.
-
-        The cap hangs off the sleep rather than off the stubbed _poll_cycle
-        deliberately: both tests here assert the driver KEEPS polling, so a
-        regression that stops it polling would never reach a _poll_cycle-driven
-        stop condition and would hang the suite instead of failing it. The sleep
-        runs once per iteration whatever the poll does.
-        """
-        import soularr
-
-        iterations = [0]
-
-        def stop_eventually(seconds):
-            iterations[0] += 1
-            if iterations[0] >= 20:
-                soularr.shutdown_event.set()
-
-        monkeypatch.setattr(time, "sleep", stop_eventually)
-        return iterations
-
     def _stub(self, s, monkeypatch):
-        monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
-        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
-        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
-        monkeypatch.setattr(s, "update_status", lambda **k: None)
-        monkeypatch.setattr(s, "update_queue", lambda g, st: None)
-        monkeypatch.setattr(s, "release_unstarted", lambda b, g, st: 0)
-        monkeypatch.setattr(s.monitor, "_remove_completed_downloads",
-                            lambda ran, gl=None: None)
+        _stub_driver(s, monkeypatch)
 
     def test_a_paused_driver_keeps_polling_its_in_flight_albums(
             self, s, monkeypatch, free_space):
@@ -1001,23 +1011,8 @@ class TestPausedSlskdSweep:
     read one sweep that is not the one under test.
     """
 
-    @pytest.fixture(autouse=True)
-    def _fast_polls(self, monkeypatch):
-        """Collapse the driver's 5s inter-poll sleep; several cases need >1 poll."""
-        monkeypatch.setattr(time, "sleep", lambda seconds: None)
-
     def _stub(self, s, monkeypatch):
-        monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
-        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
-        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
-        monkeypatch.setattr(s, "update_status", lambda **k: None)
-        monkeypatch.setattr(s, "update_queue", lambda g, st: None)
-        monkeypatch.setattr(s, "release_unstarted", lambda b, g, st: 0)
-        # Patched on the module, not the package namespace: the driver calls its
-        # own module-local, so patching soularr._remove_completed_downloads would
-        # leave the real one running and add a sweep to every count here.
-        monkeypatch.setattr(s.monitor, "_remove_completed_downloads",
-                            lambda ran, gl=None: None)
+        _stub_driver(s, monkeypatch)
 
     def _sweeps(self, mock_slskd):
         return mock_slskd.transfers.remove_completed_downloads.call_count
@@ -1083,6 +1078,35 @@ class TestPausedSlskdSweep:
         s.monitor_downloads_windowed(grab_list, deque([]), [], [], set(), {},
                                      continuous=True)
         assert self._sweeps(mock_slskd) == 0
+
+    def test_an_orphaned_importing_residual_does_not_block_the_sweep(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # An album journaled "importing" with no live worker is a residual a prior
+        # run left behind: no thread will ever finish it THIS run. Its transfers
+        # are all terminal (it downloaded fully before the import started), so
+        # there is no succeeded-partial for the sweep to wipe, and letting it
+        # block would mean a stack carrying one residual never sweeps again.
+        #
+        # This is also what tasks.drained() -- the codebase's existing answer to
+        # "has the download side finished" -- has always meant by drained, and the
+        # sweep now shares it rather than keeping a second, stricter definition
+        # that could drift from the force-import pass's.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        grab_list = {7: {"album": {"id": 7}, "files": [], "import_state": "importing"}}
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) >= 3:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed(grab_list, deque([]), [], [], set(), {},
+                                     continuous=True)
+        assert self._sweeps(mock_slskd) == 1
 
     def test_it_does_not_sweep_while_an_import_is_running(
             self, s, monkeypatch, free_space, mock_slskd):

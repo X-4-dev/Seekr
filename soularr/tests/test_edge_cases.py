@@ -275,7 +275,7 @@ def test_remove_completed_downloads_skips_global_sweep_when_albums_in_flight(s, 
     # may already have succeeded tracks in slskd; the blunt global sweep would wipe
     # them, so it must be skipped while anything remains in flight.
     from soularr.monitor import _remove_completed_downloads
-    _remove_completed_downloads(1, grab_list={1: {"title": "T"}})
+    _remove_completed_downloads(grab_list={1: {"title": "T"}})
     assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
 
 
@@ -283,30 +283,65 @@ def test_remove_completed_downloads_runs_global_sweep_when_fully_drained(s, mock
     # No album left in flight: it's safe to mop up any leftover cancelled/errored
     # transfers with the global sweep.
     from soularr.monitor import _remove_completed_downloads
-    _remove_completed_downloads(1, grab_list={})
+    _remove_completed_downloads(grab_list={})
     assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
 
 
-def test_remove_completed_downloads_skips_global_sweep_when_nothing_imported(s, mock_slskd):
-    # A run that imported nothing has no finished transfers of its own to mop up,
-    # and the sweep is blunt enough that it should not be run speculatively.
+def test_remove_completed_downloads_sweeps_even_when_nothing_imported(s, mock_slskd):
+    # SUPERSEDES an `imports_ran` guard, which skipped the sweep on a run that
+    # imported nothing, reasoning that such a run "has no finished transfers of
+    # its own to mop up".
+    #
+    # It gates on the wrong thing. Every failure path already removes its own
+    # transfers as it goes -- delete_album and the not-started reclaim go through
+    # cancel_and_delete, a requeue drops the failed transfer first, and a finished
+    # album is cleared by _remove_album_downloads -- all with remove=True. So the
+    # residue this blunt sweep exists to catch is the removals that FAILED, and
+    # whether one failed has nothing to do with whether an import ran. A run that
+    # failed every album is a zero-import run, and it is exactly the run most
+    # likely to have left something behind.
+    #
+    # An empty grab_list is the whole safety condition, and it still holds.
     from soularr.monitor import _remove_completed_downloads
-    _remove_completed_downloads(0, grab_list={})
-    assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
+    _remove_completed_downloads(grab_list={})
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
+
+
+def test_remove_completed_downloads_does_not_claim_completion_with_albums_in_flight(
+        s, mock_slskd, caplog):
+    # "All downloads complete." used to be logged unconditionally, ABOVE the guard
+    # -- so a shutdown that left albums mid-download printed it too, at exactly the
+    # moment an operator reads the log to find out what was still running.
+    from soularr.monitor import _remove_completed_downloads
+    with caplog.at_level("INFO", logger="soularr"):
+        _remove_completed_downloads(grab_list={1: {"title": "T"}})
+    messages = [r.message for r in caplog.records]
+    assert not any("All downloads complete" in m for m in messages)
+    assert any("still in flight" in m for m in messages)
+
+
+def test_remove_completed_downloads_reports_completion_when_drained(
+        s, mock_slskd, caplog):
+    from soularr.monitor import _remove_completed_downloads
+    with caplog.at_level("INFO", logger="soularr"):
+        _remove_completed_downloads(grab_list={})
+    assert any("All downloads complete" in r.message for r in caplog.records)
 
 
 # --------------------------------------------------------------------------- #
-# ImportThreads: "still running" vs "ever launched"
+# ImportThreads: pruning finished workers
 # --------------------------------------------------------------------------- #
-def test_import_threads_prunes_finished_but_remembers_they_ran(s):
+def test_import_threads_prunes_finished_workers(s):
     # A continuous daemon appends one worker per completed album and never exits,
-    # so the list has to be pruned — but the end-of-run slskd sweep asks "did this
-    # run import anything", which a pruned list can no longer answer. `launched`
-    # survives pruning so the sweep still fires.
+    # so the list has to be pruned or it holds a Thread object per album for the
+    # process's whole life. It also once carried a `launched` counter, because the
+    # end-of-run slskd sweep asked "did this run import anything" off the same list
+    # and pruning would have silently disabled it; that guard is gone (an empty
+    # grab_list is the sweep's only condition now) and the counter with it.
     import threading
 
     tracker = s.ImportThreads()
-    assert tracker.launched == 0
+    assert len(tracker) == 0
 
     done = threading.Event()
     finished = threading.Thread(target=done.wait)
@@ -314,17 +349,14 @@ def test_import_threads_prunes_finished_but_remembers_they_ran(s):
     for t in (finished, blocked):
         tracker.append(t)
         t.start()
-    assert tracker.launched == 2
     assert tracker.prune_and_any_alive() is True
     assert len(tracker) == 2
 
     done.set()
     for t in (finished, blocked):
         t.join(timeout=5)
-    # Both finished: the list empties, but the run is still known to have imported.
     assert tracker.prune_and_any_alive() is False
     assert len(tracker) == 0
-    assert tracker.launched == 2
 
 
 def test_windowed_run_still_sweeps_slskd_after_its_imports_are_pruned(s, mock_slskd, monkeypatch):

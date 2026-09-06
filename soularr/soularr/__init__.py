@@ -544,6 +544,7 @@ from soularr.search import (  # noqa: E402,F401
 )
 from soularr.monitor import (  # noqa: E402,F401
     _STUCK_WINDOW_POLLS,
+    POLL_INTERVAL_SECONDS,
     _poll_cycle,
     _run_threaded_import,
     _release_album_load,

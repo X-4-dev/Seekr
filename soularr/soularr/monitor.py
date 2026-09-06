@@ -113,6 +113,13 @@ def classify_album_state(album_entry):
 # ~5min each), so a healthy window always turns over well inside it.
 _STUCK_WINDOW_POLLS = 120
 
+# Seconds between monitoring polls, in both the batch loop and the windowed
+# driver. Read through the package namespace at the sleep itself, like
+# _STUCK_WINDOW_POLLS above, so it is patchable rather than frozen at import time
+# — a driver test otherwise pays five real seconds per iteration, which is why
+# the ones that need several polls used to reach for stdlib time.sleep instead.
+POLL_INTERVAL_SECONDS = 5
+
 # How long the driver's published window numbers stay usable.
 #
 # _claim_limit reads them to answer "how many albums can I START right now" with
@@ -874,27 +881,26 @@ class ImportThreads:
     The import worker threads a monitor run has launched.
 
     Stands in for the plain list this used to be (_poll_cycle appends to it, the
-    join iterates it), but keeps apart two facts the list conflated: which threads
-    are still RUNNING, and whether this run ever launched one at all.
-
-    The distinction matters because the list has to be pruned. A continuous daemon
+    join iterates it), and exists to make pruning safe: a continuous daemon
     appends one thread per completed album and never exits, so an unpruned list
-    holds a Thread object per album for the process's entire life; and the exit
-    check walks it every 5s poll. But the end-of-run slskd sweep keys off "did this
-    run import anything" — read off the same list — so pruning it to empty would
-    silently disable that sweep. `launched` survives pruning and answers that
-    question on its own.
+    holds a Thread object per album for the process's entire life, and the exit
+    check walks it every poll.
+
+    It also carried a `launched` counter, because the end-of-run slskd sweep used
+    to ask "did this run import anything" off the same list and pruning it to
+    empty would have silently disabled the sweep. That guard is gone — an empty
+    grab_list is the sweep's only condition now, see
+    _remove_completed_downloads — and the counter went with it rather than
+    lingering as state nothing reads.
     """
 
-    __slots__ = ("_threads", "launched")
+    __slots__ = ("_threads",)
 
     def __init__(self):
         self._threads = []
-        self.launched = 0
 
     def append(self, thread):
         self._threads.append(thread)
-        self.launched += 1
 
     def prune_and_any_alive(self):
         """Drop finished threads; True if any are still running."""
@@ -940,28 +946,39 @@ def _join_import_threads(import_threads, timeout=None):
     logger.info("All imports complete.")
 
 
-def _remove_completed_downloads(imports_ran, grab_list=None):
+def _remove_completed_downloads(grab_list=None):
     """
     Best-effort bulk clear of finished transfers from slskd at a fully-drained exit.
 
-    Only runs the GLOBAL remove when this run actually imported something
-    (`imports_ran`) AND no album is still in flight (grab_list empty or not
-    supplied). slskd's remove_completed_downloads deletes EVERY "Completed,
-    Succeeded" transfer, including individual finished tracks of albums that are
-    still downloading their remaining tracks — so it must never run mid-stream or on
-    a shutdown that left in-flight albums in slskd to resume (their succeeded partial
-    files would be wiped, and the next poll would 404 them and fail the album).
-    Succeeded transfers of fully-imported albums are already cleared per-album by
-    _remove_album_downloads as each import finishes; this just mops up any leftover
-    cancelled/errored transfers once everything has drained.
+    An empty grab_list is the ONLY condition, and it is a safety one. slskd's
+    remove_completed_downloads deletes EVERY "Completed, *" transfer, including the
+    individual finished tracks of albums that are still downloading their remaining
+    ones — so it must never run mid-stream, or on a shutdown that left in-flight
+    albums in slskd to resume, or their succeeded partial files would be wiped and
+    the next poll would 404 them and fail the album.
 
-    `imports_ran` is a count/flag (ImportThreads.launched), NOT the live thread
-    list: by the time this is reached every import has been joined, so a list would
-    read as "nothing imported" the moment it is pruned.
+    There USED to be a second condition: that this run had actually imported
+    something. It gated on the wrong thing. Every path that ends an album already
+    removes that album's own transfers as it goes — delete_album and the
+    not-started reclaim through cancel_and_delete, a requeue by dropping the failed
+    transfer first, a finished album through _remove_album_downloads — all with
+    remove=True. So what this blunt sweep is left to catch is the removals that
+    FAILED, and whether one failed is unrelated to whether an import ran. A run
+    that failed every album imports nothing and is the likeliest to have left
+    something behind, which is precisely the run the old guard skipped.
     """
+    if grab_list:
+        # Say what is true. This line used to read "All downloads complete."
+        # unconditionally, above the guard, so a shutdown that left albums
+        # mid-download announced the opposite of what had happened — at exactly
+        # the moment an operator reads the log to find out what was still running.
+        logger.info(
+            "Monitor stopping with %d album(s) still in flight; leaving their "
+            "transfers in slskd to resume next start.", len(grab_list),
+        )
+        return
     logger.info("All downloads complete.")
-    if imports_ran and not grab_list:
-        _sweep_completed_downloads("run finished")
+    _sweep_completed_downloads("run finished")
 
 
 def _sweep_completed_downloads(why):
@@ -1045,9 +1062,8 @@ def monitor_downloads(grab_list, failed_grab):
             )
             # Same reason as the trim above: a daemon batch run can sit here for
             # hours, and every completed album adds an import worker to the list.
-            # Only finished threads are dropped, and the end-of-run slskd sweep
-            # reads ImportThreads.launched rather than the list, so this is purely
-            # a memory bound.
+            # Only finished threads are dropped, and nothing downstream reads the
+            # list's length as a decision, so this is purely a memory bound.
             import_threads.prune_and_any_alive()
             # Refresh the status heartbeat each poll (a no-op outside daemon mode).
             # A daemon running the batch path can sit in this loop for hours; the
@@ -1089,13 +1105,13 @@ def monitor_downloads(grab_list, failed_grab):
                         soularr.stats_record_grab(entry, "deferred", album_id=album_id)
                     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 break
-            time.sleep(5)
+            time.sleep(soularr.POLL_INTERVAL_SECONDS)
     finally:
         # On graceful shutdown, bound the import join so a wedged import can't pin
         # the process past shutdown_drain_seconds; otherwise wait for every import.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads.launched, grab_list)
+    _remove_completed_downloads(grab_list)
 
 
 def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_ids,
@@ -1784,13 +1800,26 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # harmless — it removes transfer RECORDS, never files, and nothing reads
             # an album's transfer records once it is out of grab_list.
             if paused and not shutting_down:
-                with soularr.grab_list_lock:
-                    stack_busy = bool(grab_list) or pending_enqueues[0] > 0
-                # prune_and_any_alive rather than len(): the list is only pruned in
-                # the exit section below, so a plain length would still count the
-                # worker that finished this poll and defer the sweep by one.
-                stack_busy = (stack_busy or bool(admit_futures)
-                              or import_threads.prune_and_any_alive())
+                # tasks.drained() rather than a second definition of the same
+                # thing: it already answers "has the download side finished" from
+                # these exact three inputs, under the same lock, and it is what
+                # the force-import pass waits on. Two drained predicates that can
+                # drift is how the pause sweep and the force import end up
+                # disagreeing about when a stack is idle.
+                #
+                # It counts an album journaled "importing" as drained. That is
+                # right here too: with a LIVE worker prune_and_any_alive holds the
+                # gate shut anyway, so the only album this admits is an orphaned
+                # residual no thread will finish this run — and its transfers are
+                # all terminal, so there is no succeeded-partial to wipe.
+                #
+                # admit_futures is the one condition tasks.drained does not carry.
+                # pending_enqueues is decremented in _admit_task's finally, after
+                # _admit_one has already inserted into grab_list, so it is belt and
+                # braces — but the sweep is destructive and the check is free.
+                stack_busy = not soularr.tasks.drained(
+                    grab_list, import_threads, pending_enqueues
+                ) or bool(admit_futures)
                 if stack_busy:
                     pause_swept = False
                 elif not pause_swept:
@@ -1842,9 +1871,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # for it, so the import-backlog valve below reads as a temporary pause
             # rather than an empty window that exits with the backlog unadmitted.
             # Prunes finished workers as it goes, so a continuous daemon doesn't
-            # accumulate a Thread object per completed album for its whole life
-            # (ImportThreads.launched, not the list, is what the end-of-run slskd
-            # sweep reads, so pruning can't silently disable it).
+            # accumulate a Thread object per completed album for its whole life.
             active = import_threads.prune_and_any_alive() or active
             # A non-empty backlog normally keeps a discrete cycle polling until it
             # drains — but while paused the backlog is never admitted, so it must not
@@ -1880,7 +1907,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             poll_count += 1
             if poll_count % 60 == 0:
                 soularr.trim_memory()
-            time.sleep(5)
+            time.sleep(soularr.POLL_INTERVAL_SECONDS)
     finally:
         # Unregister BEFORE the drain below. This closure answers for a
         # grab_list and a backlog that stop being the live ones the moment this
@@ -1909,5 +1936,5 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
         # background and their albums resume via reconcile next start.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads.launched, grab_list)
+    _remove_completed_downloads(grab_list)
     return admitted_count
