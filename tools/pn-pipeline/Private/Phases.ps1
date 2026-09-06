@@ -679,16 +679,120 @@ function Invoke-PnProcessPhase {
     # systemically; and because the phase has moved, a resume re-enters Collect and does
     # it again, forever, with the albums already deleted from the source. Hold the batch
     # at its current phase instead so the enqueue can simply be retried.
+    # TWO ways this phase can fail that are worth trying again, and they are NOT the same
+    # fault -- so they get the same ladder and separate tallies.
+    #
+    #   handover : the enqueue never happened. ADD FOLDER did not open, START was not
+    #              pressed, or the started-gate saw nothing appear on a cold tree.
+    #   applost  : the batch stalled because Platinum Notes stopped existing underneath it.
+    #              Retrying is what relaunches PN (Start-PnApplication now repairs rather
+    #              than short-circuits) and resumes the batch where it stopped.
+    #
+    # Pooling them would let three of each add up to a premature give-up. They share the
+    # counter FILE, so one Clear-PnAttempt and one `retry -Batch` still sweep both.
+    $retry = $null
     if ($result.PSObject.Properties['Started'] -and -not $result.Started) {
+        $retry = [PSCustomObject]@{
+            Counter = 'handover'
+            Held    = "handover to Platinum Notes failed"
+            Alert   = "Platinum Notes never started for batch $($Manifest.BatchId): $($result.Reason)"
+            Spent   = "handover to Platinum Notes failed"
+        }
+    }
+    elseif ($result.PSObject.Properties['AppLost'] -and $result.AppLost) {
+        $retry = [PSCustomObject]@{
+            Counter = 'applost'
+            Held    = "Platinum Notes was lost mid-batch ($($result.Reason))"
+            Alert   = "Platinum Notes disappeared during batch $($Manifest.BatchId); it will be relaunched and the batch resumed"
+            Spent   = "Platinum Notes was lost mid-batch"
+        }
+    }
+
+    if ($null -ne $retry) {
+        # THE HOLD IS BOUNDED, and until 2026-09-06 it was not.
+        #
+        # This branch returned 'transient' and counted nothing. Invoke-PnBatchCycle only
+        # counts attempts inside its CATCH -- i.e. for phases that THREW -- so a verdict
+        # RETURNED by a phase was counted nowhere at all. Every other retry in this
+        # pipeline is bounded by MaxTransientAttempts: pull per album, ship per batch,
+        # faults per batch|phase, tick faults per run. This one was unbounded, and because
+        # Get-PnActiveManifest hands the same batch back on every tick, a handover that
+        # could never succeed retried every PollIntervalSeconds for ever, alerted every
+        # time, and blocked every other batch behind it. Measured: 7 identical cycles in
+        # 72 minutes, with 92.8% of the batch already mastered and sitting on disk.
+        #
+        # The key is the one Invoke-PnBatchCycle already clears after a successful phase
+        # and the one `retry -Batch` already sweeps, so this needs no new operator
+        # surface. Its own Phase name inside that table keeps it separate from the fault
+        # counter sharing the file: two different questions, bounded independently.
+        $key = "$($Manifest.BatchId)|process"
+        $n   = Add-PnAttempt -Config $Config -Key $key -Phase $retry.Counter -Kind 'fault'
+
+        if (-not (Test-PnAttemptExceeded -Config $Config -Key $key -Phase $retry.Counter -Kind 'fault')) {
+            Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
+                -Message "$($retry.Held) (attempt $n), batch held: $($result.Reason)"
+            # Alert on the FIRST of a run only. The retries are in the log for whoever
+            # looks, and this used to push one ntfy message every five minutes until
+            # somebody muted the channel -- which is how a real alert stops being read.
+            # Same rule Invoke-PnBatchCycle's fault path and Assemble's faulted-source
+            # set already follow.
+            if ($n -eq 1) { Add-PnPendingAlert -Config $Config -Message $retry.Alert }
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
+        }
+
+        # Retries spent. What happens now turns entirely on whether Platinum Notes has
+        # EVER produced output for this batch, because that is the difference between the
+        # two states this branch used to conflate.
+        $already = Get-PnBatchOutputCount -Config $Config -Manifest $Manifest
+
+        if ($already -gt 0) {
+            # It ran. The handover gate's question -- did anything get enqueued -- is
+            # already answered by the work on disk, so holding for another enqueue is
+            # holding for something that cannot help. Collect is the right adjudicator
+            # from here and needs no new logic: it ships the albums whose output is
+            # complete and quarantines the short ones to failed/ with BOTH halves saved,
+            # recoverable with `retry -Album`. That is the same landing an ordinary
+            # mid-batch Platinum Notes crash already has via the 'stalled' path -- the
+            # only thing that ever made this case different is that the watcher did not
+            # survive to see the stall.
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
+                -Message ("$($retry.Spent) $n time(s), but $already output(s) for this batch are " +
+                          "already mastered, so Platinum Notes did run: advancing to collect, which " +
+                          "ships what is complete and quarantines the rest")
+            Add-PnPendingAlert -Config $Config `
+                -Message ("Batch $($Manifest.BatchId): Platinum Notes could not be re-driven after " +
+                          "$n attempt(s), but $already output(s) already exist -- collecting those " +
+                          "rather than holding the batch.")
+            Clear-PnAttempt -Config $Config -Key $key -Kind 'fault'
+            Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
+            return (New-PnPhaseResult -Success $true -Outcome 'ok' -Manifest $Manifest `
+                -Message "handover exhausted; collecting $already existing output(s)")
+        }
+
+        # It never ran. There is nothing for Collect to adjudicate, and advancing would be
+        # exactly the "outputs that cannot exist" failure the hold was written to prevent.
+        #
+        # 'systemic' and deliberately NOT 'terminal': the environment is wrong -- Platinum
+        # Notes is down, misconfigured, or the desktop is not rendering -- and the batch is
+        # very likely fine once it is not. Abandoning would throw away a whole good batch
+        # for an outage, which is the trade Invoke-PnBatchCycle's own comment refuses.
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
-            -Message "handover to Platinum Notes failed, batch held: $($result.Reason)"
+            -Message ("$($retry.Spent) $n time(s) and nothing has ever been mastered for this " +
+                      "batch; stopping. Fix Platinum Notes, then revive it with: " +
+                      "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
         Add-PnPendingAlert -Config $Config `
-            -Message "Platinum Notes never started for batch $($Manifest.BatchId): $($result.Reason)"
-        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
+            -Message ("Batch $($Manifest.BatchId) stopped after $n attempt(s) with no output " +
+                      "produced at all: $($result.Reason)")
+        return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message $result.Reason)
     }
 
     # A stall is NOT fatal: processing began, so Collect ships what finished and
     # quarantines the rest.
+    #
+    # Cleared here rather than only in Invoke-PnBatchCycle so the phase is correct when
+    # called on its own, and so a Platinum Notes wobble that clears on the next attempt
+    # cannot accumulate across hours into a stop.
+    Clear-PnAttempt -Config $Config -Key "$($Manifest.BatchId)|process" -Kind 'fault'
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message $result.Reason -Manifest $Manifest)
 }

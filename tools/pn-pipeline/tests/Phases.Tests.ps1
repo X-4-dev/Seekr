@@ -544,6 +544,11 @@ Describe 'Process when Platinum Notes never started' {
             PnInputDir  = (Join-Path $script:root3 '2process')
             PnOutputDir = (Join-Path $script:root3 'processed')
             NtfyUrl     = 'https://ntfy.sh/x'
+            # Get-PnConfig always supplies this (default 5); the fixture omitted it, which
+            # was harmless until the handover hold became bounded by it. Absent, it reads
+            # as 0, every attempt is instantly "exceeded", and this test would pass through
+            # the exhaustion path instead of the hold path it exists to guard.
+            MaxTransientAttempts = 5
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg3[$k] -Force | Out-Null

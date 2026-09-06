@@ -368,6 +368,12 @@ function New-PnRealWorker {
         $outRoot  = $OutputRoot
         $countOut = { @(Get-ChildItem -LiteralPath $outRoot -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure()
 
+        # Is this a RESUME? Housekeep empties PnOutputDir when a batch retires and Stage
+        # refuses to run against a non-empty one, so anything already here was mastered by
+        # a previous attempt at the batch now being handed over -- which is proof Platinum
+        # Notes has run against this staging tree before.
+        $preExisting = [int](& $countOut)
+
         try {
             Start-PnApplication -Config $this.Config
 
@@ -386,10 +392,38 @@ function New-PnRealWorker {
         $started = Wait-PnProcessingStarted -CountOutputs $countOut -FirstOutputTimeoutSeconds 180 -Retry {
             Invoke-PnStartButton
         }
-        if (-not $started.Started) {
+        if (-not $started.Started -and $preExisting -eq 0) {
             # Nothing at all appeared, twice. That is a control failure, not a batch of
             # bad albums, so it must not be allowed to quarantine the whole batch.
             return [PSCustomObject]@{ Success = $false; Started = $false; Reason = 'processing never started' }
+        }
+
+        # ON A RESUME, THE GATE'S NEGATIVE IS NOT EVIDENCE, and treating it as evidence is
+        # what locked the pipeline on 2026-09-06.
+        #
+        # The gate's signal is "the recursive count of outputs went UP". Platinum Notes
+        # skips a track whose output is already on disk, so a batch that crashed at 2307
+        # of 2485 produces no NEW file for the 2307 -- and the gate reported "processing
+        # never started" about a Platinum Notes that was running, responding and healthy.
+        # The phase then held the batch at 'staged' and re-drove PN from scratch every
+        # five minutes, for ever.
+        #
+        # The gate still RUNS on a resume: its -Retry re-clicks START, which is the whole
+        # reason it exists and is worth keeping. Only its negative stops being fatal.
+        # Wait-PnOutput is the right instrument from here -- it watches the output set for
+        # CHANGE rather than for growth from zero, so it reports 'stalled' within
+        # StallTimeoutSeconds if Platinum Notes really is doing nothing, and Collect then
+        # ships what completed and quarantines the rest. That is the same landing the
+        # ordinary mid-batch crash already had.
+        # Write-PnLog, not Write-Warning: the watcher runs -WindowStyle Hidden with no
+        # redirection, so a warning stream goes to a stderr nothing reads. This is the
+        # line that explains why a resumed batch behaves differently from a fresh one,
+        # and it must survive to the log.
+        if (-not $started.Started) {
+            Write-PnLog -Config $this.Config -Level 'WARN' -Event 'process' `
+                -Message ("no new output within the start window, but $preExisting output(s) from an " +
+                          "earlier attempt are already present: this is a resume, so waiting on the " +
+                          "output set rather than giving up")
         }
 
         # A PLAIN scriptblock for -OnPoll, NOT .GetNewClosure(), and this is not a style
@@ -421,6 +455,33 @@ function New-PnRealWorker {
         if ($result.Completed) {
             return [PSCustomObject]@{ Success = $true; Started = $true; Reason = 'complete' }
         }
+
+        # WHY A STALL IS NOT ONE EVENT.
+        #
+        # Wait-PnOutput reports a stall when the output set stops changing, and it cannot
+        # see WHY. Platinum Notes giving up on some tracks and Platinum Notes not existing
+        # any more produce byte-identical evidence -- and they want opposite responses:
+        #
+        #   PN alive  -> it did what it was going to do. Collect ships the complete albums
+        #                and quarantines the short ones. Retrying would loop.
+        #   PN gone   -> the batch was interrupted, not finished. Quarantining here throws
+        #                away every album PN had not reached yet -- which is exactly what
+        #                happened on 2026-09-06, where the crash at track 2307 of 2485
+        #                would have quarantined the remaining albums untouched.
+        #
+        # Only 'stalled' is classified. 'ceiling' means PnBatchCeilingHours of wall clock
+        # elapsed, which a dead Platinum Notes cannot reach -- its frozen signature trips
+        # the stall detector within StallTimeoutSeconds long before.
+        if ($result.Reason -eq 'stalled') {
+            $st = Get-PnApplicationState
+            if ($st.State -ne 'healthy') {
+                return [PSCustomObject]@{
+                    Success = $false; Started = $true; AppLost = $true
+                    Reason  = "Platinum Notes was $($st.State) when the batch stalled"
+                }
+            }
+        }
+
         # A stall is not fatal to the batch: Collect ships whatever completed and
         # quarantines the remainder.
         # Started = true: output did begin appearing, so 'stalled' and 'ceiling' leave
@@ -431,11 +492,187 @@ function New-PnRealWorker {
     return $obj
 }
 
+function Get-PnApplicationState {
+    <#
+        Platinum Notes' health, in the only three states worth telling apart.
+
+        'absent'   - no process.
+        'starting' - a process too YOUNG to be judged: MainWindowHandle is 0 for the first
+                     seconds of any process's life, so without this an operator launching
+                     Platinum Notes by hand while the watcher entered its process phase
+                     would have it killed a second later. A fresh batch has no recent
+                     output, so the kill veto is empty and nothing else would object.
+        'wedged'   - an OLD ENOUGH process with no main window. A crash that leaves the
+                     process alive behind a WER dialog looks exactly like this, and so
+                     does a hung UI.
+        'healthy'  - a process with a real main window.
+
+        The distinction is the whole point. The launch guard used to be
+        `Get-Process -Name 'Platinum Notes'` -- process EXISTENCE -- so a wedged Platinum
+        Notes read as running, was never relaunched, and every batch afterwards failed its
+        handover on Get-PnMainWindow's 'has no main window' until somebody intervened.
+
+        DELIBERATELY NOT `Responding`. A WPF application mastering audio can peg its UI
+        thread and report Responding = $false while working perfectly, and killing it there
+        would destroy a batch's worth of in-flight work. A window handle of zero is the
+        narrower, safer signal -- and even that is not acted on alone; see
+        Get-PnApplicationRecovery.
+    #>
+    [CmdletBinding()]
+    param(
+        [datetime]$Now = (Get-Date),
+        # Start-PnApplication allows a cold Platinum Notes 60s to create its named pipe and
+        # then WaitForInputIdle up to 30 more, so a launch can legitimately take ~90s to
+        # produce a window. Judging inside that is judging our own startup.
+        [int]$MinAgeSeconds = 90
+    )
+
+    $proc = Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $proc) {
+        return [PSCustomObject]@{ State = 'absent'; Process = $null }
+    }
+    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+        return [PSCustomObject]@{ State = 'healthy'; Process = $proc }
+    }
+
+    # No window. Young enough to still be coming up?
+    #
+    # StartTime throws AccessDenied for a process owned by another user. Falling through to
+    # the ordinary judgement is deliberate: the output veto still stands in front of every
+    # kill, and the opposite choice would let one unreadable property disable recovery
+    # permanently -- a wedged Platinum Notes would then never be repaired at all.
+    try {
+        if (($Now - $proc.StartTime).TotalSeconds -lt $MinAgeSeconds) {
+            return [PSCustomObject]@{ State = 'starting'; Process = $proc }
+        }
+    }
+    catch { }
+
+    return [PSCustomObject]@{ State = 'wedged'; Process = $proc }
+}
+
+function Test-PnOutputActivity {
+    <#
+        Has Platinum Notes written any mastered output recently?
+
+        This is the VETO on killing it, and it is deliberately evidence Platinum Notes
+        produces itself: *_pn.* files are written by PN, so they cannot be faked by a
+        defect in our own reporting. The hung-watcher takeover uses the same device for
+        the same reason.
+
+        It has to expire, or a batch that died hours ago would protect a wedged Platinum
+        Notes for ever -- which is why the window is passed in rather than "has any output
+        ever existed".
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][int]$WithinSeconds,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+
+    if ([string]::IsNullOrWhiteSpace([string]$Config['PnOutputDir'])) { return $false }
+    $cutoff = $Now.AddSeconds(-1 * [Math]::Abs($WithinSeconds))
+    foreach ($f in @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse `
+                                   -Filter '*_pn.*' -ErrorAction SilentlyContinue)) {
+        if ($f.LastWriteTime -gt $cutoff) { return $true }
+    }
+    return $false
+}
+
+function Get-PnApplicationRecovery {
+    <#
+        What, if anything, to do about Platinum Notes before driving it. Separated from
+        Start-PnApplication so the DECISION is testable without launching anything.
+
+        The asymmetry is intentional: 'absent' is unambiguous and simply launches, while
+        'wedged' is an inference and must clear a second bar before anything is killed.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+
+    $s = Get-PnApplicationState -Now $Now
+    switch ($s.State) {
+        'healthy'  { return [PSCustomObject]@{ Action = 'none'; State = 'healthy'; Pid = $s.Process.Id; Reason = 'running' } }
+        'absent'   { return [PSCustomObject]@{ Action = 'launch'; State = 'absent'; Pid = 0; Reason = 'not running' } }
+        # Waiting, not repairing. Killing our own -- or the operator's -- startup would be
+        # a self-inflicted outage, and the next tick judges it again once it is old enough.
+        'starting' { return [PSCustomObject]@{ Action = 'none'; State = 'starting'; Pid = $s.Process.Id; Reason = 'still starting' } }
+    }
+
+    # Wedged. A missing main window is evidence, not proof, and the cost of being wrong is
+    # destroying in-flight mastering -- so fresh output on disk vetoes the kill. The window
+    # is StallTimeoutSeconds because that is already this pipeline's definition of "Platinum
+    # Notes is doing nothing": Wait-PnOutput calls a batch stalled on exactly that silence.
+    $window = [int]$Config['StallTimeoutSeconds']
+    if ($window -le 0) { $window = 180 }
+    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now $Now) {
+        return [PSCustomObject]@{
+            Action = 'none'; State = 'wedged'; Pid = $s.Process.Id
+            Reason = "no main window, but output was written in the last $window s, so it is working"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Action = 'restart'; State = 'wedged'; Pid = $s.Process.Id
+        Reason = "no main window and no output for $window s"
+    }
+}
+
 function Start-PnApplication {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    if (Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue) { return }
+    $r = Get-PnApplicationRecovery -Config $Config -Now (Get-Date)
+
+    if ($r.Action -eq 'none') {
+        if ($r.State -eq 'wedged') {
+            # Left alone on the veto. Loud, because a Platinum Notes with no main window
+            # cannot be clicked, so the handover after this will fail and the operator
+            # needs to know the pipeline saw it and chose not to intervene.
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'process' `
+                -Message "Platinum Notes (pid $($r.Pid)) $($r.Reason); leaving it alone"
+        }
+        return
+    }
+
+    if ($r.Action -eq 'restart') {
+        # The pid came from Get-Process -Name 'Platinum Notes' moments ago, so the name IS
+        # the shape check the hung-watcher takeover has to do by command line.
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'process' `
+            -Message "Platinum Notes (pid $($r.Pid)) $($r.Reason); restarting it"
+        try { Stop-Process -Id $r.Pid -Force -ErrorAction Stop }
+        catch { throw "Platinum Notes (pid $($r.Pid)) is wedged and could not be stopped: $($_.Exception.Message)" }
+
+        # Stop-Process returns before the process has finished dying. REASONED, NOT
+        # MEASURED: mik-pnpipe is the single-instance guard, so if the handle outlives the
+        # kill by even a moment, the relaunch would hit "Only one instance..." and exit and
+        # leave nothing running at all. Waiting costs nothing and removes the question.
+        # Nobody has watched a real Platinum Notes die and timed the pipe's release.
+        try {
+            $dying = Get-Process -Id $r.Pid -ErrorAction SilentlyContinue
+            if ($dying) { [void]$dying.WaitForExit(30000) }
+        }
+        catch { }
+    }
+
+    Invoke-PnApplicationLaunch -Config $Config
+}
+
+function Invoke-PnApplicationLaunch {
+    <#
+        Launch Platinum Notes and wait until it will take input. Split out of
+        Start-PnApplication so the ORCHESTRATION around it -- decide, kill, wait, launch --
+        is testable without starting a process: this function ends in a real Start-Process
+        and a 60s wait on a named pipe, neither of which belongs in a unit test, and leaving
+        it inline meant the one destructive path in the module had no coverage at all.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
     if (-not (Test-Path -LiteralPath $Config.PnExePath)) {
         throw "Platinum Notes not found at $($Config.PnExePath)"
     }

@@ -283,6 +283,39 @@ function Get-PnStageRelPath {
     return [System.IO.Path]::Combine("_src_$safe", $RelPath)
 }
 
+function Get-PnBatchOutputCount {
+    <#
+        How many mastered outputs already exist for THIS batch's pending albums.
+
+        The question it answers is "did Platinum Notes already run against this staging
+        tree", and it is the difference between two states the process phase used to
+        conflate: nothing was enqueued, and nothing NEW was enqueued because most of the
+        batch is already done. Only the first justifies holding the batch at 'staged'.
+
+        Scoped per album rather than counting PnOutputDir wholesale, and that matters in
+        both directions. A plain Combine(PnOutputDir, RelPath) misses every fleet album,
+        which stages under _src_<source>\ -- the 2026-09-01 defect. Counting the whole
+        tree would answer for albums this batch does not own.
+
+        Same lookup Collect uses, deliberately: whatever this counts is exactly what
+        Collect will find when the batch advances.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+
+    $n = 0
+    foreach ($a in @($Manifest.Albums)) {
+        if ($a.Status -ne 'pending') { continue }
+        $rel = Get-PnStageRelPath -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath
+        $dir = [System.IO.Path]::Combine($Config.PnOutputDir, $rel)
+        $n  += @(Get-ChildItem -LiteralPath $dir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count
+    }
+    return $n
+}
+
 function Get-PnSourceStagePath {
     <#
         Where one source's copy of an album lives under a given staging root. The same
