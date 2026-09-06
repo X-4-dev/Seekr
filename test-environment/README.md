@@ -506,6 +506,69 @@ demand-driven, so a stack with a free window picks them up within about a minute
 empty-claim backoff); it is the whole-wanted-list *eviction* read that still waits for
 `wanted_refresh_interval`.
 
+#### Don't wait on a download to reach a stack STATE
+
+When what you are testing is a *state* — drained, paused-and-drained, shutting down with
+albums still in flight — do not sit and wait for the in-flight albums to finish. One
+unlucky peer will hold a single album for tens of minutes and there is no signal telling
+you that is what is happening: the log just keeps emitting plausible progress.
+
+Measured 2026-09-06 on one album (Pink Floyd – *A Saucerful of Secrets*): retries are
+**per file**, capped at 5 attempts each, with escalating backoff — `attempt 2/5, requeue
+in 60s`, `3/5 … 120s`, `5/5 … 480s`. Seven files retrying independently kept the stack at
+`admitted: 1, transferring: 1` for **over 40 minutes**, and cancelling its transfers did not
+reset anything — it escalated the attempt counter and bought another 8-minute backoff.
+None of this is a bug; it is the retry ladder working. It is simply not something to
+schedule a test around.
+
+**Force the state instead: cancel the album's live transfers in slskd.** That is exactly
+what a peer going away looks like, so Soularr's own failure handling runs for real — no
+state is faked — and the stack drains within a poll or two.
+
+```bash
+# 1. List what is still live (anything whose state is not "Completed, *").
+#    The slskd API key is PER STACK: slskd/slskd.yml and slskd2/slskd.yml hold
+#    different strings (50 and 36 chars here), and using the wrong one against
+#    the other stack gives a bare 401. Scope the match to the api_keys block --
+#    slskd.yml has an earlier unrelated `key: ~`, and `my_api_key:` itself
+#    matches a naive /key:/, so both of the obvious greps return junk.
+KEY=$(awk '/api_keys:/{f=1} f && /^[[:space:]]+key:/{print $2; exit}' slskd/slskd.yml)
+docker exec slskd sh -c "wget -q -O - --header='X-API-Key: $KEY' \
+  http://localhost:5030/api/v0/transfers/downloads" > ./dl.json
+#    Redirect to a RELATIVE path, not /tmp: the redirect runs on the host, and
+#    Git Bash's /tmp is not the /tmp Windows Python resolves -- the same trap §8
+#    documents for /db/seekr.db. Writing ./dl.json then reading it back works
+#    from both.
+
+# 2. Cancel each live transfer (username + file id from that JSON).
+docker exec slskd sh -c "wget -q -O - --method=DELETE --header='X-API-Key: $KEY' \
+  'http://localhost:5030/api/v0/transfers/downloads/<username>/<file-id>'"
+```
+
+Two things that cost time here:
+
+- **Cancel without `?remove=true`.** The terminal records it leaves behind are the litter
+  you need if you are testing anything that mops slskd up; removing them as you cancel
+  leaves nothing to observe. Measured: 49 terminal transfers remained after a drain, and
+  the paused-and-drained sweep took them to 0.
+- **Read that JSON as UTF-8.** It carries characters outside cp1252 (album titles like
+  *Hardwired… to Self‐Destruct* use U+2010), so on Windows a bare `json.load(open(...))`
+  or an unset `PYTHONIOENCODING` dies with a `UnicodeDecodeError`/`UnicodeEncodeError`
+  that reads like a corrupt response. Use `open(..., encoding='utf-8')` and
+  `PYTHONIOENCODING=utf-8`.
+
+**To pick albums by state rather than by grepping logs, use `/api/queue`.** It returns
+`album_id`, `state`, `import_state`, `bytes_done`, `bytes_total` per album, which is how
+you select a cohort of "downloading, not yet importing" albums and then watch precisely
+those ids through to `Removed album … from Seekr wanted list (imported)`. That is the
+honest shape of a pause test: albums admitted *before* the gate closed, tracked
+end-to-end while the stack stays paused. Watching albums that were *already* importing
+proves only that the import thread survives.
+
+```bash
+curl -s http://127.0.0.1:8266/api/queue    # 8265 = stack 1, 8266 = stack 2
+```
+
 ### `seed-db.sh` — baseline, run at seed time
 
 Marks `WANTED_TARGET` (default 300) unowned albums wanted while seeding. This is a *search*
