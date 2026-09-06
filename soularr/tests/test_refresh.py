@@ -229,6 +229,74 @@ class TestRefreshBacklogOnce:
 
 
 # --------------------------------------------------------------------------- #
+# a paused stack must not read the wanted list at all
+# --------------------------------------------------------------------------- #
+class TestRefreshWhilePaused:
+    """
+    _claim_limit() is already 0 while paused, and claim_records short-circuits on
+    a limit of 0 without an HTTP call -- so the CLAIM half costs Seekr nothing.
+    The get_records fetch below it does not, and it ran unconditionally because
+    it serves EVICTION rather than admission: a paused stack pulled the entire
+    wanted list (measured at 4.8MB / ~3.6s against the live Seekr) every
+    wanted_refresh_interval, for the whole length of the pause, per stack.
+
+    Nothing is lost by skipping it. The eviction half only ever drops albums from
+    the PENDING backlog, and while paused release_unstarted drains that on every
+    5s poll -- so those albums are handed back to the fleet, which is the stronger
+    outcome. This is also exactly what the discrete path has always done while
+    paused (daemon.py: `wanted = [] if paused else collect_wanted_records()`).
+    """
+
+    def _no_fetch_allowed(self, s, monkeypatch):
+        """Record fetches; the point of the gate is that there are none."""
+        fetched = []
+        monkeypatch.setattr(
+            s, "get_records",
+            lambda raise_on_error=False: fetched.append(1) or [_album(1)])
+        monkeypatch.setattr(s, "claim_records", lambda limit: [])
+        return fetched
+
+    def test_an_operator_paused_stack_does_not_fetch_the_wanted_list(
+            self, s, monkeypatch):
+        fetched = self._no_fetch_allowed(s, monkeypatch)
+        s.pause_event.set()
+        assert s._refresh_backlog_once(s.Backlog([]), {}, set(), []) == (0, 0)
+        assert fetched == []
+
+    def test_a_disk_paused_stack_does_not_fetch_the_wanted_list(
+            self, s, monkeypatch):
+        # The disk gate has its own event, deliberately never folded into
+        # pause_event, so it has to be checked in its own right here.
+        fetched = self._no_fetch_allowed(s, monkeypatch)
+        s.disk_pause_event.set()
+        assert s._refresh_backlog_once(s.Backlog([]), {}, set(), []) == (0, 0)
+        assert fetched == []
+
+    def test_a_paused_stack_evicts_nothing_from_its_backlog(self, s, monkeypatch):
+        # Returning early skips retain_ids, so a backlog that has not yet been
+        # drained by release_unstarted must survive the refresh untouched rather
+        # than being evicted against a wanted list nobody fetched.
+        self._no_fetch_allowed(s, monkeypatch)
+        s.pause_event.set()
+        backlog = s.Backlog([_album(1), _album(2)])
+        s._refresh_backlog_once(backlog, {}, set(), [])
+        assert backlog.snapshot_ids() == {1, 2}
+
+    def test_resuming_fetches_again(self, s, monkeypatch):
+        # The gate is level-triggered, not a latch: the first refresh after the
+        # pause clears reads the wanted list exactly as before. (The driver sets
+        # wake_event on the resume edge, so this happens within a second rather
+        # than at the next interval.)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
+        fetched = self._no_fetch_allowed(s, monkeypatch)
+        s.pause_event.set()
+        s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
+        s.pause_event.clear()
+        s._refresh_backlog_once(s.Backlog([]), {}, set(), [])
+        assert fetched == [1]
+
+
+# --------------------------------------------------------------------------- #
 # _resolve_stale_failures (continuous-mode failure retry / give-up)
 # --------------------------------------------------------------------------- #
 class TestResolveStaleFailures:

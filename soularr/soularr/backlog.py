@@ -199,11 +199,33 @@ CLAIM_EMPTY_BACKOFF_SECONDS = 60
 
 _last_empty_claim_at = None
 
+# Transition latch for the "paused, so not reading the wanted list" notice below.
+# A one-element list rather than a bare global so the gate can clear it without a
+# `global` declaration in the hot path. Announced ONCE per pause rather than once
+# per refresh: the whole point of the gate is that a pause can last days, and a
+# line every interval for its duration would bury the log the same way the fetch
+# it replaces buried Seekr. But not silently either -- a refresher thread that has
+# stopped fetching and says nothing is indistinguishable from one that has died,
+# which is the failure this codebase keeps meeting from the other direction.
+_paused_skip_logged = [False]
+
 
 def reset_claim_backoff():
     """Forget the empty-claim backoff. For tests, and for a fresh stream."""
     global _last_empty_claim_at
     _last_empty_claim_at = None
+
+
+def _log_paused_skip():
+    """Announce the skipped wanted-list read once per pause."""
+    if _paused_skip_logged[0]:
+        return
+    _paused_skip_logged[0] = True
+    logger.info(
+        "Admission is paused, so the wanted list is not being read: this stack "
+        "claims nothing and evicts nothing until it resumes. Reported once per "
+        "pause; in-flight downloads and imports continue."
+    )
 
 
 def _claim_tracked(limit):
@@ -506,6 +528,34 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     # this covers the function's claim and its read together.
     if not registration.has_joined():
         return 0, 0
+
+    # A PAUSED STACK READS NOTHING, for the same reason and through the same
+    # door. Admission is suspended, so the claim below is already 0 (claim_records
+    # short-circuits on a limit of 0 without an HTTP call) -- but the eviction
+    # read is not governed by the claim limit, so a stack paused by the operator
+    # or by the disk gate went on pulling the ENTIRE wanted list every
+    # wanted_refresh_interval for the whole length of the pause. On the shipped
+    # 900s that is 4.8MB and ~3.6s of Seekr, four times an hour, per paused stack
+    # (see the fetch's own measurements above), to decide nothing: the fleet is
+    # exactly the deployment where several stacks can be paused at once.
+    #
+    # Eviction loses nothing by being skipped. retain_ids only ever drops albums
+    # from the PENDING backlog, and while paused the driver's release_unstarted
+    # drains that on every 5s poll -- including the albums _apply_not_started_grace
+    # re-queues mid-pause -- so those albums are RELEASED to the fleet rather than
+    # merely evicted here, which is the stronger outcome.
+    #
+    # What is deferred is _resolve_stale_failures: an in-flight album that fails
+    # during a pause keeps its failure record and its Seekr removal until
+    # admission reopens. Nothing is lost or double-worked (the record is what
+    # excludes it from re-admission meanwhile), and it is precisely what the
+    # discrete path has always done while paused -- daemon.py fetches no wanted
+    # list at all in a paused cycle. The resume edge sets wake_event, so the first
+    # post-resume refresh lands within a second rather than an interval later.
+    if soularr.pause_event.is_set() or soularr.disk_pause_event.is_set():
+        _log_paused_skip()
+        return 0, 0
+    _paused_skip_logged[0] = False
 
     # Claim FIRST, and on this thread. The claim is what entitles this stack to
     # the albums it is about to merge.

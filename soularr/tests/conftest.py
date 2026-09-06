@@ -253,6 +253,10 @@ def reset_state(monkeypatch, tmp_path):
     # that runs after it.
     soularr.disk_pause_event.clear()
     soularr.diskguard.reset()
+    # The refresher's "paused, not reading the wanted list" notice is latched per
+    # pause, so a test that pauses would otherwise leave it armed and silence the
+    # line in every later test that pauses.
+    soularr.backlog._paused_skip_logged[0] = False
     monkeypatch.setattr(soularr, "_last_control_nonce", None)
     # tasks.py keeps the force-import state machine in module globals, so a test
     # that queues a pass would otherwise leave every later test "already queued"

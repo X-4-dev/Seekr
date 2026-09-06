@@ -961,11 +961,28 @@ def _remove_completed_downloads(imports_ran, grab_list=None):
     """
     logger.info("All downloads complete.")
     if imports_ran and not grab_list:
-        try:
-            soularr.slskd.transfers.remove_completed_downloads()
-            logger.info("Removed completed downloads from SLSKD.")
-        except Exception:
-            logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
+        _sweep_completed_downloads("run finished")
+
+
+def _sweep_completed_downloads(why):
+    """
+    Ask slskd to drop every terminal transfer. Best-effort; never raises.
+
+    The one place that makes this call, because it is unconditional destruction:
+    slskd removes every "Completed, *" transfer it holds, succeeded ones included.
+    Each caller owns the proof that the stack has drained first — see
+    _remove_completed_downloads for the exit path and the paused sweep in
+    monitor_downloads_windowed for the mid-stream one — and `why` is what tells
+    the two apart in a log.
+
+    A failed removal leaves a stale record in slskd, never a lost file, so it is
+    warned about and swallowed rather than propagated into a poll loop.
+    """
+    try:
+        soularr.slskd.transfers.remove_completed_downloads()
+        logger.info("Removed completed downloads from SLSKD (%s).", why)
+    except Exception:
+        logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
 
 
 def _remove_album_downloads(files):
@@ -1400,6 +1417,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # wanted_refresh_interval (30 min by default) of an idle stack on a healthy
     # disk. Starts False: a driver that starts paused has nothing to resume from.
     was_paused = False
+    # Whether the paused-and-drained slskd sweep has already run for the CURRENT
+    # drain. Re-armed the moment the stack has work again, so it is once per drain
+    # rather than once per pause — a pause outliving several albums sweeps after
+    # each of them, and a pause that never sees another album sweeps exactly once.
+    pause_swept = False
     # Visibility for the window gates (transferring target / admit ceiling).
     # Deliberately NOT a transition latch like the two above: those gates closing
     # means something is wrong, but a full window is this one's whole purpose —
@@ -1723,9 +1745,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # must run exactly once per album per cycle.
             soularr.update_queue(grab_list, state_by_id)
             # Completed albums clear their own transfers from slskd as they import
-            # (threaded_import -> _remove_album_downloads), so a continuous stream no
-            # longer needs a mid-loop bulk sweep — and never risks wiping the succeeded
-            # tracks of an album still downloading its remaining ones.
+            # (threaded_import -> _remove_album_downloads), so the running stream
+            # needs no unconditional mid-loop bulk sweep — and never risks wiping the
+            # succeeded tracks of an album still downloading its remaining ones. The
+            # one bulk sweep that does run mid-stream is the paused-and-drained one
+            # below, which carries that same safety argument as its gate.
             # --- GIVE BACK WHAT WE ARE NOT WORKING (windowed only) ---
             # A paused stack holds leases it is not acting on, and it renews them
             # itself for as long as it lives, so nothing else frees them. Hand back
@@ -1735,6 +1759,43 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # lock acquisition once the backlog is empty.
             if paused:
                 soularr.release_unstarted(backlog, grab_list, state_by_id)
+            # --- SWEEP slskd ONCE THE PAUSED STACK HAS DRAINED ---
+            # Albums clear their own transfers as they import, and the global mop-up
+            # of what that leaves behind — cancelled and errored transfers, including
+            # the ones release_unstarted above creates by handing albums back — runs
+            # at stream exit. In continuous mode that is process shutdown, so a stack
+            # paused for days (the disk gate's normal duration) accumulated terminal
+            # transfers in slskd with nothing sweeping them.
+            #
+            # DRAINED IS THE WHOLE SAFETY ARGUMENT, because the sweep deletes every
+            # terminal transfer slskd holds — including the already-succeeded tracks
+            # of an album still downloading its remaining ones, which the next poll
+            # would then 404 and fail the album over. So: nothing in grab_list,
+            # nothing mid-admission, no live import worker. The backlog is
+            # deliberately NOT part of it; those albums were never handed to slskd.
+            #
+            # Latched on that condition rather than on the pause edge, so a pause
+            # whose last album finishes importing an hour in still gets swept, while
+            # a multi-day pause costs one DELETE instead of one every 5s poll.
+            # Skipped while shutting down: the exit sweep below is about to run.
+            #
+            # The force-import pass sets pause_event too, and once its drain
+            # completes this can fire underneath it. That is deliberate and
+            # harmless — it removes transfer RECORDS, never files, and nothing reads
+            # an album's transfer records once it is out of grab_list.
+            if paused and not shutting_down:
+                with soularr.grab_list_lock:
+                    stack_busy = bool(grab_list) or pending_enqueues[0] > 0
+                # prune_and_any_alive rather than len(): the list is only pruned in
+                # the exit section below, so a plain length would still count the
+                # worker that finished this poll and defer the sweep by one.
+                stack_busy = (stack_busy or bool(admit_futures)
+                              or import_threads.prune_and_any_alive())
+                if stack_busy:
+                    pause_swept = False
+                elif not pause_swept:
+                    _sweep_completed_downloads("paused and drained")
+                    pause_swept = True
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:
                 soularr._apply_not_started_grace(

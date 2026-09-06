@@ -20,6 +20,7 @@ The rules these pin:
 """
 import configparser
 import shutil
+import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -548,22 +549,40 @@ class TestRefresherClaims:
         # rather than what the test is named for.)
         assert claim_calls == []
 
-    def test_it_still_evicts_albums_that_left_the_wanted_list(
+    def test_it_reads_nothing_at_all_while_paused(
             self, s, monkeypatch, free_space):
-        # Only the CLAIM half is suspended. The eviction half reads the wanted
-        # list and must keep running, or a paused stack's backlog drifts out of
-        # sync with Seekr for the whole pause and it resumes working albums
-        # nobody wants any more.
+        # SUPERSEDES an earlier assertion that the EVICTION half kept running
+        # while paused, on the reasoning that a paused stack's backlog would
+        # otherwise drift out of sync with Seekr and it would resume working
+        # albums nobody wants any more.
+        #
+        # release_unstarted -- part of the same feature -- is what retired that.
+        # It hands the ENTIRE pending backlog back to the fleet on every 5s poll
+        # for as long as the pause lasts, and continuous mode (the only mode with
+        # a refresher) always runs the windowed driver that calls it. So on resume
+        # there is no stale backlog for eviction to have corrected: there is no
+        # backlog, and the stack re-claims fresh. Releasing beats evicting anyway
+        # -- another stack can work the album meanwhile.
+        #
+        # What eviction did cost was the fetch itself: 4.8MB and ~3.6s of Seekr,
+        # every wanted_refresh_interval, per paused stack, to decide nothing.
         s.max_admitted_albums = 10
         s.disk_headroom_gb = 10
         free_space["free"] = 8 * GB
         s.check_disk_gate()
-        self._stub_seekr(s, monkeypatch, [])
+        fetched = []
+        monkeypatch.setattr(s, "claim_records", lambda limit: [])
+        monkeypatch.setattr(
+            s, "get_records",
+            lambda raise_on_error=False: fetched.append(1) or [
+                {"id": 1, "title": "T", "artistName": "A"}])
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a, **k: None)
         backlog = s.Backlog([{"id": 1, "title": "T", "artistName": "A"},
                              {"id": 2, "title": "U", "artistName": "B"}])
         added, removed = s._refresh_backlog_once(backlog, {}, set(), [])
-        assert removed == 1              # album 2 is no longer wanted
-        assert backlog.snapshot_ids() == {1}
+        assert fetched == []
+        assert (added, removed) == (0, 0)
+        assert backlog.snapshot_ids() == {1, 2}   # left for release_unstarted
 
     def test_a_healthy_disk_still_claims(self, s, monkeypatch, free_space):
         # The control: the guard must not stop a working stack claiming.
@@ -835,6 +854,321 @@ class TestDriverGivesBack:
             {}, deque([]), [], [], set(), {}, continuous=True,
         )
         assert s.wake_event.is_set()
+
+
+# --------------------------------------------------------------------------- #
+# a paused stack still finishes what it started
+# --------------------------------------------------------------------------- #
+class TestPausedStillImports:
+    """
+    A pause suspends ADMISSION, never the tail. Albums already downloading finish,
+    and what finishes downloading is imported -- otherwise a pause would strand
+    completed files on the very disk whose fullness imposed it, and the beets
+    import is the only thing that moves them off it.
+
+    Nothing in the import path (importer.py, beets_import.py, claims.py) consults
+    either pause event, and release_unstarted deliberately keeps an album whose
+    import_state is set. These pin the two driver-level properties that make that
+    reachable: the paused driver keeps POLLING (the poll is what launches imports),
+    and it does not exit out from under an import that is still running.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _bounded_polls(self, monkeypatch):
+        """
+        Collapse the driver's 5s inter-poll sleep AND cap the loop from outside it.
+
+        The cap hangs off the sleep rather than off the stubbed _poll_cycle
+        deliberately: both tests here assert the driver KEEPS polling, so a
+        regression that stops it polling would never reach a _poll_cycle-driven
+        stop condition and would hang the suite instead of failing it. The sleep
+        runs once per iteration whatever the poll does.
+        """
+        import soularr
+
+        iterations = [0]
+
+        def stop_eventually(seconds):
+            iterations[0] += 1
+            if iterations[0] >= 20:
+                soularr.shutdown_event.set()
+
+        monkeypatch.setattr(time, "sleep", stop_eventually)
+        return iterations
+
+    def _stub(self, s, monkeypatch):
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        monkeypatch.setattr(s, "update_queue", lambda g, st: None)
+        monkeypatch.setattr(s, "release_unstarted", lambda b, g, st: 0)
+        monkeypatch.setattr(s.monitor, "_remove_completed_downloads",
+                            lambda ran, gl=None: None)
+
+    def test_a_paused_driver_keeps_polling_its_in_flight_albums(
+            self, s, monkeypatch, free_space):
+        # _poll_cycle is what reads transfer status, detects a finished album and
+        # launches its import thread. A pause that skipped it would leave a
+        # downloaded album sitting in grab_list untouched for the whole pause.
+        s.max_active_albums = 2
+        s.disk_headroom_gb = 10
+        free_space["free"] = 8 * GB
+        self._stub(s, monkeypatch)
+        grab_list = {7: {"album": {"id": 7}, "files": []}}
+        polled = []
+
+        def fake_poll(g, fg, it, lock):
+            polled.append(dict(g))
+            if len(polled) >= 2:
+                s.shutdown_event.set()
+            return (True, set(), {7: "downloading"})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed(grab_list, deque([]), [], [], set(), {})
+        assert s.disk_pause_event.is_set()      # it really was paused throughout
+        assert len(polled) >= 2 and 7 in polled[0]
+
+    def test_a_paused_driver_does_not_exit_while_an_import_is_running(
+            self, s, monkeypatch, free_space):
+        # The drain exit is the way a paused cycle could abandon an import: the
+        # album has left grab_list (the import thread owns it now) and admission
+        # is off, so nothing else keeps the loop alive. A live worker must.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        worker = _FakeImport()
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if not len(it):
+                it.append(worker)       # the import this run launched
+            if len(polls) == 3:
+                worker.alive = False    # beets finishes on the third poll
+            if len(polls) >= 6:         # a guard, so a bug cannot hang the suite
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {})
+        # Kept polling for as long as the worker lived, then took the drain exit on
+        # the same poll it finished -- rather than exiting at poll 1 with the
+        # import still running, which is what an untended paused cycle would do.
+        assert len(polls) == 3
+        assert not worker.alive
+
+
+# --------------------------------------------------------------------------- #
+# a paused stack sweeps its slskd instance once it has drained
+# --------------------------------------------------------------------------- #
+class _FakeImport:
+    """An import worker that is running until told otherwise, without a thread.
+
+    ImportThreads only asks is_alive(), and the end-of-run join only calls join();
+    a real thread here bought nothing but a drain timeout in every assertion.
+    """
+
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def is_alive(self):
+        return self.alive
+
+    def join(self, timeout=None):
+        self.alive = False
+
+
+class TestPausedSlskdSweep:
+    """
+    Completed albums clear their OWN transfers as they import
+    (_remove_album_downloads), and the global mop-up of what that leaves behind --
+    cancelled and errored transfers, including the ones release_unstarted creates
+    by handing albums back -- ran only at stream exit. In continuous mode that is
+    process shutdown, so a stack paused for days accumulated terminal transfers in
+    its slskd with nothing sweeping them.
+
+    The sweep is safe only once the stack has DRAINED, because
+    remove_completed_downloads deletes every terminal transfer -- including the
+    already-succeeded tracks of an album still downloading its remaining ones,
+    which the next poll would then 404 and fail the album over. Drained means
+    nothing in grab_list, no admit in flight, no live import worker. The backlog is
+    not part of it: those albums were never handed to slskd.
+
+    The end-of-run _remove_completed_downloads is stubbed out throughout. It has
+    its own tests (test_daemon.py, test_edge_cases.py) and fires on the way out of
+    every one of these drivers, so leaving it live would make each assertion here
+    read one sweep that is not the one under test.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fast_polls(self, monkeypatch):
+        """Collapse the driver's 5s inter-poll sleep; several cases need >1 poll."""
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+    def _stub(self, s, monkeypatch):
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        monkeypatch.setattr(s, "update_queue", lambda g, st: None)
+        monkeypatch.setattr(s, "release_unstarted", lambda b, g, st: 0)
+        # Patched on the module, not the package namespace: the driver calls its
+        # own module-local, so patching soularr._remove_completed_downloads would
+        # leave the real one running and add a sweep to every count here.
+        monkeypatch.setattr(s.monitor, "_remove_completed_downloads",
+                            lambda ran, gl=None: None)
+
+    def _sweeps(self, mock_slskd):
+        return mock_slskd.transfers.remove_completed_downloads.call_count
+
+    def test_a_drained_paused_driver_sweeps_completed_transfers(
+            self, s, monkeypatch, free_space, mock_slskd):
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {})
+        assert self._sweeps(mock_slskd) == 1
+
+    def test_a_disk_paused_driver_sweeps_too(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # The disk gate is the pause this matters most for: it is the one that can
+        # last for days, and the one whose whole purpose is reclaiming the volume.
+        s.max_active_albums = 2
+        s.disk_headroom_gb = 10
+        free_space["free"] = 8 * GB
+        self._stub(s, monkeypatch)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {})
+        assert self._sweeps(mock_slskd) == 1
+
+    def test_it_sweeps_only_once_for_one_pause(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # The driver polls every 5s. Sweeping per poll would be one slskd DELETE
+        # every five seconds for the length of a pause that can run days.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) >= 4:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {}, continuous=True)
+        assert len(polls) >= 4
+        assert self._sweeps(mock_slskd) == 1
+
+    def test_it_does_not_sweep_while_an_album_is_still_in_flight(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # THE reason the sweep is gated at all: a global remove would delete the
+        # succeeded tracks of an album still downloading its remaining ones.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        grab_list = {7: {"album": {"id": 7}, "files": []}}
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) >= 3:
+                s.shutdown_event.set()
+            return (True, set(), {7: "downloading"})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed(grab_list, deque([]), [], [], set(), {},
+                                     continuous=True)
+        assert self._sweeps(mock_slskd) == 0
+
+    def test_it_does_not_sweep_while_an_import_is_running(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # An import worker is about to call _remove_album_downloads for its own
+        # album, and is still real work in progress -- not a drained stack.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if not len(it):
+                it.append(_FakeImport())
+            if len(polls) >= 3:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {},
+                                     continuous=True)
+        assert self._sweeps(mock_slskd) == 0
+
+    def test_a_running_driver_does_not_sweep(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # Not paused: the end-of-run sweep owns this, and a mid-stream global
+        # remove is exactly what _remove_completed_downloads refuses to do.
+        s.max_active_albums = 2
+        self._stub(s, monkeypatch)
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) >= 3:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {}, continuous=True)
+        assert self._sweeps(mock_slskd) == 0
+
+    def test_it_sweeps_again_once_the_stack_drains_a_second_time(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # Latched on the DRAINED condition, not on the pause edge: a pause where
+        # the last in-flight album finishes importing an hour in must still get its
+        # litter swept, without waiting for a resume that may never come.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        grab_list = {}
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) == 2:            # an album arrives: the stack is busy
+                g[7] = {"album": {"id": 7}, "files": []}
+            elif len(polls) == 3:          # ...and finishes: drained again
+                g.pop(7, None)
+            elif len(polls) >= 5:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed(grab_list, deque([]), [], [], set(), {},
+                                     continuous=True)
+        assert self._sweeps(mock_slskd) == 2
+
+    def test_a_failing_sweep_does_not_stop_the_driver(
+            self, s, monkeypatch, free_space, mock_slskd):
+        # Best-effort like every other slskd cleanup here: a failed removal leaves
+        # a stale record, never a lost file, and must not take the poll loop down.
+        s.max_active_albums = 2
+        s.pause_event.set()
+        self._stub(s, monkeypatch)
+        mock_slskd.transfers.remove_completed_downloads.side_effect = RuntimeError("boom")
+        polls = []
+
+        def fake_poll(g, fg, it, lock):
+            polls.append(1)
+            if len(polls) >= 3:
+                s.shutdown_event.set()
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        s.monitor_downloads_windowed({}, deque([]), [], [], set(), {}, continuous=True)
+        assert len(polls) >= 3          # the loop survived it
 
 
 # --------------------------------------------------------------------------- #
