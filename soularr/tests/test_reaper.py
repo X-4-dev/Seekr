@@ -1,0 +1,799 @@
+"""
+Tests for soularr/reaper.py — the periodic sweep that reclaims the storage the
+import pipeline leaves behind: already-in-the-library copies, quarantined
+surplus files, and album folders sitting untracked in the slskd download dir.
+
+This is the only code in Soularr that deletes audio without an operator asking,
+so most of what is asserted here is what it REFUSES to do.
+"""
+import os
+import time
+
+import pytest
+
+
+DAY = 86400
+
+
+def _aged(path, age):
+    """Backdate `path` (and everything under it) by `age` seconds."""
+    when = time.time() - age
+    for root, dirs, files in os.walk(path):
+        for name in files:
+            os.utime(os.path.join(root, name), (when, when))
+        for name in dirs:
+            os.utime(os.path.join(root, name), (when, when))
+    if os.path.isdir(path) or os.path.isfile(path):
+        os.utime(path, (when, when))
+
+
+def _album(parent, name, age=2 * DAY, size=10):
+    folder = parent / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "01.flac").write_text("x" * size)
+    _aged(str(folder), age)
+    return folder
+
+
+# --------------------------------------------------------------------------- #
+# _newest_mtime — the age every deletion decision rests on
+# --------------------------------------------------------------------------- #
+class TestNewestMtime:
+    def test_reports_the_newest_file_in_the_tree(self, s, tmp_path):
+        # A multi-disc album still downloading into CD2: everything visible from
+        # the top level is old, and only a file one directory down is recent. A
+        # top-level-only reading calls this ancient and deletes a live download.
+        album = _album(tmp_path, "Artist - Album", age=10 * DAY)
+        disc = album / "CD2"
+        disc.mkdir()
+        (disc / "01.flac").write_text("audio")
+        _aged(str(album), 10 * DAY)
+        os.utime(str(disc / "01.flac"), None)
+        assert s.reaper._newest_mtime(str(album)) > time.time() - 60
+
+    def test_a_plain_file_reports_its_own_mtime(self, s, tmp_path):
+        # dupe_quarantine_dir holds loose files, not album folders.
+        stray = tmp_path / "surplus.flac"
+        stray.write_text("audio")
+        _aged(str(stray), 2 * DAY)
+        assert s.reaper._newest_mtime(str(stray)) == pytest.approx(
+            time.time() - 2 * DAY, abs=5)
+
+    def test_an_unstattable_path_reports_none_not_zero(self, s, tmp_path):
+        # None, never 0. Zero is "the epoch", i.e. older than every cutoff, so
+        # returning it would delete the entry we know least about.
+        assert s.reaper._newest_mtime(str(tmp_path / "gone")) is None
+
+    def test_an_unreadable_subdirectory_reports_none(
+            self, s, tmp_path, monkeypatch):
+        album = _album(tmp_path, "Artist - Album")
+
+        def denied(path, **kw):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(s.reaper.os, "scandir", denied)
+        assert s.reaper._newest_mtime(str(album)) is None
+
+    def test_a_file_that_vanishes_mid_walk_does_not_lose_the_age(
+            self, s, tmp_path, monkeypatch):
+        # A racing delete tells us nothing about the entry's age; treating it as
+        # unknowable would keep crud on disk for ever.
+        album = _album(tmp_path, "Artist - Album", age=2 * DAY)
+        real_getmtime = s.reaper.os.path.getmtime
+
+        def sometimes_gone(path):
+            if path.endswith("01.flac"):
+                raise FileNotFoundError(2, "No such file", path)
+            return real_getmtime(path)
+
+        monkeypatch.setattr(s.reaper.os.path, "getmtime", sometimes_gone)
+        assert s.reaper._newest_mtime(str(album)) == pytest.approx(
+            time.time() - 2 * DAY, abs=5)
+
+
+# --------------------------------------------------------------------------- #
+# reap_directory_contents — duplicates_dir and dupe_quarantine_dir
+# --------------------------------------------------------------------------- #
+class TestReapDirectoryContents:
+    def test_removes_an_entry_older_than_the_cutoff(self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        album = _album(tmp_path / "dupes", "Artist - Album", age=2 * DAY)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert not album.exists()
+        assert report["removed"] == 1
+        assert report["errors"] == 0
+
+    def test_keeps_an_entry_newer_than_the_cutoff(self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        album = _album(tmp_path / "dupes", "Artist - Album", age=0)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert album.exists()
+        assert report["removed"] == 0
+
+    def test_the_root_itself_survives_an_empty_sweep(self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        os.makedirs(s.duplicates_dir)
+        s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert os.path.isdir(s.duplicates_dir)
+
+    def test_the_root_survives_a_sweep_that_removes_everything_in_it(
+            self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        _album(tmp_path / "dupes", "A - One")
+        _album(tmp_path / "dupes", "B - Two")
+        s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert os.path.isdir(s.duplicates_dir)
+        assert os.listdir(s.duplicates_dir) == []
+
+    def test_removes_loose_files_too(self, s, tmp_path):
+        # dupe_quarantine_dir holds surplus FILES, not album folders.
+        s.dupe_quarantine_dir = str(tmp_path / "quarantine")
+        os.makedirs(s.dupe_quarantine_dir)
+        stray = tmp_path / "quarantine" / "track_638000000000000000.flac"
+        stray.write_text("audio")
+        _aged(str(stray), 2 * DAY)
+        report = s.reaper.reap_directory_contents(
+            s.dupe_quarantine_dir, time.time() - DAY, "quarantine")
+        assert not stray.exists()
+        assert report["removed"] == 1
+
+    def test_reports_the_bytes_reclaimed(self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        _album(tmp_path / "dupes", "Artist - Album", size=1234)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert report["bytes"] == 1234
+
+    def test_an_unset_root_is_a_clean_noop(self, s):
+        report = s.reaper.reap_directory_contents(None, time.time(), "duplicates")
+        assert report == {"removed": 0, "bytes": 0, "errors": 0}
+
+    def test_a_missing_root_is_a_clean_noop(self, s, tmp_path):
+        # An install that never configured the directory, or one that has not
+        # filed anything yet. Absent is a real empty answer, not a failure.
+        report = s.reaper.reap_directory_contents(
+            str(tmp_path / "never-created"), time.time(), "duplicates")
+        assert report == {"removed": 0, "bytes": 0, "errors": 0}
+
+    def test_an_unreadable_root_is_an_error_not_an_empty_answer(
+            self, s, tmp_path, monkeypatch):
+        # The distinction the rest of this codebase turns on: FileNotFoundError
+        # means "nothing here", every other OSError means "we could not look".
+        # Reporting the latter as a clean zero hides a directory filling forever.
+        s.duplicates_dir = str(tmp_path / "dupes")
+        _album(tmp_path / "dupes", "Artist - Album")
+
+        def denied(path):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(s.os, "listdir", denied)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert report["errors"] == 1
+        assert report["removed"] == 0
+
+    def test_one_failing_entry_does_not_stop_the_rest(self, s, tmp_path):
+        s.duplicates_dir = str(tmp_path / "dupes")
+        _album(tmp_path / "dupes", "A - One")
+        bad = _album(tmp_path / "dupes", "B - Two")
+        _album(tmp_path / "dupes", "C - Three")
+        real_rmtree = s.shutil.rmtree
+
+        def rmtree(path, **kw):
+            if os.path.normpath(path) == os.path.normpath(str(bad)):
+                raise PermissionError(13, "Permission denied", path)
+            return real_rmtree(path, **kw)
+
+        s.shutil.rmtree = rmtree
+        try:
+            report = s.reaper.reap_directory_contents(
+                s.duplicates_dir, time.time() - DAY, "duplicates")
+        finally:
+            s.shutil.rmtree = real_rmtree
+        assert report["removed"] == 2
+        assert report["errors"] == 1
+        assert bad.exists()
+
+    def test_an_entry_whose_age_cannot_be_read_is_kept(
+            self, s, tmp_path, monkeypatch):
+        # An unreadable mtime must never be treated as "ancient". Encoding
+        # unknown as a plausible value is how every real defect in this codebase
+        # has started, and here the plausible value deletes an album.
+        s.duplicates_dir = str(tmp_path / "dupes")
+        album = _album(tmp_path / "dupes", "Artist - Album")
+        monkeypatch.setattr(s.reaper, "_newest_mtime", lambda p: None)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert album.exists()
+        assert report["removed"] == 0
+        assert report["errors"] == 1
+
+    def test_a_protected_entry_is_refused(self, s, tmp_path):
+        # needs_review_dir configured INSIDE duplicates_dir is a misconfiguration,
+        # but the guard is what stops it costing the review queue.
+        s.duplicates_dir = str(tmp_path / "dupes")
+        s.needs_review_dir = str(tmp_path / "dupes" / "review")
+        os.makedirs(s.needs_review_dir)
+        _aged(s.needs_review_dir, 2 * DAY)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert os.path.isdir(s.needs_review_dir)
+        assert report["removed"] == 0
+
+# --------------------------------------------------------------------------- #
+# reap_untracked_downloads — the slskd download dir
+# --------------------------------------------------------------------------- #
+class TestReapUntrackedDownloads:
+    """
+    Two phases, and the split matters. `import_untracked_folder` returns
+    "failed" ONLY when the machinery broke — beets crashed, or a move failed. An
+    album beets genuinely refuses comes back "parked" (it is in needs_review_dir
+    by then). So "failed" is the we-could-not-try case and must never authorise a
+    deletion; what is actually left on disk to reclaim is RESIDUE: entries with
+    no audio in them at all, which is what an import leaves behind once beets has
+    moved the tracks out, and what an abandoned download leaves from the start.
+    """
+
+    def _quiet(self, s, monkeypatch):
+        """slskd holds nothing and nothing is journaled."""
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+
+    def _residue(self, parent, name, age=2 * DAY):
+        """A folder with files but no audio — what an import leaves behind."""
+        folder = parent / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cover.jpg").write_text("image")
+        (folder / "info.nfo").write_text("notes")
+        _aged(str(folder), age)
+        return folder
+
+    # --- phase 1: salvage --------------------------------------------------
+
+    def test_every_discovered_folder_is_offered_to_beets(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        folders = [_album(tmp_path, "A - One"), _album(tmp_path, "B - Two")]
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(f) for f in folders])
+        offered = []
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: offered.append(f) or "imported")
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert offered == [str(f) for f in folders]
+        assert report["imported"] == 2
+
+    def test_a_folder_the_import_could_not_process_is_kept(
+            self, s, tmp_path, monkeypatch):
+        # "failed" means beets crashed or a move failed — never that beets
+        # looked at the album and refused it. Deleting on it would turn a broken
+        # `beet` binary into a verdict on every album in the download dir.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        folder = _album(tmp_path, "A - One", age=30 * DAY)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(folder)])
+        monkeypatch.setattr(s.tasks, "import_untracked_folder", lambda f: "failed")
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert folder.exists()
+        assert report["failed"] == 1
+        assert report["removed"] == 0
+
+    def test_a_parked_album_is_counted_not_deleted(self, s, tmp_path, monkeypatch):
+        # Parking MOVED it to needs_review_dir, the operator's queue, which the
+        # reaper never touches.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        folder = _album(tmp_path, "A - One")
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(folder)])
+        monkeypatch.setattr(s.tasks, "import_untracked_folder", lambda f: "parked")
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["parked"] == 1
+        assert report["removed"] == 0
+
+    def test_a_raising_import_does_not_abort_the_sweep(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        folders = [_album(tmp_path, "A - One"), _album(tmp_path, "B - Two")]
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(f) for f in folders])
+        calls = []
+
+        def sometimes_boom(f):
+            calls.append(f)
+            if len(calls) == 1:
+                raise RuntimeError("beet exploded")
+            return "imported"
+
+        monkeypatch.setattr(s.tasks, "import_untracked_folder", sometimes_boom)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert len(calls) == 2
+        assert report["errors"] == 1
+        assert report["imported"] == 1
+        assert folders[0].exists()
+
+    def test_shutdown_stops_the_salvage_between_folders(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        folders = [_album(tmp_path, "A - One"), _album(tmp_path, "B - Two")]
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(f) for f in folders])
+
+        def stop_after_first(f):
+            s.shutdown_event.set()
+            return "imported"
+
+        monkeypatch.setattr(s.tasks, "import_untracked_folder", stop_after_first)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["interrupted"] is True
+        assert report["imported"] == 1
+
+    def test_beets_disabled_skips_the_salvage(self, s, tmp_path, monkeypatch):
+        # Without beets there is no salvage attempt to make. Residue still goes
+        # (it has no audio, so there was never anything to salvage in it).
+        s.use_beets = False
+        s.slskd_download_dir = str(tmp_path)
+        self._quiet(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: pytest.fail("must not discover"))
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["skipped"] == "beets disabled"
+        assert not leftovers.exists()
+
+    def test_a_force_import_in_flight_skips_the_whole_step(
+            self, s, tmp_path, monkeypatch):
+        # Both sweeps work the same directory; running them together means one
+        # deletes what the other is midway through.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        leftovers = self._residue(tmp_path, "A - One")
+        s.tasks.request_force_import(nonce=1)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: pytest.fail("must not discover"))
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["skipped"] == "force import in flight"
+        assert leftovers.exists()
+
+    # --- phase 2: residue --------------------------------------------------
+
+    def _salvage_nothing(self, s, monkeypatch):
+        s.use_beets = True
+        self._quiet(s, monkeypatch)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [])
+
+    def test_a_folder_with_no_audio_is_deleted(self, s, tmp_path, monkeypatch):
+        # discover_untracked_folders requires audio, deliberately, so it never
+        # hands beets an empty folder — which means nothing else in Soularr ever
+        # looks at these again. They are what an import leaves behind once beets
+        # has moved the tracks out, and what an abandoned download leaves whole.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert not leftovers.exists()
+        assert report["removed"] == 1
+        assert report["bytes"] > 0
+
+    def test_residue_is_never_handed_to_beets(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: pytest.fail("residue has nothing to import"))
+        s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+
+    def test_a_folder_holding_audio_is_not_residue(self, s, tmp_path, monkeypatch):
+        # It has audio, so it is the salvage phase's business, not this one —
+        # even when the salvage phase declined to discover it.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        album = _album(tmp_path, "A - One", age=30 * DAY)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert album.exists()
+        assert report["removed"] == 0
+
+    def test_a_loose_file_in_the_download_root_is_deleted(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        stray = tmp_path / "readme.nfo"
+        stray.write_text("notes")
+        _aged(str(stray), 2 * DAY)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert not stray.exists()
+        assert report["removed"] == 1
+
+    def test_residue_newer_than_the_cutoff_is_kept(self, s, tmp_path, monkeypatch):
+        # A download that has created its folder but not yet written a track
+        # looks exactly like residue.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One", age=0)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["removed"] == 0
+
+    def test_residue_whose_age_cannot_be_read_is_kept(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(s.reaper, "_newest_mtime", lambda p: None)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["errors"] == 1
+
+    def test_a_folder_whose_contents_cannot_be_listed_is_not_residue(
+            self, s, tmp_path, monkeypatch):
+        # "No audio in it" must be something we established, not something we
+        # failed to disprove.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        album = _album(tmp_path, "A - One")
+        real_listdir = s.reaper.os.listdir
+
+        def denied(path):
+            if os.path.normpath(path) == os.path.normpath(str(album)):
+                raise PermissionError(13, "Permission denied", path)
+            return real_listdir(path)
+
+        monkeypatch.setattr(s.reaper.os, "listdir", denied)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert album.exists()
+        assert report["errors"] == 1
+
+    def test_the_staging_dir_is_never_residue(self, s, tmp_path, monkeypatch):
+        # .staging holds albums a live import is midway through, and it holds no
+        # audio at its own top level — so it looks exactly like residue.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        staging = tmp_path / s.importer.STAGING_SUBDIR / "42"
+        staging.mkdir(parents=True)
+        (staging / "01.flac").write_text("audio")
+        _aged(str(tmp_path / s.importer.STAGING_SUBDIR), 30 * DAY)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert staging.exists()
+        assert report["removed"] == 0
+        assert report["errors"] == 0   # skipped, not refused
+
+    def test_a_configured_dir_inside_the_download_dir_is_skipped_silently(
+            self, s, tmp_path, monkeypatch):
+        # The shipped layout puts processed_dir, needs_review_dir and the
+        # download dir under one parent mount, and some installs nest them.
+        # Refusing them once per pass would be a permanent error count.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        s.processed_dir = str(tmp_path / "processed")
+        s.needs_review_dir = str(tmp_path / "review")
+        for d in (s.processed_dir, s.needs_review_dir):
+            os.makedirs(d)
+            _aged(d, 30 * DAY)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert os.path.isdir(s.processed_dir)
+        assert os.path.isdir(s.needs_review_dir)
+        assert report["errors"] == 0
+
+    def test_the_download_root_itself_survives_emptying(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        self._residue(tmp_path, "A - One")
+        self._residue(tmp_path, "B - Two")
+        s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert os.path.isdir(s.slskd_download_dir)
+        assert os.listdir(s.slskd_download_dir) == []
+
+    def test_an_unset_download_dir_is_a_clean_noop(self, s, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = None
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [])
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["removed"] == 0
+        assert report["errors"] == 0
+
+    # --- the end-of-pass re-confirmation -----------------------------------
+
+    def test_residue_claimed_during_the_pass_is_not_deleted(
+            self, s, tmp_path, monkeypatch):
+        # A pass can run for hours while the stack keeps claiming albums, and
+        # slskd downloads into <download_dir>/<remote folder basename> — so the
+        # folder a stale download left behind is exactly the one a new album can
+        # land in.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(
+            s, "load_grab_list",
+            lambda p: {9: {"files": [{"file_dir": r"remote\path\A - One",
+                                      "filename": r"remote\path\A - One\01.flac"}]}})
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["removed"] == 0
+
+    def test_residue_with_a_live_transfer_is_not_deleted(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(
+            s, "fetch_downloads_index",
+            lambda: {("peer", 1): {"filename": r"@@x\Music\A - One\01.flac",
+                                   "state": "InProgress"}})
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["removed"] == 0
+
+    def test_an_unreadable_index_at_the_end_deletes_nothing(
+            self, s, tmp_path, monkeypatch):
+        # Same rule discovery uses: without slskd's index there is no way to
+        # tell a finished folder from one being written into.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: None)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["errors"] == 1
+
+    def test_an_unreadable_grab_list_at_the_end_deletes_nothing(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+
+        def unreadable(path):
+            raise OSError(5, "I/O error", path)
+
+        monkeypatch.setattr(s, "load_grab_list", unreadable)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["errors"] == 1
+
+    def test_the_recheck_costs_one_query_however_much_residue(
+            self, s, tmp_path, monkeypatch):
+        # One confirmation for the pass, not one per entry: the sweep can face
+        # hundreds and slskd is already the busiest thing in the stack.
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        for name in ("A - One", "B - Two", "C - Three"):
+            self._residue(tmp_path, name)
+        queries = []
+        monkeypatch.setattr(s, "fetch_downloads_index",
+                            lambda: queries.append(1) or {})
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert report["removed"] == 3
+        assert len(queries) == 1
+
+    def test_no_residue_asks_slskd_nothing(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        monkeypatch.setattr(s, "fetch_downloads_index",
+                            lambda: pytest.fail("must not query slskd"))
+        s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+
+    def test_a_shutdown_skips_the_residue_sweep(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        leftovers = self._residue(tmp_path, "A - One")
+        s.shutdown_event.set()
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert leftovers.exists()
+        assert report["interrupted"] is True
+
+# --------------------------------------------------------------------------- #
+# run_pass
+# --------------------------------------------------------------------------- #
+class TestRunPass:
+    def test_sweeps_all_three_locations(self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path / "downloads")
+        s.duplicates_dir = str(tmp_path / "dupes")
+        s.dupe_quarantine_dir = str(tmp_path / "quarantine")
+        s.reap_min_age = DAY
+        os.makedirs(s.slskd_download_dir)
+        _album(tmp_path / "dupes", "A - One")
+        os.makedirs(s.dupe_quarantine_dir)
+        stray = tmp_path / "quarantine" / "surplus.flac"
+        stray.write_text("audio")
+        _aged(str(stray), 2 * DAY)
+        # An album beets took: the tracks are gone into the library and the
+        # cue/jpg it does not manage are what is left behind.
+        leftovers = tmp_path / "downloads" / "C - Three"
+        leftovers.mkdir()
+        (leftovers / "cover.jpg").write_text("image")
+        _aged(str(leftovers), 2 * DAY)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [])
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+
+        report = s.reaper.run_pass({})
+
+        assert report["duplicates_removed"] == 1
+        assert report["quarantine_removed"] == 1
+        assert report["downloads_removed"] == 1
+        assert not leftovers.exists()
+        assert not stray.exists()
+
+    def test_a_failing_step_does_not_stop_the_others(
+            self, s, tmp_path, monkeypatch):
+        # Each location is an independent claim on disk space. A permission
+        # problem on one must not silently stop reclaiming the other two.
+        s.use_beets = True
+        s.duplicates_dir = str(tmp_path / "dupes")
+        s.dupe_quarantine_dir = str(tmp_path / "quarantine")
+        s.slskd_download_dir = str(tmp_path / "downloads")
+        s.reap_min_age = DAY
+        os.makedirs(s.dupe_quarantine_dir)
+        stray = tmp_path / "quarantine" / "surplus.flac"
+        stray.write_text("audio")
+        _aged(str(stray), 2 * DAY)
+        leftovers = tmp_path / "downloads" / "C - Three"
+        leftovers.mkdir(parents=True)
+        (leftovers / "cover.jpg").write_text("image")
+        _aged(str(leftovers), 2 * DAY)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [])
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+
+        real = s.reaper.reap_directory_contents
+
+        def first_step_explodes(root, cutoff, purpose):
+            if purpose == "duplicates":
+                raise RuntimeError("boom")
+            return real(root, cutoff, purpose)
+
+        monkeypatch.setattr(s.reaper, "reap_directory_contents", first_step_explodes)
+        report = s.reaper.run_pass({})
+        assert report["errors"] >= 1
+        assert report["quarantine_removed"] == 1
+        assert report["downloads_removed"] == 1
+
+    def test_the_grab_list_is_read_at_pass_time_not_handed_in(
+            self, s, tmp_path, monkeypatch):
+        # The pass runs on a thread minutes after it was scheduled. A snapshot
+        # taken when it was scheduled would not name albums admitted since, and
+        # the claimed-folder exclusion is one of the guards that stops the sweep
+        # deleting an album somebody is actively downloading.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        journal = {7: {"files": [{"file_dir": "x", "filename": "y"}]}}
+        monkeypatch.setattr(s, "load_grab_list", lambda p: journal)
+        seen = []
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: seen.append(gl) or [])
+        s.reaper.run_pass()
+        assert seen == [journal]
+
+    def test_an_unreadable_grab_list_skips_the_download_sweep(
+            self, s, tmp_path, monkeypatch):
+        # load_grab_list raises rather than returning {} precisely so a read
+        # failure is not mistaken for "nothing is claimed" — which here would
+        # authorise deleting every album in flight.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+
+        def unreadable(path):
+            raise OSError(5, "I/O error", path)
+
+        monkeypatch.setattr(s, "load_grab_list", unreadable)
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: pytest.fail("must not discover"))
+        report = s.reaper.run_pass()
+        assert report["skipped"] == "grab list unreadable"
+        assert report["errors"] >= 1
+
+    def test_the_cutoff_comes_from_reap_min_age(self, s, tmp_path, monkeypatch):
+        s.use_beets = False
+        s.duplicates_dir = str(tmp_path / "dupes")
+        s.reap_min_age = 3 * DAY
+        album = _album(tmp_path / "dupes", "A - One", age=2 * DAY)
+        s.reaper.run_pass({})
+        assert album.exists()
+
+
+# --------------------------------------------------------------------------- #
+# service — the interval gate the daemon calls
+# --------------------------------------------------------------------------- #
+class TestService:
+    def _stub_pass(self, s, monkeypatch, runs):
+        monkeypatch.setattr(s.reaper, "run_pass",
+                            lambda gl, **kw: runs.append(gl) or {})
+
+    def test_a_zero_interval_disables_the_reaper(self, s, monkeypatch):
+        s.reap_interval = 0
+        self._stub_pass(s, monkeypatch, runs := [])
+        assert s.reaper.service({}, now=1000.0) is False
+        s.reaper.join(5)
+        assert runs == []
+
+    def test_the_first_call_runs_a_pass(self, s, monkeypatch):
+        s.reap_interval = 3600
+        self._stub_pass(s, monkeypatch, runs := [])
+        assert s.reaper.service({}, now=1000.0) is True
+        s.reaper.join(5)
+        assert len(runs) == 1
+
+    def test_a_second_call_inside_the_interval_does_nothing(self, s, monkeypatch):
+        s.reap_interval = 3600
+        self._stub_pass(s, monkeypatch, runs := [])
+        s.reaper.service({}, now=1000.0)
+        s.reaper.join(5)
+        assert s.reaper.service({}, now=1000.0 + 3599) is False
+        s.reaper.join(5)
+        assert len(runs) == 1
+
+    def test_a_call_after_the_interval_runs_again(self, s, monkeypatch):
+        s.reap_interval = 3600
+        self._stub_pass(s, monkeypatch, runs := [])
+        s.reaper.service({}, now=1000.0)
+        s.reaper.join(5)
+        s.reaper.service({}, now=1000.0 + 3601)
+        s.reaper.join(5)
+        assert len(runs) == 2
+
+    def test_a_raising_pass_still_advances_the_clock(self, s, monkeypatch):
+        # Otherwise a pass that fails immediately re-runs on every single poll,
+        # which is a hot loop over the whole download directory.
+        s.reap_interval = 3600
+        calls = []
+
+        def boom(gl, **kw):
+            calls.append(gl)
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(s.reaper, "run_pass", boom)
+        s.reaper.service({}, now=1000.0)
+        s.reaper.join(5)
+        assert s.reaper.service({}, now=1000.0 + 10) is False
+        s.reaper.join(5)
+        assert len(calls) == 1
+
+    def test_service_does_not_block_on_the_pass(self, s, monkeypatch):
+        # The caller is the daemon's poll loop. Blocking it for the length of a
+        # beets run over the whole download dir stalls everything the daemon does.
+        import threading
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow(gl, **kw):
+            started.set()
+            release.wait(5)
+            return {}
+
+        s.reap_interval = 3600
+        monkeypatch.setattr(s.reaper, "run_pass", slow)
+        s.reaper.service({}, now=1000.0)
+        assert started.wait(5) is True
+        # The pass is still running and service() has already returned.
+        assert s.reaper.service({}, now=1000.0 + 7200) is False
+        release.set()
+        s.reaper.join(5)
+
+    def test_a_pass_publishes_its_result_to_status(self, s, monkeypatch):
+        s.reap_interval = 3600
+        monkeypatch.setattr(s.reaper, "run_pass",
+                            lambda gl, **kw: {"duplicates_removed": 3})
+        published = {}
+        monkeypatch.setattr(s, "update_status",
+                            lambda **kw: published.update(kw))
+        s.reaper.service({}, now=1000.0)
+        s.reaper.join(5)
+        assert published["reaper"]["duplicates_removed"] == 3

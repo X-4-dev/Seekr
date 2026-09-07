@@ -35,6 +35,11 @@ _DEFAULT_GLOBALS = {
     # Optional divert for albums beets refuses as already-in-library. None = fall
     # back to needs_review_dir, which is what an install without the key does.
     "duplicates_dir": None,
+    # Production default: an already-in-the-library album is deleted, not filed.
+    # The suite matches production here rather than pinning the old behaviour —
+    # the tests that exercise the divert turn it off explicitly, and a suite-only
+    # default would hide every defect in the path that actually ships.
+    "delete_duplicates": True,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a
     # leaked staging root makes the run-time overlay appear in tests that assert
@@ -143,6 +148,12 @@ _DEFAULT_GLOBALS = {
     "daemon_poll_interval": 300,
     "slskd_startup_timeout": 300,
     "cache_flush_interval": 900,
+    # Storage reaper. OFF in the suite (interval 0) so no existing test can
+    # delete anything; its own tests set the interval explicitly. The min age
+    # mirrors production so a test that forgets to set it still gets a real
+    # retention window rather than "delete everything".
+    "reap_interval": 0,
+    "reap_min_age": 86400,
     "shutdown_drain_seconds": 60,
     # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
     # the refresher only runs in daemon continuous mode, so it's inert in the suite.
@@ -262,6 +273,10 @@ def reset_state(monkeypatch, tmp_path):
     # that queues a pass would otherwise leave every later test "already queued"
     # and silently refusing new requests.
     soularr.tasks.reset()
+    # The reaper's interval gate is module state too: without this the first
+    # test to run a pass leaves _last_reap_at set, and every later test's
+    # service() call silently declines because a pass "just ran".
+    soularr.reaper.reset()
 
     # Paths whose load failed unreadably, so saves to them are refused. A
     # module-level set like the caches above, so reset it too — otherwise a test

@@ -1,6 +1,7 @@
 """
 Process-level utilities: memory trimming, Docker detection, the single-instance
-lock file, and logging configuration.
+lock file, logging configuration, and the guard every automated deletion goes
+through (_safe_to_delete).
 """
 import os
 import logging
@@ -242,3 +243,96 @@ def setup_logging(config):
     # repeated call (e.g. in tests, or a re-run in the same interpreter) doesn't
     # double-log or leave a stale file handle attached.
     logging.basicConfig(level=level, handlers=handlers, force=True)
+
+
+# --------------------------------------------------------------------------- #
+# Deletion safety
+# --------------------------------------------------------------------------- #
+# Config globals naming a directory the pipeline files albums INTO. None of them
+# may ever be the target of an automated deletion: removing one destroys a queue
+# rather than one album, and each is optional, so an unset key must protect
+# nothing rather than normalise into a path that matches something unrelated.
+_PROTECTED_DIR_GLOBALS = (
+    "slskd_download_dir",
+    "processed_dir",
+    "needs_review_dir",
+    "duplicates_dir",
+    "dupe_quarantine_dir",
+    "beets_staging_dir",
+    "beets_config_dir",
+)
+
+
+def _path_key(path):
+    """Comparable form of a path: absolute, normalised, case-folded on Windows."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def protected_dirs():
+    """
+    The set of directories no automated sweep may delete, as comparison keys.
+
+    Read at call time, never cached: the config globals are assigned during
+    startup and reassigned by every test, and a set built at import time would
+    protect whatever happened to be configured first.
+    """
+    paths = [getattr(soularr, name, None) for name in _PROTECTED_DIR_GLOBALS]
+    if soularr.slskd_download_dir:
+        # Albums a live import is midway through. Not a configured key of its
+        # own, but exactly as destructive to remove.
+        paths.append(os.path.join(
+            soularr.slskd_download_dir, soularr.importer.STAGING_SUBDIR))
+    return {_path_key(p) for p in paths if p}
+
+
+def _safe_to_delete(path):
+    """
+    True when an automated sweep may remove `path`.
+
+    This is the single guard in front of every deletion Soularr performs without
+    an operator asking (duplicate disposal and the reaper). It answers "is this
+    positively a disposable entry INSIDE one of our directories", and anything it
+    cannot answer that way is refused — a false refusal leaves crud on disk,
+    which the operator sees; a false permit empties a queue, which they do not.
+
+    Refuses, and says which:
+      - an empty/None path: a caller reading an unset config key;
+      - a filesystem root;
+      - a mount point: somebody else's volume, and in the shipped compose every
+        configured directory is one;
+      - a configured directory itself (see _PROTECTED_DIR_GLOBALS), or the
+        .staging subdir;
+      - any path that CONTAINS a configured directory — download_dir,
+        processed_dir and needs_review_dir share one parent mount by design, so
+        a target one level up takes all three.
+    """
+    if not path:
+        logger.warning(
+            "Refusing to delete an empty path — a configured directory is unset.")
+        return False
+    key = _path_key(path)
+    if os.path.dirname(key) == key:
+        logger.warning("Refusing to delete %s: it is a filesystem root.", path)
+        return False
+    try:
+        if os.path.ismount(path):
+            logger.warning(
+                "Refusing to delete %s: it is a mount point, so it is a whole "
+                "volume rather than an album.", path)
+            return False
+    except OSError:
+        logger.warning(
+            "Refusing to delete %s: could not determine whether it is a mount "
+            "point.", path)
+        return False
+    for protected in protected_dirs():
+        if key == protected:
+            logger.warning(
+                "Refusing to delete %s: it is one of the directories the import "
+                "pipeline files albums into.", path)
+            return False
+        if protected.startswith(key + os.sep):
+            logger.warning(
+                "Refusing to delete %s: it contains %s.", path, protected)
+            return False
+    return True

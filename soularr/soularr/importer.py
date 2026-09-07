@@ -444,7 +444,7 @@ def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose, mover=None
     inside move_album_to_processed, where returning the original path on failure
     was safe *because the album was already complete and tagged in place*, so the
     relocation was cosmetic. When the body was shared with park_album_for_review
-    and divert_duplicate_album that precondition stopped holding (there the move
+    and dispose_duplicate_album that precondition stopped holding (there the move
     IS the operation), and it later stopped holding for the original caller too,
     once staging moved under a hidden .staging/<album_id>/ that no collection scan
     reads. A failure returning the same shape of value as a success let every
@@ -522,25 +522,54 @@ def move_album_to_processed(album_data, import_folder_fullpath):
     )
 
 
-def divert_duplicate_album(album_data, import_folder_fullpath):
+def dispose_duplicate_album(import_folder_fullpath):
     """
-    Move an album beets refused as a duplicate out of the download dir into
-    duplicates_dir. Returns the final path.
+    Get rid of an album beets refused because the library ALREADY holds it.
 
-    Separate from park_album_for_review because the two are different problems: a
-    parked album needs a human to resolve its metadata, while this one is already in
-    the library and needs nothing except deleting once the operator trusts the call.
-    Mixing them buries the queue that does need work.
+    Returns (action, path):
+      ("deleted", None)   the folder was removed and nothing is left on disk;
+      ("moved", dest)     the folder was relocated, and `dest` is where it is now;
+      ("stranded", None)  neither worked — the folder is still where it was.
 
-    Falls back to needs_review_dir when duplicates_dir is unset — an install that
-    predates the key must keep the album somewhere rather than lose it.
+    Three outcomes rather than the path-or-None the relocation helpers return,
+    because "deleted" and "stranded" both leave the caller with no path and mean
+    opposite things. Collapsing them would let a caller record a deletion that
+    did not happen, or point album_data["import_folder"] at a folder that is gone.
 
-    Returns the final path, or None if the move failed. Unlike a failed park, that
-    is not a lost album: the library already holds it, and this copy is surplus.
+    With [Import] delete_duplicates on (the default) the copy is deleted. It is
+    surplus by definition — beets matched it confidently and found the release
+    already in the library, so nothing here is the only copy of anything — and
+    keeping it only moves the storage cost from the download dir to duplicates_dir,
+    where nobody ever looks. Measured on this library, 76% of what LOOKED like a
+    review queue was this.
+
+    With it off the album is moved to duplicates_dir instead, falling back to
+    needs_review_dir when that key is unset — the behaviour before either key
+    existed. That is still kept separate from park_album_for_review because the
+    two are different problems: a parked album needs a human to resolve its
+    metadata; this one needs nothing at all.
+
+    A "stranded" folder is NOT a lost album. The library holds it, so the caller
+    drops it from the wanted list exactly as it would on success and reports the
+    residue as a disk leak. The reaper retries it on its next pass.
     """
+    if soularr.delete_duplicates:
+        if not soularr._safe_to_delete(import_folder_fullpath):
+            return ("stranded", None)
+        try:
+            soularr.shutil.rmtree(import_folder_fullpath)
+        except OSError:
+            logger.exception(
+                "Could not delete the duplicate copy at %s; leaving it in place.",
+                import_folder_fullpath,
+            )
+            return ("stranded", None)
+        return ("deleted", None)
     destination = soularr.duplicates_dir or soularr.needs_review_dir
     purpose = "duplicates" if soularr.duplicates_dir else "needs-review"
-    return soularr._relocate_album_folder(import_folder_fullpath, destination, purpose)
+    moved = soularr._relocate_album_folder(
+        import_folder_fullpath, destination, purpose)
+    return ("moved", moved) if moved else ("stranded", None)
 
 
 def park_album_for_review(album_data, import_folder_fullpath):
@@ -820,30 +849,40 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     )
     if outcome == "duplicate":
         # beets matched it confidently and then found the album already in its
-        # library, so it imported nothing. Not a metadata problem: it goes to
-        # duplicates_dir, NOT the review queue. Dropped from wanted like every other
-        # terminal outcome — we have the album, the download just told us so late.
-        diverted = soularr.divert_duplicate_album(album_data, import_folder_fullpath)
-        if diverted is None:
+        # library, so it imported nothing. Not a metadata problem, so it never
+        # reaches the review queue: it is deleted, or (with delete_duplicates off)
+        # filed in duplicates_dir. Dropped from wanted like every other terminal
+        # outcome — we have the album, the download just told us so late.
+        action, disposed_to = soularr.dispose_duplicate_album(import_folder_fullpath)
+        if action == "stranded":
             # Deliberately unlike the park below: beets refused this album because
-            # the library ALREADY has it, so the copy we could not move is surplus
+            # the library ALREADY has it, so the copy we could not shift is surplus
             # and nothing is at risk. Keeping it wanted would re-download it every
             # cycle forever. Drop it as usual and report the residue, which is a
-            # disk leak for the operator to clear, not a lost album.
+            # disk leak for the reaper (or the operator) to clear, not a lost album.
             logger.warning(
-                "Could not move the duplicate copy of %s - %s out of staging; it is "
+                "Could not clear the duplicate copy of %s - %s out of staging; it is "
                 "still at %s. The library already has this album, so it is dropped "
-                "from the wanted list as normal — delete the staged copy by hand.",
+                "from the wanted list as normal — the reaper retries it on its next "
+                "pass.",
                 album_data["artist"], album_data["title"], import_folder_fullpath,
             )
-        else:
-            album_data["import_folder"] = diverted
+        elif action == "moved":
+            album_data["import_folder"] = disposed_to
+        # "deleted" performs no rewrite on purpose: there is no folder to name.
+        # import_folder keeps the staging path set at the top of this function,
+        # which is correct — the entry is popped immediately after, and the one
+        # reader across a restart (the legacy-staging shim) requires os.path.isdir.
+        _where = {
+            "deleted": "it was deleted",
+            "moved": f"it is at {disposed_to}",
+            "stranded": f"it is still at {import_folder_fullpath}",
+        }[action]
         logger.info(
             f"Already in the beets library: {album_data['artist']} - "
             f"{album_data['title']} ({release_type}) was downloaded but not imported; "
-            f"it is at {diverted or import_folder_fullpath}. Nothing to review — "
-            f"delete it once you have confirmed the library copy. Repeats here mean "
-            f"Seekr is re-wanting albums it already owns."
+            f"{_where}. Nothing to review. Repeats here mean Seekr is re-wanting "
+            f"albums it already owns."
         )
         soularr.stats_record_grab(album_data, "duplicate")
         soularr.clear_search_denylist_entry(album_data["album_id"])

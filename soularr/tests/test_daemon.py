@@ -459,6 +459,37 @@ class TestRunDaemon:
         s.run_daemon()
         assert flushes == [1]
 
+    def test_the_maintenance_tick_services_the_reaper(
+            self, s, monkeypatch, _daemon_deps):
+        # The reaper's own interval gate decides whether a pass is due; the
+        # daemon's job is only to give it a heartbeat to decide on.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        serviced = []
+        monkeypatch.setattr(s.reaper, "service",
+                            lambda gl=None, now=None: serviced.append(gl))
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        # None, not this cycle's opening snapshot: the pass runs on a worker
+        # thread later and must read the journal itself, or its claimed-folder
+        # exclusion would not know about albums admitted since.
+        assert serviced == [None]
+
+    def test_a_raising_reaper_does_not_kill_the_daemon(
+            self, s, monkeypatch, _daemon_deps):
+        # Maintenance must never be able to stop the download pipeline.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+
+        def boom(gl=None, now=None):
+            raise RuntimeError("reaper exploded")
+
+        monkeypatch.setattr(s.reaper, "service", boom)
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        assert s.run_daemon() is True
+
     def test_maintain_folder_cache_prunes_caps_and_flushes(self, s, monkeypatch):
         # Phase 4.5: the periodic maintenance prunes TTL-expired entries, caps, and
         # flushes a snapshot to disk under the folder_cache_lock.

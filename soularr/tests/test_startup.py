@@ -331,6 +331,65 @@ class TestLoadSettings:
         assert s.duplicates_dir is None
         assert s.use_beets is True
 
+    def test_delete_duplicates_defaults_on(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.delete_duplicates = False  # so passing requires the loader to write it
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {"use_beets": "True", "needs_review_dir": "/needs_review"}
+        s.load_settings(cfg)
+        assert s.delete_duplicates is True
+
+    def test_delete_duplicates_can_be_turned_off(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {"use_beets": "True", "needs_review_dir": "/needs_review",
+                         "delete_duplicates": "False"}
+        s.load_settings(cfg)
+        assert s.delete_duplicates is False
+
+    def test_reaper_settings_default_to_six_hours_and_a_day(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.reap_interval = s.reap_min_age = -1  # neither is a plausible default
+        s.load_settings(self._full_config())
+        assert s.reap_interval == 21600
+        assert s.reap_min_age == 86400
+
+    def test_reaper_settings_are_loaded_from_the_maintenance_section(
+            self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Maintenance"] = {"reap_interval": "3600", "reap_min_age": "172800"}
+        s.load_settings(cfg)
+        assert s.reap_interval == 3600
+        assert s.reap_min_age == 172800
+
+    def test_a_zero_reap_interval_disables_the_reaper(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.reap_interval = 21600
+        cfg = self._full_config()
+        cfg["Maintenance"] = {"reap_interval": "0"}
+        s.load_settings(cfg)
+        assert s.reap_interval == 0
+
+    def test_a_negative_reap_interval_is_floored_to_off(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.reap_interval = 21600
+        cfg = self._full_config()
+        cfg["Maintenance"] = {"reap_interval": "-1"}
+        s.load_settings(cfg)
+        assert s.reap_interval == 0
+
+    def test_a_negative_reap_min_age_is_floored_to_zero(self, s, monkeypatch):
+        # A negative retention window would put the cutoff in the FUTURE, i.e.
+        # delete everything the moment it is filed. Floor it rather than trust it.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Maintenance"] = {"reap_min_age": "-3600"}
+        s.load_settings(cfg)
+        assert s.reap_min_age == 0
+
     def test_beets_falls_back_without_processed_dir(self, s, monkeypatch):
         # use_beets on but no processed_dir -> beets would have nowhere to file
         # matches, so it must fall back to the legacy tagger (use_beets forced off).

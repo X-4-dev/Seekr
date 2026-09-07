@@ -341,7 +341,63 @@ class TestImportUntrackedFolder:
         assert s.tasks.import_untracked_folder(str(tmp_path)) == "parked"
         assert moved == [(str(tmp_path), "/review", "needs-review")]
 
-    def test_a_duplicate_goes_to_duplicates_dir(self, s, monkeypatch, tmp_path):
+    def test_a_duplicate_is_deleted(self, s, monkeypatch, tmp_path):
+        # The default: the library already holds the release, so the swept copy
+        # is surplus and the whole point of the sweep is to reclaim its space.
+        s.slskd_download_dir = str(tmp_path)
+        s.needs_review_dir = "/review"
+        s.duplicates_dir = "/dupes"
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        (folder / "01.flac").write_text("audio")
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda *a, **k: pytest.fail("must not relocate"))
+        assert s.tasks.import_untracked_folder(str(folder)) == "duplicate"
+        assert not folder.exists()
+
+    def test_a_deleted_duplicate_is_logged(self, s, monkeypatch, tmp_path, caplog):
+        # The log is the only record that these bytes existed. Every other
+        # outcome of this function writes a line; without one here an album
+        # folder is deleted in silence, which is exactly the case an operator
+        # watching the log would need to see.
+        s.slskd_download_dir = str(tmp_path)
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        (folder / "01.flac").write_text("audio")
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        with caplog.at_level("INFO"):
+            assert s.tasks.import_untracked_folder(str(folder)) == "duplicate"
+        assert str(folder) in caplog.text
+        assert "deleted" in caplog.text
+
+    def test_a_diverted_duplicate_names_where_it_went(
+            self, s, monkeypatch, tmp_path, caplog):
+        s.delete_duplicates = False
+        s.duplicates_dir = "/dupes"
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: "/dupes/Artist - Album")
+        with caplog.at_level("INFO"):
+            s.tasks.import_untracked_folder(str(tmp_path))
+        assert "/dupes/Artist - Album" in caplog.text
+
+    def test_a_duplicate_that_cannot_be_cleared_reports_failed(
+            self, s, monkeypatch, tmp_path):
+        # It is still sitting in the download dir, so reporting "duplicate"
+        # would count a folder the sweep did not actually clear.
+        s.slskd_download_dir = str(tmp_path)
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        monkeypatch.setattr(s.shutil, "rmtree",
+                            lambda p, **k: (_ for _ in ()).throw(OSError(13, "no")))
+        assert s.tasks.import_untracked_folder(str(folder)) == "failed"
+        assert folder.exists()
+
+    def test_a_duplicate_goes_to_duplicates_dir_when_deletion_is_off(
+            self, s, monkeypatch, tmp_path):
+        s.delete_duplicates = False
         s.needs_review_dir = "/review"
         s.duplicates_dir = "/dupes"
         monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
@@ -349,10 +405,11 @@ class TestImportUntrackedFolder:
         monkeypatch.setattr(s, "_relocate_album_folder",
                             lambda f, d, p: moved.append((f, d, p)) or "/dupes/x")
         assert s.tasks.import_untracked_folder(str(tmp_path)) == "duplicate"
-        assert moved == [(str(tmp_path), "/dupes", "duplicate")]
+        assert moved == [(str(tmp_path), "/dupes", "duplicates")]
 
     def test_a_duplicate_falls_back_to_review_when_no_duplicates_dir(
             self, s, monkeypatch, tmp_path):
+        s.delete_duplicates = False
         s.needs_review_dir = "/review"
         s.duplicates_dir = None
         monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
