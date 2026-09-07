@@ -165,6 +165,41 @@ function Invoke-PnAssemblePhase {
         $script:PnLastFaulted = ''
     }
 
+    # A SOURCE WHOSE LISTING CANNOT BE BELIEVED. Said EVERY tick and at ERROR, for the
+    # same reason the skipped-sources warning is: this is the failure with no other
+    # symptom. The fleet drains, batches ship, and one host quietly contributes nothing
+    # while its disk fills. On 2026-09-07 it emptied a three-stack drain list in a
+    # single tick and the only visible trace was an 'enumerating' line that never moved.
+    $suspect = @()
+    if ($picked.PSObject.Properties['SuspectSources']) { $suspect = @($picked.SuspectSources) }
+    if ($suspect.Count -gt 0) {
+        $detail = @($suspect | ForEach-Object {
+            $r = ''
+            if ($picked.PSObject.Properties['SkippedReasons'] -and $picked.SkippedReasons) {
+                $r = [string]$picked.SkippedReasons[$_]
+            }
+            if ([string]::IsNullOrWhiteSpace($r)) { "$_" } else { "$_ ($r)" }
+        })
+        Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Message (
+            "$($suspect.Count) source(s) answered with a listing that cannot be " +
+            "trusted: " + (($detail -join '; ')) + " - they are NOT empty and will " +
+            "NOT be retired, but nothing was gathered from them either.")
+
+        # On CHANGE only, like the faulted alert: this persists until someone fixes it,
+        # and one push per poll is how an operator learns to mute the channel.
+        $suspectKey = (@($suspect | Sort-Object) -join '|')
+        if ($suspectKey -ne $script:PnLastSuspect) {
+            $script:PnLastSuspect = $suspectKey
+            Add-PnPendingAlert -Config $Config -Message (
+                "$($suspect.Count) download source(s) list as empty but are not: " +
+                (($detail -join '; ')) + ". Albums on them cannot be gathered until " +
+                "this is fixed. Run diagnose-gather.ps1 against them.")
+        }
+    }
+    elseif ($script:PnLastSuspect -ne '') {
+        $script:PnLastSuspect = ''
+    }
+
     # Which route ran is worth saying: 'inventory' is one command for the whole source,
     # 'walk' is a round trip per directory, and a source that quietly stops answering the
     # first would otherwise go back to costing minutes a batch with nothing to show for it.

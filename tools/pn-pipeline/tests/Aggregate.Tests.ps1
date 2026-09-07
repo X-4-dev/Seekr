@@ -178,3 +178,93 @@ Describe 'ConvertFrom-PnFindAggregate' {
         $n | Should -Be 5000
     }
 }
+
+Describe 'An album whose byte total exceeds what awk prints as an integer' {
+    <#
+        THE 2026-09-07 INCIDENT, and the reason every line here is real.
+
+        `b[d] += $2` makes b[d] a NUMBER, so `print` renders it through CONVFMT
+        ('%.6g'). mawk -- Debian's awk, and so the awk on every download stack --
+        only short-circuits to integer form when the value fits a 32-bit int. Above
+        2^31 (2.147GB) the sum arrives as '2.63586e+09', [long]::TryParse refuses it,
+        and the album is dropped.
+
+        m[d] is NOT affected, and that asymmetry is the tell: `m[d] = $3` assigns a
+        FIELD, which keeps its original string, so the mtime arrives in full precision
+        beside a byte count in scientific notation.
+
+        MEASURED CONSEQUENCE: albums over 2.147GB were invisible to the inventory
+        route from the day it shipped. Small ones drained normally, box sets piled up,
+        and once a host held nothing BUT oversized albums its listing read as empty --
+        which Update-PnFleetDisposition turned into 'drained', the one irreversible
+        verdict in the design.
+    #>
+
+    BeforeAll {
+        # Captured verbatim from downloader2, 2026-09-07.
+        $script:sci = '90|2.63586e+09|1788795479.5791880750|/completed/The Smashing Pumpkins/The Aeroplane Flies High'
+    }
+
+    It 'does not silently drop the album' {
+        $n = InModuleScope PnPipeline -Parameters @{ line = $script:sci } {
+            param($line)
+            $u = 0
+            @(ConvertFrom-PnFindAggregate -Output $line -Root '/completed' -Unparsed ([ref]$u)).Count + $u
+        }
+        # Either it parses, or it is COUNTED. What it must never be is nothing at all.
+        $n | Should -BeGreaterThan 0
+    }
+
+    It 'reports the line it could not read, so zero albums is not read as an empty source' {
+        $u = InModuleScope PnPipeline -Parameters @{ line = $script:sci } {
+            param($line)
+            $c = 0
+            [void]@(ConvertFrom-PnFindAggregate -Output $line -Root '/completed' -Unparsed ([ref]$c))
+            $c
+        }
+        $u | Should -Be 1
+    }
+
+    It 'counts a malformed line but not a legitimately excluded one' {
+        # The root itself is EXCLUDED BY DESIGN, not unread; counting it would make
+        # every healthy source look suspect.
+        $u = InModuleScope PnPipeline {
+            $c = 0
+            $o = @('1|10|1755000000|/completed',
+                   'this is not an aggregate line') -join "`n"
+            [void]@(ConvertFrom-PnFindAggregate -Output $o -Root '/completed' -Unparsed ([ref]$c))
+            $c
+        }
+        $u | Should -Be 1
+    }
+
+    It 'ignores the command sentinels rather than counting them as damage' {
+        $u = InModuleScope PnPipeline {
+            $c = 0
+            $o = @('1|10|1755000000|/completed/A/Album', 'PN_FILES 12', 'PN_OK') -join "`n"
+            [void]@(ConvertFrom-PnFindAggregate -Output $o -Root '/completed' -Unparsed ([ref]$c))
+            $c
+        }
+        $u | Should -Be 0
+    }
+}
+
+Describe 'Get-PnSourceInventoryCommand -- the number format is ours, not awk''s' {
+
+    It 'formats the byte sum itself instead of letting CONVFMT choose' {
+        # printf '%.0f' renders a double in full decimal at any magnitude. Plain
+        # `print` hands the choice to the awk on the far side, which is how a 2.6GB
+        # album arrived as '2.63586e+09'.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match ([regex]::Escape('printf'))
+        $cmd | Should -Match ([regex]::Escape('%.0f'))
+        $cmd | Should -Not -Match ([regex]::Escape('print t[d] "|"'))
+    }
+
+    It 'reports how many files it saw, so "no albums" can be checked against something' {
+        # The corroboration the drained verdict never had: 0 albums beside a non-zero
+        # file count is a listing that failed, not a host that is empty.
+        $cmd = InModuleScope PnPipeline { Get-PnSourceInventoryCommand -Root '/completed' }
+        $cmd | Should -Match 'PN_FILES'
+    }
+}

@@ -1176,8 +1176,37 @@ function New-PnWinScpTransfer {
                 return $null
             }
             if ($out -match '(^|\r?\n)PN_OK\s*($|\r?\n)') {
+                # PN_OK proves the command REACHED ITS END. It does not prove find ran
+                # cleanly, and for a year nothing here asked. Three facts now come back
+                # instead of one, so the caller can tell an empty host from a listing
+                # that failed while looking exactly like one:
+                #
+                #   Albums    what parsed
+                #   Unparsed  what did not -- a wire-format fault fails EVERY line
+                #   Files     what find actually saw, which no filter of ours can hide
+                #
+                # Files is -1 when the reply predates PN_FILES: unknown, never zero.
+                $unparsed = 0
+                $albums   = @(ConvertFrom-PnFindAggregate -Output $out -Root $root -Unparsed ([ref]$unparsed))
+
+                $files = -1
+                if ($out -match '(^|\r?\n)PN_FILES\s+(\d+)\s*($|\r?\n)') { $files = [int]$Matches[2] }
+
+                # stderr, which this used to discard entirely. A find that cannot
+                # descend writes here, returns no rows, and still lets PN_OK through --
+                # a permission change on the source presenting as a drained host.
+                $stderr = [string]$r.ErrorOutput
+                if (-not [string]::IsNullOrWhiteSpace($stderr)) {
+                    Write-PnLog -Config $this.Config -Level 'WARN' -Event 'assemble' -Message (
+                        "listing $root wrote to stderr, so its inventory may be incomplete: " +
+                        (($stderr -split "`r?`n" | Where-Object { $_ } | Select-Object -First 3) -join '; '))
+                }
+
                 return [PSCustomObject]@{
-                    Albums = @(ConvertFrom-PnFindAggregate -Output $out -Root $root)
+                    Albums   = $albums
+                    Unparsed = [int]$unparsed
+                    Files    = [int]$files
+                    Stderr   = $stderr
                 }
             }
 

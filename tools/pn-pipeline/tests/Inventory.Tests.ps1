@@ -34,13 +34,19 @@ Describe 'Get-PnBatchSelection' {
         }
 
         # A transfer offering an inventory, and recording whether the walk was used too.
-        $script:inv = [PSCustomObject]@{ Walked = 0; Asked = 0; Albums = $null; Fail = $false }
+        # Files = -1 is "the reply did not say", the shape every pre-PN_FILES fake has.
+        $script:inv = [PSCustomObject]@{ Walked = 0; Asked = 0; Albums = $null; Fail = $false
+                                         Unparsed = 0; Files = -1 }
         $script:inv | Add-Member ScriptMethod BeginSourceScan { }
         $script:inv | Add-Member ScriptMethod EndSourceScan   { }
         $script:inv | Add-Member ScriptMethod TryGetSourceInventory {
             $this.Asked++
             if ($this.Fail) { return $null }
-            return [PSCustomObject]@{ Albums = @($this.Albums) }
+            return [PSCustomObject]@{
+                Albums   = @($this.Albums)
+                Unparsed = [int]$this.Unparsed
+                Files    = [int]$this.Files
+            }
         }
         $script:inv | Add-Member ScriptMethod ListUnitNames  { $this.Walked++; return @('W1') }
         $script:inv | Add-Member ScriptMethod ListUnitAlbums {
@@ -196,5 +202,57 @@ Describe 'Get-PnBatchSelection' {
         $r.Source          | Should -Be 'inventory'
         @($r.Units).Count  | Should -Be 0
         $script:inv.Walked | Should -Be 0
+    }
+
+    It 'still calls a genuinely empty source empty when find confirms zero files' {
+        # The corroboration must not cost the ordinary drain its verdict: 0 albums and
+        # 0 files agree, and this is the ONLY shape that may be read as drained.
+        $script:inv.Albums = @()
+        $script:inv.Files  = 0
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:inv } {
+            param($c, $t); Get-PnBatchSelection -Config $c -Transfer $t
+        }
+        @($r.EmptySources).Count   | Should -Be 1
+        @($r.SuspectSources).Count | Should -Be 0
+    }
+
+    It 'refuses to call a source empty when find saw files it resolved no album from' {
+        # THE 2026-09-07 SHAPE. Every album over 2.147GB was dropped by the parser, so
+        # a host holding nothing but box sets answered cleanly with zero albums. Read as
+        # empty, that retired three live stacks as 'drained' -- permanently, in one tick.
+        $script:inv.Albums = @()
+        $script:inv.Files  = 299
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:inv } {
+            param($c, $t); Get-PnBatchSelection -Config $c -Transfer $t
+        }
+        @($r.EmptySources).Count   | Should -Be 0 -Because 'a host with 299 files is not drained'
+        @($r.SuspectSources).Count | Should -Be 1
+        # And it must NOT be reported as unreachable: the host answered.
+        @($r.SkippedSources).Count | Should -Be 0
+        @($r.FaultedSources).Count | Should -Be 0
+        # It still answered, so the fleet's never-visited rule does not apply either.
+        @($r.AnsweredSources)      | Should -Be @('default')
+    }
+
+    It 'refuses to call a source empty when rows of its reply could not be read' {
+        # A wire-format fault fails EVERY row, which produces the healthiest-looking
+        # answer the design can receive: no albums, no error, PN_OK.
+        $script:inv.Albums   = @()
+        $script:inv.Files    = -1
+        $script:inv.Unparsed = 5
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:inv } {
+            param($c, $t); Get-PnBatchSelection -Config $c -Transfer $t
+        }
+        @($r.EmptySources).Count   | Should -Be 0
+        @($r.SuspectSources).Count | Should -Be 1
+    }
+
+    It 'says WHY a source is suspect, not just that it is' {
+        $script:inv.Albums = @()
+        $script:inv.Files  = 299
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:inv } {
+            param($c, $t); Get-PnBatchSelection -Config $c -Transfer $t
+        }
+        [string]$r.SkippedReasons['default'] | Should -Match '299 file'
     }
 }

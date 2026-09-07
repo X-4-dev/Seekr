@@ -174,6 +174,11 @@ function Get-PnBatchSelection {
     # Sources that ANSWERED and contributed nothing. Distinct from $skipped, which
     # did not answer, and from the sources this loop never reaches at all.
     $empty       = New-Object System.Collections.ArrayList
+    # Sources that answered with a listing that CANNOT BE BELIEVED -- zero albums
+    # from a directory that demonstrably holds files, or a reply whose rows would
+    # not parse. A fourth state, and the one the empty/skipped/never-visited triple
+    # had no room for: it looks exactly like 'empty' and means the opposite.
+    $suspect     = New-Object System.Collections.ArrayList
 
     $tracks   = 0
     $bytes    = [long]0
@@ -254,8 +259,38 @@ function Get-PnBatchSelection {
         if ($null -ne $picked -and $picked.PSObject.Properties['Listed']) {
             $listed = [int]$picked.Listed
         }
+
+        # TWO WAYS A ZERO CAN LIE, and both were read as "this host is empty" until
+        # 2026-09-07, when they emptied a three-stack fleet's drain list in one tick.
+        #
+        #   unparsed > 0  the reply held rows we could not read. A wire-format fault
+        #                 fails EVERY row, so the healthiest-looking possible answer --
+        #                 no albums, no error, PN_OK -- is exactly what it produces.
+        #   files > 0     find saw files and we resolved no album from any of them.
+        #                 Whatever the reason, this host is not empty.
+        #
+        # Neither makes the source unreachable and neither stops the batch: the other
+        # sources still gather, and this one is simply not concluded about. Silence is
+        # the correct behaviour for a question we could not answer.
+        $unparsed = 0
+        if ($null -ne $picked -and $picked.PSObject.Properties['Unparsed']) {
+            $unparsed = [int]$picked.Unparsed
+        }
+        $files = -1
+        if ($null -ne $picked -and $picked.PSObject.Properties['Files']) {
+            $files = [int]$picked.Files
+        }
+
         if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0) {
-            [void]$empty.Add([string]$name)
+            if ($unparsed -gt 0 -or $files -gt 0) {
+                [void]$suspect.Add([string]$name)
+                $reasons[[string]$name] = (
+                    "listed 0 album(s) but find reported $files file(s) and " +
+                    "$unparsed unreadable line(s) -- NOT treated as drained")
+            }
+            else {
+                [void]$empty.Add([string]$name)
+            }
         }
     }
 
@@ -274,6 +309,10 @@ function Get-PnBatchSelection {
         # skipped/faulted lists was never visited, and "not looked at" must never read
         # as "empty".
         EmptySources   = @($empty)
+        # ANSWERED, AND THE ANSWER CANNOT BE TRUSTED. Deliberately not folded into
+        # EmptySources (it is the opposite) nor into SkippedSources (the host is up
+        # and talking). Assemble reports these; the fleet concludes nothing from them.
+        SuspectSources = @($suspect)
         # WHICH sources answered, by name. A departed source that is in neither this
         # list nor the skipped/faulted ones was NEVER VISITED -- the batch filled and
         # the loop broke -- and nothing may be concluded about it, in either direction.
@@ -382,11 +421,25 @@ function Get-PnSourceSelection {
             catch { Write-Verbose "progress callback failed: $($_.Exception.Message)" }
         }
 
+        # WHETHER THIS LISTING CAN BE BELIEVED, carried beside what it found. A source
+        # that answered is not the same as a source that answered CORRECTLY, and only
+        # the second may be read as evidence of anything.
+        $unparsed = 0
+        if ($null -ne $inv -and $inv.PSObject.Properties['Unparsed']) { $unparsed = [int]$inv.Unparsed }
+        $files = -1
+        if ($null -ne $inv -and $inv.PSObject.Properties['Files']) { $files = [int]$inv.Files }
+
         return [PSCustomObject]@{
             Source      = 'inventory'
             Unstageable = @($unstageable)
             # Albums the host reported, before filtering. NOT the unit count.
             Listed      = [int]$listed
+            # Lines the reply held that could not be read. Non-zero means this
+            # listing is evidence of nothing.
+            Unparsed    = [int]$unparsed
+            # Files find actually saw, or -1 for a reply that did not say. The
+            # corroboration for "empty": no filter of ours can hide a file from it.
+            Files       = [int]$files
             Units       = @(Select-PnBatchUnit -Units $units `
                                -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
                                -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
@@ -406,6 +459,10 @@ function Get-PnSourceSelection {
         # been chosen (the first unit is always taken), so a walk that stopped early
         # contributed units and is not a candidate for "empty" in any case.
         Listed      = [int]$script:PnWalkListed
+        # The walk parses nothing off a wire and counts what it sees directly, so it
+        # has no unreadable-line failure mode and needs no separate file corroboration.
+        Unparsed    = 0
+        Files       = -1
         Units       = @($walk)
     }
 }

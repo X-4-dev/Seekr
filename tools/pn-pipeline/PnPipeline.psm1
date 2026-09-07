@@ -27,6 +27,12 @@ $script:PnLastUnstageable = ''
 # Alerted on CHANGE, the same rule the unstageable set follows.
 $script:PnLastFaulted = ''
 
+# The set of SUSPECT sources Assemble last alerted about -- ones that answered with a
+# listing that cannot be believed (zero albums from a directory holding files, or a
+# reply whose rows would not parse). Same split as the faulted set above: the ERROR
+# line every tick, the ntfy alert only on change.
+$script:PnLastSuspect = ''
+
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
 # How many albums that walk SAW, before the unstageable and attempt filters. It is the

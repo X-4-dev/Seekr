@@ -377,9 +377,35 @@ function Get-PnSourceInventoryCommand {
     $names = @(Get-PnAudioExtension | ForEach-Object { "-iname '*$_'" }) -join ' -o '
 
     # Single-quoted in PowerShell so $1..$3, $0 and the braces reach awk untouched.
-    $awk = 'awk -F''|'' ''{ d = $0; sub(/^[^|]*\|[^|]*\|[^|]*\|/, "", d); b[d] += $2; ' +
+    #
+    # printf, NOT print, and the format string is OURS. This cost the fleet every
+    # album over 2.147GB for as long as the inventory route has existed.
+    #
+    # `b[d] += $2` makes b[d] a NUMBER, and `print` renders a number through CONVFMT
+    # ('%.6g'). mawk -- Debian's awk, so the awk on every download stack -- only
+    # short-circuits to integer form when the value fits a 32-bit int, so a 2.6GB
+    # album arrived as '2.63586e+09' and [long]::TryParse refused it. Every such
+    # album was dropped by ConvertFrom-PnFindAggregate, silently, and a host holding
+    # nothing but oversized albums listed as EMPTY -- which the fleet reads as
+    # 'drained', the one irreversible verdict in this design.
+    #
+    # '%.0f' renders a double in full decimal at any magnitude, and doubles are exact
+    # for integers below 2^53 (9 petabytes). '%d' is NOT the fix: awk's %d goes
+    # through a C integer conversion whose width is implementation-defined, which is
+    # the same class of bug one layer down.
+    #
+    # m[d] never needed this and must NOT be given %.0f: `m[d] = $3` assigns a FIELD,
+    # which keeps its original string, so %s reproduces find's full-precision %T@
+    # exactly as before. That asymmetry is what the production capture showed -- a
+    # full-precision mtime beside a byte count in scientific notation.
+    #
+    # n counts every line find produced. It is the corroboration the drained verdict
+    # never had: zero albums beside a non-zero file count is a listing that FAILED,
+    # not a host that is empty.
+    $awk = 'awk -F''|'' ''{ n++; d = $0; sub(/^[^|]*\|[^|]*\|[^|]*\|/, "", d); b[d] += $2; ' +
            'if ($3 > m[d]) m[d] = $3; if ($1 == "A") t[d]++ } ' +
-           'END { for (d in b) if (t[d] > 0) print t[d] "|" b[d] "|" m[d] "|" d }'''
+           'END { for (d in b) if (t[d] > 0) printf "%d|%.0f|%s|%s\n", t[d], b[d], m[d], d; ' +
+           'printf "PN_FILES %d\n", n }'''
 
     # Sentinels, NOT exit codes. Two measurements forced this:
     #
@@ -440,6 +466,17 @@ function ConvertFrom-PnFindAggregate {
         directory is taken as everything after the third separator, so a name containing a
         '|' survives; the first three fields are numeric and cannot contain one.
 
+        TOLERANT IS NOT SILENT, and the difference is what the 2026-09-07 incident cost.
+        Skipping a line is right; saying nothing about it is not. When EVERY line fails --
+        which is what a wire-format defect looks like, as opposed to one corrupt album --
+        the caller receives a clean, healthy, empty inventory and the fleet retires the
+        host as drained. $Unparsed carries the count out so "no albums" and "nothing I
+        could read" stop being the same answer.
+
+        Deliberately NOT counted: the source root itself and a directory with no tracks.
+        Those are EXCLUSIONS, decided here on purpose, and counting them would make every
+        healthy source look suspect and train the operator past the warning.
+
         The separator is a '|' and NOT a tab. A tab does not survive WinSCP's
         ExecuteCommand -- it arrives as a space, every line fails to parse, and the result
         is a healthy-looking inventory of ZERO albums, which reads downstream as "the source
@@ -449,9 +486,13 @@ function ConvertFrom-PnFindAggregate {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string]$Output,
-        [Parameter(Mandatory)][string]$Root
+        [Parameter(Mandatory)][string]$Root,
+        # Out: how many lines looked like album rows and could not be read.
+        [ref]$Unparsed
     )
 
+    $bad = 0
+    if ($null -ne $Unparsed) { $Unparsed.Value = 0 }
     if ([string]::IsNullOrWhiteSpace($Output)) { return @() }
 
     $root = $Root.TrimEnd('/')
@@ -460,14 +501,25 @@ function ConvertFrom-PnFindAggregate {
     foreach ($line in ($Output -split "`r?`n")) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
+        # The command's own sentinels share the stream with the album rows. They are
+        # not damage and must not be counted as any.
+        if ($line -match '^\s*PN_[A-Z_]+') { continue }
+
         $parts = $line.Split('|', 4)
-        if ($parts.Count -lt 4) { continue }
+        if ($parts.Count -lt 4) { $bad++; continue }
 
         $tracks = 0; $bytes = [long]0; $epoch = [double]0
-        if (-not [int]::TryParse($parts[0], [ref]$tracks))  { continue }
-        if (-not [long]::TryParse($parts[1], [ref]$bytes))  { continue }
+        if (-not [int]::TryParse($parts[0], [ref]$tracks))  { $bad++; continue }
+        # NOT widened to accept '2.63586e+09'. A number this cannot read exactly is a
+        # number it must not invent: Bytes keys the pull attempt counter through
+        # Get-PnAlbumRelease and is compared against the walk route's exact figure, so
+        # a value rounded to six significant digits would quietly disagree with itself
+        # depending on which route ran. Get-PnSourceInventoryCommand now formats the
+        # sum itself, and anything still arriving in that shape is a fault to report,
+        # not to approximate.
+        if (-not [long]::TryParse($parts[1], [ref]$bytes))  { $bad++; continue }
         if (-not [double]::TryParse($parts[2], [Globalization.NumberStyles]::Float,
-                                    [Globalization.CultureInfo]::InvariantCulture, [ref]$epoch)) { continue }
+                                    [Globalization.CultureInfo]::InvariantCulture, [ref]$epoch)) { $bad++; continue }
         if ($tracks -le 0) { continue }
 
         $dir = $parts[3]
@@ -481,6 +533,7 @@ function ConvertFrom-PnFindAggregate {
         })
     }
 
+    if ($null -ne $Unparsed) { $Unparsed.Value = $bad }
     return @($out | Sort-Object LastWriteTime)
 }
 
