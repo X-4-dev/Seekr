@@ -712,16 +712,29 @@ up on their own and are otherwise only ever emptied by hand.
 |---|---|---|
 | Albums the library already holds | `duplicates_dir` | Deletes them. With `delete_duplicates` on (the default) nothing new arrives here at all — this clears what the old behaviour left. |
 | Surplus audio pulled out of staged albums | `dupe_quarantine_dir` | Deletes it. Quarantine is what makes a wrong call recoverable; `reap_min_age` is how long that lasts. |
-| Album folders nothing claims | the slskd download dir | **Salvages first**, then deletes what beets refused. |
+| Entries holding no audio at all | the slskd download dir | Deletes them, after offering every *real* album folder to beets first. |
 
-That third row is the important one. The reaper does not simply delete untracked
-folders — it hands each one to beets through exactly the path a force import
-uses, so anything that can still reach your library does. Only a folder beets
-*refused* is removed, and only once it is older than `reap_min_age`, so a
-transient beets failure costs a retry rather than the album. An album beets could
-not confidently **match** is moved to `needs_review_dir` as always: the review
-queue is yours and the reaper never touches it. So the download dir is cleared,
-but those particular bytes are relocated rather than freed.
+The download dir is handled in two phases, and the split is the point.
+
+**Salvage.** Every untracked album folder is offered to beets through exactly the
+path a force import uses, so anything that can still reach your library does. An
+album beets cannot confidently match is moved to `needs_review_dir` as always:
+the review queue is yours and the reaper never touches it.
+
+**Nothing is deleted on the strength of that attempt.** An album beets *refused*
+is already out of the download dir by then. The only thing an attempt can leave
+behind is a folder where the machinery **broke** — beets crashed, or a move
+failed — and that is the "we could not try" case, not a verdict on the album.
+Deleting on it would turn a missing `beet` binary into a judgement on every album
+in the download dir. Those are left to be retried, exactly as a force import
+leaves them.
+
+**Residue.** What is actually reclaimed is entries with no audio in them: the
+cue/log/jpg an import leaves once beets has moved the tracks out, and folders an
+abandoned download left with nothing worth having. Nothing else in Soularr ever
+looks at these again — `discover_untracked_folders` requires audio, on purpose,
+so it never hands beets an empty folder — which is why they accumulate. They go
+once older than `reap_min_age`.
 
 Both settings live in `[Maintenance]`; `reap_interval = 0` turns the whole thing
 off. It runs in daemon mode only — a run-once process exits long before a pass is
@@ -751,10 +764,18 @@ that guard:
   `<download_dir>/<remote folder basename>`, so a new album genuinely can land in
   the folder a stale one left behind. If that re-check cannot be made, nothing is
   deleted this pass.
-- The download sweep is skipped while a force import is running (both sweeps
-  discover the same folders) and when `use_beets` is off (with no salvage attempt
-  available, deleting an album that was never offered to the library is data loss,
-  not cleanup).
+- "This folder holds no audio" has to be something it **established**, not
+  something it failed to disprove: a directory it could not list is an error and
+  is kept, where reading the failure as "no audio" would make it a delete
+  candidate.
+- `.staging` — which holds no audio at its own top level, so it looks exactly
+  like residue — and any configured directory nested inside the download dir are
+  skipped *silently*, not refused, or a perfectly valid layout would carry a
+  permanent error count.
+- Both phases are skipped while a force import is running, since both sweeps work
+  the same directory. The salvage phase is also skipped when `use_beets` is off:
+  with no salvage available, no album folder may be touched. Residue still goes —
+  it has no audio, so there was never anything in it to salvage.
 
 The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
 listing the **live** contents of `needs_review_dir` (folder name, file/audio

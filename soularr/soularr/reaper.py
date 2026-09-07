@@ -233,102 +233,184 @@ def _still_disposable(folders):
             and os.path.normcase(os.path.normpath(f)) not in claimed}
 
 
+def _holds_audio(path):
+    """
+    True if `path` contains audio, False if it provably does not, **None if that
+    could not be established**.
+
+    `tasks._has_audio` answers False on an OSError, which is right there — a
+    folder it cannot read is one it skips. Here the same answer would mean "no
+    audio, therefore disposable", so the failure has to be its own value. This is
+    the same rule as `_newest_mtime` returning None: not-looked-at must never
+    wear the clothes of a looked-at answer.
+    """
+    if not os.path.isdir(path):
+        return soularr.beets_import._is_audio(os.path.basename(path))
+    try:
+        names = os.listdir(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    for name in names:
+        full = os.path.join(path, name)
+        if os.path.isdir(full):
+            nested = _holds_audio(full)
+            if nested is None:
+                return None
+            if nested:
+                return True
+        elif soularr.beets_import._is_audio(name):
+            return True
+    return False
+
+
+def discover_residue(cutoff):
+    """
+    Entries in the download dir that hold no audio at all and are older than
+    `cutoff`. Returns (paths, errors).
+
+    This is what is actually left to reclaim. `discover_untracked_folders`
+    REQUIRES audio — deliberately, so it never hands beets an empty folder —
+    which means nothing in Soularr ever looks at these again: the cue/log/jpg an
+    import leaves behind once beets has moved the tracks out, and the folder an
+    abandoned download left with nothing in it worth having.
+
+    Configured directories nested inside the download dir (some installs put
+    processed_dir and needs_review_dir there) and `.staging` are skipped
+    SILENTLY rather than refused, or the operator would carry a permanent error
+    count for a layout that is perfectly fine.
+    """
+    root = soularr.slskd_download_dir
+    if not root:
+        return [], 0
+    protected = soularr.protected_dirs()
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return [], 0
+    except OSError:
+        logger.exception(
+            "Reaper: could not list the download dir %s; no residue was "
+            "reclaimed this pass.", root)
+        return [], 1
+    found, errors = [], 0
+    for name in names:
+        path = os.path.join(root, name)
+        if soularr._path_key(path) in protected:
+            continue
+        audio = _holds_audio(path)
+        if audio is None:
+            logger.warning(
+                "Reaper: could not read %s, so whether it still holds audio is "
+                "unknown; keeping it.", path)
+            errors += 1
+            continue
+        if audio:
+            # Somebody's album — the salvage phase's business, not this one.
+            continue
+        newest = _newest_mtime(path)
+        if newest is None:
+            logger.warning(
+                "Reaper: could not read the age of %s; keeping it.", path)
+            errors += 1
+            continue
+        if newest > cutoff:
+            # A download that has made its folder but not yet written a track
+            # looks exactly like residue.
+            continue
+        found.append(path)
+    return found, errors
+
+
 def reap_untracked_downloads(grab_list, cutoff):
     """
-    Salvage what beets will take from the untracked folders in the download dir,
-    then delete what it refused.
+    Two phases over the slskd download dir: salvage, then reclaim.
 
-    Discovery is `tasks.discover_untracked_folders`, unchanged and deliberately
-    not reimplemented: it is what excludes `.staging`, folders a grab_list entry
+    **Phase 1 — salvage.** Every untracked album folder is offered to
+    `tasks.import_untracked_folder`, exactly the path a force import uses.
+    Discovery is `tasks.discover_untracked_folders`, deliberately not
+    reimplemented: it is what excludes `.staging`, folders a grab_list entry
     claims, folders with a live transfer, folders with no audio, and folders
-    written inside the quiet window — and what returns nothing at all when
-    slskd's download index cannot be read, so a half-downloaded album is never
-    handed to beets.
+    written inside the quiet window — and what sweeps nothing at all when
+    slskd's download index cannot be read.
 
-    Each folder is then offered to `tasks.import_untracked_folder`:
+    Nothing is deleted on the strength of an outcome here, and the reason is the
+    outcome vocabulary. `import_untracked_folder` returns **"failed" only when
+    the machinery broke** — beets crashed, or a relocation failed. An album beets
+    genuinely REFUSED comes back "parked", by which point it is in
+    needs_review_dir. So "failed" is the we-could-not-try case, and deleting on
+    it would turn a missing `beet` binary into a verdict on every album in the
+    download dir. It is left to be retried, which is also what the force-import
+    path does with it.
 
-      imported  — beets moved the audio into the library. Nothing to delete.
-      parked    — moved to needs_review_dir, the operator's queue. Out of scope.
-      duplicate — already cleared by dispose_duplicate_album during the attempt.
-      failed    — still sitting there. Deleted, but only once it is older than
-                  the cutoff, so a transient beets failure on a folder that just
-                  arrived gets another pass before its bytes go.
+    **Phase 2 — residue.** The entries `discover_residue` finds: no audio in
+    them at all. Those are deleted once older than `cutoff`, behind one
+    end-of-pass re-confirmation (see `_still_disposable`) that nothing has
+    claimed or started writing to them while phase 1 was running — which can be
+    hours.
 
-    A folder whose import attempt RAISED is never deleted. The attempt did not
-    conclude, so "beets would not take it" was never established, and an
-    exception that says nothing about the music must not be read as a verdict on
-    it. (The same trap `_record_admit_outcome` fell into, one layer up.)
-
-    Ages are read BEFORE the import attempt: beets rewrites tags in place, so a
-    folder stat'ed afterwards looks brand new and would never age out.
+    Residue is swept even with beets off: there is no audio in it, so there was
+    never anything to salvage. `skipped` describes the SALVAGE phase only.
     """
     report = {"imported": 0, "parked": 0, "duplicate": 0, "failed": 0,
               "removed": 0, "bytes": 0, "errors": 0, "interrupted": False,
               "skipped": None}
-    if not soularr.use_beets:
-        # Without beets there is no salvage attempt to make, and deleting an
-        # album that was never offered to the library is data loss.
-        report["skipped"] = "beets disabled"
-        return report
     if soularr.tasks.snapshot()["state"] != soularr.tasks.IDLE:
-        # Both sweeps discover the same folders from the same directory. Running
-        # them together means one deletes what the other is midway through.
+        # Both sweeps work the same directory. Running them together means one
+        # deletes what the other is midway through.
         logger.info("Reaper: a force import is in flight; leaving the download "
                     "dir to it this pass.")
         report["skipped"] = "force import in flight"
         return report
-    folders = soularr.tasks.discover_untracked_folders(grab_list)
-    if not folders:
-        return report
-    logger.info("Reaper: %d untracked album folder(s) in the download dir.",
-                len(folders))
-    pending = []
-    for folder in folders:
-        if soularr.shutdown_event.is_set():
-            report["interrupted"] = True
-            break
-        age_known = _newest_mtime(folder)
-        try:
-            outcome = soularr.tasks.import_untracked_folder(folder)
-        except Exception:
-            logger.exception(
-                "Reaper: the import attempt for %s raised; leaving it in place. "
-                "A crash is not a verdict on the album.", folder)
-            report["errors"] += 1
-            continue
-        report[outcome if outcome in report else "failed"] += 1
-        if outcome != "failed":
-            continue
-        if age_known is None:
-            logger.warning(
-                "Reaper: could not read the age of %s; keeping it.", folder)
-            report["errors"] += 1
-            continue
-        if age_known > cutoff:
-            logger.info(
-                "Reaper: beets would not take %s, but it is newer than the "
-                "retention window; it gets another pass.", folder)
-            continue
-        pending.append(folder)
 
-    # Deletions happen together at the end, behind one re-confirmation, because
-    # the loop above can have been running for hours (see _still_disposable).
-    if not pending:
+    if not soularr.use_beets:
+        # No salvage attempt is possible, so no album folder may be touched.
+        report["skipped"] = "beets disabled"
+    else:
+        folders = soularr.tasks.discover_untracked_folders(grab_list)
+        if folders:
+            logger.info(
+                "Reaper: %d untracked album folder(s) to offer to beets.",
+                len(folders))
+        for folder in folders:
+            if soularr.shutdown_event.is_set():
+                report["interrupted"] = True
+                return report
+            try:
+                outcome = soularr.tasks.import_untracked_folder(folder)
+            except Exception:
+                logger.exception(
+                    "Reaper: the import attempt for %s raised; leaving it in "
+                    "place to retry.", folder)
+                report["errors"] += 1
+                continue
+            report[outcome if outcome in report else "failed"] += 1
+
+    if soularr.shutdown_event.is_set():
+        report["interrupted"] = True
         return report
-    disposable = _still_disposable(pending)
+
+    residue, errors = discover_residue(cutoff)
+    report["errors"] += errors
+    if not residue:
+        return report
+    logger.info("Reaper: %d entr(ies) in the download dir hold no audio.",
+                len(residue))
+    disposable = _still_disposable(residue)
     if disposable is None:
         logger.warning(
-            "Reaper: could not confirm that the %d folder(s) beets refused are "
-            "still unclaimed, so none were removed this pass.", len(pending))
+            "Reaper: could not confirm that the %d leftover entr(ies) are still "
+            "unclaimed, so none were removed this pass.", len(residue))
         report["errors"] += 1
         return report
-    for folder in pending:
-        if folder not in disposable:
+    for path in residue:
+        if path not in disposable:
             logger.info(
                 "Reaper: %s was claimed or written to during this pass; leaving "
-                "it. It is offered again next time.", folder)
+                "it. It is looked at again next time.", path)
             continue
-        size = _remove(folder, "download")
+        size = _remove(path, "download")
         if size is None:
             report["errors"] += 1
             continue
