@@ -1069,6 +1069,86 @@ class TestProcessCompletedAlbum:
 
 
 # --------------------------------------------------------------------------- #
+# dispose_duplicate_album
+# --------------------------------------------------------------------------- #
+class TestDisposeDuplicateAlbum:
+    """
+    An album beets refused because the library ALREADY holds it. The copy is
+    surplus by definition, so the default is to delete it rather than let
+    duplicates_dir accumulate a second library nobody ever reads.
+    """
+
+    def _album(self, tmp_path):
+        folder = tmp_path / "Artist - Album (2020)"
+        folder.mkdir()
+        (folder / "song.flac").write_text("data")
+        return folder
+
+    def test_deletes_the_folder_when_enabled(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        s.delete_duplicates = True
+        s.duplicates_dir = str(tmp_path / "dupes")
+        folder = self._album(tmp_path)
+        assert s.dispose_duplicate_album(str(folder)) == ("deleted", None)
+        assert not folder.exists()
+        # ...and it was not filed in duplicates_dir on the way out.
+        assert not (tmp_path / "dupes").exists()
+
+    def test_moves_to_duplicates_dir_when_disabled(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        s.delete_duplicates = False
+        s.duplicates_dir = str(tmp_path / "dupes")
+        folder = self._album(tmp_path)
+        assert s.dispose_duplicate_album(str(folder)) == (
+            "moved", str(tmp_path / "dupes" / "Artist - Album (2020)"))
+        assert (tmp_path / "dupes" / "Artist - Album (2020)" / "song.flac").exists()
+
+    def test_falls_back_to_the_review_dir_when_moving_with_no_duplicates_dir(
+            self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        s.delete_duplicates = False
+        s.duplicates_dir = None
+        s.needs_review_dir = str(tmp_path / "review")
+        folder = self._album(tmp_path)
+        action, dest = s.dispose_duplicate_album(str(folder))
+        assert action == "moved"
+        assert dest == str(tmp_path / "review" / "Artist - Album (2020)")
+
+    def test_a_failed_delete_reports_stranded_and_leaves_the_folder(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        s.delete_duplicates = True
+        folder = self._album(tmp_path)
+
+        def boom(path, **_kw):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(s.shutil, "rmtree", boom)
+        assert s.dispose_duplicate_album(str(folder)) == ("stranded", None)
+        assert (folder / "song.flac").exists()
+
+    def test_a_failed_move_reports_stranded(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        s.delete_duplicates = False
+        s.duplicates_dir = str(tmp_path / "dupes")
+        folder = self._album(tmp_path)
+        # _relocate_album_folder returns None on failure, never the original
+        # path, so "moved" must not be reported for a folder that went nowhere.
+        monkeypatch.setattr(s, "_relocate_album_folder", lambda *a, **k: None)
+        assert s.dispose_duplicate_album(str(folder)) == ("stranded", None)
+
+    def test_a_protected_path_is_never_deleted(self, s, tmp_path):
+        # Defence in depth: a caller that hands this the download root itself
+        # must not empty the download directory.
+        s.delete_duplicates = True
+        s.slskd_download_dir = str(tmp_path / "downloads")
+        os.makedirs(s.slskd_download_dir)
+        (tmp_path / "downloads" / "song.flac").write_text("data")
+        assert s.dispose_duplicate_album(s.slskd_download_dir) == ("stranded", None)
+        assert (tmp_path / "downloads" / "song.flac").exists()
+
+
+# --------------------------------------------------------------------------- #
 # process_completed_album — beets backend
 # --------------------------------------------------------------------------- #
 class TestProcessCompletedAlbumBeets:
@@ -1190,6 +1270,7 @@ class TestProcessCompletedAlbumBeets:
         # Drop it as usual; the stranded staging folder is a disk leak to report,
         # not a lost album.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.delete_duplicates = False  # this test is about the divert path
         s.duplicates_dir = str(tmp_path / "dupes")
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         real_move = s.shutil.move
@@ -1204,12 +1285,50 @@ class TestProcessCompletedAlbumBeets:
         assert deleted == [1]
         assert recorded == ["duplicate"]
 
+    def test_duplicate_is_deleted_and_dropped_from_wanted(
+            self, s, tmp_path, monkeypatch):
+        # The default. The library already has the release, so this copy is
+        # surplus: delete it rather than accumulate it somewhere nobody reads.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.delete_duplicates = True
+        s.duplicates_dir = str(tmp_path / "dupes")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["duplicate"]
+        assert deleted == [1]
+        assert not staging.exists()
+        assert not (tmp_path / "dupes").exists()
+        assert not (tmp_path / "review" / "Artist - Album (2020)").exists()
+        # import_folder keeps the staging path move_files_to_import_folder set —
+        # the late rewrite only happens for a folder that still exists — so it is
+        # never pointed at a duplicates/review destination nothing was filed in.
+        assert album["import_folder"] == str(staging)
+
+    def test_a_duplicate_that_could_not_be_deleted_is_still_dropped_from_wanted(
+            self, s, tmp_path, monkeypatch):
+        # Same reasoning as the failed divert below: the album is not at risk,
+        # and keeping it wanted re-downloads it every cycle forever.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.delete_duplicates = True
+
+        def boom(path, **_kw):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(s.shutil, "rmtree", boom)
+        monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
+        s.process_completed_album(_album_data(files), [])
+        assert deleted == [1]
+        assert recorded == ["duplicate"]
+        assert (staging / "song.flac").exists()
+
     def test_duplicate_diverts_to_duplicates_dir_and_deletes_wanted(
             self, s, tmp_path, monkeypatch):
         # The library already has this album: nothing to review and nothing to fix,
         # so it must not land in the needs-review queue alongside real metadata
         # problems. Still dropped from wanted — re-downloading cannot help.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.delete_duplicates = False  # this test is about the divert path
         s.duplicates_dir = str(tmp_path / "dupes")
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         album = _album_data(files)
@@ -1228,6 +1347,7 @@ class TestProcessCompletedAlbumBeets:
         # album would be far worse than filing it in the old place, so the divert
         # degrades to the pre-change behaviour.
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.delete_duplicates = False  # this test is about the divert path
         s.duplicates_dir = None
         monkeypatch.setattr(s, "beets_import_album", lambda folder, **_kw: "duplicate")
         album = _album_data(files)

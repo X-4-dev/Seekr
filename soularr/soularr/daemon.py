@@ -507,6 +507,22 @@ def run_daemon():
             soularr._maintain_folder_cache()
             last_flush = now
 
+        # Periodic storage reclamation (soularr/reaper.py). service() owns its own
+        # interval gate and returns immediately — the pass itself runs on a thread
+        # the reaper owns, because it can run beets over the whole download dir and
+        # blocking here would stall the poll that observes transfers finishing.
+        #
+        # No grab_list is handed over on purpose: `in_flight` is this cycle's
+        # opening snapshot, and by the time the worker runs it would not name the
+        # albums admitted since. The pass reads the journal itself instead.
+        #
+        # Wrapped even though service() is written not to raise: this is the loop
+        # that downloads music, and no maintenance task may be able to stop it.
+        try:
+            soularr.reaper.service(now=now)
+        except Exception:
+            logger.exception("Reaper service failed; the daemon is unaffected.")
+
         if soularr.shutdown_event.is_set():
             break
         soularr._interruptible_sleep(soularr.daemon_poll_interval, soularr.shutdown_event)

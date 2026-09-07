@@ -207,6 +207,10 @@ needs_review_dir = /needs_review
 # needs_review_dir is what stops the review queue filling with work that does not
 # exist. Optional: unset falls back to needs_review_dir. Docker: add a volume mount.
 duplicates_dir = /duplicates
+# Delete an already-in-the-library album instead of filing it in duplicates_dir.
+# The copy is surplus by definition, so keeping it only moves the storage cost
+# somewhere nobody reads. False restores the divert. Default true.
+delete_duplicates = true
 # Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
 # db; seeded from the image on first boot and persisted on /data.
 beets_config_dir = /data/beets
@@ -449,6 +453,14 @@ shutdown_drain_seconds = 60
 # (max_active_albums or max_admitted_albums > 0). Default 1800.
 wanted_refresh_interval = 1800
 
+[Maintenance]
+# The storage reaper (daemon mode only). Seconds between passes; 0 disables
+# it entirely. Default 21600 (6 hours). See "Storage reaper".
+reap_interval = 21600
+# How old an entry must be before the reaper deletes it, in seconds. The
+# grace window that lets a transient failure be retried. Default 86400.
+reap_min_age = 86400
+
 [API]
 # X-API-Key required to call the mutating control endpoints (pause,
 # resume, run-now). Can also be set via the SOULARR_API_KEY env var.
@@ -528,9 +540,11 @@ renames the album into `processed_dir` itself.
   mode it answers its own duplicate prompt with "Skip new", so no second copy is
   written; the audio is simply left in staging, looking exactly like a weak match.
   Soularr tells the two apart by the tag beets wrote for that run (`duplicate-*`
-  vs `skip`) and files this one in `duplicates_dir` instead, recording it
-  `duplicate`. There is nothing to review: you already have the album. Delete the
-  folder once you've confirmed the library copy.
+  vs `skip`) and, by default, **deletes** this copy, recording it `duplicate`.
+  There is nothing to review — you already have the album, and the download only
+  told you so late. Set `[Import] delete_duplicates = false` to file it in
+  `duplicates_dir` for you to confirm instead; the [storage reaper](#storage-reaper)
+  then clears that directory on its own schedule.
 
   Note the log tag reads `duplicate-keep` even though nothing was kept — beets logs
   on the *match* choice before it consults the duplicate decision. Trust the
@@ -545,9 +559,9 @@ A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treate
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
 
-**A failed relocation is a failure, not a quiet success.** All three outcomes above end
-in moving the album folder somewhere — `processed_dir`, `needs_review_dir` or
-`duplicates_dir` — and if that move fails (the classic cause is a bind-mounted host
+**A failed relocation is a failure, not a quiet success.** Each outcome above ends in
+the album folder leaving staging — into `processed_dir`, into `needs_review_dir`, or
+(for a duplicate) into `duplicates_dir` or the bin — and if that fails (the classic cause is a bind-mounted host
 directory left `root`-owned against Soularr's uid 1000), the album is **not** recorded,
 **not** removed from Seekr's wanted list, and is re-driven on the next start. The import
 tail has exactly one failure channel: a raised error is recoverable, a normal return is
@@ -567,8 +581,9 @@ metadata question, so two guards keep them out of the queue:
   *provably* redundant — its name normalises onto a tracked track (slskd's
   write-conflict rename) or its bytes are identical to one. Anything else is logged
   and left in place, so the album behaves exactly as it would have. Removed files are
-  **moved** to `dupe_quarantine_dir` (default `/data/dupes`), never deleted, so a wrong
-  call is recoverable — the folder is yours to inspect and empty. Set it empty for
+  **moved** to `dupe_quarantine_dir` (default `/data/dupes`) rather than deleted, so a
+  wrong call stays recoverable — for `[Maintenance] reap_min_age`, after which the
+  [storage reaper](#storage-reaper) clears them. Set it empty for
   log-only mode: surplus is still detected and reported, but nothing is moved.
 - **Short albums** are rejected at staging. The tracked audio files must account for
   the release's track count; if they don't, the album is rolled back, the peer that
@@ -684,6 +699,62 @@ Seekr's panel.
 
 Albums swept from untracked folders have no Seekr album id, so they are imported
 without being accounted back to the wanted list.
+
+---
+
+### Storage reaper
+
+A force import is something you ask for. The **reaper** is the same idea on a
+timer, and it deletes rather than files: it exists because three directories fill
+up on their own and are otherwise only ever emptied by hand.
+
+| What | Where | What the reaper does |
+|---|---|---|
+| Albums the library already holds | `duplicates_dir` | Deletes them. With `delete_duplicates` on (the default) nothing new arrives here at all — this clears what the old behaviour left. |
+| Surplus audio pulled out of staged albums | `dupe_quarantine_dir` | Deletes it. Quarantine is what makes a wrong call recoverable; `reap_min_age` is how long that lasts. |
+| Album folders nothing claims | the slskd download dir | **Salvages first**, then deletes what beets refused. |
+
+That third row is the important one. The reaper does not simply delete untracked
+folders — it hands each one to beets through exactly the path a force import
+uses, so anything that can still reach your library does. Only a folder beets
+*refused* is removed, and only once it is older than `reap_min_age`, so a
+transient beets failure costs a retry rather than the album. An album beets could
+not confidently **match** is moved to `needs_review_dir` as always: the review
+queue is yours and the reaper never touches it. So the download dir is cleared,
+but those particular bytes are relocated rather than freed.
+
+Both settings live in `[Maintenance]`; `reap_interval = 0` turns the whole thing
+off. It runs in daemon mode only — a run-once process exits long before a pass is
+due — on a worker thread, so a pass that takes hours never stalls the download
+poll. Results land in `status.json` under `reaper`.
+
+**What it refuses to do.** Every deletion goes through one guard that will not
+remove a filesystem root, a mount point, any configured directory, or anything
+*containing* one — `download_dir`, `processed_dir` and `needs_review_dir` share a
+parent mount by design, so a target one level up would take all three. Beyond
+that guard:
+
+- An entry whose age cannot be read is **kept** and logged. An unreadable stat is
+  not evidence that something is old.
+- A directory that exists but cannot be listed is an **error**, never a clean
+  "nothing to reap" — otherwise a permission problem looks identical to a tidy
+  directory while it fills for ever.
+- If the grab list cannot be read, the download sweep is **skipped entirely**. An
+  unreadable journal is not an empty one, and reading it as empty would mean
+  nothing is claimed — which is the premise that authorises deleting albums
+  currently in flight.
+- Deletions happen together at the end of the pass, behind **one re-confirmation**
+  that slskd still holds no transfer for those folders and the journal still
+  claims none of them. Discovery runs once at the top of a pass that can then last
+  hours while the stack keeps claiming albums, so "nothing claimed this folder" is
+  a fact with a shelf life — and slskd downloads into
+  `<download_dir>/<remote folder basename>`, so a new album genuinely can land in
+  the folder a stale one left behind. If that re-check cannot be made, nothing is
+  deleted this pass.
+- The download sweep is skipped while a force import is running (both sweeps
+  discover the same folders) and when `use_beets` is off (with no salvage attempt
+  available, deleting an album that was never offered to the library is data loss,
+  not cleanup).
 
 The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
 listing the **live** contents of `needs_review_dir` (folder name, file/audio
@@ -968,7 +1039,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
-| `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved, never deleted — inspect and empty it yourself. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
+| `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved rather than deleted, then cleared by the [storage reaper](#storage-reaper) once older than `reap_min_age`. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
 | `beets/needs_review.log` | The needs-review queue index: one line per album beets left unimported (`skip` / `duplicate` / error), written via `beet -l`. Read by `import-missing`. Soularr never prunes it — **you** delete it when a review session is done. |
 | `beets/needs_review.progress.json` | Which albums a review session has already offered, by folder name. Written by `import-missing` on every run; read only under `import-missing --resume`. Delete it to walk the queue from the top again. |
 | `beets/verdicts.jsonl` | Import verdict telemetry: one JSON line per album beets decided on, written by the `soularr_verdict` plugin. Only written when `use_beets = true`. Rotated to `verdicts.jsonl.1` past 5 MB, one generation kept. Read by `import-missing --summary`. |

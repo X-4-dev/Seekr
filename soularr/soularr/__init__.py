@@ -60,6 +60,12 @@ needs_review_dir = None
 # work that doesn't exist. Optional: unset falls back to needs_review_dir, the
 # behaviour before this key existed.
 duplicates_dir = None
+# Delete an already-in-the-library album outright instead of filing it in
+# duplicates_dir. On by default: the copy is surplus by definition (beets matched
+# it confidently and refused it BECAUSE the library holds the release), so keeping
+# it only moves the storage cost somewhere nobody looks. Off restores the divert,
+# for an operator who wants to confirm the call before the bytes go.
+delete_duplicates = True
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
@@ -292,6 +298,15 @@ daemon_poll_interval = None
 slskd_startup_timeout = None
 # Seconds between periodic folder-cache flushes in the long-lived daemon process.
 cache_flush_interval = None
+# === [Maintenance] the storage reaper ===
+# Seconds between reaper passes (see soularr/reaper.py). 0 disables it entirely,
+# leaving duplicates_dir, dupe_quarantine_dir and the untracked residue in the
+# download dir for the operator to empty by hand, as before this key existed.
+reap_interval = None
+# How old an entry must be before the reaper will delete it. The grace window
+# that lets a transient failure be retried, and lets an operator who is watching
+# see what is about to go.
+reap_min_age = None
 # === Phase 4.2: continuous mid-cycle Seekr refresh ===
 # Seconds between background re-fetches of the wanted list in daemon continuous
 # mode: a refresher thread merges newly-wanted albums into the live backlog and
@@ -502,11 +517,14 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 # Not a star-import: tasks is reached as soularr.tasks.x (the whole module is the
 # interface), and the daemon/monitor call sites name it that way.
 from soularr import tasks  # noqa: E402,F401
+# Same reasoning as tasks: reached as soularr.reaper.x. Imported AFTER tasks
+# because the reaper drives the download sweep through it.
+from soularr import reaper  # noqa: E402,F401
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
 from soularr.slskd_client import _probe_slskd  # noqa: E402,F401
-from soularr.utils import _pid_running  # noqa: E402,F401
+from soularr.utils import _pid_running, _safe_to_delete, _path_key  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401
 from soularr.backlog import _claim_loop, _claim_tracked, _merge_claimed  # noqa: E402,F401

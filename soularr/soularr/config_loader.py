@@ -337,6 +337,12 @@ def load_settings(cfg):
     # key), so an existing config.ini keeps working instead of failing validation.
     _duplicates = cfg.get("Import", "duplicates_dir", fallback="").strip()
     soularr.duplicates_dir = _duplicates or None
+    # ...and once they are separated, there is nothing to review: the release is
+    # already in the library, so the copy is surplus by definition. Delete it by
+    # default rather than fill duplicates_dir with a second library nobody reads.
+    # Off restores the divert, for an operator who wants to confirm the calls.
+    soularr.delete_duplicates = cfg.getboolean(
+        "Import", "delete_duplicates", fallback=True)
     # Where beets is told to file albums, before Soularr renames each finished one
     # into processed_dir. beets publishes an album a track at a time, so anything
     # reading processed_dir directly can collect a half-written album; importing
@@ -725,6 +731,22 @@ def load_settings(cfg):
     # missed or swallowed wake cannot idle the stack indefinitely. Floored at 1;
     # 0 would spin. Default 30.
     soularr.claim_poll_interval = max(1, cfg.getint("Daemon", "claim_poll_interval", fallback=30))
+
+    # === Maintenance (the storage reaper) ===
+    # Seconds between reaper passes. Floored at 0, and 0 disables the reaper
+    # entirely — duplicates_dir, dupe_quarantine_dir and the untracked residue in
+    # the download dir then accumulate for the operator to empty by hand, which is
+    # the behaviour before this section existed. Default 21600 (6 hours): the work
+    # is disk-bound and the download half runs beets, so there is nothing to gain
+    # from sweeping more often than the crud accumulates.
+    soularr.reap_interval = max(0, cfg.getint("Maintenance", "reap_interval",
+                                              fallback=21600))
+    # How old an entry must be before the reaper deletes it. Floored at 0 — a
+    # NEGATIVE window would put the cutoff in the future, i.e. delete everything
+    # the instant it is filed, which is the one value that makes the retention
+    # window do the opposite of its job. Default 86400 (24 hours).
+    soularr.reap_min_age = max(0, cfg.getint("Maintenance", "reap_min_age",
+                                             fallback=86400))
 
     # === Chat (captcha auto-responder) ===
     load_chat_settings(cfg)

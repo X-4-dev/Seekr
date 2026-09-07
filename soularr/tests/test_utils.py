@@ -265,3 +265,69 @@ class TestUnsupportedVersionLogging:
         with caplog.at_level("INFO"):
             assert s.is_slskd_version_supported() is False
         assert "Could not parse" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# _safe_to_delete — the guard every automated deletion goes through
+# --------------------------------------------------------------------------- #
+class TestSafeToDelete:
+    """
+    The only code in Soularr that removes audio without an operator asking. A
+    wrong answer here empties a configured directory, so it refuses anything it
+    cannot positively identify as a disposable entry INSIDE one of them.
+    """
+
+    def test_an_ordinary_album_folder_is_deletable(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        assert s._safe_to_delete(str(folder)) is True
+
+    def test_an_empty_path_is_refused(self, s):
+        assert s._safe_to_delete("") is False
+        assert s._safe_to_delete(None) is False
+
+    def test_the_filesystem_root_is_refused(self, s):
+        assert s._safe_to_delete(os.path.abspath(os.sep)) is False
+
+    def test_a_configured_directory_is_refused(self, s, tmp_path):
+        # Every one of these is a directory the pipeline files albums INTO.
+        # Deleting the directory itself destroys the queue, not one album.
+        for name in ("slskd_download_dir", "processed_dir", "needs_review_dir",
+                     "duplicates_dir", "dupe_quarantine_dir", "beets_staging_dir",
+                     "beets_config_dir"):
+            target = tmp_path / name
+            target.mkdir()
+            setattr(s, name, str(target))
+            assert s._safe_to_delete(str(target)) is False, name
+
+    def test_a_parent_of_a_configured_directory_is_refused(self, s, tmp_path):
+        # download_dir/processed_dir/needs_review_dir share one parent mount by
+        # design, so a target one level up takes all three with it.
+        s.processed_dir = str(tmp_path / "media" / "processed")
+        os.makedirs(s.processed_dir)
+        assert s._safe_to_delete(str(tmp_path / "media")) is False
+
+    def test_the_staging_subdir_is_refused(self, s, tmp_path):
+        # .staging holds albums a live import is midway through.
+        s.slskd_download_dir = str(tmp_path)
+        staging = tmp_path / s.importer.STAGING_SUBDIR
+        staging.mkdir()
+        assert s._safe_to_delete(str(staging)) is False
+
+    def test_a_mount_point_is_refused(self, s, tmp_path, monkeypatch):
+        # A stray bind mount inside the download dir is somebody else's volume.
+        s.slskd_download_dir = str(tmp_path)
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        monkeypatch.setattr(s.os.path, "ismount", lambda p: True)
+        assert s._safe_to_delete(str(folder)) is False
+
+    def test_an_unset_configured_directory_protects_nothing(self, s, tmp_path):
+        # duplicates_dir is optional; None must not be normalised into a path
+        # that then matches (or refuses) some unrelated target.
+        s.duplicates_dir = None
+        s.slskd_download_dir = str(tmp_path)
+        folder = tmp_path / "Artist - Album"
+        folder.mkdir()
+        assert s._safe_to_delete(str(folder)) is True

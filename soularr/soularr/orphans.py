@@ -30,9 +30,11 @@ their names normalise to the same thing (after stripping slskd's ticks suffix an
 no sibling is NOT redundant -- it is the only copy of that track, and the import path
 adopts it anyway.
 
-Nothing is ever deleted. Files are moved into the quarantine dir ([Import]
+This tool never deletes. Files are moved into the quarantine dir ([Import]
 dupe_quarantine_dir) so a wrong call is always recoverable. Scanning is the default;
-removal requires an explicit --clean.
+removal requires an explicit --clean. (The quarantine is not permanent: reaper.py
+clears entries older than [Maintenance] reap_min_age, so "recoverable" means
+recoverable for that long, not for ever.)
 """
 import os
 import sys

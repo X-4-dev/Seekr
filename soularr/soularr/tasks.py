@@ -529,12 +529,14 @@ def import_untracked_folder(folder):
         return "imported"
     if outcome == "duplicate":
         # beets matched it confidently and found the library already has it. Not
-        # a metadata problem, so it goes to duplicates_dir, not the review queue.
-        dest = soularr.duplicates_dir or soularr.needs_review_dir
-        if soularr._relocate_album_folder(folder, dest, "duplicate") is None:
+        # a metadata problem, so it never reaches the review queue: it is deleted,
+        # or (with delete_duplicates off) filed in duplicates_dir. Shared with the
+        # normal import path so the two cannot drift on what a duplicate costs.
+        action, _dest = soularr.dispose_duplicate_album(folder)
+        if action == "stranded":
             logger.warning(
                 "Force import: %s is already in the library but could not be "
-                "moved out of the download dir; delete it by hand.", folder,
+                "cleared out of the download dir; the reaper retries it.", folder,
             )
             return "failed"
         return "duplicate"
