@@ -311,6 +311,15 @@ def load_settings(cfg):
 
     soularr.slskd_api_key = cfg["Slskd"]["api_key"]
     soularr.slskd_download_dir = cfg["Slskd"]["download_dir"]
+    # Optional. slskd's incomplete dir AS SEEN FROM THIS CONTAINER, which is not
+    # the path slskd itself is configured with: it is a separate volume, and the
+    # shipped compose does not mount it into Soularr at all. Empty/whitespace ->
+    # None, and None makes the reaper's empty-directory sweep a silent no-op, so
+    # a stack that has not been given the mount behaves exactly as before.
+    # Deliberately has no default path: a guessed one either does not exist or,
+    # worse, exists and belongs to something else.
+    _incomplete = cfg.get("Slskd", "incomplete_dir", fallback="").strip()
+    soularr.slskd_incomplete_dir = _incomplete or None
     # Optional destination for fully processed albums. Empty/whitespace -> None so
     # an unset key preserves the original behaviour (album stays in download_dir).
     _processed = cfg.get("Slskd", "processed_dir", fallback="").strip()

@@ -225,6 +225,11 @@ dupe_quarantine_dir = /data/dupes
 api_key = your_slskd_api_key
 host_url = http://localhost:5030
 download_dir = /path/to/slskd/downloads
+# Optional. slskd's incomplete dir AS THE SOULARR CONTAINER SEES IT (it needs
+# its own bind mount; see "Storage reaper"). Set it and the reaper deletes the
+# empty <peer>/<folder> directories slskd leaves there and never cleans up.
+# Unset = that sweep does nothing.
+incomplete_dir =
 url_base = /
 delete_searches = true
 
@@ -705,7 +710,7 @@ without being accounted back to the wanted list.
 ### Storage reaper
 
 A force import is something you ask for. The **reaper** is the same idea on a
-timer, and it deletes rather than files: it exists because three directories fill
+timer, and it deletes rather than files: it exists because four directories fill
 up on their own and are otherwise only ever emptied by hand.
 
 | What | Where | What the reaper does |
@@ -713,6 +718,7 @@ up on their own and are otherwise only ever emptied by hand.
 | Albums the library already holds | `duplicates_dir` | Deletes them. With `delete_duplicates` on (the default) nothing new arrives here at all — this clears what the old behaviour left. |
 | Surplus audio pulled out of staged albums | `dupe_quarantine_dir` | Deletes it. Quarantine is what makes a wrong call recoverable; `reap_min_age` is how long that lasts. |
 | Entries holding no audio at all | the slskd download dir | Deletes them, after offering every *real* album folder to beets first. |
+| Empty directories slskd left behind | the slskd **incomplete** dir | Deletes them, with `rmdir` so a directory that is not actually empty cannot go. Off unless `[Slskd] incomplete_dir` is set — see [The incomplete dir](#the-incomplete-dir). |
 
 The download dir is handled in two phases, and the split is the point.
 
@@ -735,6 +741,43 @@ abandoned download left with nothing worth having. Nothing else in Soularr ever
 looks at these again — `discover_untracked_folders` requires audio, on purpose,
 so it never hands beets an empty folder — which is why they accumulate. They go
 once older than `reap_min_age`.
+
+#### The incomplete dir
+
+slskd writes a partial transfer to `<incomplete>/<peer>/<remote folder>/` and
+moves the finished file out to the download dir — but never removes the two
+directories it made. They stay for ever, one pair per album the stack has ever
+downloaded.
+
+The reaper removes a directory there only when it holds **no files anywhere
+beneath it** and is older than `reap_min_age`. Files are never touched at any
+depth: an abandoned part-file is somebody's bytes whatever its age, and
+reclaiming those is a different decision. The removal is **`rmdir`, not a
+recursive delete**, so the OS itself refuses a directory that turns out to hold
+something after all — slskd is writing into this tree the whole time a pass runs,
+so "held no files when we looked" is a fact with a shelf life. The sweep is
+depth-first and reads each directory's age *before* emptying it, so a peer
+directory freed by its own children goes in the same pass rather than waiting
+another retention window per level.
+
+**It needs a bind mount and does nothing without one.** The incomplete dir is a
+separate volume that the shipped compose gives only to slskd, so mount it into
+Soularr as well and set `[Slskd] incomplete_dir` to the path *the Soularr
+container* sees — not slskd's own `/app/incomplete`:
+
+```yaml
+  soularr:
+    volumes:
+      - ./slskd/incomplete:/incomplete   # the same host dir slskd is given
+```
+
+```ini
+[Slskd]
+incomplete_dir = /incomplete
+```
+
+Unset (the default) makes this sweep a silent no-op, so a stack without the mount
+behaves exactly as before.
 
 Both settings live in `[Maintenance]`; `reap_interval = 0` turns the whole thing
 off. It runs in daemon mode only — a run-once process exits long before a pass is

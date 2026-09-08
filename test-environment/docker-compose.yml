@@ -81,6 +81,11 @@ services:
       # of cross-mount (EXDEV) copy+delete. Mirrors the recommended prod layout.
       - ./media:/media
       - ./soularr:/data
+      # slskd's incomplete dir, read-write and pointed at the SAME host directory
+      # slskd gets as /app/incomplete. slskd never removes the <peer>/<folder>
+      # directories it makes here, so the reaper sweeps the empty ones — see
+      # [Slskd] incomplete_dir. Without this mount that sweep is a no-op.
+      - ./slskd/incomplete:/incomplete
     depends_on:
       - slskd
       - seekr
@@ -165,6 +170,8 @@ services:
     volumes:
       - ./media2:/media
       - ./soularr2:/data
+      # This stack's own slskd incomplete dir; see the note on soularr's mount.
+      - ./slskd2/incomplete:/incomplete
     depends_on:
       - slskd2
       - seekr

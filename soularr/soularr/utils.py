@@ -254,6 +254,7 @@ def setup_logging(config):
 # nothing rather than normalise into a path that matches something unrelated.
 _PROTECTED_DIR_GLOBALS = (
     "slskd_download_dir",
+    "slskd_incomplete_dir",
     "processed_dir",
     "needs_review_dir",
     "duplicates_dir",

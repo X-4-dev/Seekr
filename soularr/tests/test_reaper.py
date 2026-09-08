@@ -8,6 +8,7 @@ so most of what is asserted here is what it REFUSES to do.
 """
 import os
 import time
+import logging
 
 import pytest
 
@@ -223,6 +224,275 @@ class TestReapDirectoryContents:
             s.duplicates_dir, time.time() - DAY, "duplicates")
         assert os.path.isdir(s.needs_review_dir)
         assert report["removed"] == 0
+
+# --------------------------------------------------------------------------- #
+# reap_empty_dirs — the slskd incomplete dir
+#
+# slskd writes a partial transfer to <incomplete>/<peer>/<remote folder>/ and
+# moves the finished file out to the download dir, but never removes the two
+# directories it made. They accumulate for ever. Nothing of value can be in a
+# directory holding no files, so this sweep deletes exactly those — and, because
+# the only thing it may ever remove is an empty shell, it removes them with
+# os.rmdir rather than shutil.rmtree so the OS itself refuses a directory that
+# turns out to hold something after all.
+# --------------------------------------------------------------------------- #
+class TestReapEmptyDirs:
+    def test_removes_an_empty_directory_older_than_the_cutoff(self, s, tmp_path):
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        stale = tmp_path / "incomplete" / "peer"
+        stale.mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert not stale.exists()
+        assert report == {"removed": 1, "errors": 0}
+
+    def test_a_directory_holding_a_file_is_kept(self, s, tmp_path):
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        live = tmp_path / "incomplete" / "peer"
+        live.mkdir(parents=True)
+        (live / "01.flac.incomplete").write_text("partial")
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert live.exists()
+        # Clean, not merely kept: a transfer in progress is the ordinary state of
+        # this directory, and a pass that bills the operator an error for one
+        # would report a permanent fault on a perfectly healthy tree.
+        assert report == {"removed": 0, "errors": 0}
+
+    def test_a_directory_whose_only_file_is_nested_is_kept(self, s, tmp_path):
+        # The layout slskd actually writes: <peer>/<remote folder>/<part file>.
+        # A top-level-only emptiness reading calls <peer> empty and takes the
+        # transfer with it.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        album = tmp_path / "incomplete" / "peer" / "Artist - Album"
+        album.mkdir(parents=True)
+        (album / "01.flac.incomplete").write_text("partial")
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert (album / "01.flac.incomplete").exists()
+        assert (tmp_path / "incomplete" / "peer").exists()
+        assert report["removed"] == 0
+
+    def test_nested_empty_directories_collapse_in_one_pass(self, s, tmp_path):
+        # <peer> is only empty once <album> has gone, so a top-down walk visits
+        # it while it still has a child and leaves it behind — one level freed
+        # per pass, and the peer dirs, which are what actually accumulate, never.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        album = tmp_path / "incomplete" / "peer" / "Artist - Album"
+        album.mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert not (tmp_path / "incomplete" / "peer").exists()
+        assert report["removed"] == 2
+
+    def test_a_parent_emptied_by_this_pass_is_judged_on_its_age_before_it(
+            self, s, tmp_path):
+        # Removing a child updates the parent's own mtime to NOW. Reading the
+        # parent's age after that makes it newer than any cutoff, so it survives
+        # its own pass and every level above it waits another whole retention
+        # window. The age has to be the one it had when the pass found it.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        peer = tmp_path / "incomplete" / "peer"
+        (peer / "Artist - Album").mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        s.reaper.reap_empty_dirs(s.slskd_incomplete_dir, time.time() - DAY)
+        assert not peer.exists()
+
+    def test_an_empty_directory_newer_than_the_cutoff_is_kept(self, s, tmp_path):
+        # slskd creates the folder before the first byte lands, so a transfer
+        # that has just started is indistinguishable from a leftover shell.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        fresh = tmp_path / "incomplete" / "peer"
+        fresh.mkdir(parents=True)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert fresh.exists()
+        assert report["removed"] == 0
+
+    def test_a_loose_file_in_the_root_is_never_touched(self, s, tmp_path):
+        # This sweep deletes empty shells. A file is somebody's bytes, whatever
+        # its age, and reclaiming those is a different decision.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        os.makedirs(s.slskd_incomplete_dir)
+        stray = tmp_path / "incomplete" / "abandoned.flac.incomplete"
+        stray.write_text("partial")
+        _aged(str(tmp_path / "incomplete"), 30 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert stray.exists()
+        assert report == {"removed": 0, "errors": 0}
+
+    def test_the_root_survives_a_sweep_that_empties_it(self, s, tmp_path):
+        # slskd keeps writing into it; removing it is an outage, not a clean-up.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        (tmp_path / "incomplete" / "peer").mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        s.reaper.reap_empty_dirs(s.slskd_incomplete_dir, time.time() - DAY)
+        assert os.path.isdir(s.slskd_incomplete_dir)
+        assert os.listdir(s.slskd_incomplete_dir) == []
+
+    def test_an_unset_root_is_a_clean_noop(self, s):
+        # The shipped default: an install that has not been given the mount.
+        assert s.reaper.reap_empty_dirs(None, time.time()) == {
+            "removed": 0, "errors": 0}
+
+    def test_a_missing_root_is_a_clean_noop(self, s, tmp_path):
+        assert s.reaper.reap_empty_dirs(
+            str(tmp_path / "never-created"), time.time()) == {
+                "removed": 0, "errors": 0}
+
+    def test_a_missing_root_still_says_so(self, s, tmp_path, caplog):
+        # Not an error — the sweep did not fail — but not silence either. A path
+        # the operator explicitly named and that is not there means the bind
+        # mount was never added, and the failure mode is a sweep that does
+        # nothing whatsoever for ever while looking perfectly healthy.
+        with caplog.at_level(logging.WARNING, logger="soularr"):
+            s.reaper.reap_empty_dirs(str(tmp_path / "never-created"), time.time())
+        assert any("never-created" in r.getMessage() for r in caplog.records)
+
+    def test_an_unreadable_root_is_an_error_not_an_empty_answer(
+            self, s, tmp_path, monkeypatch):
+        # A configured path Soularr cannot read is a directory filling for ever.
+        # Reported as a clean zero it is indistinguishable from a tidy one.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        (tmp_path / "incomplete" / "peer").mkdir(parents=True)
+
+        def denied(path):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(s.os, "listdir", denied)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert report["errors"] == 1
+        assert report["removed"] == 0
+
+    def test_a_subdirectory_that_cannot_be_listed_is_kept(
+            self, s, tmp_path, monkeypatch):
+        # "Could not look inside" must never read as "nothing inside" — that is
+        # the reading that deletes it.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        peer = tmp_path / "incomplete" / "peer"
+        peer.mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        real_listdir = s.os.listdir
+
+        def denied(path):
+            if os.path.normpath(path) == os.path.normpath(str(peer)):
+                raise PermissionError(13, "Permission denied", path)
+            return real_listdir(path)
+
+        monkeypatch.setattr(s.os, "listdir", denied)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert peer.exists()
+        assert report["removed"] == 0
+        assert report["errors"] == 1
+
+    def test_a_directory_whose_age_cannot_be_read_is_kept(
+            self, s, tmp_path, monkeypatch):
+        # Same rule the rest of the module runs on: unknown is its own answer,
+        # never the plausible one, and here the plausible one deletes.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        peer = tmp_path / "incomplete" / "peer"
+        peer.mkdir(parents=True)
+        monkeypatch.setattr(s.reaper, "_newest_mtime", lambda p: None)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert peer.exists()
+        assert report["removed"] == 0
+        assert report["errors"] == 1
+
+    def test_a_directory_that_gains_a_file_mid_pass_is_not_emptied(
+            self, s, tmp_path, monkeypatch):
+        # The reason the removal is os.rmdir and not shutil.rmtree. slskd writes
+        # into this tree the whole time the pass runs, so "held no files when we
+        # looked" is a fact with a shelf life; rmdir makes the OS re-check it at
+        # the instant of deletion instead of trusting our walk.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        peer = tmp_path / "incomplete" / "peer"
+        peer.mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        real_guard = s._safe_to_delete
+
+        def lands_a_file(path):
+            allowed = real_guard(path)
+            if allowed and os.path.normpath(path) == os.path.normpath(str(peer)):
+                (peer / "01.flac.incomplete").write_text("partial")
+            return allowed
+
+        monkeypatch.setattr(s, "_safe_to_delete", lands_a_file)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert (peer / "01.flac.incomplete").read_text() == "partial"
+        assert report["removed"] == 0
+        assert report["errors"] == 1
+
+    def test_a_protected_directory_is_skipped_silently(self, s, tmp_path):
+        # An operator who pointed a configured directory inside the incomplete
+        # tree has an odd layout, not a broken one — refusing it loudly would
+        # bill them an error on every pass for ever.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        s.needs_review_dir = str(tmp_path / "incomplete" / "review")
+        os.makedirs(s.needs_review_dir)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert os.path.isdir(s.needs_review_dir)
+        assert report == {"removed": 0, "errors": 0}
+
+    def test_the_parent_of_a_protected_directory_is_kept(self, s, tmp_path):
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        s.needs_review_dir = str(tmp_path / "incomplete" / "peer" / "review")
+        os.makedirs(s.needs_review_dir)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        s.reaper.reap_empty_dirs(s.slskd_incomplete_dir, time.time() - DAY)
+        assert os.path.isdir(s.needs_review_dir)
+
+    def test_one_failing_removal_does_not_stop_the_rest(
+            self, s, tmp_path, monkeypatch):
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        for name in ("alice", "bob", "carol"):
+            (tmp_path / "incomplete" / name).mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        bad = tmp_path / "incomplete" / "bob"
+        real_rmdir = s.os.rmdir
+
+        def rmdir(path):
+            if os.path.normpath(path) == os.path.normpath(str(bad)):
+                raise PermissionError(13, "Permission denied", path)
+            return real_rmdir(path)
+
+        monkeypatch.setattr(s.os, "rmdir", rmdir)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert report["removed"] == 2
+        assert report["errors"] == 1
+        assert bad.exists()
+
+    def test_a_symlinked_directory_is_never_followed_or_removed(
+            self, s, tmp_path):
+        # Following one would let a link inside the incomplete tree point the
+        # sweep at somebody else's directory.
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        os.makedirs(s.slskd_incomplete_dir)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        try:
+            os.symlink(str(elsewhere), str(tmp_path / "incomplete" / "link"),
+                       target_is_directory=True)
+        except (OSError, NotImplementedError, AttributeError):
+            pytest.skip("symlinks are not available to this user")
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.reap_empty_dirs(
+            s.slskd_incomplete_dir, time.time() - DAY)
+        assert elsewhere.exists()
+        assert os.path.islink(str(tmp_path / "incomplete" / "link"))
+        assert report["removed"] == 0
+
 
 # --------------------------------------------------------------------------- #
 # reap_untracked_downloads — the slskd download dir
@@ -699,6 +969,42 @@ class TestRunPass:
         report = s.reaper.run_pass()
         assert report["skipped"] == "grab list unreadable"
         assert report["errors"] >= 1
+
+    def test_sweeps_the_incomplete_dir(self, s, tmp_path, monkeypatch):
+        s.use_beets = False
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        s.reap_min_age = DAY
+        shell = tmp_path / "incomplete" / "peer" / "Artist - Album"
+        shell.mkdir(parents=True)
+        _aged(str(tmp_path / "incomplete"), 2 * DAY)
+        report = s.reaper.run_pass({})
+        assert not (tmp_path / "incomplete" / "peer").exists()
+        assert report["incomplete_removed"] == 2
+
+    def test_an_unset_incomplete_dir_is_not_an_error(self, s, monkeypatch):
+        # The shipped default, and what every stack looks like until its compose
+        # gains the mount. It must be silent, not a fault reported every 6 hours.
+        s.use_beets = False
+        s.reap_min_age = DAY
+        report = s.reaper.run_pass({})
+        assert report["incomplete_removed"] == 0
+        assert report["errors"] == 0
+
+    def test_a_failing_incomplete_sweep_does_not_stop_the_others(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = False
+        s.duplicates_dir = str(tmp_path / "dupes")
+        s.slskd_incomplete_dir = str(tmp_path / "incomplete")
+        s.reap_min_age = DAY
+        _album(tmp_path / "dupes", "A - One")
+
+        def explodes(root, cutoff):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(s.reaper, "reap_empty_dirs", explodes)
+        report = s.reaper.run_pass({})
+        assert report["errors"] >= 1
+        assert report["duplicates_removed"] == 1
 
     def test_the_cutoff_comes_from_reap_min_age(self, s, tmp_path, monkeypatch):
         s.use_beets = False

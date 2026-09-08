@@ -276,6 +276,29 @@ class TestLoadSettings:
         s.load_settings(cfg)
         assert s.processed_dir == "/processed"
 
+    def test_incomplete_dir_unset_is_none(self, s, monkeypatch):
+        # The shipped default. slskd's incomplete dir is a separate volume that
+        # is not mounted into Soularr unless the operator adds it, so an absent
+        # key must leave the sweep a no-op rather than name a path that is not
+        # there — or, worse, one that is there and belongs to something else.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.load_settings(self._full_config())
+        assert s.slskd_incomplete_dir is None
+
+    def test_incomplete_dir_loaded_when_set(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Slskd"]["incomplete_dir"] = "  /incomplete  "
+        s.load_settings(cfg)
+        assert s.slskd_incomplete_dir == "/incomplete"
+
+    def test_incomplete_dir_blank_is_none(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Slskd"]["incomplete_dir"] = "   "
+        s.load_settings(cfg)
+        assert s.slskd_incomplete_dir is None
+
     def test_processed_dir_blank_is_none(self, s, monkeypatch):
         # An empty/whitespace value is treated the same as unset.
         monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})

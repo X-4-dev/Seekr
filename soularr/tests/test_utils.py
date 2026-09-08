@@ -293,7 +293,8 @@ class TestSafeToDelete:
     def test_a_configured_directory_is_refused(self, s, tmp_path):
         # Every one of these is a directory the pipeline files albums INTO.
         # Deleting the directory itself destroys the queue, not one album.
-        for name in ("slskd_download_dir", "processed_dir", "needs_review_dir",
+        for name in ("slskd_download_dir", "slskd_incomplete_dir",
+                     "processed_dir", "needs_review_dir",
                      "duplicates_dir", "dupe_quarantine_dir", "beets_staging_dir",
                      "beets_config_dir"):
             target = tmp_path / name
