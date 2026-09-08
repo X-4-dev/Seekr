@@ -822,3 +822,23 @@ Salvage discovery is `tasks.discover_untracked_folders` unchanged, deliberately 
 `service()` is non-blocking like `tasks.service()` — the pass runs on a thread the reaper owns, because it can run beets over the whole download dir and blocking the daemon's poll would stall the very thing that observes transfers finishing. The interval clock is stamped **before** the pass, so a pass that raises immediately cannot become a hot loop over the download directory, and one that legitimately outruns its interval does not restart the instant it finishes. Results are published to `status.json` under `reaper`.
 
 - **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Feature: The reaper clears slskd's abandoned incomplete directories (2026-09-08)
+
+slskd writes a partial transfer to `<incomplete>/<peer>/<remote folder>/` and moves the finished file out to the download dir — but never removes the two directories it made. They stay for ever, one pair per album the stack has ever downloaded, and nothing in slskd or Soularr has ever looked at them again.
+
+**A fourth step in `reaper.run_pass`, `reap_empty_dirs(root, cutoff)`.** It deletes a directory only when the directory holds **no files anywhere beneath it** and its newest mtime predates the existing `reap_min_age`. No new knob, no salvage phase — a directory with no files in it has nothing to salvage. Files are never deleted at any depth: an abandoned part-file is somebody's bytes whatever its age, and reclaiming those is a different decision from removing an empty shell.
+
+**The removal is `os.rmdir`, never `shutil.rmtree`.** `rmdir` fails on a directory that is not empty, so the OS re-checks the emptiness claim at the instant of deletion rather than trusting a walk that finished some time earlier. slskd writes into this tree the whole time a pass runs, so that claim genuinely does expire — and with `rmdir` the sweep is structurally incapable of destroying a byte, however wrong the walk turns out to be. A directory that gained a file mid-pass survives and is counted as an error rather than being taken.
+
+**The sweep is depth-first, and each directory's age is read before anything below it is removed.** Both matter, and both are things a straightforward implementation gets wrong. A top-down walk sees `<peer>` while it still contains `<remote folder>`, so it could only ever free the deepest level per pass — and the peer directories are what actually accumulate. Reading a parent's age *after* its child was removed is worse: deleting an entry updates the containing directory's own mtime to now, so a directory this pass just emptied reads as brand new, fails its own cutoff, and waits another full retention window — one window per level, for ever.
+
+The rest is the module's existing refusals, applied here: a directory that cannot be listed is kept and counted as an error rather than read as empty (the `_holds_audio` rule — "nothing inside" must be established, not merely not disproved); a directory whose age cannot be read is kept; symlinked directories are neither followed nor removed, so a link inside the tree cannot aim the sweep at somebody else's storage; a configured directory nested in the tree is skipped *silently*, and keeps its parent ineligible too; and every removal still passes `utils._safe_to_delete`, which now protects `slskd_incomplete_dir` as one of the configured directories. The root itself is never removed, however empty the pass leaves it — slskd goes on writing into it, so removing it is an outage, not a clean-up.
+
+**Needs a mount, and does nothing without one.** The incomplete dir is a separate volume from the download dir and the shipped compose gives it only to slskd, so Soularr cannot see it. New `[Slskd] incomplete_dir` names the path **as the Soularr container sees it** — not slskd's own `/app/incomplete` — and is **unset by default**: a stack that has not been given the mount behaves exactly as it did before, silently, rather than reporting a fault every six hours. There is deliberately no default path, because a guessed one either does not exist or belongs to something else. `docker-compose.yml` and `DEPLOY.md` carry the bind mount (`./slskd/incomplete:/incomplete`).
+
+The pass report gains `incomplete_removed`. It has no `_bytes` twin: this reclaims empty directories, and a byte column that is always zero reads as a sweep that never works.
+
+- **Docker:** rebuild the soularr image, and add the incomplete mount plus `incomplete_dir` to each stack that should sweep.

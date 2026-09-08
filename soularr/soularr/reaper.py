@@ -1,7 +1,7 @@
 """
 Periodic reclamation of the storage the import pipeline leaves behind.
 
-Three things accumulate for ever without an operator emptying them by hand:
+Four things accumulate for ever without an operator emptying them by hand:
 
   1. `duplicates_dir` — whole albums beets refused because the library ALREADY
      holds the release. Nothing reviews these, and nothing ever deletes them.
@@ -12,6 +12,11 @@ Three things accumulate for ever without an operator emptying them by hand:
      the journal write, slskd's "_<Ticks>" write-conflict rename, leftovers from
      an abandoned run. `tasks.discover_untracked_folders` finds them, but only
      when an operator asks for a force import.
+  4. Empty `<peer>/<remote folder>` directories in slskd's INCOMPLETE dir. slskd
+     moves the finished file out to the download dir and leaves both directories
+     behind for ever — one pair per album this stack has ever downloaded. Swept
+     only where the operator has mounted that volume in and set
+     `[Slskd] incomplete_dir`; it is not visible to Soularr by default.
 
 This module is the ONLY code in Soularr that deletes audio without an operator
 asking, so it is built to refuse rather than to guess:
@@ -193,6 +198,160 @@ def reap_directory_contents(root, cutoff, purpose):
         report["removed"] += 1
         report["bytes"] += size
     return report
+
+
+def reap_empty_dirs(root, cutoff):
+    """
+    Delete every directory under `root` that holds no files at all and whose
+    newest mtime predates `cutoff`. Returns {"removed", "errors"}.
+
+    Written for slskd's incomplete dir. slskd puts a partial transfer in
+    `<incomplete>/<peer>/<remote folder>/` and moves the finished file out to the
+    download dir, but never removes the two directories it made — they are still
+    there years later, one pair per album this stack has ever downloaded.
+
+    Two things make this the mildest sweep in the module. It only ever considers
+    a directory holding NO FILES anywhere beneath it, so there is nothing in one
+    to lose; and it removes them with **`os.rmdir`, never `shutil.rmtree`**.
+    rmdir fails on a directory that is not empty, which means the OS re-checks
+    the emptiness claim at the instant of deletion rather than trusting a walk
+    that finished some time earlier. slskd is writing into this tree the whole
+    time a pass runs, so that claim genuinely does expire — and with rmdir the
+    sweep is structurally incapable of destroying a byte, however wrong the walk.
+
+    `root` itself is never removed, however empty the pass leaves it: slskd goes
+    on writing into it, so removing it is an outage rather than a clean-up. No
+    bytes are reported because there are none — this reclaims inodes and tidiness,
+    and a "0.00 GB" column would only mislead.
+
+    An unset root is a clean zero — the shipped default, and what every install
+    that has not been given the mount looks like. A root that was SET and is not
+    there is a zero too, but a warned one: nothing failed, yet a path the
+    operator named and that does not exist means the mount was never added, and
+    the sweep would otherwise do nothing for ever while looking healthy. A root
+    that exists and cannot be read is an ERROR: reported as a zero it would be
+    indistinguishable from a directory that is actually tidy, which is how a
+    leak stays invisible.
+    """
+    report = {"removed": 0, "errors": 0}
+    if not root:
+        return report
+    if not os.path.exists(root):
+        # Not an error — nothing failed — but not silence either. Unlike the
+        # other roots, this one is only ever set deliberately, and a path that
+        # was named and is not there means the bind mount was never added. The
+        # sweep would then do nothing whatsoever, for ever, looking healthy.
+        logger.warning(
+            "Reaper: the configured incomplete dir %s does not exist, so its "
+            "empty directories are not being cleared. It is a separate volume "
+            "from the download dir — check that it is mounted into this "
+            "container at that path.", root)
+        return report
+    _sweep_empty(root, cutoff, soularr.protected_dirs(), report)
+    return report
+
+
+def _sweep_empty(path, cutoff, protected, report):
+    """
+    Depth first, one directory. Removes every file-free directory INSIDE `path`
+    and returns `(file_free, newest)` for `path` itself, so its caller can decide
+    about it in turn.
+
+    `file_free` is True only when nothing under `path` is a file — and **None
+    when that could not be established**, which the caller treats exactly as
+    False. Same rule as `_holds_audio`: "we could not look inside" must never
+    come back wearing the clothes of "there is nothing inside", because here that
+    is the reading that deletes it.
+
+    `newest` is read BEFORE anything below is touched, and that ordering is the
+    whole reason this returns it rather than letting the caller stat the child
+    itself. Removing an entry from a directory updates that directory's own
+    mtime to now, so a parent emptied by this very pass would read as brand new,
+    fail its own cutoff, and survive — and so would its parent, one retention
+    window per level. The peer directories, which are the ones that actually
+    accumulate, would essentially never be collected.
+
+    Depth-first for the same reason: a top-down walk sees `<peer>` while it still
+    contains `<remote folder>` and can only ever free the deepest level per pass.
+
+    A configured directory somebody has nested in this tree is skipped SILENTLY
+    and makes its parent ineligible too. It is an odd layout, not a broken one,
+    and refusing it loudly would bill the operator an error on every pass for ever.
+    """
+    newest = _newest_mtime(path)
+    try:
+        names = sorted(os.listdir(path))
+    except FileNotFoundError:
+        # Never created, or vanished under us. A real empty answer, and there is
+        # nothing left to delete either way.
+        return None, newest
+    except OSError:
+        logger.exception(
+            "Reaper: could not list %s, so whether it is empty is unknown; "
+            "keeping it and everything above it.", path)
+        report["errors"] += 1
+        return None, newest
+    file_free = True
+    for name in names:
+        full = os.path.join(path, name)
+        if not os.path.isdir(full) or os.path.islink(full):
+            # A file — somebody's bytes, whatever its age, and reclaiming those
+            # is a different decision from removing an empty shell. Or a symlink,
+            # which is not followed: a link inside this tree would otherwise aim
+            # the sweep at a directory that is none of its business.
+            file_free = False
+            continue
+        if soularr._path_key(full) in protected:
+            file_free = False
+            continue
+        child_free, child_newest = _sweep_empty(full, cutoff, protected, report)
+        if not child_free:
+            file_free = False
+            continue
+        if not _remove_empty_dir(full, child_newest, cutoff, report):
+            file_free = False
+    return file_free, newest
+
+
+def _remove_empty_dir(path, newest, cutoff, report):
+    """
+    Remove one directory already known to hold no files. True when it is gone.
+
+    False leaves the caller holding a directory that still exists, which is why
+    the caller stops calling itself file-free on a False: a parent is only empty
+    once every child actually went.
+    """
+    if newest is None:
+        logger.warning(
+            "Reaper: could not read the age of the empty directory %s; keeping "
+            "it. An entry we cannot assess is never one we delete.", path)
+        report["errors"] += 1
+        return False
+    if newest > cutoff:
+        # slskd makes the folder before the first byte of the transfer lands, so
+        # inside the window a starting download and a leftover shell look alike.
+        return False
+    if not soularr._safe_to_delete(path):
+        # _safe_to_delete logs its own refusal, so this count is already explained.
+        report["errors"] += 1
+        return False
+    try:
+        os.rmdir(path)
+    except FileNotFoundError:
+        # Already gone: the outcome we wanted, and not ours to count.
+        return True
+    except OSError as error:
+        # Reached most plausibly because something landed in the directory
+        # between the walk and this call — which is exactly what rmdir is here to
+        # refuse. Counted, because a directory that reports this every pass is
+        # something the operator should see.
+        logger.warning("Reaper: could not remove the empty directory %s: %s",
+                       path, error)
+        report["errors"] += 1
+        return False
+    logger.info("Reaper: removed the empty directory %s.", path)
+    report["removed"] += 1
+    return True
 
 
 def _still_disposable(folders):
@@ -440,6 +599,9 @@ def run_pass(grab_list=None, now=None):
     report = {
         "duplicates_removed": 0, "duplicates_bytes": 0,
         "quarantine_removed": 0, "quarantine_bytes": 0,
+        # No _bytes twin: this one reclaims empty directories, and a byte count
+        # that is always zero reads as a sweep that never works.
+        "incomplete_removed": 0,
         "downloads_imported": 0, "downloads_parked": 0,
         "downloads_duplicate": 0, "downloads_failed": 0,
         "downloads_removed": 0, "downloads_bytes": 0,
@@ -457,6 +619,18 @@ def run_pass(grab_list=None, now=None):
             continue
         report[f"{key}_removed"] = part["removed"]
         report[f"{key}_bytes"] = part["bytes"]
+        report["errors"] += part["errors"]
+
+    # slskd's incomplete dir. Its own step rather than a third entry in the loop
+    # above: it deletes directories rather than entries, so it neither takes a
+    # purpose nor reports bytes. Unset (no mount) makes it a silent no-op.
+    try:
+        part = soularr.reaper.reap_empty_dirs(soularr.slskd_incomplete_dir, cutoff)
+    except Exception:
+        logger.exception("Reaper: the incomplete-dir sweep failed.")
+        report["errors"] += 1
+    else:
+        report["incomplete_removed"] = part["removed"]
         report["errors"] += part["errors"]
 
     if grab_list is None:
@@ -493,11 +667,12 @@ def run_pass(grab_list=None, now=None):
                  + report["downloads_bytes"])
     logger.info(
         "Reaper finished: %d duplicate album(s), %d quarantined file(s), %d "
-        "untracked download(s) removed; %d salvaged into the library, %d parked "
-        "for review. %.2f GB reclaimed, %d error(s).",
+        "untracked download(s), %d empty incomplete dir(s) removed; %d salvaged "
+        "into the library, %d parked for review. %.2f GB reclaimed, %d error(s).",
         report["duplicates_removed"], report["quarantine_removed"],
-        report["downloads_removed"], report["downloads_imported"],
-        report["downloads_parked"], reclaimed / 1_000_000_000, report["errors"],
+        report["downloads_removed"], report["incomplete_removed"],
+        report["downloads_imported"], report["downloads_parked"],
+        reclaimed / 1_000_000_000, report["errors"],
     )
     report["bytes_reclaimed"] = reclaimed
     return report

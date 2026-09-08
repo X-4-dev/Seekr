@@ -125,6 +125,11 @@ services:
     volumes:
       - ./media:/media
       - ./soularr:/data
+      # The SAME host directory slskd is given as /app/incomplete. slskd never
+      # removes the <peer>/<folder> directories it makes there, so the reaper
+      # sweeps the empty ones -- see `[Slskd] incomplete_dir` below. Leave the
+      # mount out and that sweep is a silent no-op; nothing else changes.
+      - ./slskd/incomplete:/incomplete
     depends_on:
       - slskd
     restart: unless-stopped
@@ -169,6 +174,11 @@ ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
 # 4. This stack's OWN slskd, and its own key.
 api_key  = <the NEW slskd's api key>
 host_url = http://slskd:5030
+
+# Not a delta -- identical on every stack, and listed here only because it is
+# newer than the other stacks' config files. The CONTAINER path the mount above
+# publishes, NOT slskd's own /app/incomplete.
+incomplete_dir = /incomplete
 ```
 
 Also set the disk gate, in `[Download Settings]` — **not** in `[Seekr]`:

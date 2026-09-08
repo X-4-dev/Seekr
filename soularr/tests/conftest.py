@@ -24,6 +24,10 @@ import soularr  # noqa: E402
 _DEFAULT_GLOBALS = {
     "slskd_api_key": "test-key",
     "slskd_download_dir": "/downloads",
+    # Unset by default, exactly as the shipped config leaves it: the incomplete
+    # dir is slskd's own volume and Soularr only sees it where the operator has
+    # mounted it in.
+    "slskd_incomplete_dir": None,
     # Must be reset per test for the same reason as beets_staging_dir below: a
     # leaked path from one test file points every later one at a deleted tmp dir.
     "parked_imports_file_path": None,

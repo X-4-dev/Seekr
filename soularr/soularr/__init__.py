@@ -38,6 +38,12 @@ logger = logging.getLogger("soularr")
 # === Configuration Constants ===
 slskd_api_key = None
 slskd_download_dir = None
+# Optional. slskd's own incomplete dir, as seen FROM THIS CONTAINER — it is a
+# separate volume from the download dir and is not mounted into Soularr unless
+# the operator adds it. slskd leaves the <peer>/<remote folder> directories it
+# made behind once a transfer completes and never removes them, so the reaper
+# sweeps the empty ones. None = not mounted, and the sweep is a no-op.
+slskd_incomplete_dir = None
 # Optional. When set, a fully downloaded, validated, and tagged album folder is
 # moved out of slskd_download_dir into this directory as the final import step,
 # so it's clear which albums have been completely processed. None = leave the
