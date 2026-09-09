@@ -31,10 +31,15 @@ import annotated_types
 import main
 import web
 
-#: (label, web.py route function, main.py request model). Every importer that
-#: exists on both surfaces. Adding an importer to one surface and not the other
-#: is itself the bug this file is about, so a new entry here with a missing
-#: half should fail loudly rather than be quietly omitted from the list.
+#: (label, web.py route function, main.py request model). Every operation that
+#: exists on both surfaces. Adding one to a single surface is itself the bug
+#: this file is about, so a new entry here with a missing half should fail
+#: loudly rather than be quietly omitted from the list.
+#:
+#: The collection scan is not an importer, but it is the same shape of hazard:
+#: two parallel consumers of one runner, each with its own hand-written
+#: parameter list. It is covered here from the day it was written rather than
+#: after the same drift happens a third time.
 IMPORTERS = [
     ("lastfm-tag", "lastfm_import", "LastfmTagImportRequest"),
     ("lastfm-similar", "lastfm_similar_import", "LastfmSimilarImportRequest"),
@@ -46,6 +51,7 @@ IMPORTERS = [
      "ListenBrainzLibraryImportRequest"),
     ("listenbrainz-fresh", "listenbrainz_fresh_import",
      "ListenBrainzFreshImportRequest"),
+    ("collection-scan", "scan_start", "ScanRequest"),
 ]
 
 #: Framework plumbing on the UI routes -- not knobs, and they have no model

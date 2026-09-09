@@ -1,0 +1,21 @@
+{% from "_import_progress.html" import progress_line, seen_param %}
+{# Collection-scan status panel — the swap target for the scan form POST, the
+   page-load probe, and its own 2s poll while a run is active. Mirrors
+   _lastfm_status.html: while running it re-fetches itself; once idle it
+   renders the last run's outcome via _scan_result.html (which shows nothing
+   when there is no summary and no error, i.e. before any run). #}
+<div id="scan-result"{% if running %} hx-get="/ui/partials/scan-status?poll=1&amp;seen={{ seen_param(progress) }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    {# A rejected submit (stale CSRF) while a run is active shows its error
+       here without losing the running panel. The poll returns 204 until the
+       counter moves, so the error stays visible meanwhile. #}
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <span class="badge running">Scanning the collection…</span>
+    {{ progress_line(progress) }}
+    <p class="muted">Reading each artist folder and matching its albums.
+      Safe to navigate away — the result will be waiting here when you come
+      back.</p>
+  {% else %}
+    {% include "_scan_result.html" %}
+  {% endif %}
+</div>

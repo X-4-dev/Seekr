@@ -610,6 +610,12 @@ def resolve_artist_identity(
 MAX_RESULT_NAMES = 1000
 MAX_RESULT_DETAILS = 50
 
+#: Ceiling on scan concurrency. The scan resolves artists through the same
+#: source clients -- and the same proxy rotator -- the sync uses, so this
+#: bounds how hard one operation may lean on a shared, rate-limited pool. It
+#: is not a machine-capacity number.
+MAX_SCAN_WORKERS = 32
+
 
 class ScanAborted(OSError):
     """The collection could not be read, so the run stopped without writing.

@@ -2820,11 +2820,7 @@ def downloader_import(worker: Optional[str] = Query(None)):
 # tests/test_import_surface_contract.py holds them level.
 # ---------------------------------------------------------------------------
 
-#: Ceiling on scan concurrency. The scan resolves artists through the same
-#: source clients (and the same proxy rotator) the sync uses, so this is a
-#: bound on how hard one operation may lean on a shared, rate-limited pool --
-#: not a machine-capacity number.
-MAX_SCAN_WORKERS = 32
+MAX_SCAN_WORKERS = collectionscan.MAX_SCAN_WORKERS
 
 _scan_lock = threading.Lock()
 #: Replaced wholesale, never mutated, so a poll can never observe a

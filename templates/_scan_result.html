@@ -1,0 +1,87 @@
+{# The outcome of one collection scan. Renders nothing before any run, so the
+   panel can be dropped onto the page unconditionally. #}
+{% if error %}
+  <div class="error-box">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="scan-summary">
+    <p class="lead">
+      {% if summary.dry_run %}<strong>Dry run</strong> — nothing was changed.{% endif %}
+      Walked {{ summary.artist_dirs }} artist folder{{ '' if summary.artist_dirs == 1 else 's' }}.
+    </p>
+
+    {# The numbers an operator actually acts on, named rather than dumped as
+       raw stat keys. Anything not listed here still appears under "everything
+       else" below, so a new counter is never invisible. #}
+    {% set headline = [
+      ('albums_marked_owned', 'Albums marked owned'),
+      ('albums_already_owned', 'Already owned'),
+      ('albums_path_updated', 'Locations backfilled'),
+      ('albums_not_matched', 'Matched no album row'),
+      ('albums_skipped_unchanged', 'Unchanged, skipped'),
+      ('albums_skipped_compilation_tag', 'Compilation-tagged, skipped'),
+      ('artists_added', 'Artists added'),
+      ('artist_dirs_blocked', 'Bucket folders held as placeholders'),
+      ('artist_dirs_unresolved', 'Folders that resolved to no artist'),
+      ('artist_dirs_failed', 'Folders that could not be read'),
+    ] %}
+    <ul class="results">
+      {% for key, label in headline %}
+        {% if summary.stats.get(key) %}
+        <li class="result"><span class="rname">{{ label }}</span><strong>{{ summary.stats[key] }}</strong></li>
+        {% endif %}
+      {% endfor %}
+    </ul>
+
+    {# Which tier bound each album. Worth its own block: a collection binding
+       mostly by title is one re-tag away from binding by id, and a sudden
+       shift toward the bridge means rows are missing the cheap id. #}
+    {% set tiers = [
+      ('albums_matched_via_tag_id', 'by id tag'),
+      ('albums_matched_via_title', 'by title'),
+      ('albums_matched_via_xref_bridge', 'by MusicBrainz bridge'),
+      ('albums_matched_via_global_id', 'by id, under another artist'),
+    ] %}
+    {% if tiers | selectattr(0, 'in', summary.stats) | list %}
+    <details open>
+      <summary>How albums were matched</summary>
+      <ul class="results">
+        {% for key, label in tiers %}
+          {% if summary.stats.get(key) %}
+          <li class="result"><span class="rname">Matched {{ label }}</span><strong>{{ summary.stats[key] }}</strong></li>
+          {% endif %}
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
+    {% if summary.degraded_counts %}
+    <details>
+      <summary>{{ summary.degraded_counts.values() | sum }} folder(s) the scan could not complete</summary>
+      {% for key, names in summary.degraded.items() %}
+      <p class="muted">{{ key }} ({{ summary.degraded_counts[key] }}{% if summary.degraded_counts[key] > names | length %}, showing {{ names | length }}{% endif %}):</p>
+      <ul>{% for name in names %}<li>{{ name }}</li>{% endfor %}</ul>
+      {% endfor %}
+    </details>
+    {% endif %}
+
+    {% if summary.unmatched_total %}
+    <details>
+      <summary>{{ summary.unmatched_total }} album(s) matched nothing{% if summary.unmatched_total > summary.unmatched | length %}, showing {{ summary.unmatched | length }}{% endif %}</summary>
+      <ul>
+        {% for artist, title, year in summary.unmatched %}
+        <li>{{ artist }} — {{ title }}{% if year %} ({{ year }}){% endif %}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
+    <details>
+      <summary>Everything else the run counted</summary>
+      <ul class="results">
+        {% for key, value in summary.stats.items() %}
+        <li class="result"><span class="rname">{{ key }}</span><strong>{{ value }}</strong></li>
+        {% endfor %}
+      </ul>
+    </details>
+  </div>
+{% endif %}

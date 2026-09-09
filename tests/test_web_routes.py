@@ -8048,3 +8048,206 @@ class BlockedArtistUiTest(_RouteFixture):
 if __name__ == "__main__":
     unittest.main()
 
+
+class ScanPageTest(_RouteFixture):
+    """/ui/scan — the page, its start POST, and its polling partial.
+
+    The runner is tested in test_collectionscan.py and the API surface in
+    test_main.py. What is covered here is the page: admin gating, the CSRF
+    path, and that the panel's poll contract behaves like every other
+    importer's, because it IS every other importer's -- _ImportPanel.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # A fresh panel per test: the lock and last-run state are module-level,
+        # so one test's run would otherwise be the next test's "already
+        # running".
+        web._scan_panel = web._ImportPanel("_scan_status.html")
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _ran(self, summary=None, side_effect=None):
+        return patch.object(
+            web.collectionscan, "run_scan",
+            return_value=summary if summary is not None else {
+                "dry_run": False, "artist_dirs": 1, "stats": {},
+                "degraded": {}, "degraded_counts": {},
+                "unmatched": [], "unmatched_total": 0},
+            side_effect=side_effect)
+
+    # --- the page ----------------------------------------------------------
+
+    def test_the_page_renders_for_an_admin(self):
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Scan collection", r.text)
+
+    def test_the_page_offers_the_options_the_api_takes(self):
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        for field in ("dry_run", "incremental", "add_artists", "tag_first",
+                      "diagnose", "monitor_mode", "workers"):
+            self.assertIn(f'name="{field}"', r.text)
+
+    def test_the_worker_ceiling_on_the_form_is_the_real_one(self):
+        """A form that offers a value the server clamps is a form that lies."""
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertIn(f'max="{web.collectionscan.MAX_SCAN_WORKERS}"', r.text)
+
+    def test_it_warns_when_the_collection_is_unreachable(self):
+        """Better said on the form than in a failed run's error box."""
+        backend = SimpleNamespace(available=lambda: False)
+        with patch.object(web.storage, "get_storage", return_value=backend):
+            r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertIn("not reachable", r.text)
+
+    def test_the_page_shows_nothing_before_any_run(self):
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertNotIn("scan-summary", r.text)
+
+    # --- starting ----------------------------------------------------------
+
+    def test_a_start_returns_the_panel_and_runs_the_scan(self):
+        with self._no_csrf(), self._ran() as run:
+            r = self.client.post("/ui/scan", headers=_HEADERS,
+                                 data={"csrf": "x", "add_artists": ""})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("scan-result", r.text)
+        self.assertTrue(run.called)
+
+    def test_the_checkboxes_reach_the_runner(self):
+        """An unchecked box is not posted at all; a checked one sends "on"."""
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS, data={
+                "csrf": "x", "dry_run": "on", "incremental": "on",
+                "workers": 4, "monitor_mode": "none"})
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs["dry_run"])
+        self.assertTrue(kwargs["incremental"])
+        self.assertFalse(kwargs["add_artists"])   # absent = unchecked
+        self.assertEqual(kwargs["workers"], 4)
+        self.assertEqual(kwargs["monitor_mode"], "none")
+
+    def test_workers_are_clamped_rather_than_rejected(self):
+        """The form is not the API. A page posting a silly number should get a
+        scan, not a validation error -- the API model is where the bound is
+        published."""
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "workers": 99_999})
+        self.assertEqual(run.call_args.kwargs["workers"],
+                         web.collectionscan.MAX_SCAN_WORKERS)
+
+    def test_an_unknown_monitor_mode_falls_back_rather_than_erroring(self):
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "monitor_mode": "sideways"})
+        self.assertEqual(run.call_args.kwargs["monitor_mode"], "all")
+
+    # --- gating ------------------------------------------------------------
+
+    def test_a_stale_csrf_is_rejected(self):
+        with patch.multiple(web, _csrf_header_ok=lambda request: True,
+                            _csrf_value_ok=lambda request, token: False):
+            r = self.client.post("/ui/scan", headers=_HEADERS,
+                                 data={"csrf": "stale"})
+        self.assertIn("expired", r.text.lower())
+
+    def test_a_stale_csrf_does_not_start_a_scan(self):
+        with patch.multiple(web, _csrf_header_ok=lambda request: True,
+                            _csrf_value_ok=lambda request, token: False), \
+                self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "stale"})
+        self.assertFalse(run.called)
+
+    def test_a_non_admin_cannot_reach_the_page(self):
+        with patch.object(web, "_require_admin", return_value=False):
+            r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_non_admin_cannot_start_a_scan(self):
+        """Checked in the handler, not only in the nav: one run rewrites
+        ownership library-wide."""
+        with patch.object(web, "_require_admin", return_value=False), \
+                self._ran() as run:
+            r = self.client.post("/ui/scan", headers=_HEADERS,
+                                 data={"csrf": "x"})
+        self.assertEqual(r.status_code, 403)
+        self.assertFalse(run.called)
+
+    # --- the panel ---------------------------------------------------------
+
+    def test_the_poll_204s_when_the_counter_has_not_moved(self):
+        """The panel's whole polling contract, inherited from _ImportPanel."""
+        web._scan_panel.lock.acquire()
+        try:
+            web._scan_panel.state = {
+                "summary": None, "error": None,
+                "progress": {"done": 5, "total": 10}}
+            r = self.client.get("/ui/partials/scan-status",
+                                params={"poll": 1, "seen": 5}, headers=_HEADERS)
+        finally:
+            web._scan_panel.lock.release()
+        self.assertEqual(r.status_code, 204)
+
+    def test_the_poll_renders_when_the_counter_moved(self):
+        web._scan_panel.lock.acquire()
+        try:
+            web._scan_panel.state = {
+                "summary": None, "error": None,
+                "progress": {"done": 6, "total": 10}}
+            r = self.client.get("/ui/partials/scan-status",
+                                params={"poll": 1, "seen": 5}, headers=_HEADERS)
+        finally:
+            web._scan_panel.lock.release()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Scanning the collection", r.text)
+
+    def test_the_result_panel_reports_the_headline_numbers(self):
+        summary = {"dry_run": False, "artist_dirs": 12,
+                   "stats": {"albums_marked_owned": 7,
+                             "albums_matched_via_title": 7},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [], "unmatched_total": 0}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("Albums marked owned", r.text)
+        self.assertIn("12 artist folders", r.text)
+
+    def test_a_dry_run_says_so_in_the_result(self):
+        summary = {"dry_run": True, "artist_dirs": 1, "stats": {},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [], "unmatched_total": 0}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "dry_run": "on"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("Dry run", r.text)
+
+    def test_an_unreachable_collection_gets_its_own_message(self):
+        """Not "check the server logs": nothing was scanned and nothing was
+        written, so the operator's next move is the collection host."""
+        with self._no_csrf(), self._ran(
+                side_effect=web.collectionscan.ScanAborted("agent down")):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("could not be read", r.text)
+        self.assertIn("nothing was changed", r.text)
+
+    def test_a_generic_failure_does_not_leak_the_exception(self):
+        with self._no_csrf(), self._ran(
+                side_effect=RuntimeError("connect to http://100.64.0.38 failed")):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertNotIn("100.64.0.38", r.text)
+
+    def test_the_nav_links_the_page_for_an_admin(self):
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertIn('href="/ui/scan"', r.text)

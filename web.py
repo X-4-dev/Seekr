@@ -62,6 +62,7 @@ import artistmerge
 import artistsplit
 import downloader
 import fleet
+import collectionscan
 import settings as settings_catalog
 import storage
 import webauth
@@ -5886,3 +5887,103 @@ def users_set_disabled(
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 
+# ---------------------------------------------------------------------------
+# Collection scan
+#
+# The runner lives in collectionscan.py; main.py's POST /scan is the other
+# surface onto it. They are PARALLEL consumers, not layers, which is the
+# structural fact behind the `offset` gap where a knob existed on one surface
+# and not the other for as long as it did -- so
+# tests/test_import_surface_contract.py holds the two level.
+# ---------------------------------------------------------------------------
+
+_scan_panel = _ImportPanel("_scan_status.html")
+
+
+@router.get("/ui/scan", include_in_schema=False)
+def scan_page(request: Request):
+    """The scan page. Admin-only: one run rewrites ownership library-wide."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    backend = storage.get_storage(db)
+    return templates.TemplateResponse(
+        request,
+        "scan.html",
+        _ctx(
+            request,
+            nav_active="scan",
+            monitor_modes=_MONITOR_MODES,
+            max_workers=collectionscan.MAX_SCAN_WORKERS,
+            collection_mode=settings_catalog.resolve_typed(
+                db, "SEEKR_COLLECTION_MODE"),
+            # A remote agent that is down means a scan would abort before
+            # changing anything. Saying so on the form beats saying it in a
+            # failed run's error box.
+            collection_available=bool(backend and backend.available()),
+        ),
+    )
+
+
+@router.post("/ui/scan", include_in_schema=False)
+def scan_start(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    dry_run: str = Form(""),
+    incremental: str = Form(""),
+    add_artists: str = Form(""),
+    tag_first: str = Form(""),
+    diagnose: str = Form(""),
+    monitor_mode: str = Form("all"),
+    workers: int = Form(1),
+    csrf: str = Form(""),
+):
+    """Start a scan in the background and return the polling panel."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return _scan_panel.error_response(
+            request, "Session expired — reload and try again.",
+        )
+
+    def _checked(value: str) -> bool:
+        # An unchecked checkbox is not posted at all; a checked one sends "on".
+        return value.strip().lower() in ("on", "true", "1", "yes")
+
+    if monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    workers = max(1, min(workers, collectionscan.MAX_SCAN_WORKERS))
+
+    db = request.app.state.db
+    sources = request.app.state.sources
+    backend = storage.get_storage(db)
+
+    return _scan_panel.start(
+        background_tasks, request, {},
+        job=lambda progress: collectionscan.run_scan(
+            sources, db, backend,
+            dry_run=_checked(dry_run),
+            incremental=_checked(incremental),
+            add_artists=_checked(add_artists),
+            monitor_mode=monitor_mode,
+            workers=workers,
+            diagnose=_checked(diagnose),
+            tag_first=_checked(tag_first),
+            progress=progress,
+        ),
+        fail_log="collection scan failed",
+        # ScanAborted means nothing was scanned and nothing was written, so the
+        # operator's next move is the collection host, not the library. A
+        # generic "check the server logs" sends them the wrong way.
+        friendly_error=lambda exc: (
+            "The collection could not be read, so nothing was scanned and "
+            "nothing was changed. Check the collection agent or the music "
+            "mount."
+            if isinstance(exc, collectionscan.ScanAborted) else None
+        ),
+    )
+
+
+@router.get("/ui/partials/scan-status", include_in_schema=False)
+def partial_scan_status(request: Request, poll: int = 0, seen: int = -1):
+    return _scan_panel.poll_response(request, poll, seen)
