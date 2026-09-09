@@ -271,15 +271,98 @@ def collect_cli(cli, client, music_root: Path, subset) -> dict:
     return out
 
 
+
+def suggest_subset(music_root: Path, per_shape: int = 12) -> list:
+    """Artist folders chosen for SHAPE COVERAGE, not at random.
+
+    A random sample of a large collection is mostly the easy case -- one
+    artist, one album, a clean title -- and proves least about the parts that
+    actually differ between two scanners. This picks folders that exercise each
+    known hazard, so a small subset still covers them:
+
+      collab      a folder name that parses into several credited artists
+      multidisc   audio only in subdirectories (CD1/, Disc 2/)
+      bucket      compilation / various-artists buckets
+      yeardir     "Album (1997)" -- the year-in-folder-name split
+      untagged    an album whose sample file carries no ids at all
+      deep        an artist with many albums, where a mis-bind is expensive
+      plain       ordinary folders, as the control
+
+    Prints one name per line, ready to redirect into a subset file.
+    """
+    import collectioninv
+    from matching import _CREDIT_LIST_SEP_RE
+
+    buckets: dict = {k: [] for k in
+                     ("collab", "multidisc", "bucket", "yeardir",
+                      "untagged", "deep", "plain")}
+    ID3, NoHeader, _t, MutagenFile = collectioninv.require_deps()
+
+    for artist_dir in sorted(p for p in music_root.iterdir() if p.is_dir()):
+        name = artist_dir.name.strip()
+        if name.startswith("."):
+            continue
+        try:
+            albums = [d for d in artist_dir.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        if not albums:
+            continue
+
+        shape = "plain"
+        lowered = name.casefold()
+        if any(w in lowered for w in
+               ("various", "compilation", "non-album", "v.a.", "verschied")):
+            shape = "bucket"
+        elif len([p for p in _CREDIT_LIST_SEP_RE.split(name) if p.strip()]) > 1:
+            shape = "collab"
+        elif len(albums) >= 25:
+            shape = "deep"
+        elif any(collectioninv.first_audio_file(a) is None
+                 and collectioninv.album_signature(a) is not None
+                 for a in albums):
+            shape = "multidisc"
+        elif any(collectioninv.YEAR_DIR_RE.match(a.name.strip())
+                 for a in albums):
+            shape = "yeardir"
+        else:
+            sample = collectioninv.first_audio_file(albums[0])
+            if sample is not None:
+                tags = collectioninv.read_file_tags(
+                    sample, ID3, NoHeader, MutagenFile)
+                if not (tags.artist_ids or tags.mb_release_group_ids
+                        or tags.tag_album_ids):
+                    shape = "untagged"
+
+        if len(buckets[shape]) < per_shape:
+            buckets[shape].append(name)
+        if all(len(v) >= per_shape for v in buckets.values()):
+            break
+
+    for shape, names in buckets.items():
+        for n in names:
+            print(n)
+        print(f"# {shape}: {len(names)}", file=sys.stderr)
+    return [n for names in buckets.values() for n in names]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--music-root", required=True, type=Path)
-    parser.add_argument("--db", required=True,
+    parser.add_argument("--db", default=None,
                         help="the SNAPSHOT database — never production")
     parser.add_argument("--subset", type=Path,
                         help="one artist directory per line")
     parser.add_argument("--out", type=Path, default=Path("differential.json"))
+    parser.add_argument(
+        "--suggest-subset", type=int, metavar="N",
+        help="print N artist folders per shape and exit, for a subset file")
     args = parser.parse_args(argv)
+
+    if args.suggest_subset:
+        sys.path.insert(0, str(_REPO))
+        suggest_subset(args.music_root, args.suggest_subset)
+        return 0
 
     sys.path.insert(0, str(_REPO))
     import storage
@@ -291,6 +374,8 @@ def main(argv=None) -> int:
                   args.subset.read_text(encoding="utf-8").splitlines()
                   if line.strip() and not line.startswith("#")]
 
+    if not args.db:
+        parser.error("--db is required unless --suggest-subset is given")
     db = Database(args.db)
     backend = storage.LocalStorage(args.music_root)
 
