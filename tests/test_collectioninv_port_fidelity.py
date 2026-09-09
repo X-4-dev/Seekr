@@ -65,6 +65,23 @@ PORTED_FUNCTIONS = [
 #: tag reader. That divergence is intentional and documented at the function.
 DELIBERATELY_NOT_PORTED_VERBATIM = {"_require_collection_deps": "require_deps"}
 
+#: The folder<->credit name ladder, moved into matching.py rather than
+#: collectioninv.py: it is a matching concern, matching.py is already in both
+#: images, and diagnostics/diagnose_resolution.py already imported from it.
+#: That file carried a THIRD copy of this ladder, every definition commented
+#: "mirror of seekr's ...", and its own comment recorded that the mirror had
+#: lagged the CLI once. It now imports these instead.
+LADDER_FUNCTIONS = [
+    ("artist_lookup_key", "artist_lookup_key"),
+    ("artist_path_fold_key", "artist_path_fold_key"),
+    ("_beets_pathsafe", "_beets_pathsafe"),
+    ("_uninvert_article", "_uninvert_article"),
+    ("_name_matches", "_name_matches"),
+    ("_name_matches_bare", "_name_matches_bare"),
+    ("_name_matches_credit", "_name_matches_credit"),
+    ("_search_exactness_holds", "_search_exactness_holds"),
+]
+
 #: (name in `seekr`, name in `collectioninv.py`) for module-level constants
 #: whose VALUE must match. Compared by literal value, not by source text.
 PORTED_CONSTANTS = [
@@ -338,3 +355,75 @@ class BehaviouralEquivalenceTest(unittest.TestCase):
         self.assertEqual(
             self.inv.read_album_files(self.root / "Album"),
             self.cli_mod._read_album_files(self.root / "Album"))
+
+
+class LadderPortFidelityTest(unittest.TestCase):
+    """The folder<->credit ladder moved into matching.py must be verbatim.
+
+    It is a COLLISION GUARD, not a name nicety: it is what stops a numeric tag
+    id or a name-search hit binding a folder to the wrong artist row, silently.
+    Its measured cost when wrong is real -- the folder-artist-matcher-ladder
+    note records an entire residue traced to it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cli_path = _REPO / "seekr"
+        if not cls.cli_path.exists():
+            raise unittest.SkipTest(
+                "the seekr CLI is gone -- delete this guard with it")
+        renames = {"_strip_disambiguation": "strip_disambiguation"}
+        cls.cli = _function_bodies(cls.cli_path, renames)
+        cls.new = _function_bodies(_REPO / "matching.py")
+
+    def test_every_ladder_function_is_logically_identical(self):
+        for old, new in LADDER_FUNCTIONS:
+            with self.subTest(function=old):
+                self.assertIn(old, self.cli)
+                self.assertIn(new, self.new)
+                self.assertEqual(
+                    self.cli[old], self.new[new],
+                    f"{old} -> matching.{new} is no longer a verbatim port")
+
+    def test_the_ladder_agrees_with_the_cli_on_real_names(self):
+        """Structural equality is not enough here: the ladder reads eight
+        module-level constants, and a missed one raises NameError while the
+        function bodies match perfectly. That happened during this port."""
+        import importlib.util
+        import sys
+        from importlib.machinery import SourceFileLoader
+
+        import matching
+
+        name = "_seekr_cli_under_test"
+        loader = SourceFileLoader(name, str(self.cli_path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        sys.modules[name] = cli
+        spec.loader.exec_module(cli)
+
+        names = [
+            "Motörhead", "Motorhead", "AC/DC", "ACDC", "Ray Charles",
+            "Ray Charles & Milt Jackson", "Simon & Garfunkel",
+            "Simon and Garfunkel", "Stereo MCs", "Stereo MC's", "The Beatles",
+            "Beatles, The", "Captain Hook, Freedom Fighters", "Sound Era",
+            "Café Tacvba", "Cafe Tacvba", "Guns N' Roses", "Guns N Roses",
+            "Blink-182", "Blink 182", "3OH!3", "3OH3", "X", "The X",
+            "A Tribe Called Quest", "Tribe Called Quest, A",
+        ]
+        for fn in ("artist_lookup_key", "artist_path_fold_key",
+                   "_beets_pathsafe", "_uninvert_article"):
+            for probe in names:
+                with self.subTest(fn=fn, probe=probe):
+                    self.assertEqual(getattr(matching, fn)(probe),
+                                     getattr(cli, fn)(probe))
+        for fn in ("_name_matches", "_name_matches_bare",
+                   "_name_matches_credit", "_search_exactness_holds"):
+            for a in names:
+                for b in names:
+                    if getattr(matching, fn)(a, b) != getattr(cli, fn)(a, b):
+                        self.fail(f"matching.{fn}({a!r}, {b!r}) disagrees "
+                                  f"with the CLI")
+
+    def test_the_ladder_list_is_not_silently_shrinking(self):
+        self.assertEqual(len(LADDER_FUNCTIONS), 8)

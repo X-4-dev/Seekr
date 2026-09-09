@@ -83,7 +83,12 @@ from typing import Optional
 # This script lives in diagnostics/ but imports seekr's top-level modules.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from matching import find_matching_album, normalize_title, YEAR_DIR_RE
+from matching import (
+    find_matching_album, normalize_title, YEAR_DIR_RE,
+    artist_lookup_key, artist_path_fold_key, strip_disambiguation,
+    _beets_pathsafe, _uninvert_article, _name_matches, _name_matches_bare,
+    _name_matches_credit, _search_exactness_holds,
+)
 
 # --- constants mirrored from the `seekr` CLI (kept verbatim) ----------------
 MUSIC_EXTENSIONS = {
@@ -98,201 +103,12 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def artist_lookup_key(name: str) -> str:
-    """Normalize an artist name for dict-key use — identical to the `seekr`
-    CLI's helper (NFC + casefold + strip), so the binding we compute matches
-    what the scan computes."""
-    import unicodedata
-    return unicodedata.normalize("NFC", name).casefold().strip()
-
-
-# Bucket folders the scan skips outright — compilations / various-artists /
-# beets' Non-Album. Not a single artist, so the diagnostic excludes them rather
-# than reporting every track as a no-match.
-#
-# A STATIC COPY of the names the server's artist_blocks table (m032) ships
-# with. The live list is operator-editable and the scan fetches it over the
-# API; this diagnostic deliberately does not, so its output stays comparable
-# between runs. A folder blocked only by a name the operator ADDED will
-# therefore show up here as a no-match — check /ui/artist-blocks before
-# treating one as a finding.
-_SKIP_FOLDER_KEYS = frozenset(
-    artist_lookup_key(n) for n in (
-        "Various Artists", "Various", "VA", "#Compilations",
-        "Compilations", "Compilation", "Non-Album", "Verschillende artiesten",
-    )
-)
-
-# Separators that join multiple artists in a collaboration folder name — mirror
-# of seekr's _COLLAB_SEP_RE.
-# "&" is absent here on purpose: it is inside an artist's name ("Chase &
-# Status") more often than between two credits. Tightest pass of the three.
-_CREDIT_LIST_SEP_RE = re.compile(r"\s*[,;]\s*")
-_CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
-_COLLAB_SEP_RE = re.compile(
-    r"\s*[,;&×•]\s*"
-    r"|\s+w?[+/_]\s+"
-    r"|\s+(?:feat|ft|featuring|vs|versus|v|and|with|meets?|presents?|pres|x)"
-    r"\b\.{0,3}'?s?\s+",
-    re.IGNORECASE,
-)
-
-
-# ---------------------------------------------------------------------------
-# Matcher mirror. This block hand-copies `seekr`'s folder<->artist-name
-# matcher so the diagnostic reproduces the scan's binding offline (the CLI is
-# a standalone script on the collection host and cannot be imported here).
-#
-# A mirror that LAGS is worse than no mirror: it reports a mismatch on every
-# folder the real scan now binds, i.e. false positives in the one tool used
-# to find real mis-bindings. tests/test_diagnose_resolution.py asserts the
-# two agree case-for-case -- extend it whenever either side moves.
-# ---------------------------------------------------------------------------
-
-# beets' default `replace` map — mirror of seekr's _BEETS_PATH_REPLACE. The
-# folder on disk is the SANITISED name (`R.E.M.` is written `R.E.M_`), so the
-# API name has to be put through the same map before an equality can hold.
-# The ORDER is beets' own and is load-bearing: `^-` runs LAST, after the
-# whitespace strips, so " -Foo" reaches the filesystem as "_Foo", not "-Foo".
-_BEETS_PATH_REPLACE = (
-    (re.compile(r"[\\/]"), "_"),
-    (re.compile(r"^\."), "_"),
-    (re.compile(r"[\x00-\x1f]"), "_"),
-    (re.compile(r"[<>:\"\?\*\|]"), "_"),
-    (re.compile(r"\.$"), "_"),
-    (re.compile(r"\s+$"), ""),
-    (re.compile(r"^\s+"), ""),
-    (re.compile(r"^-"), "_"),
-)
-
-
-def _beets_pathsafe(name: str) -> str:
-    """The directory name beets would write for `name`."""
-    out = name or ""
-    for pattern, repl in _BEETS_PATH_REPLACE:
-        out = pattern.sub(repl, out)
-    return out
-
-
-# Spelling variants that are not different artists — mirror of seekr's
-# _PUNCT_VARIANTS. Dashes normalise onto "-"; apostrophes are dropped, since
-# the two spellings differ by the character's presence ("Stereo MC's" vs
-# "Stereo MCs"). Nothing here can merge names differing by a letter.
-_PUNCT_VARIANTS = {
-    0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2013: "-", 0x2014: "-",
-    0x2015: "-", 0x2212: "-",
-    0x0027: None, 0x2018: None, 0x2019: None, 0x02BC: None, 0x00B4: None,
-    0x0060: None,
-}
-
-# Discogs' numeric disambiguation suffix — mirror of seekr's
-# _DISAMBIG_SUFFIX_RE. A collection folder never carries one, so ignoring it
-# on both sides is what makes a disambiguated artist matchable at all.
-_DISAMBIG_SUFFIX_RE = re.compile(r"\s*\(\d+\)\s*$")
-
-# "Beach Boys, The" — a library-catalogue folder with the article moved to
-# the end. Mirror of seekr's _INVERTED_ARTICLE_RE.
-_INVERTED_ARTICLE_RE = re.compile(
-    r"^(?P<stem>.+?)\s*,\s*(?P<article>the|an|a)\s*$", re.IGNORECASE)
-
-# There is deliberately NO leading-article rung, matching the CLI: dropping
-# "The" from both sides collapses `X` onto `The X`, and Prodigy, Verve, Band,
-# Who and Doors all exist under both spellings as separate Discogs artists.
-
-
-def _strip_disambiguation(name: str) -> str:
-    """"Dubstar (2)" -> "Dubstar". Mirror of seekr's helper."""
-    return _DISAMBIG_SUFFIX_RE.sub("", name) if name else name
-
-
-def _uninvert_article(name: str) -> Optional[str]:
-    """"Beach Boys, The" -> "The Beach Boys". None when not inverted.
-
-    A stem is REQUIRED, so ", The" is not an inversion, and the tail must be
-    an article, so "Sunchase, X.S.I." and "Earth, Wind & Fire" are left to
-    the credit splitter. Mirror of seekr's helper.
-    """
-    match = _INVERTED_ARTICLE_RE.match(name or "")
-    if not match:
-        return None
-    return f"{match.group('article')} {match.group('stem')}"
-
-
-def _name_matches(api_name: str, dir_name: str) -> bool:
-    """Exact compare, then the same compare on a spelling-normalised form.
-    Mirror of seekr's _name_matches."""
-    if not api_name or not dir_name:
-        return False
-    api_key, dir_key = artist_lookup_key(api_name), artist_lookup_key(dir_name)
-    if api_key == dir_key:
-        return True
-    folded_api = api_key.translate(_PUNCT_VARIANTS)
-    folded_dir = dir_key.translate(_PUNCT_VARIANTS)
-    # A name made only of folded punctuation folds to nothing, and two
-    # nothings must not compare equal.
-    return bool(folded_api) and folded_api == folded_dir
-
-
-def _name_matches_bare(api_name: str, dir_name: str) -> bool:
-    """`_name_matches`, also trying the API name in the form beets would have
-    WRITTEN it and ignoring Discogs' `(N)` disambiguation suffix on both
-    sides. Mirror of seekr's _name_matches_bare.
-
-    Sanitising runs API -> folder ONLY. Treating "_" as a wildcard on the
-    folder side would let "AC" satisfy "AC_DC" — a string beets could not
-    have produced.
-    """
-    if _name_matches(api_name, dir_name):
-        return True
-    if _name_matches(_beets_pathsafe(api_name), dir_name):
-        return True
-    bare_api = _strip_disambiguation(api_name or "")
-    bare_dir = _strip_disambiguation(dir_name or "")
-    if bare_api == (api_name or "") and bare_dir == (dir_name or ""):
-        return False          # nothing to strip; the compares above said no
-    return (_name_matches(bare_api, bare_dir)
-            or _name_matches(_beets_pathsafe(bare_api), bare_dir))
-
-
-def _name_matches_credit(api_name: str, dir_name: str) -> bool:
-    """True if api_name equals the folder name, or — for a collaboration
-    folder that parses into several credited artists — any one component.
-    Mirror of seekr's _name_matches_credit, used to reject numeric tag-id
-    collisions (a Discogs/Deezer id that maps to an unrelated artist not in
-    the credit).
-
-    Every compare routes through `_name_matches_bare`, so the beets path map,
-    the punctuation fold and the disambiguation suffix apply at EVERY rung
-    rather than only the first — which is what the CLI does, and what a
-    lagging mirror got wrong.
-    """
-    if not api_name or not dir_name:
-        return False
-    if _name_matches_bare(api_name, dir_name):
-        return True
-    # Before any splitting: the comma in "Beach Boys, The" is the same comma
-    # the tightest split pass consumes, and once split neither part matches.
-    uninverted = _uninvert_article(dir_name)
-    if uninverted is not None and _name_matches_bare(api_name, uninverted):
-        return True
-    for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
-        parts = [p for p in sep.split(dir_name) if p.strip()]
-        if len(parts) > 1 and any(_name_matches_bare(api_name, p)
-                                  for p in parts):
-            return True
-    # The SOURCE name may itself be a multi-credit string — Deezer mints a
-    # collaboration pseudo-artist routinely — so no single folder component
-    # can equal it. Split both sides at the list rung, and require EVERY
-    # credit the source names to be present in the folder: an any() over the
-    # cross product would let one shared fragment satisfy the compare, so
-    # "Earth, Wind & Fire" would match the folder "Earth, Roots & Water".
-    api_parts = [p for p in _CREDIT_LIST_SEP_RE.split(api_name) if p.strip()]
-    dir_parts = [p for p in _CREDIT_LIST_SEP_RE.split(dir_name) if p.strip()]
-    if len(api_parts) > 1 and len(dir_parts) > 1:
-        return all(any(_name_matches_bare(a, d) for d in dir_parts)
-                   for a in api_parts)
-    return False
+# The folder<->credit name ladder now lives in matching.py, imported above.
+# It used to be duplicated here, with every definition commented "mirror of
+# seekr's ...". Three copies of a collision guard is worse than one: this file's
+# own comment at the old _name_matches_credit recorded that the mirror HAD
+# lagged the CLI once and been corrected. There is now one definition, in the
+# module both images already carry.
 
 
 def _classify_id(value: str) -> str:

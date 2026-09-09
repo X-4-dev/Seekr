@@ -561,3 +561,361 @@ def find_matching_album(
         return best
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Folder <-> credit name matching
+#
+# Deciding whether a directory named `Motorhead` is the artist an API calls
+# `Motörhead`, or whether `Captain Hook, Freedom Fighters` is the credit a
+# search answered with. This is a COLLISION GUARD, not a name nicety: it is
+# what stops a numeric tag id or a name-search hit binding a folder to the
+# wrong artist row, written silently.
+#
+# It lived in the `seekr` CLI, with a hand-copied mirror in
+# diagnostics/diagnose_resolution.py whose own comment said so. Three copies of
+# a guard is worse than one, so it lives here now -- the module both images
+# already carry and the diagnostics already import.
+# ---------------------------------------------------------------------------
+
+
+
+
+# Punctuation that two spellings of ONE artist disagree about. Folded only
+# after the plain compare has failed, so an exact match never pays for it.
+#
+# Dashes are NORMALISED (every Unicode dash becomes "-"): a folder carrying
+# U+2010 and a source carrying U+002D are the same name typed by different
+# tools. Apostrophes are DROPPED rather than normalised, because the two
+# spellings differ by the character's presence, not its codepoint --
+# "Stereo MC's" and "Stereo MCs" are one artist, and "The B-52's" reaches
+# the filesystem without its apostrophe as often as with it.
+#
+# Nothing here can merge two artists who differ by a LETTER; the compare is
+# still an equality, just on a spelling-normalised form.
+_PUNCT_VARIANTS = {
+    0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2013: "-", 0x2014: "-",
+    0x2015: "-", 0x2212: "-",
+    0x0027: None, 0x2018: None, 0x2019: None, 0x02BC: None, 0x00B4: None,
+    0x0060: None,
+}
+
+
+# Characters a tagger must replace to put an artist name on a filesystem. beets'
+# stock `replace:` rules cover path separators, the Windows-reserved set, and a
+# leading or trailing dot; every one of them becomes "_". The replacement is
+# lossy and not invertible — "_" could have been any of these, or a real
+# underscore — so matching folds them all, plus "_" itself, onto one placeholder
+# rather than trying to guess which character was lost.
+#
+# Interior dots are folded too. beets only replaces a *trailing* one, but that is
+# enough: "R.E.M." on disk is "R.E.M_", and only folding every dot makes the two
+# compare equal without special-casing position.
+_PATH_SANITISED_CHARS = '\\/<>:"?*|._'
+
+
+_PATH_FOLD_TABLE = {ord(ch): "_" for ch in _PATH_SANITISED_CHARS}
+
+
+# beets' default `replace` map (config_default.yaml), in its own order --
+# what it applies to every path component before writing a directory. It is
+# why the folder on disk is not the artist's name: `R.E.M.` reaches the
+# filesystem as `R.E.M_`, `Nu:Logic` as `Nu_Logic`, `Roni Size / Reprazent`
+# as `Roni Size _ Reprazent`.
+#
+# Copied rather than imported: the CLI ships standalone on the collection
+# host and cannot import beets. If a site overrides `replace`, this stops
+# matching that site's folders -- it can only ever fail to match, never
+# match the wrong artist, because the compare is still an equality.
+#
+# The ORDER is beets' own and is load-bearing: `^-` runs LAST, after the
+# whitespace strips, so " -Foo" reaches the filesystem as "_Foo" and not
+# "-Foo". A tuple holding the same rules in a different order is a silent
+# divergence from the only thing this table is for.
+_BEETS_PATH_REPLACE = (
+    (re.compile(r"[\\/]"), "_"),
+    (re.compile(r"^\."), "_"),
+    (re.compile(r"[\x00-\x1f]"), "_"),
+    (re.compile(r"[<>:\"\?\*\|]"), "_"),
+    (re.compile(r"\.$"), "_"),
+    (re.compile(r"\s+$"), ""),
+    (re.compile(r"^\s+"), ""),
+    (re.compile(r"^-"), "_"),
+)
+
+
+# A library-catalogue folder name moves a leading article to the end:
+# "Beach Boys, The". English and small ON PURPOSE -- all 9 of the measured
+# folders use "The", and the only other trailing-comma names in that
+# population are real collaborations ("Sunchase, X.S.I."), so a wider set
+# (Los, Die, Le) would be guessing at data nobody has looked at. A/An cost
+# nothing and are the same convention.
+_INVERTED_ARTICLE_RE = re.compile(
+    r"^(?P<stem>.+?)\s*,\s*(?P<article>the|an|a)\s*$", re.IGNORECASE)
+
+
+_COLLAB_SEP_RE = re.compile(
+    r"\s*[,;&×•]\s*"
+    r"|\s+w?[+/_]\s+"
+    # The tail absorbs the punctuation taggers hang off these words:
+    # "vs.", "V's", "Presents...".
+    r"|\s+(?:feat|ft|featuring|vs|versus|v|and|with|meets?|presents?|pres|x)"
+    r"\b\.{0,3}'?s?\s+",
+    re.IGNORECASE,
+)
+
+
+# Separators that join multiple artists in a collection directory name,
+# e.g. "$uicideboy$, Germ", "Jay-Z & Kanye West", "Future feat. Drake".
+# Two classes: punctuation (optional surrounding whitespace) and word
+# markers (which MUST be whitespace-delimited so they can't match inside a
+# name like "Defeated"). Deliberately conservative: '/' is excluded (it
+# appears in names like "AC/DC"), as are "and"/"with"/"x" (too common
+# inside real artist names).
+# How a directory name splits into the artists it credits. Taggers are wildly
+# inconsistent here, and every separator missing from this set costs a whole
+# folder: the numeric tag naming one contributor is rejected by
+# _name_matches_credit, the scan falls through to a Discogs name search for the
+# full credit string, and that finds nothing.
+#
+# Two classes, deliberately treated differently:
+#   - punctuation that joins credits even written tight ("$uicideboy$, Germ");
+#   - symbols that join credits ONLY when spaced. The whitespace is the entire
+#     signal: beets rewrites a "/" credit to "_" on disk, so "Ben Sims _ Mark
+#     Broom" is two artists while "AC_DC" — its "AC/DC" — is one, and
+#     "Dev_Null" is one either way.
+#
+# They are applied in THREE passes, tightest first, because a separator can
+# occur INSIDE one artist's name rather than between two. Whatever a cautious
+# split recovers, a more aggressive one can never take:
+#
+#   1. _CREDIT_LIST_SEP_RE — only what separates items in a *list* (", ;").
+#      "&" is deliberately absent: it is inside an artist's own name far more
+#      often than it joins two ("Chase & Status", "Dom & Roland",
+#      "Camo & Krooked"), so splitting on it at the same time as "," destroys
+#      the primary credit and a correct id gets rejected as a name mismatch.
+#   2. _CREDIT_PUNCT_SEP_RE — adds "&" and friends. "1 X 1 X" is a real artist
+#      and this pass isolates it exactly where the word pass would shred it.
+#   3. _COLLAB_SEP_RE — adds the separator words.
+#
+# When a new case appears, add a tighter rung; do NOT widen an existing one.
+# Widening is what produced both regressions this ladder exists to prevent.
+_CREDIT_LIST_SEP_RE = re.compile(r"\s*[,;]\s*")
+
+
+_CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
+
+
+def artist_lookup_key(name: str) -> str:
+    """Normalize an artist name for use as a dict key.
+
+    Unicode NFC + casefold handles the macOS-vs-Linux filename normalization
+    drift (macOS prefers NFD on disk, Discogs returns NFC, and casefold
+    alone treats them as different strings).
+    """
+    return unicodedata.normalize("NFC", name).casefold().strip()
+
+
+def artist_path_fold_key(name: str) -> str:
+    """Lookup key tolerant of the character loss a filesystem forces on a name.
+
+    'R.E.M.' can't be a directory, so a tagger writes 'R.E.M_' — and no amount of
+    normalising makes those equal, which is why an artist like that is never
+    matched by name and its albums never get marked owned.
+
+    Strictly a FALLBACK for artist_lookup_key: folding is lossy, so it can map
+    two genuinely different artists ('AC/DC' and 'AC.DC') onto one key. Callers
+    must use it only when the exact key missed, and must refuse to guess when it
+    is ambiguous — see _lookup_artist_by_dir_name.
+    """
+    return artist_lookup_key(name).translate(_PATH_FOLD_TABLE)
+
+
+def _beets_pathsafe(name: str) -> str:
+    """The directory name beets would write for `name`."""
+    out = name or ""
+    for pattern, repl in _BEETS_PATH_REPLACE:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _uninvert_article(name: str) -> Optional[str]:
+    """"Beach Boys, The" -> "The Beach Boys". None when not inverted.
+
+    A stem is REQUIRED, so ", The" is not an inversion, and the tail must be
+    an article, so "Sunchase, X.S.I." and "Earth, Wind & Fire" are left alone
+    for the credit splitter to handle.
+    """
+    match = _INVERTED_ARTICLE_RE.match(name or "")
+    if not match:
+        return None
+    return f"{match.group('article')} {match.group('stem')}"
+
+
+def _name_matches(api_name: str, dir_name: str) -> bool:
+    """Exact compare, then the same compare on a spelling-normalised form.
+
+    NOT byte-exact any more, and this primitive is SHARED: it also compares
+    album titles in the numeric album-id tie-break, so the punctuation fold
+    reaches that path too. Intended there -- it turns "neither title
+    matches, decline" into "one matches, pick it" far more often than into
+    "both match, coin flip" -- but it is a real behaviour change to that
+    path, so it is pinned by its own tests rather than left implied.
+    """
+    if not api_name or not dir_name:
+        return False
+    nfc = lambda s: unicodedata.normalize("NFC", s).casefold().strip()
+    api_key, dir_key = nfc(api_name), nfc(dir_name)
+    if api_key == dir_key:
+        return True
+    folded_api = api_key.translate(_PUNCT_VARIANTS)
+    folded_dir = dir_key.translate(_PUNCT_VARIANTS)
+    # A name made only of folded punctuation folds to nothing, and two
+    # nothings must not compare equal.
+    return bool(folded_api) and folded_api == folded_dir
+
+
+def _name_matches_bare(api_name: str, dir_name: str) -> bool:
+    """`_name_matches`, ignoring Discogs' `(N)` disambiguation suffix.
+
+    Discogs distinguishes same-named artists with a trailing integer -- the
+    person is `Alice Cooper (2)` -- and a collection folder carries no such
+    suffix. `search_artist` has stripped it on BOTH sides since it was
+    written, and says in its docstring that doing so is what makes a
+    disambiguated artist findable at all. **The TAG path did not**, so an
+    explicit, correct Discogs artist id was rejected as
+    `tag_resolve_name_mismatch` and the folder fell through to the very name
+    search that then refused it as ambiguous -- refusing *because* there are
+    two Alice Coopers, which is the question the discarded tag had already
+    answered. Measured over the albums that resolved to nothing: **66 of 74
+    distinct (folder, tag) pairs, 83 albums.**
+
+    Stripped on both sides, mirroring `search_artist`. Only a trailing
+    parenthesised integer goes, so `Godspeed You! Black Emperor` keeps its
+    punctuation and `Sunn O)))` keeps its brackets.
+
+    **The API name is also tried in the form beets would have WRITTEN it**
+    (`_beets_pathsafe`), because the folder is the sanitised string and this
+    compare is exact: `R.E.M.` never equalled the `R.E.M_` on disk, so a
+    correct numeric tag id was rejected as `tag_resolve_name_mismatch` and
+    the folder fell through to a Discogs name search that then found the
+    same artist by guessing.
+
+    **Sizing, and what is actually measured.** 53 albums over 23 folders in
+    the 2026-08-09 dry run carry the `_` marker in `tag_ids_unresolvable`
+    (68) -- that is the population, not the yield. Replaying that run's
+    fallback report confirms **15 albums over 8 folders**, the subset where
+    the report recorded a source name to compare (`Special D_`==`Special D.`,
+    `Åre_gone`==`Åre:gone`, `Roni Size _ Reprazent`==`Roni Size / Reprazent`).
+    The rest depends on the name behind each discarded tag id, which only a
+    live re-run can answer. 0 pairs regressed.
+
+    Sanitising runs API -> folder ONLY. Treating `_` as a wildcard on the
+    folder side would let `AC` satisfy `AC_DC` and `Dev Null` satisfy
+    `Dev_Null` -- strings beets could not have produced.
+    """
+    if _name_matches(api_name, dir_name):
+        return True
+    if _name_matches(_beets_pathsafe(api_name), dir_name):
+        return True
+    bare_api = strip_disambiguation(api_name or "")
+    bare_dir = strip_disambiguation(dir_name or "")
+    if bare_api == (api_name or "") and bare_dir == (dir_name or ""):
+        return False          # nothing to strip; the compares above said no
+    return (_name_matches(bare_api, bare_dir)
+            or _name_matches(_beets_pathsafe(bare_api), bare_dir))
+
+
+def _name_matches_credit(api_name: str, dir_name: str) -> bool:
+    """Like _name_matches, but tolerant of multi-artist (collaboration)
+    directory names.
+
+    A numeric (Deezer/Discogs) artist-id tag identifies ONE contributor,
+    but the directory for a collaboration is named for the whole credit —
+    e.g. "$uicideboy$, Germ". Disambiguating that id by exact-matching the
+    resolved artist name against the full directory name then fails, and a
+    correct, explicit id gets rejected (tag_resolve_name_mismatch). So when
+    the directory name parses into multiple credited artists, also match
+    against any single component.
+
+    Three passes, tightest first, and the first to match wins. A separator can
+    sit *inside* a credit rather than between two: "&" inside "Chase & Status",
+    the word "x" inside "1 X 1 X". Each looser pass shreds what the tighter one
+    isolates, so trying list punctuation before "&" before the separator words
+    is what keeps a multi-word primary credit intact.
+
+    Every comparison goes through `_name_matches_bare`, so Discogs'
+    disambiguation suffix is ignored at each pass rather than only the first
+    -- a disambiguated artist inside a collaboration folder has to bind too.
+
+    **The inverted-article form is tried BEFORE any splitting**, because the
+    comma that makes "Beach Boys, The" look like a credit is the same comma
+    the tightest pass splits on -- and once split, neither "Beach Boys" nor
+    "The" matches "The Beach Boys", so the folder fell through to a name
+    search. That rejected a correct, explicit numeric id and then let a
+    Discogs name search find the same artist by guessing: 9 of the 70 artists
+    in B0's priority bucket, and the largest single pattern behind
+    `tag_resolve_name_mismatch`.
+    """
+    if _name_matches_bare(api_name, dir_name):
+        return True
+    uninverted = _uninvert_article(dir_name)
+    if uninverted is not None and _name_matches_bare(api_name, uninverted):
+        return True
+    for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+        parts = [p for p in sep.split(dir_name) if p.strip()]
+        if len(parts) > 1 and any(_name_matches_bare(api_name, p)
+                                  for p in parts):
+            return True
+    # Last, and only after every whole-name compare above has failed: the
+    # SOURCE's own name may itself be a multi-credit string. Deezer mints a
+    # collaboration pseudo-artist routinely -- id 1467795 is literally named
+    # "Captain Hook, Freedom Fighters" -- and no single directory component
+    # can ever equal it, so the passes above reject a correct, explicit tag
+    # id and the folder falls through to a name search that guesses.
+    #
+    # Only the LIST rung splits the API side. "&" lives inside an artist's
+    # own name far more often than it joins two, so splitting there would let
+    # "Chase & Status" be satisfied by a folder crediting "Chase" -- the
+    # regression the dir-side ladder already exists to prevent.
+    #
+    # EVERY credit the source names must be present in the folder. "both
+    # sides split" is NOT the guard it reads as: "Earth, Wind & Fire"
+    # contains a comma, so it splits too, and an any() over the cross
+    # product then made ONE shared fragment enough -- "Earth, Wind & Fire"
+    # was satisfied by the folder "Earth, Roots & Water", and "Tyler, The
+    # Creator" by any folder crediting a Tyler. Since this same function is
+    # the gate on the name-search guess, that re-opened the exact hole the
+    # gate was added to close.
+    #
+    # Subset admits the measured case and nothing looser: Deezer's
+    # pseudo-artist "Captain Hook, Freedom Fighters" has both of its credits
+    # present in the folder, while a single artist whose own name carries a
+    # comma names credits the folder does not.
+    api_parts = [p for p in _CREDIT_LIST_SEP_RE.split(api_name) if p.strip()]
+    dir_parts = [p for p in _CREDIT_LIST_SEP_RE.split(dir_name) if p.strip()]
+    if len(api_parts) > 1 and len(dir_parts) > 1:
+        return all(any(_name_matches_bare(a, d) for d in dir_parts)
+                   for a in api_parts)
+    return False
+
+
+def _search_exactness_holds(api_name: str, dir_name: str) -> bool:
+    """`search_artist`'s OWN exactness test, re-applied by name.
+
+    `search_artist` returns two very different things through one return
+    type: a hit it certified `exact` against the query, and — when nothing
+    was exact — `results[0]`, a bare guess. The caller cannot tell them
+    apart, so the refusal gate in `_resolve_from_name` re-runs the test
+    rather than second-guessing it with a stricter comparison and throwing
+    away hits this layer had already validated.
+
+    Deliberately NOT used by `_name_matches_credit`: `normalize_title` drops
+    punctuation and underscores wholesale, which is right for "did this
+    answer my query" and wrong for the cross-namespace numeric-id collision
+    guard, where the folder name is the only thing separating two artists.
+    """
+    if not api_name or not dir_name:
+        return False
+    return (normalize_title(strip_disambiguation(api_name))
+            == normalize_title(strip_disambiguation(dir_name)))
