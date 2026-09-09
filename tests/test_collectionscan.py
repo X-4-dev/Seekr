@@ -8,10 +8,13 @@ name reads as agreement when it is not.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import collectioninv
 import collectionscan
+from db import Database
 
 
 def _obs(title, year=None, **kw):
@@ -315,6 +318,114 @@ class TierPortedFaithfullyTest(unittest.TestCase):
                 "_T" if line.startswith("-") else "[T]",
                 line.replace("Optional[T]", "[T]"),
                 f"a REAL difference appeared in find_matching_album: {line}")
+
+class BlocklistTest(unittest.TestCase):
+    """Bucket folders must never be resolved or matched as a single artist.
+
+    The check fires BEFORE name-binding, which is the whole point: a
+    "Compilations" folder that reaches name-binding latches onto a same-named
+    monitored row, and every album under it then reads back as not in that
+    artist's discography.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+
+    def test_a_blocked_name_is_a_bucket(self):
+        self.db.add_artist_block(name="Various Artists")
+        self.assertTrue(
+            collectionscan.is_blocked_dir(self.db, "Various Artists"))
+
+    def test_an_unblocked_name_is_not_a_bucket(self):
+        self.assertFalse(collectionscan.is_blocked_dir(self.db, "Radiohead"))
+
+    def test_the_check_folds_the_way_the_block_table_does(self):
+        """Blocks are stored under normalize_title, which strips punctuation
+        and folds '&' to 'and'. If the two sides folded differently, a name
+        blocked on the page would not be blocked by the scan -- and the
+        operator would have no way to tell."""
+        self.db.add_artist_block(name="V.A.")
+        self.assertTrue(collectionscan.is_blocked_dir(self.db, "VA"))
+
+    def test_case_and_surrounding_space_do_not_matter(self):
+        self.db.add_artist_block(name="Compilations")
+        self.assertTrue(
+            collectionscan.is_blocked_dir(self.db, "  compilations  "))
+
+    def test_an_empty_name_is_not_a_bucket(self):
+        self.assertFalse(collectionscan.is_blocked_dir(self.db, ""))
+
+    def test_there_is_no_builtin_fallback_list(self):
+        """The CLI carried _BUILTIN_BLOCK_NAMES because a scan could run while
+        unable to reach the server, and falling back to nothing would let a
+        bucket folder latch onto a real row. Server-side that cannot happen --
+        this is a local SELECT -- so a built-in list would only be a second,
+        stale source of truth for something the operator controls on a page.
+        """
+        self.assertFalse(hasattr(collectionscan, "_BUILTIN_BLOCK_NAMES"))
+        self.assertFalse(hasattr(collectionscan, "_SKIP_ARTIST_NAMES"))
+        self.assertFalse(hasattr(collectionscan, "_VA_MB_UUIDS"))
+
+    def test_the_server_already_seeds_what_the_cli_hard_coded(self):
+        """This is why dropping the fallback costs nothing: m032 SEEDS
+        artist_blocks with the same names the CLI carries as built-ins, so a
+        brand-new database already blocks them. The CLI's copy was never the
+        only source of truth -- it was a second one, for a case (no server
+        reachable) that no longer exists.
+        """
+        for bucket in ("Various Artists", "VA", "V.A.", "Compilations",
+                       "#Compilations", "Non-Album",
+                       "Verschillende artiesten"):
+            with self.subTest(bucket=bucket):
+                self.assertTrue(
+                    collectionscan.is_blocked_dir(self.db, bucket),
+                    f"{bucket!r} is not blocked on a fresh database")
+
+    def test_a_real_artist_is_not_blocked_by_the_seed(self):
+        for name in ("Radiohead", "Various Cheeses", "Compilation Records"):
+            with self.subTest(name=name):
+                self.assertFalse(collectionscan.is_blocked_dir(self.db, name))
+
+    def test_an_emptied_blocklist_is_honoured_as_empty(self):
+        """An operator who deleted every row meant it."""
+        self.db.add_artist_block(name="Various Artists")
+        blocks = self.db.artist_blocks()
+        for row in blocks:
+            self.db.remove_artist_block(row["id"])
+        self.assertFalse(
+            collectionscan.is_blocked_dir(self.db, "Various Artists"))
+
+    def test_it_agrees_with_the_cli_over_the_builtin_corpus(self):
+        """The CLI's built-in list is what the operator's table was seeded
+        from. Blocking each of those names must make the new check answer the
+        way the CLI's did, or the first scan after deletion behaves differently
+        on exactly the folders this guard exists for."""
+        import importlib.util
+        import sys
+        from importlib.machinery import SourceFileLoader
+        cli_path = Path(__file__).resolve().parent.parent / "seekr"
+        if not cli_path.exists():
+            self.skipTest("the seekr CLI is gone; retire this test")
+        name = "_seekr_cli_under_test"
+        loader = SourceFileLoader(name, str(cli_path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        sys.modules[name] = cli
+        spec.loader.exec_module(cli)
+
+        for bucket in cli._BUILTIN_BLOCK_NAMES:
+            self.db.add_artist_block(name=bucket)
+        for probe in list(cli._BUILTIN_BLOCK_NAMES) + [
+                "VA", "v.a.", "various artists", "Radiohead", "Various Cheeses"]:
+            with self.subTest(probe=probe):
+                self.assertEqual(
+                    collectionscan.is_blocked_dir(self.db, probe),
+                    cli._is_skippable_collection_dir(probe),
+                    f"the blocklist check disagrees with the CLI on {probe!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

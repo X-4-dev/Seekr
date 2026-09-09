@@ -6,10 +6,13 @@ is configured — it never learns which — and decides: is this folder a bucket
 which artist is it, which album row does each directory match, and what should
 be marked owned.
 
-It imports `matching.py` DIRECTLY. That is the point of the whole exercise: the
-CLI hand-copied nine of its functions and eight had drifted, so the scan matched
-albums with a substantially older matcher than the rest of the server used, and
-two green test suites each validated their own copy while nothing compared them.
+It imports `matching.py` DIRECTLY. That is the point of the whole exercise. The
+CLI hand-copied ten of its functions; measured 2026-09-09, those copies actually
+AGREE with the originals (nine AST-identical, the tenth differing only in a type
+variable name). The problem was never that they disagreed -- it is that nothing
+enforced the agreement. Two green test suites each validated their own copy,
+nothing compared them, and one edit on either side would have broken it in
+silence. Deleting a copy is the only thing that removes that question.
 
 It calls `db` writers in-process rather than POSTing to the server it is part
 of. The endpoints stay for external callers; the scan simply stops taking the
@@ -24,7 +27,7 @@ import logging
 from typing import Callable, Optional
 
 import collectioninv
-from matching import find_matching_album
+from matching import find_matching_album, normalize_title
 
 log = logging.getLogger("seekr.collectionscan")
 
@@ -105,3 +108,36 @@ def match_album(
         return matched, "title"
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# The blocklist: which folders are buckets rather than artists
+# ---------------------------------------------------------------------------
+
+def is_blocked_dir(db, artist_name: str) -> bool:
+    """True for a non-artist bucket folder (compilations, various-artists,
+    beets' Non-Album) that must not be resolved or matched as a single artist.
+
+    Applied at the top of each per-folder worker, BEFORE name-binding. That
+    ordering is the whole point: a "Compilations" folder that reaches
+    name-binding latches onto a same-named monitored row, and every album under
+    it then reads back as not in that artist's discography.
+
+    Compared via `normalize_title`, NOT a looser fold. That is the folding the
+    server stores in `artist_blocks.match_key` and in `artists.normalized_name`,
+    and both sides must fold identically or a name blocked on the page would
+    not be blocked by the scan -- with nothing to tell the operator why.
+
+    **There is deliberately no built-in fallback list.** The CLI carried one
+    (`_BUILTIN_BLOCK_NAMES`) because a scan could run while unable to reach the
+    server, and falling back to nothing would let a bucket folder latch onto a
+    real row. Server-side that cannot happen: this is a local SELECT. A
+    built-in list would only be a second, stale source of truth for something
+    the operator controls on a page -- and an operator who deleted every row
+    meant it.
+    """
+    name = (artist_name or "").strip()
+    if not name:
+        return False
+    keys, _mb_ids = db.blocked_artist_keys()
+    return normalize_title(name) in keys
