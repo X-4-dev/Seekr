@@ -368,6 +368,57 @@ class RemoteStorage:
             _health[self._base] = (now, ok)
         return ok
 
+    def _get_json(self, path: str, params: Optional[dict] = None) -> dict:
+        """One authenticated GET to the agent, returning parsed JSON.
+
+        Every failure becomes OSError -- transport, non-200, unparseable body,
+        or a version this server does not speak. Returning a default from any
+        of them would let an unreachable agent read as an empty collection, and
+        the scan would then record signatures for folders it never looked at,
+        poisoning --incremental for every run after.
+
+        The version check is not defensive padding: the server and the agent
+        are separately deployed containers on different boxes, and they WILL be
+        different versions in practice. A payload shaped differently from what
+        inventory_from_json expects would come back as albums silently missing,
+        which reads exactly like a collection that shrank.
+        """
+        headers = {"X-API-Key": self._key} if self._key else {}
+        try:
+            resp = _get_session(self._base).get(
+                f"{self._base}{path}", params=params,
+                headers=headers, timeout=(5, 60))
+        except Exception as exc:
+            raise OSError(f"collection agent unreachable: {_describe(exc)}")
+        try:
+            if resp.status_code != 200:
+                raise OSError(
+                    f"collection agent returned HTTP {resp.status_code} "
+                    f"for {path}")
+            try:
+                payload = resp.json()
+            except Exception:
+                raise OSError(
+                    f"collection agent returned an unreadable body for {path}")
+        finally:
+            close = getattr(resp, "close", None)
+            if close is not None:
+                close()
+        got = payload.get("version")
+        if got != collectioninv.INVENTORY_VERSION:
+            raise OSError(
+                f"collection agent speaks inventory version {got!r}, this "
+                f"server speaks {collectioninv.INVENTORY_VERSION} — upgrade "
+                f"the lagging side rather than scanning across the mismatch")
+        return payload
+
+    def list_artist_dirs(self) -> list:
+        return list(self._get_json("/list").get("dirs") or [])
+
+    def inventory(self, artist_reldir: str) -> collectioninv.ArtistInventory:
+        return collectioninv.inventory_from_json(
+            self._get_json("/inventory", {"path": artist_reldir}))
+
     def _owned_rel(self, album: dict) -> Optional[str]:
         rel = album.get("path")
         if not (album.get("owned") and rel and pathsafe.is_safe_rel(rel)):

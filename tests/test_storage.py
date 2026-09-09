@@ -283,5 +283,225 @@ class LocalInventoryTest(unittest.TestCase):
         self.assertEqual(self.storage.inventory("Artist").albums, [])
 
 
+class _JsonResponse(_FakeResponse):
+    """A _FakeResponse that also answers .json(), which the describe methods
+    use and the byte-serving ones never did."""
+
+    def __init__(self, payload, status_code=200):
+        super().__init__(status_code=status_code)
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class RemoteInventoryTest(unittest.TestCase):
+    """RemoteStorage turns the agent's two describe endpoints into the same
+    answers LocalStorage gives in process.
+
+    Every failure becomes OSError. Returning a default would let an unreachable
+    agent read as an empty collection, and the scan would then record
+    signatures for folders it never looked at -- poisoning --incremental for
+    every run after.
+    """
+
+    def setUp(self):
+        self.session = _FakeSession()
+        patcher = patch.object(storage, "_get_session",
+                               return_value=self.session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.storage = storage.RemoteStorage(
+            db=None, base_url="http://agent:8266", key="k")
+
+    def _serve(self, payload, status_code=200):
+        self.session.next_response = _JsonResponse(payload, status_code)
+
+    def _ok_list(self, dirs):
+        return {"version": collectioninv.INVENTORY_VERSION, "dirs": dirs}
+
+    # --- list_artist_dirs ---------------------------------------------------
+
+    def test_it_lists_artist_dirs_from_the_agent(self):
+        self._serve(self._ok_list(["Aphex Twin", "Portishead"]))
+        self.assertEqual(self.storage.list_artist_dirs(),
+                         ["Aphex Twin", "Portishead"])
+
+    def test_it_sends_the_api_key(self):
+        self._serve(self._ok_list([]))
+        self.storage.list_artist_dirs()
+        self.assertEqual(
+            self.session.calls[-1]["headers"].get("X-API-Key"), "k")
+
+    def test_it_calls_the_list_endpoint(self):
+        self._serve(self._ok_list([]))
+        self.storage.list_artist_dirs()
+        self.assertEqual(self.session.calls[-1]["url"],
+                         "http://agent:8266/list")
+
+    # --- the version gate ---------------------------------------------------
+
+    def test_a_newer_agent_is_refused_not_half_read(self):
+        """A version we do not know means the payload may be shaped
+        differently. Reading it anyway would drop albums silently, and the scan
+        would record signatures for folders it mis-parsed."""
+        self._serve({"version": collectioninv.INVENTORY_VERSION + 1,
+                     "dirs": ["A"]})
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertIn(str(collectioninv.INVENTORY_VERSION), str(ctx.exception))
+
+    def test_an_older_agent_is_refused_too(self):
+        self._serve({"version": collectioninv.INVENTORY_VERSION - 1,
+                     "dirs": ["A"]})
+        with self.assertRaises(OSError):
+            self.storage.list_artist_dirs()
+
+    def test_a_payload_with_no_version_at_all_is_refused(self):
+        """An agent old enough to predate /list answers 404, but a proxy or a
+        stub could return a bare 200. Absent must not read as compatible."""
+        self._serve({"dirs": ["A"]})
+        with self.assertRaises(OSError):
+            self.storage.list_artist_dirs()
+
+    def test_the_refusal_names_both_versions(self):
+        self._serve({"version": 99, "dirs": []})
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertIn("99", str(ctx.exception))
+
+    # --- transport failure --------------------------------------------------
+
+    def test_a_non_200_raises_rather_than_returning_empty(self):
+        self._serve({}, status_code=503)
+        with self.assertRaises(OSError):
+            self.storage.list_artist_dirs()
+
+    def test_a_403_raises_rather_than_returning_empty(self):
+        """A transposed key is the single most likely misconfiguration here,
+        and it must not look like an empty collection."""
+        self._serve({}, status_code=403)
+        with self.assertRaises(OSError):
+            self.storage.list_artist_dirs()
+
+    def test_a_transport_failure_raises(self):
+        self.session.raise_exc = RuntimeError("connection reset")
+        with self.assertRaises(OSError):
+            self.storage.list_artist_dirs()
+
+    def test_the_tailnet_url_is_scrubbed_from_the_error(self):
+        """_describe exists so an agent URL never reaches the logs. The new
+        paths have to go through it too, or the scan's degraded report becomes
+        the leak the byte paths were careful to avoid."""
+        self.session.raise_exc = RuntimeError(
+            "connection to http://agent:8266 reset")
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIn("agent:8266", str(ctx.exception))
+
+    # --- inventory ----------------------------------------------------------
+
+    def _inv_payload(self):
+        return {
+            "version": collectioninv.INVENTORY_VERSION,
+            "reldir": "Artist", "name": "Artist",
+            "albums": [{
+                "title": "Album", "year": 1997,
+                "reldir": "Artist/Album (1997)",
+                "signature": [1, 4, 100],
+                "files": [["01.flac", 4, 1.0]],
+            }],
+        }
+
+    def test_inventory_round_trips_the_payload(self):
+        self._serve(self._inv_payload())
+        inv = self.storage.inventory("Artist")
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertEqual(inv.albums[0].year, 1997)
+
+    def test_inventory_passes_the_path_as_a_query_param(self):
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist")
+        self.assertEqual(self.session.calls[-1]["url"],
+                         "http://agent:8266/inventory")
+        self.assertEqual(self.session.calls[-1]["params"], {"path": "Artist"})
+
+    def test_the_signature_arrives_as_a_tuple(self):
+        """A list would never compare equal to the cached signature, so
+        --incremental would silently never skip anything on a remote scan."""
+        self._serve(self._inv_payload())
+        inv = self.storage.inventory("Artist")
+        self.assertIsInstance(inv.albums[0].signature, tuple)
+
+    def test_manifest_entries_arrive_as_tuples(self):
+        self._serve(self._inv_payload())
+        inv = self.storage.inventory("Artist")
+        self.assertIsInstance(inv.albums[0].files[0], tuple)
+
+    def test_a_404_inventory_raises(self):
+        """The agent 404s a directory that is not there. That is a real answer
+        about a folder the listing named, so it is an error, not emptiness."""
+        self._serve({}, status_code=404)
+        with self.assertRaises(OSError):
+            self.storage.inventory("Nobody")
+
+    def test_inventory_checks_the_version_too(self):
+        payload = self._inv_payload()
+        payload["version"] = collectioninv.INVENTORY_VERSION + 1
+        self._serve(payload)
+        with self.assertRaises(OSError):
+            self.storage.inventory("Artist")
+
+    def test_one_request_per_artist_directory(self):
+        """The whole point of the inventory shape: not one per album, and not
+        one per file."""
+        self._serve(self._inv_payload())
+        before = len(self.session.calls)
+        self.storage.inventory("Artist")
+        self.assertEqual(len(self.session.calls) - before, 1)
+
+
+class BothBackendsAgreeTest(unittest.TestCase):
+    """The local and remote paths must produce the SAME inventory for the same
+    tree. This is the guard that keeps the two images honest once the CLI is
+    gone -- and the direct replacement for the comparison the duplicated
+    matcher never had.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        p = self.root / "Portishead" / "Dummy (1994)" / "01 one.mp3"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"0123456789")
+
+    def test_the_same_tree_yields_the_same_inventory_either_way(self):
+        local = storage.LocalStorage(self.root).inventory("Portishead")
+
+        # The remote path, fed the agent's own serialisation of that tree.
+        wire = collectioninv.inventory_to_json(
+            collectioninv.inventory_for_artist_dir(self.root, "Portishead"))
+        session = _FakeSession()
+        session.next_response = _JsonResponse(wire)
+        with patch.object(storage, "_get_session", return_value=session):
+            remote = storage.RemoteStorage(
+                db=None, base_url="http://agent:8266", key="k",
+            ).inventory("Portishead")
+
+        self.assertEqual(local, remote)
+
+    def test_both_list_the_same_artist_dirs(self):
+        local = storage.LocalStorage(self.root).list_artist_dirs()
+        session = _FakeSession()
+        session.next_response = _JsonResponse(
+            {"version": collectioninv.INVENTORY_VERSION, "dirs": local})
+        with patch.object(storage, "_get_session", return_value=session):
+            remote = storage.RemoteStorage(
+                db=None, base_url="http://agent:8266", key="k",
+            ).list_artist_dirs()
+        self.assertEqual(local, remote)
+
+
 if __name__ == "__main__":
     unittest.main()
