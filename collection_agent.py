@@ -181,6 +181,49 @@ def stat(
     return {"size": st.st_size, "mtime": st.st_mtime}
 
 
+def _resolve_dir(rel: str) -> Optional[Path]:
+    """The absolute path for a collection-relative DIRECTORY request, or None
+    when it is unsafe or not a directory.
+
+    The twin of _resolve, which requires a regular file. Both go through the
+    shared pathsafe.resolve_under, so the file and directory endpoints refuse
+    the same class of hostile path and cannot drift apart."""
+    resolved = pathsafe.resolve_under(_root(), rel)
+    if resolved is None or not resolved.is_dir():
+        return None
+    return resolved
+
+
+@app.get("/inventory")
+def inventory(
+    path: str = Query(...),
+    x_api_key: Optional[str] = Header(default=None),
+):
+    """One artist directory's albums, tags, signatures and file manifests.
+
+    The parse happens HERE, next to the files, not on the server. Two reasons,
+    both measured: duration comes from the decoded audio header rather than a
+    tag, and ID3v1/APEv2 live at the file TAIL, so a server reading file heads
+    over Range GETs would parse some albums wrong in silence — and it would
+    cost one request per file across the whole collection rather than one per
+    artist directory.
+
+    A missing directory is 404, never an empty inventory. The two must not look
+    the same: an unmounted collection would otherwise read to the scan as an
+    emptied one, and the scan would cache that as fact.
+
+    Auth is checked before the path is resolved, so a wrong key cannot be used
+    to probe which directories exist.
+    """
+    denied = _auth_error(x_api_key)
+    if denied is not None:
+        return denied
+    if _resolve_dir(path) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return collectioninv.inventory_to_json(
+        collectioninv.inventory_for_artist_dir(_root(), path))
+
+
 @app.get("/list")
 def list_dirs(x_api_key: Optional[str] = Header(default=None)):
     """The collection's top-level artist directories.

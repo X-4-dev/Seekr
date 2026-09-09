@@ -5,6 +5,7 @@ source. Driven through Starlette's TestClient against a temp collection dir."""
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -213,6 +214,118 @@ class ListEndpointTest(CollectionAgentTest):
         os.environ.pop("SEEKR_COLLECTION_KEY", None)
         r = self.client.get("/list", headers={"X-API-Key": _KEY})
         self.assertEqual(r.status_code, 503)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class InventoryEndpointTest(CollectionAgentTest):
+    """/inventory parses one artist directory next to the files.
+
+    The parse happens on this side, not the server's, because duration comes
+    from the decoded audio header rather than a tag and ID3v1/APEv2 live at the
+    file tail -- a server reading file heads over Range GETs would parse some
+    albums wrong in silence.
+    """
+
+    def _get(self, path, key=_KEY):
+        return self.client.get("/inventory", params={"path": path},
+                               headers={"X-API-Key": key})
+
+    def test_inventory_returns_the_artists_albums(self):
+        r = self._get("Portishead")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["version"], collectioninv.INVENTORY_VERSION)
+        self.assertEqual(body["name"], "Portishead")
+        self.assertEqual(len(body["albums"]), 1)
+        album = body["albums"][0]
+        self.assertEqual(album["title"], "Dummy")
+        self.assertEqual(album["year"], 1994)
+        self.assertEqual(album["reldir"], "Portishead/Dummy (1994)")
+
+    def test_the_file_manifest_rides_along(self):
+        album = self._get("Portishead").json()["albums"][0]
+        self.assertEqual([f[0] for f in album["files"]], ["01 one.mp3"])
+        self.assertEqual(album["files"][0][1], 10)
+
+    def test_the_signature_rides_along(self):
+        album = self._get("Portishead").json()["albums"][0]
+        self.assertEqual(album["signature"][0], 1)     # one audio file
+        self.assertEqual(album["signature"][1], 10)    # ten bytes
+
+    def test_the_payload_round_trips_through_the_parser(self):
+        """The server rebuilds this with inventory_from_json, so the endpoint
+        and the parser have to agree -- they are the two halves of one wire
+        contract and they live in different containers."""
+        inv = collectioninv.inventory_from_json(self._get("Portishead").json())
+        self.assertEqual(inv.name, "Portishead")
+        self.assertEqual(inv.albums[0].title, "Dummy")
+        self.assertIsInstance(inv.albums[0].signature, tuple)
+        self.assertIsInstance(inv.albums[0].files[0], tuple)
+
+    def _plant_outside(self) -> str:
+        """A REAL artist directory just outside the collection root.
+
+        Without this the traversal tests are vacuous: "../etc" does not exist
+        as a directory on Windows, so the endpoint 404s whether or not the
+        containment check is there, and the test passes for the wrong reason.
+        Measured — removing pathsafe.resolve_under left the whole class green.
+        The escape target has to EXIST for the guard to be the only thing
+        stopping it.
+        """
+        outside = Path(self._tmp.name).parent / "agent-traversal-target"
+        (outside / "Album (2001)").mkdir(parents=True, exist_ok=True)
+        (outside / "Album (2001)" / "01.mp3").write_bytes(b"0123456789")
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        return outside.name
+
+    def test_a_traversal_path_to_a_real_directory_is_refused(self):
+        name = self._plant_outside()
+        # Sanity: the target really is reachable on disk from the root.
+        self.assertTrue((self.root / ".." / name).resolve().is_dir())
+        self.assertEqual(self._get(f"../{name}").status_code, 404)
+
+    def test_a_deeper_traversal_to_a_real_directory_is_refused(self):
+        name = self._plant_outside()
+        self.assertEqual(
+            self._get(f"Portishead/../../{name}").status_code, 404)
+
+    def test_a_backslash_path_is_refused(self):
+        """pathsafe rejects backslashes outright: on Windows they are
+        separators, so a syntactic gate that only knew about "/" would let a
+        Windows-hosted agent be walked out of its root."""
+        name = self._plant_outside()
+        self.assertEqual(self._get(f"..\\{name}").status_code, 404)
+
+    def test_an_absolute_path_to_a_real_directory_is_refused(self):
+        name = self._plant_outside()
+        absolute = str(Path(self._tmp.name).parent / name)
+        self.assertEqual(self._get(absolute).status_code, 404)
+
+    def test_a_file_is_not_an_artist_directory(self):
+        (self.root / "loose.mp3").write_bytes(b"0123456789")
+        self.assertEqual(self._get("loose.mp3").status_code, 404)
+
+    def test_a_missing_directory_is_404_not_an_empty_inventory(self):
+        """404 and "an artist with no albums" must not look the same: the
+        second would let an unmounted collection read as an emptied one, and
+        the scan would cache that as fact."""
+        self.assertEqual(self._get("Nobody").status_code, 404)
+
+    def test_inventory_is_403_with_the_wrong_key(self):
+        self.assertEqual(self._get("Portishead", key="wrong").status_code, 403)
+
+    def test_inventory_is_403_with_no_key_header_at_all(self):
+        r = self.client.get("/inventory", params={"path": "Portishead"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_inventory_is_503_when_the_agent_has_no_key_configured(self):
+        os.environ.pop("SEEKR_COLLECTION_KEY", None)
+        self.assertEqual(self._get("Portishead").status_code, 503)
+
+    def test_auth_is_checked_before_the_path_is_resolved(self):
+        """A 404 for a wrong key would leak which directories exist to anyone
+        who can reach the port."""
+        self.assertEqual(self._get("Nobody", key="wrong").status_code, 403)
 
 
 if __name__ == "__main__":
