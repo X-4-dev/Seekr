@@ -30,7 +30,15 @@ RUN apt-get update \
 COPY collection_agent.py pathsafe.py collectioninv.py ./
 # The seekr CLI is a self-contained single file; put it on PATH so operators can
 # `docker exec -it collection-agent seekr scan` (and sync/own/etc.).
+#
+# BEING REPLACED by seekr-agent below. It stays only until the differential
+# (P6) has run: it is the only thing that can produce the reference answer that
+# run compares against, so deleting it first destroys the oracle.
 COPY seekr /usr/local/bin/seekr
+# Its replacement: one HTTP call per command, no matcher, no tag reading, and
+# no import from the project it talks to. `docker exec collection-agent
+# seekr-agent scan` drives the SERVER-side scan rather than running one here.
+COPY collection-agent/seekr-agent /usr/local/bin/seekr-agent
 COPY collection-agent/run.sh ./
 
 # Diagnostics suite (`docker exec collection-agent seekr-diag …`) with the
@@ -40,8 +48,8 @@ COPY matching.py ./
 COPY diagnostics/ ./diagnostics/
 COPY diagnostics/seekr-diag /usr/local/bin/seekr-diag
 
-RUN sed -i 's/\r$//' run.sh /usr/local/bin/seekr /usr/local/bin/seekr-diag \
-    && chmod +x run.sh /usr/local/bin/seekr /usr/local/bin/seekr-diag
+RUN sed -i 's/\r$//' run.sh /usr/local/bin/seekr /usr/local/bin/seekr-agent /usr/local/bin/seekr-diag \
+    && chmod +x run.sh /usr/local/bin/seekr /usr/local/bin/seekr-agent /usr/local/bin/seekr-diag
 
 # Byte-serving agent (proxied by the Seekr server over the tailnet).
 EXPOSE 8266
