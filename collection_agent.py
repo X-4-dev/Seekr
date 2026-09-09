@@ -33,9 +33,16 @@ from typing import Iterator, Optional
 from fastapi import FastAPI, Header, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
+import collectioninv
 import pathsafe
 
 log = logging.getLogger("seekr.collection_agent")
+
+#: The inventory payload shape this agent speaks, reported on /list and
+#: /inventory. The server refuses a version it does not know rather than
+#: reading a truncated inventory as "the collection shrank" — these are
+#: separately deployed containers on different boxes and they WILL diverge.
+_AGENT_API_VERSION = collectioninv.INVENTORY_VERSION
 
 _CHUNK = 64 * 1024
 
@@ -172,6 +179,30 @@ def stat(
     except OSError:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return {"size": st.st_size, "mtime": st.st_mtime}
+
+
+@app.get("/list")
+def list_dirs(x_api_key: Optional[str] = Header(default=None)):
+    """The collection's top-level artist directories.
+
+    The server's scan enumerates the collection with this and then asks for one
+    /inventory per entry, so a full remote scan costs roughly one request per
+    artist directory rather than one per album or one per file.
+
+    An unreadable root comes back as an empty list here — the observer reports
+    what it can see. Telling an empty collection from an unreachable one is the
+    SERVER's job (storage.RemoteStorage raises OSError on a non-200 or a
+    transport failure), because that is where the consequence lands: a scan
+    that cannot tell them apart records signatures for folders it never looked
+    at, and the miss is then permanent.
+    """
+    denied = _auth_error(x_api_key)
+    if denied is not None:
+        return denied
+    return {
+        "version": _AGENT_API_VERSION,
+        "dirs": collectioninv.list_artist_dirs(_root()),
+    }
 
 
 @app.get("/read")

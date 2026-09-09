@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
     _HAS_TESTCLIENT = False
 
 import collection_agent
+import collectioninv
 
 _KEY = "shared-secret"
 _ENV_VARS = (
@@ -166,6 +167,52 @@ class CollectionAgentTest(unittest.TestCase):
     def test_stat_requires_key(self):
         r = self.client.get(f"/stat?path={self._TRACK}")
         self.assertEqual(r.status_code, 403)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListEndpointTest(CollectionAgentTest):
+    """/list enumerates the collection's top level.
+
+    The scan calls this once and then asks for one /inventory per entry, so a
+    full remote scan costs roughly one request per artist directory.
+    """
+
+    def test_list_returns_artist_dirs(self):
+        (self.root / "Aphex Twin").mkdir()
+        r = self.client.get("/list", headers={"X-API-Key": _KEY})
+        self.assertEqual(r.status_code, 200)
+        # Portishead comes from the shared setUp fixture.
+        self.assertEqual(r.json()["dirs"], ["Aphex Twin", "Portishead"])
+
+    def test_list_reports_the_inventory_version(self):
+        r = self.client.get("/list", headers={"X-API-Key": _KEY})
+        self.assertEqual(r.json()["version"],
+                         collectioninv.INVENTORY_VERSION)
+
+    def test_loose_files_are_not_artists(self):
+        (self.root / "loose.mp3").write_bytes(b"0123456789")
+        r = self.client.get("/list", headers={"X-API-Key": _KEY})
+        self.assertEqual(r.json()["dirs"], ["Portishead"])
+
+    def test_dotfiles_are_skipped(self):
+        (self.root / ".Trash-1000").mkdir()
+        r = self.client.get("/list", headers={"X-API-Key": _KEY})
+        self.assertEqual(r.json()["dirs"], ["Portishead"])
+
+    def test_list_is_403_with_the_wrong_key(self):
+        r = self.client.get("/list", headers={"X-API-Key": "wrong"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_list_is_403_with_no_key_header_at_all(self):
+        r = self.client.get("/list")
+        self.assertEqual(r.status_code, 403)
+
+    def test_list_is_503_when_the_agent_has_no_key_configured(self):
+        """Fail closed, exactly as /stat and /read do: an agent with no key is
+        misconfigured, not open."""
+        os.environ.pop("SEEKR_COLLECTION_KEY", None)
+        r = self.client.get("/list", headers={"X-API-Key": _KEY})
+        self.assertEqual(r.status_code, 503)
 
 
 if __name__ == "__main__":
