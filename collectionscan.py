@@ -33,6 +33,7 @@ import collectioninv
 import db as db_module
 import referenceset
 from matching import (
+    _classify_no_match,
     _name_matches_credit,
     _search_exactness_holds,
     find_matching_album,
@@ -719,8 +720,11 @@ def _own_matched_albums(
     db, inv, artist_ids: list, *,
     dry_run: bool, stats: dict, resolve_tag_id=None,
     xref=None, global_lookup=None,
-) -> set:
+):
     """Match every album directory under one artist folder and own what hits.
+
+    Returns ``(matched_reldirs, pooled_candidates)``. The pool is handed back
+    so the caller can attribute a no-match to a cause without re-querying.
 
     Returns the set of album reldirs that matched at least one row. Only those
     are cached: a folder that matched nothing is never recorded, so the next
@@ -733,6 +737,9 @@ def _own_matched_albums(
     as wanted.
     """
     candidates = {aid: db.get_albums_for_artist(aid) for aid in artist_ids}
+    # Pooled across every artist this folder bound to, so a near-miss under one
+    # collaborator is not mis-reported as an empty discography.
+    pooled = [row for aid in artist_ids for row in (candidates.get(aid) or [])]
 
     pending_own: list = []          # (album_id, path) for set_owned_bulk
     pending_files: list = []        # (album_id, files)
@@ -815,7 +822,7 @@ def _own_matched_albums(
     if dry_run:
         for album_id, path in pending_own:
             log.info("[DRY] would own album_id=%s path=%s", album_id, path)
-        return matched_dirs
+        return matched_dirs, pooled
 
     # Genres and manifests are pushed for every matched row whether or not it
     # was already owned, so a re-scan after re-tagging refreshes them.
@@ -831,7 +838,7 @@ def _own_matched_albums(
     # the batch.
     for album_id, rg_id in pending_rg:
         db.set_album_release_group_id(album_id, rg_id)
-    return matched_dirs
+    return matched_dirs, pooled
 
 
 def run_scan(
@@ -868,6 +875,12 @@ def run_scan(
     stats: dict = {}
     degraded: dict = {}
     unmatched: list = []
+    # Why each folder fell back from its tags to a name search, or resolved to
+    # nothing at all. The resolver already produces these -- the CLI exposed
+    # them as `import-collection --fallback-report` -- and without them a
+    # folder that failed to bind is reported only as "unresolved", which says
+    # what happened and not why.
+    fallback: list = []
 
     try:
         artist_dirs = storage_backend.list_artist_dirs()
@@ -955,9 +968,14 @@ def run_scan(
         if tag_first or not artist_ids:
             tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
             resolved = []
+            reasons: list = []
             if lookups is not None and (tag_ids or add_artists):
                 resolved = resolve_artist_identity(
-                    db, lookups, inv.name, tag_ids, stats=stats)
+                    db, lookups, inv.name, tag_ids,
+                    reasons=reasons if diagnose else None, stats=stats)
+            if reasons:
+                with stats_lock:
+                    fallback.append((inv.name, sorted(reasons)))
             artist_ids = _existing_artist_ids(db, resolved)
             if not artist_ids and add_artists and resolved and not dry_run:
                 artist_ids = _add_resolved(
@@ -970,7 +988,7 @@ def run_scan(
                 degraded.setdefault("unresolved", []).append(inv.name)
             return
 
-        matched = _own_matched_albums(
+        matched, pooled = _own_matched_albums(
             db, inv, artist_ids, dry_run=dry_run, stats=stats,
             xref=xref, global_lookup=global_lookup)
 
@@ -981,10 +999,20 @@ def run_scan(
                 (a.reldir, a.signature) for a in inv.albums
                 if a.reldir in matched and a.signature)
         if diagnose:
-            with stats_lock:
-                for a in inv.albums:
-                    if a.reldir not in matched:
-                        unmatched.append((inv.name, a.title, a.year))
+            # Attribute each no-match to its cause rather than only listing it.
+            # "which guard or gap was responsible" is the actionable half, and
+            # it is the reason the flag is worth running: a run reporting 400
+            # unmatched albums is noise, one reporting "312 digit-mismatch" is
+            # a fix.
+            for a in inv.albums:
+                if a.reldir in matched:
+                    continue
+                diag = _classify_no_match(a.title, a.year, pooled)
+                with stats_lock:
+                    unmatched.append(
+                        (inv.name, a.title, a.year, diag.reason,
+                         diag.closest, round(diag.ratio, 3)))
+                    _bump(stats, f"no_match__{diag.reason}")
 
     # ONE pool for the whole scan, never one per artist. A pool per artist
     # leaks a SQLite connection per thread and exhausts file descriptors --
@@ -1006,7 +1034,8 @@ def run_scan(
     if fresh_signatures and not dry_run:
         db.set_scan_signatures(root_key, fresh_signatures)
 
-    return _summary(stats, degraded, unmatched, total, dry_run=dry_run)
+    return _summary(stats, degraded, unmatched, fallback, total,
+                    dry_run=dry_run)
 
 
 def _add_resolved(
@@ -1090,7 +1119,8 @@ def _reference_set_from_inventory(inv) -> Optional[dict]:
     return referenceset.build("collection", releases)
 
 
-def _summary(stats, degraded, unmatched, total, *, dry_run: bool) -> dict:
+def _summary(stats, degraded, unmatched, fallback, total, *,
+             dry_run: bool) -> dict:
     """The run's outcome, capped so a 600k-track scan cannot render a page
     that has to be scrolled past to reach the numbers.
 
@@ -1108,4 +1138,17 @@ def _summary(stats, degraded, unmatched, total, *, dry_run: bool) -> dict:
         "degraded_counts": {k: len(v) for k, v in sorted(degraded.items())},
         "unmatched": sorted(unmatched)[:MAX_RESULT_NAMES],
         "unmatched_total": len(unmatched),
+        # The no-match causes, lifted out of `stats` so the renderer is handed
+        # a breakdown rather than left to parse stat-key prefixes. "312 albums
+        # matched nothing" is noise; "312 digit-mismatch" is a fix.
+        "no_match_causes": {
+            key[len("no_match__"):]: value
+            for key, value in sorted(stats.items())
+            if key.startswith("no_match__")
+        },
+        # The CLI wrote this to a TSV via --fallback-report. Here it rides in
+        # the summary, so it reaches the page and the API without an operator
+        # having to know a flag exists.
+        "fallback": sorted(fallback)[:MAX_RESULT_NAMES],
+        "fallback_total": len(fallback),
     }

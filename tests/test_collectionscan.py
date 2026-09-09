@@ -19,6 +19,8 @@ from db import Database
 
 
 _RG = "11111111-2222-3333-4444-555555555555"
+_MBID_404 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+_VA_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
 
 
 def _obs(title, year=None, **kw):
@@ -977,6 +979,173 @@ class TierDifferentialTest(unittest.TestCase):
                 self.assertEqual(
                     (mine[0]["id"], mine[1]) if mine else None,
                     (theirs[0]["id"], theirs[1]) if theirs else None)
+
+class DiagnoseTest(unittest.TestCase):
+    """--diagnose attributes each no-match to a CAUSE, not just a name.
+
+    "312 albums matched nothing" is noise. "312 digit-mismatch" is a fix. The
+    classifier is what makes the flag worth the run, and it is the half that
+    would have been lost with the CLI -- it lived nowhere else.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+
+    def _artist(self, name, sid="1"):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=sid, name=name)
+        return aid
+
+    def _album(self, aid, title, year=None):
+        self.db.upsert_albums(aid, [{
+            "title": title, "year": year, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None}])
+
+    def _run(self, tree, **kw):
+        kw.setdefault("add_artists", False)
+        kw.setdefault("diagnose", True)
+        return collectionscan.run_scan(
+            None, self.db, _FakeStorage(tree), **kw)
+
+    def test_an_empty_discography_is_named_as_such(self):
+        self._artist("Radiohead")
+        summary = self._run({"Radiohead": [("Kid A", {"year": 2000})]})
+        self.assertEqual(
+            summary["stats"].get("no_match__empty-discography"), 1)
+
+    def test_a_digit_mismatch_is_named_as_such(self):
+        """The guard that stops "Volume 7" matching "Volume 8" is doing its
+        job; the operator needs to see that it fired rather than guess. Two
+        titles at ratio 0.95 that deliberately did not match is exactly the
+        case a bare "no match" tells you nothing about."""
+        aid = self._artist("Various Bootlegs")
+        self._album(aid, "Live Sessions Volume 8")
+        summary = self._run(
+            {"Various Bootlegs": [("Live Sessions Volume 7", {})]})
+        self.assertEqual(summary["stats"].get("no_match__digit-mismatch"), 1)
+
+    def test_an_unmatchable_title_is_named_as_such(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        summary = self._run({"Radiohead": [("!!!", {})]})
+        self.assertEqual(
+            summary["stats"].get("no_match__unmatchable-title"), 1)
+
+    def test_the_report_carries_the_cause_and_the_closest_candidate(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Retrospective 1995", 2001)
+        summary = self._run(
+            {"Radiohead": [("Retrospective 1994", {"year": 2001})]})
+        self.assertEqual(len(summary["unmatched"]), 1)
+        artist, title, year, reason, closest, ratio = summary["unmatched"][0]
+        self.assertEqual(artist, "Radiohead")
+        self.assertEqual(title, "Retrospective 1994")
+        self.assertEqual(reason, "digit-mismatch")
+        self.assertEqual(closest, "Retrospective 1995")
+        self.assertGreater(ratio, 0.9)
+
+    def test_candidates_are_POOLED_across_every_bound_artist(self):
+        """A near-miss under one collaborator must not be reported as an empty
+        discography just because the first artist held nothing."""
+        aid = self._artist("Split Folder", sid="1")
+        self._album(aid, "Retrospective 1995", 2001)
+        summary = self._run(
+            {"Split Folder": [("Retrospective 1994", {"year": 2001})]})
+        _a, _t, _y, reason, closest, _r = summary["unmatched"][0]
+        self.assertNotEqual(reason, "empty-discography")
+        self.assertEqual(closest, "Retrospective 1995")
+
+    def test_without_diagnose_no_causes_are_computed(self):
+        """The classifier re-walks every candidate by character similarity, so
+        it is opt-in."""
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        summary = self._run({"Radiohead": [("Nope", {})]}, diagnose=False)
+        self.assertEqual(summary["unmatched"], [])
+        self.assertFalse([k for k in summary["stats"]
+                          if k.startswith("no_match__")])
+
+class FallbackReportTest(unittest.TestCase):
+    """WHY a folder fell back from its tags, not just that it did.
+
+    The CLI exposed this as `import-collection --fallback-report <path>`, a TSV
+    of every album that did not bind to an artist id with the reason. Without
+    it a folder that failed to bind reports only as "unresolved", which says
+    what happened and not why -- and the five reasons are actionable in
+    different directions: va_uuid is correct behaviour, api_failure is
+    transient, mb_404 is a dead id, name_mismatch is a collision guard doing
+    its job, and unknown_format is a tagging problem.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+
+    class _Lookups:
+        """Every lookup misses, so every tag id produces a reason."""
+
+        def mb_artist(self, mb_id):
+            return None
+
+        def deezer_artist(self, deezer_id):
+            return None
+
+        def discogs_artist(self, discogs_id):
+            return None
+
+        def search_discogs(self, name):
+            return None
+
+        def mb_release_group_xref(self, rg_id):
+            return None
+
+    def _run(self, tree, **kw):
+        kw.setdefault("add_artists", False)
+        kw.setdefault("diagnose", True)
+        kw.setdefault("lookups", self._Lookups())
+        return collectionscan.run_scan(
+            None, self.db, _FakeStorage(tree), **kw)
+
+    def test_a_dead_musicbrainz_id_is_reported_with_its_reason(self):
+        summary = self._run({"Nobody": [
+            ("Album", {"artist_ids": [_MBID_404]})]})
+        self.assertEqual(summary["fallback_total"], 1)
+        name, reasons = summary["fallback"][0]
+        self.assertEqual(name, "Nobody")
+        self.assertIn(f"{_MBID_404}:mb_404", reasons)
+
+    def test_an_unrecognised_id_format_is_reported(self):
+        summary = self._run({"Nobody": [
+            ("Album", {"artist_ids": ["not-an-id"]})]})
+        _n, reasons = summary["fallback"][0]
+        self.assertIn("not-an-id:unknown_format", reasons)
+
+    def test_the_various_artists_uuid_is_reported_as_such(self):
+        """Correct behaviour, not a failure -- but the operator should be able
+        to tell it apart from a dead id at a glance."""
+        summary = self._run({"Nobody": [
+            ("Album", {"artist_ids": [_VA_MBID]})]})
+        _n, reasons = summary["fallback"][0]
+        self.assertIn(f"{_VA_MBID}:va_uuid", reasons)
+
+    def test_a_folder_whose_tags_all_resolved_reports_nothing(self):
+        summary = self._run({"Nobody": [("Album", {})]})
+        self.assertEqual(summary["fallback_total"], 0)
+
+    def test_reasons_are_only_collected_under_diagnose(self):
+        """Same discipline as the no-match classifier: opt-in, so an ordinary
+        run pays nothing for a report nobody asked for."""
+        summary = self._run(
+            {"Nobody": [("Album", {"artist_ids": ["not-an-id"]})]},
+            diagnose=False)
+        self.assertEqual(summary["fallback_total"], 0)
 
 
 if __name__ == "__main__":

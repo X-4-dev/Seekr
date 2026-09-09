@@ -8248,6 +8248,54 @@ class ScanPageTest(_RouteFixture):
         r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
         self.assertNotIn("100.64.0.38", r.text)
 
+    def test_the_panel_shows_WHY_albums_matched_nothing(self):
+        """The breakdown is the point of --diagnose. A list of 300 album names
+        is noise; "312 digit-mismatch" is a fix."""
+        summary = {"dry_run": False, "artist_dirs": 3,
+                   "stats": {"no_match__digit-mismatch": 12},
+                   "no_match_causes": {"digit-mismatch": 12},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [["A", "Vol 7", 1999, "digit-mismatch",
+                                  "Vol 8", 0.95]],
+                   "unmatched_total": 12,
+                   "fallback": [], "fallback_total": 0}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "diagnose": "on"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("Why 12 album(s) matched nothing", r.text)
+        self.assertIn("digit mismatch", r.text)
+        self.assertIn("closest Vol 8", r.text)
+
+    def test_the_panel_shows_the_fallback_reasons(self):
+        """The old `import-collection --fallback-report` TSV, on the page."""
+        summary = {"dry_run": False, "artist_dirs": 1, "stats": {},
+                   "no_match_causes": {},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [], "unmatched_total": 0,
+                   "fallback": [["Some Artist", ["abc:mb_404"]]],
+                   "fallback_total": 1}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("whose tags did not resolve", r.text)
+        self.assertIn("mb_404", r.text)
+
+    def test_an_old_style_unmatched_row_still_renders(self):
+        """A summary from before the classifier landed carries 3-tuples. The
+        panel must not 500 on one -- a stored last-run state survives a
+        restart, and a deploy is exactly when it would be read."""
+        summary = {"dry_run": False, "artist_dirs": 1, "stats": {},
+                   "no_match_causes": {},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [["A", "Album", 1999]], "unmatched_total": 1,
+                   "fallback": [], "fallback_total": 0}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Album", r.text)
+
     def test_the_nav_links_the_page_for_an_admin(self):
         r = self.client.get("/ui/scan", headers=_HEADERS)
         self.assertIn('href="/ui/scan"', r.text)

@@ -80,6 +80,11 @@ LADDER_FUNCTIONS = [
     ("_name_matches_bare", "_name_matches_bare"),
     ("_name_matches_credit", "_name_matches_credit"),
     ("_search_exactness_holds", "_search_exactness_holds"),
+    # The no-match classifier, moved for the same reason: it was CLI-only, it
+    # reads this module's own thresholds, and the file it lived in is being
+    # deleted. Actively used -- `scan --diagnose` appears three times in the
+    # operator's shell history on the collection host.
+    ("_classify_no_match", "_classify_no_match"),
 ]
 
 #: (name in `seekr`, name in `collectioninv.py`) for module-level constants
@@ -103,6 +108,15 @@ PORTED_CONSTANTS = [
     ("_VORBIS_RELEASE_GROUP_ID", "_VORBIS_RELEASE_GROUP_ID"),
     ("_VORBIS_ALBUM_ID", "_VORBIS_ALBUM_ID"),
     ("_TRACK_SIGNAL_FILE_CAP", "TRACK_SIGNAL_FILE_CAP"),
+]
+
+#: Constants the no-match classifier reads. FUZZY_RATIO and MIN_FUZZY_LEN were
+#: already in matching.py and were verified equal to the CLI's before the move;
+#: NEAR_MISS_RATIO came with it.
+LADDER_CONSTANTS = [
+    ("NEAR_MISS_RATIO", "NEAR_MISS_RATIO"),
+    ("FUZZY_RATIO", "FUZZY_RATIO"),
+    ("MIN_FUZZY_LEN", "MIN_FUZZY_LEN"),
 ]
 
 
@@ -372,7 +386,12 @@ class LadderPortFidelityTest(unittest.TestCase):
         if not cls.cli_path.exists():
             raise unittest.SkipTest(
                 "the seekr CLI is gone -- delete this guard with it")
-        renames = {"_strip_disambiguation": "strip_disambiguation"}
+        # `_T` is the CLI's type variable; matching.py's is `T`. It appears in
+        # a body annotation (`best: Optional[_T] = None`), not only in
+        # signatures, so the comparison has to know about it. Both are type
+        # variables, so this can never mask a real difference.
+        renames = {"_strip_disambiguation": "strip_disambiguation",
+                   "_T": "T"}
         cls.cli = _function_bodies(cls.cli_path, renames)
         cls.new = _function_bodies(_REPO / "matching.py")
 
@@ -425,5 +444,55 @@ class LadderPortFidelityTest(unittest.TestCase):
                         self.fail(f"matching.{fn}({a!r}, {b!r}) disagrees "
                                   f"with the CLI")
 
+    def test_the_classifier_constants_match(self):
+        for old, new in LADDER_CONSTANTS:
+            with self.subTest(constant=old):
+                self.assertEqual(_constants(self.cli_path)[old],
+                                 _constants(_REPO / "matching.py")[new])
+
+    def test_the_classifier_agrees_with_the_cli_on_real_inputs(self):
+        """Structural equality is not enough: the classifier reads three
+        thresholds and returns a NamedTuple, and a missed constant would give
+        byte-identical source and different verdicts."""
+        import importlib.util
+        import random
+        import sys
+        from importlib.machinery import SourceFileLoader
+
+        import matching
+
+        name = "_seekr_cli_under_test"
+        loader = SourceFileLoader(name, str(self.cli_path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        sys.modules[name] = cli
+        spec.loader.exec_module(cli)
+
+        random.seed(99)
+        words = ["demos", "vol", "volume", "1", "2", "7", "8", "live", "!!!",
+                 "northwest", "nortwes", "greatest", "hits", "untitled",
+                 "sessions", "abcdefg", "abcdefx", "retrospective", "1994"]
+
+        def title():
+            return " ".join(random.choice(words)
+                            for _ in range(random.randint(1, 4))).strip()
+
+        for _ in range(600):
+            local = title()
+            year = random.choice([None, 1997, 2000])
+            candidates = [{"title": title(),
+                           "year": random.choice([None, 1997, 2000])}
+                          for _ in range(random.randint(0, 5))]
+            failed = random.random() < 0.2
+            mine = matching._classify_no_match(
+                local, year, candidates, fetch_failed=failed)
+            theirs = cli._classify_no_match(
+                local, year, candidates, fetch_failed=failed)
+            self.assertEqual(
+                (mine.reason, mine.closest, round(mine.ratio, 6)),
+                (theirs.reason, theirs.closest, round(theirs.ratio, 6)),
+                f"diverged on {local!r} over "
+                f"{[c['title'] for c in candidates]!r}")
+
     def test_the_ladder_list_is_not_silently_shrinking(self):
-        self.assertEqual(len(LADDER_FUNCTIONS), 8)
+        self.assertEqual(len(LADDER_FUNCTIONS), 9)

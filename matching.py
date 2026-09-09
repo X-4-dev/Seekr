@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from typing import Iterable, Optional, TypeVar
+from typing import Iterable, Optional, TypeVar, NamedTuple
 
 _PUNCT_RE = re.compile(r"[^\w\s]")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -919,3 +919,165 @@ def _search_exactness_holds(api_name: str, dir_name: str) -> bool:
         return False
     return (normalize_title(strip_disambiguation(api_name))
             == normalize_title(strip_disambiguation(dir_name)))
+
+
+# ---------------------------------------------------------------------------
+# Why an album matched nothing
+#
+# Attributing a failed match to its cause, for the scan's --diagnose. Run only
+# AFTER find_matching_album has returned None for the same inputs, so every
+# tier is known to have failed; it re-walks the candidates by raw character
+# similarity, deliberately ignoring the matcher's own guards, so it can report
+# not just "no match" but WHICH guard or gap was responsible.
+#
+# Moved here from the CLI, which was its only home. It has no counterpart to
+# drift against -- it is a reader of this module's thresholds, so it belongs
+# beside them rather than in a file that is being deleted.
+# ---------------------------------------------------------------------------
+
+class NoMatchDiagnosis(NamedTuple):
+    """Why find_matching_album returned None, for the scan's --diagnose mode.
+
+    `reason` is a stable category slug (also used as the suffix of a summary
+    stat key); `detail` is a human-readable sentence; `closest`/`ratio` name
+    the nearest candidate by raw character similarity (`closest` is None when
+    the artist had no usable candidates). The slugs partition every no-match
+    into one actionable bucket so recurring root causes are countable."""
+    reason: str
+    detail: str
+    closest: Optional[str]
+    ratio: float
+
+
+# Similarity floor for calling a rejected candidate a "near miss" rather than
+# an unrelated title. A closest candidate landing in [NEAR_MISS_RATIO,
+# FUZZY_RATIO) is similar enough that it's probably the same release with title
+# drift the matcher couldn't bridge — worth a human look (threshold tuning, a
+# stray edition suffix, etc.).
+NEAR_MISS_RATIO = 0.60
+
+
+def _classify_no_match(
+    local_title: str,
+    local_year: Optional[int],
+    candidates: list[T],
+    title_key: str = "title",
+    year_key: str = "year",
+    fetch_failed: bool = False,
+) -> NoMatchDiagnosis:
+    """Attribute a single no-match to its most actionable cause.
+
+    Run only *after* find_matching_album has already returned None for the
+    same inputs, so every matcher tier is known to have failed. This re-walks
+    the candidates to find the nearest title by raw character similarity —
+    deliberately ignoring the matcher's digit/length guards — so it can report
+    not just "no match" but *which* guard or gap was responsible.
+
+    ``fetch_failed`` says the candidate list is empty because a
+    GET /artists/{id}/albums failed, not because the row holds no albums. The
+    two are indistinguishable from the list alone, and conflating them blames
+    the data for what is really a transport failure.
+    """
+    local_norm = normalize_title(local_title)
+    if not local_norm:
+        return NoMatchDiagnosis(
+            "unmatchable-title",
+            f"title {local_title!r} normalizes to nothing "
+            "(pure punctuation/symbols); rename the folder to real text",
+            None, 0.0,
+        )
+
+    if not candidates:
+        if fetch_failed:
+            return NoMatchDiagnosis(
+                "discography-fetch-failed",
+                "the album list could not be fetched from the Seekr API "
+                "(see the failed albums for artist_id= lines above) — this is "
+                "a transport failure, NOT a data problem; the folder stays "
+                "out of the incremental cache and is retried next scan",
+                None, 0.0,
+            )
+        return NoMatchDiagnosis(
+            "empty-discography",
+            "the resolved artist row has no albums — usually a shell row a "
+            "name search created for a joint credit that the source has no "
+            "releases under; the real release sits under the individual "
+            "artists",
+            None, 0.0,
+        )
+
+    folded_local = _fold_numbers(local_norm)
+    local_digits = _digit_multiset(folded_local)
+
+    # Nearest candidate by raw similarity, with no guards applied, so we can
+    # explain *why* a near-identical title was still rejected.
+    best: Optional[T] = None
+    best_ratio = -1.0
+    best_digits_match = False
+    best_remote_len = 0
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
+            continue
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best = candidate
+            best_digits_match = _digit_multiset(folded_remote) == local_digits
+            best_remote_len = len(folded_remote)
+
+    if best is None:
+        return NoMatchDiagnosis(
+            "empty-discography",
+            "every candidate album has an empty/unnormalizable title",
+            None, 0.0,
+        )
+
+    closest = best.get(title_key)
+    # A candidate at/above FUZZY_RATIO that still didn't match can only have
+    # been blocked by the fuzzy tier's two guards: the minimum-length check or
+    # the digit-multiset check (an exact/substring hit would have matched in an
+    # earlier tier and we'd never be here). The matcher applies the length
+    # guard first and it gates the tier entirely, so attribute to length before
+    # digits when both would fire — fixing the digits wouldn't help while a
+    # title is still too short.
+    local_too_short = len(folded_local) < MIN_FUZZY_LEN
+    remote_too_short = best_remote_len < MIN_FUZZY_LEN
+    if best_ratio >= FUZZY_RATIO and (local_too_short or remote_too_short):
+        if local_too_short and remote_too_short:
+            which = "both titles are"
+        elif local_too_short:
+            which = "the local title is"
+        else:
+            which = "the closest candidate is"
+        return NoMatchDiagnosis(
+            "too-short-for-fuzzy",
+            f"closest title is highly similar but {which} under "
+            f"{MIN_FUZZY_LEN} normalized chars, so the fuzzy tier was skipped",
+            closest, best_ratio,
+        )
+    if best_ratio >= FUZZY_RATIO and not best_digits_match:
+        return NoMatchDiagnosis(
+            "digit-mismatch",
+            "closest title is near-identical but its numbers differ "
+            "(numbered/dated sibling); rejected on purpose to avoid "
+            "collapsing 'Vol 1' into 'Vol 2'",
+            closest, best_ratio,
+        )
+    if best_ratio >= NEAR_MISS_RATIO:
+        return NoMatchDiagnosis(
+            "near-miss",
+            f"closest title is similar but below the {FUZZY_RATIO:.2f} fuzzy "
+            "threshold; likely the same release with title drift the matcher "
+            "couldn't bridge",
+            closest, best_ratio,
+        )
+    return NoMatchDiagnosis(
+        "not-in-discography",
+        "no similar title in the artist's discography — the album is likely "
+        "missing upstream, or the folder resolved to the wrong artist",
+        closest, best_ratio,
+    )

@@ -64,12 +64,42 @@
     </details>
     {% endif %}
 
+    {# Why albums matched nothing, grouped by cause. "312 albums matched
+       nothing" is noise; "312 digit-mismatch" is a fix, so the breakdown comes
+       first and the list is what you open afterwards. #}
+    {% if summary.no_match_causes %}
+    <details open>
+      <summary>Why {{ summary.unmatched_total }} album(s) matched nothing</summary>
+      <ul class="results">
+        {% for cause, count in summary.no_match_causes.items() %}
+        <li class="result"><span class="rname">{{ cause | replace('-', ' ') }}</span><strong>{{ count }}</strong></li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
     {% if summary.unmatched_total %}
     <details>
-      <summary>{{ summary.unmatched_total }} album(s) matched nothing{% if summary.unmatched_total > summary.unmatched | length %}, showing {{ summary.unmatched | length }}{% endif %}</summary>
+      <summary>The {{ summary.unmatched_total }} unmatched album(s){% if summary.unmatched_total > summary.unmatched | length %}, showing {{ summary.unmatched | length }}{% endif %}</summary>
       <ul>
-        {% for artist, title, year in summary.unmatched %}
-        <li>{{ artist }} — {{ title }}{% if year %} ({{ year }}){% endif %}</li>
+        {% for row in summary.unmatched %}
+        <li>{{ row[0] }} — {{ row[1] }}{% if row[2] %} ({{ row[2] }}){% endif %}
+          {%- if row | length > 3 %} <span class="muted">[{{ row[3] }}{% if row[4] %}, closest {{ row[4] }} at {{ row[5] }}{% endif %}]</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
+    {# The old `import-collection --fallback-report` TSV, on the page. The five
+       reasons point in different directions: va_uuid is correct behaviour,
+       api_failure is transient, mb_404 is a dead id, name_mismatch is a
+       collision guard doing its job, unknown_format is a tagging problem. #}
+    {% if summary.fallback_total %}
+    <details>
+      <summary>{{ summary.fallback_total }} folder(s) whose tags did not resolve{% if summary.fallback_total > summary.fallback | length %}, showing {{ summary.fallback | length }}{% endif %}</summary>
+      <ul>
+        {% for name, reasons in summary.fallback %}
+        <li>{{ name }} <span class="muted">— {{ reasons | join(', ') }}</span></li>
         {% endfor %}
       </ul>
     </details>
