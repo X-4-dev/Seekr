@@ -115,5 +115,176 @@ class ContainsAudioFilesTest(_TreeTest):
             collectioninv.contains_audio_files(self.root / "Album"))
 
 
+
+# ---------------------------------------------------------------------------
+# Audio fixtures.
+#
+# Both were validated in tests/test_cli_helpers.py against the real readers and
+# are carried here rather than imported, because that file is deleted when the
+# CLI goes. Real files, not fakes: the fakes in this repo have twice verified an
+# assumption instead of the code, and "how does a Vorbis comment come back" is
+# exactly the kind of question a fake answers with whatever the author believed.
+# ---------------------------------------------------------------------------
+
+#: A real, syncable MP3: MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding gives
+#: 417-byte frames, and mutagen needs several CONSECUTIVE valid frames before it
+#: will report a duration. A lone header followed by zeros raises
+#: HeaderNotFoundError -- and since duration is read from the decoded audio
+#: header rather than a tag, a fixture that cannot be decoded silently tests
+#: nothing.
+_MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
+_SILENT_MP3 = _MP3_FRAME * 40      # ~1.04 s
+
+
+def _minimal_flac_bytes() -> bytes:
+    """A 42-byte FLAC: the "fLaC" marker plus a last-block STREAMINFO.
+
+    It decodes to NO audio, so `info.length` is 0. That is fine for tag tests
+    and fatal for track-signal tests, which require a real duration — those use
+    the MP3 above."""
+    import struct
+    si = bytearray(34)
+    struct.pack_into(">HH", si, 0, 4096, 4096)      # min/max blocksize
+    rate, channels, bps, total_samples = 44100, 2, 16, 0
+    packed = ((rate << 44) | ((channels - 1) << 41)
+              | ((bps - 1) << 36) | total_samples)
+    si[10:18] = packed.to_bytes(8, "big")
+    return b"fLaC" + bytes([0x80]) + (34).to_bytes(3, "big") + bytes(si)
+
+
+class TagReadTest(_TreeTest):
+    """read_file_tags, on both tag layers it has to serve."""
+
+    def setUp(self):
+        super().setUp()
+        self.ID3, self.NoHeader, _tqdm, self.MutagenFile = \
+            collectioninv.require_deps()
+
+    def _flac(self, rel: str, **tags) -> Path:
+        from mutagen.flac import FLAC
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_minimal_flac_bytes())
+        handle = FLAC(str(p))
+        for k, v in tags.items():
+            handle[k] = v
+        handle.save()
+        return p
+
+    def _mp3(self, rel: str, title: str = "") -> Path:
+        from mutagen.id3 import ID3, TIT2
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_SILENT_MP3)
+        if title:
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[title]))
+            tags.save(str(p))
+        return p
+
+    def _tags(self, path):
+        return collectioninv.read_file_tags(
+            path, self.ID3, self.NoHeader, self.MutagenFile)
+
+    def test_release_keys_come_from_vorbis_when_there_is_no_id3(self):
+        """The deliberately-preserved quirk: release keys (and only release
+        keys) get a second look at the Vorbis comments when the ID3 frames
+        carry none. Dropping it would be a silent regression in the reference
+        sets rather than a speed-up."""
+        p = self._flac("a.flac", barcode=["0123456789012"])
+        self.assertEqual(self._tags(p).release_keys.get("barcode"),
+                         "0123456789012")
+
+    def test_a_compilation_flag_is_read(self):
+        p = self._flac("a.flac", compilation=["1"])
+        self.assertTrue(self._tags(p).is_compilation)
+
+    def test_beets_writes_compilation_zero_and_that_is_not_a_compilation(self):
+        """A truthiness check here would mark every beets-tagged FLAC a
+        compilation and skip the entire album."""
+        p = self._flac("a.flac", compilation=["0"])
+        self.assertFalse(self._tags(p).is_compilation)
+
+    def test_genres_split_on_the_comma_vorbis_uses(self):
+        """Measured on a real beets-tagged FLAC: genre=['Dance, Électronique'].
+        Without the comma split the pair arrives as one invented genre that
+        matches nothing."""
+        p = self._flac("a.flac", genre=["Dance, Électronique"])
+        self.assertEqual(self._tags(p).genres, ["Dance", "Électronique"])
+
+    def test_beets_empty_strings_are_not_read_as_keys(self):
+        """beets writes the full field set on every file, so a FLAC it tagged
+        carries barcode=[''] whether or not it knows one."""
+        p = self._flac("a.flac", barcode=[""], isrc=[""])
+        keys = self._tags(p).release_keys
+        self.assertIsNone(keys.get("barcode"))
+        self.assertIsNone(keys.get("isrc"))
+
+    def test_the_release_group_id_is_read_from_vorbis(self):
+        p = self._flac("a.flac",
+                       musicbrainz_releasegroupid=["11111111-2222-3333-4444-555555555555"])
+        self.assertEqual(self._tags(p).mb_release_group_ids,
+                         ["11111111-2222-3333-4444-555555555555"])
+
+    def test_a_file_with_no_tags_at_all_yields_empty_answers(self):
+        p = self._flac("a.flac")
+        tags = self._tags(p)
+        self.assertEqual(tags.genres, [])
+        self.assertEqual(tags.artist_ids, [])
+        self.assertFalse(tags.is_compilation)
+
+
+class TrackSignalTest(_TreeTest):
+    """read_track_signal. Uses the MP3 fixture because duration comes from the
+    decoded audio header, and the minimal FLAC decodes to no audio at all."""
+
+    def setUp(self):
+        super().setUp()
+        _i, _n, _t, self.MutagenFile = collectioninv.require_deps()
+
+    def _mp3(self, rel: str, title: str = "") -> Path:
+        from mutagen.id3 import ID3, TIT2
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_SILENT_MP3)
+        if title:
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[title]))
+            tags.save(str(p))
+        return p
+
+    def test_titles_and_durations_come_back_paired(self):
+        self._mp3("Album/01.mp3", "One")
+        self._mp3("Album/02.mp3", "Two")
+        titles, durations = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile)
+        self.assertEqual(titles, ["One", "Two"])
+        self.assertEqual(len(durations), 2)
+        self.assertTrue(all(d > 0 for d in durations))
+
+    def test_a_track_with_no_title_contributes_no_pair(self):
+        """Returned as a pair or not at all: the bridge matches them together,
+        and a list that does not line up is worse than no list."""
+        self._mp3("Album/01.mp3", "One")
+        self._mp3("Album/02.mp3")
+        titles, durations = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile)
+        self.assertEqual(titles, ["One"])
+        self.assertEqual(len(titles), len(durations))
+
+    def test_the_read_is_capped(self):
+        for i in range(30):
+            self._mp3(f"Album/{i:02d}.mp3", f"T{i}")
+        titles, _ = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile,
+            max_files=collectioninv.TRACK_SIGNAL_FILE_CAP)
+        self.assertEqual(len(titles), collectioninv.TRACK_SIGNAL_FILE_CAP)
+
+    def test_no_mutagen_degrades_to_empty_rather_than_raising(self):
+        self._mp3("Album/01.mp3", "One")
+        self.assertEqual(
+            collectioninv.read_track_signal(self.root / "Album", None),
+            ([], []))
+
 if __name__ == "__main__":
     unittest.main()
