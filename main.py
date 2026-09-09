@@ -36,6 +36,7 @@ import fleet
 import pathsafe
 import referenceset
 import settings as settings_catalog
+import collectionscan
 import storage
 from db import Database, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
@@ -2809,3 +2810,151 @@ def downloader_import(worker: Optional[str] = Query(None)):
     return _downloader_command("import", worker)
 
 
+# ---------------------------------------------------------------------------
+# Collection scan
+#
+# The runner lives in collectionscan.py and both surfaces call it: this
+# endpoint and web.py's /ui/scan page. They are PARALLEL consumers, not layers
+# -- the structural fact behind the `offset` gap where a knob existed on one
+# surface and not the other for as long as it did -- so
+# tests/test_import_surface_contract.py holds them level.
+# ---------------------------------------------------------------------------
+
+#: Ceiling on scan concurrency. The scan resolves artists through the same
+#: source clients (and the same proxy rotator) the sync uses, so this is a
+#: bound on how hard one operation may lean on a shared, rate-limited pool --
+#: not a machine-capacity number.
+MAX_SCAN_WORKERS = 32
+
+_scan_lock = threading.Lock()
+#: Replaced wholesale, never mutated, so a poll can never observe a
+#: half-updated snapshot. Same discipline web.py's _ImportPanel follows.
+_scan_state: dict = {
+    "running": False, "progress": None, "summary": None, "error": None,
+}
+
+
+class ScanRequest(BaseModel):
+    """Reconcile the collection on disk against the library.
+
+    Every bound lives on this model rather than in a hand-rolled check, so the
+    OpenAPI schema advertises what the server will actually accept and a
+    generated client cannot send a value it will reject.
+    """
+    dry_run: bool = False
+    incremental: bool = Field(
+        False,
+        description=(
+            "Skip album folders whose audio is unchanged since the last "
+            "successful scan. Reacts to filesystem changes only — it cannot "
+            "see DB-side drift, though a rebuild now drops the cache with "
+            "everything else."
+        ),
+    )
+    add_artists: bool = Field(
+        True,
+        description=(
+            "Resolve and add artists the library does not hold yet. Off "
+            "leaves such folders unbound and reports them."
+        ),
+    )
+    monitor_mode: Literal["none", "all", "selected"] = "all"
+    workers: int = Field(1, ge=1, le=MAX_SCAN_WORKERS)
+    diagnose: bool = Field(
+        False,
+        description=(
+            "Record every album that matched no row, for the report. Costs a "
+            "little memory on a large collection; off by default."
+        ),
+    )
+    tag_first: bool = Field(
+        False,
+        description=(
+            "Resolve identity from file tags before trying the folder name — "
+            "the collection importer's ordering, as a flag on the one runner "
+            "rather than a second code path."
+        ),
+    )
+
+
+def _run_scan_job(options: ScanRequest) -> None:
+    """Run one scan and publish its outcome. Never raises: it is a background
+    task, so an escape would be logged by the framework and lost to the UI."""
+    def _progress(done: int, total: int) -> None:
+        global _scan_state
+        _scan_state = {"running": True,
+                       "progress": {"done": done, "total": total},
+                       "summary": None, "error": None}
+
+    global _scan_state
+    try:
+        summary = collectionscan.run_scan(
+            sources, db, storage.get_storage(db),
+            dry_run=options.dry_run,
+            incremental=options.incremental,
+            add_artists=options.add_artists,
+            monitor_mode=options.monitor_mode,
+            workers=options.workers,
+            diagnose=options.diagnose,
+            tag_first=options.tag_first,
+            progress=_progress,
+        )
+        _scan_state = {"running": False, "progress": None,
+                       "summary": summary, "error": None}
+    except collectionscan.ScanAborted:
+        # Distinct from a generic failure and worth saying plainly: nothing
+        # was scanned and nothing was written, so the operator's next move is
+        # to fix the collection host, not to inspect the library.
+        log.exception("scan aborted: the collection could not be read")
+        _scan_state = {
+            "running": False, "progress": None, "summary": None,
+            "error": ("The collection could not be read, so nothing was "
+                      "scanned and nothing was changed. Check the collection "
+                      "agent or the music mount."),
+        }
+    except Exception:
+        # Detail stays in the log. A raw exception carries proxy URLs, tailnet
+        # addresses and filesystem paths, and this message is rendered on a
+        # page.
+        log.exception("scan failed")
+        _scan_state = {
+            "running": False, "progress": None, "summary": None,
+            "error": "Scan failed — check the server logs.",
+        }
+    finally:
+        # Released here, not at the end of the try: a run that raises must not
+        # wedge the endpoint until a restart.
+        if _scan_lock.locked():
+            _scan_lock.release()
+
+
+@app.post("/scan", status_code=202)
+def start_scan(body: ScanRequest, background_tasks: BackgroundTasks):
+    """Start a collection scan in the background. 409 if one is running.
+
+    One at a time: two concurrent scans would race on the same ownership
+    writes, and each would record signatures the other's work invalidates.
+    """
+    if not _scan_lock.acquire(blocking=False):
+        raise HTTPException(409, "A scan is already running")
+    global _scan_state
+    _scan_state = {"running": True, "progress": None,
+                   "summary": None, "error": None}
+    background_tasks.add_task(_run_scan_job, body)
+    return {"started": True}
+
+
+@app.get("/scan/status")
+def scan_status():
+    """The running scan's progress, or the last run's outcome.
+
+    `summary` is gated on `running` so a mid-run poll cannot flash the previous
+    run's result as though it were this one's.
+    """
+    state = _scan_state
+    return {
+        "running": state["running"],
+        "progress": state["progress"],
+        "summary": None if state["running"] else state["summary"],
+        "error": None if state["running"] else state["error"],
+    }

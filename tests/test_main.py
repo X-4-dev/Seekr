@@ -25,6 +25,7 @@ from fastapi import HTTPException
 
 import main
 import sync
+from starlette.testclient import TestClient
 from db import Database
 from sources import RemoteTrack
 
@@ -1522,3 +1523,213 @@ class DropIfEmptyAcceptanceTest(_MainFixture):
                 "cross_refs_written": {},
             })
         want.assert_not_called()
+
+
+class ScanEndpointTest(unittest.TestCase):
+    """POST /scan and GET /scan/status.
+
+    The runner itself is tested in test_collectionscan.py; what these cover is
+    the surface: the bounds live on the model (not hand-rolled 400s), one run
+    at a time, and a poll can never see a half-updated state.
+    """
+
+    def setUp(self):
+        main._scan_state = {"running": False, "progress": None,
+                            "summary": None, "error": None}
+        if main._scan_lock.locked():          # a prior test left it held
+            main._scan_lock.release()
+        # `sources` is a module global assigned in the lifespan, and the
+        # storage backend resolves from the DB. Neither is what these tests are
+        # about, and TestClient does not run the lifespan, so both are supplied
+        # here -- run_scan is patched in every test, so nothing reads them.
+        self._saved_sources = getattr(main, "sources", None)
+        main.sources = object()
+        self.addCleanup(setattr, main, "sources", self._saved_sources)
+        patcher = patch.object(main.storage, "get_storage", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(main.app)
+
+    def _post(self, **body):
+        return self.client.post("/scan", json=body)
+
+    # --- starting -----------------------------------------------------------
+
+    def test_a_scan_starts_and_reports_accepted(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            r = self._post(add_artists=False)
+        self.assertEqual(r.status_code, 202)
+        self.assertTrue(r.json()["started"])
+        self.assertTrue(run.called)
+
+    def test_the_options_reach_the_runner(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            self._post(dry_run=True, incremental=True, add_artists=False,
+                       monitor_mode="none", workers=3, diagnose=True,
+                       tag_first=True)
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs["dry_run"])
+        self.assertTrue(kwargs["incremental"])
+        self.assertFalse(kwargs["add_artists"])
+        self.assertEqual(kwargs["monitor_mode"], "none")
+        self.assertEqual(kwargs["workers"], 3)
+        self.assertTrue(kwargs["diagnose"])
+        self.assertTrue(kwargs["tag_first"])
+
+    def test_a_second_scan_is_refused_while_one_runs(self):
+        """Two concurrent scans would race on the same ownership writes and
+        each record signatures the other's work invalidates."""
+        main._scan_lock.acquire()
+        try:
+            r = self._post()
+        finally:
+            main._scan_lock.release()
+        self.assertEqual(r.status_code, 409)
+
+    # --- validation ---------------------------------------------------------
+
+    def test_workers_above_the_ceiling_is_422_not_400(self):
+        """Bounds live on the model. Hand-rolled `if ...: raise
+        HTTPException(400)` is what left two importers answering 400-with-a-
+        string where everything else answered 422-with-a-structured-body, and
+        advertising unbounded integers in the OpenAPI schema."""
+        self.assertEqual(self._post(workers=10_000).status_code, 422)
+
+    def test_workers_below_one_is_422(self):
+        self.assertEqual(self._post(workers=0).status_code, 422)
+
+    def test_an_unknown_monitor_mode_is_422(self):
+        self.assertEqual(self._post(monitor_mode="sideways").status_code, 422)
+
+    def test_the_schema_advertises_the_worker_bounds(self):
+        """A generated client must not be able to send a value the server
+        rejects. Generated directly rather than fetched: /openapi.json is
+        gated behind SEEKR_ENABLE_DOCS so a public deploy does not advertise
+        the API, and the bound is a property of the model either way."""
+        model = main.app.openapi()[
+            "components"]["schemas"]["ScanRequest"]["properties"]
+        self.assertEqual(model["workers"]["maximum"], main.MAX_SCAN_WORKERS)
+        self.assertEqual(model["workers"]["minimum"], 1)
+
+    def test_the_schema_advertises_the_monitor_modes(self):
+        model = main.app.openapi()[
+            "components"]["schemas"]["ScanRequest"]["properties"]
+        self.assertEqual(sorted(model["monitor_mode"]["enum"]),
+                         ["all", "none", "selected"])
+
+    # --- status -------------------------------------------------------------
+
+    def test_status_is_idle_before_anything_runs(self):
+        body = self.client.get("/scan/status").json()
+        self.assertFalse(body["running"])
+        self.assertIsNone(body["summary"])
+        self.assertIsNone(body["error"])
+
+    def test_status_reports_the_summary_when_the_run_finishes(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {"albums_marked_owned": 3}}):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertFalse(body["running"])
+        self.assertEqual(body["summary"]["stats"]["albums_marked_owned"], 3)
+
+    def test_a_failed_scan_reports_an_error_and_no_summary(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError("boom")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertIsNone(body["summary"])
+        self.assertIsNotNone(body["error"])
+
+    def test_an_unreachable_collection_says_so_rather_than_failing_generically(self):
+        """ScanAborted is its own type precisely so the surface can name the
+        cause: nothing was scanned and nothing was written."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=main.collectionscan.ScanAborted(
+                              "agent unreachable")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertIn("collection", body["error"].lower())
+
+    def test_the_error_does_not_leak_an_exception_repr(self):
+        """Detail stays in the log; the client gets a message. The same
+        discipline sync_single applies, for the same reason -- a raw exception
+        carries proxy URLs, paths and upstream internals."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError(
+                              "connect to http://100.64.0.38:8266 failed")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertNotIn("100.64.0.38", body["error"])
+
+    def test_progress_is_reported_while_running(self):
+        seen = {}
+
+        def slow(_sources, _db, _storage, **kwargs):
+            kwargs["progress"](2, 10)
+            seen["mid"] = main.scan_status()
+            return {"stats": {}}
+
+        with patch.object(main.collectionscan, "run_scan", side_effect=slow):
+            self._post()
+        self.assertEqual(seen["mid"]["progress"], {"done": 2, "total": 10})
+        self.assertTrue(seen["mid"]["running"])
+
+    def test_a_running_state_carrying_a_summary_still_reports_none(self):
+        """The gate, tested directly.
+
+        Two things keep a mid-run poll from flashing the previous run's
+        result, and they are independent: the state machine never BUILDS a
+        running state that carries a summary (every write replaces the dict
+        wholesale, and the running ones set summary=None), and scan_status
+        gates on `running` anyway. The invariant is asserted below; this
+        asserts the gate, by constructing the state the invariant forbids. If
+        a future edit makes such a state reachable, the gate is what stops it
+        reaching a page, so it needs a test that does not depend on the
+        invariant holding.
+        """
+        main._scan_state = {
+            "running": True, "progress": {"done": 1, "total": 10},
+            "summary": {"stats": {"albums_marked_owned": 1}},
+            "error": "a stale error too",
+        }
+        body = main.scan_status()
+        self.assertTrue(body["running"])
+        self.assertIsNone(body["summary"])
+        self.assertIsNone(body["error"])
+
+    def test_no_running_state_is_ever_built_carrying_a_summary(self):
+        """The invariant behind the gate. Captures every state the job
+        publishes and checks none of them is both running and carrying a
+        result."""
+        states = []
+        real_status = main.scan_status
+
+        def slow(_sources, _db, _storage, **kwargs):
+            for done in range(1, 4):
+                kwargs["progress"](done, 3)
+                states.append(dict(main._scan_state))
+            return {"stats": {}}
+
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {"albums_marked_owned": 1}}):
+            self._post()                      # leaves a summary behind
+        with patch.object(main.collectionscan, "run_scan", side_effect=slow):
+            self._post()
+        self.assertTrue(states)
+        for state in states:
+            if state["running"]:
+                self.assertIsNone(state["summary"])
+                self.assertIsNone(state["error"])
+
+    def test_the_lock_is_released_even_when_the_run_raises(self):
+        """Otherwise one failure wedges the endpoint until a restart."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError("boom")):
+            self._post()
+        self.assertFalse(main._scan_lock.locked())
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}):
+            self.assertEqual(self._post().status_code, 202)
