@@ -5,11 +5,13 @@ mode. LocalStorage is exercised end-to-end by the web route tests."""
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import collectioninv
 import storage
 from db import Database
 
@@ -217,6 +219,68 @@ class GetStorageModeTest(_DBBase):
         root.mkdir()
         self.db.set_setting("config.SEEKR_MUSIC_ROOT", str(root))
         self.assertIsInstance(storage.get_storage(self.db), storage.LocalStorage)
+
+
+class LocalInventoryTest(unittest.TestCase):
+    """LocalStorage answers the two describe-the-collection questions in
+    process, against the mount.
+
+    The distinction that matters throughout: collectioninv returns [] when it
+    cannot see something, because it is the observer. The BACKEND raises,
+    because a scan that cannot tell an empty collection from an unreachable one
+    records signatures for folders it never looked at, and that miss is
+    permanent.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.storage = storage.LocalStorage(self.root)
+
+    def _album(self, rel: str) -> None:
+        p = self.root / rel / "01.mp3"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"0123456789")
+
+    def test_it_lists_artist_dirs(self):
+        self._album("Artist/Album")
+        (self.root / "Other").mkdir()
+        self.assertEqual(self.storage.list_artist_dirs(), ["Artist", "Other"])
+
+    def test_a_missing_root_raises_rather_than_listing_nothing(self):
+        gone = storage.LocalStorage(self.root / "not-mounted")
+        with self.assertRaises(OSError):
+            gone.list_artist_dirs()
+
+    def test_it_builds_an_inventory_in_process(self):
+        self._album("Artist/Album (1997)")
+        inv = self.storage.inventory("Artist")
+        self.assertEqual(inv.version, collectioninv.INVENTORY_VERSION)
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertEqual(inv.albums[0].year, 1997)
+        self.assertEqual(inv.albums[0].reldir, "Artist/Album (1997)")
+
+    def test_a_missing_artist_dir_raises_rather_than_returning_empty(self):
+        with self.assertRaises(OSError):
+            self.storage.inventory("Nobody")
+
+    def test_a_traversal_reldir_is_refused(self):
+        outside = self.root.parent / "storage-traversal-target"
+        (outside / "Album").mkdir(parents=True, exist_ok=True)
+        (outside / "Album" / "01.mp3").write_bytes(b"0123456789")
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        self.assertTrue((self.root / ".." / outside.name).resolve().is_dir())
+        with self.assertRaises(OSError):
+            self.storage.inventory(f"../{outside.name}")
+
+    def test_an_artist_dir_with_no_albums_is_an_empty_inventory_not_an_error(self):
+        """An artist folder holding only scans or a stray text file is a real,
+        readable directory that happens to contain no albums. That is data, not
+        a failure -- unlike a directory that is not there at all."""
+        (self.root / "Artist").mkdir()
+        (self.root / "Artist" / "notes.txt").write_bytes(b"x")
+        self.assertEqual(self.storage.inventory("Artist").albums, [])
 
 
 if __name__ == "__main__":
