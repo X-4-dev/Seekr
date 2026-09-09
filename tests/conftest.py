@@ -10,7 +10,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
-import sys
 
 import pytest
 
@@ -37,29 +36,6 @@ import webauth
 # test_web_auth::test_the_shipped_module_hashes_at_the_owasp_floor, which
 # asserts `_PBKDF2_ITERATIONS` -- the constant this line does NOT touch.
 webauth._hash_iterations = 1_000
-
-
-@pytest.fixture(autouse=True)
-def _no_leaked_cli_http_client():
-    """Drop the `seekr` CLI's memoised HTTP client after every test.
-
-    `cli.client()` caches a real `SeekrClient` in a module global, and the CLI
-    module object is shared by every test file that loads it. One test that
-    lets `client()` run for real (it only wants the object to hand to a patched
-    callee) leaves a live, retrying HTTP client behind for the rest of the
-    session. A later test whose only defence is patching `cli.SeekrClient`
-    then gets the cached instance instead, and its unpatched call goes to
-    SEEKR_URL (http://localhost:8000 by default) for real -- 5 connect retries
-    with backoff, ~40s, swallowed by an `except Exception` so it still passes.
-
-    That is exactly what `ImportCollectionCacheFlowTest` was doing: 11 tests x
-    39.6s = 435s, half the entire suite, invisible unless the file was run in
-    order after `test_cli_commands.py`.
-    """
-    yield
-    mod = sys.modules.get("_seekr_cli_under_test")
-    if mod is not None:
-        mod._client = None
 
 
 # ---------------------------------------------------------------------------

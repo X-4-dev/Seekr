@@ -27,19 +27,6 @@ from matching import normalize_title
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_seekr_cli():
-    """Load the `seekr` script as a module (it has no .py extension)."""
-    cached = sys.modules.get("_seekr_cli_under_test")
-    if cached is not None:
-        return cached
-    loader = SourceFileLoader("_seekr_cli_under_test", str(_REPO_ROOT / "seekr"))
-    spec = importlib.util.spec_from_loader("_seekr_cli_under_test", loader)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_seekr_cli_under_test"] = mod
-    loader.exec_module(mod)
-    return mod
-
-
 class _DBFixture(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -340,102 +327,6 @@ class ImportGateTest(unittest.TestCase):
 # Door two: the standalone CLI's collection scan
 # ---------------------------------------------------------------------------
 
-
-class CliBlocklistTest(unittest.TestCase):
-    def setUp(self):
-        self.cli = _load_seekr_cli()
-        self._saved = (self.cli._blocked_name_keys, self.cli._blocked_mb_ids)
-
-    def tearDown(self):
-        self.cli._blocked_name_keys, self.cli._blocked_mb_ids = self._saved
-
-    def test_the_cli_and_the_server_fold_names_identically(self):
-        """The load-bearing invariant of a list shared across the two.
-
-        The CLI cannot import the server's modules, so it hand-copies
-        normalize_title. If the copies drift, a name blocked on the page is
-        silently not blocked by the scan — no error, no warning, just a bucket
-        folder binding to a real artist row again.
-        """
-        corpus = [
-            "Various Artists", "V.A.", "#Compilations", "Non-Album",
-            "Café Tacuba", "Ágætis byrjun", "Alpha & Omega", "R.E.M.",
-            "Verschillende artiesten", "4_00 AM", "  Spaced  Out  ",
-            "AC/DC", "Sigur Rós", "Nickelback",
-        ]
-        for name in corpus:
-            with self.subTest(name=name):
-                self.assertEqual(
-                    self.cli.normalize_title(name), normalize_title(name))
-
-    def test_the_fetched_list_replaces_the_builtins(self):
-        rows = [{"name": "Nickelback", "match_key": "nickelback", "mb_id": ""}]
-        with patch.object(self.cli, "client") as client:
-            client.return_value.get.return_value = rows
-            msg = self.cli.load_artist_blocks()
-        self.assertIn("1 name(s)", msg)
-        self.assertTrue(self.cli._is_skippable_collection_dir("Nickelback"))
-        self.assertFalse(
-            self.cli._is_skippable_collection_dir("Various Artists"),
-            "the server's list is authoritative — the built-ins are a "
-            "fallback, not a floor added underneath it",
-        )
-
-    def test_an_unreachable_server_falls_back_to_the_builtins(self):
-        """A scan that can reach the filesystem but not the API must still
-        skip bucket folders. Falling back to nothing would let a
-        'Compilations' folder latch onto a real row — the exact failure the
-        skip exists to prevent, arriving on the day the API is down."""
-        with patch.object(self.cli, "client") as client:
-            client.return_value.get.side_effect = OSError("connection refused")
-            msg = self.cli.load_artist_blocks()
-        self.assertIn("could not reach the server", msg)
-        for name in ("Various Artists", "Compilations", "Non-Album", "V.A."):
-            with self.subTest(name=name):
-                self.assertTrue(self.cli._is_skippable_collection_dir(name))
-
-    def test_an_http_failure_falls_back_too(self):
-        failed = self.cli._RequestFailed(status_code=500, detail="boom")
-        with patch.object(self.cli, "client") as client:
-            client.return_value.get.return_value = failed
-            msg = self.cli.load_artist_blocks()
-        self.assertIn("could not reach the server", msg)
-        self.assertTrue(self.cli._is_skippable_collection_dir("Compilations"))
-
-    def test_an_empty_list_from_the_server_is_honoured(self):
-        """Distinct from an unreachable one: an operator who deleted every row
-        meant it, and quietly restoring the built-ins would make the page lie
-        about what is blocked."""
-        with patch.object(self.cli, "client") as client:
-            client.return_value.get.return_value = []
-            self.cli.load_artist_blocks()
-        self.assertFalse(
-            self.cli._is_skippable_collection_dir("Various Artists"))
-
-    def test_the_builtin_names_survive_the_move(self):
-        """Every folder name the retired _SKIP_ARTIST_NAMES constant held is
-        still skipped when the fallback is in force."""
-        for name in ("Various Artists", "Various", "VA", "#Compilations",
-                     "Compilations", "Compilation", "Non-Album",
-                     "Verschillende artiesten"):
-            with self.subTest(name=name):
-                self.assertTrue(self.cli._is_skippable_collection_dir(name))
-
-    def test_the_builtins_match_what_the_migration_seeds(self):
-        """The fallback and the seed are two hand-written lists of the same
-        thing. They are allowed to be written twice — the CLI cannot import
-        the migration — but not to disagree."""
-        conn = sqlite3.connect(":memory:")
-        try:
-            migrations.run(conn)
-            seeded_keys = {r[0] for r in conn.execute(
-                "SELECT match_key FROM artist_blocks WHERE match_key != ''")}
-            seeded_ids = {r[0] for r in conn.execute(
-                "SELECT mb_id FROM artist_blocks WHERE mb_id != ''")}
-        finally:
-            conn.close()
-        self.assertEqual(set(self.cli._SKIP_ARTIST_NAMES), seeded_keys)
-        self.assertEqual(set(self.cli._VA_MB_UUIDS), seeded_ids)
 
 # ---------------------------------------------------------------------------
 # The derived blocked state (B1)

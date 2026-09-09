@@ -23,9 +23,14 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+import collectioninv
+import collectionscan
 import main
 import sync
+from starlette.testclient import TestClient
 from db import Database
+
+_MB_RG = "11111111-2222-3333-4444-555555555555"
 from sources import RemoteTrack
 
 
@@ -843,26 +848,21 @@ class ReleaseGroupBackfillTest(_MainFixture):
 
 
 class GlobalIdTierWireContractTest(_MainFixture):
-    """Server and CLI halves of the global id tier, joined.
+    """The global-id tier joined to the real database method.
 
-    Both halves are unit-tested against fakes, which proves neither speaks
-    the other's language. This drives the REAL scan tier against the REAL
-    endpoint and the REAL database, so a drift in a query-parameter name, a
-    type coercion, or the response shape fails here rather than in
-    production. It is the cheapest stand-in for a live server.
+    Both halves are unit-tested against fakes, which proves neither speaks the
+    other's language. `global_id_probes` emits COLUMN NAMES and run_scan feeds
+    them to `db.find_albums_by_source_id` as keyword arguments -- so a probe
+    naming a column that method does not accept is a TypeError at scan time,
+    on the one tier that only runs when everything cheaper has already failed.
+    Nothing else covers that seam.
+
+    Replaces the CLI-side version of this test, which drove the same tier over
+    HTTP against /albums/by-source-id.
     """
 
     def setUp(self):
         super().setUp()
-        loader = SourceFileLoader(
-            "_seekr_cli_wire", str(Path(__file__).resolve().parent.parent / "seekr"))
-        spec = importlib.util.spec_from_loader("_seekr_cli_wire", loader)
-        self.cli = importlib.util.module_from_spec(spec)
-        sys.modules["_seekr_cli_wire"] = self.cli
-        loader.exec_module(self.cli)
-
-        # The release is filed under artist B; the folder bound to artist A.
-        self.a = self._add_artist(name="Captain Hook")
         self.b = self._add_artist(name="Freedom Fighters", sid="2")
         self.db.upsert_albums(self.b, [{
             "title": "Marshmallows", "year": 2016, "thumb": None,
@@ -871,54 +871,64 @@ class GlobalIdTierWireContractTest(_MainFixture):
             "deezer_album_id": 555,
         }])
 
-    def _ctx(self):
-        outer = self
+    def _lookup(self):
+        return lambda column, value: self.db.find_albums_by_source_id(
+            **{column: value})
 
-        class _RealServerClient:
-            """get() goes straight into the FastAPI handler."""
+    def _obs(self, title, **kw):
+        return collectioninv.AlbumObservation(
+            title=title, year=2016, reldir=f"A/{title}", **kw)
 
-            def get(self, path, *, tolerate=(), **params):
-                assert path == "/albums/by-source-id", path
-                try:
-                    return main.albums_by_source_id(**params)
-                except HTTPException as exc:
-                    return outer.cli._RequestFailed(exc.status_code, exc.detail)
+    def test_every_probe_column_is_a_real_query_parameter(self):
+        """The contract itself, stated directly: each column `global_id_probes`
+        can emit must be a keyword `find_albums_by_source_id` accepts."""
+        import inspect
+        accepted = set(
+            inspect.signature(self.db.find_albums_by_source_id).parameters)
+        obs = self._obs(
+            "x", mb_release_group_ids=[_MB_RG, "981863"],
+            tag_album_ids=["555"])
+        emitted = {column for column, _v, _t
+                   in collectionscan.global_id_probes(obs)}
+        self.assertTrue(emitted)
+        self.assertEqual(emitted - accepted, set())
 
-        return self.cli._CollectionCtx(
-            client=_RealServerClient(), dry_run=False, monitor_mode="none",
-            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
-            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
-            stats_lock=threading.Lock(), unmatched=[],
-            unmatched_lock=threading.Lock(),
-        )
-
-    def test_the_tier_finds_the_row_through_the_real_endpoint(self):
-        meta = self.cli.AlbumMeta(
-            title="Marshmallows", year=2016, path="x", tag_album_ids=["555"])
-        found = self.cli._match_album_via_global_id(self._ctx(), meta)
+    def test_the_tier_finds_the_row_through_the_real_db_method(self):
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Marshmallows", tag_album_ids=["555"]),
+            lookup=self._lookup())
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["title"], "Marshmallows")
-        # The response must carry everything _record_match reads.
-        for key in ("id", "title", "owned", "artist_id"):
+        # The row must carry everything the owning step reads off it.
+        for key in ("id", "title", "owned"):
             self.assertIn(key, found[0])
 
-    def test_a_discogs_shaped_release_group_does_not_500(self):
-        # beets sends the Discogs master id and the literal "0" in the
-        # MusicBrainz-named field constantly. The CLI must never put those on
-        # the wire, and if it ever does the server must 422, not blow up.
-        meta = self.cli.AlbumMeta(
-            title="Marshmallows", year=2016, path="x",
-            mb_release_group_ids=["0", "981863"])
-        ctx = self._ctx()
-        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
-        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+    def test_a_discogs_shaped_release_group_does_not_blow_up(self):
+        """beets writes the Discogs master id -- and the literal "0" -- into
+        its MusicBrainz-named field constantly. Neither may reach the query as
+        an MB id, and neither may raise."""
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Marshmallows", mb_release_group_ids=["0", "981863"]),
+            lookup=self._lookup())
+        self.assertEqual(found, [])
 
     def test_an_unknown_id_is_a_clean_miss_not_an_error(self):
-        meta = self.cli.AlbumMeta(
-            title="Nothing", year=2000, path="x", tag_album_ids=["999999"])
-        ctx = self._ctx()
-        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
-        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Nothing", tag_album_ids=["999999"]),
+            lookup=self._lookup())
+        self.assertEqual(found, [])
+
+    def test_a_musicbrainz_id_reaches_the_right_column(self):
+        self.db.upsert_albums(self.b, [{
+            "title": "Tagged", "year": 2016, "thumb": None,
+            "release_type": "Album", "source": "musicbrainz",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": _MB_RG, "deezer_album_id": None,
+        }])
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Quite Different", mb_release_group_ids=[_MB_RG]),
+            lookup=self._lookup())
+        self.assertEqual([r["title"] for r in found], ["Tagged"])
 
 
 class AlbumEndpointsTest(_MainFixture):
@@ -1522,3 +1532,213 @@ class DropIfEmptyAcceptanceTest(_MainFixture):
                 "cross_refs_written": {},
             })
         want.assert_not_called()
+
+
+class ScanEndpointTest(unittest.TestCase):
+    """POST /scan and GET /scan/status.
+
+    The runner itself is tested in test_collectionscan.py; what these cover is
+    the surface: the bounds live on the model (not hand-rolled 400s), one run
+    at a time, and a poll can never see a half-updated state.
+    """
+
+    def setUp(self):
+        main._scan_state = {"running": False, "progress": None,
+                            "summary": None, "error": None}
+        if main._scan_lock.locked():          # a prior test left it held
+            main._scan_lock.release()
+        # `sources` is a module global assigned in the lifespan, and the
+        # storage backend resolves from the DB. Neither is what these tests are
+        # about, and TestClient does not run the lifespan, so both are supplied
+        # here -- run_scan is patched in every test, so nothing reads them.
+        self._saved_sources = getattr(main, "sources", None)
+        main.sources = object()
+        self.addCleanup(setattr, main, "sources", self._saved_sources)
+        patcher = patch.object(main.storage, "get_storage", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(main.app)
+
+    def _post(self, **body):
+        return self.client.post("/scan", json=body)
+
+    # --- starting -----------------------------------------------------------
+
+    def test_a_scan_starts_and_reports_accepted(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            r = self._post(add_artists=False)
+        self.assertEqual(r.status_code, 202)
+        self.assertTrue(r.json()["started"])
+        self.assertTrue(run.called)
+
+    def test_the_options_reach_the_runner(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}) as run:
+            self._post(dry_run=True, incremental=True, add_artists=False,
+                       monitor_mode="none", workers=3, diagnose=True,
+                       tag_first=True)
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs["dry_run"])
+        self.assertTrue(kwargs["incremental"])
+        self.assertFalse(kwargs["add_artists"])
+        self.assertEqual(kwargs["monitor_mode"], "none")
+        self.assertEqual(kwargs["workers"], 3)
+        self.assertTrue(kwargs["diagnose"])
+        self.assertTrue(kwargs["tag_first"])
+
+    def test_a_second_scan_is_refused_while_one_runs(self):
+        """Two concurrent scans would race on the same ownership writes and
+        each record signatures the other's work invalidates."""
+        main._scan_lock.acquire()
+        try:
+            r = self._post()
+        finally:
+            main._scan_lock.release()
+        self.assertEqual(r.status_code, 409)
+
+    # --- validation ---------------------------------------------------------
+
+    def test_workers_above_the_ceiling_is_422_not_400(self):
+        """Bounds live on the model. Hand-rolled `if ...: raise
+        HTTPException(400)` is what left two importers answering 400-with-a-
+        string where everything else answered 422-with-a-structured-body, and
+        advertising unbounded integers in the OpenAPI schema."""
+        self.assertEqual(self._post(workers=10_000).status_code, 422)
+
+    def test_workers_below_one_is_422(self):
+        self.assertEqual(self._post(workers=0).status_code, 422)
+
+    def test_an_unknown_monitor_mode_is_422(self):
+        self.assertEqual(self._post(monitor_mode="sideways").status_code, 422)
+
+    def test_the_schema_advertises_the_worker_bounds(self):
+        """A generated client must not be able to send a value the server
+        rejects. Generated directly rather than fetched: /openapi.json is
+        gated behind SEEKR_ENABLE_DOCS so a public deploy does not advertise
+        the API, and the bound is a property of the model either way."""
+        model = main.app.openapi()[
+            "components"]["schemas"]["ScanRequest"]["properties"]
+        self.assertEqual(model["workers"]["maximum"], main.MAX_SCAN_WORKERS)
+        self.assertEqual(model["workers"]["minimum"], 1)
+
+    def test_the_schema_advertises_the_monitor_modes(self):
+        model = main.app.openapi()[
+            "components"]["schemas"]["ScanRequest"]["properties"]
+        self.assertEqual(sorted(model["monitor_mode"]["enum"]),
+                         ["all", "none", "selected"])
+
+    # --- status -------------------------------------------------------------
+
+    def test_status_is_idle_before_anything_runs(self):
+        body = self.client.get("/scan/status").json()
+        self.assertFalse(body["running"])
+        self.assertIsNone(body["summary"])
+        self.assertIsNone(body["error"])
+
+    def test_status_reports_the_summary_when_the_run_finishes(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {"albums_marked_owned": 3}}):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertFalse(body["running"])
+        self.assertEqual(body["summary"]["stats"]["albums_marked_owned"], 3)
+
+    def test_a_failed_scan_reports_an_error_and_no_summary(self):
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError("boom")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertIsNone(body["summary"])
+        self.assertIsNotNone(body["error"])
+
+    def test_an_unreachable_collection_says_so_rather_than_failing_generically(self):
+        """ScanAborted is its own type precisely so the surface can name the
+        cause: nothing was scanned and nothing was written."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=main.collectionscan.ScanAborted(
+                              "agent unreachable")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertIn("collection", body["error"].lower())
+
+    def test_the_error_does_not_leak_an_exception_repr(self):
+        """Detail stays in the log; the client gets a message. The same
+        discipline sync_single applies, for the same reason -- a raw exception
+        carries proxy URLs, paths and upstream internals."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError(
+                              "connect to http://100.64.0.38:8266 failed")):
+            self._post()
+        body = self.client.get("/scan/status").json()
+        self.assertNotIn("100.64.0.38", body["error"])
+
+    def test_progress_is_reported_while_running(self):
+        seen = {}
+
+        def slow(_sources, _db, _storage, **kwargs):
+            kwargs["progress"](2, 10)
+            seen["mid"] = main.scan_status()
+            return {"stats": {}}
+
+        with patch.object(main.collectionscan, "run_scan", side_effect=slow):
+            self._post()
+        self.assertEqual(seen["mid"]["progress"], {"done": 2, "total": 10})
+        self.assertTrue(seen["mid"]["running"])
+
+    def test_a_running_state_carrying_a_summary_still_reports_none(self):
+        """The gate, tested directly.
+
+        Two things keep a mid-run poll from flashing the previous run's
+        result, and they are independent: the state machine never BUILDS a
+        running state that carries a summary (every write replaces the dict
+        wholesale, and the running ones set summary=None), and scan_status
+        gates on `running` anyway. The invariant is asserted below; this
+        asserts the gate, by constructing the state the invariant forbids. If
+        a future edit makes such a state reachable, the gate is what stops it
+        reaching a page, so it needs a test that does not depend on the
+        invariant holding.
+        """
+        main._scan_state = {
+            "running": True, "progress": {"done": 1, "total": 10},
+            "summary": {"stats": {"albums_marked_owned": 1}},
+            "error": "a stale error too",
+        }
+        body = main.scan_status()
+        self.assertTrue(body["running"])
+        self.assertIsNone(body["summary"])
+        self.assertIsNone(body["error"])
+
+    def test_no_running_state_is_ever_built_carrying_a_summary(self):
+        """The invariant behind the gate. Captures every state the job
+        publishes and checks none of them is both running and carrying a
+        result."""
+        states = []
+        real_status = main.scan_status
+
+        def slow(_sources, _db, _storage, **kwargs):
+            for done in range(1, 4):
+                kwargs["progress"](done, 3)
+                states.append(dict(main._scan_state))
+            return {"stats": {}}
+
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {"albums_marked_owned": 1}}):
+            self._post()                      # leaves a summary behind
+        with patch.object(main.collectionscan, "run_scan", side_effect=slow):
+            self._post()
+        self.assertTrue(states)
+        for state in states:
+            if state["running"]:
+                self.assertIsNone(state["summary"])
+                self.assertIsNone(state["error"])
+
+    def test_the_lock_is_released_even_when_the_run_raises(self):
+        """Otherwise one failure wedges the endpoint until a restart."""
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=RuntimeError("boom")):
+            self._post()
+        self.assertFalse(main._scan_lock.locked())
+        with patch.object(main.collectionscan, "run_scan",
+                          return_value={"stats": {}}):
+            self.assertEqual(self._post().status_code, 202)

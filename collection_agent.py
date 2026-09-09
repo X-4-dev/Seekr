@@ -33,9 +33,16 @@ from typing import Iterator, Optional
 from fastapi import FastAPI, Header, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
+import collectioninv
 import pathsafe
 
 log = logging.getLogger("seekr.collection_agent")
+
+#: The inventory payload shape this agent speaks, reported on /list and
+#: /inventory. The server refuses a version it does not know rather than
+#: reading a truncated inventory as "the collection shrank" — these are
+#: separately deployed containers on different boxes and they WILL diverge.
+_AGENT_API_VERSION = collectioninv.INVENTORY_VERSION
 
 _CHUNK = 64 * 1024
 
@@ -172,6 +179,73 @@ def stat(
     except OSError:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return {"size": st.st_size, "mtime": st.st_mtime}
+
+
+def _resolve_dir(rel: str) -> Optional[Path]:
+    """The absolute path for a collection-relative DIRECTORY request, or None
+    when it is unsafe or not a directory.
+
+    The twin of _resolve, which requires a regular file. Both go through the
+    shared pathsafe.resolve_under, so the file and directory endpoints refuse
+    the same class of hostile path and cannot drift apart."""
+    resolved = pathsafe.resolve_under(_root(), rel)
+    if resolved is None or not resolved.is_dir():
+        return None
+    return resolved
+
+
+@app.get("/inventory")
+def inventory(
+    path: str = Query(...),
+    x_api_key: Optional[str] = Header(default=None),
+):
+    """One artist directory's albums, tags, signatures and file manifests.
+
+    The parse happens HERE, next to the files, not on the server. Two reasons,
+    both measured: duration comes from the decoded audio header rather than a
+    tag, and ID3v1/APEv2 live at the file TAIL, so a server reading file heads
+    over Range GETs would parse some albums wrong in silence — and it would
+    cost one request per file across the whole collection rather than one per
+    artist directory.
+
+    A missing directory is 404, never an empty inventory. The two must not look
+    the same: an unmounted collection would otherwise read to the scan as an
+    emptied one, and the scan would cache that as fact.
+
+    Auth is checked before the path is resolved, so a wrong key cannot be used
+    to probe which directories exist.
+    """
+    denied = _auth_error(x_api_key)
+    if denied is not None:
+        return denied
+    if _resolve_dir(path) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return collectioninv.inventory_to_json(
+        collectioninv.inventory_for_artist_dir(_root(), path))
+
+
+@app.get("/list")
+def list_dirs(x_api_key: Optional[str] = Header(default=None)):
+    """The collection's top-level artist directories.
+
+    The server's scan enumerates the collection with this and then asks for one
+    /inventory per entry, so a full remote scan costs roughly one request per
+    artist directory rather than one per album or one per file.
+
+    An unreadable root comes back as an empty list here — the observer reports
+    what it can see. Telling an empty collection from an unreachable one is the
+    SERVER's job (storage.RemoteStorage raises OSError on a non-200 or a
+    transport failure), because that is where the consequence lands: a scan
+    that cannot tell them apart records signatures for folders it never looked
+    at, and the miss is then permanent.
+    """
+    denied = _auth_error(x_api_key)
+    if denied is not None:
+        return denied
+    return {
+        "version": _AGENT_API_VERSION,
+        "dirs": collectioninv.list_artist_dirs(_root()),
+    }
 
 
 @app.get("/read")

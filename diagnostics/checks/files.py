@@ -199,7 +199,8 @@ def manifest_drift(ctx):
         return ok(f"all {len(rows)} manifest file(s) match the disk")
     return warn(
         f"{len(missing)} manifest file(s) missing on disk, "
-        f"{len(mismatched)} size mismatch(es) — re-run `seekr scan` "
+        f"{len(mismatched)} size mismatch(es) — re-run the collection "
+        f"scan (the Scan collection page, or `seekr-agent scan`) "
         f"to refresh manifests",
         details=(missing + mismatched)[:_DETAIL_CAP])
 

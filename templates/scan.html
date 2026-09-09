@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Scan collection — seekr{% endblock %}
+{% block content %}
+<h1>Scan collection</h1>
+<p class="lead">Walk the music collection and reconcile it against the library:
+  mark matched albums owned, record where each one lives, and push its file
+  manifest so downloads and audition can serve it.</p>
+
+<p class="muted">
+  {% if collection_mode == 'remote' %}
+    Reading through the collection agent. Each artist folder is parsed next to
+    the files and sent here as one answer.
+  {% else %}
+    Reading the local music mount directly.
+  {% endif %}
+  {% if not collection_available %}
+    <strong>The collection is not reachable right now</strong> — a scan would
+    stop before changing anything.
+  {% endif %}
+</p>
+
+<form class="scan-form" hx-post="/ui/scan" hx-target="#scan-result"
+      hx-swap="outerHTML" hx-indicator="#scan-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+
+  <fieldset class="import-options">
+    <legend>What to do</legend>
+    <label class="field field-narrow"
+           title="Report what the scan would do without writing anything. Nothing is marked owned, no manifests are pushed, and no signatures are recorded.">
+      <span>Dry run</span>
+      <input type="checkbox" name="dry_run">
+    </label>
+    <label class="field field-narrow"
+           title="Skip album folders whose audio is unchanged since the last successful scan. Reacts to filesystem changes only — a folder that matched nothing is always retried.">
+      <span>Incremental</span>
+      <input type="checkbox" name="incremental">
+    </label>
+    <label class="field field-narrow"
+           title="Resolve and add artists the library does not hold yet. Turn this off to reconcile only what is already here — much faster, and it spends no rate-limited source calls.">
+      <span>Add missing artists</span>
+      <input type="checkbox" name="add_artists" checked>
+    </label>
+    <label class="field field-narrow"
+           title="Read identity from the files' own tags before trying the folder name. The collection importer's ordering — better for a well-tagged library, slower for a sparsely-tagged one.">
+      <span>Tags before name</span>
+      <input type="checkbox" name="tag_first">
+    </label>
+  </fieldset>
+
+  <fieldset class="import-options">
+    <legend>How</legend>
+    <label class="field">
+      <span>Monitor mode</span>
+      <select name="monitor_mode">
+        {% for m in monitor_modes %}
+        <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field field-narrow"
+           title="How many artist folders to process at once. The scan resolves artists through the same rate-limited sources the sync uses, so this bounds how hard one operation leans on a shared pool — it is not a machine-capacity number.">
+      <span>Workers</span>
+      <input type="number" name="workers" value="1" min="1" max="{{ max_workers }}">
+    </label>
+    <label class="field field-narrow"
+           title="Record every album that matched no row, so the report can list them. Costs a little memory on a large collection.">
+      <span>Diagnose no-matches</span>
+      <input type="checkbox" name="diagnose">
+    </label>
+  </fieldset>
+
+  <button type="submit" class="primary">Start scan</button>
+</form>
+
+<p id="scan-busy" class="htmx-indicator muted">Starting scan…</p>
+
+{# Stable live region: the inner #scan-result is swapped on each poll, so the
+   aria-live wrapper must sit outside it to announce changes. The load trigger
+   means revisiting the page shows a still-running scan (or the last run's
+   result) instead of a blank panel — and it is why the panel is fetched
+   rather than included, which would need the panel's context here. #}
+<div aria-live="polite">
+  <div id="scan-result" hx-get="/ui/partials/scan-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
+{% endblock %}

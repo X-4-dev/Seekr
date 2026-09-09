@@ -1,0 +1,419 @@
+"""Tests for collectioninv — the observation half of the collection scan.
+
+Everything here is filesystem-level: no HTTP, no database, no matching. The
+tag-parsing tests live alongside in TagReadTest and the parity test that keeps
+the local and agent paths honest is InventoryParityTest.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import collectioninv
+
+
+class _TreeTest(unittest.TestCase):
+    """Builds a throwaway album directory. No audio content is needed for the
+    filesystem primitives — only the extension and the stat() results matter."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _write(self, rel: str, data: bytes = b"x") -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+
+class AlbumSignatureTest(_TreeTest):
+    def test_a_directory_with_no_audio_has_no_signature(self):
+        self._write("Album/cover.jpg")
+        self.assertIsNone(collectioninv.album_signature(self.root / "Album"))
+
+    def test_the_signature_counts_audio_and_sums_size(self):
+        self._write("Album/01.flac", b"abcd")
+        self._write("Album/02.flac", b"ef")
+        self._write("Album/cover.jpg", b"ignored-but-large")
+        count, total, _mtime = collectioninv.album_signature(self.root / "Album")
+        self.assertEqual(count, 2)
+        self.assertEqual(total, 6)
+
+    def test_the_signature_recurses_into_disc_subdirectories(self):
+        self._write("Album/CD1/01.flac", b"abcd")
+        self._write("Album/CD2/01.flac", b"ef")
+        count, total, _ = collectioninv.album_signature(self.root / "Album")
+        self.assertEqual(count, 2)
+        self.assertEqual(total, 6)
+
+    def test_retagging_changes_the_signature(self):
+        p = self._write("Album/01.flac", b"abcd")
+        before = collectioninv.album_signature(self.root / "Album")
+        os.utime(p, (1_600_000_000, 1_600_000_000))
+        after = collectioninv.album_signature(self.root / "Album")
+        self.assertNotEqual(before, after)
+
+
+class FirstAudioFileTest(_TreeTest):
+    def test_the_first_audio_file_is_the_sorted_first(self):
+        self._write("Album/02.flac")
+        self._write("Album/01.flac")
+        self.assertEqual(
+            collectioninv.first_audio_file(self.root / "Album").name, "01.flac")
+
+    def test_non_audio_is_never_the_sample(self):
+        self._write("Album/00-cover.jpg")
+        self._write("Album/01.flac")
+        self.assertEqual(
+            collectioninv.first_audio_file(self.root / "Album").name, "01.flac")
+
+    def test_a_directory_with_no_audio_has_no_sample(self):
+        self._write("Album/notes.txt")
+        self.assertIsNone(collectioninv.first_audio_file(self.root / "Album"))
+
+
+class ReadAlbumFilesTest(_TreeTest):
+    def test_every_file_rides_along_not_only_audio(self):
+        self._write("Album/01.flac", b"abcd")
+        self._write("Album/cover.jpg", b"jpg")
+        rels = [r for r, _s, _m in
+                collectioninv.read_album_files(self.root / "Album")]
+        self.assertEqual(rels, ["01.flac", "cover.jpg"])
+
+    def test_relpaths_are_posix_and_dir_relative(self):
+        self._write("Album/CD1/01.flac", b"abcd")
+        rels = [r for r, _s, _m in
+                collectioninv.read_album_files(self.root / "Album")]
+        self.assertEqual(rels, ["CD1/01.flac"])
+
+    def test_symlinks_are_skipped_so_outside_files_cannot_be_smuggled_in(self):
+        outside = self._write("outside.flac", b"secret")
+        (self.root / "Album").mkdir()
+        try:
+            (self.root / "Album" / "link.flac").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+        rels = [r for r, _s, _m in
+                collectioninv.read_album_files(self.root / "Album")]
+        self.assertEqual(rels, [])
+
+
+class ContainsAudioFilesTest(_TreeTest):
+    def test_audio_in_a_subdirectory_still_counts(self):
+        self._write("Album/CD1/01.flac")
+        self.assertTrue(
+            collectioninv.contains_audio_files(self.root / "Album"))
+
+    def test_a_folder_of_artwork_holds_no_audio(self):
+        self._write("Album/cover.jpg")
+        self.assertFalse(
+            collectioninv.contains_audio_files(self.root / "Album"))
+
+
+
+# ---------------------------------------------------------------------------
+# Audio fixtures.
+#
+# Both were validated in tests/test_cli_helpers.py against the real readers and
+# are carried here rather than imported, because that file is deleted when the
+# CLI goes. Real files, not fakes: the fakes in this repo have twice verified an
+# assumption instead of the code, and "how does a Vorbis comment come back" is
+# exactly the kind of question a fake answers with whatever the author believed.
+# ---------------------------------------------------------------------------
+
+#: A real, syncable MP3: MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding gives
+#: 417-byte frames, and mutagen needs several CONSECUTIVE valid frames before it
+#: will report a duration. A lone header followed by zeros raises
+#: HeaderNotFoundError -- and since duration is read from the decoded audio
+#: header rather than a tag, a fixture that cannot be decoded silently tests
+#: nothing.
+_MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
+_SILENT_MP3 = _MP3_FRAME * 40      # ~1.04 s
+
+
+def _minimal_flac_bytes() -> bytes:
+    """A 42-byte FLAC: the "fLaC" marker plus a last-block STREAMINFO.
+
+    It decodes to NO audio, so `info.length` is 0. That is fine for tag tests
+    and fatal for track-signal tests, which require a real duration — those use
+    the MP3 above."""
+    import struct
+    si = bytearray(34)
+    struct.pack_into(">HH", si, 0, 4096, 4096)      # min/max blocksize
+    rate, channels, bps, total_samples = 44100, 2, 16, 0
+    packed = ((rate << 44) | ((channels - 1) << 41)
+              | ((bps - 1) << 36) | total_samples)
+    si[10:18] = packed.to_bytes(8, "big")
+    return b"fLaC" + bytes([0x80]) + (34).to_bytes(3, "big") + bytes(si)
+
+
+class TagReadTest(_TreeTest):
+    """read_file_tags, on both tag layers it has to serve."""
+
+    def setUp(self):
+        super().setUp()
+        self.ID3, self.NoHeader, _tqdm, self.MutagenFile = \
+            collectioninv.require_deps()
+
+    def _flac(self, rel: str, **tags) -> Path:
+        from mutagen.flac import FLAC
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_minimal_flac_bytes())
+        handle = FLAC(str(p))
+        for k, v in tags.items():
+            handle[k] = v
+        handle.save()
+        return p
+
+    def _mp3(self, rel: str, title: str = "") -> Path:
+        from mutagen.id3 import ID3, TIT2
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_SILENT_MP3)
+        if title:
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[title]))
+            tags.save(str(p))
+        return p
+
+    def _tags(self, path):
+        return collectioninv.read_file_tags(
+            path, self.ID3, self.NoHeader, self.MutagenFile)
+
+    def test_release_keys_come_from_vorbis_when_there_is_no_id3(self):
+        """The deliberately-preserved quirk: release keys (and only release
+        keys) get a second look at the Vorbis comments when the ID3 frames
+        carry none. Dropping it would be a silent regression in the reference
+        sets rather than a speed-up."""
+        p = self._flac("a.flac", barcode=["0123456789012"])
+        self.assertEqual(self._tags(p).release_keys.get("barcode"),
+                         "0123456789012")
+
+    def test_a_compilation_flag_is_read(self):
+        p = self._flac("a.flac", compilation=["1"])
+        self.assertTrue(self._tags(p).is_compilation)
+
+    def test_beets_writes_compilation_zero_and_that_is_not_a_compilation(self):
+        """A truthiness check here would mark every beets-tagged FLAC a
+        compilation and skip the entire album."""
+        p = self._flac("a.flac", compilation=["0"])
+        self.assertFalse(self._tags(p).is_compilation)
+
+    def test_genres_split_on_the_comma_vorbis_uses(self):
+        """Measured on a real beets-tagged FLAC: genre=['Dance, Électronique'].
+        Without the comma split the pair arrives as one invented genre that
+        matches nothing."""
+        p = self._flac("a.flac", genre=["Dance, Électronique"])
+        self.assertEqual(self._tags(p).genres, ["Dance", "Électronique"])
+
+    def test_beets_empty_strings_are_not_read_as_keys(self):
+        """beets writes the full field set on every file, so a FLAC it tagged
+        carries barcode=[''] whether or not it knows one."""
+        p = self._flac("a.flac", barcode=[""], isrc=[""])
+        keys = self._tags(p).release_keys
+        self.assertIsNone(keys.get("barcode"))
+        self.assertIsNone(keys.get("isrc"))
+
+    def test_the_release_group_id_is_read_from_vorbis(self):
+        p = self._flac("a.flac",
+                       musicbrainz_releasegroupid=["11111111-2222-3333-4444-555555555555"])
+        self.assertEqual(self._tags(p).mb_release_group_ids,
+                         ["11111111-2222-3333-4444-555555555555"])
+
+    def test_a_file_with_no_tags_at_all_yields_empty_answers(self):
+        p = self._flac("a.flac")
+        tags = self._tags(p)
+        self.assertEqual(tags.genres, [])
+        self.assertEqual(tags.artist_ids, [])
+        self.assertFalse(tags.is_compilation)
+
+
+class TrackSignalTest(_TreeTest):
+    """read_track_signal. Uses the MP3 fixture because duration comes from the
+    decoded audio header, and the minimal FLAC decodes to no audio at all."""
+
+    def setUp(self):
+        super().setUp()
+        _i, _n, _t, self.MutagenFile = collectioninv.require_deps()
+
+    def _mp3(self, rel: str, title: str = "") -> Path:
+        from mutagen.id3 import ID3, TIT2
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_SILENT_MP3)
+        if title:
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[title]))
+            tags.save(str(p))
+        return p
+
+    def test_titles_and_durations_come_back_paired(self):
+        self._mp3("Album/01.mp3", "One")
+        self._mp3("Album/02.mp3", "Two")
+        titles, durations = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile)
+        self.assertEqual(titles, ["One", "Two"])
+        self.assertEqual(len(durations), 2)
+        self.assertTrue(all(d > 0 for d in durations))
+
+    def test_a_track_with_no_title_contributes_no_pair(self):
+        """Returned as a pair or not at all: the bridge matches them together,
+        and a list that does not line up is worse than no list."""
+        self._mp3("Album/01.mp3", "One")
+        self._mp3("Album/02.mp3")
+        titles, durations = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile)
+        self.assertEqual(titles, ["One"])
+        self.assertEqual(len(titles), len(durations))
+
+    def test_the_read_is_capped(self):
+        for i in range(30):
+            self._mp3(f"Album/{i:02d}.mp3", f"T{i}")
+        titles, _ = collectioninv.read_track_signal(
+            self.root / "Album", self.MutagenFile,
+            max_files=collectioninv.TRACK_SIGNAL_FILE_CAP)
+        self.assertEqual(len(titles), collectioninv.TRACK_SIGNAL_FILE_CAP)
+
+    def test_no_mutagen_degrades_to_empty_rather_than_raising(self):
+        self._mp3("Album/01.mp3", "One")
+        self.assertEqual(
+            collectioninv.read_track_signal(self.root / "Album", None),
+            ([], []))
+
+class InventoryTest(_TreeTest):
+    def test_a_year_in_the_folder_name_is_split_out(self):
+        self._write("Artist/Album (1997)/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertEqual(inv.albums[0].year, 1997)
+
+    def test_a_folder_without_a_year_keeps_its_whole_name(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertIsNone(inv.albums[0].year)
+
+    def test_a_folder_with_no_audio_is_not_an_album(self):
+        self._write("Artist/Scans/cover.jpg")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums, [])
+
+    def test_a_multi_disc_rip_is_one_album(self):
+        self._write("Artist/Album/CD1/01.flac")
+        self._write("Artist/Album/CD2/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(len(inv.albums), 1)
+        self.assertEqual(inv.albums[0].signature[0], 2)
+
+    def test_reldir_is_collection_relative_and_posix(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].reldir, "Artist/Album")
+
+    def test_the_files_manifest_rides_along(self):
+        self._write("Artist/Album/01.flac", b"abcd")
+        self._write("Artist/Album/cover.jpg", b"jpg")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual([f[0] for f in inv.albums[0].files],
+                         ["01.flac", "cover.jpg"])
+
+    def test_a_missing_artist_dir_is_an_empty_inventory_not_a_crash(self):
+        """The backend decides whether "missing" is an error; this is the
+        observer, and it reports what it can see."""
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Nobody")
+        self.assertEqual(inv.albums, [])
+
+    def test_artist_dirs_skips_dotfiles_and_files(self):
+        self._write("Artist/Album/01.flac")
+        self._write("loose.flac")
+        (self.root / ".hidden").mkdir()
+        self.assertEqual(collectioninv.list_artist_dirs(self.root), ["Artist"])
+
+    def test_artist_dirs_of_a_missing_root_is_empty(self):
+        self.assertEqual(
+            collectioninv.list_artist_dirs(self.root / "nope"), [])
+
+    def test_json_round_trips_without_loss(self):
+        import json
+        self._write("Artist/Album (1997)/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertEqual(back, inv)
+
+    def test_the_signature_survives_json_as_a_tuple_not_a_list(self):
+        """A list-vs-tuple mismatch here would compare unequal against the
+        cached signature on every remote scan, so --incremental would silently
+        never skip anything."""
+        import json
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertIsInstance(back.albums[0].signature, tuple)
+
+    def test_manifest_entries_survive_json_as_tuples(self):
+        """storage._walk hands Member tuples around; a list here would work
+        until something unpacked it positionally in a comprehension."""
+        import json
+        self._write("Artist/Album/01.flac", b"abcd")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertIsInstance(back.albums[0].files[0], tuple)
+
+    def test_the_payload_carries_the_version(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(collectioninv.inventory_to_json(inv)["version"],
+                         collectioninv.INVENTORY_VERSION)
+
+
+class YearDirRegexTest(unittest.TestCase):
+    """collectioninv duplicates matching.YEAR_DIR_RE and must not drift from it.
+
+    The duplication is deliberate: this module is copied into the
+    collection-agent image, which has no reason to carry the server's matcher.
+    But the two sides split the SAME folder names into title and year, and a
+    divergence would mean the agent reported a title the server would never
+    have parsed -- which reads downstream as an album that simply does not
+    match anything, with no error anywhere.
+
+    This is the one place the deprecation reintroduces a copy, so it is the one
+    place that needs a guard pointing at it.
+    """
+
+    def test_the_pattern_is_identical_to_the_servers(self):
+        import matching
+        self.assertEqual(collectioninv.YEAR_DIR_RE.pattern,
+                         matching.YEAR_DIR_RE.pattern)
+
+    def test_both_split_the_same_folder_names_the_same_way(self):
+        import matching
+        for name in (
+            "Album (1997)",
+            "Album",
+            "Album (1997) ",
+            "Kid A (2000)",
+            "Album (Deluxe Edition) (2011)",
+            "1999 (1982)",
+            "Album (19970)",       # five digits: not a year
+            "Album (97)",          # two digits: not a year
+            "(2001)",              # year only, empty title
+        ):
+            with self.subTest(name=name):
+                mine = collectioninv.YEAR_DIR_RE.match(name)
+                theirs = matching.YEAR_DIR_RE.match(name)
+                self.assertEqual(mine is None, theirs is None)
+                if mine is not None:
+                    self.assertEqual(mine.groups(), theirs.groups())
+
+
+if __name__ == "__main__":
+    unittest.main()

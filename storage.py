@@ -2,21 +2,33 @@
 
 The web serving layer (album/discography downloads and in-browser audition)
 reads the collection through a Storage backend instead of touching the
-filesystem directly. Today the only backend is :class:`LocalStorage`, which
-serves a local read-only mount exactly as the code always has; a later
-``RemoteStorage`` will proxy a collection host reached over the tailnet
-without any change to the routes. A backend answers two questions:
+filesystem directly. :class:`LocalStorage` serves a local read-only mount
+exactly as the code always has; :class:`RemoteStorage` proxies a collection
+host reached over the tailnet, with no change to the routes. A backend answers
+three questions:
 
 * **what files make up an album / discography** — the listing, returned as
   :class:`Member` tuples that already carry each file's size (and mtime), so
   size previews and Range responses never need a separate ``stat`` (and a
-  remote backend never needs a per-file round-trip); and
+  remote backend never needs a per-file round-trip);
 * **how to read a byte range of one file** — :meth:`Storage.open`, the single
-  choke point every download and stream funnels its bytes through.
+  choke point every download and stream funnels its bytes through; and
+* **what is actually on the collection** — :meth:`Storage.list_artist_dirs`
+  and :meth:`Storage.inventory`, which the server-side scan walks to decide
+  ownership. This is what lets one scan implementation cover both modes:
+  ``collectionscan`` never learns which backend it is on, exactly as the
+  download routes never do.
 
 The DB stores album paths **root-relative** (``albums.path``), so a member's
 ``relpath`` is the stable locator both backends share; only the byte source
 differs.
+
+**Listing and serving fail differently, on purpose.** The serving methods
+return ``[]`` or ``None`` for "not downloadable", because a page that hides a
+broken link is behaving correctly. The describe methods raise ``OSError``,
+because a scan that reads an unreachable collection as an empty one will
+record signatures for folders it never looked at, and ``--incremental`` then
+makes that miss permanent.
 """
 
 from __future__ import annotations
@@ -32,6 +44,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import collectioninv
 import pathsafe
 import settings as settings_catalog
 
@@ -97,6 +110,31 @@ class Storage(Protocol):
         """Yield up to ``length`` bytes of ``relpath`` starting at ``offset``
         (``length=None`` reads to EOF). Raises ``OSError`` if the file can't
         be opened, so a ZIP stream can skip a vanished member."""
+        ...
+
+    def list_artist_dirs(self) -> list:
+        """The collection's top-level artist directory names, sorted.
+
+        Raises ``OSError`` when the backend cannot answer. It must **not**
+        return ``[]`` for a failure: the scan cannot then tell an empty
+        collection from an unreachable one, and the difference is whether it
+        records signatures for folders it never actually looked at — a miss
+        that ``--incremental`` makes permanent.
+
+        This is the one place the backend's contract is deliberately stricter
+        than ``collectioninv``'s, which returns ``[]`` because it is the
+        observer and reports only what it can see.
+        """
+        ...
+
+    def inventory(self, artist_reldir: str) -> "collectioninv.ArtistInventory":
+        """One artist directory as observed on disk: its album folders, their
+        tags, change signatures and file manifests.
+
+        Raises ``OSError`` when the backend cannot answer, for the same reason
+        as :meth:`list_artist_dirs`. A directory that exists and simply holds
+        no albums is an empty inventory, not an error — that is data.
+        """
         ...
 
 
@@ -166,6 +204,22 @@ class LocalStorage:
         # skip it before the entry is started) rather than mid-iteration.
         fh = open(path, "rb")
         return _read_chunks(fh, offset, length)
+
+    def list_artist_dirs(self) -> list:
+        if not self.root.is_dir():
+            raise OSError(f"collection root is not a directory: {self.root}")
+        return collectioninv.list_artist_dirs(self.root)
+
+    def inventory(self, artist_reldir: str) -> collectioninv.ArtistInventory:
+        # Through pathsafe, not a bare join: `albums.path` gets this treatment
+        # at album_dir() above, and an artist reldir arriving from a listing is
+        # no more trustworthy. Both refusals are OSError so the caller does not
+        # have to tell "escaped the root" from "not there" — neither is a
+        # directory this backend will describe.
+        target = pathsafe.resolve_under(self.root, artist_reldir)
+        if target is None or not target.is_dir():
+            raise OSError(f"not an artist directory: {artist_reldir!r}")
+        return collectioninv.inventory_for_artist_dir(self.root, artist_reldir)
 
 
 def _walk(root: Path, album_dir: Path, prefix: str) -> list[Member]:
@@ -313,6 +367,57 @@ class RemoteStorage:
         with _health_lock:
             _health[self._base] = (now, ok)
         return ok
+
+    def _get_json(self, path: str, params: Optional[dict] = None) -> dict:
+        """One authenticated GET to the agent, returning parsed JSON.
+
+        Every failure becomes OSError -- transport, non-200, unparseable body,
+        or a version this server does not speak. Returning a default from any
+        of them would let an unreachable agent read as an empty collection, and
+        the scan would then record signatures for folders it never looked at,
+        poisoning --incremental for every run after.
+
+        The version check is not defensive padding: the server and the agent
+        are separately deployed containers on different boxes, and they WILL be
+        different versions in practice. A payload shaped differently from what
+        inventory_from_json expects would come back as albums silently missing,
+        which reads exactly like a collection that shrank.
+        """
+        headers = {"X-API-Key": self._key} if self._key else {}
+        try:
+            resp = _get_session(self._base).get(
+                f"{self._base}{path}", params=params,
+                headers=headers, timeout=(5, 60))
+        except Exception as exc:
+            raise OSError(f"collection agent unreachable: {_describe(exc)}")
+        try:
+            if resp.status_code != 200:
+                raise OSError(
+                    f"collection agent returned HTTP {resp.status_code} "
+                    f"for {path}")
+            try:
+                payload = resp.json()
+            except Exception:
+                raise OSError(
+                    f"collection agent returned an unreadable body for {path}")
+        finally:
+            close = getattr(resp, "close", None)
+            if close is not None:
+                close()
+        got = payload.get("version")
+        if got != collectioninv.INVENTORY_VERSION:
+            raise OSError(
+                f"collection agent speaks inventory version {got!r}, this "
+                f"server speaks {collectioninv.INVENTORY_VERSION} — upgrade "
+                f"the lagging side rather than scanning across the mismatch")
+        return payload
+
+    def list_artist_dirs(self) -> list:
+        return list(self._get_json("/list").get("dirs") or [])
+
+    def inventory(self, artist_reldir: str) -> collectioninv.ArtistInventory:
+        return collectioninv.inventory_from_json(
+            self._get_json("/inventory", {"path": artist_reldir}))
 
     def _owned_rel(self, album: dict) -> Optional[str]:
         rel = album.get("path")

@@ -8,11 +8,15 @@ from the files. This one container does two jobs against the same read-only
 1. **Byte-serving agent** (`collection_agent.py`, port `8266`) — streams file
    contents with HTTP Range so Seekr can proxy downloads and audition
    (`<audio>` seeking) straight through.
-2. **Bundled `seekr` CLI** — so you run `seekr scan` (and `sync`, `own`, …)
-   *inside* this container, next to the files, with no separately installed
-   CLI. The scan pushes each owned album's metadata and **file manifest** to
-   the Seekr server; Seekr then answers listings and size previews from its own
-   DB and only asks this agent for bytes.
+2. **Collection inventory** (`/list`, `/inventory`) — the server's scan walks
+   the collection through these. Each artist folder is parsed *here*, next to
+   the files, and returned as one answer: a full scan costs roughly one request
+   per artist directory rather than one per file. The parse has to happen on
+   this side because duration comes from the decoded audio header rather than a
+   tag, and ID3v1/APEv2 live at the file *tail*.
+3. **`seekr-agent`** — the operator CLI. One HTTP call per command, straight to
+   the Seekr API. `docker exec collection-agent seekr-agent scan` starts a
+   **server-side** scan and tails it.
 
 ## Configuring the Seekr server side
 
@@ -46,8 +50,9 @@ healthy the agent is — see [Troubleshooting](#downloadsaudition-404-in-the-ui-
 ```
 ┌─────────────── Tailscale tailnet (ACL-restricted) ───────────────┐
 │                                                                  │
-│   Seekr server  ──HTTP /read?path=… (X-API-Key)──▶  collection-  │
-│   (anywhere)    ◀──scan pushes: /albums/own,/files,…──  agent    │
+│   Seekr server  ──/list, /inventory, /read (X-API-Key)──▶  coll- │
+│   (anywhere)                                             ection- │
+│                 ◀──seekr-agent: API calls───────────────  agent  │
 │                                                     (by the mount)│
 └──────────────────────────────────────────────────────────────────┘
                                                       /music (ro)
@@ -81,12 +86,12 @@ docker run -d --name collection-agent \
 Then scan the collection from inside the container (paths default to `/music`):
 
 ```sh
-docker exec -it collection-agent seekr scan --incremental
+docker exec -it collection-agent seekr-agent scan --incremental
 # Run a FULL scan (omit --incremental) once to backfill the file manifests:
 # on first deploy of the manifest feature, and after any DB rebuild/restore
 # (which leaves albums owned but their album_files manifest empty). Incremental
 # skips unchanged dirs, so it never re-walks them to rebuild the manifest.
-docker exec -it collection-agent seekr scan
+docker exec -it collection-agent seekr-agent scan
 ```
 
 ## Diagnostics
@@ -117,7 +122,7 @@ the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
 | `SEEKR_AGENT_HOST` / `SEEKR_AGENT_PORT` | `0.0.0.0` / `8266` | Agent bind address. |
 | `SEEKR_URL` | `http://localhost:8000` | Seekr server base URL the CLI pushes to (use the tailnet IP, e.g. `http://100.64.0.x:8001`). |
 | `SEEKR_API_KEY` | *(unset)* | Seekr server API key for the CLI's pushes (the reverse direction from `SEEKR_COLLECTION_KEY`). |
-| `SEEKR_MUSIC_ROOT` | `/music` | Scan root for the CLI (so `seekr scan` needs no path arg). |
+| `SEEKR_API_KEY` | the Seekr API key | Used by `seekr-agent` to reach the server. Note this points the OPPOSITE way to `SEEKR_COLLECTION_KEY`. |
 | `SEEKR_HTTP_TIMEOUT` | `300` | Per-request timeout for the CLI's calls, seconds (floor 60). **Raise it if a scan reports `artists_add_recovered`** — that counter means the server finished an add after the client had given up. `POST /artists` makes the server add *and* initial-sync the artist inline, and POST is never retried. Measured in production: one add took the server **771s**. The scan now recovers such an add by asking what the server holds and matching on the cross-reference it sent, so the folder still gets owned; the counter is the signal that the budget is too tight. |
 | `XDG_CACHE_HOME` | `/data` | Where the incremental-scan signature cache persists (mount `/data`). |
 
@@ -144,7 +149,7 @@ audition actions 404 even though the album shows as owned (the button renders on
 
 The manifest goes empty whenever ownership survives but `album_files` doesn't —
 most often **after a DB rebuild or restore**, or when only
-`seekr scan --incremental` has run (incremental skips unchanged dirs, so it never
+a scan has run (`--incremental` skips unchanged dirs, so it never
 re-walks them to rebuild the manifest).
 
 Confirm it's the manifest, against the **Seekr server's** DB (not this agent).
@@ -165,7 +170,7 @@ Fix: run a **full** scan (omit `--incremental`) from inside the agent so it
 re-walks every album dir and re-pushes the manifest for all owned albums:
 
 ```sh
-docker exec -it collection-agent seekr scan
+docker exec -it collection-agent seekr-agent scan
 ```
 
 It's working when `POST /albums/files` shows up in the Seekr server log and the

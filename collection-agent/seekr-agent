@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""seekr-agent — drive a Seekr server from the collection host.
+
+Replaces the `seekr` CLI. Every command here is one HTTP call to an endpoint
+that already exists, and that is the entire design: the CLI it replaces grew
+from a thin client into 7,314 lines carrying its own matcher, its own artist
+resolver and its own copies of half a dozen server constants. Nothing enforced
+that those copies agreed with the server's, two test suites each validated
+their own, and the only durable fix was to stop having two.
+
+So this file holds NO logic the server also holds. It reads no tags, matches
+no titles, validates nothing the API validates, and imports nothing from the
+project it talks to. If a command here ever needs to decide something, the
+decision belongs behind an endpoint instead.
+
+Configuration, as the CLI used:
+
+    SEEKR_URL       default http://localhost:8000
+    SEEKR_API_KEY   required by every endpoint except /health
+
+Usage:
+
+    seekr-agent scan --incremental
+    seekr-agent artists
+    seekr-agent want 1234
+    seekr-agent lastfm-tag-import shoegaze --count 50
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import requests
+
+DEFAULT_URL = "http://localhost:8000"
+#: Seconds between /scan/status polls while tailing a run.
+SCAN_POLL_SECONDS = 5
+#: Read timeout. Generous because a full sync or import runs inside the
+#: request on some endpoints; the scan does not, which is why it is the one
+#: command that starts a job and polls rather than waiting on a socket.
+TIMEOUT = (10, 300)
+
+
+def _base() -> str:
+    return os.environ.get("SEEKR_URL", DEFAULT_URL).rstrip("/")
+
+
+def call(method: str, path: str, *, params=None, body=None):
+    """One request. Returns (status_code, parsed body or text)."""
+    headers = {}
+    key = os.environ.get("SEEKR_API_KEY")
+    if key:
+        headers["X-API-Key"] = key
+    resp = requests.request(
+        method, f"{_base()}{path}",
+        params=params, json=body, headers=headers, timeout=TIMEOUT,
+    )
+    try:
+        return resp.status_code, resp.json()
+    except ValueError:
+        return resp.status_code, resp.text
+
+
+def emit(status_code: int, payload) -> int:
+    """Print the response and turn its status into an exit code."""
+    if isinstance(payload, (dict, list)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif payload:
+        print(payload)
+    if status_code >= 400:
+        print(f"HTTP {status_code}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _one(method: str, path: str, *, params=None, body=None) -> int:
+    return emit(*call(method, path, params=params, body=body))
+
+
+# ---------------------------------------------------------------------------
+# Commands
+#
+# Each takes the parsed namespace and returns an exit code. Anything that looks
+# like a decision here is a mistake -- see the module docstring.
+# ---------------------------------------------------------------------------
+
+def cmd_search(ns):
+    return _one("GET", "/artists/search", params={"q": ns.query})
+
+
+def cmd_add(ns):
+    return _one("POST", "/artists", body={
+        "source": ns.source, "source_artist_id": ns.source_id,
+        "name": ns.name, "monitor_mode": ns.monitor_mode,
+    })
+
+
+def cmd_remove(ns):
+    return _one("DELETE", f"/artists/{ns.artist_id}")
+
+
+def cmd_monitor_mode(ns):
+    return _one("PUT", f"/artists/{ns.artist_id}/monitor-mode",
+                body={"monitor_mode": ns.mode})
+
+
+def cmd_sync(ns):
+    if ns.artist:
+        return _one("POST", f"/artists/{ns.artist}/sync")
+    return _one("POST", "/sync")
+
+
+def cmd_backfill_discogs(ns):
+    return _one("POST", "/artists/backfill-discogs")
+
+
+def cmd_artists(ns):
+    return _one("GET", "/artists", params={"slim": 1} if ns.slim else None)
+
+
+def cmd_albums(ns):
+    return _one("GET", f"/artists/{ns.artist_id}/albums")
+
+
+def cmd_missing(ns):
+    return _one("GET", f"/artists/{ns.artist_id}/missing")
+
+
+def cmd_want(ns):
+    return _one("POST", f"/albums/{ns.album_id}/wanted")
+
+
+def cmd_unwant(ns):
+    return _one("DELETE", f"/albums/{ns.album_id}/wanted")
+
+
+def cmd_wanted(ns):
+    return _one("GET", "/wanted")
+
+
+def cmd_own(ns):
+    body = {"path": ns.path} if ns.path else None
+    return _one("POST", f"/albums/{ns.album_id}/own", body=body)
+
+
+def cmd_user(ns):
+    if ns.action == "list":
+        return _one("GET", "/users")
+    if ns.action == "add":
+        return _one("POST", "/users", body={
+            "username": ns.username, "password": ns.password,
+            "role": ns.role, "name": ns.name or ns.username,
+        })
+    return _one("DELETE", f"/users/{ns.user_id}")
+
+
+def cmd_lastfm_tag_import(ns):
+    return _one("POST", "/import/lastfm-tag", body={
+        "tag": ns.tag, "count": ns.count, "offset": ns.skip,
+        "monitor_mode": ns.monitor_mode,
+    })
+
+
+def cmd_lastfm_similar_import(ns):
+    return _one("POST", "/import/lastfm-similar", body={
+        "artist": ns.artist, "count": ns.count, "offset": ns.skip,
+        "monitor_mode": ns.monitor_mode,
+    })
+
+
+def cmd_scan(ns):
+    """Start a server-side scan and tail it.
+
+    The one command that is more than a single call, and only because the scan
+    is a background job rather than a synchronous endpoint -- which is
+    deliberate: the CLI's imports ran inside the request, so a client timeout
+    printed "failed" while the work carried on, losing the summary. Polling a
+    job cannot do that.
+    """
+    status_code, body = call("POST", "/scan", body={
+        "dry_run": ns.dry_run, "incremental": ns.incremental,
+        "add_artists": not ns.no_add_artists, "tag_first": ns.tag_first,
+        "diagnose": ns.diagnose, "monitor_mode": ns.monitor_mode,
+        "workers": ns.workers,
+    })
+    if status_code == 409:
+        print("A scan is already running.", file=sys.stderr)
+        return 1
+    if status_code >= 400:
+        return emit(status_code, body)
+    if ns.no_wait:
+        print("Scan started.")
+        return 0
+
+    last = None
+    while True:
+        status_code, state = call("GET", "/scan/status")
+        if status_code >= 400:
+            return emit(status_code, state)
+        progress = state.get("progress")
+        if progress and progress != last:
+            last = progress
+            print(f"  {progress['done']}/{progress['total']} artist folders",
+                  file=sys.stderr)
+        if not state.get("running"):
+            if state.get("error"):
+                print(state["error"], file=sys.stderr)
+                return 1
+            return emit(200, state.get("summary"))
+        time.sleep(SCAN_POLL_SECONDS)
+
+
+COMMANDS = {
+    "search": cmd_search,
+    "add": cmd_add,
+    "remove": cmd_remove,
+    "monitor-mode": cmd_monitor_mode,
+    "sync": cmd_sync,
+    "backfill-discogs": cmd_backfill_discogs,
+    "artists": cmd_artists,
+    "albums": cmd_albums,
+    "missing": cmd_missing,
+    "want": cmd_want,
+    "unwant": cmd_unwant,
+    "wanted": cmd_wanted,
+    "own": cmd_own,
+    "user": cmd_user,
+    "lastfm-tag-import": cmd_lastfm_tag_import,
+    "lastfm-similar-import": cmd_lastfm_similar_import,
+    "scan": cmd_scan,
+}
+
+#: A minimal invocation of every command, used by the test that asserts each
+#: makes exactly ONE request. It lives here rather than in the test so adding a
+#: command without covering it fails on the coverage check.
+SMOKE_ARGV = {
+    "search": ["search", "x"],
+    "add": ["add", "--source", "discogs", "--source-id", "1", "--name", "x"],
+    "remove": ["remove", "1"],
+    "monitor-mode": ["monitor-mode", "1", "all"],
+    "sync": ["sync"],
+    "backfill-discogs": ["backfill-discogs"],
+    "artists": ["artists"],
+    "albums": ["albums", "1"],
+    "missing": ["missing", "1"],
+    "want": ["want", "1"],
+    "unwant": ["unwant", "1"],
+    "wanted": ["wanted"],
+    "own": ["own", "1"],
+    "user": ["user", "list"],
+    "lastfm-tag-import": ["lastfm-tag-import", "x"],
+    "lastfm-similar-import": ["lastfm-similar-import", "x"],
+    "scan": ["scan", "--no-wait"],
+}
+
+_MONITOR_MODES = ("all", "selected", "none")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="seekr-agent", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, **kw):
+        return sub.add_parser(name, **kw)
+
+    p = add("search", help="search sources for an artist")
+    p.add_argument("query")
+
+    p = add("add", help="add an artist by its source identity")
+    p.add_argument("--source", required=True,
+                   choices=("discogs", "musicbrainz", "deezer"))
+    p.add_argument("--source-id", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--monitor-mode", default="all", choices=_MONITOR_MODES)
+
+    p = add("remove", help="delete an artist")
+    p.add_argument("artist_id")
+
+    p = add("monitor-mode", help="set an artist's monitor mode")
+    p.add_argument("artist_id")
+    p.add_argument("mode", choices=_MONITOR_MODES)
+
+    p = add("sync", help="sync every artist, or one with --artist")
+    p.add_argument("--artist")
+
+    add("backfill-discogs", help="backfill missing Discogs ids")
+
+    p = add("artists", help="list artists")
+    p.add_argument("--slim", action="store_true",
+                   help="identity and cross-reference columns only")
+
+    p = add("albums", help="list one artist's albums")
+    p.add_argument("artist_id")
+
+    p = add("missing", help="list one artist's missing albums")
+    p.add_argument("artist_id")
+
+    p = add("want", help="mark an album wanted")
+    p.add_argument("album_id")
+
+    p = add("unwant", help="clear an album's wanted flag")
+    p.add_argument("album_id")
+
+    add("wanted", help="list wanted albums")
+
+    p = add("own", help="mark an album owned")
+    p.add_argument("album_id")
+    p.add_argument("--path", help="collection-relative album directory")
+
+    p = add("user", help="manage users")
+    p.add_argument("action", choices=("list", "add", "remove"))
+    p.add_argument("--username")
+    p.add_argument("--password")
+    p.add_argument("--role", default="user", choices=("admin", "user"))
+    p.add_argument("--name")
+    p.add_argument("--user-id", dest="user_id")
+
+    p = add("lastfm-tag-import", help="import a Last.fm tag's top artists")
+    p.add_argument("tag")
+    p.add_argument("--count", type=int, default=25)
+    p.add_argument("--skip", type=int, default=0)
+    p.add_argument("--monitor-mode", default="all", choices=_MONITOR_MODES)
+
+    p = add("lastfm-similar-import", help="import artists similar to a seed")
+    p.add_argument("artist")
+    p.add_argument("--count", type=int, default=25)
+    p.add_argument("--skip", type=int, default=0)
+    p.add_argument("--monitor-mode", default="all", choices=_MONITOR_MODES)
+
+    p = add("scan", help="run a collection scan on the server")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--incremental", action="store_true")
+    p.add_argument("--no-add-artists", action="store_true")
+    p.add_argument("--tag-first", action="store_true")
+    p.add_argument("--diagnose", action="store_true")
+    p.add_argument("--monitor-mode", default="all", choices=_MONITOR_MODES)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--no-wait", action="store_true",
+                   help="start the scan and return without tailing it")
+
+    return parser
+
+
+def main(argv=None) -> int:
+    ns = build_parser().parse_args(argv)
+    try:
+        return COMMANDS[ns.command](ns)
+    except requests.RequestException as exc:
+        # No traceback: an unreachable server is an operational condition, not
+        # a bug in this file, and the message carries the URL already.
+        print(f"seekr-agent: {_base()} is unreachable: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

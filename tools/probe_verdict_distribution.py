@@ -82,26 +82,14 @@ def _force_utf8_stdout() -> None:
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
                                       errors="replace", line_buffering=True)
 
-import importlib.util  # noqa: E402
-from importlib.machinery import SourceFileLoader  # noqa: E402
-
 import referenceset  # noqa: E402
 
 
-def _load_cli():
-    """The `seekr` CLI, for `_classify_id`. Loaded rather than restated: the
-    rule that decides whether an artist id belongs to MusicBrainz is the same
-    one A3 applies when it builds the real thing, and a second copy would
-    drift (matching.py is the standing example)."""
-    loader = SourceFileLoader("_seekr_cli_probe", str(_REPO_ROOT / "seekr"))
-    spec = importlib.util.spec_from_loader("_seekr_cli_probe", loader)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_seekr_cli_probe"] = mod
-    loader.exec_module(mod)
-    return mod
-
-
-_cli = _load_cli()
+# `classify_id` decides whether an artist id belongs to MusicBrainz. It used to
+# be loaded out of the `seekr` CLI here, on the reasoning that a second copy
+# would drift -- which was right, and is now moot: the CLI is gone and the
+# function lives in collectioninv, imported like anything else.
+import collectioninv  # noqa: E402
 
 TARGETS = ("deezer", "discogs")
 STATUSES = ("proved", "provisional", "refused")
@@ -160,7 +148,7 @@ def reference_set_for_albums(rows) -> dict:
             # (seekr:3681). Guessing here sent numeric ids into MusicBrainz
             # url-rel lookups in the pilot run, producing SourceUnavailable
             # that would have been tallied as an outage.
-            if _cli._classify_id(artist_id) == "musicbrainz":
+            if collectioninv.classify_id(artist_id) == "musicbrainz":
                 raw["source"] = "musicbrainz"
         releases.append(referenceset.normalize(raw))
     return {"version": 1, "origin": "files", "releases": releases}
