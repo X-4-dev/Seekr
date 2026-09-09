@@ -138,20 +138,19 @@ class TierNameTest(unittest.TestCase):
 
 
 class TierPortedFaithfullyTest(unittest.TestCase):
-    """The id tier must agree with the CLI's. The title tier must not.
-
-    This separates the two questions P6 will otherwise have to answer at once:
+    """Both tiers must agree with the CLI's, for two different reasons.
 
     * `_match_album_by_tag_ids` is CLI-ONLY logic -- it was never duplicated
       from matching.py, so it cannot have drifted. If the port is faithful the
-      two implementations agree on every input, and any disagreement here is a
-      porting bug, findable now rather than in a production differential.
+      two agree on every input, and any disagreement is a porting bug, findable
+      now rather than in a production differential.
 
-    * `find_matching_album` IS the duplicated, drifted function. The CLI's copy
-      is a substantially older matcher, so the two are EXPECTED to disagree on
-      some inputs. Asserting that at least one such input exists keeps the
-      claim honest: if this test ever fails, either the CLI was quietly
-      re-synced or the server matcher regressed, and both are worth knowing.
+    * `find_matching_album` IS the duplicated function, and MEASURED 2026-09-09
+      the two copies agree: nine of the ten shared functions are AST-identical
+      and the tenth differs only in a type-variable name. This file originally
+      asserted the opposite, following the handoff. Asserting the agreement
+      instead is what makes a future divergence fail loudly and name itself,
+      rather than hiding behind an expectation of drift.
     """
 
     @classmethod
@@ -425,6 +424,302 @@ class BlocklistTest(unittest.TestCase):
                     collectionscan.is_blocked_dir(self.db, probe),
                     cli._is_skippable_collection_dir(probe),
                     f"the blocklist check disagrees with the CLI on {probe!r}")
+
+
+class _FakeStorage:
+    """A storage backend built from a plain dict, so run_scan can be driven
+    without a filesystem or an agent.
+
+    `tree` maps artist dir -> list of (album_reldir_suffix, kwargs). Raises
+    whatever `raise_on_list` / `raise_on_inventory` hold, so the abort paths
+    are exercised the way a real unreachable agent exercises them.
+    """
+
+    def __init__(self, tree=None):
+        self.tree = tree or {}
+        self.raise_on_list = None
+        self.raise_on_inventory = None
+        self.inventory_calls = []
+
+    def available(self):
+        return True
+
+    def list_artist_dirs(self):
+        if self.raise_on_list is not None:
+            raise self.raise_on_list
+        return sorted(self.tree)
+
+    def inventory(self, artist_reldir):
+        self.inventory_calls.append(artist_reldir)
+        if self.raise_on_inventory is not None:
+            raise self.raise_on_inventory
+        albums = []
+        for title, kwargs in self.tree.get(artist_reldir, []):
+            kwargs = dict(kwargs)
+            albums.append(collectioninv.AlbumObservation(
+                title=title,
+                year=kwargs.pop("year", None),
+                reldir=f"{artist_reldir}/{title}",
+                signature=kwargs.pop("signature", (1, 10, 100)),
+                **kwargs))
+        return collectioninv.ArtistInventory(
+            version=collectioninv.INVENTORY_VERSION,
+            reldir=artist_reldir, name=artist_reldir, albums=albums)
+
+
+class RunScanTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+
+    def _artist(self, name, source_id="1", source="discogs"):
+        aid, _ = self.db.add_artist(
+            source=source, source_artist_id=source_id, name=name)
+        return aid
+
+    def _album(self, artist_id, title, year=None, **extra):
+        row = {"title": title, "year": year, "thumb": None,
+               "release_type": "Album", "source": "discogs",
+               "source_priority": 0, "discogs_master_id": None,
+               "mb_release_group_id": None, "deezer_album_id": None}
+        row.update(extra)
+        self.db.upsert_albums(artist_id, [row])
+        for a in self.db.get_albums_for_artist(artist_id):
+            if a["title"] == title:
+                return a["id"]
+        raise AssertionError(f"album {title!r} was not created")
+
+    def _run(self, storage_backend, **kw):
+        kw.setdefault("add_artists", False)
+        return collectionscan.run_scan(None, self.db, storage_backend, **kw)
+
+    # --- the core behaviour ------------------------------------------------
+
+    def test_a_matching_album_is_marked_owned(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(self.db.get_album(alb)["owned"])
+
+    def test_the_scan_records_the_path_it_found_the_album_at(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertEqual(self.db.get_album(alb)["path"], "Radiohead/Kid A")
+
+    def test_a_dry_run_writes_nothing(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                  dry_run=True)
+        self.assertFalse(self.db.get_album(alb)["owned"])
+
+    def test_an_album_that_matches_nothing_is_left_alone(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Amnesiac", 2001)
+        summary = self._run(
+            _FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertFalse(self.db.get_album(alb)["owned"])
+        self.assertEqual(summary["stats"].get("albums_not_matched"), 1)
+
+    def test_a_compilation_tagged_album_is_skipped(self):
+        """Not a single artist's release, so force-fitting it under whichever
+        contributor the folder resolved to writes a wrong owner silently."""
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        summary = self._run(_FakeStorage(
+            {"Radiohead": [("Kid A", {"year": 2000, "is_compilation": True})]}))
+        self.assertFalse(self.db.get_album(alb)["owned"])
+        self.assertEqual(
+            summary["stats"].get("albums_skipped_compilation_tag"), 1)
+
+    def test_genres_and_manifests_are_pushed_for_a_matched_album(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {
+            "year": 2000, "genres": ["Electronic"],
+            "files": [("01.flac", 10, 1.0)]})]}))
+        self.assertEqual(
+            [r["relpath"] for r in self.db.get_album_files(alb)], ["01.flac"])
+
+    def test_they_are_refreshed_for_an_ALREADY_owned_album(self):
+        """A re-scan after re-tagging must update them, or the only way to fix
+        a bad genre is to un-own the album first."""
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {
+            "year": 2000, "files": [("01.flac", 10, 1.0)]})]}))
+        self.assertEqual(len(self.db.get_album_files(alb)), 1)
+
+    # --- the governing safety property -------------------------------------
+
+    def test_a_scan_never_un_owns(self):
+        """Ownership only ever goes one way. That is what makes a partial or
+        failed run safe by construction."""
+        aid = self._artist("Someone Else")
+        alb = self._album(aid, "Not In The Collection", 1999)
+        self.db.set_owned(alb, True)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(self.db.get_album(alb)["owned"])
+
+    def test_an_empty_collection_un_owns_nothing(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        self._run(_FakeStorage({}))
+        self.assertTrue(self.db.get_album(alb)["owned"])
+
+    # --- failure --------------------------------------------------------
+
+    def test_an_unreachable_backend_aborts_and_records_no_signatures(self):
+        """Otherwise the next --incremental run skips folders this one never
+        looked at, and the miss is permanent."""
+        storage_backend = _FakeStorage({"Radiohead": [("Kid A", {})]})
+        storage_backend.raise_on_list = OSError("agent unreachable")
+        with self.assertRaises(collectionscan.ScanAborted):
+            self._run(storage_backend)
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
+    def test_one_unreadable_folder_does_not_fail_the_run(self):
+        storage_backend = _FakeStorage({"Radiohead": [("Kid A", {})]})
+        storage_backend.raise_on_inventory = OSError("permission denied")
+        summary = self._run(storage_backend)
+        self.assertEqual(summary["stats"].get("artist_dirs_failed"), 1)
+        self.assertIn("inventory_failed", summary["degraded"])
+
+    def test_an_unreadable_folder_is_not_cached_so_it_is_retried(self):
+        storage_backend = _FakeStorage({"Radiohead": [("Kid A", {})]})
+        storage_backend.raise_on_inventory = OSError("permission denied")
+        self._run(storage_backend)
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
+    # --- incremental -------------------------------------------------------
+
+    def test_incremental_skips_an_unchanged_album(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        tree = {"Radiohead": [("Kid A", {"year": 2000})]}
+        self._run(_FakeStorage(tree))
+        second = self._run(_FakeStorage(tree), incremental=True)
+        self.assertEqual(second["stats"].get("albums_skipped_unchanged"), 1)
+
+    def test_incremental_reprocesses_a_changed_album(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        changed = _FakeStorage({"Radiohead": [
+            ("Kid A", {"year": 2000, "signature": (2, 20, 200)})]})
+        second = self._run(changed, incremental=True)
+        self.assertNotEqual(second["stats"].get("albums_skipped_unchanged"), 1)
+
+    def test_a_no_match_directory_is_never_cached(self):
+        """Retry-on-no-match: a folder that matched nothing must be retried,
+        or a folder whose artist arrives later is skipped for ever."""
+        self._artist("Radiohead")
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
+    def test_a_dry_run_writes_no_signatures(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                  dry_run=True)
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
+    # --- bucket folders ----------------------------------------------------
+
+    def test_a_blocked_folder_is_held_as_a_local_placeholder(self):
+        """It used to be skipped outright, which left its albums nowhere to
+        live."""
+        summary = self._run(_FakeStorage(
+            {"Various Artists": [("Some Compilation", {"year": 1999})]}))
+        self.assertEqual(summary["stats"].get("artist_dirs_blocked"), 1)
+        rows = self.db.artists_by_normalized_name(
+            collectionscan.normalize_title("Various Artists"))
+        self.assertTrue(rows)
+
+    def test_a_blocked_folder_is_never_name_bound_to_a_real_row(self):
+        """The failure this ordering prevents: a stray "Compilations" artist
+        row swallowing every compilation in the library."""
+        aid = self._artist("Compilations")
+        alb = self._album(aid, "Some Compilation", 1999)
+        self._run(_FakeStorage(
+            {"Compilations": [("Some Compilation", {"year": 1999})]}))
+        self.assertFalse(self.db.get_album(alb)["owned"])
+
+    # --- collaborations ----------------------------------------------------
+
+    def test_an_album_is_owned_under_every_artist_that_lists_it(self):
+        """A release credited to several artists lives in each contributor's
+        discography. Owning it under only the first leaves the rest showing it
+        as wanted."""
+        a1 = self._artist("Sleaford Mods", source_id="11")
+        a2 = self._artist("Sleaford Mods", source_id="22")
+        alb1 = self._album(a1, "Divide And Exit", 2014)
+        alb2 = self._album(a2, "Divide And Exit", 2014)
+        # Two rows share the name, so the name bind refuses and the folder
+        # would go unresolved -- drive the owning step directly, which is the
+        # unit this behaviour lives in.
+        storage_backend = _FakeStorage(
+            {"Sleaford Mods": [("Divide And Exit", {"year": 2014})]})
+        inv = storage_backend.inventory("Sleaford Mods")
+        collectionscan._own_matched_albums(
+            self.db, inv, [a1, a2], dry_run=False, stats={})
+        self.assertTrue(self.db.get_album(alb1)["owned"])
+        self.assertTrue(self.db.get_album(alb2)["owned"])
+
+    def test_a_name_shared_by_two_rows_refuses_to_bind(self):
+        """MusicBrainz genuinely holds distinct artists of one name. Picking
+        one is how a folder latches onto the wrong artist, and nothing
+        downstream can tell that from a correct bind."""
+        self._artist("Nirvana", source_id="11")
+        self._artist("Nirvana", source_id="22")
+        summary = self._run(_FakeStorage({"Nirvana": [("Bleach", {})]}))
+        self.assertEqual(summary["stats"].get("artist_dirs_unresolved"), 1)
+
+    # --- progress and the summary -----------------------------------------
+
+    def test_progress_reaches_the_total(self):
+        self._artist("Radiohead")
+        seen = []
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {})], "B": []}),
+                  progress=lambda d, t: seen.append((d, t)))
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1], (2, 2))
+
+    def test_the_summary_reports_the_tier_that_matched(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        summary = self._run(
+            _FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertEqual(summary["stats"].get("albums_matched_via_title"), 1)
+
+    def test_an_id_tag_reports_the_id_tier_not_the_title_tier(self):
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971, mb_release_group_id="rg-1")
+        summary = self._run(_FakeStorage({"ELO": [
+            ("The Electric Light Orchestra",
+             {"year": 1971, "mb_release_group_ids": ["rg-1"]})]}))
+        self.assertEqual(summary["stats"].get("albums_matched_via_tag_id"), 1)
+
+    def test_the_unmatched_list_is_capped_and_sorted(self):
+        self._artist("Radiohead")
+        many = [(f"Album {i:04d}", {}) for i in range(1200)]
+        summary = self._run(_FakeStorage({"Radiohead": many}), diagnose=True)
+        self.assertEqual(summary["unmatched_total"], 1200)
+        self.assertEqual(len(summary["unmatched"]),
+                         collectionscan.MAX_RESULT_NAMES)
+        self.assertEqual(summary["unmatched"], sorted(summary["unmatched"]))
+
+    def test_workers_above_one_produce_the_same_result(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                  workers=4)
+        self.assertTrue(self.db.get_album(alb)["owned"])
 
 
 if __name__ == "__main__":

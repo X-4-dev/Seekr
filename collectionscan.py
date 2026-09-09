@@ -24,10 +24,14 @@ survive it.
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
 import collectioninv
+import db as db_module
+import referenceset
 from matching import (
     _name_matches_credit,
     _search_exactness_holds,
@@ -427,3 +431,453 @@ def resolve_artist_identity(
         return resolved
     one = resolve_from_name(db, lookups, dir_name, stats=stats)
     return [one] if one is not None else []
+
+
+# ---------------------------------------------------------------------------
+# The run: one pass over the collection
+# ---------------------------------------------------------------------------
+
+#: Result-panel caps, mirroring sync.py's. Lists are sorted BEFORE truncation,
+#: so what survives is the head of a stable order rather than whatever the
+#: threads happened to append first.
+MAX_RESULT_NAMES = 1000
+MAX_RESULT_DETAILS = 50
+
+
+class ScanAborted(OSError):
+    """The collection could not be read, so the run stopped without writing.
+
+    An OSError subclass because that is what the storage backend raises and
+    what the caller already has to handle; a distinct type so the surfaces can
+    say "the collection is unreachable" rather than "something failed".
+    """
+
+
+def hold_as_local(db, inv, *, dry_run: bool = False) -> Optional[int]:
+    """Hold a bucket folder as a local placeholder carrying its albums.
+
+    A blocked folder used to be skipped outright, which left its albums with
+    nowhere to live. One call does the whole folder -- ensure the row, upsert
+    the albums, store their paths, push their manifests and genres -- because
+    the alternative is a generic "create an album from nothing" primitive,
+    which nothing in this system should have.
+
+    This is the body POST /artists/local exposes; the endpoint and the scan
+    call the same function so there is one implementation of it.
+    """
+    if dry_run:
+        log.info("[DRY] would hold %s as a local placeholder (%d albums)",
+                 inv.name, len(inv.albums))
+        return None
+
+    artist_id, _created = db.add_local_artist(inv.name)
+    rows = db.upsert_local_albums(artist_id, [
+        {"title": a.title, "year": a.year, "path": a.reldir,
+         "release_type": None}
+        for a in inv.albums
+    ])
+    by_title = {r["title"]: r["id"] for r in rows}
+
+    manifests = [
+        (by_title[a.title.strip()], list(a.files))
+        for a in inv.albums
+        if a.files and a.title.strip() in by_title
+    ]
+    if manifests:
+        db.set_album_files_bulk(manifests)
+    genres = [
+        (by_title[a.title.strip()], a.genres)
+        for a in inv.albums
+        if a.genres and a.title.strip() in by_title
+    ]
+    if genres:
+        db.set_album_genres_bulk(genres)
+    return artist_id
+
+
+
+def _artist_ids_by_name(db, name: str) -> list:
+    """Local artist ids for a folder name that already names a monitored row.
+
+    Refuses to answer when SEVERAL rows share the normalised name. MusicBrainz
+    genuinely holds distinct artists of one name, and the discovery importers
+    mint a bare-MB twin beside an established row, so a real library has
+    hundreds of such collisions. Picking one is how a folder latches onto the
+    wrong artist and every album under it reads back as not in its discography
+    -- and nothing downstream can tell that from a correct bind.
+
+    When it refuses, the caller falls through to the identity ladder, which has
+    the files' own tags to narrow with.
+    """
+    rows = db.artists_by_normalized_name(normalize_title(name))
+    if len(rows) != 1:
+        return []
+    return [rows[0]["id"]]
+
+
+def _existing_artist_ids(db, resolved_list: list) -> list:
+    """Local artist ids for identities already in the database.
+
+    This is the whole of what the CLI's four cross-reference caches did. They
+    existed because refetching /artists over HTTP was expensive; here it is an
+    indexed lookup, so there is nothing to cache and nothing to invalidate.
+    """
+    ids: list = []
+    for resolved in resolved_list:
+        try:
+            row = db.find_artist_by_any_cross_ref(
+                discogs_id=resolved.discogs_id,
+                mb_id=resolved.mb_id,
+                deezer_id=resolved.deezer_id,
+            )
+        except ValueError:
+            # Conflicting cross-refs point at different existing rows. That is
+            # a real data problem and not something a scan should adjudicate:
+            # leave the folder unbound and let the report carry it.
+            log.warning("conflicting cross-references for %s; leaving the "
+                        "folder unbound", resolved.name)
+            continue
+        if row is not None and row.get("id") not in ids:
+            ids.append(row["id"])
+    return ids
+
+
+def _own_matched_albums(
+    db, inv, artist_ids: list, *,
+    dry_run: bool, stats: dict, resolve_tag_id=None,
+) -> set:
+    """Match every album directory under one artist folder and own what hits.
+
+    Returns the set of album reldirs that matched at least one row. Only those
+    are cached: a folder that matched nothing is never recorded, so the next
+    run retries it (retry-on-no-match). That policy is what stops a folder
+    whose artist arrives later from being skipped for ever.
+
+    An album is owned under EVERY artist that lists it, not just the first. A
+    collaboration folder resolves to several ids and the release lives in each
+    contributor's discography; owning it under one leaves the rest showing it
+    as wanted.
+    """
+    candidates = {aid: db.get_albums_for_artist(aid) for aid in artist_ids}
+
+    pending_own: list = []          # (album_id, path) for set_owned_bulk
+    pending_files: list = []        # (album_id, files)
+    pending_genres: list = []       # (album_id, genres)
+    matched_dirs: set = set()
+
+    for obs in inv.albums:
+        if obs.is_compilation:
+            # A various-artists album is not a single artist's release, so
+            # force-fitting it under whichever contributor the folder resolved
+            # to would be a wrong owner written silently.
+            _bump(stats, "albums_skipped_compilation_tag")
+            continue
+
+        hit_any = False
+        for aid in artist_ids:
+            found = match_album(obs, candidates.get(aid) or [],
+                                resolve_tag_id=resolve_tag_id)
+            if found is None:
+                continue
+            row, tier = found
+            if not hit_any:
+                hit_any = True
+                _bump(stats, f"albums_matched_via_{tier}")
+
+            if obs.genres:
+                pending_genres.append((row["id"], obs.genres))
+            if obs.files:
+                pending_files.append((row["id"], list(obs.files)))
+
+            if row.get("owned"):
+                _bump(stats, "albums_already_owned")
+                # Backfill or refresh the stored location for albums owned
+                # before path reporting existed, or that have since moved.
+                if obs.reldir and row.get("path") != obs.reldir:
+                    pending_own.append((row["id"], obs.reldir))
+                    _bump(stats, "albums_path_updated")
+            else:
+                pending_own.append((row["id"], obs.reldir))
+                _bump(stats, "albums_marked_owned")
+
+        if hit_any:
+            matched_dirs.add(obs.reldir)
+        else:
+            _bump(stats, "albums_not_matched")
+
+    if dry_run:
+        for album_id, path in pending_own:
+            log.info("[DRY] would own album_id=%s path=%s", album_id, path)
+        return matched_dirs
+
+    # Genres and manifests are pushed for every matched row whether or not it
+    # was already owned, so a re-scan after re-tagging refreshes them.
+    if pending_genres:
+        db.set_album_genres_bulk(pending_genres)
+    if pending_files:
+        db.set_album_files_bulk(pending_files)
+    if pending_own:
+        db.set_owned_bulk(pending_own)
+    return matched_dirs
+
+
+def run_scan(
+    sources_registry, db, storage_backend, *,
+    dry_run: bool = False,
+    incremental: bool = False,
+    add_artists: bool = True,
+    monitor_mode: str = "all",
+    workers: int = 1,
+    diagnose: bool = False,
+    tag_first: bool = False,
+    root_key: Optional[str] = None,
+    lookups: Optional[SourceLookups] = None,
+    progress: Optional[Callable] = None,
+) -> dict:
+    """Walk the collection through the storage seam and reconcile ownership.
+
+    `storage_backend` is a `storage.Storage`. This function never learns which
+    one it is, which is the whole reason one implementation covers both the
+    local mount and the remote agent.
+
+    **Ownership only ever goes one way.** Nothing here un-owns an album. That
+    is what makes a partial or failed run safe by construction, and it is why
+    the error handling below can be as simple as it is.
+
+    **The collection is read before anything is written.** If the backend
+    cannot answer, the run raises ScanAborted having recorded NO signatures --
+    otherwise the next `--incremental` run would skip folders this one never
+    looked at, and that miss would be permanent.
+    """
+    if root_key is None:
+        root_key = db_module.DEFAULT_SCAN_ROOT_KEY
+
+    stats: dict = {}
+    degraded: dict = {}
+    unmatched: list = []
+
+    try:
+        artist_dirs = storage_backend.list_artist_dirs()
+    except OSError as exc:
+        raise ScanAborted(
+            f"could not read the collection, so nothing was scanned: {exc}"
+        ) from exc
+
+    cached = db.get_scan_signatures(root_key) if incremental else {}
+    total = len(artist_dirs)
+    if progress is not None:
+        progress(0, total)
+
+    fresh_signatures: list = []
+    signatures_lock = threading.Lock()
+    stats_lock = threading.Lock()
+    done = 0
+
+    def _record(key: str, n: int = 1) -> None:
+        with stats_lock:
+            _bump(stats, key, n)
+
+    def _one_dir(reldir: str) -> None:
+        try:
+            inv = storage_backend.inventory(reldir)
+        except OSError as exc:
+            # One unreadable folder is not a failed run. It is not cached
+            # either, so the next run retries it.
+            _record("artist_dirs_failed")
+            with stats_lock:
+                degraded.setdefault("inventory_failed", []).append(reldir)
+            log.warning("could not read %s: %s", reldir, exc)
+            return
+
+        if not inv.albums:
+            _record("artist_dirs_empty")
+            return
+
+        # The incremental filter runs BEFORE the blocklist check and before
+        # any resolution, because an unchanged folder needs neither.
+        pending = [a for a in inv.albums
+                   if not (incremental and cached.get(a.reldir) == a.signature)]
+        skipped = len(inv.albums) - len(pending)
+        if skipped:
+            _record("albums_skipped_unchanged", skipped)
+        if not pending:
+            return
+        inv = collectioninv.ArtistInventory(
+            version=inv.version, reldir=inv.reldir, name=inv.name,
+            albums=pending)
+
+        if is_blocked_dir(db, inv.name):
+            # A bucket folder is never name-bound: it would latch onto a
+            # same-named monitored row and every album under it would read
+            # back as not in that artist's discography.
+            _record("artist_dirs_blocked")
+            hold_as_local(db, inv, dry_run=dry_run)
+            with signatures_lock:
+                fresh_signatures.extend(
+                    (a.reldir, a.signature) for a in inv.albums if a.signature)
+            return
+
+        # Cheapest binding first: a folder whose name already names a
+        # monitored artist needs no upstream call at all. `_by_name` refuses
+        # to guess when several rows share the name -- MusicBrainz genuinely
+        # holds distinct artists of one name, and picking one is how a folder
+        # latches onto the wrong row.
+        artist_ids = _artist_ids_by_name(db, inv.name)
+
+        # Nothing bound by name: ask the identity ladder.
+        if tag_first or not artist_ids:
+            tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
+            resolved = []
+            if lookups is not None and (tag_ids or add_artists):
+                resolved = resolve_artist_identity(
+                    db, lookups, inv.name, tag_ids, stats=stats)
+            artist_ids = _existing_artist_ids(db, resolved)
+            if not artist_ids and add_artists and resolved and not dry_run:
+                artist_ids = _add_resolved(
+                    sources_registry, db, resolved, inv,
+                    monitor_mode=monitor_mode, stats=stats)
+
+        if not artist_ids:
+            _record("artist_dirs_unresolved")
+            with stats_lock:
+                degraded.setdefault("unresolved", []).append(inv.name)
+            return
+
+        matched = _own_matched_albums(
+            db, inv, artist_ids, dry_run=dry_run, stats=stats)
+
+        # RETRY-ON-NO-MATCH: only directories that actually matched are
+        # cached. A folder that matched nothing is retried next run.
+        with signatures_lock:
+            fresh_signatures.extend(
+                (a.reldir, a.signature) for a in inv.albums
+                if a.reldir in matched and a.signature)
+        if diagnose:
+            with stats_lock:
+                for a in inv.albums:
+                    if a.reldir not in matched:
+                        unmatched.append((inv.name, a.title, a.year))
+
+    # ONE pool for the whole scan, never one per artist. A pool per artist
+    # leaks a SQLite connection per thread and exhausts file descriptors --
+    # it surfaces as "unable to open database file", which reads like a
+    # database fault rather than the resource leak it is.
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(_one_dir, artist_dirs):
+                done += 1
+                if progress is not None:
+                    progress(done, total)
+    else:
+        for reldir in artist_dirs:
+            _one_dir(reldir)
+            done += 1
+            if progress is not None:
+                progress(done, total)
+
+    if fresh_signatures and not dry_run:
+        db.set_scan_signatures(root_key, fresh_signatures)
+
+    return _summary(stats, degraded, unmatched, total, dry_run=dry_run)
+
+
+def _add_resolved(
+    sources_registry, db, resolved_list: list, inv, *,
+    monitor_mode: str, stats: dict,
+) -> list:
+    """Add the artists a folder resolved to, and return their local ids.
+
+    Goes straight to `sync.add_and_sync_artist`, which already does dedup ->
+    resolve missing cross-refs by name -> add -> initial sync. The CLI wrapped
+    this in a POST, a 409 contract and a timeout recovery, none of which mean
+    anything in process.
+    """
+    from sync import add_and_sync_artist
+
+    reference_set = _reference_set_from_inventory(inv)
+    ids: list = []
+    for resolved in resolved_list:
+        try:
+            result = add_and_sync_artist(
+                sources_registry, db,
+                source=resolved.source,
+                source_artist_id=resolved.source_artist_id,
+                name=resolved.name,
+                thumb=resolved.thumb,
+                discogs_id=resolved.discogs_id,
+                mb_id=resolved.mb_id,
+                deezer_id=resolved.deezer_id,
+                monitor_mode=monitor_mode,
+                origins=dict(resolved.origins) if resolved.origins else None,
+                reference_set=reference_set,
+                # A folder-driven resolver guesses identities in bulk, so one
+                # whose sources hold no releases at all is a wrong guess, not
+                # an artist we failed to sync. Keeping it stamps synced_at,
+                # which puts the shell permanently outside the windows that
+                # would revisit it.
+                drop_if_empty=True,
+            )
+        except Exception:
+            log.exception("failed to add %s", resolved.name)
+            _bump(stats, "artists_add_failed")
+            continue
+        status = result.get("status")
+        if status == "empty":
+            _bump(stats, "artists_dropped_empty")
+            continue
+        artist_id = result.get("artist_id")
+        if artist_id is not None:
+            _bump(stats, "artists_added" if status == "ok" else "artists_existed")
+            ids.append(artist_id)
+    return ids
+
+
+def _reference_set_from_inventory(inv) -> Optional[dict]:
+    """The evidence this folder carries, for the identity gate.
+
+    Built from what the files already told us. An artist the scan adds
+    otherwise reaches that gate empty-handed and has its cross-references
+    refused for want of evidence the tags were carrying all along.
+    """
+    releases = []
+    for album in inv.albums:
+        release = {"title": album.title}
+        if album.year is not None:
+            release["year"] = album.year
+        for key, value in (("release_group_id", album.mb_release_group_ids),
+                           ("artist_id", album.artist_ids)):
+            if value:
+                release[key] = value[0]
+        for key, value in (("isrc", album.isrc), ("barcode", album.barcode),
+                           ("catalognum", album.catalognum),
+                           ("label", album.label)):
+            if value:
+                release[key] = value
+        if album.track_titles and album.track_durations:
+            release["track_titles"] = list(album.track_titles)
+            release["track_durations"] = list(album.track_durations)
+        releases.append(release)
+    if not releases:
+        return None
+    return referenceset.build("collection", releases)
+
+
+def _summary(stats, degraded, unmatched, total, *, dry_run: bool) -> dict:
+    """The run's outcome, capped so a 600k-track scan cannot render a page
+    that has to be scrolled past to reach the numbers.
+
+    Sorted BEFORE truncating, so what survives is the head of a stable order
+    rather than whichever threads happened to finish first.
+    """
+    return {
+        "dry_run": dry_run,
+        "artist_dirs": total,
+        "stats": dict(sorted(stats.items())),
+        "degraded": {
+            key: sorted(values)[:MAX_RESULT_DETAILS]
+            for key, values in sorted(degraded.items())
+        },
+        "degraded_counts": {k: len(v) for k, v in sorted(degraded.items())},
+        "unmatched": sorted(unmatched)[:MAX_RESULT_NAMES],
+        "unmatched_total": len(unmatched),
+    }
