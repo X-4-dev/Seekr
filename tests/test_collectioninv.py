@@ -286,5 +286,134 @@ class TrackSignalTest(_TreeTest):
             collectioninv.read_track_signal(self.root / "Album", None),
             ([], []))
 
+class InventoryTest(_TreeTest):
+    def test_a_year_in_the_folder_name_is_split_out(self):
+        self._write("Artist/Album (1997)/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertEqual(inv.albums[0].year, 1997)
+
+    def test_a_folder_without_a_year_keeps_its_whole_name(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].title, "Album")
+        self.assertIsNone(inv.albums[0].year)
+
+    def test_a_folder_with_no_audio_is_not_an_album(self):
+        self._write("Artist/Scans/cover.jpg")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums, [])
+
+    def test_a_multi_disc_rip_is_one_album(self):
+        self._write("Artist/Album/CD1/01.flac")
+        self._write("Artist/Album/CD2/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(len(inv.albums), 1)
+        self.assertEqual(inv.albums[0].signature[0], 2)
+
+    def test_reldir_is_collection_relative_and_posix(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(inv.albums[0].reldir, "Artist/Album")
+
+    def test_the_files_manifest_rides_along(self):
+        self._write("Artist/Album/01.flac", b"abcd")
+        self._write("Artist/Album/cover.jpg", b"jpg")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual([f[0] for f in inv.albums[0].files],
+                         ["01.flac", "cover.jpg"])
+
+    def test_a_missing_artist_dir_is_an_empty_inventory_not_a_crash(self):
+        """The backend decides whether "missing" is an error; this is the
+        observer, and it reports what it can see."""
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Nobody")
+        self.assertEqual(inv.albums, [])
+
+    def test_artist_dirs_skips_dotfiles_and_files(self):
+        self._write("Artist/Album/01.flac")
+        self._write("loose.flac")
+        (self.root / ".hidden").mkdir()
+        self.assertEqual(collectioninv.list_artist_dirs(self.root), ["Artist"])
+
+    def test_artist_dirs_of_a_missing_root_is_empty(self):
+        self.assertEqual(
+            collectioninv.list_artist_dirs(self.root / "nope"), [])
+
+    def test_json_round_trips_without_loss(self):
+        import json
+        self._write("Artist/Album (1997)/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertEqual(back, inv)
+
+    def test_the_signature_survives_json_as_a_tuple_not_a_list(self):
+        """A list-vs-tuple mismatch here would compare unequal against the
+        cached signature on every remote scan, so --incremental would silently
+        never skip anything."""
+        import json
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertIsInstance(back.albums[0].signature, tuple)
+
+    def test_manifest_entries_survive_json_as_tuples(self):
+        """storage._walk hands Member tuples around; a list here would work
+        until something unpacked it positionally in a comprehension."""
+        import json
+        self._write("Artist/Album/01.flac", b"abcd")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        back = collectioninv.inventory_from_json(
+            json.loads(json.dumps(collectioninv.inventory_to_json(inv))))
+        self.assertIsInstance(back.albums[0].files[0], tuple)
+
+    def test_the_payload_carries_the_version(self):
+        self._write("Artist/Album/01.flac")
+        inv = collectioninv.inventory_for_artist_dir(self.root, "Artist")
+        self.assertEqual(collectioninv.inventory_to_json(inv)["version"],
+                         collectioninv.INVENTORY_VERSION)
+
+
+class YearDirRegexTest(unittest.TestCase):
+    """collectioninv duplicates matching.YEAR_DIR_RE and must not drift from it.
+
+    The duplication is deliberate: this module is copied into the
+    collection-agent image, which has no reason to carry the server's matcher.
+    But the two sides split the SAME folder names into title and year, and a
+    divergence would mean the agent reported a title the server would never
+    have parsed -- which reads downstream as an album that simply does not
+    match anything, with no error anywhere.
+
+    This is the one place the deprecation reintroduces a copy, so it is the one
+    place that needs a guard pointing at it.
+    """
+
+    def test_the_pattern_is_identical_to_the_servers(self):
+        import matching
+        self.assertEqual(collectioninv.YEAR_DIR_RE.pattern,
+                         matching.YEAR_DIR_RE.pattern)
+
+    def test_both_split_the_same_folder_names_the_same_way(self):
+        import matching
+        for name in (
+            "Album (1997)",
+            "Album",
+            "Album (1997) ",
+            "Kid A (2000)",
+            "Album (Deluxe Edition) (2011)",
+            "1999 (1982)",
+            "Album (19970)",       # five digits: not a year
+            "Album (97)",          # two digits: not a year
+            "(2001)",              # year only, empty title
+        ):
+            with self.subTest(name=name):
+                mine = collectioninv.YEAR_DIR_RE.match(name)
+                theirs = matching.YEAR_DIR_RE.match(name)
+                self.assertEqual(mine is None, theirs is None)
+                if mine is not None:
+                    self.assertEqual(mine.groups(), theirs.groups())
+
+
 if __name__ == "__main__":
     unittest.main()

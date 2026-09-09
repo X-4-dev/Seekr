@@ -590,3 +590,188 @@ def require_deps() -> tuple[Any, Any, Any, Any]:
             f"image was built without it."
         ) from exc
     return ID3, ID3NoHeaderError, None, MutagenFile
+
+
+# ---------------------------------------------------------------------------
+# The inventory: one artist directory as a single, serialisable observation.
+#
+# This is the only part of the module that is new rather than ported. It exists
+# because the server needs the whole folder in one answer: a full remote scan
+# then costs roughly one request per artist directory, instead of one per album
+# (or, if the server read file heads itself, one per file).
+# ---------------------------------------------------------------------------
+
+#: Bumped whenever the inventory payload's shape changes. The server refuses an
+#: agent whose version it does not know rather than reading a truncated
+#: inventory as "the collection shrank" -- these are separately deployed
+#: containers on different boxes and they WILL diverge in practice.
+INVENTORY_VERSION = 1
+
+#: Duplicated from matching.py rather than imported, deliberately: this module
+#: is copied into the collection-agent image, which has no reason to carry the
+#: server's matcher. The two are pinned equal by
+#: tests/test_collectioninv.py::YearDirRegexTest.
+YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+
+
+@dataclass(slots=True)
+class AlbumObservation:
+    """One album directory, as observed on disk. No decisions, only facts."""
+    title: str
+    year: Optional[int]
+    reldir: str
+    signature: Optional[tuple] = None
+    artist_ids: list = field(default_factory=list)
+    mb_release_group_ids: list = field(default_factory=list)
+    tag_album_ids: list = field(default_factory=list)
+    genres: list = field(default_factory=list)
+    is_compilation: bool = False
+    barcode: Optional[str] = None
+    catalognum: Optional[str] = None
+    label: Optional[str] = None
+    isrc: Optional[str] = None
+    track_titles: list = field(default_factory=list)
+    track_durations: list = field(default_factory=list)
+    files: list = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ArtistInventory:
+    version: int
+    reldir: str
+    name: str
+    albums: list = field(default_factory=list)
+
+
+def list_artist_dirs(root: Path) -> list:
+    """Top-level directory names under the collection root, sorted.
+
+    Dotfiles are skipped and loose files are not artists. Returns [] rather
+    than raising when the root is unreadable: this is the observer, and the
+    STORAGE BACKEND decides whether "I can see nothing" is an error. That
+    distinction matters -- storage.LocalStorage/RemoteStorage raise OSError,
+    because a scan that cannot tell an empty collection from an unreachable one
+    will record signatures for folders it never actually looked at.
+    """
+    try:
+        return sorted(
+            d.name for d in root.iterdir()
+            if d.is_dir() and not d.name.startswith(".")
+        )
+    except (PermissionError, OSError):
+        return []
+
+
+def inventory_for_artist_dir(root: Path, artist_reldir: str) -> ArtistInventory:
+    """Everything on disk under one artist directory.
+
+    The track signal is read unconditionally and capped at
+    TRACK_SIGNAL_FILE_CAP. It used to be skipped for albums carrying a global
+    identifier, on the reasoning that such an album needs no tracklist to be
+    routed. That is right for stage 1, which it was written for, and exactly
+    wrong for stage 3, which has no other source.
+    """
+    ID3, NoHeader, _tqdm, MutagenFile = require_deps()
+    artist_dir = root / artist_reldir
+    albums: list = []
+    try:
+        album_dirs = sorted(
+            d for d in artist_dir.iterdir()
+            if d.is_dir() and not d.name.startswith(".")
+        )
+    except (PermissionError, OSError):
+        album_dirs = []
+
+    for album_dir in album_dirs:
+        signature = album_signature(album_dir)
+        if signature is None:
+            continue  # no audio anywhere under it: not an album
+        raw = album_dir.name.strip()
+        m = YEAR_DIR_RE.match(raw)
+        title, year = (m.group(1).strip(), int(m.group(2))) if m else (raw, None)
+
+        # ONE open of the sample file for all six answers. A multi-disc rip
+        # keeps its audio in subdirectories, so there is no sample at this
+        # level -- the album still counts, it just arrives untagged.
+        sample = first_audio_file(album_dir)
+        tags = (read_file_tags(sample, ID3, NoHeader, MutagenFile)
+                if sample is not None else FileTags())
+        titles, durations = read_track_signal(
+            album_dir, MutagenFile, max_files=TRACK_SIGNAL_FILE_CAP)
+
+        albums.append(AlbumObservation(
+            title=title, year=year,
+            reldir=album_dir.relative_to(root).as_posix(),
+            signature=signature,
+            artist_ids=tags.artist_ids,
+            mb_release_group_ids=tags.mb_release_group_ids,
+            tag_album_ids=tags.tag_album_ids,
+            genres=tags.genres,
+            is_compilation=tags.is_compilation,
+            barcode=tags.release_keys.get("barcode"),
+            catalognum=tags.release_keys.get("catalognum"),
+            label=tags.release_keys.get("label"),
+            isrc=tags.release_keys.get("isrc"),
+            track_titles=titles, track_durations=durations,
+            files=read_album_files(album_dir),
+        ))
+
+    return ArtistInventory(
+        version=INVENTORY_VERSION, reldir=artist_reldir,
+        name=artist_dir.name.strip(), albums=albums,
+    )
+
+
+def inventory_to_json(inv: ArtistInventory) -> dict:
+    return {
+        "version": inv.version, "reldir": inv.reldir, "name": inv.name,
+        "albums": [
+            {
+                "title": a.title, "year": a.year, "reldir": a.reldir,
+                "signature": list(a.signature) if a.signature else None,
+                "artist_ids": a.artist_ids,
+                "mb_release_group_ids": a.mb_release_group_ids,
+                "tag_album_ids": a.tag_album_ids,
+                "genres": a.genres, "is_compilation": a.is_compilation,
+                "barcode": a.barcode, "catalognum": a.catalognum,
+                "label": a.label, "isrc": a.isrc,
+                "track_titles": a.track_titles,
+                "track_durations": a.track_durations,
+                "files": [list(f) for f in a.files],
+            }
+            for a in inv.albums
+        ],
+    }
+
+
+def inventory_from_json(payload: dict) -> ArtistInventory:
+    """Rebuild an inventory from the agent JSON.
+
+    The signature comes back as a TUPLE, not the list JSON gave us: it is
+    compared against the cached signature to decide whether an album changed,
+    and a list would never compare equal, so --incremental would silently stop
+    skipping anything on every remote scan. Same for each manifest entry, which
+    callers unpack positionally the way the Members of storage._walk are.
+    """
+    albums: list = []
+    for a in payload.get("albums") or []:
+        sig = a.get("signature")
+        albums.append(AlbumObservation(
+            title=a["title"], year=a.get("year"), reldir=a["reldir"],
+            signature=tuple(sig) if sig else None,
+            artist_ids=list(a.get("artist_ids") or []),
+            mb_release_group_ids=list(a.get("mb_release_group_ids") or []),
+            tag_album_ids=list(a.get("tag_album_ids") or []),
+            genres=list(a.get("genres") or []),
+            is_compilation=bool(a.get("is_compilation")),
+            barcode=a.get("barcode"), catalognum=a.get("catalognum"),
+            label=a.get("label"), isrc=a.get("isrc"),
+            track_titles=list(a.get("track_titles") or []),
+            track_durations=list(a.get("track_durations") or []),
+            files=[tuple(f) for f in (a.get("files") or [])],
+        ))
+    return ArtistInventory(
+        version=int(payload.get("version", 0)),
+        reldir=payload.get("reldir", ""), name=payload.get("name", ""),
+        albums=albums,
+    )

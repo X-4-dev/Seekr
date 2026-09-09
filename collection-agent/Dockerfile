@@ -22,9 +22,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 
-# The agent service + the shared traversal-defense module (single source of
-# truth with the server — no copy drift).
-COPY collection_agent.py pathsafe.py ./
+# The agent service + the shared modules that MUST be identical on both sides:
+# traversal defence, and the collection observer whose output the server parses.
+# Copied from the repo root, never hand-copied — the same discipline that keeps
+# matching.py honest a few lines below, and the reason the server can trust an
+# /inventory payload it did not build itself.
+COPY collection_agent.py pathsafe.py collectioninv.py ./
 # The seekr CLI is a self-contained single file; put it on PATH so operators can
 # `docker exec -it collection-agent seekr scan` (and sync/own/etc.).
 COPY seekr /usr/local/bin/seekr

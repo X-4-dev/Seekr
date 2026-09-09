@@ -6,3 +6,8 @@ itsdangerous>=2.1.0
 python-multipart>=0.0.9
 Pillow>=10.4.0
 playwright>=1.49.0
+
+# collectioninv.py — reads album tags off the collection. Already a
+# collection-agent dependency; the server needs it too now that the scan runs
+# server-side and LocalStorage parses the mount in-process.
+mutagen>=1.47.0
