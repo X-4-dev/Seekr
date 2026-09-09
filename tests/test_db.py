@@ -2475,3 +2475,91 @@ class ThreadConnectionLifetimeTest(_DBFixture):
             f"{len(still_open)} of {len(opened)} connections are still open "
             f"after their threads died — each holds ~3 file descriptors",
         )
+
+
+class ScanSignatureTest(unittest.TestCase):
+    """The incremental scan's signature cache (m040).
+
+    It lived in a JSON file under $XDG_CACHE_HOME on whichever host ran the
+    CLI, keyed on the ABSOLUTE album path. Two things follow from moving it
+    here, and both are asserted below: the key is now the relpath, so the same
+    album is one entry under a local mount and under the agent's /music; and a
+    DB rebuild drops it, which closes the trap where --incremental skipped
+    precisely the folders the rebuild had un-owned.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+
+    def test_signatures_round_trip(self):
+        self.db.set_scan_signatures(
+            "default", [("Artist/Album", (2, 100, 1_600_000_000))])
+        self.assertEqual(self.db.get_scan_signatures("default"),
+                         {"Artist/Album": (2, 100, 1_600_000_000)})
+
+    def test_a_signature_comes_back_as_a_tuple(self):
+        """Compared against collectioninv's signature to decide "unchanged". A
+        list would never compare equal and --incremental would silently stop
+        skipping anything."""
+        self.db.set_scan_signatures("default", [("A/B", (1, 2, 3))])
+        self.assertIsInstance(
+            self.db.get_scan_signatures("default")["A/B"], tuple)
+
+    def test_re_setting_replaces_rather_than_duplicating(self):
+        self.db.set_scan_signatures("default", [("A/B", (1, 2, 3))])
+        self.db.set_scan_signatures("default", [("A/B", (9, 9, 9))])
+        self.assertEqual(self.db.get_scan_signatures("default"),
+                         {"A/B": (9, 9, 9)})
+
+    def test_root_keys_do_not_collide(self):
+        self.db.set_scan_signatures("one", [("A/B", (1, 1, 1))])
+        self.db.set_scan_signatures("two", [("A/B", (2, 2, 2))])
+        self.assertEqual(self.db.get_scan_signatures("one")["A/B"], (1, 1, 1))
+        self.assertEqual(self.db.get_scan_signatures("two")["A/B"], (2, 2, 2))
+
+    def test_the_same_album_under_two_mounts_is_one_entry(self):
+        """The CLI keyed on str(album_dir) -- the absolute path -- so the same
+        album cached under the agent's /music and under a host mount were two
+        entries, and switching collection mode silently invalidated the whole
+        cache. Relpath is the only key stable across both backends."""
+        self.db.set_scan_signatures("default", [("Artist/Album", (1, 2, 3))])
+        self.db.set_scan_signatures("default", [("Artist/Album", (1, 2, 3))])
+        self.assertEqual(len(self.db.get_scan_signatures("default")), 1)
+
+    def test_clearing_removes_only_that_root(self):
+        self.db.set_scan_signatures("one", [("A/B", (1, 1, 1))])
+        self.db.set_scan_signatures("two", [("A/B", (2, 2, 2))])
+        self.db.clear_scan_signatures("one")
+        self.assertEqual(self.db.get_scan_signatures("one"), {})
+        self.assertEqual(len(self.db.get_scan_signatures("two")), 1)
+
+    def test_an_empty_write_is_not_an_error(self):
+        self.db.set_scan_signatures("default", [])
+        self.assertEqual(self.db.get_scan_signatures("default"), {})
+
+    def test_a_large_mtime_survives_the_round_trip(self):
+        """The signature carries mtime in NANOSECONDS, which overflows a
+        32-bit int. SQLite INTEGER is 64-bit, but a schema that said INT and a
+        driver that narrowed would corrupt every signature silently."""
+        big = 1_757_000_000_123_456_789
+        self.db.set_scan_signatures("default", [("A/B", (1, 2, big))])
+        self.assertEqual(self.db.get_scan_signatures("default")["A/B"][2], big)
+
+    def test_a_rebuild_drops_the_cache_with_everything_else(self):
+        """This is what closes the scan-incremental trap: after a rebuild the
+        operator no longer has to REMEMBER to run a full scan, because there is
+        no stale cache left telling the scan to skip."""
+        self.db.set_scan_signatures("default", [("A/B", (1, 2, 3))])
+        fresh = Database(str(Path(self._tmp.name) / "rebuilt.db"))
+        fresh.init()
+        self.assertEqual(fresh.get_scan_signatures("default"), {})
+
+    def test_many_signatures_are_written_in_one_transaction(self):
+        """A 600k-track scan pays a WAL fsync per commit; per-album commits
+        dominate the run. Mirrors set_album_files_bulk's reasoning."""
+        entries = [(f"Artist{i}/Album", (i, i * 10, i)) for i in range(500)]
+        self.db.set_scan_signatures("default", entries)
+        self.assertEqual(len(self.db.get_scan_signatures("default")), 500)

@@ -59,6 +59,12 @@ _write_lock = threading.Lock()
 # fairly arbitrary anyway).
 _SEARCH_CANDIDATES = 500
 
+#: The scan signature cache's default collection identifier (m040). A
+#: deployment with one collection has exactly one value for it. It must NEVER
+#: be derived from the mount path or the collection mode -- that is precisely
+#: the absolute-path keying m040 exists to replace.
+DEFAULT_SCAN_ROOT_KEY = "default"
+
 # --- Artist genre aggregation ------------------------------------------------
 #
 # An artist's genre set is *aggregated* from its albums' file-tag genres rather
@@ -4601,6 +4607,71 @@ class Database:
                 (album_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------------------------------------------------------------------
+    # Scan signature cache (m040)
+    # ---------------------------------------------------------------------
+
+    def get_scan_signatures(self, root_key: str) -> dict:
+        """Every cached album signature for one collection, by album relpath.
+
+        Values come back as TUPLES, matching what collectioninv.album_signature
+        produces, because the caller compares them directly to decide whether
+        an album changed. A list would never compare equal and --incremental
+        would silently stop skipping anything -- no error, just a full scan
+        every run, for ever.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT album_relpath, file_count, total_size, newest_mtime
+                FROM album_scan_signatures
+                WHERE root_key = ?
+                """,
+                (root_key,),
+            ).fetchall()
+        return {
+            r["album_relpath"]:
+                (r["file_count"], r["total_size"], r["newest_mtime"])
+            for r in rows
+        }
+
+    def set_scan_signatures(
+        self, root_key: str, entries: list,
+    ) -> None:
+        """Record album signatures for one collection, in one transaction.
+
+        Each entry is (album_relpath, (file_count, total_size, newest_mtime)).
+        Batched for the same reason set_album_files_bulk is: a 600k-track scan
+        pays a WAL fsync per commit, and per-album commits dominate the run.
+
+        ONLY directories that actually matched should be passed here. A folder
+        that matched no album row must stay uncached so the next run retries it
+        (retry-on-no-match) -- and a run that could not reach the collection
+        must write nothing at all, or it teaches the cache to skip folders it
+        never looked at.
+        """
+        if not entries:
+            return
+        with self._tx() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO album_scan_signatures
+                    (root_key, album_relpath,
+                     file_count, total_size, newest_mtime, scanned_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                """,
+                [(root_key, relpath, sig[0], sig[1], sig[2])
+                 for relpath, sig in entries],
+            )
+
+    def clear_scan_signatures(self, root_key: str) -> None:
+        """Forget one collection's cache, forcing the next scan to be full."""
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM album_scan_signatures WHERE root_key = ?",
+                (root_key,),
+            )
 
     def get_all_genres(self) -> list[dict]:
         """Genres that are actually in use, for the genres subpage / filter.

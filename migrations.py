@@ -1785,6 +1785,49 @@ def _m039_worker_identity_and_departure(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m040_album_scan_signatures(conn: sqlite3.Connection) -> None:
+    """The incremental scan's signature cache, moved out of a JSON file.
+
+    It lived at $XDG_CACHE_HOME/seekr/scan-state-<hash>.json on whichever host
+    ran the CLI, keyed on the ABSOLUTE album path. That made the same album a
+    different entry under the agent's /music than under a host mount, so
+    switching collection mode silently invalidated the entire cache with no
+    indication it had happened -- the next run simply re-walked everything and
+    nobody could tell that from a slow disk. `album_relpath` is the only key
+    stable across both backends, and it is the same spelling `album_files`
+    already uses, so one album has one spelling everywhere in the schema.
+
+    Living in the database also means a REBUILD DROPS IT along with everything
+    else. That closes a real trap: `--incremental` reacts only to filesystem
+    changes, so after a drop-and-reimport it skipped precisely the folders the
+    rebuild had un-owned, and the operator had to remember to run one full scan
+    to reconverge. Now there is no stale cache left to mislead it.
+
+    `root_key` distinguishes COLLECTIONS, not mounts. A deployment that scans
+    one collection has exactly one value for it; it exists so a second
+    collection root cannot collide with the first. **It must never be derived
+    from the mount path or the collection mode** -- doing so reintroduces the
+    absolute-path bug this migration exists to fix.
+
+    `newest_mtime` is in NANOSECONDS (st_mtime_ns), which overflows 32 bits.
+    SQLite INTEGER is 64-bit so the column is fine as declared; the note is
+    here because a reader that narrows it corrupts every signature silently.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_scan_signatures (
+            root_key      TEXT    NOT NULL,
+            album_relpath TEXT    NOT NULL,
+            file_count    INTEGER NOT NULL,
+            total_size    INTEGER NOT NULL,
+            newest_mtime  INTEGER NOT NULL,
+            scanned_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (root_key, album_relpath)
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1828,6 +1871,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("038_fleet_alerts", _m038_fleet_alerts, False),
     ("039_worker_identity_and_departure",
      _m039_worker_identity_and_departure, False),
+    ("040_album_scan_signatures", _m040_album_scan_signatures, False),
 ]
 
 
