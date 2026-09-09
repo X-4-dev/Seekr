@@ -240,9 +240,9 @@ class NarrowToLeadTest(unittest.TestCase):
     def test_it_is_the_CLI_rule_and_not_a_second_copy(self):
         """matching.py is this project's standing example of what a hand-copied
         rule costs. Assert the port CALLS the shipped one."""
-        from tools.probe_verdict_distribution import _cli
-        self.assertTrue(hasattr(_cli, "_reference_set_for_lead"))
-        self.assertIs(probe._LEAD_RULE, _cli._reference_set_for_lead)
+        import collectionscan
+        self.assertTrue(hasattr(collectionscan, "_reference_set_for_lead"))
+        self.assertIs(probe._LEAD_RULE, collectionscan._reference_set_for_lead)
 
 
 class CandidatesApplyTheLeadRuleTest(unittest.TestCase):

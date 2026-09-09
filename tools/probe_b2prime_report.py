@@ -67,10 +67,13 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
-# Imported at module level for `_cli`, which is where the shipped LEAD rule
-# lives. This loads the `seekr` CLI once; `_force_utf8_stdout` is NOT called
-# by the import, which is the property that keeps it safe to import from a
-# test module (see that function's docstring for what happens otherwise).
+# The shipped LEAD rule. It lived in the `seekr` CLI until that was retired;
+# it is now in collectionscan, which is where the scan applies it.
+import collectionscan  # noqa: E402
+
+# Imported at module level for its reference-set helpers.
+# `_force_utf8_stdout` is NOT called by the import, which is the property that
+# keeps it safe to import from a test module (see that function's docstring).
 from tools import probe_verdict_distribution as _verdict_probe  # noqa: E402
 
 COLUMNS = ("mb_id", "deezer_id", "discogs_id")
@@ -119,7 +122,7 @@ def _ro(path: str) -> sqlite3.Connection:
 #: standing example of what a hand-copied rule costs, and
 #: `diagnose_resolution.py` is the second: it lagged the CLI's matcher for
 #: months without anyone noticing.
-_LEAD_RULE = _verdict_probe._cli._reference_set_for_lead
+_LEAD_RULE = collectionscan._reference_set_for_lead
 
 
 class _RowAsResolved:

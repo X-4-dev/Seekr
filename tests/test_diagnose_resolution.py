@@ -1,4 +1,15 @@
-"""Tests for the diagnose_resolution diagnostic — specifically its id-first
+"""The folder<->credit ladder these checks use now lives in matching.py.
+
+This file used to carry CliMirrorAgreementTest, which held a hand-copied
+mirror of that ladder to the CLI's original, case for case. The mirror had
+silently fallen behind once -- it kept the whole-name rungs while the CLI
+gained credit-split passes, so this diagnostic reported false mismatches in
+the one tool used to find real mis-bindings.
+
+Both the mirror and the CLI are gone: diagnose_resolution imports the ladder
+from matching.py, so there is one definition and nothing to keep in step.
+
+Tests for the diagnose_resolution diagnostic — specifically its id-first
 album matching (mirror of the scan's _match_album_by_tag_ids), which lets a
 release stored under a different title than the folder still match via the MB
 release-group-id."""
@@ -130,92 +141,6 @@ class ApiNameIsItselfACreditTest(unittest.TestCase):
     def test_api_name_is_not_split_on_ampersand(self):
         self.assertFalse(
             dr._name_matches_credit("Chase & Status", "Chase, Sub Focus"))
-
-
-class CliMirrorAgreementTest(unittest.TestCase):
-    """The mirror must agree with the CLI CASE FOR CASE.
-
-    Every test above restates an expectation by hand, which is exactly how
-    the mirror silently fell behind: it kept the whole-name rungs and left
-    the credit-split passes comparing with a bare lookup key, so the CLI
-    bound folders this diagnostic reported as mismatches -- false positives
-    in the one tool used to find real mis-bindings.
-
-    This test asserts nothing about what the right answer IS. It asserts the
-    two implementations return the same one, which is the only property a
-    hand-copied mirror actually needs.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        from tests.test_cli_helpers import _load_seekr_cli
-        cls.cli = _load_seekr_cli()
-
-    CASES = (
-        # whole-name rungs
-        ("$uicideboy$", "$UICIDEBOY$"),
-        ("Beyoncé", "Beyoncé"),
-        ("Alice Cooper (2)", "Alice Cooper"),
-        ("The Beach Boys", "Beach Boys, The"),
-        ("The Cure", "Cure, A"),
-        ("A Cure", "The Cure"),
-        # beets path map
-        ("R.E.M.", "R.E.M_"),
-        ("AC/DC", "AC_DC"),
-        ("Roni Size / Reprazent", "Roni Size _ Reprazent"),
-        ("Åre:gone", "Åre_gone"),
-        ("Special D.", "Special D_"),
-        ('Diego "El Cigala"', "Diego _El Cigala_"),
-        (" -Foo", "_Foo"),
-        # the map must not run folder -> API
-        ("AC", "AC_DC"),
-        ("Dev Null", "Dev_Null"),
-        # spelling fold, at every pass and not just the first
-        ("Stereo MC's", "Stereo MCs"),
-        ("Stereo MC's", "Chase & Status, Stereo MCs"),
-        ("The B-52's", "The B‐52s"),
-        ("Stereo MCs", "Stereo MDs"),
-        # no leading-article rung on either side
-        ("Prodigy", "The Prodigy"),
-        ("Notorious B.I.G.", "The Notorious B.I.G_"),
-        ("The Beatles", "Beatles"),
-        # credit splitting, dir side
-        ("$uicideboy$", "$uicideboy$, Germ"),
-        ("Germ", "$uicideboy$, Germ"),
-        ("Ben Sims", "Ben Sims _ Mark Broom"),
-        ("Chase & Status", "Chase, Sub Focus"),
-        # credit splitting, API side (subset, not overlap)
-        ("Captain Hook, Freedom Fighters",
-         "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"),
-        ("Captain Hook, Freedom Fighters", "Freedom Fighters, Captain Hook"),
-        ("Captain Hook, Freedom Fighters", "Captain Hook, Freedom Fighters, Astrix"),
-        ("Earth, Wind & Fire", "Earth, Roots & Water"),
-        ("Earth, Wind & Fire", "Earth"),
-        ("Tyler, The Creator", "Frank Ocean, Tyler"),
-        ("Crosby, Stills & Nash", "Crosby, Somebody"),
-        # plain negatives and degenerate input
-        ("Anime", "Anima"),
-        ("Sound Era",
-         "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"),
-        ("", "Whoever"),
-        ("Whoever", ""),
-    )
-
-    def test_credit_matcher_agrees_case_for_case(self):
-        for api, folder in self.CASES:
-            with self.subTest(f"{api!r} / {folder!r}"):
-                self.assertEqual(
-                    dr._name_matches_credit(api, folder),
-                    self.cli._name_matches_credit(api, folder),
-                )
-
-    def test_beets_pathsafe_agrees(self):
-        for name in ("R.E.M.", "AC/DC", " -Foo", "-Foo", ".hidden",
-                     "Nu:Logic", 'Diego "El Cigala"', "Roni Size / Reprazent",
-                     "Fred again..", "trailing   ", "   leading"):
-            with self.subTest(name):
-                self.assertEqual(dr._beets_pathsafe(name),
-                                 self.cli._beets_pathsafe(name))
 
 
 class RowsForTagIdsTest(unittest.TestCase):

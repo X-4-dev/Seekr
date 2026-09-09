@@ -143,187 +143,6 @@ class TierNameTest(unittest.TestCase):
             ("tag_id", "title", "xref_bridge", "global_id"))
 
 
-class TierPortedFaithfullyTest(unittest.TestCase):
-    """Both tiers must agree with the CLI's, for two different reasons.
-
-    * `_match_album_by_tag_ids` is CLI-ONLY logic -- it was never duplicated
-      from matching.py, so it cannot have drifted. If the port is faithful the
-      two agree on every input, and any disagreement is a porting bug, findable
-      now rather than in a production differential.
-
-    * `find_matching_album` IS the duplicated function, and MEASURED 2026-09-09
-      the two copies agree: nine of the ten shared functions are AST-identical
-      and the tenth differs only in a type-variable name. This file originally
-      asserted the opposite, following the handoff. Asserting the agreement
-      instead is what makes a future divergence fail loudly and name itself,
-      rather than hiding behind an expectation of drift.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        import importlib.util
-        import sys
-        from importlib.machinery import SourceFileLoader
-        from pathlib import Path
-
-        cli_path = Path(__file__).resolve().parent.parent / "seekr"
-        if not cli_path.exists():
-            raise unittest.SkipTest("the seekr CLI is gone; retire this test")
-        name = "_seekr_cli_under_test"
-        loader = SourceFileLoader(name, str(cli_path))
-        spec = importlib.util.spec_from_loader(name, loader)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        cls.cli = module
-
-    def _cli_tag_match(self, obs, candidates):
-        """The CLI's id tier, given the same inputs. Its _resolve_album_tag_id
-        needs a ctx, so this exercises the rg half -- the half that runs
-        without an upstream call, and the half almost every album uses."""
-        meta = self.cli.AlbumMeta(
-            title=obs.title, year=obs.year, path=obs.reldir,
-            mb_release_group_ids=list(obs.mb_release_group_ids),
-            tag_album_ids=[],
-        )
-        return self.cli._match_album_by_tag_ids(None, meta, candidates)
-
-    def test_the_id_tier_agrees_with_the_cli_on_a_hit(self):
-        rows = [{"id": 1, "title": "No Answer", "mb_release_group_id": "rg-1"},
-                {"id": 2, "title": "Other"}]
-        obs = _obs("Whatever", mb_release_group_ids=["rg-1"])
-        mine = collectionscan.match_album(obs, rows)
-        self.assertEqual(mine[0], self._cli_tag_match(obs, rows))
-        self.assertEqual(mine[1], "tag_id")
-
-    def test_the_id_tier_agrees_with_the_cli_on_a_miss(self):
-        rows = [{"id": 1, "title": "No Answer", "mb_release_group_id": "rg-9"}]
-        obs = _obs("No Answer", mb_release_group_ids=["rg-1"])
-        self.assertIsNone(self._cli_tag_match(obs, rows))
-        # Ours falls through to the title tier, which the CLI's caller also
-        # does -- the tier under test returned nothing on both sides.
-        self.assertEqual(collectionscan.match_album(obs, rows)[1], "title")
-
-    def test_the_id_tier_agrees_on_an_empty_candidate_list(self):
-        obs = _obs("X", mb_release_group_ids=["rg-1"])
-        self.assertIsNone(self._cli_tag_match(obs, []))
-        self.assertIsNone(collectionscan.match_album(obs, []))
-
-    def test_the_id_tier_agrees_when_the_row_carries_no_rg_id(self):
-        rows = [{"id": 1, "title": "X", "mb_release_group_id": None}]
-        obs = _obs("Y", mb_release_group_ids=["rg-1"])
-        self.assertIsNone(self._cli_tag_match(obs, rows))
-
-    def test_the_two_matchers_actually_AGREE(self):
-        """MEASURED 2026-09-09, and it contradicts the handoff this work is
-        based on.
-
-        The handoff reported "identical: 1, drifted: 8 of 9 shared" and cited
-        normalize_title as 1,254 characters server-side against 605 in the CLI.
-        The character counts are real; the conclusion drawn from them is not.
-        Comparing the two by AST with docstrings stripped:
-
-            9 of the 10 shared functions are AST-IDENTICAL.
-
-        The tenth, find_matching_album, differs in exactly one respect: the
-        CLI's type variable is named `_T` and matching.py's is named `T`. That
-        is an annotation, with no runtime effect whatsoever.
-
-        The size difference is comments and docstrings. The handoff's method
-        stripped comments but evidently still compared formatting, so a
-        reflowed line read as drift.
-
-        Verified behaviourally as well as structurally: 20,000 random titles
-        through normalize_title, 5,000 each through _symbol_key, _fold_numbers
-        and _digit_multiset, and 5,000 random (title, year, candidate-set)
-        cases through find_matching_album -- ZERO differences.
-
-        **This does not make the deprecation wrong.** Two copies that happen to
-        agree today is not a safe state: nothing enforces it, the CLI's comment
-        claiming "kept in sync with matching.py" was never verified by anything,
-        and it takes one edit on either side to break it silently. That is the
-        case for deleting a copy, and it stands.
-
-        **It does change what P6 should expect.** The differential should come
-        back at or near zero divergence -- a confirmation, not the large
-        classification exercise the plan budgets for. If it comes back with
-        thousands of differences, something is wrong with the harness or with
-        the new scan, and that is now the first hypothesis rather than the last.
-        """
-        import random
-
-        import matching
-
-        random.seed(20260909)
-        words = ["vol", "volume", "pt", "part", "no", "number", "the", "a",
-                 "and", "&", "live", "remastered", "deluxe", "edition", "ep",
-                 "disc", "cd", "i", "ii", "iii", "iv", "1", "2", "3", "10",
-                 "2001", "café", "naïve", "sgt", "mr", "st", "n.y.c", "ac/dc",
-                 "10cc", "se7en", "½", "-", "(", ")", "[", "]", ".", "'", ":",
-                 "feat."]
-
-        def title():
-            return " ".join(random.choice(words)
-                            for _ in range(random.randint(1, 6)))
-
-        for _ in range(2000):
-            probe = title()
-            self.assertEqual(matching.normalize_title(probe),
-                             self.cli.normalize_title(probe),
-                             f"normalize_title diverged on {probe!r}")
-
-        for _ in range(1000):
-            local = title()
-            year = random.choice([None, 1997, 2000, 2001])
-            candidates = [
-                {"id": i, "title": title(),
-                 "year": random.choice([None, 1997, 2000, 2001])}
-                for i in range(random.randint(0, 6))
-            ]
-            mine = matching.find_matching_album(local, year, candidates)
-            theirs = self.cli.find_matching_album(local, year, candidates)
-            self.assertEqual(
-                (mine or {}).get("id"), (theirs or {}).get("id"),
-                f"find_matching_album diverged on {local!r} / {year} over "
-                f"{[c['title'] for c in candidates]!r}")
-
-    def test_only_the_type_variable_name_differs_in_find_matching_album(self):
-        """Pins the one structural difference, so if a REAL one ever appears
-        this fails and names it, instead of the suite staying green while the
-        two matchers quietly part company."""
-        import ast
-        import difflib
-        from pathlib import Path
-
-        def logic(path, name):
-            source = Path(path).read_text(encoding="utf-8")
-            tree = ast.parse(source)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and node.name == name:
-                    body = node.body
-                    if (body and isinstance(body[0], ast.Expr)
-                            and isinstance(body[0].value, ast.Constant)
-                            and isinstance(body[0].value.value, str)):
-                        body = body[1:]
-                    return ast.unparse(
-                        ast.Module(body=body, type_ignores=[])).splitlines()
-            raise AssertionError(f"{name} not found in {path}")
-
-        repo = Path(__file__).resolve().parent.parent
-        cli = logic(repo / "seekr", "find_matching_album")
-        srv = logic(repo / "matching.py", "find_matching_album")
-        changed = [
-            line for line in difflib.unified_diff(cli, srv, lineterm="", n=0)
-            if line.startswith(("+", "-"))
-            and not line.startswith(("+++", "---"))
-        ]
-        # Every differing line must be a bare type annotation naming _T vs T.
-        for line in changed:
-            self.assertIn(
-                "_T" if line.startswith("-") else "[T]",
-                line.replace("Optional[T]", "[T]"),
-                f"a REAL difference appeared in find_matching_album: {line}")
-
 class BlocklistTest(unittest.TestCase):
     """Bucket folders must never be resolved or matched as a single artist.
 
@@ -402,35 +221,6 @@ class BlocklistTest(unittest.TestCase):
             self.db.remove_artist_block(row["id"])
         self.assertFalse(
             collectionscan.is_blocked_dir(self.db, "Various Artists"))
-
-    def test_it_agrees_with_the_cli_over_the_builtin_corpus(self):
-        """The CLI's built-in list is what the operator's table was seeded
-        from. Blocking each of those names must make the new check answer the
-        way the CLI's did, or the first scan after deletion behaves differently
-        on exactly the folders this guard exists for."""
-        import importlib.util
-        import sys
-        from importlib.machinery import SourceFileLoader
-        cli_path = Path(__file__).resolve().parent.parent / "seekr"
-        if not cli_path.exists():
-            self.skipTest("the seekr CLI is gone; retire this test")
-        name = "_seekr_cli_under_test"
-        loader = SourceFileLoader(name, str(cli_path))
-        spec = importlib.util.spec_from_loader(name, loader)
-        cli = importlib.util.module_from_spec(spec)
-        sys.modules[name] = cli
-        spec.loader.exec_module(cli)
-
-        for bucket in cli._BUILTIN_BLOCK_NAMES:
-            self.db.add_artist_block(name=bucket)
-        for probe in list(cli._BUILTIN_BLOCK_NAMES) + [
-                "VA", "v.a.", "various artists", "Radiohead", "Various Cheeses"]:
-            with self.subTest(probe=probe):
-                self.assertEqual(
-                    collectionscan.is_blocked_dir(self.db, probe),
-                    cli._is_skippable_collection_dir(probe),
-                    f"the blocklist check disagrees with the CLI on {probe!r}")
-
 
 class _FakeStorage:
     """A storage backend built from a plain dict, so run_scan can be driven
@@ -896,90 +686,6 @@ class MemoTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
-class TierDifferentialTest(unittest.TestCase):
-    """Tiers 3 and 4 against the CLI's, over one shared set of inputs.
-
-    Both are CLI-only logic -- neither was ever duplicated from matching.py --
-    so a faithful port agrees on every input, and any disagreement here is a
-    porting bug findable now rather than in P6.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        import importlib.util
-        import sys
-        from importlib.machinery import SourceFileLoader
-        cli_path = Path(__file__).resolve().parent.parent / "seekr"
-        if not cli_path.exists():
-            raise unittest.SkipTest("the seekr CLI is gone; retire this test")
-        name = "_seekr_cli_under_test"
-        loader = SourceFileLoader(name, str(cli_path))
-        spec = importlib.util.spec_from_loader(name, loader)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        cls.cli = module
-
-    def _cli_meta(self, obs):
-        return self.cli.AlbumMeta(
-            title=obs.title, year=obs.year, path=obs.reldir,
-            mb_release_group_ids=list(obs.mb_release_group_ids),
-            tag_album_ids=list(obs.tag_album_ids))
-
-    def test_the_probe_sets_are_identical(self):
-        cases = [
-            _obs("X", mb_release_group_ids=[_RG]),
-            _obs("X", tag_album_ids=["4242"]),
-            _obs("X", mb_release_group_ids=[_RG], tag_album_ids=["4242"]),
-            _obs("X", mb_release_group_ids=["0"], tag_album_ids=["0"]),
-            _obs("X", mb_release_group_ids=["12345"]),
-            _obs("X"),
-            _obs("X", mb_release_group_ids=[_RG, _RG]),
-        ]
-        for obs in cases:
-            with self.subTest(obs=obs.mb_release_group_ids or obs.tag_album_ids):
-                self.assertEqual(
-                    collectionscan.global_id_probes(obs),
-                    self.cli._global_id_probes(self._cli_meta(obs)))
-
-    def test_the_xref_bridge_picks_the_same_row(self):
-        cases = [
-            ({"deezer_album_id": 555},
-             [{"id": 1, "title": "A", "deezer_album_id": 555},
-              {"id": 2, "title": "B"}]),
-            ({"discogs_master_id": 77},
-             [{"id": 3, "title": "C", "discogs_master_id": 77}]),
-            ({"discogs_release_id": 88},
-             [{"id": 4, "title": "D", "discogs_release_id": 88}]),
-            # The precedence case: deezer is tried before discogs.
-            ({"deezer_album_id": 555, "discogs_master_id": 77},
-             [{"id": 5, "title": "E", "discogs_master_id": 77},
-              {"id": 6, "title": "F", "deezer_album_id": 555}]),
-            ({}, [{"id": 7, "title": "G"}]),
-            ({"deezer_album_id": None}, [{"id": 8, "title": "H",
-                                          "deezer_album_id": None}]),
-        ]
-        for links, rows in cases:
-            with self.subTest(links=links):
-                obs = _obs("Folder", mb_release_group_ids=[_RG])
-                mine = collectionscan.match_album_via_xref(
-                    obs, rows, xref=lambda rg: links)
-
-                ctx = self.cli._CollectionCtx(
-                    client=None, dry_run=True, monitor_mode="all",
-                    monitored_by_discogs={}, monitored_by_mb={},
-                    monitored_by_deezer={}, monitored_by_name={},
-                    monitored_lock=threading.Lock(),
-                    stats={}, stats_lock=threading.Lock(),
-                    unmatched=[], unmatched_lock=threading.Lock())
-                ctx.xref_cache[_RG] = links or None
-                theirs = self.cli._match_album_via_xref(
-                    ctx, self._cli_meta(obs), rows)
-
-                self.assertEqual(
-                    (mine[0]["id"], mine[1]) if mine else None,
-                    (theirs[0]["id"], theirs[1]) if theirs else None)
-
 class DiagnoseTest(unittest.TestCase):
     """--diagnose attributes each no-match to a CAUSE, not just a name.
 
@@ -1146,6 +852,135 @@ class FallbackReportTest(unittest.TestCase):
             {"Nobody": [("Album", {"artist_ids": ["not-an-id"]})]},
             diagnose=False)
         self.assertEqual(summary["fallback_total"], 0)
+
+class ReferenceSetLeadTest(unittest.TestCase):
+    """A folder's evidence belongs to whoever LEADS each release.
+
+    This was missing from the first server-side port and nothing caught it:
+    _add_resolved handed the whole folder's reference set to every artist the
+    folder resolved to, which identifies the guests as the lead. The CLI
+    recorded the measured cost -- 11 of 553 applied corrections wrote another
+    artist's id, and non-lead reference sets accounted for 69.4% of all
+    defended overturns. It surfaced only because an unrelated tool imported the
+    rule by name.
+    """
+
+    def _resolved(self, **kw):
+        kw.setdefault("source", "musicbrainz")
+        kw.setdefault("source_artist_id", "lead-id")
+        kw.setdefault("name", "Lead")
+        return collectionscan.ResolvedArtist(**kw)
+
+    def _set(self, *releases):
+        return {"version": 1, "origin": "files", "releases": list(releases)}
+
+    def test_a_release_this_row_leads_is_kept(self):
+        rs = self._set({"title": "A", "credited_artist_ids": ["lead-id", "x"]})
+        kept = collectionscan._reference_set_for_lead(rs, self._resolved())
+        self.assertEqual(len(kept["releases"]), 1)
+
+    def test_a_release_this_row_only_GUESTS_on_is_dropped(self):
+        """The rule is POSITION, not participation: the credit names this row,
+        but not first, so the release is evidence about someone else."""
+        rs = self._set({"title": "A", "credited_artist_ids": ["x", "lead-id"]})
+        self.assertIsNone(
+            collectionscan._reference_set_for_lead(rs, self._resolved()))
+
+    def test_a_single_name_credit_is_kept_untouched(self):
+        """No credited_artist_ids means no lead question to answer."""
+        rs = self._set({"title": "A", "artist_id": "lead-id"})
+        kept = collectionscan._reference_set_for_lead(rs, self._resolved())
+        self.assertEqual(kept, rs)
+
+    def test_the_row_is_matched_on_ANY_id_it_carries(self):
+        """A tag MBID can resolve to a Discogs-anchored row, and then the
+        credit's id lives in mb_id while the anchor lives elsewhere."""
+        rs = self._set({"title": "A", "credited_artist_ids": ["the-mbid", "x"]})
+        resolved = self._resolved(source="discogs", source_artist_id="42",
+                                  discogs_id=42, mb_id="the-mbid")
+        kept = collectionscan._reference_set_for_lead(rs, resolved)
+        self.assertEqual(len(kept["releases"]), 1)
+
+    def test_nothing_surviving_returns_None_rather_than_an_empty_set(self):
+        """The correct outcome, not a failure: the files say nothing about
+        this row's identity, so the gate should refuse rather than prove
+        somebody else."""
+        rs = self._set({"title": "A", "credited_artist_ids": ["x", "y"]})
+        self.assertIsNone(
+            collectionscan._reference_set_for_lead(rs, self._resolved()))
+
+    def test_it_NEVER_mutates_its_argument(self):
+        """One set is built per folder and handed to every artist in it, so
+        filtering in place would let the first artist's verdict decide
+        everyone else's."""
+        rs = self._set({"title": "A", "credited_artist_ids": ["lead-id", "x"]},
+                       {"title": "B", "credited_artist_ids": ["x", "lead-id"]})
+        before = len(rs["releases"])
+        collectionscan._reference_set_for_lead(rs, self._resolved())
+        self.assertEqual(len(rs["releases"]), before)
+
+    def test_two_artists_of_one_folder_get_different_sets(self):
+        """The whole point, end to end."""
+        rs = self._set({"title": "A", "credited_artist_ids": ["a-id", "b-id"]},
+                       {"title": "B", "credited_artist_ids": ["b-id", "a-id"]})
+        a = collectionscan._reference_set_for_lead(
+            rs, self._resolved(source_artist_id="a-id"))
+        b = collectionscan._reference_set_for_lead(
+            rs, self._resolved(source_artist_id="b-id"))
+        self.assertEqual([r["title"] for r in a["releases"]], ["A"])
+        self.assertEqual([r["title"] for r in b["releases"]], ["B"])
+
+
+class ReferenceSetBuildTest(unittest.TestCase):
+    """What the folder's tags say, in the shape the identity gate reads."""
+
+    def _inv(self, *albums):
+        return collectioninv.ArtistInventory(
+            version=1, reldir="A", name="A", albums=list(albums))
+
+    def test_the_whole_credit_rides_along_when_there_is_more_than_one(self):
+        """`artist_id` keeps its meaning -- identity -- while
+        credited_artist_ids records that the release names others too. Without
+        it the lead rule above has nothing to work with."""
+        inv = self._inv(_obs("A", artist_ids=["one", "two"]))
+        rs = collectionscan._reference_set_from_inventory(inv)
+        self.assertEqual(rs["releases"][0]["credited_artist_ids"],
+                         ["one", "two"])
+        self.assertEqual(rs["releases"][0]["artist_id"], "one")
+
+    def test_a_single_artist_credit_sends_no_credit_list(self):
+        inv = self._inv(_obs("A", artist_ids=["only"]))
+        rs = collectionscan._reference_set_from_inventory(inv)
+        self.assertNotIn("credited_artist_ids", rs["releases"][0])
+
+    def test_a_musicbrainz_id_sets_the_source_and_a_numeric_one_does_not(self):
+        """A numeric id is Deezer OR Discogs and the tag does not say which.
+        Unset makes the gate skip the namespaced routes; a wrong guess makes it
+        look up nonsense in the wrong namespace."""
+        mb = self._inv(_obs("A", artist_ids=[_MBID_404]))
+        self.assertEqual(
+            collectionscan._reference_set_from_inventory(mb)["releases"][0]["source"],
+            "musicbrainz")
+        numeric = self._inv(_obs("A", artist_ids=["4242"]))
+        self.assertNotIn(
+            "source",
+            collectionscan._reference_set_from_inventory(numeric)["releases"][0])
+
+    def test_a_compilation_is_excluded(self):
+        """A various-artists release resolves to an arbitrary contributor, so
+        including one argues for the wrong artist."""
+        inv = self._inv(_obs("A", artist_ids=["x"], is_compilation=True))
+        self.assertIsNone(collectionscan._reference_set_from_inventory(inv))
+
+    def test_a_release_carrying_only_a_title_is_not_evidence(self):
+        """A title is what the name search already gives us."""
+        inv = self._inv(_obs("Just A Title"))
+        self.assertIsNone(collectionscan._reference_set_from_inventory(inv))
+
+    def test_the_track_signal_rides_along_as_evidence(self):
+        inv = self._inv(_obs("A", track_titles=["t1"], track_durations=[100]))
+        rs = collectionscan._reference_set_from_inventory(inv)
+        self.assertEqual(rs["releases"][0]["track_titles"], ["t1"])
 
 
 if __name__ == "__main__":

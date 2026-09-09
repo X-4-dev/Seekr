@@ -55,8 +55,14 @@ COPY --from=builder /opt/venv /opt/venv
 RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /tmp/* /root/.cache
 
-# Application code. Only server-side files — the `seekr` CLI is shipped
-# separately and runs on the user's host, not inside the container.
+# Application code, by explicit name so a new module that is not listed is
+# silently absent from the image no matter how often it is rebuilt
+# (tests/test_dockerfile_copy_lists.py is the guard for that).
+#
+# collectioninv.py and pathsafe.py are ALSO copied into the collection-agent
+# image. That is deliberate: the agent walks the collection and this server
+# parses what it sends back, so the two must be one file copied twice rather
+# than two files kept in step by hand.
 WORKDIR /app
 COPY --chown=seekr:seekr matching.py dedupe.py artistmerge.py artistresolve.py artistsplit.py identityproof.py referenceset.py trackbridge.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py fleet.py notify.py storage.py pathsafe.py collectioninv.py collectionscan.py ./
 COPY --chown=seekr:seekr sources/ ./sources/

@@ -1054,6 +1054,10 @@ def _add_resolved(
     reference_set = _reference_set_from_inventory(inv)
     ids: list = []
     for resolved in resolved_list:
+        # Narrowed PER ARTIST. One set is built for the folder; handing it
+        # whole to each artist the folder resolves to would identify the
+        # guests as the lead.
+        lead_set = _reference_set_for_lead(reference_set, resolved)
         try:
             result = add_and_sync_artist(
                 sources_registry, db,
@@ -1066,7 +1070,7 @@ def _add_resolved(
                 deezer_id=resolved.deezer_id,
                 monitor_mode=monitor_mode,
                 origins=dict(resolved.origins) if resolved.origins else None,
-                reference_set=reference_set,
+                reference_set=lead_set,
                 # A folder-driven resolver guesses identities in bulk, so one
                 # whose sources hold no releases at all is a wrong guess, not
                 # an artist we failed to sync. Keeping it stamps synced_at,
@@ -1087,36 +1091,6 @@ def _add_resolved(
             _bump(stats, "artists_added" if status == "ok" else "artists_existed")
             ids.append(artist_id)
     return ids
-
-
-def _reference_set_from_inventory(inv) -> Optional[dict]:
-    """The evidence this folder carries, for the identity gate.
-
-    Built from what the files already told us. An artist the scan adds
-    otherwise reaches that gate empty-handed and has its cross-references
-    refused for want of evidence the tags were carrying all along.
-    """
-    releases = []
-    for album in inv.albums:
-        release = {"title": album.title}
-        if album.year is not None:
-            release["year"] = album.year
-        for key, value in (("release_group_id", album.mb_release_group_ids),
-                           ("artist_id", album.artist_ids)):
-            if value:
-                release[key] = value[0]
-        for key, value in (("isrc", album.isrc), ("barcode", album.barcode),
-                           ("catalognum", album.catalognum),
-                           ("label", album.label)):
-            if value:
-                release[key] = value
-        if album.track_titles and album.track_durations:
-            release["track_titles"] = list(album.track_titles)
-            release["track_durations"] = list(album.track_durations)
-        releases.append(release)
-    if not releases:
-        return None
-    return referenceset.build("collection", releases)
 
 
 def _summary(stats, degraded, unmatched, fallback, total, *,
@@ -1152,3 +1126,145 @@ def _summary(stats, degraded, unmatched, fallback, total, *,
         "fallback": sorted(fallback)[:MAX_RESULT_NAMES],
         "fallback_total": len(fallback),
     }
+
+
+# ---------------------------------------------------------------------------
+# The reference set: the evidence a folder carries about who its artist is
+#
+# Ported from the CLI, which is where all three of these lived. The narrowing
+# rule matters more than it looks: without it one folder's evidence is handed
+# to every artist that folder resolves to, which identifies the guests as the
+# lead. The CLI recorded the measured cost -- 11 of 553 applied corrections
+# wrote another artist's id, and non-lead reference sets accounted for 69.4%
+# of all defended overturns.
+# ---------------------------------------------------------------------------
+
+#: A release carrying only a title is not evidence -- a title is what the name
+#: search already gives us. Mirrors referenceset._EVIDENCE_KEYS.
+_EVIDENCE_KEYS = ("artist_id", "release_id", "release_group_id", "isrc",
+                  "barcode", "catalognum", "track_titles")
+
+
+def _artist_holds_tag_id(resolved, tag_id) -> bool:
+    """Is `tag_id` one of the ids this row is bound to?
+
+    Checked against every id the row carries, not just `source_artist_id`: a
+    tag MBID can resolve to a Discogs-anchored row, and then the credit's id
+    lives in `mb_id` while the anchor lives elsewhere.
+    """
+    if tag_id is None:
+        return False
+    want = str(tag_id)
+    return any(
+        value is not None and str(value) == want
+        for value in (resolved.source_artist_id, resolved.mb_id,
+                      resolved.discogs_id, resolved.deezer_id)
+    )
+
+
+def _reference_release_from_album(obs) -> dict:
+    """One album observation as a wire-shaped reference release.
+
+    The namespace travels with the keys: a catalogue number is only a key
+    inside the source that issued its spelling, so the identity gate must
+    never fan one string at all three sources. beets writes a whole id triple
+    from exactly one namespace, so classifying the artist id classifies the
+    row.
+    """
+    artist_id = obs.artist_ids[0] if obs.artist_ids else None
+    source = None
+    if artist_id and collectioninv.classify_id(artist_id) == "musicbrainz":
+        source = "musicbrainz"
+    # A numeric id is Deezer OR Discogs and the tag does not say which. Left
+    # unset rather than guessed: unset makes the server skip the namespaced
+    # routes, a wrong guess makes it look up nonsense in the wrong namespace.
+
+    release: dict = {
+        "title": obs.title,
+        "year": obs.year,
+        "source": source,
+        "artist_id": artist_id,
+        # The WHOLE credit, not just the artist we resolve as. `artist_id`
+        # stays the first entry and keeps its meaning -- identity -- while
+        # this records that the release names others too. Sent only when it
+        # names more than one; a single-artist credit adds nothing.
+        "credited_artist_ids": (list(obs.artist_ids)
+                                if len(obs.artist_ids) > 1 else None),
+        "release_id": obs.tag_album_ids[0] if obs.tag_album_ids else None,
+        "release_group_id": (obs.mb_release_group_ids[0]
+                             if obs.mb_release_group_ids else None),
+        "isrc": obs.isrc,
+        "barcode": obs.barcode,
+        "catalognum": obs.catalognum,
+        "label": obs.label,
+    }
+    if obs.track_titles:
+        release["track_titles"] = list(obs.track_titles)
+        if obs.track_durations:
+            release["track_durations"] = list(obs.track_durations)
+    return {k: v for k, v in release.items() if v not in (None, "", [], {})}
+
+
+def _reference_set_from_inventory(inv) -> Optional[dict]:
+    """Every album in the folder, as a reference set.
+
+    Not just the album being resolved: the whole artist directory arrives at
+    once, which is what makes a strict two-release corroboration reachable at
+    add time rather than only the single-release fallback.
+
+    Compilations are excluded -- a various-artists release resolves to "Various
+    Artists" or an arbitrary contributor, so including one would argue for the
+    wrong artist. A release carrying only a title is omitted, because a title
+    is what a name search already gives us.
+    """
+    releases = []
+    for obs in inv.albums:
+        if obs.is_compilation:
+            continue
+        release = _reference_release_from_album(obs)
+        if any(key in release for key in _EVIDENCE_KEYS):
+            releases.append(release)
+    if not releases:
+        return None
+    return referenceset.build("files", releases)
+
+
+def _reference_set_for_lead(reference_set: Optional[dict], resolved):
+    """`reference_set` narrowed to the releases THIS row actually leads.
+
+    A row credited on a release but not FIRST is a participant, not the
+    subject: identity anchors on the credit's first entry, so such a release is
+    evidence about whoever leads it. Handing one folder's set to every artist
+    the folder resolves to therefore identifies the guests as the lead --
+    correctly, and uselessly.
+
+    **The rule is position, not participation.** "Drop a release whose credit
+    does not NAME this row" was the earlier formulation and it is inert: the
+    credit names the row on nearly every owned album. Measured cost of the
+    position rule being absent: 11 of 553 applied corrections wrote another
+    artist's id, and non-lead reference sets account for 69.4% of all defended
+    overturns.
+
+    A single-name credit carries no `credited_artist_ids` and is kept untouched
+    -- there is no lead question to answer. Returns None when nothing survives,
+    which is the correct outcome and not a failure: the files say nothing about
+    that row's own identity, so the gate should refuse rather than prove
+    somebody else.
+
+    NEVER mutates its argument. One set is built per folder and handed to every
+    artist in it, so filtering in place would let the first artist's verdict
+    decide everyone else's.
+    """
+    if not reference_set:
+        return reference_set
+    releases = reference_set.get("releases") or []
+    kept = [
+        release for release in releases
+        if len(release.get("credited_artist_ids") or ()) < 2
+        or _artist_holds_tag_id(resolved, release["credited_artist_ids"][0])
+    ]
+    if not kept:
+        return None
+    if len(kept) == len(releases):
+        return reference_set
+    return {**reference_set, "releases": kept}

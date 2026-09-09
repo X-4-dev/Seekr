@@ -169,6 +169,25 @@ def render(report: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _load_cli():
+    """Load the retired `seekr` CLI, if it has been restored.
+
+    The CLI was deleted after this harness confirmed the two scanners agreed
+    (578/578, 0 differences -- docs/scan-differential-findings-2026-09-09.md).
+    Restoring it is one command:
+
+        git checkout <sha-before-deletion> -- seekr
+
+    What does NOT come back with it is comparability: the further the server
+    moves from that commit, the more a difference means "the server changed"
+    rather than "the port was wrong". Re-run soon or interpret carefully.
+    """
+    cli_path = _REPO / "seekr"
+    if not cli_path.exists():
+        raise SystemExit(
+            "tools/scan_differential: the `seekr` CLI is not present. It was "
+            "deleted after this harness confirmed the two scanners agreed. "
+            "Restore it to compare again:\n"
+            "    git checkout <sha-before-deletion> -- seekr")
     name = "_seekr_cli_differential"
     loader = SourceFileLoader(name, str(_REPO / "seekr"))
     spec = importlib.util.spec_from_loader(name, loader)

@@ -23,10 +23,14 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+import collectioninv
+import collectionscan
 import main
 import sync
 from starlette.testclient import TestClient
 from db import Database
+
+_MB_RG = "11111111-2222-3333-4444-555555555555"
 from sources import RemoteTrack
 
 
@@ -844,26 +848,21 @@ class ReleaseGroupBackfillTest(_MainFixture):
 
 
 class GlobalIdTierWireContractTest(_MainFixture):
-    """Server and CLI halves of the global id tier, joined.
+    """The global-id tier joined to the real database method.
 
-    Both halves are unit-tested against fakes, which proves neither speaks
-    the other's language. This drives the REAL scan tier against the REAL
-    endpoint and the REAL database, so a drift in a query-parameter name, a
-    type coercion, or the response shape fails here rather than in
-    production. It is the cheapest stand-in for a live server.
+    Both halves are unit-tested against fakes, which proves neither speaks the
+    other's language. `global_id_probes` emits COLUMN NAMES and run_scan feeds
+    them to `db.find_albums_by_source_id` as keyword arguments -- so a probe
+    naming a column that method does not accept is a TypeError at scan time,
+    on the one tier that only runs when everything cheaper has already failed.
+    Nothing else covers that seam.
+
+    Replaces the CLI-side version of this test, which drove the same tier over
+    HTTP against /albums/by-source-id.
     """
 
     def setUp(self):
         super().setUp()
-        loader = SourceFileLoader(
-            "_seekr_cli_wire", str(Path(__file__).resolve().parent.parent / "seekr"))
-        spec = importlib.util.spec_from_loader("_seekr_cli_wire", loader)
-        self.cli = importlib.util.module_from_spec(spec)
-        sys.modules["_seekr_cli_wire"] = self.cli
-        loader.exec_module(self.cli)
-
-        # The release is filed under artist B; the folder bound to artist A.
-        self.a = self._add_artist(name="Captain Hook")
         self.b = self._add_artist(name="Freedom Fighters", sid="2")
         self.db.upsert_albums(self.b, [{
             "title": "Marshmallows", "year": 2016, "thumb": None,
@@ -872,54 +871,64 @@ class GlobalIdTierWireContractTest(_MainFixture):
             "deezer_album_id": 555,
         }])
 
-    def _ctx(self):
-        outer = self
+    def _lookup(self):
+        return lambda column, value: self.db.find_albums_by_source_id(
+            **{column: value})
 
-        class _RealServerClient:
-            """get() goes straight into the FastAPI handler."""
+    def _obs(self, title, **kw):
+        return collectioninv.AlbumObservation(
+            title=title, year=2016, reldir=f"A/{title}", **kw)
 
-            def get(self, path, *, tolerate=(), **params):
-                assert path == "/albums/by-source-id", path
-                try:
-                    return main.albums_by_source_id(**params)
-                except HTTPException as exc:
-                    return outer.cli._RequestFailed(exc.status_code, exc.detail)
+    def test_every_probe_column_is_a_real_query_parameter(self):
+        """The contract itself, stated directly: each column `global_id_probes`
+        can emit must be a keyword `find_albums_by_source_id` accepts."""
+        import inspect
+        accepted = set(
+            inspect.signature(self.db.find_albums_by_source_id).parameters)
+        obs = self._obs(
+            "x", mb_release_group_ids=[_MB_RG, "981863"],
+            tag_album_ids=["555"])
+        emitted = {column for column, _v, _t
+                   in collectionscan.global_id_probes(obs)}
+        self.assertTrue(emitted)
+        self.assertEqual(emitted - accepted, set())
 
-        return self.cli._CollectionCtx(
-            client=_RealServerClient(), dry_run=False, monitor_mode="none",
-            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
-            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
-            stats_lock=threading.Lock(), unmatched=[],
-            unmatched_lock=threading.Lock(),
-        )
-
-    def test_the_tier_finds_the_row_through_the_real_endpoint(self):
-        meta = self.cli.AlbumMeta(
-            title="Marshmallows", year=2016, path="x", tag_album_ids=["555"])
-        found = self.cli._match_album_via_global_id(self._ctx(), meta)
+    def test_the_tier_finds_the_row_through_the_real_db_method(self):
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Marshmallows", tag_album_ids=["555"]),
+            lookup=self._lookup())
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["title"], "Marshmallows")
-        # The response must carry everything _record_match reads.
-        for key in ("id", "title", "owned", "artist_id"):
+        # The row must carry everything the owning step reads off it.
+        for key in ("id", "title", "owned"):
             self.assertIn(key, found[0])
 
-    def test_a_discogs_shaped_release_group_does_not_500(self):
-        # beets sends the Discogs master id and the literal "0" in the
-        # MusicBrainz-named field constantly. The CLI must never put those on
-        # the wire, and if it ever does the server must 422, not blow up.
-        meta = self.cli.AlbumMeta(
-            title="Marshmallows", year=2016, path="x",
-            mb_release_group_ids=["0", "981863"])
-        ctx = self._ctx()
-        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
-        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+    def test_a_discogs_shaped_release_group_does_not_blow_up(self):
+        """beets writes the Discogs master id -- and the literal "0" -- into
+        its MusicBrainz-named field constantly. Neither may reach the query as
+        an MB id, and neither may raise."""
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Marshmallows", mb_release_group_ids=["0", "981863"]),
+            lookup=self._lookup())
+        self.assertEqual(found, [])
 
     def test_an_unknown_id_is_a_clean_miss_not_an_error(self):
-        meta = self.cli.AlbumMeta(
-            title="Nothing", year=2000, path="x", tag_album_ids=["999999"])
-        ctx = self._ctx()
-        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
-        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Nothing", tag_album_ids=["999999"]),
+            lookup=self._lookup())
+        self.assertEqual(found, [])
+
+    def test_a_musicbrainz_id_reaches_the_right_column(self):
+        self.db.upsert_albums(self.b, [{
+            "title": "Tagged", "year": 2016, "thumb": None,
+            "release_type": "Album", "source": "musicbrainz",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": _MB_RG, "deezer_album_id": None,
+        }])
+        found = collectionscan.match_album_via_global_id(
+            self._obs("Quite Different", mb_release_group_ids=[_MB_RG]),
+            lookup=self._lookup())
+        self.assertEqual([r["title"] for r in found], ["Tagged"])
 
 
 class AlbumEndpointsTest(_MainFixture):
