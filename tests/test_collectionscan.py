@@ -9,12 +9,16 @@ name reads as agreement when it is not.
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 import collectioninv
 import collectionscan
 from db import Database
+
+
+_RG = "11111111-2222-3333-4444-555555555555"
 
 
 def _obs(title, year=None, **kw):
@@ -720,6 +724,259 @@ class RunScanTest(unittest.TestCase):
         self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
                   workers=4)
         self.assertTrue(self.db.get_album(alb)["owned"])
+
+
+class XrefBridgeTest(unittest.TestCase):
+    """Tier 3: translating between id namespaces.
+
+    Exists because a folder's files carry the ids BEETS matched (overwhelmingly
+    MusicBrainz) while an album row carries the ids SEEKR'S SYNC used. Half the
+    library's rows hold no MB release-group id at all, so the cheap tier -- which
+    only compares like namespaces -- cannot bind them.
+    """
+
+    def test_it_bridges_a_musicbrainz_rgid_to_a_deezer_album_id(self):
+        rows = [{"id": 1, "title": "Quite Different", "deezer_album_id": 555}]
+        hit = collectionscan.match_album_via_xref(
+            _obs("Folder Title", mb_release_group_ids=[_RG]), rows,
+            xref=lambda rg: {"deezer_album_id": 555})
+        self.assertEqual(hit[0]["id"], 1)
+        self.assertEqual(hit[1], _RG)
+
+    def test_it_returns_the_rgid_to_write_back(self):
+        """Writing it back turns this run's upstream lookup into a permanent
+        binding, so the next scan hits the cheap tier instead."""
+        rows = [{"id": 1, "title": "X", "discogs_release_id": 77}]
+        hit = collectionscan.match_album_via_xref(
+            _obs("X", mb_release_group_ids=[_RG]), rows,
+            xref=lambda rg: {"discogs_release_id": 77})
+        self.assertEqual(hit[1], _RG)
+
+    def test_two_rows_that_both_lack_an_id_do_not_match_each_other(self):
+        """`is not None` matters: without it the first candidate carrying a
+        null binds to a null link and every album lands on it."""
+        rows = [{"id": 1, "title": "X", "deezer_album_id": None}]
+        self.assertIsNone(collectionscan.match_album_via_xref(
+            _obs("X", mb_release_group_ids=[_RG]), rows,
+            xref=lambda rg: {"deezer_album_id": None}))
+
+    def test_a_numeric_release_group_value_is_never_looked_up(self):
+        """beets writes the Discogs MASTER id -- or the literal "0" -- into its
+        MusicBrainz-named field, so a numeric value cannot be an MB id and the
+        endpoint could only answer 400. Skip it rather than pay the round trip.
+        """
+        calls = []
+        collectionscan.match_album_via_xref(
+            _obs("X", mb_release_group_ids=["12345", "0"]),
+            [{"id": 1, "title": "X"}],
+            xref=lambda rg: calls.append(rg))
+        self.assertEqual(calls, [])
+
+    def test_no_release_group_tag_means_no_lookup(self):
+        calls = []
+        self.assertIsNone(collectionscan.match_album_via_xref(
+            _obs("X"), [{"id": 1, "title": "X"}],
+            xref=lambda rg: calls.append(rg)))
+        self.assertEqual(calls, [])
+
+    def test_an_empty_candidate_list_means_no_lookup(self):
+        calls = []
+        self.assertIsNone(collectionscan.match_album_via_xref(
+            _obs("X", mb_release_group_ids=[_RG]), [],
+            xref=lambda rg: calls.append(rg)))
+        self.assertEqual(calls, [])
+
+
+class GlobalIdTierTest(unittest.TestCase):
+    """Tier 4: finding a release anywhere in the library, by id.
+
+    Every tier above searches ONE artist's discography. A release credited to
+    several artists is filed under whichever the sync saw it as -- routinely
+    not the one the folder is named for -- so a collaboration reads back as
+    "not in discography" while an exact id sits in the files' tags.
+    """
+
+    def test_a_musicbrainz_id_binds_on_the_id_alone(self):
+        """Globally unique, so it needs no title corroboration -- which is the
+        whole point: the title is exactly what did not match."""
+        rows = collectionscan.match_album_via_global_id(
+            _obs("Folder Title", mb_release_group_ids=[_RG]),
+            lookup=lambda col, val: [{"id": 1, "title": "Quite Different"}])
+        self.assertEqual([r["id"] for r in rows], [1])
+
+    def test_a_numeric_id_must_corroborate_on_title(self):
+        """The Discogs and Deezer id spaces overlap heavily, so a numeric hit
+        alone is not identity. Refusing is the right tie-break: a missed match
+        is visible and self-correcting, a wrong `owned` is silent both ways."""
+        rows = collectionscan.match_album_via_global_id(
+            _obs("Kid A", tag_album_ids=["4242"]),
+            lookup=lambda col, val: [{"id": 1, "title": "Something Unrelated"}])
+        self.assertEqual(rows, [])
+
+    def test_a_numeric_id_that_DOES_corroborate_binds(self):
+        rows = collectionscan.match_album_via_global_id(
+            _obs("Kid A", tag_album_ids=["4242"]),
+            lookup=lambda col, val: [{"id": 1, "title": "Kid A"}])
+        self.assertEqual([r["id"] for r in rows], [1])
+
+    def test_every_row_carrying_the_id_comes_back(self):
+        """The same release is often duplicated across contributor rows;
+        owning only one leaves the other unowned and re-wantable."""
+        rows = collectionscan.match_album_via_global_id(
+            _obs("X", mb_release_group_ids=[_RG]),
+            lookup=lambda col, val: [{"id": 1, "title": "X"},
+                                     {"id": 2, "title": "X"}])
+        self.assertEqual(sorted(r["id"] for r in rows), [1, 2])
+
+    def test_a_row_seen_on_two_probes_is_judged_on_the_STRONGEST_evidence(self):
+        """A numeric tag is probed against both integer columns, so one row can
+        surface twice. It must be judged on the best evidence any probe
+        offered, not rejected on the weakest -- and counted once either way."""
+        obs = _obs("Quite Different",
+                   mb_release_group_ids=[_RG], tag_album_ids=["4242"])
+        rows = collectionscan.match_album_via_global_id(
+            obs, lookup=lambda col, val: [{"id": 1, "title": "Quite Different"}])
+        self.assertEqual([r["id"] for r in rows], [1])
+
+    def test_the_literal_zero_is_never_probed(self):
+        """beets writes "0" when a Discogs release has no master."""
+        probes = collectionscan.global_id_probes(
+            _obs("X", mb_release_group_ids=["0"], tag_album_ids=["0"]))
+        self.assertEqual(probes, [])
+
+    def test_a_numeric_tag_is_probed_against_both_integer_columns(self):
+        """The lookup IS the namespace disambiguation: whichever column
+        answers tells us what the id was."""
+        columns = {c for c, _v, _t in collectionscan.global_id_probes(
+            _obs("X", tag_album_ids=["4242"]))}
+        self.assertEqual(columns, {"deezer_album_id", "discogs_master_id"})
+
+    def test_a_musicbrainz_probe_is_marked_trusted_and_numeric_ones_are_not(self):
+        probes = collectionscan.global_id_probes(
+            _obs("X", mb_release_group_ids=[_RG], tag_album_ids=["4242"]))
+        trust = {c: t for c, _v, t in probes}
+        self.assertTrue(trust["mb_release_group_id"])
+        self.assertFalse(trust["deezer_album_id"])
+
+
+class MemoTest(unittest.TestCase):
+    """One memo per run, negatives cached, failures not."""
+
+    def test_a_repeated_lookup_is_asked_once(self):
+        calls = []
+        memo = collectionscan._Memo(lambda k: calls.append(k) or {"x": 1})
+        memo("a"); memo("a"); memo("a")
+        self.assertEqual(calls, ["a"])
+
+    def test_a_NEGATIVE_result_is_cached(self):
+        """The common case. Without this, a release group with no external
+        links is re-asked once per album folder carrying it -- and those
+        lookups are the expensive part of the tier."""
+        calls = []
+        memo = collectionscan._Memo(lambda k: calls.append(k) or None)
+        memo("a"); memo("a")
+        self.assertEqual(calls, ["a"])
+
+    def test_a_FAILURE_is_not_cached(self):
+        """A 502 is about the request, not the id. Caching it would turn one
+        bad minute into a whole scan's worth of missed bindings."""
+        calls = []
+
+        def flaky(key):
+            calls.append(key)
+            if len(calls) == 1:
+                raise collectionscan.LookupFailed("transient")
+            return {"x": 1}
+
+        memo = collectionscan._Memo(flaky)
+        self.assertIsNone(memo("a"))
+        self.assertEqual(memo("a"), {"x": 1})
+        self.assertEqual(len(calls), 2)
+
+
+class TierDifferentialTest(unittest.TestCase):
+    """Tiers 3 and 4 against the CLI's, over one shared set of inputs.
+
+    Both are CLI-only logic -- neither was ever duplicated from matching.py --
+    so a faithful port agrees on every input, and any disagreement here is a
+    porting bug findable now rather than in P6.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import sys
+        from importlib.machinery import SourceFileLoader
+        cli_path = Path(__file__).resolve().parent.parent / "seekr"
+        if not cli_path.exists():
+            raise unittest.SkipTest("the seekr CLI is gone; retire this test")
+        name = "_seekr_cli_under_test"
+        loader = SourceFileLoader(name, str(cli_path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        cls.cli = module
+
+    def _cli_meta(self, obs):
+        return self.cli.AlbumMeta(
+            title=obs.title, year=obs.year, path=obs.reldir,
+            mb_release_group_ids=list(obs.mb_release_group_ids),
+            tag_album_ids=list(obs.tag_album_ids))
+
+    def test_the_probe_sets_are_identical(self):
+        cases = [
+            _obs("X", mb_release_group_ids=[_RG]),
+            _obs("X", tag_album_ids=["4242"]),
+            _obs("X", mb_release_group_ids=[_RG], tag_album_ids=["4242"]),
+            _obs("X", mb_release_group_ids=["0"], tag_album_ids=["0"]),
+            _obs("X", mb_release_group_ids=["12345"]),
+            _obs("X"),
+            _obs("X", mb_release_group_ids=[_RG, _RG]),
+        ]
+        for obs in cases:
+            with self.subTest(obs=obs.mb_release_group_ids or obs.tag_album_ids):
+                self.assertEqual(
+                    collectionscan.global_id_probes(obs),
+                    self.cli._global_id_probes(self._cli_meta(obs)))
+
+    def test_the_xref_bridge_picks_the_same_row(self):
+        cases = [
+            ({"deezer_album_id": 555},
+             [{"id": 1, "title": "A", "deezer_album_id": 555},
+              {"id": 2, "title": "B"}]),
+            ({"discogs_master_id": 77},
+             [{"id": 3, "title": "C", "discogs_master_id": 77}]),
+            ({"discogs_release_id": 88},
+             [{"id": 4, "title": "D", "discogs_release_id": 88}]),
+            # The precedence case: deezer is tried before discogs.
+            ({"deezer_album_id": 555, "discogs_master_id": 77},
+             [{"id": 5, "title": "E", "discogs_master_id": 77},
+              {"id": 6, "title": "F", "deezer_album_id": 555}]),
+            ({}, [{"id": 7, "title": "G"}]),
+            ({"deezer_album_id": None}, [{"id": 8, "title": "H",
+                                          "deezer_album_id": None}]),
+        ]
+        for links, rows in cases:
+            with self.subTest(links=links):
+                obs = _obs("Folder", mb_release_group_ids=[_RG])
+                mine = collectionscan.match_album_via_xref(
+                    obs, rows, xref=lambda rg: links)
+
+                ctx = self.cli._CollectionCtx(
+                    client=None, dry_run=True, monitor_mode="all",
+                    monitored_by_discogs={}, monitored_by_mb={},
+                    monitored_by_deezer={}, monitored_by_name={},
+                    monitored_lock=threading.Lock(),
+                    stats={}, stats_lock=threading.Lock(),
+                    unmatched=[], unmatched_lock=threading.Lock())
+                ctx.xref_cache[_RG] = links or None
+                theirs = self.cli._match_album_via_xref(
+                    ctx, self._cli_meta(obs), rows)
+
+                self.assertEqual(
+                    (mine[0]["id"], mine[1]) if mine else None,
+                    (theirs[0]["id"], theirs[1]) if theirs else None)
 
 
 if __name__ == "__main__":

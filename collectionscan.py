@@ -121,6 +121,167 @@ def match_album(
 
 
 # ---------------------------------------------------------------------------
+# Tiers 3 and 4: the two that look beyond one artist's discography
+# ---------------------------------------------------------------------------
+
+def match_album_via_xref(
+    obs, candidates: list, *, xref: Callable,
+    stats: Optional[dict] = None,
+) -> Optional[tuple]:
+    """Tier 3: bridge MusicBrainz ids to Deezer/Discogs ones.
+
+    Returns ``(row, release_group_id)`` -- the id being the one the caller
+    should write back onto the row so the next scan binds on the cheap tier
+    instead of paying this lookup again -- or None.
+
+    Why this tier exists: a folder's files carry ids from whichever source
+    BEETS matched, overwhelmingly MusicBrainz, while an album row carries ids
+    from whichever source SEEKR'S SYNC used. Half the library's rows hold no
+    MusicBrainz release-group id at all, so the cheap id tier -- which only
+    ever compares like namespaces -- cannot bind them and the folder falls
+    through to title matching. MusicBrainz records the links between the id
+    spaces, so one lookup per release group translates between them.
+
+    Deliberately AFTER the title tier: it is the only artist-scoped tier that
+    costs an upstream call, at MusicBrainz's per-IP rate floor.
+    """
+    if not candidates or not obs.mb_release_group_ids:
+        return None
+    for rg_id in obs.mb_release_group_ids:
+        # beets writes the Discogs MASTER id (or the literal "0" when a Discogs
+        # release has no master) into its MusicBrainz-named release-group
+        # field, so a numeric value here is not a MusicBrainz id and the
+        # endpoint can only answer 400. Skip it rather than pay the round trip.
+        if collectioninv.classify_id(rg_id) != "musicbrainz":
+            continue
+        links = xref(rg_id)
+        if not links:
+            continue
+        # discogs_release_id is a release identity, so unlike the MASTER id it
+        # is safe to bind on -- a master groups releases too loosely to be one.
+        for key in ("deezer_album_id", "discogs_master_id",
+                    "discogs_release_id"):
+            want = links.get(key)
+            if want is None:
+                continue
+            for candidate in candidates:
+                # `is not None` matters: two rows that both lack an id must not
+                # compare equal, or the first candidate with a null would bind.
+                if (candidate.get(key) is not None
+                        and candidate.get(key) == want):
+                    _bump(stats, "albums_matched_via_xref")
+                    return candidate, rg_id
+    return None
+
+
+def global_id_probes(obs) -> list:
+    """(column, value, trusted) triples to probe for this album.
+
+    `trusted` says whether a hit stands on the id ALONE. A MusicBrainz UUID is
+    globally unique, so it does. A bare integer is not: the Discogs and Deezer
+    id spaces overlap heavily, so a numeric hit has to corroborate on title.
+
+    Costs no upstream call. The lookup IS the namespace disambiguation -- a
+    numeric tag is simply tried against both integer columns, and whichever
+    answers (if either) tells us what it was.
+    """
+    probes: list = []
+    seen: set = set()
+
+    def add(column: str, value: str, trusted: bool) -> None:
+        if (column, value) not in seen:
+            seen.add((column, value))
+            probes.append((column, value, trusted))
+
+    for rg_id in obs.mb_release_group_ids:
+        cls = collectioninv.classify_id(rg_id)
+        if cls == "musicbrainz":
+            add("mb_release_group_id", rg_id, True)
+        elif cls == "numeric" and int(rg_id) != 0:
+            # beets writes the Discogs MASTER id here for a Discogs import,
+            # and the literal "0" when that release has no master.
+            add("discogs_master_id", rg_id, False)
+
+    for tag_id in obs.tag_album_ids:
+        if collectioninv.classify_id(tag_id) == "numeric" and int(tag_id) != 0:
+            add("deezer_album_id", tag_id, False)
+            add("discogs_master_id", tag_id, False)
+    return probes
+
+
+def match_album_via_global_id(
+    obs, *, lookup: Callable, stats: Optional[dict] = None,
+) -> list:
+    """Tier 4: find this release ANYWHERE in the library, by id.
+
+    Every tier above compares the folder against the discography of the one
+    artist row it bound to. A release credited to several artists is filed
+    under whichever the sync saw it as -- routinely not the one the folder is
+    named for -- so a collaboration or multi-composer compilation reads back as
+    "not in discography" while an exact id for it sits in the files' tags.
+
+    Returns EVERY row carrying the id, because the same release is often
+    duplicated across contributor rows and owning only one leaves the other
+    unowned and re-wantable.
+
+    This is an IDENTITY match, not a similarity one, which is what makes it
+    safe where feeding more candidates to a title matcher was not.
+    """
+    # Collect first, decide once. A row can surface on several probes (a
+    # numeric tag is tried against both integer columns), and it must be judged
+    # on the STRONGEST evidence any of them offered rather than rejected on the
+    # weakest -- and counted once either way.
+    by_id: dict = {}
+    for column, value, trusted in global_id_probes(obs):
+        for row in lookup(column, value):
+            album_id = row.get("id")
+            previous = by_id.get(album_id)
+            if previous is None or (trusted and not previous[1]):
+                by_id[album_id] = (row, trusted)
+
+    found: list = []
+    for row, trusted in by_id.values():
+        if not trusted and find_matching_album(obs.title, None, [row]) is None:
+            # A numeric id that landed on an unrelated release. Refusing is the
+            # right tie-break: a missed match is visible and self-correcting, a
+            # wrong `owned` is silent both ways.
+            _bump(stats, "albums_global_id_title_rejected")
+            continue
+        found.append(row)
+    return found
+
+
+class _Memo:
+    """Memoises one lookup for the length of a scan, negatives included.
+
+    A release group with no external links, or an id nothing in the library
+    carries, is the COMMON case -- and without caching the miss it is re-asked
+    once per album folder carrying that id. Those lookups are the expensive
+    part of both tiers.
+
+    A FAILURE is deliberately not cached: a 502 is about the request, not about
+    the id, and the next album carrying it deserves a fresh attempt. Caching it
+    would turn one bad minute into a whole scan's worth of missed bindings.
+    """
+
+    def __init__(self, fetch: Callable):
+        self._fetch = fetch
+        self._cache: dict = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, *key):
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        try:
+            value = self._fetch(*key)
+        except LookupFailed:
+            return None if len(key) == 1 else []
+        with self._lock:
+            self._cache[key] = value
+        return value
+
+# ---------------------------------------------------------------------------
 # The blocklist: which folders are buckets rather than artists
 # ---------------------------------------------------------------------------
 
@@ -203,6 +364,12 @@ class SourceLookups(Protocol):
     def discogs_artist(self, discogs_id: int) -> Optional[dict]: ...
 
     def search_discogs(self, name: str) -> Optional[dict]: ...
+
+    def mb_release_group_xref(self, rg_id: str) -> Optional[dict]:
+        """{deezer_album_id, discogs_master_id, discogs_release_id} for a
+        MusicBrainz release group, from its url-rels. None when the release
+        group is unknown or carries no external links."""
+        ...
 
 
 @dataclass(slots=True)
@@ -545,6 +712,7 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
 def _own_matched_albums(
     db, inv, artist_ids: list, *,
     dry_run: bool, stats: dict, resolve_tag_id=None,
+    xref=None, global_lookup=None,
 ) -> set:
     """Match every album directory under one artist folder and own what hits.
 
@@ -563,6 +731,7 @@ def _own_matched_albums(
     pending_own: list = []          # (album_id, path) for set_owned_bulk
     pending_files: list = []        # (album_id, files)
     pending_genres: list = []       # (album_id, genres)
+    pending_rg: list = []           # (album_id, release_group_id)
     matched_dirs: set = set()
 
     for obs in inv.albums:
@@ -573,17 +742,49 @@ def _own_matched_albums(
             _bump(stats, "albums_skipped_compilation_tag")
             continue
 
-        hit_any = False
+        # Tier order is the CLI's, and each rung is tried against EVERY
+        # resolved artist before the next rung is reached for -- a folder that
+        # binds cheaply under the second contributor must not pay for an
+        # upstream call just because the first one missed.
+        hits: list = []
         for aid in artist_ids:
             found = match_album(obs, candidates.get(aid) or [],
                                 resolve_tag_id=resolve_tag_id)
-            if found is None:
-                continue
-            row, tier = found
+            if found is not None:
+                hits.append((found[0], found[1], None))
+
+        # Tier 3, only when the free tiers found nothing: it is the one
+        # artist-scoped tier that costs an upstream call.
+        if not hits and xref is not None:
+            for aid in artist_ids:
+                bridged = match_album_via_xref(
+                    obs, candidates.get(aid) or [], xref=xref, stats=stats)
+                if bridged is not None:
+                    hits.append((bridged[0], "xref_bridge", bridged[1]))
+                    break
+
+        # Tier 4, only when nothing bound under any artist this folder names.
+        # Every tier above searches ONE artist's discography; a release
+        # credited to several is filed under whichever the sync saw it as,
+        # which is routinely not the one the folder is named for.
+        if not hits and global_lookup is not None:
+            for row in match_album_via_global_id(
+                    obs, lookup=global_lookup, stats=stats):
+                hits.append((row, "global_id", None))
+
+        hit_any = False
+        for row, tier, resolved_rg in hits:
             if not hit_any:
                 hit_any = True
                 _bump(stats, f"albums_matched_via_{tier}")
 
+            # Only the bridge resolved a release-group id, and only it may
+            # write one back: a row bound by title has established no such id
+            # and must not claim one. Writing it turns this run's upstream
+            # lookup into a permanent binding, so the next scan hits the cheap
+            # tier instead of paying the bridge again.
+            if resolved_rg:
+                pending_rg.append((row["id"], resolved_rg))
             if obs.genres:
                 pending_genres.append((row["id"], obs.genres))
             if obs.files:
@@ -618,6 +819,12 @@ def _own_matched_albums(
         db.set_album_files_bulk(pending_files)
     if pending_own:
         db.set_owned_bulk(pending_own)
+    # One row at a time, and AFTER the owns: each backfill is independently
+    # refusable (already set, or claimed by a sibling), so folding them into
+    # the bulk statement would either lose that check or let one refusal abort
+    # the batch.
+    for album_id, rg_id in pending_rg:
+        db.set_album_release_group_id(album_id, rg_id)
     return matched_dirs
 
 
@@ -662,6 +869,20 @@ def run_scan(
         raise ScanAborted(
             f"could not read the collection, so nothing was scanned: {exc}"
         ) from exc
+
+    # ONE memo per run, shared by every worker. Both tiers are dominated by
+    # repeated lookups of the same ids -- a release group appears once per album
+    # folder that carries it -- and a per-folder cache would miss every one of
+    # those. Negatives are cached, failures are not (see _Memo).
+    xref = None
+    global_lookup = None
+    if lookups is not None:
+        xref = _Memo(lambda rg_id: lookups.mb_release_group_xref(rg_id))
+    # The global-id tier reads the LIBRARY, not an upstream source, so it costs
+    # nothing and is safe in a dry run -- unlike the bridge above, which is
+    # gated on having lookups at all.
+    global_lookup = _Memo(
+        lambda column, value: db.find_albums_by_source_id(**{column: value}))
 
     cached = db.get_scan_signatures(root_key) if incremental else {}
     total = len(artist_dirs)
@@ -744,7 +965,8 @@ def run_scan(
             return
 
         matched = _own_matched_albums(
-            db, inv, artist_ids, dry_run=dry_run, stats=stats)
+            db, inv, artist_ids, dry_run=dry_run, stats=stats,
+            xref=xref, global_lookup=global_lookup)
 
         # RETRY-ON-NO-MATCH: only directories that actually matched are
         # cached. A folder that matched nothing is retried next run.
