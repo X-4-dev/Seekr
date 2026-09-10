@@ -5287,6 +5287,20 @@ _ACTIVITY_DEPTH = 250
 _ACTIVITY_SECTIONS = ("imports", "review", "failures")
 
 
+def _activity_rows(value) -> list:
+    """A section of the stats payload as a list of row dicts, or nothing.
+
+    downloader._parse_json only guarantees the payload's TOP level is a dict;
+    every section inside it is whatever answered the request, and a misrouted
+    SOULARR_URL can reach some other server entirely. The template used to shrug
+    that off as Jinja Undefined, so paging these in Python must not be what
+    turns a junk body into a 500 on a read-only panel.
+    """
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
 def _activity_page(rows, page: int) -> dict:
     """One section's page: the rows on screen, plus what the pager needs.
 
@@ -5296,7 +5310,7 @@ def _activity_page(rows, page: int) -> dict:
     empty table would read as "nothing imported", which is a different and
     alarming answer.
     """
-    rows = rows or []
+    rows = _activity_rows(rows)
     total = len(rows)
     pages = max(1, -(-total // _ACTIVITY_PAGE_SIZE))
     page = min(max(page, 1), pages)
@@ -5348,9 +5362,21 @@ def partial_import_activity(request: Request):
                          limit=_ACTIVITY_DEPTH)
     # The live review_dir listing is authoritative when present, exactly as the
     # template treats it; page whichever of the two it will actually render.
-    live = result.get("review_dir") or {}
-    review_rows = (live.get("albums") if live.get("configured")
-                   else result.get("review"))
+    live = result.get("review_dir")
+    live = live if isinstance(live, dict) else {}
+    if live.get("configured"):
+        review_rows = _activity_rows(live.get("albums"))
+        # review_dir.total is the whole parked queue; the listing is only as
+        # deep as we asked for. Settled here rather than in the template so the
+        # comparison is against an int whatever the payload said, and never
+        # below what is actually on screen.
+        queue_total = live.get("total")
+        if isinstance(queue_total, bool) or not isinstance(queue_total, int):
+            queue_total = 0
+        queue_total = max(queue_total, len(review_rows))
+    else:
+        review_rows = _activity_rows(result.get("review"))
+        queue_total = len(review_rows)
     pages = {
         "imports": _activity_page(result.get("imports"),
                                   _activity_page_param(request, "imports")),
@@ -5359,6 +5385,7 @@ def partial_import_activity(request: Request):
         "failures": _activity_page(result.get("failures"),
                                    _activity_page_param(request, "failures")),
     }
+    pages["review"]["queue_total"] = queue_total
     return templates.TemplateResponse(
         request,
         "_import_activity.html",

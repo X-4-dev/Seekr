@@ -2266,6 +2266,31 @@ class ImportActivityPagingTest(_RouteFixture):
         text = self._get(self._stats(review_dir=review_dir))
         self.assertIn("900", text)
 
+    def test_a_malformed_payload_does_not_break_the_render(self):
+        # _parse_json only guarantees the TOP level is a dict; every section
+        # inside it is whatever answered the request, and a misrouted URL can
+        # reach some other server entirely. The template used to shrug all of
+        # this off as Jinja Undefined — paging it in Python must not turn a
+        # junk body into a 500 on a read-only panel.
+        junk = [
+            {"review_dir": "not-a-dict"},
+            {"review_dir": ["not", "a", "dict"]},
+            {"imports": "a string"},
+            {"failures": 7},
+            {"review_dir": {"configured": True, "albums": "nope"}},
+            {"review_dir": {"configured": True, "total": "many", "albums": [
+                {"folder": "Parked", "files": 1, "audio_files": 1, "bytes": 1,
+                 "parked_at": "2026-07-01T09:00:00"}]}},
+        ]
+        for extra in junk:
+            with self.subTest(extra=extra):
+                stats = {**self._stats(imports=2, failures=2), **extra}
+                with patch.object(web.downloader, "stats",
+                                  return_value=stats):
+                    r = self.client.get("/ui/partials/import-activity",
+                                        headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
     def test_the_fetch_asks_for_the_paging_depth(self):
         # 25 rows would leave nothing to page through.
         with patch.object(web.fleet, "stats",
