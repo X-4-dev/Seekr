@@ -208,6 +208,20 @@ def collect_server(db, storage_backend, subset) -> dict:
     Runs the real tiers against the real inventory; the only thing it does not
     do is persist, which is what makes it safe against a snapshot of
     production.
+
+    **THIS COLLECTOR HAS DRIFTED FROM THE SCAN AND A REVIVED RUN WOULD LIE.**
+    It was written when `match_album` was the whole artist-scoped story. Since
+    then the scan gained the `xref_bridge` and `global_id` tiers, the second
+    rung of `tag_id`, the same-named narrowing (`_artist_ids_by_name` takes the
+    folder's tag ids here and is called without them below) and the Mode-A tag
+    identity override. None of that runs here.
+
+    So "0 differences" out of this tool now means "the two agree on tier 1a and
+    tier 2", not "the two agree". That was true and sufficient for P6, whose
+    findings are in docs/scan-differential-findings-2026-09-09.md; it is not
+    true of a comparison run today. Anyone reviving this has to bring the
+    collector back level with `collectionscan._one_dir` first, or scope the
+    claim to the tiers it actually drives.
     """
     import collectionscan
 
@@ -215,7 +229,12 @@ def collect_server(db, storage_backend, subset) -> dict:
     dirs = subset if subset else storage_backend.list_artist_dirs()
     for reldir in dirs:
         try:
-            inv = storage_backend.inventory(reldir)
+            # Without the track signal: this collector reads titles,
+            # years, ids, genres and the file count, and none of the tiers it
+            # drives touch the per-track tracklists. Defaulting it to True is
+            # how the same walk in scan_dryrun turned a three-minute count
+            # into a ten-hour one.
+            inv = storage_backend.inventory(reldir, with_track_signal=False)
         except OSError as exc:
             print(f"  ! {reldir}: {exc}", file=sys.stderr)
             continue
