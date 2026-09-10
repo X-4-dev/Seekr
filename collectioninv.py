@@ -168,6 +168,16 @@ _VORBIS_RELEASE_GROUP_ID = "musicbrainz_releasegroupid"
 
 _VORBIS_ALBUM_ID = "musicbrainz_albumid"
 
+#: How many tracks of one album `read_track_signal` will open. It bounds the
+#: most expensive read in this module -- 462ms per album measured on the
+#: production collection, against 57ms for everything else combined.
+#:
+#: **24 is not derived from a measurement.** It is a round number a little
+#: above a typical album, chosen so a normal release is read whole and a
+#: 200-track box set cannot dominate a scan. What it should be depends on how
+#: many tracks identity-proof stage 3 actually needs to corroborate a release,
+#: and nobody has measured that. Raising it costs linearly; lowering it risks
+#: thinning the only evidence stage 3 has. Measure before moving it.
 TRACK_SIGNAL_FILE_CAP = 24
 
 

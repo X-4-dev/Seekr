@@ -26,10 +26,19 @@ REGISTRY = Registry()
 
 _TIMEOUT = 5  # seconds; doctor must finish fast — no retries, no ladders
 
-# Free space on the collection volume below this is a warning: at this point
-# nothing more can land there, which is what an operator on a collection host
-# needs to know before a download stack discovers it the hard way.
-_DISK_WARN_BYTES = 1 * 1024 ** 3
+# When to warn about free space on the collection volume.
+#
+# A fixed 1 GiB was inherited from when this measured /data, and it is the
+# wrong shape for a music array: a large collection volume sits near full as
+# its NORMAL steady state, so a fixed floor either fires for ever or never
+# fires at all. A PERCENTAGE says the thing an operator can act on -- "this
+# disk is nearly out of room for new music" -- at any array size.
+#
+# 2% with a 5 GiB floor: the floor stops a 20 TB array warning with 400 GB
+# free, which is plenty, and the percentage stops a 200 GB one staying silent
+# until it has 1 GiB left, which is not.
+_DISK_WARN_FRACTION = 0.02
+_DISK_WARN_FLOOR_BYTES = 5 * 1024 ** 3
 
 
 # ---------------------------------------------------------------------------
@@ -298,10 +307,14 @@ def disk_space(ctx):
         return skip(f"{root} is not mounted — see music-mount")
     usage = shutil.disk_usage(root)
     free_gb = usage.free / 1024 ** 3
-    if usage.free < _DISK_WARN_BYTES:
+    threshold = min(usage.total * _DISK_WARN_FRACTION, _DISK_WARN_FLOOR_BYTES)
+    pct = (usage.free / usage.total * 100) if usage.total else 0
+    if usage.free < threshold:
         return warn(f"only {free_gb:.1f} GiB free on the collection volume "
-                    f"({root})")
-    return ok(f"{free_gb:.1f} GiB free on the collection volume ({root})")
+                    f"({pct:.1f}% of {usage.total / 1024 ** 4:.1f} TiB) "
+                    f"at {root}")
+    return ok(f"{free_gb:.1f} GiB free on the collection volume "
+              f"({pct:.1f}%) at {root}")
 
 
 def main(argv: Optional[list[str]] = None) -> int:

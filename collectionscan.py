@@ -1215,6 +1215,24 @@ def _tag_identity_override(
     if not mb_tags or bound_mb in mb_tags:
         return None
 
+    # The disagreement is now established, and establishing it cost NOTHING --
+    # it is a set comparison against ids already parsed off the observations.
+    # Counted before the gate below, so the size of this population is visible
+    # from a run that does not act on it. That ordering is the point: the
+    # upstream cost of ACTING is one MusicBrainz lookup per disagreeing folder,
+    # and nobody has ever measured how many folders that is on a real
+    # collection. Read `tag_identity_disagreements` off a --no-add-artists run
+    # before turning the adds loose on it.
+    _bump(stats, "tag_identity_disagreements")
+
+    # Only a run that may ADD acts on it. The CLI gated the whole override this
+    # way and it was right to: without adds the only reachable outcome is
+    # rebinding to an already-monitored sibling, which is a narrow win bought
+    # with a rate-limited call per disagreeing folder, on a population of
+    # unknown size. The counter above still reports it either way.
+    if not add_artists:
+        return None
+
     resolved = resolve_from_tags(db, lookups, mb_tags, inv.name, stats=stats,
                                  blocks=blocks)
     candidates = [
@@ -1313,7 +1331,22 @@ def _own_matched_albums(
         if not hits and global_lookup is not None:
             for row in match_album_via_global_id(
                     obs, lookup=global_lookup, stats=stats):
-                hits.append((row, "global_id", None))
+                # `owned` is re-read, because this tier's rows come out of a
+                # memo that lives for the WHOLE RUN. Every other tier queries
+                # `get_albums_for_artist` fresh per folder; this one caches by
+                # (column, value), so a row owned by an earlier folder is still
+                # cached as unowned and gets counted as newly owned a second
+                # time. The write is idempotent either way -- set_owned_bulk
+                # leaves an owned album owned -- so this corrects the REPORT,
+                # not the database.
+                #
+                # One query per tier-4 hit, and tier 4 is only reached when
+                # tiers 1-3 all missed. A concurrency window remains and is
+                # inherent: two workers can genuinely both observe an album as
+                # unowned before either writes. This removes the part that is
+                # a stale cache rather than a race.
+                fresh = db.get_album(row["id"])
+                hits.append(((fresh or row), "global_id", None))
 
         # One album ROW is one hit, however many artists reached it. Tiers 1-2
         # loop over every resolved artist, and two artist rows whose
@@ -1381,6 +1414,231 @@ def _own_matched_albums(
     return matched_dirs, pooled
 
 
+@dataclass(slots=True, frozen=True)
+class _ScanContext:
+    """Everything one folder's worker READS. Declared, not captured.
+
+    Frozen because none of it changes once the run starts -- and because the
+    one thing this file has repeatedly got wrong is a dependency that was
+    supposed to be here and was not. A field cannot be silently absent the way
+    a defaulted argument can: `_ScanContext(...)` names all of them at the one
+    place they are built, and `lookups=None` there is a decision somebody wrote
+    down rather than an omission nobody noticed.
+    """
+
+    db: object
+    storage: object
+    sources_registry: object
+    lookups: Optional[SourceLookups]
+    #: The operator's blocklist, read ONCE for the run. See
+    #: blocklist_snapshot: re-reading it per folder is a correctness bug, not
+    #: just a slow one.
+    blocks: tuple
+    #: Tier 3, tier 1b and tier 4's lookups. The first two are None when there
+    #: is no source registry; the third reads the library and always exists.
+    xref: Optional[Callable]
+    album_tag_resolver: Optional[Callable]
+    global_lookup: Callable
+    #: album reldir -> signature, from the last successful run. Empty unless
+    #: `incremental`.
+    cached: dict
+    dry_run: bool
+    incremental: bool
+    add_artists: bool
+    monitor_mode: str
+    diagnose: bool
+    tag_first: bool
+    should_stop: Optional[Callable]
+
+
+@dataclass(slots=True)
+class _ScanReport:
+    """Everything one folder's worker WRITES, and the locks over it.
+
+    Split from :class:`_ScanContext` because the two have opposite thread
+    disciplines: the context is read-only and shared freely, this is mutated
+    from every worker. Keeping them apart is what makes it obvious which is
+    which -- in the closure this replaced, twenty-odd names sat in one scope
+    with nothing to say that `cached` was safe to read and `unmatched` was not
+    safe to append to.
+
+    The counters carry their own lock (see :class:`_Counters`), so `lock` is
+    only ever taken for the three report LISTS and is never taken to bump one.
+    """
+
+    stats: _Counters = field(default_factory=_Counters)
+    degraded: dict = field(default_factory=dict)
+    unmatched: list = field(default_factory=list)
+    #: Why each folder fell back from its tags to a name search, or resolved
+    #: to nothing at all. The resolver is its only writer -- which is how an
+    #: unwired resolver made this permanently empty and nobody noticed.
+    fallback: list = field(default_factory=list)
+    fresh_signatures: list = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    signatures_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
+                  reldir: str) -> None:
+    """Reconcile ONE artist directory. The whole of a worker's job.
+
+    Module-level and explicitly parameterised, where this was a closure
+    inside `run_scan` capturing some twenty names. That is not a style
+    preference: every defect found in this file during the 2026-09-09
+    review and its follow-up was the same shape -- something that should
+    have been wired was not, and nothing showed it. `lookups` was never
+    passed, the album-id resolver was never built, the blocklist was
+    re-read per folder, the track signal was read for folders that
+    discarded it. A closure has no surface to review, so "is this wired?"
+    is answered by reading the enclosing function top to bottom and
+    hoping. :class:`_ScanContext` makes it a signature instead.
+    """
+    if ctx.should_stop is not None and ctx.should_stop():
+        # Checked before the inventory read, which is the expensive half:
+        # on a remote collection it is a network round trip per folder.
+        _bump(report.stats, "artist_dirs_cancelled")
+        return
+    try:
+        # WITHOUT the track signal. Nothing on this pass reads it: it is
+        # consumed only by _reference_set_from_inventory, whose only caller
+        # is _add_resolved, and the folder that reaches _add_resolved
+        # re-asks for it below. Measured 2026-09-10 on the production
+        # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
+        # per folder, ~10.5h -> ~89min for 24,916 folders.
+        inv = ctx.storage.inventory(reldir, with_track_signal=False)
+    except OSError as exc:
+        # One unreadable folder is not a failed run. It is not cached
+        # either, so the next run retries it.
+        _bump(report.stats, "artist_dirs_failed")
+        with report.lock:
+            report.degraded.setdefault("inventory_failed", []).append(reldir)
+        log.warning("could not read %s: %s", reldir, exc)
+        return
+
+    if not inv.albums:
+        _bump(report.stats, "artist_dirs_empty")
+        return
+
+    # The incremental filter runs BEFORE the blocklist check and before
+    # any resolution, because an unchanged folder needs neither.
+    pending = [
+        a for a in inv.albums
+        if not (ctx.incremental and ctx.cached.get(a.reldir) == a.signature)
+    ]
+    skipped = len(inv.albums) - len(pending)
+    if skipped:
+        _bump(report.stats, "albums_skipped_unchanged", skipped)
+    if not pending:
+        return
+    inv = collectioninv.ArtistInventory(
+        version=inv.version, reldir=inv.reldir, name=inv.name,
+        albums=pending)
+
+    if is_blocked_dir(ctx.db, inv.name, blocks=ctx.blocks):
+        # A bucket folder is never name-bound: it would latch onto a
+        # same-named monitored row and every album under it would read
+        # back as not in that artist's discography.
+        _bump(report.stats, "artist_dirs_blocked")
+        hold_as_local(ctx.db, inv, dry_run=ctx.dry_run)
+        with report.signatures_lock:
+            report.fresh_signatures.extend(
+                (a.reldir, a.signature) for a in inv.albums if a.signature)
+        return
+
+    # The artist ids the folder's own files carry. Read once: both the
+    # same-named narrowing and the identity ladder want them, and they are
+    # already parsed onto the observations.
+    tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
+
+    # Cheapest binding first: a folder whose name already names a
+    # monitored artist needs no upstream call at all. When SEVERAL rows
+    # share the name, the folder's own tags decide between them -- also
+    # free -- and if they cannot, it refuses and falls through rather than
+    # latching onto whichever row came first.
+    bound_rows = _name_bound_rows(ctx.db, inv.name, tag_ids,
+                                  stats=report.stats)
+    artist_ids = [row["id"] for row in bound_rows]
+
+    # Bound by name, but the files' own MusicBrainz artist id names
+    # somebody else who ALSO answers to that name. Prefer the tag: a
+    # same-named row capturing a folder by string match is how a whole
+    # discography reads back as "not in this artist's discography" while
+    # the binding looks perfectly healthy.
+    #
+    # Entered whatever `add_artists` says, because detecting the
+    # disagreement is free and worth counting; the function itself decides
+    # whether to spend an upstream call on it.
+    if (artist_ids and not ctx.tag_first and ctx.lookups is not None
+            and len(bound_rows) == 1):
+        override = _tag_identity_override(
+            ctx.sources_registry, ctx.db, ctx.storage, ctx.lookups, inv,
+            bound_rows[0], tag_ids,
+            monitor_mode=ctx.monitor_mode, add_artists=ctx.add_artists,
+            dry_run=ctx.dry_run, stats=report.stats, blocks=ctx.blocks)
+        if override:
+            artist_ids = override
+
+    # Nothing bound by name: ask the identity ladder.
+    if ctx.tag_first or not artist_ids:
+        resolved = []
+        reasons: list = []
+        if ctx.lookups is not None and (tag_ids or ctx.add_artists):
+            resolved = resolve_artist_identity(
+                ctx.db, ctx.lookups, inv.name, tag_ids,
+                reasons=reasons if ctx.diagnose else None, stats=report.stats,
+                blocks=ctx.blocks)
+        if reasons:
+            with report.lock:
+                report.fallback.append((inv.name, sorted(reasons)))
+        # REPLACE the name binding only when resolution actually produced
+        # one. Assigning unconditionally discards a perfectly good name
+        # binding whenever the tags resolve to nothing -- which under
+        # `tag_first` is every folder whose files carry no id, and
+        # `tag_first` is the documented replacement for
+        # `import-collection`.
+        resolved_ids = _existing_artist_ids(ctx.db, resolved)
+        if (not resolved_ids and ctx.add_artists and resolved
+                and not ctx.dry_run):
+            resolved_ids = _add_resolved(
+                ctx.sources_registry, ctx.db, resolved,
+                _with_track_signal(ctx.storage, reldir, inv, report.stats),
+                monitor_mode=ctx.monitor_mode, stats=report.stats)
+        if resolved_ids:
+            artist_ids = resolved_ids
+
+    if not artist_ids:
+        _bump(report.stats, "artist_dirs_unresolved")
+        with report.lock:
+            report.degraded.setdefault("unresolved", []).append(inv.name)
+        return
+
+    matched, pooled = _own_matched_albums(
+        ctx.db, inv, artist_ids, dry_run=ctx.dry_run, stats=report.stats,
+        resolve_album_id=ctx.album_tag_resolver,
+        xref=ctx.xref, global_lookup=ctx.global_lookup)
+
+    # RETRY-ON-NO-MATCH: only directories that actually matched are
+    # cached. A folder that matched nothing is retried next run.
+    with report.signatures_lock:
+        report.fresh_signatures.extend(
+            (a.reldir, a.signature) for a in inv.albums
+            if a.reldir in matched and a.signature)
+    if ctx.diagnose:
+        # Attribute each no-match to its cause rather than only listing it.
+        # "which guard or gap was responsible" is the actionable half, and
+        # it is the reason the flag is worth running: a run reporting 400
+        # unmatched albums is noise, one reporting "312 digit-mismatch" is
+        # a fix.
+        for a in inv.albums:
+            if a.reldir in matched:
+                continue
+            diag = _classify_no_match(a.title, a.year, pooled)
+            with report.lock:
+                report.unmatched.append(
+                    (inv.name, a.title, a.year, diag.reason,
+                     diag.closest, round(diag.ratio, 3)))
+                _bump(report.stats, f"no_match__{diag.reason}")
+
 def run_scan(
     sources_registry, db, storage_backend, *,
     dry_run: bool = False,
@@ -1444,15 +1702,8 @@ def run_scan(
             "cross-namespace bridge and the album-id tier are all disabled "
             "for this run")
 
-    stats = _Counters()
-    degraded: dict = {}
-    unmatched: list = []
-    # Why each folder fell back from its tags to a name search, or resolved to
-    # nothing at all. The resolver already produces these -- the CLI exposed
-    # them as `import-collection --fallback-report` -- and without them a
-    # folder that failed to bind is reported only as "unresolved", which says
-    # what happened and not why.
-    fallback: list = []
+    report = _ScanReport()
+    stats = report.stats
 
     try:
         artist_dirs = storage_backend.list_artist_dirs()
@@ -1496,152 +1747,34 @@ def run_scan(
     if progress is not None:
         progress(0, total)
 
-    fresh_signatures: list = []
-    signatures_lock = threading.Lock()
-    #: Guards the three REPORT LISTS, which are plain lists appended from every
-    #: worker. The counters carry their own lock (see _Counters), so this is
-    #: never taken just to bump one.
-    report_lock = threading.Lock()
     done = 0
 
-    def _one_dir(reldir: str) -> None:
-        if should_stop is not None and should_stop():
-            # Checked before the inventory read, which is the expensive half:
-            # on a remote collection it is a network round trip per folder.
-            _bump(stats, "artist_dirs_cancelled")
-            return
-        try:
-            # WITHOUT the track signal. Nothing on this pass reads it: it is
-            # consumed only by _reference_set_from_inventory, whose only caller
-            # is _add_resolved, and the folder that reaches _add_resolved
-            # re-asks for it below. Measured 2026-09-10 on the production
-            # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
-            # per folder, ~10.5h -> ~89min for 24,916 folders.
-            inv = storage_backend.inventory(reldir, with_track_signal=False)
-        except OSError as exc:
-            # One unreadable folder is not a failed run. It is not cached
-            # either, so the next run retries it.
-            _bump(stats, "artist_dirs_failed")
-            with report_lock:
-                degraded.setdefault("inventory_failed", []).append(reldir)
-            log.warning("could not read %s: %s", reldir, exc)
-            return
+    # ONE place where every dependency a worker reads is named. If a future
+    # tier needs something, it is added here or it does not exist -- which is
+    # the whole point of the type: the defects this file has had were all a
+    # dependency that was meant to be wired and silently was not.
+    ctx = _ScanContext(
+        db=db,
+        storage=storage_backend,
+        sources_registry=sources_registry,
+        lookups=lookups,
+        blocks=blocks,
+        xref=xref,
+        album_tag_resolver=album_tag_resolver,
+        global_lookup=global_lookup,
+        cached=cached,
+        dry_run=dry_run,
+        incremental=incremental,
+        add_artists=add_artists,
+        monitor_mode=monitor_mode,
+        diagnose=diagnose,
+        tag_first=tag_first,
+        should_stop=should_stop,
+    )
 
-        if not inv.albums:
-            _bump(stats, "artist_dirs_empty")
-            return
+    def _run_one(reldir: str) -> None:
+        _scan_one_dir(ctx, report, reldir)
 
-        # The incremental filter runs BEFORE the blocklist check and before
-        # any resolution, because an unchanged folder needs neither.
-        pending = [a for a in inv.albums
-                   if not (incremental and cached.get(a.reldir) == a.signature)]
-        skipped = len(inv.albums) - len(pending)
-        if skipped:
-            _bump(stats, "albums_skipped_unchanged", skipped)
-        if not pending:
-            return
-        inv = collectioninv.ArtistInventory(
-            version=inv.version, reldir=inv.reldir, name=inv.name,
-            albums=pending)
-
-        if is_blocked_dir(db, inv.name, blocks=blocks):
-            # A bucket folder is never name-bound: it would latch onto a
-            # same-named monitored row and every album under it would read
-            # back as not in that artist's discography.
-            _bump(stats, "artist_dirs_blocked")
-            hold_as_local(db, inv, dry_run=dry_run)
-            with signatures_lock:
-                fresh_signatures.extend(
-                    (a.reldir, a.signature) for a in inv.albums if a.signature)
-            return
-
-        # The artist ids the folder's own files carry. Read once: both the
-        # same-named narrowing and the identity ladder want them, and they are
-        # already parsed onto the observations.
-        tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
-
-        # Cheapest binding first: a folder whose name already names a
-        # monitored artist needs no upstream call at all. When SEVERAL rows
-        # share the name, the folder's own tags decide between them -- also
-        # free -- and if they cannot, it refuses and falls through rather than
-        # latching onto whichever row came first.
-        bound_rows = _name_bound_rows(db, inv.name, tag_ids, stats=stats)
-        artist_ids = [row["id"] for row in bound_rows]
-
-        # Bound by name, but the files' own MusicBrainz artist id names
-        # somebody else who ALSO answers to that name. Prefer the tag: a
-        # same-named row capturing a folder by string match is how a whole
-        # discography reads back as "not in this artist's discography" while
-        # the binding looks perfectly healthy.
-        if (artist_ids and not tag_first and lookups is not None
-                and len(bound_rows) == 1):
-            override = _tag_identity_override(
-                sources_registry, db, storage_backend, lookups, inv,
-                bound_rows[0], tag_ids,
-                monitor_mode=monitor_mode, add_artists=add_artists,
-                dry_run=dry_run, stats=stats, blocks=blocks)
-            if override:
-                artist_ids = override
-
-        # Nothing bound by name: ask the identity ladder.
-        if tag_first or not artist_ids:
-            resolved = []
-            reasons: list = []
-            if lookups is not None and (tag_ids or add_artists):
-                resolved = resolve_artist_identity(
-                    db, lookups, inv.name, tag_ids,
-                    reasons=reasons if diagnose else None, stats=stats,
-                    blocks=blocks)
-            if reasons:
-                with report_lock:
-                    fallback.append((inv.name, sorted(reasons)))
-            # REPLACE the name binding only when resolution actually produced
-            # one. Assigning unconditionally discards a perfectly good name
-            # binding whenever the tags resolve to nothing -- which under
-            # `tag_first` is every folder whose files carry no id, and
-            # `tag_first` is the documented replacement for
-            # `import-collection`.
-            resolved_ids = _existing_artist_ids(db, resolved)
-            if not resolved_ids and add_artists and resolved and not dry_run:
-                resolved_ids = _add_resolved(
-                    sources_registry, db, resolved,
-                    _with_track_signal(storage_backend, reldir, inv, stats),
-                    monitor_mode=monitor_mode, stats=stats)
-            if resolved_ids:
-                artist_ids = resolved_ids
-
-        if not artist_ids:
-            _bump(stats, "artist_dirs_unresolved")
-            with report_lock:
-                degraded.setdefault("unresolved", []).append(inv.name)
-            return
-
-        matched, pooled = _own_matched_albums(
-            db, inv, artist_ids, dry_run=dry_run, stats=stats,
-            resolve_album_id=album_tag_resolver,
-            xref=xref, global_lookup=global_lookup)
-
-        # RETRY-ON-NO-MATCH: only directories that actually matched are
-        # cached. A folder that matched nothing is retried next run.
-        with signatures_lock:
-            fresh_signatures.extend(
-                (a.reldir, a.signature) for a in inv.albums
-                if a.reldir in matched and a.signature)
-        if diagnose:
-            # Attribute each no-match to its cause rather than only listing it.
-            # "which guard or gap was responsible" is the actionable half, and
-            # it is the reason the flag is worth running: a run reporting 400
-            # unmatched albums is noise, one reporting "312 digit-mismatch" is
-            # a fix.
-            for a in inv.albums:
-                if a.reldir in matched:
-                    continue
-                diag = _classify_no_match(a.title, a.year, pooled)
-                with report_lock:
-                    unmatched.append(
-                        (inv.name, a.title, a.year, diag.reason,
-                         diag.closest, round(diag.ratio, 3)))
-                    _bump(stats, f"no_match__{diag.reason}")
 
     # ONE pool for the whole scan, never one per artist. A pool per artist
     # leaks a SQLite connection per thread and exhausts file descriptors --
@@ -1649,25 +1782,26 @@ def run_scan(
     # database fault rather than the resource leak it is.
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for _ in pool.map(_one_dir, artist_dirs):
+            for _ in pool.map(_run_one, artist_dirs):
                 done += 1
                 if progress is not None:
                     progress(done, total)
     else:
         for reldir in artist_dirs:
-            _one_dir(reldir)
+            _run_one(reldir)
             done += 1
             if progress is not None:
                 progress(done, total)
 
-    if fresh_signatures and not dry_run:
-        db.set_scan_signatures(root_key, fresh_signatures)
+    if report.fresh_signatures and not dry_run:
+        db.set_scan_signatures(root_key, report.fresh_signatures)
 
     cancelled = should_stop is not None and should_stop()
     if cancelled:
         log.warning("scan cancelled: %d of %d artist folders were not visited",
                     stats.get("artist_dirs_cancelled", 0), total)
-    return _summary(stats, degraded, unmatched, fallback, total,
+    return _summary(report.stats, report.degraded, report.unmatched,
+                    report.fallback, total,
                     dry_run=dry_run, lookups_available=lookups is not None,
                     cancelled=cancelled)
 

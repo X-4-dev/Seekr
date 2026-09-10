@@ -400,10 +400,41 @@ class TagIdentityOverrideTest(_ScanTestCase):
             self._sources(), self.db,
             _FakeStorage({"Nirvana": [
                 ("Bleach", {"year": 1989, "artist_ids": [self.OTHER]})]}),
-            add_artists=False)
+            add_artists=True)
         self.assertEqual(summary["stats"].get("artists_rebound_by_tag"), 1)
         self.assertTrue(self.db.get_album(right_album)["owned"])
         self.assertFalse(self.db.get_album(wrong_album)["owned"])
+
+    def test_the_disagreement_is_counted_even_when_it_is_not_acted_on(self):
+        """Detecting it is a set comparison against ids already in hand, so it
+        is free. ACTING on it costs one MusicBrainz lookup per disagreeing
+        folder, on a population nobody has measured -- so the count is
+        available from a run that spends nothing."""
+        aid = self._artist("Nirvana", source="musicbrainz",
+                           source_id=_MBID, mb_id=_MBID)
+        alb = self._album(aid, "Bleach", 1989)
+        mb = _FakeClient()
+        summary = collectionscan.run_scan(
+            _FakeRegistry(musicbrainz=mb), self.db,
+            _FakeStorage({"Nirvana": [
+                ("Bleach", {"year": 1989, "artist_ids": [self.OTHER]})]}),
+            add_artists=False)
+        self.assertEqual(summary["stats"].get("tag_identity_disagreements"), 1)
+        self.assertEqual(mb.calls, [], "it spent a lookup it could not act on")
+        self.assertIsNone(summary["stats"].get("artists_rebound_by_tag"))
+        # The name binding stands, so the folder is still owned under it.
+        self.assertTrue(self.db.get_album(alb)["owned"])
+
+    def test_an_agreeing_tag_is_not_counted_as_a_disagreement(self):
+        aid = self._artist("Nirvana", source="musicbrainz",
+                           source_id=_MBID, mb_id=_MBID)
+        self._album(aid, "Bleach", 1989)
+        summary = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"Nirvana": [
+                ("Bleach", {"year": 1989, "artist_ids": [_MBID]})]}),
+            add_artists=True)
+        self.assertIsNone(summary["stats"].get("tag_identity_disagreements"))
 
     def test_a_tag_that_agrees_costs_no_upstream_call(self):
         """The overwhelmingly common case. Deciding agreement in memory is
@@ -764,7 +795,17 @@ class StatsUnderConcurrencyTest(_ScanTestCase):
         self.assertEqual(len(rows), 1,
                          f"{len(rows)} rows for one MBID: {rows}")
 
-    def test_a_parallel_scan_counts_every_album_it_owned(self):
+    def test_a_parallel_scan_still_produces_a_correct_result(self):
+        """A SMOKE test, and deliberately labelled as one.
+
+        It passed before `_Counters` existed, because the race it would have
+        to catch is timing-dependent and does not reliably manifest on 40
+        folders. The guard that actually holds the counters together is
+        `test_concurrent_bumps_do_not_lose_increments`, which hammers `_bump`
+        from eight threads. This one only asserts that a `workers=8` run
+        reaches the same answer as a serial one -- worth having, and not
+        evidence about the race.
+        """
         for i in range(40):
             aid = self._artist(f"Artist {i:02d}", source_id=str(i))
             self._album(aid, "Album", 2000)
@@ -825,6 +866,43 @@ class BlocklistSnapshotTest(_ScanTestCase):
         self.db.add_artist_block(name="Compilations")
         self.assertTrue(collectionscan.is_blocked_dir(self.db, "Compilations"))
         self.assertFalse(collectionscan.is_blocked_dir(self.db, "Radiohead"))
+
+
+class GlobalIdFreshnessTest(_ScanTestCase):
+    """Tier 4's rows come from a memo that lives for the whole run.
+
+    Every other tier queries `get_albums_for_artist` fresh per folder. This one
+    caches by (column, value), so a row a previous folder already owned is
+    still cached as unowned -- and gets reported as newly owned a second time.
+    The write is idempotent, so this is a defect in the REPORT rather than the
+    database, and `albums_marked_owned` is a headline number on the page.
+    """
+
+    def test_an_album_owned_by_an_earlier_folder_is_not_counted_twice(self):
+        rg = "cccccccc-dddd-eeee-ffff-000000000000"
+        # One album row carrying a global id, reachable from two folders that
+        # bind to DIFFERENT artists -- which is what tier 4 exists for.
+        holder = self._artist("Holder", source_id="1")
+        album = self._album(holder, "Shared Release", 2001,
+                            mb_release_group_id=rg)
+        self._artist("First", source_id="2")
+        self._artist("Second", source_id="3")
+        summary = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({
+                "First": [("Only Here", {"year": 2001,
+                                         "mb_release_group_ids": [rg]})],
+                "Second": [("Only Here", {"year": 2001,
+                                          "mb_release_group_ids": [rg]})],
+            }),
+            add_artists=False)
+        self.assertEqual(summary["stats"].get("albums_matched_via_global_id"),
+                         2, "both folders should reach tier 4")
+        self.assertTrue(self.db.get_album(album)["owned"])
+        self.assertEqual(
+            summary["stats"].get("albums_marked_owned"), 1,
+            "the second folder re-reported an album the first already owned")
+        self.assertEqual(summary["stats"].get("albums_already_owned"), 1)
 
 
 class MemoTest(unittest.TestCase):
