@@ -26,8 +26,9 @@ REGISTRY = Registry()
 
 _TIMEOUT = 5  # seconds; doctor must finish fast — no retries, no ladders
 
-# Free space on the data volume below this is a warning (signature cache,
-# DB growth, art cache all live there).
+# Free space on the collection volume below this is a warning: at this point
+# nothing more can land there, which is what an operator on a collection host
+# needs to know before a download stack discovers it the hard way.
 _DISK_WARN_BYTES = 1 * 1024 ** 3
 
 
@@ -239,8 +240,8 @@ def music_mount(ctx):
 def server_reach(ctx):
     url = os.environ.get("SEEKR_URL")
     if not url:
-        return warn("SEEKR_URL unset — the bundled seekr CLI (scan/sync) "
-                    "has no server to talk to")
+        return warn("SEEKR_URL unset — `seekr-agent` has no server to talk "
+                    "to, so a scan cannot be started from this host")
     base = url.rstrip("/")
     try:
         status, _ = _http_get(base + "/health")
@@ -268,29 +269,39 @@ def mutagen_importable(ctx):
     return ok("mutagen importable")
 
 
-@REGISTRY.check("data-writable", roles=("agent",))
-def data_writable(ctx):
-    root = os.environ.get("XDG_CACHE_HOME") or "/data"
-    probe = os.path.join(root, ".diag-probe")
-    try:
-        with open(probe, "wb"):
-            pass
-        os.remove(probe)
-    except OSError as exc:
-        return warn(f"{root} not writable ({exc}) — the incremental-scan "
-                    f"signature cache won't survive restarts")
-    return ok(f"{root} writable (incremental-scan cache persists)")
+# There is deliberately no `data-writable` check any more. It probed
+# $XDG_CACHE_HOME (defaulting to /data) and reported a failure as "the
+# incremental-scan signature cache won't survive restarts" -- a cache that
+# m040 moved into the SERVER's database, on a different host. This agent
+# writes nothing at all: its only open() is "rb". A check whose failure
+# message names something that does not exist here is worse than no check,
+# because it sends an operator after a file they will never find.
 
 
 @REGISTRY.check("disk-space", roles=("agent",))
 def disk_space(ctx):
-    root = os.environ.get("XDG_CACHE_HOME") or "/data"
-    target = root if os.path.exists(root) else "."
-    usage = shutil.disk_usage(target)
+    """Free space on the COLLECTION volume, which is the only disk this host
+    actually manages.
+
+    It used to measure /data, for the signature cache that no longer lives
+    here. The music mount is what an operator on a collection host can act on
+    -- and it is the volume every other check on this role is about.
+    """
+    root = _music_root()
+    if not root:
+        return skip("no collection root configured "
+                    "(SEEKR_COLLECTION_ROOT / SEEKR_MUSIC_ROOT)")
+    if not os.path.exists(root):
+        # music-mount already FAILs for this; saying it twice adds noise, and
+        # measuring the container's own filesystem instead would be a number
+        # about the wrong disk.
+        return skip(f"{root} is not mounted — see music-mount")
+    usage = shutil.disk_usage(root)
     free_gb = usage.free / 1024 ** 3
     if usage.free < _DISK_WARN_BYTES:
-        return warn(f"only {free_gb:.1f} GiB free on {target}")
-    return ok(f"{free_gb:.1f} GiB free on {target}")
+        return warn(f"only {free_gb:.1f} GiB free on the collection volume "
+                    f"({root})")
+    return ok(f"{free_gb:.1f} GiB free on the collection volume ({root})")
 
 
 def main(argv: Optional[list[str]] = None) -> int:

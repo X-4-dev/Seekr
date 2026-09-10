@@ -99,8 +99,7 @@ class RoleFlavorTest(DoctorBase):
              "collection"})
         self.assertEqual(
             set(agent),
-            {"music-mount", "server-reach", "mutagen", "data-writable",
-             "disk-space"})
+            {"music-mount", "server-reach", "mutagen", "disk-space"})
 
 
 class ServerChecksTest(DoctorBase):
@@ -198,8 +197,7 @@ class ServerChecksTest(DoctorBase):
 
 class AgentChecksTest(DoctorBase):
     def _agent_env(self, with_music=True):
-        env = {"SEEKR_URL": "http://seekr:8000", "SEEKR_API_KEY": "k",
-               "XDG_CACHE_HOME": self.tmp.name}
+        env = {"SEEKR_URL": "http://seekr:8000", "SEEKR_API_KEY": "k"}
         if with_music:
             music = os.path.join(self.tmp.name, "music")
             os.makedirs(os.path.join(music, "Artist"), exist_ok=True)
@@ -237,13 +235,29 @@ class AgentChecksTest(DoctorBase):
         results = self.run_sweep("agent", env=env)
         self.assertEqual(results["server-reach"].status, "WARN")
 
-    def test_data_writable_ok(self):
-        results = self.run_sweep("agent", env=self._agent_env())
-        self.assertEqual(results["data-writable"].status, "OK")
-
-    def test_disk_space_reports_ok_on_real_fs(self):
-        results = self.run_sweep("agent", env=self._agent_env())
+    def test_disk_space_measures_the_collection_volume(self):
+        """It used to measure $XDG_CACHE_HOME (/data), for the signature cache
+        that m040 moved into the server's database on another host. The music
+        mount is the only disk a collection host actually manages."""
+        env = self._agent_env()
+        results = self.run_sweep("agent", env=env)
         self.assertIn(results["disk-space"].status, ("OK", "WARN"))
+        self.assertIn(env["SEEKR_COLLECTION_ROOT"],
+                      results["disk-space"].summary)
+
+    def test_disk_space_skips_rather_than_measuring_the_wrong_disk(self):
+        """With no collection mounted, the container's own filesystem is a
+        number about something else entirely — and music-mount already FAILs,
+        so repeating it here would be noise on top of a wrong answer."""
+        env = self._agent_env(with_music=False)
+        env["SEEKR_COLLECTION_ROOT"] = os.path.join(self.tmp.name, "nope")
+        results = self.run_sweep("agent", env=env)
+        self.assertEqual(results["disk-space"].status, "SKIP")
+
+    def test_disk_space_skips_when_no_collection_root_is_configured(self):
+        results = self.run_sweep("agent", env=self._agent_env(
+            with_music=False))
+        self.assertEqual(results["disk-space"].status, "SKIP")
 
     def test_mutagen_check_reflects_import(self):
         results = self.run_sweep("agent", env=self._agent_env())

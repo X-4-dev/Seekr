@@ -31,7 +31,7 @@ the **seekr** service, not here:
 
 The two keys point in **opposite directions** and are easy to transpose:
 `SEEKR_COLLECTION_KEY` authenticates *Seekr → agent* (byte reads), while
-`SEEKR_API_KEY` authenticates *agent → Seekr* (the CLI's scan pushes). Getting
+`SEEKR_API_KEY` authenticates *agent → Seekr* (`seekr-agent`'s calls). Getting
 them the wrong way round fails at the first download with a `403`, not at
 startup.
 
@@ -64,7 +64,7 @@ The agent is defense-in-depth behind the tailnet ACL: bind it to the tailnet
 ## Build
 
 Built from the **repo root** (it copies the shared `pathsafe.py`,
-`collection_agent.py`, and the `seekr` CLI):
+`collectioninv.py` and `matching.py`, so the two sides cannot drift):
 
 ```sh
 docker build -f collection-agent/Dockerfile -t seekr-collection-agent .
@@ -75,7 +75,6 @@ docker build -f collection-agent/Dockerfile -t seekr-collection-agent .
 ```sh
 docker run -d --name collection-agent \
   -v /path/to/your/music:/music:ro \
-  -v collection-agent-data:/data \
   -e SEEKR_COLLECTION_KEY=<shared-secret> \
   -e SEEKR_URL=http://<seekr-tailnet-ip>:8001 \
   -e SEEKR_API_KEY=<seekr-api-key> \
@@ -83,7 +82,13 @@ docker run -d --name collection-agent \
   seekr-collection-agent
 ```
 
-Then scan the collection from inside the container (paths default to `/music`):
+**There is no volume to mount.** The container is stateless: it reads the
+collection and writes nothing. It carried a `/data` volume until the scan moved
+server-side, for a signature cache that now lives in the Seekr database
+(migration 040).
+
+Then start a scan. It runs **on the Seekr server**, which is where the database
+is; `seekr-agent` starts that job and tails it, so the command takes no path:
 
 ```sh
 docker exec -it collection-agent seekr-agent scan --incremental
@@ -92,6 +97,10 @@ docker exec -it collection-agent seekr-agent scan --incremental
 # (which leaves albums owned but their album_files manifest empty). Incremental
 # skips unchanged dirs, so it never re-walks them to rebuild the manifest.
 docker exec -it collection-agent seekr-agent scan
+
+# Ctrl-C stops the TAIL, not the run - the scan is a background job on the
+# server. This is the gesture that stops it, at the next artist folder:
+docker exec -it collection-agent seekr-agent scan-cancel
 ```
 
 ## Diagnostics
@@ -101,14 +110,14 @@ The image bundles the [`seekr-diag`](../README.md#diagnostics) suite with
 files:
 
 ```sh
-docker exec collection-agent seekr-diag doctor      # mount, server reach + key, mutagen, /data, disk
+docker exec collection-agent seekr-diag doctor      # mount, server reach + key, mutagen, collection disk space
 docker exec collection-agent seekr-diag files       # zero-byte audio, audio-less album folders, root junk
 docker exec collection-agent seekr-diag resolution  # folders the scan binds to the wrong artist
 ```
 
 `resolution` needs the monitored-library data the server holds; it fetches it
 automatically over the server API using the same `SEEKR_URL` / `SEEKR_API_KEY`
-the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
+`seekr-agent` uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
 `dedupe`) are refused here with a pointer to run them in the seekr container;
 `seekr-diag --help` lists what's available.
 
@@ -116,15 +125,12 @@ the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SEEKR_COLLECTION_ROOT` | `/music` | Directory the agent serves (and the CLI scans). |
+| `SEEKR_COLLECTION_ROOT` | `/music` | Directory the agent serves, and the one the diagnostics read. |
 | `SEEKR_COLLECTION_KEY` | *(unset)* | Shared secret Seekr sends as `X-API-Key`. **Required** — the agent fails closed without it. |
 | `SEEKR_COLLECTION_ALLOW_OPEN` | *(unset)* | Set to `1` to run with no key on a fully trusted tailnet (not recommended). |
 | `SEEKR_AGENT_HOST` / `SEEKR_AGENT_PORT` | `0.0.0.0` / `8266` | Agent bind address. |
-| `SEEKR_URL` | `http://localhost:8000` | Seekr server base URL the CLI pushes to (use the tailnet IP, e.g. `http://100.64.0.x:8001`). |
-| `SEEKR_API_KEY` | *(unset)* | Seekr server API key for the CLI's pushes (the reverse direction from `SEEKR_COLLECTION_KEY`). |
-| `SEEKR_API_KEY` | the Seekr API key | Used by `seekr-agent` to reach the server. Note this points the OPPOSITE way to `SEEKR_COLLECTION_KEY`. |
-| `SEEKR_HTTP_TIMEOUT` | `300` | Per-request timeout for the CLI's calls, seconds (floor 60). **Raise it if a scan reports `artists_add_recovered`** — that counter means the server finished an add after the client had given up. `POST /artists` makes the server add *and* initial-sync the artist inline, and POST is never retried. Measured in production: one add took the server **771s**. The scan now recovers such an add by asking what the server holds and matching on the cross-reference it sent, so the folder still gets owned; the counter is the signal that the budget is too tight. |
-| `XDG_CACHE_HOME` | `/data` | Where the incremental-scan signature cache persists (mount `/data`). |
+| `SEEKR_URL` | `http://localhost:8000` | Seekr server base URL `seekr-agent` calls (use the tailnet IP, e.g. `http://100.64.0.x:8001`). |
+| `SEEKR_API_KEY` | *(unset)* | Seekr server API key `seekr-agent` authenticates with. Note this points the OPPOSITE way to `SEEKR_COLLECTION_KEY`. |
 
 ## Endpoints
 

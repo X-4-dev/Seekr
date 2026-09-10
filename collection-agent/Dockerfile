@@ -2,13 +2,15 @@
 #
 # Collection-host image: runs the byte-serving agent, which serves both file
 # BYTES and the collection INVENTORY the server's scan walks. The scan itself
-# runs server-side; `seekr-agent` here just drives it. Build from the REPO ROOT so it can copy the shared root
-# pathsafe.py + collection_agent.py + the seekr CLI without duplicating them:
+# runs server-side; `seekr-agent` here just drives it. Build from the REPO ROOT
+# so it can copy the shared root modules -- pathsafe.py, collectioninv.py and
+# matching.py -- without duplicating them:
 #
 #   docker build -f collection-agent/Dockerfile -t seekr-collection-agent .
 #
-# Debian slim (glibc) to match the Seekr server image and the CLI's tested
-# interpreter; every dep ships a manylinux wheel so no compilers are needed.
+# Debian slim (glibc) to match the Seekr server image, which matters because
+# collectioninv.py and matching.py are the SAME files on both sides; every dep
+# ships a manylinux wheel so no compilers are needed.
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -57,16 +59,18 @@ ENV PYTHONUNBUFFERED=1
 ENV IN_DOCKER=Yes
 # Gates which seekr-diag commands this image offers (see diagnostics/cli.py).
 ENV SEEKR_DIAG_ROLE=agent
-# The collection mount the agent serves and the CLI scans. Both default here so
-# `seekr scan` needs no path argument inside the container.
+# The collection mount the agent serves. Both spellings default here because
+# the diagnostics read either one (diagnostics/checks/doctor.py:_music_root).
 ENV SEEKR_COLLECTION_ROOT=/music
 ENV SEEKR_MUSIC_ROOT=/music
 # Bind address for the agent (run.sh reads these; keep the healthcheck in sync).
 ENV SEEKR_AGENT_HOST=0.0.0.0
 ENV SEEKR_AGENT_PORT=8266
-# The incremental-scan signature cache lives under XDG_CACHE_HOME; point it at
-# the /data mount so a re-scan stays incremental across container restarts.
-ENV XDG_CACHE_HOME=/data
+# No XDG_CACHE_HOME, and no /data volume. This image used to set both for the
+# deleted CLI's incremental-scan signature cache; m040 moved that cache into
+# the SERVER's database, and the scan runs there now. This container is
+# stateless -- its only open() is "rb" -- so there is nothing to persist
+# across a restart.
 
 # Readiness = the agent answers /health (which also reports whether /music is
 # mounted). Reads the port from the env so a remapped port stays covered.

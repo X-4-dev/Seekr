@@ -13,18 +13,25 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from typing import Mapping, Optional
 
 from . import Registry, fail, ok, skip, sweep_main, warn
 
-REGISTRY = Registry()
+sys.path.insert(0, os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
 
-# Mirrors the seekr CLI's MUSIC_EXTENSIONS (the scanner's definition of
-# audio). Keep the two in step.
-AUDIO_EXTENSIONS = {
-    ".mp3", ".flac", ".m4a", ".ogg", ".opus",
-    ".wav", ".aiff", ".wv", ".ape",
-}
+# THE scanner's definition of audio, imported rather than mirrored. This was a
+# hand-copy of the same set in the `seekr` CLI, with a comment asking whoever
+# came next to "keep the two in step" and nothing to make them -- which is the
+# exact arrangement the CLI deprecation existed to end, left behind in the
+# diagnostics. collectioninv.py is on the COPY line of BOTH images, for the
+# same reason: this sweep decides "album folder with no audio" and the scan
+# decides "this directory is an album", and the two answers have to come from
+# one set or the sweep reports folders the scan is perfectly happy with.
+from collectioninv import MUSIC_EXTENSIONS as AUDIO_EXTENSIONS  # noqa: E402
+
+REGISTRY = Registry()
 
 _DETAIL_CAP = 20
 
