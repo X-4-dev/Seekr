@@ -1263,6 +1263,25 @@ def _tag_identity_override(
     return ids
 
 
+def _rg_match(obs, artist_ids: list, candidates: dict) -> bool:
+    """Does rung 1a already bind this album, for free?
+
+    Extracted so the reachability counter above and `match_album`'s rung 1a
+    ask the SAME question. Two spellings of one predicate is how a counter
+    comes to describe a tier that no longer behaves that way -- and the
+    counter is what an operator decides on.
+    """
+    if not obs.mb_release_group_ids:
+        return False
+    rg_set = set(obs.mb_release_group_ids)
+    for aid in artist_ids:
+        for candidate in candidates.get(aid) or []:
+            cid = candidate.get("mb_release_group_id")
+            if cid and cid in rg_set:
+                return True
+    return False
+
+
 def _own_matched_albums(
     db, inv, artist_ids: list, *,
     dry_run: bool, stats: dict,
@@ -1309,6 +1328,15 @@ def _own_matched_albums(
             _bump(stats, "albums_skipped_compilation_tag")
             continue
 
+        # Would this album reach the album-id tier's SECOND rung? That rung
+        # costs an upstream call per album, so its population is the number
+        # that decides whether the tier is affordable -- and the scan is the
+        # only place that can answer exactly, because it is the only place
+        # that knows rung 1a missed. Counted whether or not the rung is
+        # wired, so a run with no source registry still sizes it.
+        if obs.tag_album_ids and not _rg_match(obs, artist_ids, candidates):
+            _bump(stats, "upstream_reachable_tag_id")
+
         # Tier order is the CLI's, and each rung is tried against EVERY
         # resolved artist before the next rung is reached for -- a folder that
         # binds cheaply under the second contributor must not pay for an
@@ -1319,6 +1347,13 @@ def _own_matched_albums(
                                 resolve_album_id=resolve_album_id)
             if found is not None:
                 hits.append((found[0], found[1], None))
+
+        # Same question for the bridge, and here the answer is exact rather
+        # than an upper bound: `hits` being empty IS "every free tier missed",
+        # which is the condition the bridge is reached under.
+        if not hits and any(collectioninv.classify_id(rg) == "musicbrainz"
+                            for rg in obs.mb_release_group_ids):
+            _bump(stats, "upstream_reachable_xref")
 
         # Tier 3, only when the free tiers found nothing: it is the one
         # artist-scoped tier that costs an upstream call.

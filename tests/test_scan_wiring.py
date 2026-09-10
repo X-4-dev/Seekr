@@ -644,6 +644,73 @@ class TrackSignalTest(_ScanTestCase):
         self.assertEqual(titles, {"Drukqs"})
 
 
+class UpstreamReachabilityTest(_ScanTestCase):
+    """How many albums would reach a tier that costs an upstream call.
+
+    Counted by the scan itself, while it already has the folder open. It used
+    to be a second single-threaded walk in scan_dryrun -- ~89 minutes on the
+    production collection to produce two integers, four times longer than the
+    scan it annotated -- and it could only ever produce an UPPER BOUND, because
+    it counted albums carrying an id rather than albums that actually fall
+    through to the tier.
+    """
+
+    def test_an_album_bound_by_the_free_id_rung_reaches_neither(self):
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971, mb_release_group_id=_RG)
+        summary = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"ELO": [("No Answer", {
+                "year": 1971, "mb_release_group_ids": [_RG],
+                "tag_album_ids": ["x"]})]}),
+            add_artists=False)
+        self.assertIsNone(summary["stats"].get("upstream_reachable_xref"))
+        self.assertIsNone(summary["stats"].get("upstream_reachable_tag_id"))
+
+    def test_an_album_the_free_rung_misses_reaches_the_album_id_tier(self):
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971)
+        summary = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"ELO": [("No Answer", {
+                "year": 1971, "tag_album_ids": ["some-release-id"]})]}),
+            add_artists=False)
+        self.assertEqual(summary["stats"].get("upstream_reachable_tag_id"), 1)
+
+    def test_only_an_album_no_free_tier_bound_reaches_the_bridge(self):
+        """`hits` being empty IS the bridge's entry condition, which is why
+        this is exact where the old estimate was a guess: an album that
+        matched by TITLE carries its release-group id and never gets there."""
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971)
+        bound = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"ELO": [("No Answer", {
+                "year": 1971, "mb_release_group_ids": [_RG]})]}),
+            add_artists=False)
+        self.assertIsNone(bound["stats"].get("upstream_reachable_xref"))
+
+        unbound = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"ELO": [("Nothing Like It", {
+                "year": 1999, "mb_release_group_ids": [_RG]})]}),
+            add_artists=False)
+        self.assertEqual(unbound["stats"].get("upstream_reachable_xref"), 1)
+
+    def test_a_numeric_release_group_tag_is_not_a_musicbrainz_id(self):
+        """beets writes the Discogs MASTER id into its MusicBrainz-named
+        release-group field, and the bridge skips those rather than pay a round
+        trip the endpoint can only 400. The counter must skip them too."""
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971)
+        summary = collectionscan.run_scan(
+            _FakeRegistry(), self.db,
+            _FakeStorage({"ELO": [("Nothing Like It", {
+                "year": 1999, "mb_release_group_ids": ["123456"]})]}),
+            add_artists=False)
+        self.assertIsNone(summary["stats"].get("upstream_reachable_xref"))
+
+
 class ScanRunStateTest(unittest.TestCase):
     """One owner of "a scan is running", because there are two surfaces.
 

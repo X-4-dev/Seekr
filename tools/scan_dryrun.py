@@ -91,53 +91,6 @@ class _Timing:
                   f"  ~{remaining / 60:.1f} min left", file=sys.stderr)
 
 
-def _upstream_reachable(db, storage_backend, dirs) -> dict:
-    """How many albums would reach each tier that costs an upstream call.
-
-    Two tiers do: the cross-namespace `xref_bridge` (one MusicBrainz
-    release-group lookup) and the `tag_id` tier's second rung (one MB release
-    lookup, or a Deezer AND a Discogs one for a numeric id). A dry run makes
-    neither, because it is given no source registry -- so these two numbers are
-    the whole of what its wall-clock CANNOT tell you, and they are the
-    difference between "the untested tiers are theoretical here" and "they
-    dominate the run".
-
-    Deliberately estimates, and cheap. `xref` counts albums carrying a real
-    MusicBrainz release-group tag; `tag_id` counts albums carrying an album id
-    but NO release-group id that already matches (rung 1a answers those for
-    free). Both would additionally require the cheaper tiers to have missed,
-    which this does not re-derive -- so both are upper bounds.
-    """
-    import collectioninv
-    import collectionscan
-
-    counts = {"xref": 0, "tag_id": 0}
-    for n, reldir in enumerate(dirs, 1):
-        try:
-            # WITHOUT the track signal. This walk reads mb_release_group_ids
-            # and tag_album_ids and nothing else -- and leaving it to default
-            # meant this second pass paid the ~87% per-folder cost the main
-            # pass had just stopped paying, single-threaded, turning a
-            # 3-minute estimate into a 10-hour one that looked like a hang.
-            inv = storage_backend.inventory(reldir, with_track_signal=False)
-        except OSError:
-            continue
-        if n % 500 == 0:
-            print(f"  counted {n}/{len(dirs)} folders", file=sys.stderr)
-        if collectionscan.is_blocked_dir(db, inv.name):
-            continue
-        tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
-        if not collectionscan._artist_ids_by_name(db, inv.name, tag_ids):
-            continue
-        for obs in inv.albums:
-            if any(collectioninv.classify_id(rg) == "musicbrainz"
-                   for rg in obs.mb_release_group_ids):
-                counts["xref"] += 1
-            if obs.tag_album_ids and not obs.mb_release_group_ids:
-                counts["tag_id"] += 1
-    return counts
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -160,10 +113,6 @@ def main(argv=None) -> int:
                         help="skip the no-match cause classifier (it re-walks "
                              "candidates by similarity, so it is the expensive "
                              "part of a diagnostic run)")
-    parser.add_argument("--count-xref-reachable", action="store_true",
-                        help="also estimate how many albums would reach the "
-                             "two tiers that cost an upstream call, which a "
-                             "dry run cannot exercise. Costs a second walk.")
     parser.add_argument("--out", type=Path,
                         help="write the full summary as JSON")
     args = parser.parse_args(argv)
@@ -208,8 +157,8 @@ def main(argv=None) -> int:
     print("DRY RUN — nothing is written, no artists are added, no upstream "
           "calls are made", file=sys.stderr)
     print("      so the two tiers that DO cost a call — the MusicBrainz "
-          "bridge and the album-id tier — do not run. --count-xref-reachable "
-          "estimates how much this run is therefore not timing.",
+          "bridge and the album-id tier — do not run. The report says how "
+          "many albums WOULD reach each, counted during the walk.",
           file=sys.stderr)
 
     timing = _Timing(dirs, per_folder=(args.workers == 1))
@@ -279,6 +228,23 @@ def main(argv=None) -> int:
         print()
         print("Folders the scan could not complete:", report["degraded_counts"])
 
+    # No second walk. The scan counts these itself, exactly, while it is
+    # already reading each folder -- see collectionscan._own_matched_albums.
+    # They used to come from a separate single-threaded pass that re-walked
+    # the whole collection; on 24,916 folders that took ~89 minutes to produce
+    # two integers, four times longer than the scan it was annotating.
+    reach_x = stats.get("upstream_reachable_xref", 0)
+    reach_t = stats.get("upstream_reachable_tag_id", 0)
+    report["xref_reachable"] = reach_x
+    report["tag_id_reachable"] = reach_t
+    print()
+    print("Albums that WOULD reach a tier needing an upstream call:")
+    print(f"  cross-namespace bridge  {reach_x}"
+          "   (one MusicBrainz release-group lookup each)")
+    print(f"  album-id tier, rung 2   {reach_t}"
+          "   (one MB release lookup, or a Deezer AND a Discogs one)")
+    print("  Exact, not an upper bound: the scan knows which tiers missed.")
+
     def _write_out() -> None:
         if args.out:
             args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -290,24 +256,6 @@ def main(argv=None) -> int:
     # hung -- threw away a completed scan's entire measurement. An optional
     # extra must never gate the result you actually came for.
     _write_out()
-
-    if args.count_xref_reachable:
-        print()
-        print("counting albums that would reach the upstream tiers (a second "
-              "walk; Ctrl-C is safe, the numbers above are already saved)…",
-              file=sys.stderr)
-        reachable = _upstream_reachable(db, backend, dirs)
-        report["xref_reachable_estimate"] = reachable["xref"]
-        report["tag_id_reachable_estimate"] = reachable["tag_id"]
-        print()
-        print("Albums that would reach a tier this run could not exercise:")
-        print(f"  cross-namespace bridge  {reachable['xref']}"
-              "   (one MusicBrainz release-group lookup each)")
-        print(f"  album-id tier           {reachable['tag_id']}"
-              "   (one MB release lookup, or a Deezer AND a Discogs one)")
-        print("  Upper bounds: both also require the cheaper tiers to have "
-              "missed.")
-        _write_out()
 
     # Non-zero when nothing was walked, so a mis-pointed --music-root cannot
     # pass for a fast clean run.

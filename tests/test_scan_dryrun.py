@@ -173,20 +173,6 @@ class ReportTest(_Fixture):
         self.assertEqual(
             json.loads(out.read_text(encoding="utf-8"))["artist_dirs"], 1)
 
-    def test_the_xref_estimate_is_opt_in(self):
-        out = self.root / "r.json"
-        self._run("--out", str(out))
-        import json
-        report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertNotIn("xref_reachable_estimate", report)
-        self._run("--count-xref-reachable", "--out", str(out))
-        report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertIn("xref_reachable_estimate", report)
-        # Both tiers that cost an upstream call, not just the bridge: a dry run
-        # exercises neither, and the album-id tier is the one that pays per
-        # ALBUM rather than per release group.
-        self.assertIn("tag_id_reachable_estimate", report)
-
     def test_per_folder_timings_are_suppressed_when_concurrent(self):
         """They are derived from a progress callback that only aligns with
         folder order serially. Printing them at --workers 4 would be numbers
@@ -198,63 +184,47 @@ class ReportTest(_Fixture):
         self.assertEqual(report["slowest_folders"], [])
 
 
-class ReachabilityCountTest(_Fixture):
-    """The optional second walk must be cheap, and must not gate the result.
+class ReachabilityTest(_Fixture):
+    """How many albums would reach a tier that costs an upstream call.
 
-    Both halves of this shipped broken and were caught only by an operator
-    watching a production run appear to hang. The count walked every folder
-    WITH the track signal -- the ~87% cost the main pass had just stopped
-    paying -- single-threaded, and it ran BEFORE any of the report was printed
-    or saved. On 24,916 folders that is a ten-hour silence in front of a
-    measurement that had already finished.
+    This used to be a SECOND single-threaded walk of the whole collection,
+    behind --count-xref-reachable. Measured on the production collection it
+    took ~89 minutes to produce two integers -- four times longer than the
+    23.5-minute scan it was annotating -- because it could not use --workers
+    and re-read every folder the scan had just read.
+
+    The scan already walks every folder and already knows which tiers missed,
+    so it counts these itself, for free and EXACTLY. The old walk could only
+    produce an upper bound: it counted albums CARRYING an id rather than albums
+    that would actually fall through to the tier, and was wrong in both
+    directions as a result.
     """
 
-    def test_the_second_walk_does_not_read_the_track_signal(self):
-        """It reads mb_release_group_ids and tag_album_ids and nothing else.
-        Leaving the flag to default made the cheap pass expensive again."""
-        import storage
-        asked = []
-        backend = storage.LocalStorage(self.music)
-        real = backend.inventory
-
-        def _spy(reldir, *, with_track_signal=True):
-            asked.append(with_track_signal)
-            return real(reldir, with_track_signal=with_track_signal)
-
-        backend.inventory = _spy
-        db = Database(str(self.db_path))
-        scan_dryrun._upstream_reachable(
-            db, backend, backend.list_artist_dirs())
-        self.assertTrue(asked, "the walk read nothing")
-        self.assertNotIn(True, asked,
-                         "the reachability walk asked for the track signal")
-
-    def test_the_report_is_saved_before_the_count_runs(self):
-        """An optional extra must never cost you the result you came for."""
+    def test_the_counts_are_reported_without_a_flag(self):
+        """Free, so there is nothing to opt into."""
         out = self.root / "r.json"
-        real = scan_dryrun._upstream_reachable
-
-        def _interrupted(*a, **kw):
-            raise KeyboardInterrupt("operator gave up on the silent phase")
-
-        with patch.object(scan_dryrun, "_upstream_reachable", _interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                self._run("--count-xref-reachable", "--out", str(out))
-        self.assertTrue(out.exists(),
-                        "the completed scan's report was lost with the count")
+        self._run("--out", str(out))
         import json
         report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(report["artist_dirs"], 3)
-        self.assertIn("tiers", report)
-        self.assertIs(real, scan_dryrun._upstream_reachable)
+        self.assertIn("xref_reachable", report)
+        self.assertIn("tag_id_reachable", report)
 
-    def test_the_estimates_are_added_to_the_saved_report(self):
+    def test_an_album_the_cheap_tiers_bound_does_not_reach_the_bridge(self):
+        """The exactness the old estimate could not manage: `Dummy` matches by
+        title, so it never falls through to a tier needing a lookup."""
         out = self.root / "r.json"
-        self._run("--count-xref-reachable", "--out", str(out))
+        self._run("--out", str(out))
         import json
         report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertIn("xref_reachable_estimate", report)
-        self.assertIn("tag_id_reachable_estimate", report)
+        self.assertEqual(report["tiers"].get("title"), 1)
+        self.assertEqual(report["xref_reachable"], 0)
+
+    def test_there_is_no_second_walk_left_to_be_slow(self):
+        """The tool must not regrow a pass over the collection to produce a
+        number the scan already has."""
+        source = Path(scan_dryrun.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("_upstream_reachable", source)
+        self.assertNotIn("count-xref-reachable", source)
 
 
 class FailureTest(_Fixture):
