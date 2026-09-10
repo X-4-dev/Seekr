@@ -1112,8 +1112,51 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
     return ids
 
 
+def _with_track_signal(storage_backend, reldir: str, inv, stats):
+    """`inv` again, this time carrying the per-track titles and durations.
+
+    The scan's main pass reads every folder WITHOUT the track signal, because
+    nothing on that pass consumes it and it is 87% of the cost of reading a
+    folder. This is the one path that does consume it -- an artist is about to
+    be added, and the titles and durations are the only evidence identity-proof
+    stage 3 has -- so the folder is read once more, for real.
+
+    **The re-read costs about 1.15x a full read of that folder**, because the
+    signature, the sample tags and the file manifest are computed a second time
+    and thrown away. That is deliberate: avoiding it needs a second protocol
+    method returning only the signal, and doubling the storage seam to save
+    13% on the rarest path is the wrong trade. On a library that is already
+    largely owned this runs for a handful of folders in a run; on a greenfield
+    import it runs for all of them, which is the case that pays the 13%.
+
+    **Narrowed to the albums `inv` already holds.** Under `--incremental` the
+    caller has filtered `inv` down to the CHANGED albums, and the reference set
+    is built from those on purpose: a new artist has no cached signatures, so
+    all its folders are changed and the set is complete anyway, while a rebind
+    on an incremental run sees fewer releases -- never wrong ones -- and the
+    identity gate fails closed on thin evidence rather than open. Re-reading
+    the whole folder and using all of it would quietly widen that.
+
+    Falls back to the inventory it was given if the re-read fails. A thinner
+    reference set means a weaker proof; losing the folder means no artist at
+    all, and the collection was readable moments ago.
+    """
+    try:
+        fresh = storage_backend.inventory(reldir, with_track_signal=True)
+    except OSError as exc:
+        _bump(stats, "track_signal_reread_failed")
+        log.warning("could not re-read %s for its track signal (%s); adding "
+                    "with the evidence already in hand", reldir, exc)
+        return inv
+    wanted = {a.reldir for a in inv.albums}
+    kept = [a for a in fresh.albums if a.reldir in wanted]
+    _bump(stats, "track_signal_rereads")
+    return collectioninv.ArtistInventory(
+        version=fresh.version, reldir=inv.reldir, name=inv.name, albums=kept)
+
+
 def _tag_identity_override(
-    sources_registry, db, lookups, inv, bound_row, tag_ids, *,
+    sources_registry, db, storage_backend, lookups, inv, bound_row, tag_ids, *,
     monitor_mode: str, add_artists: bool, dry_run: bool, stats,
     blocks: Optional[tuple] = None,
 ) -> Optional[list]:
@@ -1172,7 +1215,9 @@ def _tag_identity_override(
 
     ids = _existing_artist_ids(db, candidates)
     if not ids and add_artists and not dry_run:
-        ids = _add_resolved(sources_registry, db, candidates, inv,
+        ids = _add_resolved(sources_registry, db, candidates,
+                            _with_track_signal(storage_backend, inv.reldir,
+                                               inv, stats),
                             monitor_mode=monitor_mode, stats=stats)
     # The add path dedups by name-resolved cross-refs, so a genuinely distinct
     # same-named MB artist can collapse straight back into the very row we are
@@ -1454,7 +1499,13 @@ def run_scan(
             _bump(stats, "artist_dirs_cancelled")
             return
         try:
-            inv = storage_backend.inventory(reldir)
+            # WITHOUT the track signal. Nothing on this pass reads it: it is
+            # consumed only by _reference_set_from_inventory, whose only caller
+            # is _add_resolved, and the folder that reaches _add_resolved
+            # re-asks for it below. Measured 2026-09-10 on the production
+            # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
+            # per folder, ~10.5h -> ~89min for 24,916 folders.
+            inv = storage_backend.inventory(reldir, with_track_signal=False)
         except OSError as exc:
             # One unreadable folder is not a failed run. It is not cached
             # either, so the next run retries it.
@@ -1513,7 +1564,8 @@ def run_scan(
         if (artist_ids and not tag_first and lookups is not None
                 and len(bound_rows) == 1):
             override = _tag_identity_override(
-                sources_registry, db, lookups, inv, bound_rows[0], tag_ids,
+                sources_registry, db, storage_backend, lookups, inv,
+                bound_rows[0], tag_ids,
                 monitor_mode=monitor_mode, add_artists=add_artists,
                 dry_run=dry_run, stats=stats, blocks=blocks)
             if override:
@@ -1540,7 +1592,8 @@ def run_scan(
             resolved_ids = _existing_artist_ids(db, resolved)
             if not resolved_ids and add_artists and resolved and not dry_run:
                 resolved_ids = _add_resolved(
-                    sources_registry, db, resolved, inv,
+                    sources_registry, db, resolved,
+                    _with_track_signal(storage_backend, reldir, inv, stats),
                     monitor_mode=monitor_mode, stats=stats)
             if resolved_ids:
                 artist_ids = resolved_ids

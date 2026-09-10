@@ -667,14 +667,29 @@ def list_artist_dirs(root: Path) -> list:
         return []
 
 
-def inventory_for_artist_dir(root: Path, artist_reldir: str) -> ArtistInventory:
+def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
+                             with_track_signal: bool = True
+                             ) -> ArtistInventory:
     """Everything on disk under one artist directory.
 
-    The track signal is read unconditionally and capped at
-    TRACK_SIGNAL_FILE_CAP. It used to be skipped for albums carrying a global
-    identifier, on the reasoning that such an album needs no tracklist to be
-    routed. That is right for stage 1, which it was written for, and exactly
-    wrong for stage 3, which has no other source.
+    `with_track_signal` decides whether :func:`read_track_signal` runs. It is
+    the expensive half of this function BY FAR -- measured 2026-09-10 against
+    the production collection (24,916 folders): 78.5s of 91.4s, **87% of all
+    per-folder work**, at 462ms per album against 57ms for the sample-file
+    tags, 9ms for the signature and 2ms for the file manifest. Everything else
+    here opens ONE file per album; this one opens up to
+    TRACK_SIGNAL_FILE_CAP of them and decodes each header.
+
+    Turning it off is a decision for the CALLER, and only a caller that knows
+    nothing will read the result may make it: the titles and durations are the
+    only evidence identity-proof stage 3 has, so a missing signal is a weaker
+    proof, not a faster one.
+
+    **This is not the conditional skip that was removed.** That one keyed on a
+    property of the ALBUM -- skip it when the album already carries a global
+    identifier -- which was right for stage 1 and exactly wrong for stage 3,
+    which has no other source. This keys on whether a consumer runs at all,
+    which cannot make a proof weaker because there is no proof to weaken.
     """
     ID3, NoHeader, _tqdm, MutagenFile = require_deps()
     artist_dir = root / artist_reldir
@@ -701,8 +716,10 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str) -> ArtistInventory:
         sample = first_audio_file(album_dir)
         tags = (read_file_tags(sample, ID3, NoHeader, MutagenFile)
                 if sample is not None else FileTags())
-        titles, durations = read_track_signal(
-            album_dir, MutagenFile, max_files=TRACK_SIGNAL_FILE_CAP)
+        titles, durations = (
+            read_track_signal(album_dir, MutagenFile,
+                              max_files=TRACK_SIGNAL_FILE_CAP)
+            if with_track_signal else ([], []))
 
         albums.append(AlbumObservation(
             title=title, year=year,

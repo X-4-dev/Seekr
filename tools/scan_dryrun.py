@@ -190,8 +190,9 @@ def main(argv=None) -> int:
             def list_artist_dirs(self):
                 return list(self._names)
 
-            def inventory(self, reldir):
-                return self._inner.inventory(reldir)
+            def inventory(self, reldir, *, with_track_signal=True):
+                return self._inner.inventory(
+                    reldir, with_track_signal=with_track_signal)
 
         backend = _Scoped(backend, dirs)
 

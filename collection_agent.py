@@ -197,6 +197,16 @@ def _resolve_dir(rel: str) -> Optional[Path]:
 @app.get("/inventory")
 def inventory(
     path: str = Query(...),
+    track_signal: bool = Query(
+        True,
+        description=(
+            "Include each album's per-track titles and durations. This is 87% "
+            "of the cost of the call (measured), and the server suppresses it "
+            "on the scan's main pass, re-asking with it only for a folder it "
+            "is about to add an artist for. Defaults to TRUE so an older "
+            "server that does not send it gets the old payload."
+        ),
+    ),
     x_api_key: Optional[str] = Header(default=None),
 ):
     """One artist directory's albums, tags, signatures and file manifests.
@@ -221,7 +231,8 @@ def inventory(
     if _resolve_dir(path) is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return collectioninv.inventory_to_json(
-        collectioninv.inventory_for_artist_dir(_root(), path))
+        collectioninv.inventory_for_artist_dir(
+            _root(), path, with_track_signal=track_signal))
 
 
 @app.get("/list")

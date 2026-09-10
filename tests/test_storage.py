@@ -424,7 +424,25 @@ class RemoteInventoryTest(unittest.TestCase):
         self.storage.inventory("Artist")
         self.assertEqual(self.session.calls[-1]["url"],
                          "http://agent:8266/inventory")
-        self.assertEqual(self.session.calls[-1]["params"], {"path": "Artist"})
+        self.assertEqual(self.session.calls[-1]["params"],
+                         {"path": "Artist", "track_signal": "1"})
+
+    def test_suppressing_the_track_signal_reaches_the_agent(self):
+        """87% of the cost of the call, and the ONLY way the server can
+        decline it is to say so on the wire — the parse happens on the
+        agent."""
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_signal=False)
+        self.assertEqual(self.session.calls[-1]["params"]["track_signal"], "0")
+
+    def test_the_parameter_is_sent_even_when_asking_for_it(self):
+        """Always sent, so the wire format does not depend on the value. An
+        older agent ignores it and returns the signal, which is correct and
+        merely slow; an older server never sends it and a newer agent defaults
+        to including it. Neither direction needs an INVENTORY_VERSION bump."""
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_signal=True)
+        self.assertIn("track_signal", self.session.calls[-1]["params"])
 
     def test_the_signature_arrives_as_a_tuple(self):
         """A list would never compare equal to the cached signature, so

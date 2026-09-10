@@ -252,6 +252,47 @@ class InventoryEndpointTest(CollectionAgentTest):
         self.assertEqual(album["signature"][0], 1)     # one audio file
         self.assertEqual(album["signature"][1], 10)    # ten bytes
 
+    def test_the_track_signal_can_be_declined(self):
+        """87% of the cost of this call (measured 2026-09-10 on the production
+        collection), and the parse happens HERE -- so the only way the server
+        can decline it is to say so on the wire."""
+        album = self.client.get(
+            "/inventory",
+            params={"path": "Portishead", "track_signal": "0"},
+            headers={"X-API-Key": _KEY}).json()["albums"][0]
+        self.assertEqual(album["track_titles"], [])
+        self.assertEqual(album["track_durations"], [])
+
+    def test_declining_it_changes_nothing_else_in_the_payload(self):
+        full = self._get("Portishead").json()["albums"][0]
+        lean = self.client.get(
+            "/inventory",
+            params={"path": "Portishead", "track_signal": "0"},
+            headers={"X-API-Key": _KEY}).json()["albums"][0]
+        for key in ("title", "year", "reldir", "signature", "files",
+                    "artist_ids", "genres"):
+            self.assertEqual(full[key], lean[key], key)
+
+    def test_omitting_the_parameter_keeps_the_old_payload(self):
+        """An older server does not send it, and must not silently lose the
+        evidence identity-proof stage 3 depends on. Defaulting to ON is what
+        lets this parameter ship without an INVENTORY_VERSION bump."""
+        album = self._get("Portishead").json()["albums"][0]
+        self.assertIn("track_titles", album)
+        self.assertIn("track_durations", album)
+
+    def test_the_version_is_unchanged_by_the_parameter(self):
+        """Both shapes are the SAME wire version on purpose: the field is
+        always present, and only its contents differ. A version bump here
+        would refuse a perfectly readable payload across a staggered
+        deploy."""
+        for value in ("0", "1"):
+            body = self.client.get(
+                "/inventory",
+                params={"path": "Portishead", "track_signal": value},
+                headers={"X-API-Key": _KEY}).json()
+            self.assertEqual(body["version"], collectioninv.INVENTORY_VERSION)
+
     def test_the_payload_round_trips_through_the_parser(self):
         """The server rebuilds this with inventory_from_json, so the endpoint
         and the parser have to agree -- they are the two halves of one wire

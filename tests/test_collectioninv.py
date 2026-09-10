@@ -11,6 +11,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import collectioninv
 
@@ -413,6 +414,72 @@ class YearDirRegexTest(unittest.TestCase):
                 self.assertEqual(mine is None, theirs is None)
                 if mine is not None:
                     self.assertEqual(mine.groups(), theirs.groups())
+
+
+class TrackSignalFlagTest(unittest.TestCase):
+    """`with_track_signal=False` is the scan's main-pass setting, and it is 87%
+    of the cost of reading a folder (measured 2026-09-10 on the production
+    collection: 78.5s of 91.4s). What it must NOT do is change anything else
+    the inventory reports.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        album = self.root / "Aphex Twin" / "Drukqs (2001)"
+        album.mkdir(parents=True)
+        for n in range(3):
+            (album / f"{n + 1:02d}.mp3").write_bytes(
+                b"\xff\xfb\x90\x00" + b"\x00" * 500)
+
+    def test_off_yields_no_titles_or_durations(self):
+        inv = collectioninv.inventory_for_artist_dir(
+            self.root, "Aphex Twin", with_track_signal=False)
+        self.assertEqual(inv.albums[0].track_titles, [])
+        self.assertEqual(inv.albums[0].track_durations, [])
+
+    def test_off_does_not_open_the_tracks(self):
+        """The point of the flag. Asserting the absence of the RESULT would
+        also pass if the files were read and the answer discarded, which is
+        exactly the bug it exists to avoid."""
+        opened = []
+        real = collectioninv.read_track_signal
+
+        def _spy(*a, **kw):
+            opened.append(a[0])
+            return real(*a, **kw)
+
+        with patch.object(collectioninv, "read_track_signal", _spy):
+            collectioninv.inventory_for_artist_dir(
+                self.root, "Aphex Twin", with_track_signal=False)
+            self.assertEqual(opened, [])
+            collectioninv.inventory_for_artist_dir(
+                self.root, "Aphex Twin", with_track_signal=True)
+            self.assertEqual(len(opened), 1)
+
+    def test_everything_else_is_identical_either_way(self):
+        """Signature, tags, title, year and the file manifest all come from
+        different reads; suppressing one must not perturb them."""
+        with_signal = collectioninv.inventory_for_artist_dir(
+            self.root, "Aphex Twin", with_track_signal=True)
+        without = collectioninv.inventory_for_artist_dir(
+            self.root, "Aphex Twin", with_track_signal=False)
+        for a, b in zip(with_signal.albums, without.albums):
+            self.assertEqual(a.title, b.title)
+            self.assertEqual(a.year, b.year)
+            self.assertEqual(a.reldir, b.reldir)
+            self.assertEqual(a.signature, b.signature)
+            self.assertEqual(a.files, b.files)
+            self.assertEqual(a.artist_ids, b.artist_ids)
+
+    def test_on_is_the_default_so_an_unaware_caller_loses_nothing(self):
+        default = collectioninv.inventory_for_artist_dir(
+            self.root, "Aphex Twin")
+        explicit = collectioninv.inventory_for_artist_dir(
+            self.root, "Aphex Twin", with_track_signal=True)
+        self.assertEqual(default.albums[0].track_titles,
+                         explicit.albums[0].track_titles)
 
 
 if __name__ == "__main__":

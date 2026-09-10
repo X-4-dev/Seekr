@@ -70,6 +70,12 @@ class _FakeRegistry:
 class _FakeStorage:
     def __init__(self, tree=None):
         self.tree = tree or {}
+        #: (reldir, with_track_signal) per inventory call. The scan reads every
+        #: folder WITHOUT the signal and re-asks only for one it is adding an
+        #: artist for, which is a property of the caller and invisible in the
+        #: result — so it is asserted here or nowhere.
+        self.signal_calls: list = []
+        self.raise_on_signal_reread = False
 
     def available(self):
         return True
@@ -77,7 +83,10 @@ class _FakeStorage:
     def list_artist_dirs(self):
         return sorted(self.tree)
 
-    def inventory(self, artist_reldir):
+    def inventory(self, artist_reldir, *, with_track_signal=True):
+        self.signal_calls.append((artist_reldir, with_track_signal))
+        if with_track_signal and self.raise_on_signal_reread:
+            raise OSError("agent went away between the two reads")
         albums = []
         for title, kwargs in self.tree.get(artist_reldir, []):
             kwargs = dict(kwargs)
@@ -476,6 +485,132 @@ class TagIdentityOverrideTest(_ScanTestCase):
                 add_artists=True)
         self.assertIsNone(summary["stats"].get("artists_rebound_by_tag"))
         self.assertTrue(self.db.get_album(alb)["owned"])
+
+
+class TrackSignalTest(_ScanTestCase):
+    """The track signal is read for the folders that USE it, and no others.
+
+    Measured 2026-09-10 against the production collection (24,916 folders):
+    `read_track_signal` was 78.5s of 91.4s -- **87% of all per-folder work**,
+    462ms per album against 57ms for the sample tags, 9ms for the signature and
+    2ms for the file manifest. Its only consumer is
+    `_reference_set_from_inventory`, whose only caller is `_add_resolved`, so
+    every folder binding to an artist the library already holds was decoding
+    ten audio headers and discarding all of them.
+
+    What must not regress is the other half: an artist that IS added still
+    reaches the identity gate with its tracklists, because they are the only
+    evidence stage 3 has.
+    """
+
+    def test_the_main_pass_never_asks_for_it(self):
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        storage_backend = _FakeStorage(
+            {"Radiohead": [("Kid A", {"year": 2000})]})
+        collectionscan.run_scan(_FakeRegistry(), self.db, storage_backend,
+                                add_artists=False)
+        self.assertEqual(storage_backend.signal_calls, [("Radiohead", False)])
+
+    def test_a_blocked_folder_never_asks_for_it_either(self):
+        """A bucket folder is held as a local placeholder; nothing on that
+        path builds a reference set."""
+        storage_backend = _FakeStorage(
+            {"Various Artists": [("Some Comp", {"year": 1999})]})
+        collectionscan.run_scan(_FakeRegistry(), self.db, storage_backend,
+                                add_artists=False)
+        self.assertEqual([f for _d, f in storage_backend.signal_calls],
+                         [False])
+
+    def test_the_add_path_re_asks_for_it(self):
+        registry = _FakeRegistry(
+            musicbrainz=_FakeClient({f"/artist/{_MBID}": {
+                "id": _MBID, "name": "Aphex Twin"}}))
+        storage_backend = _FakeStorage({"Aphex Twin": [
+            ("Selected Ambient Works", {"artist_ids": [_MBID]})]})
+        with patch("sync.add_and_sync_artist", _recording_add(self.db, [])):
+            summary = collectionscan.run_scan(
+                registry, self.db, storage_backend, add_artists=True)
+        self.assertEqual(storage_backend.signal_calls,
+                         [("Aphex Twin", False), ("Aphex Twin", True)])
+        self.assertEqual(summary["stats"].get("track_signal_rereads"), 1)
+
+    def test_the_added_artist_still_reaches_the_gate_with_its_tracklists(self):
+        """The property the whole change must not break. A thinner reference
+        set is a weaker identity proof -- which is the failure this would
+        cause, and which no timing test would notice."""
+        registry = _FakeRegistry(
+            musicbrainz=_FakeClient({f"/artist/{_MBID}": {
+                "id": _MBID, "name": "Aphex Twin"}}))
+        storage_backend = _FakeStorage({"Aphex Twin": [
+            ("Selected Ambient Works", {
+                "artist_ids": [_MBID], "isrc": "GBAAA0000001",
+                "track_titles": ["Xtal", "Tha"],
+                "track_durations": [293, 552]})]})
+        added: list = []
+        with patch("sync.add_and_sync_artist", _recording_add(self.db, added)):
+            collectionscan.run_scan(registry, self.db, storage_backend,
+                                    add_artists=True)
+        self.assertTrue(added)
+        reference_set = added[0][3].get("reference_set")
+        self.assertIsNotNone(reference_set, "the add carried no evidence")
+        release = reference_set["releases"][0]
+        self.assertEqual(release.get("track_titles"), ["Xtal", "Tha"])
+        self.assertEqual(release.get("track_durations"), [293, 552])
+
+    def test_a_failed_re_read_still_adds_the_artist(self):
+        """A thinner reference set means a weaker proof; losing the folder
+        means no artist at all, and the collection was readable moments ago."""
+        registry = _FakeRegistry(
+            musicbrainz=_FakeClient({f"/artist/{_MBID}": {
+                "id": _MBID, "name": "Aphex Twin"}}))
+        storage_backend = _FakeStorage({"Aphex Twin": [
+            ("Selected Ambient Works", {"artist_ids": [_MBID]})]})
+        storage_backend.raise_on_signal_reread = True
+        added: list = []
+        with patch("sync.add_and_sync_artist", _recording_add(self.db, added)):
+            summary = collectionscan.run_scan(
+                registry, self.db, storage_backend, add_artists=True)
+        self.assertEqual([n for _s, _i, n, _k in added], ["Aphex Twin"])
+        self.assertEqual(summary["stats"].get("track_signal_reread_failed"), 1)
+
+    def test_the_re_read_keeps_only_the_albums_the_run_is_working_on(self):
+        """Under --incremental the caller has filtered the inventory down to
+        the CHANGED albums, and the reference set is built from those on
+        purpose. Re-reading the whole folder and using all of it would quietly
+        widen the evidence an incremental rebind acts on."""
+        registry = _FakeRegistry(
+            musicbrainz=_FakeClient({f"/artist/{_MBID}": {
+                "id": _MBID, "name": "Aphex Twin"}}))
+        unchanged = ("Selected Ambient Works", {
+            "artist_ids": [_MBID], "isrc": "GBAAA0000001",
+            "signature": (1, 10, 100)})
+        # A first pass against an artist the library already holds, purely to
+        # populate the signature cache for both albums.
+        aid = self._artist("Aphex Twin", source_id="99")
+        self._album(aid, "Selected Ambient Works")
+        self._album(aid, "Drukqs")
+        collectionscan.run_scan(
+            registry, self.db,
+            _FakeStorage({"Aphex Twin": [
+                unchanged,
+                ("Drukqs", {"artist_ids": [_MBID], "isrc": "GBAAA0000002",
+                            "signature": (2, 20, 200)})]}),
+            add_artists=False)
+        self.db.remove_artist(aid)
+        added: list = []
+        with patch("sync.add_and_sync_artist", _recording_add(self.db, added)):
+            collectionscan.run_scan(
+                registry, self.db,
+                _FakeStorage({"Aphex Twin": [
+                    unchanged,
+                    ("Drukqs", {"artist_ids": [_MBID],
+                                "isrc": "GBAAA0000002",
+                                "signature": (9, 90, 900)})]}),
+                add_artists=True, incremental=True)
+        self.assertTrue(added)
+        titles = {r["title"] for r in added[0][3]["reference_set"]["releases"]}
+        self.assertEqual(titles, {"Drukqs"})
 
 
 class ScanRunStateTest(unittest.TestCase):

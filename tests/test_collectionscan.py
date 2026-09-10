@@ -237,6 +237,7 @@ class _FakeStorage:
         self.raise_on_list = None
         self.raise_on_inventory = None
         self.inventory_calls = []
+        self.signal_calls = []
 
     def available(self):
         return True
@@ -246,8 +247,9 @@ class _FakeStorage:
             raise self.raise_on_list
         return sorted(self.tree)
 
-    def inventory(self, artist_reldir):
+    def inventory(self, artist_reldir, *, with_track_signal=True):
         self.inventory_calls.append(artist_reldir)
+        self.signal_calls.append((artist_reldir, with_track_signal))
         if self.raise_on_inventory is not None:
             raise self.raise_on_inventory
         albums = []

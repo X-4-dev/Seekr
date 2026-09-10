@@ -127,13 +127,22 @@ class Storage(Protocol):
         """
         ...
 
-    def inventory(self, artist_reldir: str) -> "collectioninv.ArtistInventory":
+    def inventory(self, artist_reldir: str, *,
+                  with_track_signal: bool = True
+                  ) -> "collectioninv.ArtistInventory":
         """One artist directory as observed on disk: its album folders, their
         tags, change signatures and file manifests.
 
         Raises ``OSError`` when the backend cannot answer, for the same reason
         as :meth:`list_artist_dirs`. A directory that exists and simply holds
         no albums is an empty inventory, not an error — that is data.
+
+        ``with_track_signal=False`` omits the per-track titles and durations,
+        which is **87% of the cost of this call** (measured; see
+        ``collectioninv.inventory_for_artist_dir``). Only a caller that knows
+        nothing will read them may pass it: they are identity-proof stage 3's
+        only evidence. The scan's main pass does, and re-asks with ``True``
+        for the one folder in a thousand it is about to add an artist for.
         """
         ...
 
@@ -210,7 +219,9 @@ class LocalStorage:
             raise OSError(f"collection root is not a directory: {self.root}")
         return collectioninv.list_artist_dirs(self.root)
 
-    def inventory(self, artist_reldir: str) -> collectioninv.ArtistInventory:
+    def inventory(self, artist_reldir: str, *,
+                  with_track_signal: bool = True
+                  ) -> collectioninv.ArtistInventory:
         # Through pathsafe, not a bare join: `albums.path` gets this treatment
         # at album_dir() above, and an artist reldir arriving from a listing is
         # no more trustworthy. Both refusals are OSError so the caller does not
@@ -219,7 +230,8 @@ class LocalStorage:
         target = pathsafe.resolve_under(self.root, artist_reldir)
         if target is None or not target.is_dir():
             raise OSError(f"not an artist directory: {artist_reldir!r}")
-        return collectioninv.inventory_for_artist_dir(self.root, artist_reldir)
+        return collectioninv.inventory_for_artist_dir(
+            self.root, artist_reldir, with_track_signal=with_track_signal)
 
 
 def _walk(root: Path, album_dir: Path, prefix: str) -> list[Member]:
@@ -416,9 +428,20 @@ class RemoteStorage:
     def list_artist_dirs(self) -> list:
         return list(self._get_json("/list").get("dirs") or [])
 
-    def inventory(self, artist_reldir: str) -> collectioninv.ArtistInventory:
+    def inventory(self, artist_reldir: str, *,
+                  with_track_signal: bool = True
+                  ) -> collectioninv.ArtistInventory:
+        # `track_signal` is sent on EVERY call, not only when suppressing it,
+        # and it needs no INVENTORY_VERSION bump in either direction: an older
+        # agent ignores the parameter and returns the signal, which is correct
+        # and merely slow, while an older server never sends it and a newer
+        # agent defaults to including it. The two containers are deployed
+        # separately and this has to survive them being out of step.
         return collectioninv.inventory_from_json(
-            self._get_json("/inventory", {"path": artist_reldir}))
+            self._get_json("/inventory", {
+                "path": artist_reldir,
+                "track_signal": "1" if with_track_signal else "0",
+            }))
 
     def _owned_rel(self, album: dict) -> Optional[str]:
         rel = album.get("path")
