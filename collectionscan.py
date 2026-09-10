@@ -1224,12 +1224,13 @@ def _tag_identity_override(
     # before turning the adds loose on it.
     _bump(report.stats, "tag_identity_disagreements")
 
-    # Only a run that may ADD acts on it. The CLI gated the whole override this
-    # way and it was right to: without adds the only reachable outcome is
-    # rebinding to an already-monitored sibling, which is a narrow win bought
-    # with a rate-limited call per disagreeing folder, on a population of
-    # unknown size. The counter above still reports it either way.
-    if not ctx.add_artists:
+    # Only a run that may ADD, and that has somewhere to look, acts on it. The
+    # CLI gated the whole override on adds and was right to: without them the
+    # only reachable outcome is rebinding to an already-monitored sibling,
+    # which is a narrow win bought with a rate-limited call per disagreeing
+    # folder, on a population of unknown size. The counter above reports it
+    # either way -- including from a dry run, which has no lookups at all.
+    if not ctx.add_artists or ctx.lookups is None:
         return None
 
     resolved = resolve_from_tags(ctx.db, ctx.lookups, mb_tags, inv.name,
@@ -1606,11 +1607,13 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
     # discography reads back as "not in this artist's discography" while
     # the binding looks perfectly healthy.
     #
-    # Entered whatever `add_artists` says, because detecting the
-    # disagreement is free and worth counting; the function itself decides
-    # whether to spend an upstream call on it.
-    if (artist_ids and not ctx.tag_first and ctx.lookups is not None
-            and len(bound_rows) == 1):
+    # Entered whatever `add_artists` says AND whatever lookups are available,
+    # because detecting the disagreement needs neither -- it is a set
+    # comparison against ids already parsed off the observations. The function
+    # counts it, then decides whether it can act. Gating the entry on
+    # `lookups` (as this did) meant a dry run, which is exactly the cheap
+    # place to size the population, could never report it.
+    if artist_ids and not ctx.tag_first and len(bound_rows) == 1:
         override = _tag_identity_override(
             ctx, report, inv, bound_rows[0], tag_ids)
         if override:

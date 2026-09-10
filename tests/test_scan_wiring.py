@@ -425,6 +425,23 @@ class TagIdentityOverrideTest(_ScanTestCase):
         # The name binding stands, so the folder is still owned under it.
         self.assertTrue(self.db.get_album(alb)["owned"])
 
+    def test_a_run_with_no_lookups_at_all_still_counts_it(self):
+        """The population has to be sizeable from a DRY RUN, which passes no
+        source registry -- that is the cheap place to measure it, and the
+        whole reason the count sits before the gate. Gating the call site on
+        `lookups` made the counter unreachable from exactly the run an
+        operator would use to decide."""
+        aid = self._artist("Nirvana", source="musicbrainz",
+                           source_id=_MBID, mb_id=_MBID)
+        summary = collectionscan.run_scan(
+            None, self.db,                      # no registry: lookups is None
+            _FakeStorage({"Nirvana": [
+                ("Bleach", {"year": 1989, "artist_ids": [self.OTHER]})]}),
+            add_artists=True)
+        self.assertFalse(summary["lookups_available"])
+        self.assertEqual(summary["stats"].get("tag_identity_disagreements"), 1)
+        self.assertIsNone(summary["stats"].get("artists_rebound_by_tag"))
+
     def test_an_agreeing_tag_is_not_counted_as_a_disagreement(self):
         aid = self._artist("Nirvana", source="musicbrainz",
                            source_id=_MBID, mb_id=_MBID)
