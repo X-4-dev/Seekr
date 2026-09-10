@@ -861,7 +861,7 @@ class BlocklistSnapshotTest(_ScanTestCase):
         self.assertEqual(len(calls), 1)
 
     def test_a_caller_outside_a_run_still_gets_a_fresh_read(self):
-        """`tools/scan_differential.py` and `scan_dryrun` call is_blocked_dir
+        """`scan_dryrun` calls is_blocked_dir
         directly, with no run to snapshot from."""
         self.db.add_artist_block(name="Compilations")
         self.assertTrue(collectionscan.is_blocked_dir(self.db, "Compilations"))
