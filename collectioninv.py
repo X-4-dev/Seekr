@@ -116,7 +116,12 @@ def read_album_files(album_dir: Path) -> list:
 # Tag reading. Every function below this line was lifted verbatim from the
 # `seekr` CLI by AST extraction, not retyped -- retyping 20 functions is the
 # exact mechanism that produced the matcher drift this module exists to end.
-# tests/test_collectioninv_port_fidelity.py holds them to that.
+#
+# A test asserted that fidelity function by function while both copies existed.
+# It was deleted with the CLI, and could not survive it: there is nothing left
+# to compare against. These functions are now the ONLY copy, which is the whole
+# point -- but it does mean their behaviour is pinned by the tests in
+# tests/test_collectioninv.py alone, not by agreement with a second source.
 # ---------------------------------------------------------------------------
 
 # ID3 TXXX descriptions and the release-key descriptor sets these

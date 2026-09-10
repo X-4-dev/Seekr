@@ -28,6 +28,7 @@ import unittest
 
 import annotated_types
 
+import collectionscan
 import main
 import web
 
@@ -157,6 +158,54 @@ class ImportSurfaceContractTest(unittest.TestCase):
                     f"now accepts it. Delete the entry.",
                 )
                 self.assertTrue(reason.strip(), "an exemption needs a reason")
+
+
+class SingleFlightContractTest(unittest.TestCase):
+    """Two surfaces onto one job must share the lock that says it is running.
+
+    The parameter comparison above is a contract about what each surface
+    ACCEPTS. It says nothing about shared state, and that is precisely the gap
+    the scan fell through: `main` held a module-level `threading.Lock` and
+    `web`'s panel held its own, so "one scan at a time" was true of each door
+    and false between them. Two runs then wrote ownership, manifests, genres
+    and signatures for overlapping album ids, each recording a signature cache
+    reflecting work the other had partly done -- and neither surface could
+    display the other's progress.
+
+    The importers are the other half of the rule and are asserted here too: an
+    importer has exactly ONE door, so sharing a lock between two of them would
+    make an unrelated pair mutually exclusive.
+    """
+
+    def test_the_scan_surfaces_share_one_run(self):
+        self.assertIs(main.SCAN_RUN, collectionscan.SCAN_RUN)
+        self.assertIs(web._scan_panel.lock, collectionscan.SCAN_RUN.lock)
+        self.assertIs(web._scan_panel.state, collectionscan.SCAN_RUN.state)
+
+    def test_a_scan_running_on_one_surface_is_visible_on_the_other(self):
+        self.assertTrue(main.SCAN_RUN.begin())
+        try:
+            self.assertTrue(web._scan_panel.lock.locked())
+        finally:
+            main.SCAN_RUN.release()
+
+    def test_the_api_refuses_while_the_page_holds_the_run(self):
+        self.assertTrue(web._scan_panel.lock.acquire(blocking=False))
+        try:
+            self.assertFalse(main.SCAN_RUN.begin())
+        finally:
+            web._scan_panel.lock.release()
+
+    def test_no_two_importer_panels_share_a_lock(self):
+        """Each importer is the only door onto its own job, and any pair of
+        them may legitimately run at once."""
+        panels = {name: obj for name, obj in vars(web).items()
+                  if isinstance(obj, web._ImportPanel)
+                  and name != "_scan_panel"}
+        self.assertGreater(len(panels), 1, "no importer panels found")
+        locks = [id(p.lock) for p in panels.values()]
+        self.assertEqual(len(set(locks)), len(locks),
+                         f"two of {sorted(panels)} share a lock")
 
 
 class RankedImportBoundsTest(unittest.TestCase):

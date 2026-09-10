@@ -172,9 +172,9 @@ SECTIONS = (
                 "high-precision work list rather than a diff to apply. "
                 "Nothing is attached, promoted or retracted whatever it "
                 "finds. NOTE this fires only on a re-POST of an "
-                "already-monitored artist: neither `seekr scan` nor `seekr "
-                "import-collection` re-POSTs one (they short-circuit on the "
-                "monitored branch), so a bulk run is NOT a driver for it "
+                "already-monitored artist: the collection scan does not "
+                "re-POST one (it short-circuits on the monitored branch), so "
+                "a bulk run is NOT a driver for it "
                 "(C122). The library-wide report is "
                 "tools/probe_b2prime_report.py. Requires "
                 "SEEKR_PROVE_IDENTITY.",
@@ -350,8 +350,8 @@ SECTIONS = (
                 "Path to the music library as this server sees it (the "
                 "read-only mount inside the container, e.g. /music). Used when "
                 "SEEKR_COLLECTION_MODE is 'local'. Enables ZIP downloads and "
-                "audition of owned albums at the locations reported by "
-                "`seekr scan`. Blank disables and hides the download links.",
+                "audition of owned albums at the locations the collection "
+                "scan recorded. Blank disables and hides the download links.",
                 editable=True,
             ),
         ),

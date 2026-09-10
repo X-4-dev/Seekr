@@ -182,6 +182,10 @@ class ReportTest(_Fixture):
         self._run("--count-xref-reachable", "--out", str(out))
         report = json.loads(out.read_text(encoding="utf-8"))
         self.assertIn("xref_reachable_estimate", report)
+        # Both tiers that cost an upstream call, not just the bridge: a dry run
+        # exercises neither, and the album-id tier is the one that pays per
+        # ALBUM rather than per release group.
+        self.assertIn("tag_id_reachable_estimate", report)
 
     def test_per_folder_timings_are_suppressed_when_concurrent(self):
         """They are derived from a progress callback that only aligns with

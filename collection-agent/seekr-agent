@@ -214,6 +214,16 @@ def cmd_scan(ns):
         time.sleep(SCAN_POLL_SECONDS)
 
 
+def cmd_scan_cancel(ns):
+    """Ask the running scan to stop at the next artist folder.
+
+    Ctrl-C out of `scan`'s tail stops the TAIL, not the scan -- the run is a
+    background job on the server and nothing about closing a poll loop reaches
+    it. This is the gesture that does.
+    """
+    return _one("POST", "/scan/cancel")
+
+
 COMMANDS = {
     "search": cmd_search,
     "add": cmd_add,
@@ -232,6 +242,7 @@ COMMANDS = {
     "lastfm-tag-import": cmd_lastfm_tag_import,
     "lastfm-similar-import": cmd_lastfm_similar_import,
     "scan": cmd_scan,
+    "scan-cancel": cmd_scan_cancel,
 }
 
 #: A minimal invocation of every command, used by the test that asserts each
@@ -255,6 +266,7 @@ SMOKE_ARGV = {
     "lastfm-tag-import": ["lastfm-tag-import", "x"],
     "lastfm-similar-import": ["lastfm-similar-import", "x"],
     "scan": ["scan", "--no-wait"],
+    "scan-cancel": ["scan-cancel"],
 }
 
 _MONITOR_MODES = ("all", "selected", "none")
@@ -343,6 +355,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--no-wait", action="store_true",
                    help="start the scan and return without tailing it")
+
+    add("scan-cancel",
+        help="stop the running scan at the next artist folder")
 
     return parser
 

@@ -10,11 +10,26 @@
        here without losing the running panel. The poll returns 204 until the
        counter moves, so the error stays visible meanwhile. #}
     {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
-    <span class="badge running">Scanning the collection…</span>
+    <span class="badge running">{% if cancelling %}Stopping…{% else %}Scanning the collection…{% endif %}</span>
     {{ progress_line(progress) }}
-    <p class="muted">Reading each artist folder and matching its albums.
-      Safe to navigate away — the result will be waiting here when you come
-      back.</p>
+    {% if cancelling %}
+      <p class="muted">Finishing the artist folder in flight, then stopping.
+        What has already been written stays — nothing is undone, and the
+        folders this run never reached are picked up by the next one.</p>
+    {% else %}
+      <p class="muted">Reading each artist folder and matching its albums.
+        Safe to navigate away — the result will be waiting here when you come
+        back.</p>
+      {% if cancellable %}
+        {# Stops at the next folder boundary. Posts to its own route rather
+           than the form's, so a cancel can never be mistaken for a start. #}
+        <form hx-post="/ui/scan/cancel" hx-target="#scan-result"
+              hx-swap="outerHTML">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="secondary">Stop scan</button>
+        </form>
+      {% endif %}
+    {% endif %}
   {% else %}
     {% include "_scan_result.html" %}
   {% endif %}

@@ -780,8 +780,9 @@ def _name_matches_bare(api_name: str, dir_name: str) -> bool:
 
     Discogs distinguishes same-named artists with a trailing integer -- the
     person is `Alice Cooper (2)` -- and a collection folder carries no such
-    suffix. `search_artist` has stripped it on BOTH sides since it was
-    written, and says in its docstring that doing so is what makes a
+    suffix. The Discogs artist search
+    (`sourcelookup.search_discogs_artist`) has stripped it on BOTH sides since
+    it was written, and says in its docstring that doing so is what makes a
     disambiguated artist findable at all. **The TAG path did not**, so an
     explicit, correct Discogs artist id was rejected as
     `tag_resolve_name_mismatch` and the folder fell through to the very name
@@ -790,7 +791,7 @@ def _name_matches_bare(api_name: str, dir_name: str) -> bool:
     answered. Measured over the albums that resolved to nothing: **66 of 74
     distinct (folder, tag) pairs, 83 albums.**
 
-    Stripped on both sides, mirroring `search_artist`. Only a trailing
+    Stripped on both sides, mirroring that search. Only a trailing
     parenthesised integer goes, so `Godspeed You! Black Emperor` keeps its
     punctuation and `Sunn O)))` keeps its brackets.
 
@@ -901,14 +902,15 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
 
 
 def _search_exactness_holds(api_name: str, dir_name: str) -> bool:
-    """`search_artist`'s OWN exactness test, re-applied by name.
+    """The Discogs artist search's OWN exactness test, re-applied by name.
 
-    `search_artist` returns two very different things through one return
-    type: a hit it certified `exact` against the query, and — when nothing
-    was exact — `results[0]`, a bare guess. The caller cannot tell them
-    apart, so the refusal gate in `_resolve_from_name` re-runs the test
-    rather than second-guessing it with a stricter comparison and throwing
-    away hits this layer had already validated.
+    `sourcelookup.search_discogs_artist` returns two very different things
+    through one return type: a hit it certified `exact` against the query,
+    and — when nothing was exact — `results[0]`, a bare guess. The caller
+    cannot tell them apart, so the refusal gate in
+    `collectionscan.resolve_from_name` re-runs the test rather than
+    second-guessing it with a stricter comparison and throwing away hits this
+    layer had already validated.
 
     Deliberately NOT used by `_name_matches_credit`: `normalize_title` drops
     punctuation and underscores wholesale, which is right for "did this

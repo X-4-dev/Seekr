@@ -32,8 +32,11 @@ from typing import Callable, Optional, Protocol
 import collectioninv
 import db as db_module
 import referenceset
+import sourcelookup
+from sources import SourceUnavailable
 from matching import (
     _classify_no_match,
+    _name_matches,
     _name_matches_credit,
     _search_exactness_holds,
     find_matching_album,
@@ -56,16 +59,22 @@ TIERS = ("tag_id", "title", "xref_bridge", "global_id")
 
 #: Resolves one beets-unified TXXX:MusicBrainz Album Id to the canonical key it
 #: names, e.g. {"deezer_album_id": 4242}. Injected rather than reached for,
-#: because it costs a rate-limited upstream call: a dry run that must make none
-#: passes None, and a fully-tagged collection never pays for it at all.
-TagIdResolver = Callable[[str, str], Optional[dict]]
+#: because it costs a rate-limited upstream call: a run given no source
+#: registry passes None, and a fully-tagged collection never pays for it at
+#: all. :func:`resolve_album_tag_id` is the implementation `run_scan` supplies.
+#:
+#: Named for the ALBUM throughout. `resolve_tag_id` -- no `album` -- is the
+#: ARTIST resolver a few hundred lines down, and the two take the same shape of
+#: argument and return the same shape of dict. Wiring one where the other
+#: belongs would type-check, run, and bind albums to nothing.
+AlbumTagIdResolver = Callable[[str, str], Optional[dict]]
 
 
 def match_album(
     obs: "collectioninv.AlbumObservation",
     candidates: list,
     *,
-    resolve_tag_id: Optional[TagIdResolver] = None,
+    resolve_album_id: Optional[AlbumTagIdResolver] = None,
 ) -> Optional[tuple]:
     """Match one album directory against one artist's album rows.
 
@@ -103,9 +112,9 @@ def match_album(
     # One field that may hold an MB release UUID, a Discogs release id or a
     # Deezer album id. Reached only when 1a found nothing, because resolving it
     # costs an upstream call.
-    if resolve_tag_id is not None:
+    if resolve_album_id is not None:
         for tag_id in obs.tag_album_ids:
-            resolved = resolve_tag_id(tag_id, obs.title)
+            resolved = resolve_album_id(tag_id, obs.title)
             if not resolved:
                 continue
             for candidate in candidates:
@@ -263,10 +272,17 @@ class _Memo:
     A FAILURE is deliberately not cached: a 502 is about the request, not about
     the id, and the next album carrying it deserves a fresh attempt. Caching it
     would turn one bad minute into a whole scan's worth of missed bindings.
+
+    `empty` is what a failure returns, and it is DECLARED rather than inferred.
+    It used to be `None if len(key) == 1 else []`, which worked only because
+    the two call sites happened to differ in arity -- a coincidence of those
+    two, not a property of memoising. The third one-argument lookup to return
+    a list would have got None and crashed wherever it was iterated.
     """
 
-    def __init__(self, fetch: Callable):
+    def __init__(self, fetch: Callable, *, empty):
         self._fetch = fetch
+        self._empty = empty
         self._cache: dict = {}
         self._lock = threading.Lock()
 
@@ -277,7 +293,7 @@ class _Memo:
         try:
             value = self._fetch(*key)
         except LookupFailed:
-            return None if len(key) == 1 else []
+            return self._empty
         with self._lock:
             self._cache[key] = value
         return value
@@ -286,7 +302,32 @@ class _Memo:
 # The blocklist: which folders are buckets rather than artists
 # ---------------------------------------------------------------------------
 
-def is_blocked_dir(db, artist_name: str) -> bool:
+def blocklist_snapshot(db) -> tuple:
+    """`(match_keys, mb_ids)`, read ONCE and passed down.
+
+    `db.blocked_artist_keys()` documents its own contract: every caller
+    resolves it once per operation, and that is not an optimisation -- it is
+    what stops an operator's edit made mid-run from leaving one worker
+    refusing a name another has already admitted. `sync.import_artists`
+    resolves it before its worker pool for exactly that reason, and the CLI
+    fetched it once per scan.
+
+    The first server-side port lost that. It read the list inside
+    `is_blocked_dir`, so a scan re-SELECTed it once per artist folder AND once
+    per MusicBrainz tag id -- tens of thousands of queries on a real
+    collection, from every worker at once, and each one a fresh chance to
+    disagree with the last.
+    """
+    return db.blocked_artist_keys()
+
+
+def _blocks(db, blocks: Optional[tuple]) -> tuple:
+    """The supplied snapshot, or a fresh read for a caller outside a run."""
+    return blocks if blocks is not None else db.blocked_artist_keys()
+
+
+def is_blocked_dir(db, artist_name: str, *,
+                   blocks: Optional[tuple] = None) -> bool:
     """True for a non-artist bucket folder (compilations, various-artists,
     beets' Non-Album) that must not be resolved or matched as a single artist.
 
@@ -311,7 +352,7 @@ def is_blocked_dir(db, artist_name: str) -> bool:
     name = (artist_name or "").strip()
     if not name:
         return False
-    keys, _mb_ids = db.blocked_artist_keys()
+    keys, _mb_ids = _blocks(db, blocks)
     return normalize_title(name) in keys
 
 
@@ -351,12 +392,24 @@ class LookupFailed(Exception):
 
 
 class SourceLookups(Protocol):
-    """The four upstream reads artist resolution needs.
+    """Every upstream read the scan needs, as one injectable surface.
 
-    Each returns the artist body, or None when the source completed the lookup
-    and holds no such artist. Each raises LookupFailed when the lookup itself
-    failed.
+    Each returns the body, or None when the source completed the lookup and
+    holds no such record. Each raises LookupFailed when the lookup itself did
+    not complete. **That line is the whole reason this protocol exists rather
+    than the source clients being called directly:** a 404 is evidence about
+    an id and a 502 is evidence about the network, the resolver records them
+    as `mb_404` and `api_failure`, and an artist can be dropped on the
+    strength of the first. Collapsing them makes a rate-limited hour look like
+    a collection full of bad tags.
+
+    Injected rather than imported so a dry run can pass an object that refuses
+    -- and so the tests can drive this and the far side of the adapter from one
+    fixture. :class:`_SourceLookups` is the production implementation and
+    `run_scan` builds it for itself; nothing else should have to.
     """
+
+    # --- artist identity ---------------------------------------------------
 
     def mb_artist(self, mb_id: str) -> Optional[dict]: ...
 
@@ -366,11 +419,84 @@ class SourceLookups(Protocol):
 
     def search_discogs(self, name: str) -> Optional[dict]: ...
 
+    # --- album identity ----------------------------------------------------
+
     def mb_release_group_xref(self, rg_id: str) -> Optional[dict]:
         """{deezer_album_id, discogs_master_id, discogs_release_id} for a
         MusicBrainz release group, from its url-rels. None when the release
-        group is unknown or carries no external links."""
+        group is unknown; a release group that exists and carries no links
+        answers with three nulls, which is "cannot be bridged" and not a
+        miss."""
         ...
+
+    def mb_release(self, release_id: str) -> Optional[dict]:
+        """{id, title, release_group_id} for an MB RELEASE. beets writes a
+        release id and seekr stores release groups, so the translation is the
+        point of the call."""
+        ...
+
+    def discogs_release(self, release_id: int) -> Optional[dict]:
+        """{id, title, master_id}. master_id is None on a standalone release,
+        which seekr has nothing to match against."""
+        ...
+
+    def deezer_album(self, album_id: int) -> Optional[dict]:
+        """{id, title} for a Deezer album."""
+        ...
+
+
+class _SourceLookups:
+    """:class:`SourceLookups` over the server's own source clients.
+
+    A translation layer and nothing else. Every method is one call into
+    `sourcelookup` plus one exception mapping, because the work each lookup
+    actually does -- MBID validation, Deezer's HTTP-200 error envelope, the
+    url-rels parsing behind the bridge, choosing one hit from a ranked Discogs
+    search -- lives there and is shared with `main.py`'s endpoints. Re-doing
+    any of it here would recreate exactly the hand-copied second
+    implementation this whole exercise deleted.
+
+    The mapping itself is the load-bearing half. `SourceUnavailable` means the
+    source did not answer and `None` means it answered and holds nothing;
+    `LookupFailed` carries the first through to the resolver, which records it
+    as `api_failure` and retries next run rather than as `mb_404`, a dead tag.
+    Letting an outage arrive as a miss is how a rate-limited hour comes to look
+    like a collection full of bad tags -- and, on the add path, how a real
+    artist gets dropped.
+    """
+
+    def __init__(self, sources_registry):
+        self._sources = sources_registry
+
+    def _call(self, fn, *args):
+        try:
+            return fn(self._sources, *args)
+        except SourceUnavailable as exc:
+            raise LookupFailed(str(exc)) from exc
+
+    def mb_artist(self, mb_id):
+        return self._call(sourcelookup.musicbrainz_artist, mb_id)
+
+    def deezer_artist(self, deezer_id):
+        return self._call(sourcelookup.deezer_artist, deezer_id)
+
+    def discogs_artist(self, discogs_id):
+        return self._call(sourcelookup.discogs_artist, discogs_id)
+
+    def search_discogs(self, name):
+        return self._call(sourcelookup.search_discogs_artist, name)
+
+    def mb_release_group_xref(self, rg_id):
+        return self._call(sourcelookup.musicbrainz_release_group_xref, rg_id)
+
+    def mb_release(self, release_id):
+        return self._call(sourcelookup.musicbrainz_release, release_id)
+
+    def discogs_release(self, release_id):
+        return self._call(sourcelookup.discogs_release, release_id)
+
+    def deezer_album(self, album_id):
+        return self._call(sourcelookup.deezer_album, album_id)
 
 
 @dataclass(slots=True)
@@ -392,14 +518,54 @@ class ResolvedArtist:
     origins: dict = field(default_factory=dict)
 
 
+class _Counters(dict):
+    """A stats dict whose increments are atomic.
+
+    A scan runs up to :data:`MAX_SCAN_WORKERS` folders at once and every worker
+    bumps the same counters. `d[k] = d.get(k, 0) + 1` is a read, an add and a
+    store, with a thread switch available between each pair, so concurrent
+    bumps silently LOSE increments. Only five of the counters were ever taken
+    under the run's lock; every tier counter, every resolver reason and every
+    add outcome was bumped straight from the worker.
+
+    That is not a cosmetic loss. The tier names are a published contract --
+    P6's differential compares `albums_matched_via_*` against the CLI's own
+    stat names -- so a dropped increment reads as two scans disagreeing rather
+    than as the race it is, and it only appears above `workers=1`, which is
+    not what a differential runs at.
+
+    A dict subclass rather than a wrapper so `dict(sorted(stats.items()))`,
+    `.get` and every existing reader keep working unchanged.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def bump(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self[key] = self.get(key, 0) + n
+
+
 def _bump(stats: Optional[dict], key: str, n: int = 1) -> None:
-    if stats is not None:
-        stats[key] = stats.get(key, 0) + n
+    """Add `n` to one counter, atomically where the sink supports it.
+
+    Tests and the odd direct caller pass a plain dict, which is single-threaded
+    by construction and needs no lock; a run passes a :class:`_Counters`.
+    """
+    if stats is None:
+        return
+    bump = getattr(stats, "bump", None)
+    if bump is not None:
+        bump(key, n)
+        return
+    stats[key] = stats.get(key, 0) + n
 
 
 def resolve_tag_id(
     db, lookups: SourceLookups, tag_id: str, dir_name: str,
     *, reasons: Optional[list] = None, stats: Optional[dict] = None,
+    blocks: Optional[tuple] = None,
 ) -> Optional[ResolvedArtist]:
     """Resolve one tag-extracted id to a ResolvedArtist.
 
@@ -416,7 +582,7 @@ def resolve_tag_id(
     cls = collectioninv.classify_id(tag_id)
 
     if cls == "musicbrainz":
-        _keys, blocked_mb_ids = db.blocked_artist_keys()
+        _keys, blocked_mb_ids = _blocks(db, blocks)
         if tag_id in blocked_mb_ids:
             _bump(stats, "albums_skipped_various_artists")
             _reject("va_uuid")
@@ -503,6 +669,7 @@ def resolve_tag_id(
 def resolve_from_tags(
     db, lookups: SourceLookups, tag_ids: list, dir_name: str,
     *, reasons: Optional[list] = None, stats: Optional[dict] = None,
+    blocks: Optional[tuple] = None,
 ) -> list:
     """Resolve every id in a (possibly multi-value) tag, de-duplicated.
 
@@ -514,7 +681,8 @@ def resolve_from_tags(
     seen_keys: set = set()
     for tag_id in tag_ids:
         resolved = resolve_tag_id(
-            db, lookups, tag_id, dir_name, reasons=reasons, stats=stats)
+            db, lookups, tag_id, dir_name, reasons=reasons, stats=stats,
+            blocks=blocks)
         if resolved is None:
             continue
         key = (resolved.source, resolved.source_artist_id)
@@ -525,15 +693,107 @@ def resolve_from_tags(
     return out
 
 
+def resolve_album_tag_id(
+    lookups: SourceLookups, tag_id: str, album_title: str,
+    *, stats: Optional[dict] = None,
+) -> Optional[dict]:
+    """Tier 1b: resolve one beets-unified album id to the key seekr stores.
+
+    Returns a single-key dict -- {"mb_release_group_id": ...},
+    {"discogs_master_id": ...} or {"deezer_album_id": ...} -- or None.
+
+    The mirror of :func:`resolve_tag_id` at album level, and it draws its
+    namespace line the same way with one deliberate difference. When the id
+    resolves in exactly ONE namespace it is unambiguous and taken WITHOUT a
+    title check: that is what lets a release stored under a different title
+    from the folder still bind by id, which is the entire reason an id tier
+    beats the title tier. The title is consulted only to break the tie when
+    the integer happens to be a valid id in BOTH spaces -- and if even that
+    cannot separate them, it declines rather than guess.
+
+    An artist id is judged the other way round (a name check on both answers)
+    because a wrong artist mis-files a whole folder, while a wrong album id
+    mis-owns one release. Both refuse when they cannot tell.
+    """
+    cls = collectioninv.classify_id(tag_id)
+
+    if cls == "musicbrainz":
+        try:
+            body = lookups.mb_release(tag_id)
+        except LookupFailed:
+            _bump(stats, "album_tag_resolve_api_failures")
+            return None
+        if body is None:
+            _bump(stats, "album_tag_resolve_mb_404")
+            return None
+        rg_id = body.get("release_group_id")
+        return {"mb_release_group_id": rg_id} if rg_id else None
+
+    if cls == "numeric":
+        n = int(tag_id)
+        # Both spaces are asked before either is judged, for the same reason
+        # the artist resolver asks both: the tag says only "a number", so the
+        # only thing that can say which space was meant is whether the OTHER
+        # one also answered.
+        failed = False
+        try:
+            deezer_body = lookups.deezer_album(n)
+        except LookupFailed:
+            deezer_body, failed = None, True
+        try:
+            discogs_body = lookups.discogs_release(n)
+        except LookupFailed:
+            discogs_body, failed = None, True
+
+        def _discogs_key() -> Optional[dict]:
+            master_id = (discogs_body or {}).get("master_id")
+            if not master_id:
+                # A standalone Discogs release. Seekr stores masters, so there
+                # is nothing to match it against -- a real outcome, not a miss.
+                _bump(stats, "album_tag_resolve_discogs_standalone")
+                return None
+            return {"discogs_master_id": int(master_id)}
+
+        if deezer_body is not None and discogs_body is not None:
+            deezer_t = _name_matches(deezer_body.get("title", ""), album_title)
+            discogs_t = _name_matches(discogs_body.get("title", ""),
+                                      album_title)
+            if discogs_t and not deezer_t:
+                return _discogs_key()
+            if deezer_t and not discogs_t:
+                return {"deezer_album_id": int(deezer_body["id"])}
+            if deezer_t and discogs_t:
+                _bump(stats, "album_tag_resolve_numeric_ambiguous")
+                log.warning(
+                    "album tag id %s matches on both Discogs and Deezer for "
+                    "%r; preferring Discogs", tag_id, album_title)
+                return (_discogs_key()
+                        or {"deezer_album_id": int(deezer_body["id"])})
+            # Both exist, neither title matches: genuinely ambiguous.
+        elif discogs_body is not None:
+            return _discogs_key()
+        elif deezer_body is not None:
+            return {"deezer_album_id": int(deezer_body["id"])}
+
+        if failed:
+            _bump(stats, "album_tag_resolve_api_failures")
+        else:
+            _bump(stats, "album_tag_resolve_title_mismatch")
+        return None
+
+    _bump(stats, "album_tag_resolve_unknown_format")
+    return None
+
+
 def resolve_from_name(
     db, lookups: SourceLookups, dir_name: str,
-    *, stats: Optional[dict] = None,
+    *, stats: Optional[dict] = None, blocks: Optional[tuple] = None,
 ) -> Optional[ResolvedArtist]:
     """Fall back to a Discogs name search when no tag-based id resolved."""
     # Bucket folders are not real artists. Skipping the search outright saves a
     # rate-limited call that would at best resolve to a junk row. Mirrors the
     # blocked-id skip in resolve_tag_id, but keyed on the folder name.
-    if is_blocked_dir(db, dir_name):
+    if is_blocked_dir(db, dir_name, blocks=blocks):
         _bump(stats, "albums_skipped_compilation_name")
         log.debug("skipping name-search fallback for bucket folder: %s",
                   dir_name)
@@ -585,6 +845,7 @@ def resolve_from_name(
 def resolve_artist_identity(
     db, lookups: SourceLookups, dir_name: str, tag_ids: list,
     *, reasons: Optional[list] = None, stats: Optional[dict] = None,
+    blocks: Optional[tuple] = None,
 ) -> list:
     """The identity ladder for one artist directory: tags first, name second.
 
@@ -593,11 +854,11 @@ def resolve_artist_identity(
     none when nothing resolved.
     """
     resolved = (resolve_from_tags(db, lookups, tag_ids, dir_name,
-                                  reasons=reasons, stats=stats)
+                                  reasons=reasons, stats=stats, blocks=blocks)
                 if tag_ids else [])
     if resolved:
         return resolved
-    one = resolve_from_name(db, lookups, dir_name, stats=stats)
+    one = resolve_from_name(db, lookups, dir_name, stats=stats, blocks=blocks)
     return [one] if one is not None else []
 
 
@@ -616,6 +877,76 @@ MAX_RESULT_DETAILS = 50
 #: bounds how hard one operation may lean on a shared, rate-limited pool. It
 #: is not a machine-capacity number.
 MAX_SCAN_WORKERS = 32
+
+
+class ScanRun:
+    """The single owner of "a scan is running", and of the last run's outcome.
+
+    `POST /scan` and `/ui/scan` are PARALLEL consumers of one runner, not
+    layers, and each used to hold its own lock -- `main._scan_lock` and the
+    `_ImportPanel` behind the page. Two locks are two scans: both write
+    ownership, manifests, genres and signatures for overlapping album ids, and
+    each records a signature cache reflecting work the other partly did, which
+    is the very "signatures for folders this run did not look at" failure the
+    incremental design takes care to avoid. Neither surface could see the
+    other's state either, so a scan started from the API showed nothing on the
+    page.
+
+    `state` is REPLACED wholesale, never mutated, so a poll can never observe
+    a half-updated snapshot. The shape is the union both surfaces render:
+    `summary`, `error`, `progress`, plus whatever a panel adds.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state: dict = {"summary": None, "error": None, "progress": None}
+        #: Set by either surface to ask the run to stop at the next folder
+        #: boundary. An Event rather than a bool because the workers read it
+        #: and the request arrives on a request thread.
+        self.cancelled = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return self.lock.locked()
+
+    def begin(self) -> bool:
+        """Claim the run. False when one is already in flight."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        # Cleared on the way IN, not on the way out: a cancel that lands in the
+        # gap between a run finishing and the next one starting would otherwise
+        # stop a run the operator never saw.
+        self.cancelled.clear()
+        return True
+
+    def request_cancel(self) -> bool:
+        """Ask the running scan to stop. False when nothing is running.
+
+        There is no way to abandon a folder mid-flight, and there should not
+        be: the stop lands at a folder boundary, so what has been written is a
+        prefix of what a full run would write. That is safe by the same
+        property that makes a crashed run safe -- ownership only ever goes one
+        way, and only directories that actually matched get a signature.
+        """
+        if not self.running:
+            return False
+        self.cancelled.set()
+        return True
+
+    def release(self) -> None:
+        """Give it back. Tolerates an unheld lock: the background job releases
+        in a `finally`, and a run that failed before it ever claimed one must
+        not turn that into a second failure on the way out."""
+        try:
+            self.lock.release()
+        except RuntimeError:
+            pass
+
+
+#: The process-wide scan. Module-level for the same reason the importer panels
+#: are: only the two scan surfaces touch it, so keeping it here means a status
+#: route can never 500 because app.state was populated by a different version.
+SCAN_RUN = ScanRun()
 
 
 class ScanAborted(OSError):
@@ -670,23 +1001,88 @@ def hold_as_local(db, inv, *, dry_run: bool = False) -> Optional[int]:
 
 
 
-def _artist_ids_by_name(db, name: str) -> list:
-    """Local artist ids for a folder name that already names a monitored row.
+def _rows_named_by_tag(rows: list, tag_id: str) -> list:
+    """Which of `rows` a raw artist tag id points at, across every namespace.
 
-    Refuses to answer when SEVERAL rows share the normalised name. MusicBrainz
-    genuinely holds distinct artists of one name, and the discovery importers
-    mint a bare-MB twin beside an established row, so a real library has
-    hundreds of such collisions. Picking one is how a folder latches onto the
-    wrong artist and every album under it reads back as not in its discography
-    -- and nothing downstream can tell that from a correct bind.
+    NO name check is applied, because the only caller intersects the result
+    with rows that already share the folder's exact name -- so a numeric id
+    colliding across the Discogs and Deezer spaces can never drag a folder
+    onto an unrelated artist. At worst it picks the wrong one of two
+    identically-named rows, which is what refusing leaves to a name search.
+    """
+    cls = collectioninv.classify_id(tag_id)
+    if cls == "musicbrainz":
+        return [r for r in rows if r.get("mb_id") == tag_id]
+    if cls == "numeric":
+        n = int(tag_id)
+        return [r for r in rows
+                if r.get("discogs_id") == n or r.get("deezer_id") == n]
+    return []
 
-    When it refuses, the caller falls through to the identity ladder, which has
-    the files' own tags to narrow with.
+
+def _artist_ids_by_name(db, name: str, tag_ids=(), *,
+                        stats: Optional[dict] = None) -> list:
+    """The ids of :func:`_name_bound_rows`. See it for the rules."""
+    return [row["id"] for row in
+            _name_bound_rows(db, name, tag_ids, stats=stats)]
+
+
+def _name_bound_rows(db, name: str, tag_ids=(), *,
+                     stats: Optional[dict] = None) -> list:
+    """Artist rows a folder name already names.
+
+    One row: that row. Several: the folder's own FILES decide, and only if
+    they can.
+
+    MusicBrainz genuinely holds distinct artists of one name, and the discovery
+    importers mint a bare-MB twin beside an established row, so a real library
+    has hundreds of such collisions. The failure this guards against is a
+    folder latching onto the wrong one -- every album under it then reads back
+    as not in that artist's discography, and nothing downstream can tell that
+    from a correct bind.
+
+    But refusing outright, which is what the first server-side port did, throws
+    away the case the CLI actually solved. The files carry the artist id beets
+    matched; intersecting it against the same-named rows is EVIDENCE, not a
+    pick, it costs no upstream call, and in a real library it names the correct
+    row for essentially every such folder. Rows outside the same-named set are
+    never eligible, which bounds a wrong tag to picking a wrong twin rather
+    than an unrelated artist.
+
+    **With no usable tag it still refuses** -- and here it deliberately parts
+    company with the CLI, which returned the whole same-named set and searched
+    all of them. Server-side the caller has somewhere better to fall: the
+    identity ladder resolves the folder through Discogs and looks the answer up
+    by CROSS-REFERENCE, which lands on whichever row actually carries that id.
+    That is a narrower and better-evidenced answer than owning albums under
+    every twin.
     """
     rows = db.artists_by_normalized_name(normalize_title(name))
-    if len(rows) != 1:
-        return []
-    return [rows[0]["id"]]
+    if len(rows) < 2:
+        return rows
+
+    named: list = []
+    seen: set = set()
+    for tag_id in tag_ids:
+        for hit in _rows_named_by_tag(rows, tag_id):
+            if hit["id"] not in seen:
+                seen.add(hit["id"])
+                named.append(hit)
+    if named:
+        _bump(stats, "artists_same_named_narrowed_by_tag")
+        log.info("artist dir %r is held by %d rows (%s); its files' tags name "
+                 "%s", name, len(rows),
+                 ", ".join(str(r["id"]) for r in rows),
+                 ", ".join(str(r["id"]) for r in named))
+        return named
+
+    _bump(stats, "artists_same_named_ambiguous")
+    log.warning(
+        "artist dir %r is held by %d rows (%s) and its files carry no tag "
+        "naming any of them — falling back to the identity ladder. Re-tag the "
+        "folder so its artist id resolves, or merge the duplicate rows.",
+        name, len(rows), ", ".join(str(r["id"]) for r in rows))
+    return []
 
 
 def _existing_artist_ids(db, resolved_list: list) -> list:
@@ -716,9 +1112,86 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
     return ids
 
 
+def _tag_identity_override(
+    sources_registry, db, lookups, inv, bound_row, tag_ids, *,
+    monitor_mode: str, add_artists: bool, dry_run: bool, stats,
+    blocks: Optional[tuple] = None,
+) -> Optional[list]:
+    """A folder bound by NAME whose files name a different MB artist.
+
+    Returns the artist ids to rebind to, or None to keep the name binding.
+
+    This is the CLI's `_scan_tag_identity_override`, and it guards a failure
+    that is otherwise silent in both directions. Two distinct artists share a
+    name; the library monitors one; a folder of the OTHER one's albums lands on
+    the monitored row purely because the strings match. Every album under it
+    then reads back as "not in this artist's discography", the folder is
+    reported unmatched, and the correct artist is never added -- while the row
+    it latched onto looks perfectly bound.
+
+    Conservative by construction, in this order:
+
+      * only when exactly ONE row bound. With several still in play the tags
+        have already had their say in `_name_bound_rows`, and re-running this
+        on an arbitrary member is the arbitrariness that narrowing removes.
+      * MB UUIDs only. They are globally unique, so there is no id-namespace
+        collision to mistake for a disagreement; a numeric Discogs/Deezer tag
+        is deliberately ignored.
+      * the bound row must carry an mb_id. Without one there is nothing to
+        disagree WITH, and "the row has no MBID" is not evidence it is wrong.
+      * agreement is decided IN MEMORY and costs no call, which is the
+        overwhelmingly common case -- a correctly-monitored folder pays
+        nothing.
+      * a rebind target must SHARE THE FOLDER NAME. A beets mistag pointing at
+        an unrelated artist must never drag a whole folder off its binding.
+
+    `--tag-first` is not a substitute. It runs the ladder for every folder,
+    at an upstream call each; this fires only on a genuine disagreement.
+    """
+    bound_mb = bound_row.get("mb_id")
+    if not bound_mb:
+        return None
+    _keys, blocked_mb_ids = _blocks(db, blocks)
+    mb_tags = [t for t in tag_ids
+               if collectioninv.classify_id(t) == "musicbrainz"
+               and t not in blocked_mb_ids]
+    # No MB tag, or the tag agrees with the row: nothing to do, and nothing
+    # asked upstream.
+    if not mb_tags or bound_mb in mb_tags:
+        return None
+
+    resolved = resolve_from_tags(db, lookups, mb_tags, inv.name, stats=stats,
+                                 blocks=blocks)
+    candidates = [
+        r for r in resolved
+        if r.mb_id and r.mb_id != bound_mb
+        and _name_matches_credit(r.name, inv.name)
+    ]
+    if not candidates:
+        return None
+
+    ids = _existing_artist_ids(db, candidates)
+    if not ids and add_artists and not dry_run:
+        ids = _add_resolved(sources_registry, db, candidates, inv,
+                            monitor_mode=monitor_mode, stats=stats)
+    # The add path dedups by name-resolved cross-refs, so a genuinely distinct
+    # same-named MB artist can collapse straight back into the very row we are
+    # escaping. Rebinding the folder to the same wrong artist fixes nothing and
+    # the log line would be a lie.
+    ids = [i for i in ids if i != bound_row["id"]]
+    if not ids:
+        return None
+    _bump(stats, "artists_rebound_by_tag")
+    log.info("rebinding %r from name-bound artist %s (id=%s) to the MB "
+             "artist(s) its files name: %s",
+             inv.name, bound_row.get("name"), bound_row["id"],
+             [r.mb_id for r in candidates])
+    return ids
+
+
 def _own_matched_albums(
     db, inv, artist_ids: list, *,
-    dry_run: bool, stats: dict, resolve_tag_id=None,
+    dry_run: bool, stats: dict, resolve_album_id=None,
     xref=None, global_lookup=None,
 ):
     """Match every album directory under one artist folder and own what hits.
@@ -762,7 +1235,7 @@ def _own_matched_albums(
         hits: list = []
         for aid in artist_ids:
             found = match_album(obs, candidates.get(aid) or [],
-                                resolve_tag_id=resolve_tag_id)
+                                resolve_album_id=resolve_album_id)
             if found is not None:
                 hits.append((found[0], found[1], None))
 
@@ -785,8 +1258,18 @@ def _own_matched_albums(
                     obs, lookup=global_lookup, stats=stats):
                 hits.append((row, "global_id", None))
 
+        # One album ROW is one hit, however many artists reached it. Tiers 1-2
+        # loop over every resolved artist, and two artist rows whose
+        # discographies overlap -- the routine case for a collaboration, and
+        # for the duplicate rows the same-named narrowing above exists for --
+        # return the SAME row twice. Left undeduped that queues the genres, the
+        # manifest and the own write twice and counts the album twice.
+        seen_rows: set = set()
         hit_any = False
         for row, tier, resolved_rg in hits:
+            if row["id"] in seen_rows:
+                continue
+            seen_rows.add(row["id"])
             if not hit_any:
                 hit_any = True
                 _bump(stats, f"albums_matched_via_{tier}")
@@ -853,6 +1336,7 @@ def run_scan(
     root_key: Optional[str] = None,
     lookups: Optional[SourceLookups] = None,
     progress: Optional[Callable] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """Walk the collection through the storage seam and reconcile ownership.
 
@@ -868,11 +1352,42 @@ def run_scan(
     cannot answer, the run raises ScanAborted having recorded NO signatures --
     otherwise the next `--incremental` run would skip folders this one never
     looked at, and that miss would be permanent.
+
+    `lookups` DEFAULTS TO ONE BUILT FROM `sources_registry`, and that default
+    is load-bearing rather than a convenience. When it was `None`, every caller
+    in the tree omitted the argument and three things were silently off in
+    production for as long as that lasted: artist resolution never ran (so
+    `add_artists=True` added nothing), the `--diagnose` fallback report was
+    permanently empty (the resolver is its only writer), and the `xref_bridge`
+    and `tag_id` tiers never activated. A green suite and a clean differential
+    coexisted with it because every test injected the dependency that
+    production did not supply.
+
+    Passing `sources_registry=None` is the one legitimate way to switch all of
+    that off -- `tools/scan_dryrun.py` does it deliberately, to run with no
+    server and make no upstream call -- so the run says which it was in
+    `lookups_available` rather than leaving it to be inferred.
+
+    `should_stop` is polled at each folder boundary; when it answers True the
+    remaining folders are skipped and the run returns normally, reporting
+    `cancelled`. A full scan can take hours, and without this the only way to
+    stop one was to restart the container. Stopping between folders rather
+    than mid-flight is what makes it safe: what has been written is a PREFIX
+    of what the full run would have written, and the folders never reached
+    have no signature, so the next run does them.
     """
     if root_key is None:
         root_key = db_module.DEFAULT_SCAN_ROOT_KEY
 
-    stats: dict = {}
+    if lookups is None and sources_registry is not None:
+        lookups = _SourceLookups(sources_registry)
+    if lookups is None:
+        log.warning(
+            "scanning with no source lookups: artist resolution, the "
+            "cross-namespace bridge and the album-id tier are all disabled "
+            "for this run")
+
+    stats = _Counters()
     degraded: dict = {}
     unmatched: list = []
     # Why each folder fell back from its tags to a name search, or resolved to
@@ -894,14 +1409,30 @@ def run_scan(
     # folder that carries it -- and a per-folder cache would miss every one of
     # those. Negatives are cached, failures are not (see _Memo).
     xref = None
-    global_lookup = None
+    album_tag_resolver = None
     if lookups is not None:
-        xref = _Memo(lambda rg_id: lookups.mb_release_group_xref(rg_id))
+        xref = _Memo(lambda rg_id: lookups.mb_release_group_xref(rg_id),
+                     empty=None)
+        # Tier 1b. Memoised on (tag_id, title) for the same reason as the
+        # bridge, though it pays off far less often: an album id is unique to
+        # one release, so the cache only saves the duplicate copies of a
+        # release that appear under several artist folders.
+        album_tag_resolver = _Memo(
+            lambda tag_id, title: resolve_album_tag_id(
+                lookups, tag_id, title, stats=stats),
+            empty=None)
     # The global-id tier reads the LIBRARY, not an upstream source, so it costs
-    # nothing and is safe in a dry run -- unlike the bridge above, which is
-    # gated on having lookups at all.
+    # nothing and is safe in a dry run -- unlike the two above, which are gated
+    # on having lookups at all.
     global_lookup = _Memo(
-        lambda column, value: db.find_albums_by_source_id(**{column: value}))
+        lambda column, value: db.find_albums_by_source_id(**{column: value}),
+        empty=[])
+
+    # ONE read of the operator's blocklist for the whole run, before any
+    # worker starts. See blocklist_snapshot: this is a correctness property,
+    # not a saved query -- a mid-run edit must not leave one worker refusing a
+    # name another already admitted.
+    blocks = blocklist_snapshot(db)
 
     cached = db.get_scan_signatures(root_key) if incremental else {}
     total = len(artist_dirs)
@@ -910,27 +1441,31 @@ def run_scan(
 
     fresh_signatures: list = []
     signatures_lock = threading.Lock()
-    stats_lock = threading.Lock()
+    #: Guards the three REPORT LISTS, which are plain lists appended from every
+    #: worker. The counters carry their own lock (see _Counters), so this is
+    #: never taken just to bump one.
+    report_lock = threading.Lock()
     done = 0
 
-    def _record(key: str, n: int = 1) -> None:
-        with stats_lock:
-            _bump(stats, key, n)
-
     def _one_dir(reldir: str) -> None:
+        if should_stop is not None and should_stop():
+            # Checked before the inventory read, which is the expensive half:
+            # on a remote collection it is a network round trip per folder.
+            _bump(stats, "artist_dirs_cancelled")
+            return
         try:
             inv = storage_backend.inventory(reldir)
         except OSError as exc:
             # One unreadable folder is not a failed run. It is not cached
             # either, so the next run retries it.
-            _record("artist_dirs_failed")
-            with stats_lock:
+            _bump(stats, "artist_dirs_failed")
+            with report_lock:
                 degraded.setdefault("inventory_failed", []).append(reldir)
             log.warning("could not read %s: %s", reldir, exc)
             return
 
         if not inv.albums:
-            _record("artist_dirs_empty")
+            _bump(stats, "artist_dirs_empty")
             return
 
         # The incremental filter runs BEFORE the blocklist check and before
@@ -939,57 +1474,86 @@ def run_scan(
                    if not (incremental and cached.get(a.reldir) == a.signature)]
         skipped = len(inv.albums) - len(pending)
         if skipped:
-            _record("albums_skipped_unchanged", skipped)
+            _bump(stats, "albums_skipped_unchanged", skipped)
         if not pending:
             return
         inv = collectioninv.ArtistInventory(
             version=inv.version, reldir=inv.reldir, name=inv.name,
             albums=pending)
 
-        if is_blocked_dir(db, inv.name):
+        if is_blocked_dir(db, inv.name, blocks=blocks):
             # A bucket folder is never name-bound: it would latch onto a
             # same-named monitored row and every album under it would read
             # back as not in that artist's discography.
-            _record("artist_dirs_blocked")
+            _bump(stats, "artist_dirs_blocked")
             hold_as_local(db, inv, dry_run=dry_run)
             with signatures_lock:
                 fresh_signatures.extend(
                     (a.reldir, a.signature) for a in inv.albums if a.signature)
             return
 
+        # The artist ids the folder's own files carry. Read once: both the
+        # same-named narrowing and the identity ladder want them, and they are
+        # already parsed onto the observations.
+        tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
+
         # Cheapest binding first: a folder whose name already names a
-        # monitored artist needs no upstream call at all. `_by_name` refuses
-        # to guess when several rows share the name -- MusicBrainz genuinely
-        # holds distinct artists of one name, and picking one is how a folder
-        # latches onto the wrong row.
-        artist_ids = _artist_ids_by_name(db, inv.name)
+        # monitored artist needs no upstream call at all. When SEVERAL rows
+        # share the name, the folder's own tags decide between them -- also
+        # free -- and if they cannot, it refuses and falls through rather than
+        # latching onto whichever row came first.
+        bound_rows = _name_bound_rows(db, inv.name, tag_ids, stats=stats)
+        artist_ids = [row["id"] for row in bound_rows]
+
+        # Bound by name, but the files' own MusicBrainz artist id names
+        # somebody else who ALSO answers to that name. Prefer the tag: a
+        # same-named row capturing a folder by string match is how a whole
+        # discography reads back as "not in this artist's discography" while
+        # the binding looks perfectly healthy.
+        if (artist_ids and not tag_first and lookups is not None
+                and len(bound_rows) == 1):
+            override = _tag_identity_override(
+                sources_registry, db, lookups, inv, bound_rows[0], tag_ids,
+                monitor_mode=monitor_mode, add_artists=add_artists,
+                dry_run=dry_run, stats=stats, blocks=blocks)
+            if override:
+                artist_ids = override
 
         # Nothing bound by name: ask the identity ladder.
         if tag_first or not artist_ids:
-            tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
             resolved = []
             reasons: list = []
             if lookups is not None and (tag_ids or add_artists):
                 resolved = resolve_artist_identity(
                     db, lookups, inv.name, tag_ids,
-                    reasons=reasons if diagnose else None, stats=stats)
+                    reasons=reasons if diagnose else None, stats=stats,
+                    blocks=blocks)
             if reasons:
-                with stats_lock:
+                with report_lock:
                     fallback.append((inv.name, sorted(reasons)))
-            artist_ids = _existing_artist_ids(db, resolved)
-            if not artist_ids and add_artists and resolved and not dry_run:
-                artist_ids = _add_resolved(
+            # REPLACE the name binding only when resolution actually produced
+            # one. Assigning unconditionally discards a perfectly good name
+            # binding whenever the tags resolve to nothing -- which under
+            # `tag_first` is every folder whose files carry no id, and
+            # `tag_first` is the documented replacement for
+            # `import-collection`.
+            resolved_ids = _existing_artist_ids(db, resolved)
+            if not resolved_ids and add_artists and resolved and not dry_run:
+                resolved_ids = _add_resolved(
                     sources_registry, db, resolved, inv,
                     monitor_mode=monitor_mode, stats=stats)
+            if resolved_ids:
+                artist_ids = resolved_ids
 
         if not artist_ids:
-            _record("artist_dirs_unresolved")
-            with stats_lock:
+            _bump(stats, "artist_dirs_unresolved")
+            with report_lock:
                 degraded.setdefault("unresolved", []).append(inv.name)
             return
 
         matched, pooled = _own_matched_albums(
             db, inv, artist_ids, dry_run=dry_run, stats=stats,
+            resolve_album_id=album_tag_resolver,
             xref=xref, global_lookup=global_lookup)
 
         # RETRY-ON-NO-MATCH: only directories that actually matched are
@@ -1008,7 +1572,7 @@ def run_scan(
                 if a.reldir in matched:
                     continue
                 diag = _classify_no_match(a.title, a.year, pooled)
-                with stats_lock:
+                with report_lock:
                     unmatched.append(
                         (inv.name, a.title, a.year, diag.reason,
                          diag.closest, round(diag.ratio, 3)))
@@ -1034,8 +1598,13 @@ def run_scan(
     if fresh_signatures and not dry_run:
         db.set_scan_signatures(root_key, fresh_signatures)
 
+    cancelled = should_stop is not None and should_stop()
+    if cancelled:
+        log.warning("scan cancelled: %d of %d artist folders were not visited",
+                    stats.get("artist_dirs_cancelled", 0), total)
     return _summary(stats, degraded, unmatched, fallback, total,
-                    dry_run=dry_run)
+                    dry_run=dry_run, lookups_available=lookups is not None,
+                    cancelled=cancelled)
 
 
 def _add_resolved(
@@ -1094,7 +1663,8 @@ def _add_resolved(
 
 
 def _summary(stats, degraded, unmatched, fallback, total, *,
-             dry_run: bool) -> dict:
+             dry_run: bool, lookups_available: bool = True,
+             cancelled: bool = False) -> dict:
     """The run's outcome, capped so a 600k-track scan cannot render a page
     that has to be scrolled past to reach the numbers.
 
@@ -1103,6 +1673,15 @@ def _summary(stats, degraded, unmatched, fallback, total, *,
     """
     return {
         "dry_run": dry_run,
+        # A stop the operator asked for, not a failure: what was written is a
+        # prefix of a full run, and the folders never visited kept no
+        # signature, so the next run picks them up.
+        "cancelled": cancelled,
+        # Whether this run could reach the sources at all. False means artist
+        # resolution, the cross-namespace bridge and the album-id tier were
+        # all off -- legitimate for `scan_dryrun`, and the tell for the class
+        # of defect where a caller forgot to hand the runner a registry.
+        "lookups_available": lookups_available,
         "artist_dirs": total,
         "stats": dict(sorted(stats.items())),
         "degraded": {

@@ -272,7 +272,7 @@ def collect_cli(cli, client, music_root: Path, subset) -> dict:
             # sides, symmetrically. Resolving one costs a rate-limited upstream
             # call, which a differential against a production snapshot has no
             # business making -- and the CLI's tier would dereference a null
-            # ctx to do it. The server collector passes no resolve_tag_id for
+            # ctx to do it. The server collector passes no resolve_album_id for
             # the same reason, so neither side uses the sub-tier and the
             # comparison stays honest. Albums that would have bound only that
             # way appear as agreed no-matches, which is a known blind spot

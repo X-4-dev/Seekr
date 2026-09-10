@@ -230,6 +230,31 @@ def _clamp_popular_top_n(value: int) -> Optional[int]:
 # wiring dependency on main.py — a status route can never 500 because a
 # main.py from a different version didn't populate app.state.
 
+class _PanelRun:
+    """Lock + last-run state for one background job — the private default.
+
+    A panel that is the ONLY door onto its job owns one of these. The scan is
+    the exception and is handed `collectionscan.SCAN_RUN` instead, because
+    `POST /scan` is a second door onto the same runner.
+
+    `cancelled` is None here and an Event on the scan's run: an importer
+    finishes in seconds to minutes and has nothing to interrupt, while a scan
+    can walk a collection for hours. Stating it as None rather than leaving
+    the attribute off is what lets the renderer ask without sniffing.
+    """
+
+    cancelled = None
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state: dict = {"summary": None, "error": None}
+
+    def request_cancel(self) -> bool:
+        """Nothing to interrupt. Mirrors ScanRun.request_cancel so a caller
+        never has to ask which kind of run it is holding."""
+        return False
+
+
 class _ImportPanel:
     """Lock + last-run state + render bundle for one background importer.
 
@@ -246,14 +271,55 @@ class _ImportPanel:
 
     `extra_ctx` maps template variable -> state key for panel-specific
     context (e.g. the chart panel renders `chart_range` from state["range"]).
+
+    `run` shares the lock and the state with another surface onto the SAME
+    job, instead of the panel owning a private pair. Only the scan needs it,
+    and it needs it badly: `POST /scan` is a second door onto one runner, and
+    while each door held its own lock "one scan at a time" was true of each
+    and false between them -- two runs writing ownership, manifests, genres
+    and signatures for overlapping album ids, each recording a signature cache
+    reflecting work the other had partly done. Every importer panel keeps its
+    own, which is right: they are the only door onto their job, and any pair
+    of them may legitimately run at once.
     """
 
     def __init__(self, template: str,
-                 extra_ctx: Optional[dict[str, str]] = None):
-        self.lock = threading.Lock()
-        self.state: dict = {"summary": None, "error": None}
+                 extra_ctx: Optional[dict[str, str]] = None,
+                 run=None):
+        self._run = run if run is not None else _PanelRun()
         self._template = template
         self._extra_ctx = extra_ctx or {}
+
+    # The lock and the state live on `_run` so a shared one is shared in
+    # earnest -- delegating rather than copying is what stops the two surfaces
+    # drifting back apart the moment one of them reassigns `state`.
+    @property
+    def lock(self):
+        return self._run.lock
+
+    @property
+    def state(self) -> dict:
+        return self._run.state
+
+    @state.setter
+    def state(self, value: dict) -> None:
+        self._run.state = value
+
+    def request_cancel(self) -> bool:
+        """Ask this panel's job to stop. False when it is idle, or when the
+        job is not the kind that can be interrupted."""
+        return self._run.request_cancel()
+
+    @property
+    def should_stop(self):
+        """The predicate the job polls to learn whether a stop was asked for.
+
+        Handed to the job the same way `progress` is, so a panel with a
+        substituted run (a test's, say) drives its own job rather than the
+        module-level one. Always false for a job that cannot be cancelled.
+        """
+        cancel = self._run.cancelled
+        return cancel.is_set if cancel is not None else (lambda: False)
 
     def _extra(self, state: dict) -> dict:
         return {var: state.get(key)
@@ -273,9 +339,16 @@ class _ImportPanel:
         # default of want_scope="all" would turn a missing key into a
         # library-wide download.
         state = self.state
+        cancel = self._run.cancelled
         return templates.TemplateResponse(
             request, self._template,
             _ctx(request, running=running, summary=summary, error=error,
+                 # None for every job that cannot be interrupted, so a template
+                 # can offer the button only where it means something. Only
+                 # meaningful mid-run, like `progress`.
+                 cancellable=cancel is not None,
+                 cancelling=bool(running and cancel is not None
+                                 and cancel.is_set()),
                  # Only meaningful mid-run: an idle panel renders its summary,
                  # and a stale count beside a finished result would read as an
                  # import still in flight.
@@ -2213,7 +2286,8 @@ def album_art(request: Request, album_id: int):
 # Downloads
 #
 # ZIP exports of owned albums, served straight from the music library mount
-# (SEEKR_MUSIC_ROOT) at the per-album directories `seekr scan` reported into
+# (SEEKR_MUSIC_ROOT) at the per-album directories the collection scan
+# recorded in
 # albums.path. Archives are streamed as they're built (zipstream.zip_stream:
 # STORED entries, ~one chunk in memory, no temp files), so even a
 # multi-gigabyte discography starts downloading immediately. The trade-off
@@ -5897,7 +5971,9 @@ def users_set_disabled(
 # tests/test_import_surface_contract.py holds the two level.
 # ---------------------------------------------------------------------------
 
-_scan_panel = _ImportPanel("_scan_status.html")
+#: Shares its lock and state with main.py's POST /scan, through
+#: collectionscan.SCAN_RUN. See _ImportPanel's `run` argument.
+_scan_panel = _ImportPanel("_scan_status.html", run=collectionscan.SCAN_RUN)
 
 
 @router.get("/ui/scan", include_in_schema=False)
@@ -5970,6 +6046,7 @@ def scan_start(
             diagnose=_checked(diagnose),
             tag_first=_checked(tag_first),
             progress=progress,
+            should_stop=_scan_panel.should_stop,
         ),
         fail_log="collection scan failed",
         # ScanAborted means nothing was scanned and nothing was written, so the
@@ -5982,6 +6059,24 @@ def scan_start(
             if isinstance(exc, collectionscan.ScanAborted) else None
         ),
     )
+
+
+@router.post("/ui/scan/cancel", include_in_schema=False)
+def scan_cancel(request: Request, csrf: str = Form("")):
+    """Ask the running scan to stop at the next artist folder.
+
+    Answers with the panel either way: a cancel that arrives just as the run
+    finishes is not an error, and re-rendering the panel is what tells the
+    operator which of the two happened.
+    """
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return _scan_panel.error_response(
+            request, "Session expired — reload and try again.",
+        )
+    _scan_panel.request_cancel()
+    return _scan_panel.poll_response(request, 0)
 
 
 @router.get("/ui/partials/scan-status", include_in_schema=False)

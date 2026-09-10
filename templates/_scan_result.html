@@ -6,8 +6,19 @@
   <div class="scan-summary">
     <p class="lead">
       {% if summary.dry_run %}<strong>Dry run</strong> — nothing was changed.{% endif %}
-      Walked {{ summary.artist_dirs }} artist folder{{ '' if summary.artist_dirs == 1 else 's' }}.
+      {% if summary.cancelled %}<strong>Stopped early</strong> —
+        {{ summary.stats.get('artist_dirs_cancelled', 0) }} of
+        {{ summary.artist_dirs }} artist folders were not visited. Nothing was
+        undone, and the next run picks them up.{% else %}
+      Walked {{ summary.artist_dirs }} artist folder{{ '' if summary.artist_dirs == 1 else 's' }}.{% endif %}
     </p>
+
+    {% if summary.lookups_available is defined and not summary.lookups_available %}
+    {# Legitimate only for a run deliberately given no source registry. On the
+       page it always means three tiers were silently off. #}
+    <p class="muted"><strong>No source lookups were available</strong> — artist
+      resolution, the MusicBrainz bridge and the album-id tier did not run.</p>
+    {% endif %}
 
     {# The numbers an operator actually acts on, named rather than dumped as
        raw stat keys. Anything not listed here still appears under "everything

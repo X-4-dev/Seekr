@@ -339,7 +339,8 @@ def _members_from_manifest(
 
 class RemoteStorage:
     """Serves the collection from a remote collection agent over the tailnet:
-    listings and sizes come from the DB manifest (populated by ``seekr scan``),
+    listings and sizes come from the DB manifest (populated by the collection
+    scan),
     so only the *bytes* cross the network — one Range GET per file, no directory
     walks or per-file metadata round trips."""
 

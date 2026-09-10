@@ -452,6 +452,7 @@ seekr-agent scan                       # Run a collection scan ON THE SERVER
                                        #   --no-add-artists, --tag-first,
                                        #   --diagnose, --workers N,
                                        #   --monitor-mode MODE, --no-wait
+seekr-agent scan-cancel                # Stop it at the next artist folder
 ```
 
 Exit codes: **0** success, **1** the server refused the request, **2** the
@@ -479,15 +480,23 @@ docker exec collection-agent seekr-agent scan --incremental --diagnose
   `empty-discography`, `too-short-for-fuzzy`, `near-miss` with its similarity
   ratio, and so on — and reports which tags failed to resolve and why. Opt-in,
   because it re-walks every candidate by character similarity.
-- **`--no-add-artists`** reconciles only what the library already holds, which
-  is much faster and spends no rate-limited source calls.
+- **`--no-add-artists`** reconciles only what the library already holds. Much
+  faster — but not free: a folder whose files carry artist ids still resolves
+  them, because that is how it binds to a row the library *does* hold under a
+  name the folder does not use. A folder with no tags at all is left alone.
 - **`--tag-first`** reads identity from file tags before trying the folder
   name — the old `import-collection` ordering, as a flag on the one scan rather
   than a second command.
 
 Because the scan runs server-side it takes no path: it reads whatever
 `SEEKR_COLLECTION_MODE` selects, a local `/music` mount or the collection
-agent. One scan runs at a time; a second request gets `409`.
+agent. One scan runs at a time — across the API and the page both — and a
+second request gets `409`.
+
+Ctrl-C stops the **tail**, not the run: the scan is a background job on the
+server and closing a poll loop does not reach it. `seekr-agent scan-cancel`
+is the gesture that does; it stops at the next artist folder and leaves
+everything already written in place.
 
 **Examples:**
 
@@ -624,7 +633,7 @@ Three further fields govern how the row is created:
 |---|---|---|
 | `reference_set` | absent | The evidence this artist arrives with. Drives the [identity gate](#artist-identity-proving-a-cross-reference-id): missing cross-reference ids are proved against these releases instead of guessed from the name. Optional, so an older CLI keeps working. |
 | `origins` | all `supplied` | Where each supplied cross-ref id came from, per column — `supplied` (the caller was genuinely given it), `name` (the caller resolved it from a name search, i.e. it is a guess), or `overlap`. A client that name-resolved an id **must** say so: it is what lets the merge preview tell an operator which id not to keep. |
-| `drop_if_empty` | `false` | Drop the row again if the initial sync completes cleanly and finds no releases at all, instead of keeping a shell with nothing to want and nothing to own. Set by callers that *guessed* the identity (the `seekr` scan resolves folder names in bulk and is such a guesser); left `false` for an artist a human picked on the Add page. |
+| `drop_if_empty` | `false` | Drop the row again if the initial sync completes cleanly and finds no releases at all, instead of keeping a shell with nothing to want and nothing to own. Set by callers that *guessed* the identity (the collection scan resolves folder names in bulk and is such a guesser); left `false` for an artist a human picked on the Add page. |
 
 `monitor_mode` options: `all` (monitor every release), `selected` (manual selection), `none` (track only). It is set at artist-creation time and can be changed afterwards via `PUT /artists/{id}/monitor-mode`, which backfills `albums.monitored` to match (owned albums excepted).
 
@@ -660,7 +669,7 @@ curl -X POST http://localhost:8000/artists/local \
 # => {"status": "ok", "artist_id": 4210, "created": true, "albums": 1}
 ```
 
-**Refused with `409` unless the name really is on the block list**, and that gate is the point rather than a formality: the CLI falls back to a built-in list when it cannot reach the server, so an offline scan run against a list you have since edited could otherwise create placeholder rows for artists seekr is perfectly able to sync properly. A blank `name` is a `400`.
+**Refused with `409` unless the name really is on the block list**, and that gate is the point rather than a formality: this route is the one door in the API that creates artist rows out of nothing but a name, so what makes it safe is that the operator has already said the name is a bucket. A blank `name` is a `400`.
 
 ### Source-direct artist lookup
 
@@ -978,12 +987,19 @@ curl -X POST http://localhost:8000/scan \
 
 # Watch it
 curl http://localhost:8000/scan/status
-# => {"running": true, "progress": {"done": 412, "total": 9317},
+# => {"running": true, "cancelling": false,
+#     "progress": {"done": 412, "total": 9317},
 #     "summary": null, "error": null}
+
+# Stop it — takes effect at the next artist folder
+curl -X POST http://localhost:8000/scan/cancel
+# => 202 {"cancelling": true}
+# => 409 if no scan is running
 
 # When it finishes, the same endpoint carries the outcome
 # => {"running": false, "progress": null, "error": null,
-#     "summary": {"artist_dirs": 9317,
+#     "summary": {"artist_dirs": 9317, "cancelled": false,
+#                 "lookups_available": true,
 #                 "stats": {"albums_marked_owned": 118,
 #                           "albums_matched_via_tag_id": 4021,
 #                           "albums_matched_via_title": 806},
@@ -1012,6 +1028,25 @@ what makes a partial or failed run safe. If the collection cannot be read the
 scan stops **before changing anything** and records no signatures, so the next
 `incremental` run cannot skip folders this one never looked at — `error` says so
 specifically rather than "check the logs".
+
+**One scan at a time means one scan on the whole server**, not one per door:
+`POST /scan` and the **Scan collection** page share a single lock and a single
+run state, so a scan started from either is visible and stoppable from the
+other. They used to hold separate locks, which meant two scans could run at
+once, interleaving their ownership writes and each recording a signature cache
+reflecting work the other had partly done.
+
+**`POST /scan/cancel`** stops a run at the next artist folder boundary (the
+page has a **Stop scan** button on the running panel). There is deliberately no
+way to abandon a folder mid-flight: stopping between folders means what has
+been written is a *prefix* of what a full run would have written, and the
+folders never visited kept no signature, so the next run does them. The summary
+reports `cancelled` and `artist_dirs_cancelled`.
+
+`summary.lookups_available` says whether the run could reach the sources at
+all. `false` means artist resolution, the MusicBrainz bridge and the album-id
+tier were **all off** — which is correct only for a run deliberately given no
+source registry, such as `tools/scan_dryrun.py`.
 
 ### Downloader control
 
@@ -1117,13 +1152,14 @@ When the collection scan meets a blocked folder (`Various Artists`, `Compilation
 Deleting the artist row itself stays your decision on the artist's own page.
 
 ```bash
-# The list, as the `seekr-agent` CLI fetches it once per scan.
+# The list, for callers outside the server. The scan reads the table
+# directly, once per run.
 curl -H "X-API-Key: $SEEKR_API_KEY" http://localhost:8000/artist-blocks
 # => [{"id": 1, "name": "Various Artists", "match_key": "various artists",
 #      "mb_id": "", "note": "...", "created_at": "...", "in_library": 0}, ...]
 ```
 
-If the CLI can't reach the server it falls back to a built-in copy of the seeded names rather than to nothing — an offline scan must still skip bucket folders, or a `Compilations` folder binds to a real row on the one day the API is down.
+There is deliberately **no built-in fallback list**. The host-side CLI carried one, because a scan could run while unable to reach the server and falling back to nothing would let a bucket folder latch onto a real row. Server-side that cannot happen — the scan reads the table in-process — and a second, stale source of truth for something the operator controls on a page would be worse than none. The consequence is that m032's seed is now the only thing that puts the default names there, so an operator who deletes every row has an empty blocklist and meant to.
 
 ---
 
@@ -1143,7 +1179,7 @@ That gate is `SEEKR_PROVE_IDENTITY`, **on by default**. Turning it off restores 
 
 The evidence an artist arrives with, and the one thing the gate cannot work without. A reference set is a list of releases attributable to the artist by something that is *not* seekr's own name search — each carrying whatever the door had: a source artist id, a release or release-group id, an ISRC, a barcode, a catalogue number + label, a tracklist, track durations, and the full list of artists the release's own credit names.
 
-Today one door builds one: the **`seekr` CLI**, from your file tags (`origin: "files"`). Both the collection scan and the collection scan read the tags they are already opening each album to read, and send the result on the `reference_set` field of [`POST /artists`](#artists). A release carrying only a *title* is not evidence and is dropped — a title is what the name search already gives you.
+Today one door builds one: the **collection scan**, from your file tags (`origin: "files"`). It reads the tags it is already opening each album to read, and send the result on the `reference_set` field of [`POST /artists`](#artists). A release carrying only a *title* is not evidence and is dropped — a title is what the name search already gives you.
 
 An artist arriving with no reference set (the Add page, the discovery importers, a bare `seekr-agent add`) is not refused. The gate governs what gets **attached**, and with nothing to prove an id against it leaves the previous behaviour in place for that add.
 
@@ -1174,7 +1210,7 @@ A **source outage is never a refusal.** `SourceUnavailable` propagates out of `p
 
 ### A refusal is recoverable
 
-A verdict is not permanent. When you download an album and the next the collection scan marks it owned, that artist's reference set grows — and the identification **re-runs against the stronger evidence**. This is the narrowest thing that can be: only a `proved` id is attached on this path (a provisional one may only be attached where the sync that fetches its catalogue is followed by the quarantine that flags it, which is the add path), a provisional id whose re-proof *agrees* is promoted and its quarantine cleared, and **nothing is overwritten** — a contradicted id is reported and left, because acting on it means retracting a catalogue and doing that silently on a re-POST is the kind of cleverness this design forbids.
+A verdict is not permanent. When you download an album and the next collection scan marks it owned, that artist's reference set grows — and the identification **re-runs against the stronger evidence**. This is the narrowest thing that can be: only a `proved` id is attached on this path (a provisional one may only be attached where the sync that fetches its catalogue is followed by the quarantine that flags it, which is the add path), a provisional id whose re-proof *agrees* is promoted and its quarantine cleared, and **nothing is overwritten** — a contradicted id is reported and left, because acting on it means retracting a catalogue and doing that silently on a re-POST is the kind of cleverness this design forbids.
 
 An id whose origin is `supplied`, `proved` or `overlap` is a fact and is not re-proved at all. An id whose origin is `name`, or absent, is the old path's guess — re-proving *those* is what `SEEKR_B2_REPORT_NAME_ORIGIN` turns on, and it only ever reports.
 
@@ -1256,20 +1292,30 @@ docker exec collection-agent seekr-agent scan [--dry-run] [--incremental] \
 | --- | --- | --- |
 | `--dry-run` | off | Report what would be marked owned without changing anything |
 | `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan. The signature cache lives in the database (migration 040), keyed on the album's path **relative to the collection root** — so it is stable across a switch between local and remote mode, and a database rebuild drops it rather than leaving a stale cache that skips the folders the rebuild un-owned. A folder that matched nothing is never cached, so it is always retried. |
-| `--no-add-artists` | off | Reconcile only artists already in the library. Much faster, and spends no rate-limited source calls |
+| `--no-add-artists` | off | Reconcile only artists already in the library. Much faster, though a folder whose files carry artist ids still resolves them — that is how it binds to a row held under a different name. A folder with no tags is left alone |
 | `--tag-first` | off | Read identity from file tags before trying the folder name — the old `import-collection` ordering, as a flag on the one scan rather than a second command |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--workers` | `1` | How many artist folders to process at once (1–32). The scan resolves artists through the same rate-limited sources the sync uses, so this bounds how hard one operation leans on a shared pool — it is not a machine-capacity number |
 | `--diagnose` | off | Attribute every no-match to a cause — `digit-mismatch`, `empty-discography`, `too-short-for-fuzzy`, `near-miss` with its similarity ratio, `unmatchable-title` — with the nearest candidate, and report which file tags failed to resolve and why (`mb_404`, `name_mismatch`, `va_uuid`, `api_failure`, `unknown_format`). Opt-in: it re-walks every candidate by character similarity |
 | `--no-wait` | off | Start the scan and return instead of tailing it to completion |
 
-One scan runs at a time; a second request gets `409`. If the collection cannot
-be read the scan **stops before changing anything** and says so — it records no
-signatures, so the next `--incremental` run cannot skip folders this one never
-looked at.
+One scan runs at a time — **on the whole server, not per door**. `POST /scan`
+and the **Scan collection** page share one lock and one run state, so a scan
+started from either is visible and stoppable from the other. If the collection
+cannot be read the scan **stops before changing anything** and says so — it
+records no signatures, so the next `--incremental` run cannot skip folders this
+one never looked at.
 
 **The scan only ever adds ownership. It never un-owns**, which is what makes a
 partial or failed run safe.
+
+**Stopping a run.** A full scan can take hours. `seekr-agent scan-cancel`,
+`POST /scan/cancel`, or the **Stop scan** button on the running panel asks it
+to stop at the next artist folder — Ctrl-C out of `scan`'s tail stops the
+*tail*, not the run. There is deliberately no way to abandon a folder
+mid-flight: stopping between folders means what has been written is a *prefix*
+of what a full run would have written, and the folders never visited kept no
+signature, so the next run does them.
 
 Every matched album's directory (relative to the collection root) is reported
 to the server, powering the web UI's
@@ -1306,9 +1352,13 @@ For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artis
 - **UUID** → resolved via MusicBrainz; artist anchored on `source=musicbrainz`.
 - **Numeric** → probed against Discogs and Deezer in parallel; whichever returned name matches the directory name wins. (Required because Discogs and Deezer use overlapping numeric ID spaces and the same integer may exist on both with totally unrelated artists.)
 - **Multi-value tag** (semicolon-separated, used by beets for collaborations like "Artist A vs Artist B") → each contributing artist is resolved and added separately. The album is marked owned under each artist's discography.
-- **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour).
+- **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour). A name that returns *two* same-named Discogs artists is refused rather than guessed: a bare folder name carries no disambiguation suffix, so it genuinely cannot say which "Savage" it means.
 
-Various Artists (the MusicBrainz "various artists" UUID) is never resolved — importing it as a single artist would attach tens of thousands of compilations to one row. Both that id and the bucket **folder names** come from the [blocked-artists list](#blocked-artists) you control on `/ui/artist-blocks`; the scan fetches it once at start-up and falls back to a built-in set if the server is unreachable. The folder is not discarded, though: it is [held as a local placeholder](#what-a-block-does-to-an-artist-that-has-albums) carrying its own albums, so a compilation shelf stays playable without any artist row having captured it.
+**When several rows in your library share the folder's name** — MusicBrainz holds distinct artists of one name, and the discovery importers mint a bare-MB twin beside an established row — the folder's own tags decide, by intersecting the artist id in the files against those rows. That costs no upstream call and is evidence rather than a pick. With no tag naming any of them the folder falls through to the identity ladder instead of latching onto whichever row came first (`artists_same_named_narrowed_by_tag` / `artists_same_named_ambiguous` in the summary).
+
+**And when a folder binds by name to a row its files disagree with** — the row carries one MBID, the files name a different artist who also answers to that name — the tag wins and the folder is rebound (`artists_rebound_by_tag`). Agreement is decided in memory, so a correctly-monitored folder pays nothing; a rebind target must share the folder name, so a mistag pointing at an unrelated artist can never drag a whole discography off its binding.
+
+Various Artists (the MusicBrainz "various artists" UUID) is never resolved — importing it as a single artist would attach tens of thousands of compilations to one row. Both that id and the bucket **folder names** come from the [blocked-artists list](#blocked-artists) you control on `/ui/artist-blocks`; the scan reads it **once per run**, before any worker starts, so an edit made mid-scan cannot leave one worker refusing a name another has already admitted. The folder is not discarded, though: it is [held as a local placeholder](#what-a-block-does-to-an-artist-that-has-albums) carrying its own albums, so a compilation shelf stays playable without any artist row having captured it.
 
 **And then the ids are proved, not assumed.** Everything above decides which artist a folder is *about*; the [identity gate](#artist-identity-proving-a-cross-reference-id) decides which **cross-reference ids** the resulting row is allowed to carry. The tags the importer has already read become that artist's reference set — release-group ids, release ids, ISRCs, barcodes, catalogue numbers, tracklists and durations — and each missing source id is looked up *from a release* rather than from the name. An id two reference releases agree on is attached and trusted; one only a single release names is attached but its catalogue quarantined; one nothing supports is not attached at all. Where a folder's own tags prove an artist id that contradicts the anchor the row was created under, the row is **kept** (it owns files on disk) and the contradiction is recorded in `anchor_disputes`.
 
@@ -1793,7 +1843,7 @@ Download links only show for albums that are both **owned** and **located**. Che
 This is not an error. `errors=0` means every source call succeeded and the albums *were* written; the message means only that at least one monitored, unowned album still has no tracklist after the run, so `synced_at` is withheld. Two things make it look worse than it is. First, `--skip-synced-within` **selects for** the artists that can't stamp: one that stamps is skipped for the window, one that can't is in every run, so after a full sync the next run's population is mostly the failing ones — "it started happening to everything" is usually the filter sorting your library, not a new fault. Check the `sync: N artists (of M) … (skipped K recently-synced)` header before assuming a regression. Second, `0 tracks` together with **zero 429s** and almost no failures means no HTTP request was made at all, not that requests failed — the track fetch skips any source whose id column is empty and returns silently. If it persists after a full sync on a current build, the album genuinely has no obtainable tracklist upstream (a MusicBrainz release group with no releases or no `media`, or a Deezer album answering code 800), and sync will keep retrying it on each pass.
 
 **A download returns 404**
-The album's folder has moved or vanished since the last scan (or `SEEKR_MUSIC_ROOT` and the the collection scan root point at different trees, so the stored relative path doesn't resolve under the server's root). Re-scan from the library root to refresh the stored paths, and confirm both the server's `SEEKR_MUSIC_ROOT` and the CLI's scan root point at the same tree — see [Downloading your albums](#downloading-your-albums).
+The album's folder has moved or vanished since the last scan (or `SEEKR_MUSIC_ROOT` and the collection root the scan walked point at different trees, so the stored relative path doesn't resolve under the server's root). Re-scan to refresh the stored paths, and confirm the server's `SEEKR_MUSIC_ROOT` and the collection the scan reads point at the same tree — see [Downloading your albums](#downloading-your-albums).
 
 ---
 
@@ -2098,7 +2148,15 @@ The third tuple element (`manages_own_tx`) is reserved for migrations that need 
 
 ### Importers
 
-the collection scan and the collection scan are host-side, and both are implemented **inline inside the single-file `seekr` CLI script** — not in separate Python modules. They drive the server purely through its HTTP API (the same `SeekrClient` HTTP wrapper that powers the rest of the CLI), so the container does not need to know they exist. They run on whatever machine can both read the music files and reach the server's HTTP port. This reflects a hard constraint: the container doesn't mount the music directory, so anything that walks the filesystem has to run wherever the music lives.
+The collection scan runs **server-side**, in `collectionscan.py`, and reads the
+collection through the `Storage` seam — so one implementation covers both a
+local `SEEKR_MUSIC_ROOT` mount and a remote collection agent, and the scan never
+learns which it is on. It was host-side until September 2026, implemented inline
+in the single-file `seekr` CLI and driving the server over HTTP, because the
+container did not mount the music directory. The remote-collection agent removed
+that constraint: the parse still happens next to the files (`collectioninv.py`,
+copied into both images), but everything that needs the database now happens in
+the process that has one.
 
 ---
 

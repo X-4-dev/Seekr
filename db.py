@@ -1337,14 +1337,20 @@ class Database:
         something an operator can act on.
 
         Names its columns and **must never select `profile`** (~31 MiB of bio
-        text across the table); an index-only seek on
-        idx_artists_normalized_name otherwise.
+        text across the table).
+
+        All three cross-refs come back, not just `mb_id`: the collection scan
+        uses this to decide WHICH of several identically-named rows a folder
+        means, by intersecting the rows against the artist ids in the folder's
+        own files, and a beets tag is as often a numeric Discogs/Deezer id as
+        an MBID. Fetching them here keeps that narrowing to one query.
         """
         if not (normalized_name or "").strip():
             return []
         with self._ro() as conn:
             return [dict(r) for r in conn.execute(
-                "SELECT id, name, source, source_artist_id, mb_id"
+                "SELECT id, name, source, source_artist_id, mb_id,"
+                "       discogs_id, deezer_id"
                 "  FROM artists WHERE normalized_name = ? ORDER BY id",
                 (normalized_name,),
             )]

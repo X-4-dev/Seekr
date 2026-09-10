@@ -37,6 +37,7 @@ import pathsafe
 import referenceset
 import settings as settings_catalog
 import collectionscan
+import sourcelookup
 import storage
 from db import Database, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
@@ -56,6 +57,7 @@ from webauth import (
     valid_name,
     valid_username,
 )
+from sources import SourceUnavailable
 from sources.listenbrainz import FRESH_SORTS, MAX_FRESH_DAYS, SITEWIDE_RANGES
 from sources.lastfm import SIMILAR_MAX
 from sources.listenbrainz import MAX_LIMIT as LB_CHART_DEPTH
@@ -357,15 +359,16 @@ class ArtistAddRequest(BaseModel):
     artist's `popular_top_n` most-streamed tracks (Last.fm, Deezer
     fallback; `popular_top_n=None` uses SEEKR_POPULAR_TRACKS_DEFAULT).
     Defaults to 'none' — this endpoint never wanted anything before, and
-    the `seekr` CLI scan posts here.
+    it is the door every external caller comes through.
 
     `origins` says where each supplied cross-ref id came from, per column
     (see artistresolve.ORIGINS). Omitting it means 'supplied' — the caller
     was genuinely given these ids. A client that resolved one from a NAME
     must say `'name'`, because a name search returns the most popular
-    namesake and that is a guess: the `seekr` scan's Discogs name-search
-    fallback is exactly such a caller. Recording it is what lets the merge
-    preview tell an operator which id not to keep.
+    namesake and that is a guess: the collection scan's Discogs name-search
+    fallback is exactly such a caller (it calls `add_and_sync_artist`
+    directly, but it passes the same `origins`). Recording it is what lets
+    the merge preview tell an operator which id not to keep.
     """
     source: ArtistSource
     source_artist_id: str
@@ -622,8 +625,8 @@ class ListenBrainzGenreBackfillRequest(BaseModel):
 
 class AlbumGenresRequest(BaseModel):
     """Replace an album's genre set. `genres` are the raw genre strings read
-    from the album's file tags by the host-side importers (`seekr scan` /
-    `import-collection`); the server normalizes and dedups them."""
+    from the album's file tags by the collection scan; the server normalizes
+    and dedups them."""
     genres: list[str]
 
 
@@ -644,8 +647,8 @@ class AlbumGenresBulkRequest(BaseModel):
 class AlbumOwnRequest(BaseModel):
     """Optional body for POST /albums/{id}/own. `path` is the album's
     directory relative to the music root, POSIX separators (e.g.
-    'Pink Floyd/Animals (1977)'), as matched by `seekr scan` /
-    `import-collection`. Old clients POST with no body; that stays valid.
+    'Pink Floyd/Animals (1977)'), as matched by the collection scan. Old
+    clients POST with no body; that stays valid.
 
     `mb_release_group_id` backfills the column the scan's id tier matches on,
     for a row that had none and could only be bound by resolving the link
@@ -695,8 +698,8 @@ class AlbumFilesBulkItem(BaseModel):
 
 class AlbumFilesBulkRequest(BaseModel):
     """Replace the file manifests of many albums in one write transaction.
-    The scanner (`seekr scan` / `import-collection`) walks each owned album and
-    batches its per-album manifest pushes through this so a remote collection
+    The collection scan walks each owned album and batches its per-album
+    manifest pushes through this so a remote collection
     backend can serve listings and size previews from the DB without touching
     the collection host."""
     items: list[AlbumFilesBulkItem]
@@ -754,7 +757,7 @@ def _validate_release_group_id(rg_id: str) -> str:
     value would silently poison the id tier for that album rather than fail
     loudly here."""
     rg_id = rg_id.strip()
-    if not _MB_UUID_RE.match(rg_id):
+    if not sourcelookup.MB_UUID_RE.match(rg_id):
         raise HTTPException(422, "invalid MusicBrainz release group id")
     return rg_id.lower()
 
@@ -1137,17 +1140,16 @@ def list_genres():
 
 @app.get("/artist-blocks")
 def list_artist_blocks():
-    """The operator's blocklist (m032), for the host-side `seekr` CLI.
+    """The operator's blocklist (m032), for external callers.
 
-    The CLI cannot import the server's modules, so this is how its collection
-    scan learns which folders are bucket folders rather than artists. It
-    fetches once per scan and falls back to its own built-in constant if this
-    is unreachable — an offline scan must still skip `Compilations` rather
-    than bind it to a real row.
+    The scan no longer comes through here: it runs in-process and reads the
+    table once per run (`collectionscan.blocklist_snapshot`). This endpoint
+    stays for anything outside the server that needs to know which folder
+    names are buckets rather than artists.
 
-    Returned as raw rows rather than a pre-folded set: the CLI hand-copies
-    `normalize_title` already, and shipping the display names lets its log
-    say which entry refused a folder.
+    Returned as raw rows rather than a pre-folded set: a caller that folds
+    with `matching.normalize_title` gets the same keys, and shipping the
+    display names lets its log say which entry refused a folder.
     """
     return db.artist_blocks()
 
@@ -1654,215 +1656,122 @@ def set_monitor_mode(artist_id: int, body: MonitorModeRequest):
 
 
 # ---------------------------------------------------------------------------
-# Source-direct artist lookup
+# Source-direct artist and release lookup
 #
-# These endpoints proxy a source's GET-by-ID call so the importer can probe
-# Discogs and Deezer with the same numeric ID and compare returned names
-# (the disambiguation strategy that emerged from the Phase 1.5 probe).
-# They return only {id, name} because that's all the importer needs.
+# These endpoints proxy a source's GET-by-ID call. They were built for the
+# host-side `seekr` CLI, which lived on the far side of the API; the CLI is
+# gone and the in-process scan now calls the SAME functions directly, through
+# `sourcelookup`. The endpoints stay for external callers, and they are
+# deliberately thin — every one of them delegates, because the work they do
+# (MBID validation, Deezer's HTTP-200 error envelope, the url-rels parsing
+# behind the bridge) is exactly the work a second caller would otherwise copy.
 #
-# A return of 404 means "this source has no such artist" — used as a
-# negative signal by the importer (e.g. "ID 269859 isn't Discogs; try
-# Deezer"). Don't treat transient errors as 404; we return 502 in that
-# case so the importer can retry rather than silently mis-classifying.
+# The status codes are the contract:
+#   400  the id is not well-formed for its namespace — nothing was asked.
+#   404  the source answered and holds no such record. A negative SIGNAL: the
+#        importer probes one numeric id against both Discogs and Deezer to
+#        discover which space owns it, so a miss on the wrong one is normal.
+#   502  the lookup did not complete. Never conflated with 404 — that is the
+#        difference between "this id is dead" and "retry in a minute", and a
+#        caller may drop an artist on the strength of it.
 # ---------------------------------------------------------------------------
 
 
-def _shape_artist_response(body: Optional[dict], id_key: str) -> dict:
-    """Common shape for the three lookup endpoints. Raises 404 if body is
-    missing or doesn't carry the expected id+name keys."""
-    if not body:
-        raise HTTPException(404, "Artist not found on source")
-    name = body.get("name")
-    sid = body.get(id_key)
-    if not name or sid is None:
-        raise HTTPException(404, "Artist not found on source")
-    return {"id": sid, "name": name}
+def _source_lookup(lookup, *args, what: str):
+    """Run one `sourcelookup` call and map its outcome onto HTTP.
+
+    One place, because the mapping is the same six times and getting it wrong
+    is silent: an outage reported as 404 reads to the caller as evidence about
+    the id.
+    """
+    try:
+        return lookup(sources, *args)
+    except sourcelookup.InvalidSourceId as exc:
+        raise HTTPException(400, str(exc))
+    except SourceUnavailable as exc:
+        log.warning("%s lookup failed for %s: %s", what, args, exc)
+        raise HTTPException(502, f"{what} lookup failed")
+    except Exception:
+        log.exception("%s lookup failed for %s", what, args)
+        raise HTTPException(502, f"{what} lookup failed")
+
+
+def _found(body, what: str):
+    """The body, or a 404 when the source answered and holds no such record."""
+    if body is None:
+        raise HTTPException(404, f"{what} not found on source")
+    return body
 
 
 @app.get("/sources/discogs/artists/{discogs_id}")
 def lookup_discogs_artist(discogs_id: int):
-    try:
-        body = sources.discogs.get(f"/artists/{discogs_id}")
-    except Exception:
-        log.exception("Discogs lookup failed for id=%s", discogs_id)
-        raise HTTPException(502, "Discogs lookup failed")
-    return _shape_artist_response(body, id_key="id")
-
-
-_MB_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
+    return _found(
+        _source_lookup(sourcelookup.discogs_artist, discogs_id,
+                       what="Discogs"),
+        "Artist")
 
 
 @app.get("/sources/musicbrainz/artists/{mb_id}")
 def lookup_musicbrainz_artist(mb_id: str):
-    # mb_id is interpolated into the upstream URL path, so reject anything
-    # that isn't a literal MBID before issuing the request.
-    if not _MB_UUID_RE.match(mb_id):
-        raise HTTPException(400, "Invalid MusicBrainz id")
-    # MusicBrainzClient.get already injects fmt=json.
-    try:
-        body = sources.musicbrainz.get(f"/artist/{mb_id}")
-    except Exception:
-        log.exception("MusicBrainz lookup failed for id=%s", mb_id)
-        raise HTTPException(502, "MusicBrainz lookup failed")
-    return _shape_artist_response(body, id_key="id")
+    return _found(
+        _source_lookup(sourcelookup.musicbrainz_artist, mb_id,
+                       what="MusicBrainz"),
+        "Artist")
 
 
 @app.get("/sources/deezer/artists/{deezer_id}")
 def lookup_deezer_artist(deezer_id: int):
-    try:
-        body = sources.deezer.get(f"/artist/{deezer_id}")
-    except Exception:
-        log.exception("Deezer lookup failed for id=%s", deezer_id)
-        raise HTTPException(502, "Deezer lookup failed")
-    # Deezer signals "not found" with HTTP 200 + {"error": {...}}.
-    # If get() already collapses that to None we hit the standard 404 path;
-    # but defensively check for the error envelope here too.
-    if body and body.get("error"):
-        raise HTTPException(404, "Artist not found on source")
-    return _shape_artist_response(body, id_key="id")
+    return _found(
+        _source_lookup(sourcelookup.deezer_artist, deezer_id,
+                       what="Deezer"),
+        "Artist")
 
 
-# ---------------------------------------------------------------------------
-# Source-direct release/album lookup
-#
-# Used by the collection importer to translate album-level IDs read from
-# file tags into the canonical IDs seekr stores on the albums table:
+# Album-level ids read from file tags, translated into the canonical ids seekr
+# stores on the albums table:
 #   - MB release  UUID    -> mb_release_group_id
 #   - Discogs release int -> discogs_master_id  (null for standalone releases)
 #   - Deezer album int    -> deezer_album_id    (identity; only used so the
 #                                                importer can disambiguate a
 #                                                numeric tag by title match)
-# 404 means "this source has no such release / album"; transient failures
-# surface as 502 so the importer can retry rather than silently misclassify.
-# ---------------------------------------------------------------------------
 
 
 @app.get("/sources/musicbrainz/releases/{release_id}")
 def lookup_musicbrainz_release(release_id: str):
-    # MBIDs are UUIDs; reject anything that isn't one before path interpolation.
-    if not _MB_UUID_RE.match(release_id):
-        raise HTTPException(400, "Invalid MusicBrainz release id")
-    try:
-        body = sources.musicbrainz.get(
-            f"/release/{release_id}",
-            params={"inc": "release-groups"},
-        )
-    except Exception:
-        log.exception("MusicBrainz release lookup failed for id=%s", release_id)
-        raise HTTPException(502, "MusicBrainz release lookup failed")
-    if not body:
-        raise HTTPException(404, "Release not found on source")
-    rg = body.get("release-group") or {}
-    rg_id = rg.get("id")
-    title = body.get("title")
-    if not title or not rg_id:
-        raise HTTPException(404, "Release not found on source")
-    return {"id": body.get("id"), "title": title, "release_group_id": rg_id}
-
-
-# Cross-namespace bridge. A collection folder's files carry ids from whichever
-# source *beets* matched (overwhelmingly MusicBrainz), while an album row carries
-# ids from whichever source *Seekr's sync* used — and half of them hold no
-# MusicBrainz release-group id at all. When those namespaces don't meet, neither
-# id tier in the scan can bind the folder and the album is never marked owned.
-# MusicBrainz records the links between them as URL relationships, so one lookup
-# translates a release-group id into the Deezer / Discogs ids Seekr stores.
-#
-# The paths carry optional locale segments (deezer.com/en/album/123) and Discogs
-# appends a title slug (master/751852-Artist-Title), so both are matched loosely
-# up to the id. Discogs master and release links are captured into SEPARATE
-# fields and must never be conflated: the two are different id spaces that
-# overlap (master 21070 and release 21070 are unrelated records), so treating
-# one as the other would bind the wrong row. Seekr stores both since m025,
-# which is what makes the release link usable at all — before that a /release/
-# link had nowhere to match and was simply dropped.
-_DEEZER_ALBUM_URL_RE = re.compile(
-    r"deezer\.com/(?:[a-z]{2}/)?album/(\d+)", re.IGNORECASE)
-_DISCOGS_MASTER_URL_RE = re.compile(
-    r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", re.IGNORECASE)
-_DISCOGS_RELEASE_URL_RE = re.compile(
-    r"discogs\.com/(?:[a-z]{2}/)?release/(\d+)", re.IGNORECASE)
+    return _found(
+        _source_lookup(sourcelookup.musicbrainz_release, release_id,
+                       what="MusicBrainz release"),
+        "Release")
 
 
 @app.get("/sources/musicbrainz/release-groups/{release_group_id}")
 def lookup_musicbrainz_release_group(release_group_id: str):
-    if not _MB_UUID_RE.match(release_group_id):
-        raise HTTPException(400, "Invalid MusicBrainz release group id")
-    try:
-        body = sources.musicbrainz.get(
-            f"/release-group/{release_group_id}",
-            params={"inc": "url-rels"},
-        )
-    except Exception:
-        log.exception(
-            "MusicBrainz release-group lookup failed for id=%s", release_group_id)
-        raise HTTPException(502, "MusicBrainz release group lookup failed")
-    if not body:
-        raise HTTPException(404, "Release group not found on source")
-
-    deezer_id = discogs_id = discogs_release = None
-    for rel in body.get("relations") or []:
-        url = ((rel or {}).get("url") or {}).get("resource") or ""
-        if deezer_id is None:
-            m = _DEEZER_ALBUM_URL_RE.search(url)
-            if m:
-                deezer_id = int(m.group(1))
-        if discogs_id is None:
-            m = _DISCOGS_MASTER_URL_RE.search(url)
-            if m:
-                discogs_id = int(m.group(1))
-        if discogs_release is None:
-            m = _DISCOGS_RELEASE_URL_RE.search(url)
-            if m:
-                discogs_release = int(m.group(1))
     # No links is a valid answer ("this release group can't be bridged"), not a
-    # missing release group — a 404 here would read as a bad id to the caller.
-    return {
-        "id": body.get("id") or release_group_id,
-        "title": body.get("title"),
-        "deezer_album_id": deezer_id,
-        "discogs_master_id": discogs_id,
-        "discogs_release_id": discogs_release,
-    }
+    # missing release group — sourcelookup returns the triple with three nulls
+    # and only a genuine miss becomes None here.
+    return _found(
+        _source_lookup(sourcelookup.musicbrainz_release_group_xref,
+                       release_group_id, what="MusicBrainz release group"),
+        "Release group")
 
 
 @app.get("/sources/discogs/releases/{release_id}")
 def lookup_discogs_release(release_id: int):
-    try:
-        body = sources.discogs.get(f"/releases/{release_id}")
-    except Exception:
-        log.exception("Discogs release lookup failed for id=%s", release_id)
-        raise HTTPException(502, "Discogs release lookup failed")
-    if not body:
-        raise HTTPException(404, "Release not found on source")
-    title = body.get("title")
-    if not title:
-        raise HTTPException(404, "Release not found on source")
-    # master_id is 0/missing on standalone releases. Expose null so the
-    # importer can recognise "no master to match against".
-    master_id = body.get("master_id") or None
-    return {"id": body.get("id"), "title": title, "master_id": master_id}
+    # master_id comes back null on a standalone release. Seekr stores masters,
+    # so that is "nothing to match against" rather than a miss, and the caller
+    # needs to see the difference.
+    return _found(
+        _source_lookup(sourcelookup.discogs_release, release_id,
+                       what="Discogs release"),
+        "Release")
 
 
 @app.get("/sources/deezer/albums/{album_id}")
 def lookup_deezer_album(album_id: int):
-    try:
-        body = sources.deezer.get(f"/album/{album_id}")
-    except Exception:
-        log.exception("Deezer album lookup failed for id=%s", album_id)
-        raise HTTPException(502, "Deezer album lookup failed")
-    if body and body.get("error"):
-        raise HTTPException(404, "Album not found on source")
-    if not body:
-        raise HTTPException(404, "Album not found on source")
-    title = body.get("title")
-    if not title:
-        raise HTTPException(404, "Album not found on source")
-    return {"id": body.get("id"), "title": title}
+    return _found(
+        _source_lookup(sourcelookup.deezer_album, album_id,
+                       what="Deezer album"),
+        "Album")
 
 
 # ---------------------------------------------------------------------------
@@ -1903,7 +1812,7 @@ def albums_by_source_id(
     release is often duplicated across contributor rows and the caller wants
     to own it on each), capped so a pathological id cannot stream the table.
     """
-    if mb_release_group_id is not None and not _MB_UUID_RE.match(
+    if mb_release_group_id is not None and not sourcelookup.MB_UUID_RE.match(
             mb_release_group_id):
         # beets writes the Discogs master id — or the literal "0" — into its
         # MusicBrainz-named release-group field, so junk arrives here often.
@@ -2822,12 +2731,14 @@ def downloader_import(worker: Optional[str] = Query(None)):
 
 MAX_SCAN_WORKERS = collectionscan.MAX_SCAN_WORKERS
 
-_scan_lock = threading.Lock()
-#: Replaced wholesale, never mutated, so a poll can never observe a
-#: half-updated snapshot. Same discipline web.py's _ImportPanel follows.
-_scan_state: dict = {
-    "running": False, "progress": None, "summary": None, "error": None,
-}
+#: The lock AND the run state, shared with web.py's panel rather than owned
+#: here. They used to be two independent objects, which meant "one scan at a
+#: time" held on each surface alone and nowhere between them: a scan from
+#: POST /scan and one from /ui/scan ran concurrently, writing ownership,
+#: manifests, genres and signatures for overlapping album ids, and each
+#: recorded a signature cache reflecting work the other had partly done.
+#: Neither surface could see the other's state either.
+SCAN_RUN = collectionscan.SCAN_RUN
 
 
 class ScanRequest(BaseModel):
@@ -2851,7 +2762,10 @@ class ScanRequest(BaseModel):
         True,
         description=(
             "Resolve and add artists the library does not hold yet. Off "
-            "leaves such folders unbound and reports them."
+            "leaves such folders unbound and reports them — but still "
+            "resolves a folder's file tags, because that is how it binds to "
+            "a row the library already holds under a name the folder does "
+            "not use. A folder carrying no ids costs nothing when off."
         ),
     )
     monitor_mode: Literal["none", "all", "selected"] = "all"
@@ -2877,12 +2791,17 @@ def _run_scan_job(options: ScanRequest) -> None:
     """Run one scan and publish its outcome. Never raises: it is a background
     task, so an escape would be logged by the framework and lost to the UI."""
     def _progress(done: int, total: int) -> None:
-        global _scan_state
-        _scan_state = {"running": True,
-                       "progress": {"done": done, "total": total},
-                       "summary": None, "error": None}
+        # Replaced wholesale, never mutated, so a poll -- from this endpoint or
+        # from the page, which now reads the same object -- can never observe a
+        # half-updated snapshot.
+        #
+        # `form_error` is carried across because the page shares this state: a
+        # rejected /ui/scan submit stores its message there and it has to
+        # survive the counter's own updates, or it is gone within one 2s poll.
+        SCAN_RUN.state = {"progress": {"done": done, "total": total},
+                          "summary": None, "error": None,
+                          "form_error": SCAN_RUN.state.get("form_error")}
 
-    global _scan_state
     try:
         summary = collectionscan.run_scan(
             sources, db, storage.get_storage(db),
@@ -2894,16 +2813,17 @@ def _run_scan_job(options: ScanRequest) -> None:
             diagnose=options.diagnose,
             tag_first=options.tag_first,
             progress=_progress,
+            should_stop=SCAN_RUN.cancelled.is_set,
         )
-        _scan_state = {"running": False, "progress": None,
-                       "summary": summary, "error": None}
+        SCAN_RUN.state = {"progress": None, "summary": summary,
+                          "error": None}
     except collectionscan.ScanAborted:
         # Distinct from a generic failure and worth saying plainly: nothing
         # was scanned and nothing was written, so the operator's next move is
         # to fix the collection host, not to inspect the library.
         log.exception("scan aborted: the collection could not be read")
-        _scan_state = {
-            "running": False, "progress": None, "summary": None,
+        SCAN_RUN.state = {
+            "progress": None, "summary": None,
             "error": ("The collection could not be read, so nothing was "
                       "scanned and nothing was changed. Check the collection "
                       "agent or the music mount."),
@@ -2913,15 +2833,14 @@ def _run_scan_job(options: ScanRequest) -> None:
         # addresses and filesystem paths, and this message is rendered on a
         # page.
         log.exception("scan failed")
-        _scan_state = {
-            "running": False, "progress": None, "summary": None,
+        SCAN_RUN.state = {
+            "progress": None, "summary": None,
             "error": "Scan failed — check the server logs.",
         }
     finally:
         # Released here, not at the end of the try: a run that raises must not
-        # wedge the endpoint until a restart.
-        if _scan_lock.locked():
-            _scan_lock.release()
+        # wedge both surfaces until a restart.
+        SCAN_RUN.release()
 
 
 @app.post("/scan", status_code=202)
@@ -2931,13 +2850,26 @@ def start_scan(body: ScanRequest, background_tasks: BackgroundTasks):
     One at a time: two concurrent scans would race on the same ownership
     writes, and each would record signatures the other's work invalidates.
     """
-    if not _scan_lock.acquire(blocking=False):
+    if not SCAN_RUN.begin():
         raise HTTPException(409, "A scan is already running")
-    global _scan_state
-    _scan_state = {"running": True, "progress": None,
-                   "summary": None, "error": None}
+    SCAN_RUN.state = {"progress": None, "summary": None, "error": None}
     background_tasks.add_task(_run_scan_job, body)
     return {"started": True}
+
+
+@app.post("/scan/cancel", status_code=202)
+def cancel_scan():
+    """Ask the running scan to stop at the next artist folder. 409 if idle.
+
+    A full scan can run for hours and there was previously no way to stop one
+    short of restarting the container. The stop lands at a folder boundary, so
+    what has been written is a PREFIX of what the full run would have written
+    -- safe by the same property that makes a crashed run safe: ownership only
+    ever goes one way, and only folders that actually matched were cached.
+    """
+    if not SCAN_RUN.request_cancel():
+        raise HTTPException(409, "No scan is running")
+    return {"cancelling": True}
 
 
 @app.get("/scan/status")
@@ -2947,10 +2879,14 @@ def scan_status():
     `summary` is gated on `running` so a mid-run poll cannot flash the previous
     run's result as though it were this one's.
     """
-    state = _scan_state
+    # Lock first, then state: read the other way round, a run finishing
+    # between the two reads would report idle with the stale pre-run state.
+    running = SCAN_RUN.running
+    state = SCAN_RUN.state
     return {
-        "running": state["running"],
-        "progress": state["progress"],
-        "summary": None if state["running"] else state["summary"],
-        "error": None if state["running"] else state["error"],
+        "running": running,
+        "cancelling": running and SCAN_RUN.cancelled.is_set(),
+        "progress": state.get("progress"),
+        "summary": None if running else state.get("summary"),
+        "error": None if running else state.get("error"),
     }

@@ -91,23 +91,27 @@ class _Timing:
                   f"  ~{remaining / 60:.1f} min left", file=sys.stderr)
 
 
-def _xref_reachable(db, storage_backend, dirs) -> int:
-    """How many albums would reach the cross-namespace bridge.
+def _upstream_reachable(db, storage_backend, dirs) -> dict:
+    """How many albums would reach each tier that costs an upstream call.
 
-    The bridge is the one artist-scoped tier that costs an upstream MusicBrainz
-    call, so a dry run does not make it. Counting how many albums would GET
-    there says whether the untested tier matters for this collection -- a zero
-    means the gap is theoretical, a large number means it is not.
+    Two tiers do: the cross-namespace `xref_bridge` (one MusicBrainz
+    release-group lookup) and the `tag_id` tier's second rung (one MB release
+    lookup, or a Deezer AND a Discogs one for a numeric id). A dry run makes
+    neither, because it is given no source registry -- so these two numbers are
+    the whole of what its wall-clock CANNOT tell you, and they are the
+    difference between "the untested tiers are theoretical here" and "they
+    dominate the run".
 
-    Deliberately an estimate, and cheap: it counts albums carrying a real
-    MusicBrainz release-group tag under an artist the library holds. The bridge
-    would additionally require the free tiers to have missed, which this does
-    not re-derive.
+    Deliberately estimates, and cheap. `xref` counts albums carrying a real
+    MusicBrainz release-group tag; `tag_id` counts albums carrying an album id
+    but NO release-group id that already matches (rung 1a answers those for
+    free). Both would additionally require the cheaper tiers to have missed,
+    which this does not re-derive -- so both are upper bounds.
     """
     import collectioninv
     import collectionscan
 
-    reachable = 0
+    counts = {"xref": 0, "tag_id": 0}
     for reldir in dirs:
         try:
             inv = storage_backend.inventory(reldir)
@@ -115,13 +119,16 @@ def _xref_reachable(db, storage_backend, dirs) -> int:
             continue
         if collectionscan.is_blocked_dir(db, inv.name):
             continue
-        if not collectionscan._artist_ids_by_name(db, inv.name):
+        tag_ids = sorted({tid for a in inv.albums for tid in a.artist_ids})
+        if not collectionscan._artist_ids_by_name(db, inv.name, tag_ids):
             continue
         for obs in inv.albums:
             if any(collectioninv.classify_id(rg) == "musicbrainz"
                    for rg in obs.mb_release_group_ids):
-                reachable += 1
-    return reachable
+                counts["xref"] += 1
+            if obs.tag_album_ids and not obs.mb_release_group_ids:
+                counts["tag_id"] += 1
+    return counts
 
 
 def main(argv=None) -> int:
@@ -148,8 +155,8 @@ def main(argv=None) -> int:
                              "part of a diagnostic run)")
     parser.add_argument("--count-xref-reachable", action="store_true",
                         help="also estimate how many albums would reach the "
-                             "cross-namespace bridge, the tier a dry run "
-                             "cannot exercise. Costs a second walk.")
+                             "two tiers that cost an upstream call, which a "
+                             "dry run cannot exercise. Costs a second walk.")
     parser.add_argument("--out", type=Path,
                         help="write the full summary as JSON")
     args = parser.parse_args(argv)
@@ -192,6 +199,10 @@ def main(argv=None) -> int:
           file=sys.stderr)
     print("DRY RUN — nothing is written, no artists are added, no upstream "
           "calls are made", file=sys.stderr)
+    print("      so the two tiers that DO cost a call — the MusicBrainz "
+          "bridge and the album-id tier — do not run. --count-xref-reachable "
+          "estimates how much this run is therefore not timing.",
+          file=sys.stderr)
 
     timing = _Timing(dirs, per_folder=(args.workers == 1))
     started = time.monotonic()
@@ -232,8 +243,11 @@ def main(argv=None) -> int:
     }
 
     if args.count_xref_reachable:
-        print("counting albums that would reach the bridge…", file=sys.stderr)
-        report["xref_reachable_estimate"] = _xref_reachable(db, backend, dirs)
+        print("counting albums that would reach the upstream tiers…",
+              file=sys.stderr)
+        reachable = _upstream_reachable(db, backend, dirs)
+        report["xref_reachable_estimate"] = reachable["xref"]
+        report["tag_id_reachable_estimate"] = reachable["tag_id"]
 
     slowest = sorted(timing.durations, reverse=True)[:10]
     report["slowest_folders"] = [
@@ -257,9 +271,14 @@ def main(argv=None) -> int:
             print(f"  {cause:24} {n}")
     if report.get("xref_reachable_estimate") is not None:
         print()
-        print(f"Albums that would reach the cross-namespace bridge: "
-              f"{report['xref_reachable_estimate']}")
-        print("  (a dry run cannot exercise it — it needs a MusicBrainz call)")
+        print("Albums that would reach a tier this run could not exercise:")
+        print(f"  cross-namespace bridge  {report['xref_reachable_estimate']}"
+              "   (one MusicBrainz release-group lookup each)")
+        print(f"  album-id tier           "
+              f"{report['tag_id_reachable_estimate']}"
+              "   (one MB release lookup, or a Deezer AND a Discogs one)")
+        print("  Upper bounds: both also require the cheaper tiers to have "
+              "missed.")
     if slowest:
         print()
         print("Slowest folders — one mega-catalogue artist can dominate a run:")

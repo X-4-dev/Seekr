@@ -8060,10 +8060,12 @@ class ScanPageTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        # A fresh panel per test: the lock and last-run state are module-level,
-        # so one test's run would otherwise be the next test's "already
-        # running".
-        web._scan_panel = web._ImportPanel("_scan_status.html")
+        # A fresh panel per test: the lock and last-run state are module-level
+        # -- and SHARED with main.py's POST /scan -- so one test's run would
+        # otherwise be the next test's "already running". A private ScanRun
+        # keeps the cancel path exercisable without touching the real one.
+        web._scan_panel = web._ImportPanel(
+            "_scan_status.html", run=web.collectionscan.ScanRun())
 
     def _no_csrf(self):
         return patch.multiple(
@@ -8208,6 +8210,65 @@ class ScanPageTest(_RouteFixture):
             web._scan_panel.lock.release()
         self.assertEqual(r.status_code, 200)
         self.assertIn("Scanning the collection", r.text)
+
+    # --- stopping a run -----------------------------------------------------
+
+    def test_a_running_panel_offers_a_stop_button(self):
+        web._scan_panel.lock.acquire()
+        try:
+            r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        finally:
+            web._scan_panel.lock.release()
+        self.assertIn("/ui/scan/cancel", r.text)
+
+    def test_the_cancel_post_asks_the_run_to_stop(self):
+        web._scan_panel.lock.acquire()
+        try:
+            with self._no_csrf():
+                r = self.client.post("/ui/scan/cancel", headers=_HEADERS,
+                                     data={"csrf": "x"})
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(web._scan_panel.should_stop())
+            self.assertIn("Stopping", r.text)
+        finally:
+            web._scan_panel.lock.release()
+
+    def test_cancelling_while_idle_renders_the_panel_rather_than_failing(self):
+        """A cancel that arrives just as the run finishes is not an error, and
+        re-rendering is what tells the operator which of the two happened."""
+        with self._no_csrf():
+            r = self.client.post("/ui/scan/cancel", headers=_HEADERS,
+                                 data={"csrf": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(web._scan_panel.should_stop())
+
+    def test_the_cancel_post_is_admin_only(self):
+        with patch.object(web, "_require_admin", return_value=False):
+            r = self.client.post("/ui/scan/cancel", headers=_HEADERS,
+                                 data={"csrf": "x"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_stale_csrf_cannot_stop_a_run(self):
+        web._scan_panel.lock.acquire()
+        try:
+            r = self.client.post("/ui/scan/cancel", headers=_HEADERS,
+                                 data={"csrf": "wrong"})
+            self.assertFalse(web._scan_panel.should_stop())
+        finally:
+            web._scan_panel.lock.release()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Session expired", r.text)
+
+    def test_a_cancelled_result_says_what_was_left_undone(self):
+        summary = {"dry_run": False, "cancelled": True, "artist_dirs": 40,
+                   "stats": {"artist_dirs_cancelled": 31},
+                   "degraded": {}, "degraded_counts": {},
+                   "unmatched": [], "unmatched_total": 0}
+        with self._no_csrf(), self._ran(summary=summary):
+            self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
+        r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertIn("Stopped early", r.text)
+        self.assertIn("31 of", r.text)
 
     def test_the_result_panel_reports_the_headline_numbers(self):
         summary = {"dry_run": False, "artist_dirs": 12,

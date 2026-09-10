@@ -156,6 +156,26 @@ class DeezerClient(BaseClient):
         full = url if url.startswith("http") else f"{API_BASE}{url}"
         return self.get_json(full, params=merged)
 
+    def get_strict(self, url: str,
+                   params: Optional[dict] = None) -> Optional[dict]:
+        """`get`, but telling "Deezer holds no such item" apart from "Deezer
+        did not answer".
+
+        Returns the body, **None only for Deezer's code-800 DataException**,
+        and raises SourceUnavailable for a transport failure, a non-JSON body,
+        a throttle that outlived its retry, or any other error envelope
+        (quota exhaustion being the common one).
+
+        Deezer needs this more than the other two clients, not less: it
+        reports every application-level fault as HTTP 200 with an `error`
+        envelope, so `get` hands an outage back looking like data. The
+        discrimination itself is `_answered`, which the identification path
+        already relies on; this is the same test on the generic route, for
+        callers that read a not-found as evidence. See MusicBrainzClient.
+        get_strict and DiscogsClient.get_strict.
+        """
+        return self._answered(self.get(url, params=params), f"GET {url}")
+
     # ------------------------------------------------------------------
     # Artist resolution
     # ------------------------------------------------------------------

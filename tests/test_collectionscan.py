@@ -21,6 +21,7 @@ from db import Database
 _RG = "11111111-2222-3333-4444-555555555555"
 _MBID_404 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 _VA_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
+_RG_RELEASE = "99999999-8888-7777-6666-555555555555"
 
 
 def _obs(title, year=None, **kw):
@@ -102,7 +103,7 @@ class MatchAlbumTest(unittest.TestCase):
                  "deezer_album_id": 4242}]
         hit, tier = collectionscan.match_album(
             _obs("Folder Title", 1999, tag_album_ids=["4242"]), rows,
-            resolve_tag_id=lambda _tid, _title: {"deezer_album_id": 4242})
+            resolve_album_id=lambda _tid, _title: {"deezer_album_id": 4242})
         self.assertEqual(hit["id"], 7)
         self.assertEqual(tier, "tag_id")
 
@@ -110,7 +111,7 @@ class MatchAlbumTest(unittest.TestCase):
         rows = [{"id": 1, "title": "Kid A", "year": 2000}]
         hit, tier = collectionscan.match_album(
             _obs("Kid A", 2000, tag_album_ids=["nonsense"]), rows,
-            resolve_tag_id=lambda _tid, _title: None)
+            resolve_album_id=lambda _tid, _title: None)
         self.assertEqual(tier, "title")
 
     def test_no_resolver_means_no_upstream_call_is_attempted(self):
@@ -130,7 +131,7 @@ class MatchAlbumTest(unittest.TestCase):
         collectionscan.match_album(
             _obs("X", mb_release_group_ids=["rg-1"], tag_album_ids=["4242"]),
             rows,
-            resolve_tag_id=lambda tid, title: calls.append(tid))
+            resolve_album_id=lambda tid, title: calls.append(tid))
         self.assertEqual(calls, [])
 
 
@@ -651,12 +652,108 @@ class GlobalIdTierTest(unittest.TestCase):
         self.assertFalse(trust["deezer_album_id"])
 
 
+class AlbumTagIdResolverTest(unittest.TestCase):
+    """Tier 1b: one beets-unified album id -> the key seekr stores.
+
+    Its namespace rule is deliberately the OPPOSITE way round from the artist
+    resolver's. An id that resolves in exactly one namespace is taken WITHOUT
+    a title check, because binding a release stored under a different title
+    from its folder is the entire reason an id tier beats the title tier. The
+    title is only a tie-break for an integer valid in both spaces.
+    """
+
+    class _Lookups:
+        def __init__(self, releases=None, albums=None, discogs=None,
+                     fail=()):
+            self.releases = releases or {}
+            self.albums = albums or {}
+            self.discogs = discogs or {}
+            self.fail = set(fail)
+
+        def _maybe_fail(self, which):
+            if which in self.fail:
+                raise collectionscan.LookupFailed("down")
+
+        def mb_release(self, release_id):
+            self._maybe_fail("mb")
+            return self.releases.get(release_id)
+
+        def deezer_album(self, album_id):
+            self._maybe_fail("deezer")
+            return self.albums.get(album_id)
+
+        def discogs_release(self, release_id):
+            self._maybe_fail("discogs")
+            return self.discogs.get(release_id)
+
+    def test_a_musicbrainz_release_resolves_to_its_release_group(self):
+        lookups = self._Lookups(releases={_RG_RELEASE: {
+            "id": _RG_RELEASE, "title": "No Answer", "release_group_id": _RG}})
+        self.assertEqual(
+            collectionscan.resolve_album_tag_id(
+                lookups, _RG_RELEASE, "The Electric Light Orchestra"),
+            {"mb_release_group_id": _RG})
+
+    def test_one_namespace_answering_needs_no_title_agreement(self):
+        """A Discogs master's title routinely differs from the folder's
+        release title, and refusing on that would defeat the tier."""
+        lookups = self._Lookups(
+            discogs={77: {"id": 77, "title": "Completely Different",
+                          "master_id": 4242}})
+        self.assertEqual(
+            collectionscan.resolve_album_tag_id(lookups, "77", "Kid A"),
+            {"discogs_master_id": 4242})
+
+    def test_a_standalone_discogs_release_resolves_to_nothing(self):
+        """Seekr stores masters, so a release with none has nothing to bind
+        to. Counted, because it is a real population and not a failure."""
+        stats = {}
+        lookups = self._Lookups(
+            discogs={77: {"id": 77, "title": "X", "master_id": None}})
+        self.assertIsNone(collectionscan.resolve_album_tag_id(
+            lookups, "77", "X", stats=stats))
+        self.assertEqual(stats.get("album_tag_resolve_discogs_standalone"), 1)
+
+    def test_an_integer_valid_in_both_spaces_is_broken_by_the_title(self):
+        lookups = self._Lookups(
+            albums={77: {"id": 77, "title": "Something Else"}},
+            discogs={77: {"id": 77, "title": "Kid A", "master_id": 4242}})
+        self.assertEqual(
+            collectionscan.resolve_album_tag_id(lookups, "77", "Kid A"),
+            {"discogs_master_id": 4242})
+
+    def test_both_spaces_and_neither_title_matches_declines(self):
+        stats = {}
+        lookups = self._Lookups(
+            albums={77: {"id": 77, "title": "Nothing Like It"}},
+            discogs={77: {"id": 77, "title": "Nor This", "master_id": 4242}})
+        self.assertIsNone(collectionscan.resolve_album_tag_id(
+            lookups, "77", "Kid A", stats=stats))
+        self.assertEqual(stats.get("album_tag_resolve_title_mismatch"), 1)
+
+    def test_an_outage_is_counted_as_a_failure_not_as_a_mismatch(self):
+        """The line the whole SourceLookups contract exists to draw: a folder
+        that missed because MusicBrainz was down must not be reported as a
+        folder whose tags are wrong."""
+        stats = {}
+        self.assertIsNone(collectionscan.resolve_album_tag_id(
+            self._Lookups(fail=("mb",)), _RG_RELEASE, "X", stats=stats))
+        self.assertEqual(stats.get("album_tag_resolve_api_failures"), 1)
+
+    def test_an_unrecognised_id_format_is_counted(self):
+        stats = {}
+        self.assertIsNone(collectionscan.resolve_album_tag_id(
+            self._Lookups(), "not-an-id", "X", stats=stats))
+        self.assertEqual(stats.get("album_tag_resolve_unknown_format"), 1)
+
+
 class MemoTest(unittest.TestCase):
     """One memo per run, negatives cached, failures not."""
 
     def test_a_repeated_lookup_is_asked_once(self):
         calls = []
-        memo = collectionscan._Memo(lambda k: calls.append(k) or {"x": 1})
+        memo = collectionscan._Memo(lambda k: calls.append(k) or {"x": 1},
+                                    empty=None)
         memo("a"); memo("a"); memo("a")
         self.assertEqual(calls, ["a"])
 
@@ -665,7 +762,8 @@ class MemoTest(unittest.TestCase):
         links is re-asked once per album folder carrying it -- and those
         lookups are the expensive part of the tier."""
         calls = []
-        memo = collectionscan._Memo(lambda k: calls.append(k) or None)
+        memo = collectionscan._Memo(lambda k: calls.append(k) or None,
+                                    empty=None)
         memo("a"); memo("a")
         self.assertEqual(calls, ["a"])
 
@@ -680,7 +778,7 @@ class MemoTest(unittest.TestCase):
                 raise collectionscan.LookupFailed("transient")
             return {"x": 1}
 
-        memo = collectionscan._Memo(flaky)
+        memo = collectionscan._Memo(flaky, empty=None)
         self.assertIsNone(memo("a"))
         self.assertEqual(memo("a"), {"x": 1})
         self.assertEqual(len(calls), 2)
@@ -795,7 +893,13 @@ class FallbackReportTest(unittest.TestCase):
         self.db.init()
 
     class _Lookups:
-        """Every lookup misses, so every tag id produces a reason."""
+        """Every lookup misses, so every tag id produces a reason.
+
+        The WHOLE protocol, including the three album-level reads this suite
+        never exercises: run_scan builds the tag_id tier from whatever it is
+        handed, so a fake missing a method fails with an AttributeError the
+        moment a fixture grows an album tag rather than reporting a miss.
+        """
 
         def mb_artist(self, mb_id):
             return None
@@ -810,6 +914,15 @@ class FallbackReportTest(unittest.TestCase):
             return None
 
         def mb_release_group_xref(self, rg_id):
+            return None
+
+        def mb_release(self, release_id):
+            return None
+
+        def discogs_release(self, release_id):
+            return None
+
+        def deezer_album(self, album_id):
             return None
 
     def _run(self, tree, **kw):

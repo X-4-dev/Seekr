@@ -31,12 +31,23 @@ from starlette.testclient import TestClient
 from db import Database
 
 _MB_RG = "11111111-2222-3333-4444-555555555555"
-from sources import RemoteTrack
+from sources import RemoteTrack, SourceUnavailable
 
 
 class _FakeClient:
     """One source client: get() returns a canned body, search/resolve are
-    settable, and any of them can be made to raise."""
+    settable, and any of them can be made to raise.
+
+    `get_strict` is modelled on the REAL strict contract rather than aliased
+    to `get`, because the difference between the two is the whole point of the
+    source-lookup endpoints: a body is an answer, None is "the source holds no
+    such record", and SourceUnavailable is "the source did not answer". A fake
+    that collapsed the last two would let a 502-vs-404 regression pass.
+
+    Deezer's own not-found is HTTP 200 plus an `error` envelope, so the fake
+    reproduces `DeezerClient._answered`: code 800 is a clean miss, any other
+    envelope is a fault.
+    """
 
     def __init__(self, *, get_body=None, get_raises=False,
                  search=None, resolve=None):
@@ -50,7 +61,23 @@ class _FakeClient:
             raise RuntimeError("boom")
         return self._get_body
 
+    def get_strict(self, path, params=None):
+        if self._get_raises:
+            raise SourceUnavailable("boom")
+        body = self._get_body
+        err = (body or {}).get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            if err.get("code") == 800:
+                return None
+            raise SourceUnavailable(str(err))
+        return body
+
     def search_artists(self, q):
+        return self._search
+
+    def search_artists_strict(self, q, per_page=10):
+        if self._get_raises:
+            raise SourceUnavailable("boom")
         return self._search
 
     def resolve_artist(self, name):
@@ -1543,10 +1570,13 @@ class ScanEndpointTest(unittest.TestCase):
     """
 
     def setUp(self):
-        main._scan_state = {"running": False, "progress": None,
-                            "summary": None, "error": None}
-        if main._scan_lock.locked():          # a prior test left it held
-            main._scan_lock.release()
+        # One ScanRun backs BOTH surfaces (see collectionscan.SCAN_RUN), so
+        # resetting it here resets the /ui/scan panel too — which is the point
+        # of it being one object.
+        main.SCAN_RUN.state = {"progress": None, "summary": None,
+                               "error": None}
+        # A prior test may have left it held.
+        main.SCAN_RUN.release()
         # `sources` is a module global assigned in the lifespan, and the
         # storage backend resolves from the DB. Neither is what these tests are
         # about, and TestClient does not run the lifespan, so both are supplied
@@ -1590,11 +1620,11 @@ class ScanEndpointTest(unittest.TestCase):
     def test_a_second_scan_is_refused_while_one_runs(self):
         """Two concurrent scans would race on the same ownership writes and
         each record signatures the other's work invalidates."""
-        main._scan_lock.acquire()
+        self.assertTrue(main.SCAN_RUN.begin())
         try:
             r = self._post()
         finally:
-            main._scan_lock.release()
+            main.SCAN_RUN.release()
         self.assertEqual(r.status_code, 409)
 
     # --- validation ---------------------------------------------------------
@@ -1699,12 +1729,16 @@ class ScanEndpointTest(unittest.TestCase):
         reaching a page, so it needs a test that does not depend on the
         invariant holding.
         """
-        main._scan_state = {
-            "running": True, "progress": {"done": 1, "total": 10},
+        main.SCAN_RUN.state = {
+            "progress": {"done": 1, "total": 10},
             "summary": {"stats": {"albums_marked_owned": 1}},
             "error": "a stale error too",
         }
-        body = main.scan_status()
+        self.assertTrue(main.SCAN_RUN.begin())
+        try:
+            body = main.scan_status()
+        finally:
+            main.SCAN_RUN.release()
         self.assertTrue(body["running"])
         self.assertIsNone(body["summary"])
         self.assertIsNone(body["error"])
@@ -1714,12 +1748,14 @@ class ScanEndpointTest(unittest.TestCase):
         publishes and checks none of them is both running and carrying a
         result."""
         states = []
-        real_status = main.scan_status
 
         def slow(_sources, _db, _storage, **kwargs):
             for done in range(1, 4):
                 kwargs["progress"](done, 3)
-                states.append(dict(main._scan_state))
+                # `running` is now the lock rather than a field, so it is read
+                # the way scan_status reads it: lock first, then state.
+                states.append((main.SCAN_RUN.running,
+                               dict(main.SCAN_RUN.state)))
             return {"stats": {}}
 
         with patch.object(main.collectionscan, "run_scan",
@@ -1728,17 +1764,51 @@ class ScanEndpointTest(unittest.TestCase):
         with patch.object(main.collectionscan, "run_scan", side_effect=slow):
             self._post()
         self.assertTrue(states)
-        for state in states:
-            if state["running"]:
+        for running, state in states:
+            if running:
                 self.assertIsNone(state["summary"])
                 self.assertIsNone(state["error"])
+
+    # --- cancelling ---------------------------------------------------------
+
+    def test_cancelling_an_idle_scan_is_409(self):
+        self.assertEqual(self.client.post("/scan/cancel").status_code, 409)
+
+    def test_a_cancel_reaches_the_runner_as_should_stop(self):
+        """The endpoint sets a flag; the runner polls it. Asserting the wiring
+        rather than the flag is what catches an endpoint that sets a field
+        nothing reads."""
+        seen = {}
+
+        def _capture(_sources, _db, _storage, **kwargs):
+            seen["should_stop"] = kwargs.get("should_stop")
+            return {"stats": {}}
+
+        with patch.object(main.collectionscan, "run_scan",
+                          side_effect=_capture):
+            self._post()
+        self.assertIsNotNone(seen["should_stop"])
+        self.assertFalse(seen["should_stop"]())
+        main.SCAN_RUN.cancelled.set()
+        try:
+            self.assertTrue(seen["should_stop"]())
+        finally:
+            main.SCAN_RUN.cancelled.clear()
+
+    def test_status_reports_that_a_stop_was_asked_for(self):
+        self.assertTrue(main.SCAN_RUN.begin())
+        try:
+            self.assertEqual(self.client.post("/scan/cancel").status_code, 202)
+            self.assertTrue(main.scan_status()["cancelling"])
+        finally:
+            main.SCAN_RUN.release()
 
     def test_the_lock_is_released_even_when_the_run_raises(self):
         """Otherwise one failure wedges the endpoint until a restart."""
         with patch.object(main.collectionscan, "run_scan",
                           side_effect=RuntimeError("boom")):
             self._post()
-        self.assertFalse(main._scan_lock.locked())
+        self.assertFalse(main.SCAN_RUN.running)
         with patch.object(main.collectionscan, "run_scan",
                           return_value={"stats": {}}):
             self.assertEqual(self._post().status_code, 202)

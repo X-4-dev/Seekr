@@ -176,13 +176,38 @@ class DiscogsClient(BaseClient):
     # ------------------------------------------------------------------
 
     def search_artists(self, query: str, per_page: int = 10) -> list[dict]:
-        data = self.get(
+        return self._shape_artist_hits(self.get(
             "/database/search",
             params={"q": query, "type": "artist", "per_page": per_page},
-        ) or {}
+        ))
 
+    def search_artists_strict(self, query: str,
+                              per_page: int = 10) -> list[dict]:
+        """`search_artists`, but raising SourceUnavailable when Discogs did
+        not answer instead of returning an empty list.
+
+        `search_artists` cannot tell "Discogs holds nobody by that name" from
+        "Discogs is down": both are []. That is the right contract for the UI
+        search box, which shows no results either way, and the wrong one for
+        the collection scan, where an empty result is recorded as evidence
+        that a folder names nobody and the folder is then reported unresolved
+        for the run. See BaseClient.get_json_strict and SourceUnavailable.
+        """
+        return self._shape_artist_hits(self.get_strict(
+            "/database/search",
+            params={"q": query, "type": "artist", "per_page": per_page},
+        ))
+
+    @staticmethod
+    def _shape_artist_hits(data: Optional[dict]) -> list[dict]:
+        """Search results as `{discogs_id, name, thumb}`, ranked as returned.
+
+        One shaper for both search entry points: the only difference between
+        them is what an unanswered request does, and that must not also become
+        two spellings of the result.
+        """
         results = []
-        for r in data.get("results", []):
+        for r in (data or {}).get("results", []):
             rid = r.get("id")
             if not rid:
                 continue
