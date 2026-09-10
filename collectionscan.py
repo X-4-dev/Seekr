@@ -1116,18 +1116,30 @@ def _with_track_signal(storage_backend, reldir: str, inv, stats):
     """`inv` again, this time carrying the per-track titles and durations.
 
     The scan's main pass reads every folder WITHOUT the track signal, because
-    nothing on that pass consumes it and it is 87% of the cost of reading a
-    folder. This is the one path that does consume it -- an artist is about to
-    be added, and the titles and durations are the only evidence identity-proof
-    stage 3 has -- so the folder is read once more, for real.
+    nothing on that pass consumes it and it is the bulk of the cost of reading
+    a folder -- 87% measured on the production collection, 74% on a local SSD.
+    This is the one path that DOES consume it: an artist is about to be added,
+    and the titles and durations are the only evidence identity-proof stage 3
+    has, so the folder is read once more, for real.
 
-    **The re-read costs about 1.15x a full read of that folder**, because the
+    **The overhead is exactly one lean read**, the superseded one, because the
     signature, the sample tags and the file manifest are computed a second time
-    and thrown away. That is deliberate: avoiding it needs a second protocol
-    method returning only the signal, and doubling the storage seam to save
-    13% on the rarest path is the wrong trade. On a library that is already
-    largely owned this runs for a handful of folders in a run; on a greenfield
-    import it runs for all of them, which is the case that pays the 13%.
+    and thrown away. Its size relative to a full read is whatever the track
+    signal ISN'T, so it moves with the storage: measured +0.215s (+14%) per
+    added folder on the production collection, +13.3ms (+39%) on a local SSD.
+    Quote it as "one lean read", never as a fixed percentage.
+
+    That is deliberate. Avoiding it needs a second protocol method returning
+    only the signal, and doubling the storage seam to save one lean read on the
+    rarest path is the wrong trade -- **and the comparison that matters is not
+    against the read but against the ADD**, which then resolves cross-references
+    by name, creates the row and runs an initial sync of the whole discography
+    against rate-limited sources. One production add measured 771s. A fifth of
+    a second beside that is not the thing to optimise.
+
+    On a library that is already largely owned this runs for a handful of
+    folders in a run. A greenfield import pays it for every folder -- and is
+    dominated by those same adds, so it is noise there too.
 
     **Narrowed to the albums `inv` already holds.** Under `--incremental` the
     caller has filtered `inv` down to the CHANGED albums, and the reference set
