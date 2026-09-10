@@ -7,9 +7,15 @@
   downloader. Updated automatically every minute.
 </p>
 
+{# Where the panel announces a page change. It lives OUT here, not in the
+   partial: the partial replaces itself wholesale, and a live region destroyed
+   along with the content it was announcing does not reliably announce
+   anything. The partial writes into it with an out-of-band swap. #}
+<span id="activity-announce" class="sr-only" role="status" aria-live="polite"></span>
+
 {# Load on page open, then auto-refresh every 60s. The partial carries the
-   hx-trigger="every 60s" on the replacement div so the poll continues after
-   the first swap. #}
+   hx-trigger on the replacement div so the poll continues after the first swap
+   — and turns it off while the operator is reading back through the pages. #}
 <div id="import-activity" hx-get="/ui/partials/import-activity"
      hx-trigger="load" hx-swap="outerHTML"></div>
 {% endblock %}

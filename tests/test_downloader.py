@@ -335,6 +335,32 @@ class StatsTest(unittest.TestCase):
         downloader.stats("http://host:8265/", "k", http=http)
         self.assertNotIn("?", http.calls[0][1])
 
+    def test_limit_is_forwarded_as_query_param(self):
+        # How deep the recent imports/review/failures lists come back, for a UI
+        # that pages through them.
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "totals": {},
+                         "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", limit=250, http=http)
+        self.assertEqual(http.calls[0][1],
+                         "http://host:8265/api/stats?limit=250")
+
+    def test_window_and_limit_are_both_forwarded(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "totals": {},
+                         "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", window="30d", limit=50,
+                         http=http)
+        self.assertEqual(http.calls[0][1],
+                         "http://host:8265/api/stats?window=30d&limit=50")
+
+    def test_no_limit_omits_query_param(self):
+        # An absent limit must not be sent as one: Soularr's own default is the
+        # 25 the panel has always rendered, and spelling it here would put the
+        # number in two places.
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "totals": {},
+                         "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", http=http)
+        self.assertNotIn("limit", http.calls[0][1])
+
 
 class QueueTest(unittest.TestCase):
     """downloader.queue() — like status(), it never raises: an unset URL, a

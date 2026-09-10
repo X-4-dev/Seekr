@@ -463,40 +463,64 @@ def _ensure_beets_config(config_dir):
         logger.exception("beets: could not seed config into %s", config_dir)
 
 
-def review_queue_snapshot(review_dir):
+def review_queue_snapshot(review_dir, limit=None):
     """
     List the album folders currently sitting in `review_dir` (needs_review_dir):
     the LIVE manual-import queue. Unlike the stats-history "review" list, an album
     an operator has since imported (and thus removed from the folder) drops off.
 
-    Returns {"configured": bool, "albums": [...]}, albums newest-parked first,
-    each carrying the folder name, file/audio counts, total bytes, and the
-    parked-at folder mtime (stats TS format, so UIs can render it like
-    recorded_at). A falsy review_dir reports configured=False; a configured but
-    missing/unreadable dir is an empty queue. Best-effort and read-only — this
-    feeds an API endpoint, so OS errors yield an empty/partial listing, never an
-    exception.
+    Returns {"configured": bool, "albums": [...], "total": int}, albums
+    newest-parked first, each carrying the folder name, file/audio counts, total
+    bytes, and the parked-at folder mtime (stats TS format, so UIs can render it
+    like recorded_at). A falsy review_dir reports configured=False; a configured
+    but missing/unreadable dir is an empty queue. Best-effort and read-only —
+    this feeds an API endpoint, so OS errors yield an empty/partial listing,
+    never an exception.
+
+    `limit` caps the LIST only; `total` always reports the real queue depth. Both
+    matter: the Import activity page pages through the list, while the Downloader
+    panel renders a "Needs review" count from the same payload, and a count
+    derived from a truncated list would silently stick at the limit.
+
+    Ordering is settled from folder mtimes BEFORE anything is walked, so a
+    truncated folder costs one getmtime rather than a recursive walk. That is the
+    point of the cap: each of these folders holds a whole album, and this runs on
+    every 60s poll of every stack.
     """
     if not review_dir:
-        return {"configured": False, "albums": []}
-    result = {"configured": True, "albums": []}
+        return {"configured": False, "albums": [], "total": 0}
+    result = {"configured": True, "albums": [], "total": 0}
     try:
         entries = os.listdir(review_dir)
     except OSError:
         return result
-    albums = []
+    parked = []
     for name in entries:
         folder = os.path.join(review_dir, name)
         if not os.path.isdir(folder):
             continue
+        try:
+            mtime = os.path.getmtime(folder)
+        except OSError:
+            # Undatable, so it sorts last — as it did when the sort key was a
+            # parked_at of None.
+            mtime = None
+        parked.append((name, folder, mtime))
+    result["total"] = len(parked)
+    parked.sort(key=lambda p: (p[2] is not None, p[2] or 0), reverse=True)
+    if limit is not None:
+        parked = parked[:limit]
+    albums = []
+    for name, folder, mtime in parked:
         files = audio = 0
         total_bytes = 0
         parked_at = None
-        try:
-            parked_at = datetime.fromtimestamp(
-                os.path.getmtime(folder)).strftime("%Y-%m-%dT%H:%M:%S")
-        except (OSError, OverflowError, ValueError):
-            pass
+        if mtime is not None:
+            try:
+                parked_at = datetime.fromtimestamp(mtime).strftime(
+                    "%Y-%m-%dT%H:%M:%S")
+            except (OverflowError, ValueError, OSError):
+                pass
         for root, _dirs, names in os.walk(folder):
             for fname in names:
                 files += 1
@@ -514,7 +538,6 @@ def review_queue_snapshot(review_dir):
             "bytes": total_bytes,
             "parked_at": parked_at,
         })
-    albums.sort(key=lambda a: a["parked_at"] or "", reverse=True)
     result["albums"] = albums
     return result
 

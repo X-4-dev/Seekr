@@ -826,6 +826,12 @@ counts, size, parked time) — re-scanned per request, so albums you resolve by
 hand drop off on the next poll. The stats DB's `needs_review` outcomes remain as
 history alongside it.
 
+`review_dir.albums` is capped at `?limit=` (default 25); **`review_dir.total` is
+the whole parked queue** and is the field to render a backlog count from — the
+listing is only as deep as the caller asked for. Ordering is settled from folder
+mtimes before any folder is walked, so a folder past the cap costs one
+`getmtime` rather than a recursive walk of a whole album.
+
 **Requirements & setup.**
 
 - Set `processed_dir` **and** `needs_review_dir`; if either is missing Soularr logs
@@ -1009,7 +1015,7 @@ python -m soularr.api --config-dir /data --var-dir /data
 |---|---|---|---|
 | `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
 | `GET` | `/api/queue` | key¹ | Live per-album download state (**new in this version**) |
-| `GET` | `/api/stats` | key¹ | Stats DB overview — windowed totals plus `quality`, `peers`, `runs` (the per-run history, including the in-progress run), `imports`, `review` and `failures`. Requires `enable_stats = true`; reports `exists: false` with empty sections when the DB isn't there, rather than erroring. |
+| `GET` | `/api/stats` | key¹ | Stats DB overview — windowed totals plus `quality`, `peers`, `runs` (the per-run history, including the in-progress run), `imports`, `review` and `failures`. Takes `?window=` and `?limit=` (see below). Requires `enable_stats = true`; reports `exists: false` with empty sections when the DB isn't there, rather than erroring. |
 | `GET` | `/stream` | key¹ | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
@@ -1024,6 +1030,16 @@ are refused outright when no key is configured, unless
 `allow_unauthenticated_control` opts in. (Earlier revisions of this table described `/api/stats` and `/stream` as
 open; that has not been true since they were gated, and `/api/queue` is gated
 for the same reason — it carries artist and album titles.)
+
+**`GET /api/stats` query params.** `?window=` (`24h`/`7d`/`30d`/`all`, default
+`7d`) scopes the *aggregate* panels — totals, `quality`, `peers`. `?limit=`
+(1–250, default 25) sets how many rows the *recent* lists carry: `imports`,
+`review`, `failures` and `review_dir.albums`, which are deliberately one knob
+because they are four views of one recent-history depth. `runs` has its own
+fixed depth and neither param touches it. Both params are clamped and defaulted
+rather than validated — a junk value never fails the fetch — so a consumer need
+not sanitise what it forwards, and an older Soularr that ignores `?limit=`
+simply serves the default 25.
 
 **`GET /api/queue`** — the live per-album queue snapshot, for a consumer that wants to
 show *which* album is doing what rather than only how many are admitted. The daemon

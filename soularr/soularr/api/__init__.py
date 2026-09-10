@@ -386,12 +386,18 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         # Wall-clock window for the aggregate panels; stats_overview normalises an
         # absent/invalid value back to the default, so no validation is needed here.
         window = request.args.get("window", stats.DEFAULT_WINDOW)
-        payload = stats.stats_overview(db_path, window=window)
+        # Depth of the recent lists, for a UI that pages through them. Clamped
+        # (and defaulted) by stats.recent_limit, which likewise tolerates junk —
+        # neither param may fail a stats fetch over what a caller typed.
+        limit = stats.recent_limit(request.args.get("limit"))
+        payload = stats.stats_overview(db_path, window=window, limit=limit)
         # Live review queue: the actual needs_review_dir contents, re-scanned per
         # request. Unlike the stats-history "review" section, an album the
         # operator has manually imported (removed from the folder) drops off.
+        # Capped to the same depth: this one walks the folders it lists, so an
+        # uncapped listing is the most expensive thing in the response.
         payload["review_dir"] = beets_import.review_queue_snapshot(
-            _resolve_needs_review_dir(app.config["CONFIG_DIR"])
+            _resolve_needs_review_dir(app.config["CONFIG_DIR"]), limit=limit
         )
         return jsonify(payload)
 

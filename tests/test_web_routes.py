@@ -2143,6 +2143,344 @@ class EmptyStateActionTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportActivityPagingTest(_RouteFixture):
+    """The three Import-activity widgets page 25 rows at a time. The page
+    numbers live in the URL, not the browser: the container replaces itself
+    every 60s, so any state the markup did not carry would be wiped a minute
+    after the operator set it."""
+
+    PAGE = web._ACTIVITY_PAGE_SIZE
+
+    def _stats(self, imports=0, review=0, failures=0, review_dir=None):
+        payload = {
+            "configured": True, "reachable": True, "ok": True, "exists": True,
+            "imports": [{"artist": f"Import {i}", "title": "T", "year": 2020,
+                         "filetype": "flac", "bytes": 1,
+                         "recorded_at": f"2026-06-25T12:00:{i:02d}"}
+                        for i in range(imports)],
+            "review": [{"artist": f"Review {i}", "title": "T", "year": 2020,
+                        "filetype": "flac", "bytes": 1,
+                        "recorded_at": f"2026-06-25T11:00:{i:02d}"}
+                       for i in range(review)],
+            "failures": [{"artist": f"Failure {i}", "title": "T",
+                          "outcome": "no_match",
+                          "recorded_at": f"2026-06-25T10:00:{i:02d}"}
+                         for i in range(failures)],
+        }
+        if review_dir is not None:
+            payload["review_dir"] = review_dir
+        return payload
+
+    def _get(self, stats, query=""):
+        with patch.object(web.downloader, "stats", return_value=stats):
+            r = self.client.get("/ui/partials/import-activity" + query,
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        return r.text
+
+    def test_a_long_list_renders_only_one_page(self):
+        text = self._get(self._stats(imports=60))
+        self.assertIn("Import 0", text)
+        self.assertIn(f"Import {self.PAGE - 1}", text)
+        self.assertNotIn(f"Import {self.PAGE}", text)
+
+    def test_the_second_page_holds_the_next_rows(self):
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertNotIn("Import 0<", text)
+        self.assertIn(f"Import {self.PAGE}", text)
+        self.assertIn(f"Import {2 * self.PAGE - 1}", text)
+
+    def test_the_counter_names_the_rows_on_screen(self):
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertIn("26–50 of 60", text)
+
+    def test_a_page_past_the_end_snaps_to_the_last_one(self):
+        # Rows drop off the bottom as new ones arrive, so a Next link an
+        # operator clicks a minute later can point past the end. That must show
+        # the last page, not an empty table.
+        text = self._get(self._stats(imports=60), "?imports_page=99")
+        self.assertIn("51–60 of 60", text)
+        self.assertIn("Import 59", text)
+
+    def test_a_junk_page_falls_back_to_the_first(self):
+        for junk in ("?imports_page=abc", "?imports_page=-4", "?imports_page="):
+            with self.subTest(junk=junk):
+                text = self._get(self._stats(imports=60), junk)
+                self.assertIn("1–25 of 60", text)
+
+    def test_a_section_that_fits_has_no_pager(self):
+        # A single-stack deployment with a handful of imports must look exactly
+        # as it did before paging existed.
+        text = self._get(self._stats(imports=3))
+        self.assertNotIn("Next", text)
+        self.assertNotIn("of 3", text)
+
+    def test_the_pager_ends_are_inert_but_still_present(self):
+        """Removing the end button loses a keyboard user's place: htmx restores
+        focus to an element with the SAME id after a swap, and the id it is
+        looking for is the button that just vanished. Kept in the document and
+        marked aria-disabled instead, it stays focusable, is announced as
+        unavailable, and does nothing when pressed -- it carries no hx-get."""
+        first = self._get(self._stats(imports=60))
+        self.assertIn('id="activity-pager-imports-prev"', first)
+        self.assertIn('id="activity-pager-imports-next"', first)
+        self.assertEqual(first.count('aria-disabled="true"'), 1)  # Prev only
+
+        last = self._get(self._stats(imports=60), "?imports_page=3")
+        self.assertIn('id="activity-pager-imports-prev"', last)
+        self.assertIn('id="activity-pager-imports-next"', last)
+        self.assertEqual(last.count('aria-disabled="true"'), 1)   # Next only
+
+    def test_a_middle_page_has_two_live_buttons(self):
+        middle = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertNotIn('aria-disabled="true"', middle)
+
+    def test_an_inert_end_button_cannot_be_clicked_into_a_request(self):
+        # No hx-get on the disabled end, so a click (or an Enter on the focus
+        # htmx just restored to it) is genuinely a no-op rather than a request
+        # for a page that does not exist.
+        first = self._get(self._stats(imports=60))
+        pager = first.split('<nav class="pager"')[1].split("</nav>")[0]
+        prev = pager.split('id="activity-pager-imports-prev"')[1].split(">")[0]
+        self.assertNotIn("hx-get", prev)
+
+    def test_paging_one_section_carries_the_others_pages(self):
+        # Every link rebuilds the WHOLE container, so a link that omitted the
+        # other two sections' pages would reset them to 1.
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?imports_page=2&failures_page=2")
+        self.assertIn("imports_page=3&amp;review_page=1&amp;failures_page=2",
+                      text)
+        self.assertIn("imports_page=2&amp;review_page=1&amp;failures_page=3",
+                      text)
+
+    def test_the_auto_poll_url_keeps_the_current_pages(self):
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertIn(
+            'hx-get="/ui/partials/import-activity'
+            '?imports_page=2&amp;review_page=1&amp;failures_page=1"', text)
+
+    def test_the_live_review_queue_pages_too(self):
+        review_dir = {"configured": True, "total": 60, "albums": [
+            {"folder": f"Parked {i}", "files": 1, "audio_files": 1,
+             "bytes": 1, "parked_at": f"2026-07-01T09:00:{i:02d}"}
+            for i in range(60)]}
+        text = self._get(self._stats(review_dir=review_dir),
+                         "?review_page=2")
+        self.assertIn("Parked 25", text)
+        self.assertNotIn("Parked 24<", text)
+        self.assertIn("26–50 of 60", text)
+
+    def test_the_stats_history_review_list_pages_too(self):
+        text = self._get(self._stats(review=60), "?review_page=2")
+        self.assertIn("Review 25", text)
+        self.assertIn("26–50 of 60", text)
+
+    def test_a_review_queue_deeper_than_the_fetch_says_so(self):
+        # review_dir.total is the real folder count; albums is capped at the
+        # depth Seekr asked for. Paging the capped list while silently implying
+        # it is the whole queue would misreport the backlog.
+        review_dir = {"configured": True, "total": 900, "albums": [
+            {"folder": f"Parked {i}", "files": 1, "audio_files": 1,
+             "bytes": 1, "parked_at": f"2026-07-01T09:00:{i % 60:02d}"}
+            for i in range(web._ACTIVITY_DEPTH)]}
+        text = self._get(self._stats(review_dir=review_dir))
+        self.assertIn("900", text)
+
+    def test_a_malformed_payload_does_not_break_the_render(self):
+        # _parse_json only guarantees the TOP level is a dict; every section
+        # inside it is whatever answered the request, and a misrouted URL can
+        # reach some other server entirely. The template used to shrug all of
+        # this off as Jinja Undefined — paging it in Python must not turn a
+        # junk body into a 500 on a read-only panel.
+        junk = [
+            {"review_dir": "not-a-dict"},
+            {"review_dir": ["not", "a", "dict"]},
+            {"imports": "a string"},
+            {"failures": 7},
+            {"review_dir": {"configured": True, "albums": "nope"}},
+            {"review_dir": {"configured": True, "total": "many", "albums": [
+                {"folder": "Parked", "files": 1, "audio_files": 1, "bytes": 1,
+                 "parked_at": "2026-07-01T09:00:00"}]}},
+        ]
+        for extra in junk:
+            with self.subTest(extra=extra):
+                stats = {**self._stats(imports=2, failures=2), **extra}
+                with patch.object(web.downloader, "stats",
+                                  return_value=stats):
+                    r = self.client.get("/ui/partials/import-activity",
+                                        headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
+    def _two_stacks(self):
+        """Register two download stacks and answer /api/stats per stack, so the
+        route drives the REAL fleet merge rather than a hand-built pool."""
+        self.db.upsert_worker("stack-a", base_url="http://a")
+        self.db.upsert_worker("stack-b", base_url="http://b")
+
+        def _stats(base_url, api_key, *, window=None, limit=None, **kw):
+            tag = "a" if base_url == "http://a" else "b"
+            when = "10" if tag == "a" else "11"
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "totals": {},
+                "imports": [{"artist": f"Import {tag}", "title": "T",
+                             "year": 2020, "filetype": "flac", "bytes": 1,
+                             "recorded_at": f"2026-06-25T{when}:00:00"}],
+                "review": [],
+                "failures": [{"artist": f"Failure {tag}", "title": "T",
+                              "outcome": "no_match",
+                              "recorded_at": f"2026-06-25T{when}:00:00"}],
+                "review_dir": {"configured": True, "total": 450, "albums": [
+                    {"folder": f"Parked on {tag}", "files": 1,
+                     "audio_files": 1, "bytes": 1,
+                     "parked_at": f"2026-07-01T{when}:00:00"}]},
+            }
+        return _stats
+
+    def test_a_fleet_names_the_stack_each_row_came_from(self):
+        # fleet.stats tags every merged row with its worker, and until now
+        # nothing rendered it. On the review queue especially the tag IS the
+        # instruction: the remedy is `beet import` on one named box.
+        with patch.object(web.downloader, "stats", self._two_stacks()):
+            r = self.client.get("/ui/partials/import-activity",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.count("<th>Stack</th>"), 3)
+        self.assertIn("stack-a", r.text)
+        self.assertIn("stack-b", r.text)
+
+    def test_both_stacks_review_folders_reach_the_page(self):
+        # The gap this closes: the queue used to come from one representative
+        # stack, so a backlog piling up on the other was invisible.
+        with patch.object(web.downloader, "stats", self._two_stacks()):
+            r = self.client.get("/ui/partials/import-activity",
+                                headers=_HEADERS)
+        self.assertIn("Parked on a", r.text)
+        self.assertIn("Parked on b", r.text)
+        # The backlog line reports the FLEET's queue: 450 parked on each stack,
+        # of which two folders were listed.
+        self.assertIn("900 parked in total", r.text)
+        self.assertIn("the newest 2 are listed here", r.text)
+
+    def test_a_single_stack_gets_no_stack_column(self):
+        # One stack means the answer is always the same one, and a column of
+        # identical values is noise. Zero registered stacks is the legacy
+        # single-SOULARR_URL deployment, where rows carry no worker at all.
+        for registered in (0, 1):
+            with self.subTest(registered=registered):
+                if registered:
+                    self.db.upsert_worker("only", base_url="http://a")
+                text = self._get(self._stats(imports=2))
+                self.assertNotIn("<th>Stack</th>", text)
+
+    # ── the 60s poll, while someone is reading back ──────────────────────
+
+    def _deep_review(self, listed=60, total=900):
+        return {"configured": True, "total": total, "albums": [
+            {"folder": f"Parked {i:02d}", "files": 1, "audio_files": 1,
+             "bytes": 1, "parked_at": f"2026-07-01T09:{i % 60:02d}:00"}
+            for i in range(listed)]}
+
+    def test_page_one_everywhere_keeps_the_poll_live(self):
+        text = self._get(self._stats(imports=60))
+        self.assertIn('hx-trigger="every 60s"', text)
+        self.assertNotIn("Live updates paused", text)
+
+    def test_reading_back_pauses_the_poll(self):
+        # Offset paging over a list that grows underneath it: two imports
+        # landing while you read page 3 shift every row down by two, so you
+        # re-read a couple and two slip past unseen. Someone on page 1 wants
+        # live data; someone on page 3 is reading history.
+        text = self._get(self._stats(imports=60), "?imports_page=3")
+        self.assertIn('hx-trigger="none"', text)
+        self.assertNotIn('hx-trigger="every 60s"', text)
+        self.assertIn("Live updates paused", text)
+
+    def test_any_section_off_page_one_pauses_the_whole_panel(self):
+        # The container is swapped as one, so the poll cannot be live for one
+        # widget and paused for another.
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?failures_page=2")
+        self.assertIn('hx-trigger="none"', text)
+
+    def test_the_pause_notice_offers_the_way_back_to_live(self):
+        text = self._get(self._stats(imports=60), "?imports_page=3")
+        # The bare partial URL IS the page-1 state, and resuming the poll is
+        # what returning to it does.
+        self.assertIn('hx-get="/ui/partials/import-activity"', text)
+
+    def test_returning_to_page_one_resumes_the_poll(self):
+        text = self._get(self._stats(imports=60), "?imports_page=1")
+        self.assertIn('hx-trigger="every 60s"', text)
+
+    # ── the two denominators on the review widget ────────────────────────
+
+    def test_a_truncated_review_queue_labels_both_numbers(self):
+        # "1-25 of 60" (rows fetched) sat next to "of 900" (folders parked)
+        # with nothing saying they counted different things.
+        text = self._get(self._stats(review_dir=self._deep_review()))
+        self.assertIn("1–25 of 60 listed", text)
+        self.assertIn("900 parked in total", text)
+        self.assertIn("the newest 60 are listed here", text)
+
+    def test_an_untruncated_queue_says_nothing_extra(self):
+        text = self._get(self._stats(
+            review_dir=self._deep_review(listed=60, total=60)))
+        self.assertIn("1–25 of 60", text)
+        self.assertNotIn("listed", text)
+        self.assertNotIn("parked in total", text)
+
+    # ── keyboard and screen-reader handling of the swap ──────────────────
+
+    def test_a_pager_click_announces_the_new_page(self):
+        text = self._get(self._stats(imports=60),
+                         "?imports_page=2&announce=imports")
+        self.assertIn('hx-swap-oob="true"', text)
+        self.assertIn('role="status"', text)
+        self.assertIn("Recently imported, page 2 of 3", text)
+
+    def test_the_auto_poll_announces_nothing(self):
+        # The container re-fetches every 60s. An announcement on that path
+        # would read the page position aloud once a minute, forever.
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertNotIn('hx-swap-oob', text)
+        # ...and the poll URL the swapped container carries must not ask for
+        # one either, or the first poll after a click would announce again.
+        self.assertNotIn("announce", text.split('hx-trigger')[0])
+
+    def test_the_pager_links_ask_for_an_announcement(self):
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?imports_page=2")
+        self.assertIn("announce=imports", text)
+        self.assertIn("announce=failures", text)
+
+    def test_pager_buttons_carry_stable_ids_so_focus_survives_the_swap(self):
+        # htmx restores focus after a swap to an element with the same id.
+        # Without one, every Next click drops a keyboard user back to the top
+        # of the document and paging twice in a row is impossible.
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertIn('id="activity-pager-imports-next"', text)
+        self.assertIn('id="activity-pager-imports-prev"', text)
+
+    def test_the_page_hosts_a_persistent_live_region(self):
+        # The announcement is swapped out-of-band into a region that OUTLIVES
+        # the container; a live region replaced along with its content does not
+        # reliably announce anything.
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="activity-announce"', r.text)
+        self.assertIn('aria-live="polite"', r.text)
+
+    def test_the_fetch_asks_for_the_paging_depth(self):
+        # 25 rows would leave nothing to page through.
+        with patch.object(web.fleet, "stats",
+                          return_value=self._stats()) as spy:
+            self.client.get("/ui/partials/import-activity", headers=_HEADERS)
+        self.assertEqual(spy.call_args.kwargs["limit"], web._ACTIVITY_DEPTH)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class ConfirmDialogTest(_RouteFixture):
     """One confirmation language (#16): forms declare `data-confirm` and the
     shared #modal dialog in base.html handles it. No native confirm() remains,
@@ -4541,6 +4879,54 @@ class RoleAccessTest(_RouteFixture):
         self.assertIn("downloader-stats?window=30d", r.text)
         # The retired run-centric UI is gone.
         self.assertNotIn("Recent runs", r.text)
+
+    def test_needs_review_count_is_the_whole_queue_not_the_listed_page(self):
+        # review_dir.albums is capped at the depth the caller asked for; the
+        # panel's counter must read review_dir.total instead, or a backlog of
+        # 900 parked albums reports as whatever the cap happened to be.
+        self._login("admin", "adminpass1")
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "window": window,
+                "totals": {"imported": 3, "failed": 1, "needs_review": 5,
+                           "bytes_downloaded": 1234},
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+                "review_dir": {"configured": True, "total": 900, "albums": [
+                    {"folder": f"Parked {i}", "files": 1, "audio_files": 1,
+                     "bytes": 1, "parked_at": "2026-07-01T09:00:00"}
+                    for i in range(25)]},
+            }
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get("/ui/partials/downloader-stats")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<strong>900</strong>", r.text)
+        self.assertNotIn("<strong>25</strong>", r.text)
+
+    def test_needs_review_count_falls_back_for_an_older_payload(self):
+        # An older Soularr sends review_dir without `total`; the listing itself
+        # is then the whole queue.
+        self._login("admin", "adminpass1")
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "window": window,
+                "totals": {"imported": 3, "failed": 1, "needs_review": 5,
+                           "bytes_downloaded": 1234},
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+                "review_dir": {"configured": True, "albums": [
+                    {"folder": "Parked", "files": 1, "audio_files": 1,
+                     "bytes": 1, "parked_at": "2026-07-01T09:00:00"}]},
+            }
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get("/ui/partials/downloader-stats")
+        self.assertIn("<strong>1</strong>", r.text)
 
     def test_downloader_stats_rejects_invalid_window(self):
         self._login("admin", "adminpass1")

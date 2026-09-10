@@ -742,7 +742,7 @@ class FleetStatsShapeTest(_DBFixture):
         self.db.upsert_worker("s2", base_url="http://b")
 
     def _fn(self, a_extra, b_extra):
-        def fn(base_url, api_key, window=None, **kw):
+        def fn(base_url, api_key, window=None, limit=None, **kw):
             extra = a_extra if base_url == "http://a" else b_extra
             return {**self._BASE, **extra}
         return fn
@@ -773,6 +773,124 @@ class FleetStatsShapeTest(_DBFixture):
         got = fleet.stats(self.db, _FakeSettings(),
                           stats_fn=self._fn({"imports": a}, {"imports": b}))
         self.assertEqual(len(got["imports"]), 5)
+
+    def test_the_limit_is_forwarded_to_every_worker(self):
+        seen = []
+
+        def fn(base_url, api_key, window=None, limit=None, **kw):
+            seen.append(limit)
+            return {**self._BASE}
+
+        fleet.stats(self.db, _FakeSettings(), limit=250, stats_fn=fn)
+        self.assertEqual(seen, [250, 250])
+
+    def test_a_limit_caps_the_merged_list_instead_of_one_stacks_depth(self):
+        """Without a limit the merge keeps the longest single stack's list, so
+        the panel never grows N times taller than it was designed for. A caller
+        that pages has asked for a depth outright: give it the FLEET's newest N,
+        not one stack's worth of them."""
+        a = [{"title": f"a{i}", "recorded_at": f"2026-08-31T0{i}:00:00"}
+             for i in range(5)]
+        b = [{"title": f"b{i}", "recorded_at": f"2026-08-31T1{i}:00:00"}
+             for i in range(5)]
+        got = fleet.stats(self.db, _FakeSettings(), limit=8,
+                          stats_fn=self._fn({"imports": a}, {"imports": b}))
+        self.assertEqual(len(got["imports"]), 8)
+
+    def test_a_limit_never_pads_beyond_what_the_stacks_returned(self):
+        got = fleet.stats(self.db, _FakeSettings(), limit=250,
+                          stats_fn=self._fn(
+                              {"imports": [{"title": "a",
+                                            "recorded_at": "2026-08-31T01:00"}]},
+                              {"imports": []}))
+        self.assertEqual(len(got["imports"]), 1)
+
+    def test_the_stats_history_review_list_is_merged_like_the_others(self):
+        """`review` was the one recent list left un-merged, so the panel showed
+        one stack's manual-import history as though it were the fleet's."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            {"review": [{"title": "A1", "recorded_at": "2026-08-31T10:00"},
+                        {"title": "A2", "recorded_at": "2026-08-31T08:00"}]},
+            {"review": [{"title": "B1", "recorded_at": "2026-08-31T11:00"},
+                        {"title": "B2", "recorded_at": "2026-08-31T09:00"}]},
+        ))
+        # The fleet's newest N, interleaved, N being one stack's depth -- the
+        # same cap the imports feed keeps, for the same reason.
+        self.assertEqual([r["title"] for r in got["review"]], ["B1", "A1"])
+        self.assertEqual([r["worker"] for r in got["review"]], ["s2", "s1"])
+
+    def _review_dir(self, folders, total=None, configured=True):
+        albums = [{"folder": f, "files": 1, "audio_files": 1, "bytes": 1,
+                   "parked_at": p} for f, p in folders]
+        rd = {"configured": configured, "albums": albums}
+        if total is not None:
+            rd["total"] = total
+        return {"review_dir": rd}
+
+    def test_the_live_review_queue_is_merged_across_stacks(self):
+        """The queue is a to-do list of folders an operator must go and import
+        by hand. Showing one stack's folder while another quietly accumulates
+        its own is how a backlog goes unnoticed."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            self._review_dir([("A - Old", "2026-09-01T08:00:00")], total=1),
+            self._review_dir([("B - New", "2026-09-02T08:00:00")], total=1),
+        ))
+        self.assertEqual([a["folder"] for a in got["review_dir"]["albums"]],
+                         ["B - New", "A - Old"])
+
+    def test_a_merged_queue_names_the_stack_each_folder_is_on(self):
+        # The remedy is `beet import` on ONE box; a row that does not say which
+        # is not actionable.
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            self._review_dir([("A - Old", "2026-09-01T08:00:00")], total=1),
+            self._review_dir([("B - New", "2026-09-02T08:00:00")], total=1),
+        ))
+        self.assertEqual([a["worker"] for a in got["review_dir"]["albums"]],
+                         ["s2", "s1"])
+
+    def test_the_queue_total_is_summed_across_stacks(self):
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            self._review_dir([("A - Old", "2026-09-01T08:00:00")], total=400),
+            self._review_dir([("B - New", "2026-09-02T08:00:00")], total=500),
+        ))
+        self.assertEqual(got["review_dir"]["total"], 900)
+
+    def test_a_stack_without_a_review_dir_contributes_nothing(self):
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            self._review_dir([("A - Old", "2026-09-01T08:00:00")], total=1),
+            self._review_dir([], total=0, configured=False),
+        ))
+        self.assertTrue(got["review_dir"]["configured"])
+        self.assertEqual([a["folder"] for a in got["review_dir"]["albums"]],
+                         ["A - Old"])
+        self.assertEqual(got["review_dir"]["total"], 1)
+
+    def test_an_older_payload_without_a_queue_is_left_alone(self):
+        """No reachable stack reports a review_dir: the panel must read that as
+        "unknown" and fall back to the stats-history list, which is what an
+        absent key means. Inventing configured=False would say something
+        stronger — that the queue is switched off."""
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn({}, {}))
+        self.assertNotIn("review_dir", got)
+
+    def test_the_limit_caps_the_merged_queue_but_not_its_total(self):
+        got = fleet.stats(self.db, _FakeSettings(), limit=3, stats_fn=self._fn(
+            self._review_dir([(f"A{i}", f"2026-09-01T0{i}:00:00")
+                              for i in range(5)], total=40),
+            self._review_dir([(f"B{i}", f"2026-09-02T0{i}:00:00")
+                              for i in range(5)], total=50),
+        ))
+        self.assertEqual(len(got["review_dir"]["albums"]), 3)
+        self.assertEqual(got["review_dir"]["total"], 90)
+
+    def test_a_stack_reporting_no_total_falls_back_to_its_listing(self):
+        # An older Soularr sends review_dir without `total`; there its listing
+        # IS the whole queue.
+        got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(
+            self._review_dir([("A - Old", "2026-09-01T08:00:00")]),
+            self._review_dir([("B - New", "2026-09-02T08:00:00")], total=7),
+        ))
+        self.assertEqual(got["review_dir"]["total"], 8)
 
     def test_the_format_breakdown_is_summed_per_filetype(self):
         got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(

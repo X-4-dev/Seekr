@@ -1,10 +1,74 @@
-{# Import activity — Recently imported + Recent failures, split off the
-   admin-only Downloader page so the "user" group can see it too. Swap target
-   for the page-load probe and its 60s auto-poll. Mirrors the availability
+{# Import activity — Recently imported + Needs review + Recent failures, split
+   off the admin-only Downloader page so the "user" group can see it too. Swap
+   target for the page-load probe and its 60s auto-poll. Mirrors the availability
    guards in _downloader_stats.html: renders nothing when the downloader isn't
-   configured, and a single error/empty section otherwise. #}
-<div id="import-activity" hx-get="/ui/partials/import-activity"
-     hx-trigger="every 60s" hx-swap="outerHTML">
+   configured, and a single error/empty section otherwise.
+
+   Each section shows one page of `pages.<section>`, built server-side. The page
+   numbers travel in the URL — the container's poll URL included — because this
+   div replaces itself every 60s, and any state held only in the browser would be
+   wiped a minute after the operator set it. #}
+
+{% macro pager(section, page, url) %}
+{# Prev/Next for one section. Every link rebuilds the WHOLE container, so
+   activity_url() writes all three sections' pages into each one; paging the
+   failures list must not send the imports list back to page 1. Absent, not
+   disabled, at each end: there is nothing there to reach. #}
+{# The ids are load-bearing, not decoration: htmx restores focus after a swap
+   to an element carrying the same id, and this swap replaces the very button
+   that was clicked. Without them a keyboard user is dropped back to the top of
+   the document on every click and cannot page twice in a row.
+
+   Which is also why the ends stay in the document. A removed button has no id
+   to restore focus to, so paging to the last page would lose the user's place
+   at exactly the moment they got there. aria-disabled rather than the disabled
+   attribute: a disabled button cannot hold focus at all, so it would have the
+   same effect as removing it. Focusable, announced as unavailable, and inert
+   because it carries no hx-get. #}
+{% if page.pages > 1 %}
+<nav class="pager" aria-label="More {{ section }}">
+  {% set first_page = page.page <= 1 %}
+  {% set last_page = page.page >= page.pages %}
+  <button type="button" class="ghost" id="activity-pager-{{ section }}-prev"
+          {% if first_page %}aria-disabled="true"{% else %}
+          hx-get="{{ url(section, page.page - 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML"{% endif %}>‹ Prev</button>
+  <span class="pager__pos">Page {{ page.page }} of {{ page.pages }}</span>
+  <button type="button" class="ghost" id="activity-pager-{{ section }}-next"
+          {% if last_page %}aria-disabled="true"{% else %}
+          hx-get="{{ url(section, page.page + 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML"{% endif %}>Next ›</button>
+</nav>
+{% endif %}
+{% endmacro %}
+
+{% macro count(page, unit='') %}
+{# The rows on screen, out of the rows there are. Only when there is more than
+   one page: on a small deployment the widget must read exactly as it did before
+   paging existed.
+
+   `unit` names what is being counted, for the one section where two different
+   denominators are on screen at once -- the review queue counts rows fetched
+   here and folders parked in its prose. #}
+{% if page.pages > 1 %}
+<span class="env-count">{{ page.first }}–{{ page.last }} of {{ page.total }}{{ unit }}</span>
+{% endif %}
+{% endmacro %}
+
+{# Out-of-band into #activity-announce on the page itself. It has to live
+   OUTSIDE this container: a live region replaced along with its own content
+   does not reliably announce anything, because the region a screen reader was
+   watching no longer exists. Present only on a deliberate page move — see the
+   route. #}
+{% if announcement %}
+<span id="activity-announce" class="sr-only" role="status" aria-live="polite"
+      hx-swap-oob="true">{{ announcement }}</span>
+{% endif %}
+{# hx-trigger="none", never an absent hx-trigger: htmx's default trigger for a
+   div is `click`, so dropping the attribute would make clicking anywhere in the
+   panel re-fetch it. #}
+<div id="import-activity" hx-get="{{ activity_url() }}"
+     hx-trigger="{{ 'none' if paused else 'every 60s' }}" hx-swap="outerHTML">
 {% if not stats.configured %}
   {# A `.empty` box carrying the fix. The three *error* branches below stay as
      plain prose deliberately: `.empty` reads as a placeholder, and a failure
@@ -45,10 +109,23 @@
       the first completed run.</div>
   </section>
 {% else %}
+  {% if paused %}
+  <p class="activity-paused">
+    <span>Live updates paused while you're reading back.</span>
+    {# The bare partial URL is the page-1 state, and going back to it is what
+       resumes the poll — there is no separate "resume" to get out of step. #}
+    <button type="button" class="ghost" hx-get="/ui/partials/import-activity"
+            hx-target="#import-activity" hx-swap="outerHTML">Back to the latest</button>
+  </p>
+  {% endif %}
+
   {# ── Recently imported ── #}
-  {% if stats.imports %}
+  {% if pages.imports.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recently imported</h2></header>
+    <header class="env-section__head">
+      <h2>Recently imported</h2>
+      {{ count(pages.imports) }}
+    </header>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -59,10 +136,11 @@
           <th>Format</th>
           <th>Size</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
-        {% for i in stats.imports %}
+        {% for i in pages.imports.rows %}
         <tr>
           <td>{{ i.artist }}</td>
           <td>{{ i.title }}</td>
@@ -70,11 +148,13 @@
           <td class="muted">{{ i.filetype or '—' }}</td>
           <td class="muted">{{ human_bytes(i.bytes) if i.bytes else '—' }}</td>
           <td class="muted">{{ i.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ i.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
+    {{ pager('imports', pages.imports, activity_url) }}
   </section>
   {% endif %}
 
@@ -83,14 +163,26 @@
      succeeded and the album is parked in the review folder awaiting a manual
      `beet import`. The LIVE queue (review_dir: the folder's actual contents,
      so a manually imported album drops off) is authoritative when the payload
-     provides it; older Soularr payloads fall back to the stats history. #}
+     provides it; older Soularr payloads fall back to the stats history. The
+     route pages whichever of the two this renders. #}
   {% set live_review = stats.review_dir if stats.review_dir is defined and stats.review_dir.configured else none %}
-  {% set review_items = live_review.albums if live_review else stats.review %}
-  {% if live_review and live_review.albums %}
+  {% if live_review and pages.review.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Needs review</h2></header>
+    <header class="env-section__head">
+      <h2>Needs review</h2>
+      {# pages.review.queue_total is the whole parked queue; the listing is only
+         as deep as Seekr asked for. Both numbers are on screen when they
+         differ, so both are labelled — "of 60" beside "of 900" with nothing
+         saying they count different things is worse than either alone. #}
+      {% set truncated = pages.review.queue_total > pages.review.total %}
+      {{ count(pages.review, ' listed' if truncated else '') }}
+    </header>
     <p class="muted">Downloaded but not confidently matched — currently parked
-      in the review folder for a manual <code>beet import</code>.</p>
+      in the review folder for a manual <code>beet import</code>{% if show_worker %}
+      on the stack named beside it{% endif %}.
+      {% if truncated %}
+      {{ pages.review.queue_total }} parked in total — the newest {{ pages.review.total }} are listed here.
+      {% endif %}</p>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -100,25 +192,31 @@
           <th>Audio</th>
           <th>Size</th>
           <th>Parked</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
-        {% for a in live_review.albums[:15] %}
+        {% for a in pages.review.rows %}
         <tr>
           <td>{{ a.folder }}</td>
           <td class="muted">{{ a.files }}</td>
           <td class="muted">{{ a.audio_files }}</td>
           <td class="muted">{{ human_bytes(a.bytes) if a.bytes else '—' }}</td>
           <td class="muted">{{ a.parked_at[:16]|replace("T", " ") if a.parked_at else '—' }}</td>
+          {% if show_worker %}<td class="muted">{{ a.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
+    {{ pager('review', pages.review, activity_url) }}
   </section>
-  {% elif not live_review and stats.review %}
+  {% elif not live_review and pages.review.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Needs review</h2></header>
+    <header class="env-section__head">
+      <h2>Needs review</h2>
+      {{ count(pages.review) }}
+    </header>
     <p class="muted">Downloaded but not confidently matched — parked in the
       review folder for a manual <code>beet import</code>.</p>
     <div class="table-scroll">
@@ -131,10 +229,11 @@
           <th>Format</th>
           <th>Size</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
-        {% for v in stats.review[:15] %}
+        {% for v in pages.review.rows %}
         <tr>
           <td>{{ v.artist }}</td>
           <td>{{ v.title }}</td>
@@ -142,18 +241,23 @@
           <td class="muted">{{ v.filetype or '—' }}</td>
           <td class="muted">{{ human_bytes(v.bytes) if v.bytes else '—' }}</td>
           <td class="muted">{{ v.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ v.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
+    {{ pager('review', pages.review, activity_url) }}
   </section>
   {% endif %}
 
   {# ── Recent failures ── #}
-  {% if stats.failures %}
+  {% if pages.failures.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recent failures</h2></header>
+    <header class="env-section__head">
+      <h2>Recent failures</h2>
+      {{ count(pages.failures) }}
+    </header>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -162,24 +266,27 @@
           <th>Title</th>
           <th>Outcome</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
-        {% for f in stats.failures[:15] %}
+        {% for f in pages.failures.rows %}
         <tr>
           <td>{{ f.artist }}</td>
           <td>{{ f.title }}</td>
           <td class="muted">{{ f.outcome|replace("_", " ") }}</td>
           <td class="muted">{{ f.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ f.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
+    {{ pager('failures', pages.failures, activity_url) }}
   </section>
   {% endif %}
 
-  {% if not stats.imports and not review_items and not stats.failures %}
+  {% if not pages.imports.total and not pages.review.total and not pages.failures.total %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
     <div class="empty">

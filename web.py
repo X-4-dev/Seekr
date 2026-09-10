@@ -5274,17 +5274,152 @@ def imports_page(request: Request):
     )
 
 
+# Import activity paging. The page renders three lists, each one page at a
+# time; _ACTIVITY_DEPTH is how many rows are fetched to page through, and
+# matches soularr.stats.RECENT_LIMIT_MAX — asking for more would be clamped
+# there anyway. 25 x 10 pages: deep enough to be worth paging, shallow enough
+# that the 60s poll stays a small response from every stack in the fleet.
+_ACTIVITY_PAGE_SIZE = 25
+_ACTIVITY_DEPTH = 250
+# Query param per section, in the order they are rendered. The links have to
+# carry all three: every link rebuilds the WHOLE container, so one that named
+# only its own section would reset the other two.
+_ACTIVITY_SECTIONS = ("imports", "review", "failures")
+#: What each section is called out loud, for the screen-reader announcement a
+#: swapped-away pager cannot make for itself.
+_ACTIVITY_LABELS = {"imports": "Recently imported", "review": "Needs review",
+                    "failures": "Recent failures"}
+
+
+def _activity_rows(value) -> list:
+    """A section of the stats payload as a list of row dicts, or nothing.
+
+    downloader._parse_json only guarantees the payload's TOP level is a dict;
+    every section inside it is whatever answered the request, and a misrouted
+    SOULARR_URL can reach some other server entirely. The template used to shrug
+    that off as Jinja Undefined, so paging these in Python must not be what
+    turns a junk body into a 500 on a read-only panel.
+    """
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
+def _activity_page(rows, page: int) -> dict:
+    """One section's page: the rows on screen, plus what the pager needs.
+
+    `page` is clamped into range rather than trusted. It arrives from a URL an
+    operator may have kept in a tab while rows dropped off the bottom, so a Next
+    link can genuinely point past the end by the time it is clicked — and an
+    empty table would read as "nothing imported", which is a different and
+    alarming answer.
+    """
+    rows = _activity_rows(rows)
+    total = len(rows)
+    pages = max(1, -(-total // _ACTIVITY_PAGE_SIZE))
+    page = min(max(page, 1), pages)
+    start = (page - 1) * _ACTIVITY_PAGE_SIZE
+    window = rows[start:start + _ACTIVITY_PAGE_SIZE]
+    return {"rows": window, "page": page, "pages": pages, "total": total,
+            "first": start + 1 if window else 0, "last": start + len(window)}
+
+
+def _activity_page_param(request: Request, section: str) -> int:
+    """?<section>_page= as a positive int; anything else is page 1. Like every
+    other query param on a read-only panel, junk must not fail the render."""
+    try:
+        return max(1, int(request.query_params.get(f"{section}_page", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _activity_url(pages: dict) -> Callable[..., str]:
+    """Build an import-activity URL carrying every section's CLAMPED page.
+
+    Clamped, because this is also the auto-poll's URL: echoing back the page an
+    operator asked for rather than the one they were shown would have the poll
+    re-snap them a minute later.
+    """
+    def url(section: str = "", page: int = 0) -> str:
+        nums = {name: pages[name]["page"] for name in _ACTIVITY_SECTIONS}
+        query = {f"{name}_page": num for name, num in nums.items()}
+        if section:
+            nums[section] = page
+            query = {f"{name}_page": num for name, num in nums.items()}
+            # Only a deliberate move announces itself. The container's own poll
+            # URL is built by url() with no section and carries no `announce`,
+            # so the 60s refresh does not read the page position aloud once a
+            # minute for ever.
+            query["announce"] = section
+        return "/ui/partials/import-activity?" + urllib.parse.urlencode(query)
+    return url
+
+
 @router.get("/ui/partials/import-activity", include_in_schema=False)
 def partial_import_activity(request: Request):
-    """Render the Recently imported + Recent failures sections. Loaded on
-    page open and polled every 60s by the activity container."""
+    """Render the Recently imported + Needs review + Recent failures sections.
+    Loaded on page open and polled every 60s by the activity container.
+
+    Each section's page number arrives as ?<section>_page= and is echoed into
+    the container's own poll URL, so no client-side state is needed — the same
+    approach the Downloader page takes with ?window=. It has to be that way
+    round: the container replaces itself every 60s, so a page number the markup
+    did not carry would be wiped a minute after it was set.
+    """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    result = fleet.stats(request.app.state.db, settings_catalog)
+    result = fleet.stats(request.app.state.db, settings_catalog,
+                         limit=_ACTIVITY_DEPTH)
+    # The live review_dir listing is authoritative when present, exactly as the
+    # template treats it; page whichever of the two it will actually render.
+    live = result.get("review_dir")
+    live = live if isinstance(live, dict) else {}
+    if live.get("configured"):
+        review_rows = _activity_rows(live.get("albums"))
+        # review_dir.total is the whole parked queue; the listing is only as
+        # deep as we asked for. Settled here rather than in the template so the
+        # comparison is against an int whatever the payload said, and never
+        # below what is actually on screen.
+        queue_total = live.get("total")
+        if isinstance(queue_total, bool) or not isinstance(queue_total, int):
+            queue_total = 0
+        queue_total = max(queue_total, len(review_rows))
+    else:
+        review_rows = _activity_rows(result.get("review"))
+        queue_total = len(review_rows)
+    pages = {
+        "imports": _activity_page(result.get("imports"),
+                                  _activity_page_param(request, "imports")),
+        "review": _activity_page(review_rows,
+                                 _activity_page_param(request, "review")),
+        "failures": _activity_page(result.get("failures"),
+                                   _activity_page_param(request, "failures")),
+    }
+    pages["review"]["queue_total"] = queue_total
+    # Reading back is incompatible with a list that grows underneath you: two
+    # imports landing while an operator is on page 3 shift every row down by
+    # two, so they re-read a couple and two slip past unseen. Page 1 wants live
+    # data; anything past it is history, and history should hold still. The
+    # container is swapped as one, so this is all-or-nothing across the three.
+    paused = any(page["page"] > 1 for page in pages.values())
+    # A swap replaces the pager that was clicked, so it cannot announce itself.
+    # The route says what changed instead, and the template puts it in a live
+    # region that outlives the container.
+    announce = request.query_params.get("announce")
+    announcement = None
+    if announce in _ACTIVITY_LABELS:
+        page = pages[announce]
+        announcement = (f"{_ACTIVITY_LABELS[announce]}, "
+                        f"page {page['page']} of {page['pages']}")
     return templates.TemplateResponse(
         request,
         "_import_activity.html",
-        _ctx(request, stats=result, human_bytes=_human_bytes),
+        _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
+             activity_url=_activity_url(pages), paused=paused,
+             announcement=announcement,
+             # Same rule as the queue panel: name the stack only when there is
+             # more than one to name. A column of identical values is noise.
+             show_worker=(result.get("worker_count") or 0) > 1),
     )
 
 

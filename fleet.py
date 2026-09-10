@@ -846,15 +846,21 @@ def command(db, settings_catalog, action, *, worker=None,
 # Merged across workers rather than taken from one, because showing a single
 # stack's recent imports as though they were the fleet's silently halves the
 # history an operator is reading.
-_STATS_FEEDS = (("imports", "recorded_at"), ("failures", "recorded_at"))
+_STATS_FEEDS = (("imports", "recorded_at"), ("review", "recorded_at"),
+                ("failures", "recorded_at"))
 
 
-def _merge_feed(results, names, key: str, dated_by: str) -> list:
+def _merge_feed(results, names, key: str, dated_by: str, limit=None) -> list:
     """One worker's entries after another's, newest first, each tagged.
 
     Capped at the longest single worker's list so a fleet does not make the
     panel N times taller than the page was designed for -- an operator wants
     the fleet's most recent activity, not every stack's whole window.
+
+    An explicit `limit` replaces that cap rather than tightening it: a caller
+    passing one is paging through the list, so height is no longer the thing to
+    protect, and it asked for the FLEET's newest N -- one stack's worth of them
+    would be the same half-a-history the merge exists to prevent.
     """
     merged, longest = [], 0
     for name in names:
@@ -864,7 +870,44 @@ def _merge_feed(results, names, key: str, dated_by: str) -> list:
     if not merged:
         return []
     merged.sort(key=lambda e: e.get(dated_by) or "", reverse=True)
-    return merged[:longest]
+    return merged[:limit if limit else longest]
+
+
+def _merge_review_dir(results, names, limit=None):
+    """The fleet's live review queue: every configured stack's parked folders,
+    newest first, each tagged with the stack it is sitting on.
+
+    Tagged because this list is a to-do list, not a report. The remedy for a
+    parked album is `beet import` on ONE box, so a row that does not say which
+    box is not actionable -- and showing a single stack's folders while another
+    quietly accumulates its own is exactly how a backlog goes unnoticed.
+
+    `total` sums the stacks' own totals, so it stays the whole queue's depth
+    even when the merged listing is capped. A stack that reports no total is an
+    older Soularr, where the listing IS the whole queue.
+
+    Returns None when no reachable stack reports a review_dir at all, so the
+    caller leaves the pool's value alone. An absent key means "this Soularr
+    predates the live queue", and the panel falls back to the stats history;
+    inventing configured=False would say something stronger and wrong -- that
+    the queue is switched off.
+    """
+    merged, total, configured = [], 0, False
+    for name in names:
+        queue = results[name].get("review_dir")
+        if not isinstance(queue, dict) or not queue.get("configured"):
+            continue
+        configured = True
+        albums = [a for a in (queue.get("albums") or []) if isinstance(a, dict)]
+        merged.extend({**a, "worker": name} for a in albums)
+        count = queue.get("total")
+        total += (count if isinstance(count, int) and not isinstance(count, bool)
+                  else len(albums))
+    if not configured:
+        return None
+    merged.sort(key=lambda a: a.get("parked_at") or "", reverse=True)
+    return {"configured": True, "total": total,
+            "albums": merged[:limit] if limit else merged}
 
 
 def _merge_quality(results, names) -> list:
@@ -914,7 +957,8 @@ def _merge_peers(results, names) -> list:
     return sorted(peers, key=lambda r: r["bytes"], reverse=True)
 
 
-def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
+def stats(db, settings_catalog, *, window=None, limit=None,
+          stats_fn=None) -> dict:
     """Fleet stats: the pool's aggregate, with each worker's own beside it.
 
     Shaped like fleet.status and for the same reason -- templates/_downloader_
@@ -933,13 +977,18 @@ def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
     nothing. Dropping it would make a stack producing nothing and a stack Seekr
     cannot reach look identical in the totals, and those are entirely different
     faults.
+
+    `limit` is how deep each worker's recent lists should come back, for a
+    caller paging through the merged result. It is passed through to every
+    worker and then caps the merge; left absent, nothing about the request or
+    the merge changes.
     """
     stats_fn = stats_fn or downloader.stats
     workers = resolve_workers(db, settings_catalog)
     if not workers:
         # As with queue() and command(): downloader.py owns the wording for an
         # unconfigured downloader, and a second phrasing here would drift.
-        result = dict(stats_fn(None, None, window=window))
+        result = dict(stats_fn(None, None, window=window, limit=limit))
         # setdefault, never overwrite: delegating means reporting exactly what
         # the single-stack layer reports, and blanking its `totals` would hand
         # the template an empty dict whose keys it then reads as Undefined.
@@ -947,7 +996,8 @@ def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
         result.update({"workers": {}, "worker_count": 0})
         return result
     results = fan_out(
-        workers, lambda w: stats_fn(w.base_url, w.api_key, window=window))
+        workers,
+        lambda w: stats_fn(w.base_url, w.api_key, window=window, limit=limit))
     up = sorted(n for n, r in results.items() if r.get("reachable"))
     down = sorted(n for n in results if n not in up)
 
@@ -968,11 +1018,14 @@ def stats(db, settings_catalog, *, window=None, stats_fn=None) -> dict:
                  else _fold_errors(results),
     })
     for key, dated_by in _STATS_FEEDS:
-        merged = _merge_feed(results, up, key, dated_by)
+        merged = _merge_feed(results, up, key, dated_by, limit=limit)
         if merged or key in pool:
             pool[key] = merged
     for key, merge in (("quality", _merge_quality), ("peers", _merge_peers)):
         merged = merge(results, up)
         if merged or key in pool:
             pool[key] = merged
+    review_dir = _merge_review_dir(results, up, limit=limit)
+    if review_dir is not None:
+        pool["review_dir"] = review_dir
     return pool
