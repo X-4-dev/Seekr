@@ -198,6 +198,65 @@ class ReportTest(_Fixture):
         self.assertEqual(report["slowest_folders"], [])
 
 
+class ReachabilityCountTest(_Fixture):
+    """The optional second walk must be cheap, and must not gate the result.
+
+    Both halves of this shipped broken and were caught only by an operator
+    watching a production run appear to hang. The count walked every folder
+    WITH the track signal -- the ~87% cost the main pass had just stopped
+    paying -- single-threaded, and it ran BEFORE any of the report was printed
+    or saved. On 24,916 folders that is a ten-hour silence in front of a
+    measurement that had already finished.
+    """
+
+    def test_the_second_walk_does_not_read_the_track_signal(self):
+        """It reads mb_release_group_ids and tag_album_ids and nothing else.
+        Leaving the flag to default made the cheap pass expensive again."""
+        import storage
+        asked = []
+        backend = storage.LocalStorage(self.music)
+        real = backend.inventory
+
+        def _spy(reldir, *, with_track_signal=True):
+            asked.append(with_track_signal)
+            return real(reldir, with_track_signal=with_track_signal)
+
+        backend.inventory = _spy
+        db = Database(str(self.db_path))
+        scan_dryrun._upstream_reachable(
+            db, backend, backend.list_artist_dirs())
+        self.assertTrue(asked, "the walk read nothing")
+        self.assertNotIn(True, asked,
+                         "the reachability walk asked for the track signal")
+
+    def test_the_report_is_saved_before_the_count_runs(self):
+        """An optional extra must never cost you the result you came for."""
+        out = self.root / "r.json"
+        real = scan_dryrun._upstream_reachable
+
+        def _interrupted(*a, **kw):
+            raise KeyboardInterrupt("operator gave up on the silent phase")
+
+        with patch.object(scan_dryrun, "_upstream_reachable", _interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self._run("--count-xref-reachable", "--out", str(out))
+        self.assertTrue(out.exists(),
+                        "the completed scan's report was lost with the count")
+        import json
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["artist_dirs"], 3)
+        self.assertIn("tiers", report)
+        self.assertIs(real, scan_dryrun._upstream_reachable)
+
+    def test_the_estimates_are_added_to_the_saved_report(self):
+        out = self.root / "r.json"
+        self._run("--count-xref-reachable", "--out", str(out))
+        import json
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertIn("xref_reachable_estimate", report)
+        self.assertIn("tag_id_reachable_estimate", report)
+
+
 class FailureTest(_Fixture):
 
     def test_a_missing_music_root_is_rejected(self):
