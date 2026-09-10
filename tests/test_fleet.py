@@ -742,7 +742,7 @@ class FleetStatsShapeTest(_DBFixture):
         self.db.upsert_worker("s2", base_url="http://b")
 
     def _fn(self, a_extra, b_extra):
-        def fn(base_url, api_key, window=None, **kw):
+        def fn(base_url, api_key, window=None, limit=None, **kw):
             extra = a_extra if base_url == "http://a" else b_extra
             return {**self._BASE, **extra}
         return fn
@@ -773,6 +773,37 @@ class FleetStatsShapeTest(_DBFixture):
         got = fleet.stats(self.db, _FakeSettings(),
                           stats_fn=self._fn({"imports": a}, {"imports": b}))
         self.assertEqual(len(got["imports"]), 5)
+
+    def test_the_limit_is_forwarded_to_every_worker(self):
+        seen = []
+
+        def fn(base_url, api_key, window=None, limit=None, **kw):
+            seen.append(limit)
+            return {**self._BASE}
+
+        fleet.stats(self.db, _FakeSettings(), limit=250, stats_fn=fn)
+        self.assertEqual(seen, [250, 250])
+
+    def test_a_limit_caps_the_merged_list_instead_of_one_stacks_depth(self):
+        """Without a limit the merge keeps the longest single stack's list, so
+        the panel never grows N times taller than it was designed for. A caller
+        that pages has asked for a depth outright: give it the FLEET's newest N,
+        not one stack's worth of them."""
+        a = [{"title": f"a{i}", "recorded_at": f"2026-08-31T0{i}:00:00"}
+             for i in range(5)]
+        b = [{"title": f"b{i}", "recorded_at": f"2026-08-31T1{i}:00:00"}
+             for i in range(5)]
+        got = fleet.stats(self.db, _FakeSettings(), limit=8,
+                          stats_fn=self._fn({"imports": a}, {"imports": b}))
+        self.assertEqual(len(got["imports"]), 8)
+
+    def test_a_limit_never_pads_beyond_what_the_stacks_returned(self):
+        got = fleet.stats(self.db, _FakeSettings(), limit=250,
+                          stats_fn=self._fn(
+                              {"imports": [{"title": "a",
+                                            "recorded_at": "2026-08-31T01:00"}]},
+                              {"imports": []}))
+        self.assertEqual(len(got["imports"]), 1)
 
     def test_the_format_breakdown_is_summed_per_filetype(self):
         got = fleet.stats(self.db, _FakeSettings(), stats_fn=self._fn(

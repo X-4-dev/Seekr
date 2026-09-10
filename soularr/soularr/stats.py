@@ -38,12 +38,35 @@ SCHEMA_VERSION = 3
 # Wall-clock windows the /api/stats read API buckets by (rolling back from now).
 # "all" means no cutoff (lifetime). Unknown windows fall back to DEFAULT_WINDOW.
 DEFAULT_WINDOW = "7d"
+
+# Depth of the recent imports/review/failures lists /api/stats serves. The
+# default is what the panel rendered before it could page; the ceiling is what
+# stops a hand-typed ?limit=100000 turning one poll into a whole-history dump
+# on every stack, every 60 seconds.
+RECENT_LIMIT_DEFAULT = 25
+RECENT_LIMIT_MAX = 250
 WINDOW_DELTAS = {
     "24h": timedelta(hours=24),
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
     "all": None,
 }
+
+
+def recent_limit(limit):
+    """Clamp a caller-supplied recent-list depth to [1, RECENT_LIMIT_MAX].
+
+    Absent, junk or non-positive values fall back to RECENT_LIMIT_DEFAULT: like
+    `window`, this arrives from a query param, and the read path must never fail
+    a stats fetch over one a caller typed wrong.
+    """
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return RECENT_LIMIT_DEFAULT
+    if value < 1:
+        return RECENT_LIMIT_DEFAULT
+    return min(value, RECENT_LIMIT_MAX)
 
 
 def _window_cutoff(window):
@@ -782,7 +805,7 @@ def stats_recent_failures(db, limit=50):
 
 
 def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
-                   imports_limit=25, failures_limit=25, runs_limit=25):
+                   limit=None, runs_limit=25):
     """
     Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
@@ -795,8 +818,14 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
     runs/imports/review/failures lists stay "recent N" (they are inherently
     time-ordered, and runs carries the in-progress one, which any window would
     have to special-case), not windowed.
+
+    limit sets that N for imports/review/failures together — they are three
+    views of one recent-history depth, and a UI paging through one of them wants
+    the same depth in all three. Clamped by recent_limit; absent, it is the 25
+    the panel served before it could page, so an older caller sees no change.
     """
     window = window if window in WINDOW_DELTAS else DEFAULT_WINDOW
+    limit = recent_limit(limit)
     empty = {"exists": False, "window": window, "totals": {}, "quality": [],
              "peers": [], "runs": [], "imports": [], "review": [], "failures": []}
     if not path or not os.path.exists(path):
@@ -821,9 +850,9 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
             # written), and each falls back to an idx_albums_run lookup, so the
             # cost is a handful of indexed probes rather than a scan per row.
             "runs": stats_recent_runs(conn, limit=runs_limit),
-            "imports": stats_recent_imports(conn, limit=imports_limit),
-            "review": stats_recent_review(conn, limit=imports_limit),
-            "failures": stats_recent_failures(conn, limit=failures_limit),
+            "imports": stats_recent_imports(conn, limit=limit),
+            "review": stats_recent_review(conn, limit=limit),
+            "failures": stats_recent_failures(conn, limit=limit),
         }
     finally:
         conn.close()

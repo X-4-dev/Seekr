@@ -61,10 +61,18 @@
       {# Beets review queue. Prefer the LIVE count (actual needs_review_dir
          contents — clears as albums are manually imported) over the lifetime
          needs_review outcome total; older Soularr payloads have neither or only
-         the latter. Only shown when non-empty. #}
-      {% set review_count = stats.review_dir.albums|length
+         the latter. Only shown when non-empty.
+
+         review_dir.total, not albums|length: the listing is capped at the depth
+         the caller asked for, so counting it would stick this figure at the cap
+         and report a 900-album backlog as 25. An older Soularr sends no total,
+         and there its listing IS the whole queue. #}
+      {% set live_review = stats.review_dir
          if (stats.review_dir is defined and stats.review_dir.configured)
-         else t.needs_review %}
+         else none %}
+      {% set review_count = (live_review.total
+         if live_review.total is defined else live_review.albums|length)
+         if live_review else t.needs_review %}
       {% if review_count %}
       <li class="result"><span class="rname">Needs review</span><strong>{{ review_count }}</strong></li>
       {% endif %}

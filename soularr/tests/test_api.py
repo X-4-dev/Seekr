@@ -437,7 +437,8 @@ class TestStatsWindow:
 class TestStatsReviewDir:
     def test_unconfigured_when_no_config(self, client):
         payload = client.get("/api/stats").get_json()
-        assert payload["review_dir"] == {"configured": False, "albums": []}
+        assert payload["review_dir"] == {"configured": False, "albums": [],
+                                         "total": 0}
 
     def test_reflects_folder_contents_live(self, data_dir, client):
         # config.ini is re-read per request, so writing it after app creation is
@@ -461,7 +462,56 @@ class TestStatsReviewDir:
         import shutil
         shutil.rmtree(album)
         payload = client.get("/api/stats").get_json()
-        assert payload["review_dir"] == {"configured": True, "albums": []}
+        assert payload["review_dir"] == {"configured": True, "albums": [],
+                                         "total": 0}
+
+
+class TestStatsLimit:
+    """?limit= sets the depth of the recent imports/review/failures lists and of
+    the live review-dir listing, so the Import activity page can page through
+    more than the 25 rows the panel used to render."""
+
+    def _review_dir_with(self, data_dir, count):
+        review = data_dir / "review"
+        review.mkdir(parents=True, exist_ok=True)
+        for i in range(count):
+            album = review / f"Artist {i} - Album"
+            album.mkdir()
+            (album / "01.flac").write_text("audio")
+        (data_dir / "config.ini").write_text(
+            f"[Import]\nneeds_review_dir = {review}\n"
+        )
+
+    def test_limit_caps_the_live_review_listing(self, data_dir, client):
+        self._review_dir_with(data_dir, 5)
+        rd = client.get("/api/stats?limit=2").get_json()["review_dir"]
+        assert len(rd["albums"]) == 2
+
+    def test_total_reports_the_whole_queue_past_the_limit(self, data_dir, client):
+        # The Downloader panel's "Needs review" counter reads this; a count taken
+        # from the truncated list would stick at the limit.
+        self._review_dir_with(data_dir, 5)
+        rd = client.get("/api/stats?limit=2").get_json()["review_dir"]
+        assert rd["total"] == 5
+
+    def test_absent_limit_serves_the_default_depth(self, data_dir, client):
+        self._review_dir_with(data_dir, 30)
+        rd = client.get("/api/stats").get_json()["review_dir"]
+        assert len(rd["albums"]) == 25
+        assert rd["total"] == 30
+
+    def test_limit_is_clamped_to_the_ceiling(self, data_dir, client):
+        from soularr import stats
+        self._review_dir_with(data_dir, 30)
+        rd = client.get(
+            f"/api/stats?limit={stats.RECENT_LIMIT_MAX + 1000}").get_json()["review_dir"]
+        assert len(rd["albums"]) == 30   # everything there is, not everything asked for
+
+    def test_junk_limit_does_not_fail_the_fetch(self, data_dir, client):
+        self._review_dir_with(data_dir, 30)
+        resp = client.get("/api/stats?limit=lots")
+        assert resp.status_code == 200
+        assert len(resp.get_json()["review_dir"]["albums"]) == 25
 
 
 class TestImportEndpoint:

@@ -951,3 +951,48 @@ class TestReadFailureIsReportedOncePerOutage:
             for _ in range(4):
                 assert s.stats_overview(str(db))["exists"] is False
         assert caplog.text.count("cannot read the statistics DB") == 1
+
+
+class TestOverviewRecentLimit:
+    """The Import activity page pages through these lists 25 rows at a time, so
+    it asks for a deeper slice than the 25 the panel used to render. One `limit`
+    covers imports/review/failures together: they are three views of the same
+    recent-history depth, and a caller wanting 250 of one wants 250 of all."""
+
+    def _fill(self, s, outcome, count):
+        _recorder(s)
+        s.stats_start_run()
+        for i in range(count):
+            s.stats_record_grab(_imported_album(i + 1), outcome)
+        s.stats_finish_run()
+        s.stats_close()
+
+    def test_limit_deepens_every_recent_list(self, s):
+        self._fill(s, "imported", 30)
+        assert len(s.stats_overview(s.stats_db_path, limit=30)["imports"]) == 30
+
+    def test_default_limit_is_unchanged(self, s):
+        # An old caller (or an old Seekr against a new Soularr) must keep
+        # getting exactly the 25 it always did.
+        self._fill(s, "imported", 30)
+        assert len(s.stats_overview(s.stats_db_path)["imports"]) == 25
+
+    def test_limit_covers_review_and_failures_too(self, s):
+        self._fill(s, "needs_review", 30)
+        ov = s.stats_overview(s.stats_db_path, limit=30)
+        assert len(ov["review"]) == 30
+        self._fill(s, "download_failed", 30)
+        assert len(s.stats_overview(s.stats_db_path, limit=30)["failures"]) == 30
+
+    def test_limit_is_clamped_to_the_ceiling(self, s):
+        # The ceiling is what stops a hand-typed ?limit=100000 turning one poll
+        # into a whole-history dump on every stack, every 60s.
+        self._fill(s, "imported", 30)
+        ov = s.stats_overview(s.stats_db_path, limit=s.RECENT_LIMIT_MAX + 500)
+        assert len(ov["imports"]) == min(30, s.RECENT_LIMIT_MAX)
+
+    def test_junk_limit_falls_back_to_the_default(self, s):
+        self._fill(s, "imported", 30)
+        for junk in (None, 0, -5, "many"):
+            ov = s.stats_overview(s.stats_db_path, limit=junk)
+            assert len(ov["imports"]) == 25, junk

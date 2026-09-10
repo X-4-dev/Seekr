@@ -622,12 +622,13 @@ class TestBatching:
 
 class TestReviewQueueSnapshot:
     def test_unconfigured(self, s):
-        assert s.review_queue_snapshot(None) == {"configured": False, "albums": []}
-        assert s.review_queue_snapshot("") == {"configured": False, "albums": []}
+        empty = {"configured": False, "albums": [], "total": 0}
+        assert s.review_queue_snapshot(None) == empty
+        assert s.review_queue_snapshot("") == empty
 
     def test_missing_dir_is_empty_queue(self, s, tmp_path):
         snap = s.review_queue_snapshot(str(tmp_path / "gone"))
-        assert snap == {"configured": True, "albums": []}
+        assert snap == {"configured": True, "albums": [], "total": 0}
 
     def test_lists_folders_with_counts_newest_first(self, s, tmp_path):
         import time
@@ -657,6 +658,53 @@ class TestReviewQueueSnapshot:
         assert older["bytes"] == 6
         # parked_at uses the stats TS format so UIs render it like recorded_at.
         assert older["parked_at"] and "T" in older["parked_at"]
+        # The queue depth, whether or not the list itself is truncated.
+        assert snap["total"] == 2
+
+    def test_limit_truncates_the_list_but_not_the_total(self, s, tmp_path):
+        # The Import activity page pages through this queue, and the Downloader
+        # panel renders a "Needs review" COUNT from the same payload. Truncating
+        # the list without reporting the true depth would silently cap that
+        # counter at the limit.
+        import time
+
+        for i in range(5):
+            folder = tmp_path / f"Artist {i} - Album"
+            folder.mkdir()
+            (folder / "01.flac").write_text("x")
+            past = time.time() - (10 - i) * 60   # folder 4 is newest
+            os.utime(folder, (past, past))
+
+        snap = s.review_queue_snapshot(str(tmp_path), limit=2)
+        assert snap["total"] == 5
+        assert [a["folder"] for a in snap["albums"]] ==             ["Artist 4 - Album", "Artist 3 - Album"]
+
+    def test_truncated_folders_are_never_walked(self, s, tmp_path, monkeypatch):
+        # Costing the walk is the reason the limit exists: a review folder holds
+        # a whole album, and os.walk over thousands of them runs on every 60s
+        # poll of every stack.
+        import time
+
+        for i in range(5):
+            folder = tmp_path / f"Artist {i} - Album"
+            folder.mkdir()
+            (folder / "01.flac").write_text("x")
+            past = time.time() - (10 - i) * 60
+            os.utime(folder, (past, past))
+
+        walked = []
+        real_walk = s.os.walk
+        monkeypatch.setattr(s.os, "walk",
+                            lambda top, *a, **k: (walked.append(top), real_walk(top, *a, **k))[1])
+        s.review_queue_snapshot(str(tmp_path), limit=2)
+        assert len(walked) == 2
+
+    def test_no_limit_lists_the_whole_queue(self, s, tmp_path):
+        for i in range(5):
+            (tmp_path / f"Artist {i} - Album").mkdir()
+        snap = s.review_queue_snapshot(str(tmp_path))
+        assert snap["total"] == 5
+        assert len(snap["albums"]) == 5
 
 
 class TestAudioDetection:

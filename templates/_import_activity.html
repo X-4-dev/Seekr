@@ -1,9 +1,44 @@
-{# Import activity — Recently imported + Recent failures, split off the
-   admin-only Downloader page so the "user" group can see it too. Swap target
-   for the page-load probe and its 60s auto-poll. Mirrors the availability
+{# Import activity — Recently imported + Needs review + Recent failures, split
+   off the admin-only Downloader page so the "user" group can see it too. Swap
+   target for the page-load probe and its 60s auto-poll. Mirrors the availability
    guards in _downloader_stats.html: renders nothing when the downloader isn't
-   configured, and a single error/empty section otherwise. #}
-<div id="import-activity" hx-get="/ui/partials/import-activity"
+   configured, and a single error/empty section otherwise.
+
+   Each section shows one page of `pages.<section>`, built server-side. The page
+   numbers travel in the URL — the container's poll URL included — because this
+   div replaces itself every 60s, and any state held only in the browser would be
+   wiped a minute after the operator set it. #}
+
+{% macro pager(section, page, url) %}
+{# Prev/Next for one section. Every link rebuilds the WHOLE container, so
+   activity_url() writes all three sections' pages into each one; paging the
+   failures list must not send the imports list back to page 1. Absent, not
+   disabled, at each end: there is nothing there to reach. #}
+{% if page.pages > 1 %}
+<nav class="pager" aria-label="More {{ section }}">
+  {% if page.page > 1 %}
+  <button type="button" class="ghost" hx-get="{{ url(section, page.page - 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML">‹ Prev</button>
+  {% endif %}
+  <span class="pager__pos">Page {{ page.page }} of {{ page.pages }}</span>
+  {% if page.page < page.pages %}
+  <button type="button" class="ghost" hx-get="{{ url(section, page.page + 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML">Next ›</button>
+  {% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{% macro count(page) %}
+{# The rows on screen, out of the rows there are. Only when there is more than
+   one page: on a small deployment the widget must read exactly as it did before
+   paging existed. #}
+{% if page.pages > 1 %}
+<span class="env-count">{{ page.first }}–{{ page.last }} of {{ page.total }}</span>
+{% endif %}
+{% endmacro %}
+
+<div id="import-activity" hx-get="{{ activity_url() }}"
      hx-trigger="every 60s" hx-swap="outerHTML">
 {% if not stats.configured %}
   {# A `.empty` box carrying the fix. The three *error* branches below stay as
@@ -46,9 +81,12 @@
   </section>
 {% else %}
   {# ── Recently imported ── #}
-  {% if stats.imports %}
+  {% if pages.imports.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recently imported</h2></header>
+    <header class="env-section__head">
+      <h2>Recently imported</h2>
+      {{ count(pages.imports) }}
+    </header>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -62,7 +100,7 @@
         </tr>
       </thead>
       <tbody>
-        {% for i in stats.imports %}
+        {% for i in pages.imports.rows %}
         <tr>
           <td>{{ i.artist }}</td>
           <td>{{ i.title }}</td>
@@ -75,6 +113,7 @@
       </tbody>
     </table>
     </div>
+    {{ pager('imports', pages.imports, activity_url) }}
   </section>
   {% endif %}
 
@@ -83,14 +122,24 @@
      succeeded and the album is parked in the review folder awaiting a manual
      `beet import`. The LIVE queue (review_dir: the folder's actual contents,
      so a manually imported album drops off) is authoritative when the payload
-     provides it; older Soularr payloads fall back to the stats history. #}
+     provides it; older Soularr payloads fall back to the stats history. The
+     route pages whichever of the two this renders. #}
   {% set live_review = stats.review_dir if stats.review_dir is defined and stats.review_dir.configured else none %}
-  {% set review_items = live_review.albums if live_review else stats.review %}
   {% if live_review and live_review.albums %}
+  {# review_dir.total is the folder count; .albums is capped at the depth Seekr
+     asked for. When the queue runs deeper than that, say so — paging the capped
+     list while implying it is the whole queue would understate the backlog. #}
+  {% set queue_total = live_review.total if live_review.total is defined else pages.review.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Needs review</h2></header>
+    <header class="env-section__head">
+      <h2>Needs review</h2>
+      {{ count(pages.review) }}
+    </header>
     <p class="muted">Downloaded but not confidently matched — currently parked
-      in the review folder for a manual <code>beet import</code>.</p>
+      in the review folder for a manual <code>beet import</code>.
+      {% if queue_total > pages.review.total %}
+      Showing the newest {{ pages.review.total }} of {{ queue_total }} parked.
+      {% endif %}</p>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -103,7 +152,7 @@
         </tr>
       </thead>
       <tbody>
-        {% for a in live_review.albums[:15] %}
+        {% for a in pages.review.rows %}
         <tr>
           <td>{{ a.folder }}</td>
           <td class="muted">{{ a.files }}</td>
@@ -115,10 +164,14 @@
       </tbody>
     </table>
     </div>
+    {{ pager('review', pages.review, activity_url) }}
   </section>
   {% elif not live_review and stats.review %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Needs review</h2></header>
+    <header class="env-section__head">
+      <h2>Needs review</h2>
+      {{ count(pages.review) }}
+    </header>
     <p class="muted">Downloaded but not confidently matched — parked in the
       review folder for a manual <code>beet import</code>.</p>
     <div class="table-scroll">
@@ -134,7 +187,7 @@
         </tr>
       </thead>
       <tbody>
-        {% for v in stats.review[:15] %}
+        {% for v in pages.review.rows %}
         <tr>
           <td>{{ v.artist }}</td>
           <td>{{ v.title }}</td>
@@ -147,13 +200,17 @@
       </tbody>
     </table>
     </div>
+    {{ pager('review', pages.review, activity_url) }}
   </section>
   {% endif %}
 
   {# ── Recent failures ── #}
-  {% if stats.failures %}
+  {% if pages.failures.total %}
   <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recent failures</h2></header>
+    <header class="env-section__head">
+      <h2>Recent failures</h2>
+      {{ count(pages.failures) }}
+    </header>
     <div class="table-scroll">
     <table class="albums">
       <thead>
@@ -165,7 +222,7 @@
         </tr>
       </thead>
       <tbody>
-        {% for f in stats.failures[:15] %}
+        {% for f in pages.failures.rows %}
         <tr>
           <td>{{ f.artist }}</td>
           <td>{{ f.title }}</td>
@@ -176,10 +233,11 @@
       </tbody>
     </table>
     </div>
+    {{ pager('failures', pages.failures, activity_url) }}
   </section>
   {% endif %}
 
-  {% if not stats.imports and not review_items and not stats.failures %}
+  {% if not pages.imports.total and not pages.review.total and not pages.failures.total %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
     <div class="empty">

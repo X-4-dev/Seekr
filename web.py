@@ -5274,17 +5274,96 @@ def imports_page(request: Request):
     )
 
 
+# Import activity paging. The page renders three lists, each one page at a
+# time; _ACTIVITY_DEPTH is how many rows are fetched to page through, and
+# matches soularr.stats.RECENT_LIMIT_MAX — asking for more would be clamped
+# there anyway. 25 x 10 pages: deep enough to be worth paging, shallow enough
+# that the 60s poll stays a small response from every stack in the fleet.
+_ACTIVITY_PAGE_SIZE = 25
+_ACTIVITY_DEPTH = 250
+# Query param per section, in the order they are rendered. The links have to
+# carry all three: every link rebuilds the WHOLE container, so one that named
+# only its own section would reset the other two.
+_ACTIVITY_SECTIONS = ("imports", "review", "failures")
+
+
+def _activity_page(rows, page: int) -> dict:
+    """One section's page: the rows on screen, plus what the pager needs.
+
+    `page` is clamped into range rather than trusted. It arrives from a URL an
+    operator may have kept in a tab while rows dropped off the bottom, so a Next
+    link can genuinely point past the end by the time it is clicked — and an
+    empty table would read as "nothing imported", which is a different and
+    alarming answer.
+    """
+    rows = rows or []
+    total = len(rows)
+    pages = max(1, -(-total // _ACTIVITY_PAGE_SIZE))
+    page = min(max(page, 1), pages)
+    start = (page - 1) * _ACTIVITY_PAGE_SIZE
+    window = rows[start:start + _ACTIVITY_PAGE_SIZE]
+    return {"rows": window, "page": page, "pages": pages, "total": total,
+            "first": start + 1 if window else 0, "last": start + len(window)}
+
+
+def _activity_page_param(request: Request, section: str) -> int:
+    """?<section>_page= as a positive int; anything else is page 1. Like every
+    other query param on a read-only panel, junk must not fail the render."""
+    try:
+        return max(1, int(request.query_params.get(f"{section}_page", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _activity_url(pages: dict) -> Callable[..., str]:
+    """Build an import-activity URL carrying every section's CLAMPED page.
+
+    Clamped, because this is also the auto-poll's URL: echoing back the page an
+    operator asked for rather than the one they were shown would have the poll
+    re-snap them a minute later.
+    """
+    def url(section: str = "", page: int = 0) -> str:
+        nums = {name: pages[name]["page"] for name in _ACTIVITY_SECTIONS}
+        if section:
+            nums[section] = page
+        return "/ui/partials/import-activity?" + urllib.parse.urlencode(
+            {f"{name}_page": num for name, num in nums.items()})
+    return url
+
+
 @router.get("/ui/partials/import-activity", include_in_schema=False)
 def partial_import_activity(request: Request):
-    """Render the Recently imported + Recent failures sections. Loaded on
-    page open and polled every 60s by the activity container."""
+    """Render the Recently imported + Needs review + Recent failures sections.
+    Loaded on page open and polled every 60s by the activity container.
+
+    Each section's page number arrives as ?<section>_page= and is echoed into
+    the container's own poll URL, so no client-side state is needed — the same
+    approach the Downloader page takes with ?window=. It has to be that way
+    round: the container replaces itself every 60s, so a page number the markup
+    did not carry would be wiped a minute after it was set.
+    """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    result = fleet.stats(request.app.state.db, settings_catalog)
+    result = fleet.stats(request.app.state.db, settings_catalog,
+                         limit=_ACTIVITY_DEPTH)
+    # The live review_dir listing is authoritative when present, exactly as the
+    # template treats it; page whichever of the two it will actually render.
+    live = result.get("review_dir") or {}
+    review_rows = (live.get("albums") if live.get("configured")
+                   else result.get("review"))
+    pages = {
+        "imports": _activity_page(result.get("imports"),
+                                  _activity_page_param(request, "imports")),
+        "review": _activity_page(review_rows,
+                                 _activity_page_param(request, "review")),
+        "failures": _activity_page(result.get("failures"),
+                                   _activity_page_param(request, "failures")),
+    }
     return templates.TemplateResponse(
         request,
         "_import_activity.html",
-        _ctx(request, stats=result, human_bytes=_human_bytes),
+        _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
+             activity_url=_activity_url(pages)),
     )
 
 
