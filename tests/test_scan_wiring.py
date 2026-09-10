@@ -944,7 +944,8 @@ class DuplicateHitTest(_ScanTestCase):
         # discographies overlap; `_own_matched_albums` cannot tell them apart,
         # which is exactly the point.
         collectionscan._own_matched_albums(
-            self.db, inv, [aid, aid], dry_run=False, stats=stats)
+            self.db, inv, [aid, aid], dry_run=False, stats=stats,
+            resolve_album_id=None, xref=None, global_lookup=None)
         self.assertEqual(stats.get("albums_marked_owned"), 1)
         self.assertTrue(self.db.get_album(alb)["owned"])
 

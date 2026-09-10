@@ -1112,7 +1112,8 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
     return ids
 
 
-def _with_track_signal(storage_backend, reldir: str, inv, stats):
+def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
+                       reldir: str, inv):
     """`inv` again, this time carrying the per-track titles and durations.
 
     The scan's main pass reads every folder WITHOUT the track signal, because
@@ -1154,23 +1155,21 @@ def _with_track_signal(storage_backend, reldir: str, inv, stats):
     all, and the collection was readable moments ago.
     """
     try:
-        fresh = storage_backend.inventory(reldir, with_track_signal=True)
+        fresh = ctx.storage.inventory(reldir, with_track_signal=True)
     except OSError as exc:
-        _bump(stats, "track_signal_reread_failed")
+        _bump(report.stats, "track_signal_reread_failed")
         log.warning("could not re-read %s for its track signal (%s); adding "
                     "with the evidence already in hand", reldir, exc)
         return inv
     wanted = {a.reldir for a in inv.albums}
     kept = [a for a in fresh.albums if a.reldir in wanted]
-    _bump(stats, "track_signal_rereads")
+    _bump(report.stats, "track_signal_rereads")
     return collectioninv.ArtistInventory(
         version=fresh.version, reldir=inv.reldir, name=inv.name, albums=kept)
 
 
 def _tag_identity_override(
-    sources_registry, db, storage_backend, lookups, inv, bound_row, tag_ids, *,
-    monitor_mode: str, add_artists: bool, dry_run: bool, stats,
-    blocks: Optional[tuple] = None,
+    ctx: "_ScanContext", report: "_ScanReport", inv, bound_row, tag_ids,
 ) -> Optional[list]:
     """A folder bound by NAME whose files name a different MB artist.
 
@@ -1206,7 +1205,7 @@ def _tag_identity_override(
     bound_mb = bound_row.get("mb_id")
     if not bound_mb:
         return None
-    _keys, blocked_mb_ids = _blocks(db, blocks)
+    _keys, blocked_mb_ids = _blocks(ctx.db, ctx.blocks)
     mb_tags = [t for t in tag_ids
                if collectioninv.classify_id(t) == "musicbrainz"
                and t not in blocked_mb_ids]
@@ -1223,18 +1222,18 @@ def _tag_identity_override(
     # and nobody has ever measured how many folders that is on a real
     # collection. Read `tag_identity_disagreements` off a --no-add-artists run
     # before turning the adds loose on it.
-    _bump(stats, "tag_identity_disagreements")
+    _bump(report.stats, "tag_identity_disagreements")
 
     # Only a run that may ADD acts on it. The CLI gated the whole override this
     # way and it was right to: without adds the only reachable outcome is
     # rebinding to an already-monitored sibling, which is a narrow win bought
     # with a rate-limited call per disagreeing folder, on a population of
     # unknown size. The counter above still reports it either way.
-    if not add_artists:
+    if not ctx.add_artists:
         return None
 
-    resolved = resolve_from_tags(db, lookups, mb_tags, inv.name, stats=stats,
-                                 blocks=blocks)
+    resolved = resolve_from_tags(ctx.db, ctx.lookups, mb_tags, inv.name,
+                                 stats=report.stats, blocks=ctx.blocks)
     candidates = [
         r for r in resolved
         if r.mb_id and r.mb_id != bound_mb
@@ -1243,12 +1242,12 @@ def _tag_identity_override(
     if not candidates:
         return None
 
-    ids = _existing_artist_ids(db, candidates)
-    if not ids and add_artists and not dry_run:
-        ids = _add_resolved(sources_registry, db, candidates,
-                            _with_track_signal(storage_backend, inv.reldir,
-                                               inv, stats),
-                            monitor_mode=monitor_mode, stats=stats)
+    ids = _existing_artist_ids(ctx.db, candidates)
+    if not ids and ctx.add_artists and not ctx.dry_run:
+        ids = _add_resolved(
+            ctx.sources_registry, ctx.db, candidates,
+            _with_track_signal(ctx, report, inv.reldir, inv),
+            monitor_mode=ctx.monitor_mode, stats=report.stats)
     # The add path dedups by name-resolved cross-refs, so a genuinely distinct
     # same-named MB artist can collapse straight back into the very row we are
     # escaping. Rebinding the folder to the same wrong artist fixes nothing and
@@ -1256,7 +1255,7 @@ def _tag_identity_override(
     ids = [i for i in ids if i != bound_row["id"]]
     if not ids:
         return None
-    _bump(stats, "artists_rebound_by_tag")
+    _bump(report.stats, "artists_rebound_by_tag")
     log.info("rebinding %r from name-bound artist %s (id=%s) to the MB "
              "artist(s) its files name: %s",
              inv.name, bound_row.get("name"), bound_row["id"],
@@ -1266,8 +1265,15 @@ def _tag_identity_override(
 
 def _own_matched_albums(
     db, inv, artist_ids: list, *,
-    dry_run: bool, stats: dict, resolve_album_id=None,
-    xref=None, global_lookup=None,
+    dry_run: bool, stats: dict,
+    # REQUIRED, all three, with no defaults. They used to default to None and
+    # that is precisely how the `tag_id` tier's second rung came to be dead
+    # code for the life of a release: `resolve_album_id` defaulted, `run_scan`
+    # never passed it, everything type-checked and ran, and the tier simply
+    # never fired. A caller that has no resolver for one of these must now say
+    # `None` out loud, which is a decision in the diff rather than an omission
+    # nobody can see. Any tier added here inherits the same rule.
+    resolve_album_id, xref, global_lookup,
 ):
     """Match every album directory under one artist folder and own what hits.
 
@@ -1571,10 +1577,7 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
     if (artist_ids and not ctx.tag_first and ctx.lookups is not None
             and len(bound_rows) == 1):
         override = _tag_identity_override(
-            ctx.sources_registry, ctx.db, ctx.storage, ctx.lookups, inv,
-            bound_rows[0], tag_ids,
-            monitor_mode=ctx.monitor_mode, add_artists=ctx.add_artists,
-            dry_run=ctx.dry_run, stats=report.stats, blocks=ctx.blocks)
+            ctx, report, inv, bound_rows[0], tag_ids)
         if override:
             artist_ids = override
 
@@ -1601,7 +1604,7 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
                 and not ctx.dry_run):
             resolved_ids = _add_resolved(
                 ctx.sources_registry, ctx.db, resolved,
-                _with_track_signal(ctx.storage, reldir, inv, report.stats),
+                _with_track_signal(ctx, report, reldir, inv),
                 monitor_mode=ctx.monitor_mode, stats=report.stats)
         if resolved_ids:
             artist_ids = resolved_ids

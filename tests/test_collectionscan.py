@@ -466,7 +466,11 @@ class RunScanTest(unittest.TestCase):
             {"Sleaford Mods": [("Divide And Exit", {"year": 2014})]})
         inv = storage_backend.inventory("Sleaford Mods")
         collectionscan._own_matched_albums(
-            self.db, inv, [a1, a2], dry_run=False, stats={})
+            self.db, inv, [a1, a2], dry_run=False, stats={},
+            # Named rather than defaulted: this unit drives tiers 1-2 only,
+            # and saying so is the point -- a tier that arrives as None by
+            # omission is how the album-id rung came to be dead code.
+            resolve_album_id=None, xref=None, global_lookup=None)
         self.assertTrue(self.db.get_album(alb1)["owned"])
         self.assertTrue(self.db.get_album(alb2)["owned"])
 
