@@ -271,9 +271,31 @@ class AlbumTagIdTierWiringTest(_ScanTestCase):
             _FakeStorage({"ELO": [
                 ("The Electric Light Orchestra",
                  {"year": 1971, "tag_album_ids": [release]})]}),
-            add_artists=False)
+            add_artists=False, album_id_tier=True)
         self.assertEqual(summary["stats"].get("albums_matched_via_tag_id"), 1)
         self.assertTrue(self.db.get_album(alb)["owned"])
+
+    def test_the_tier_is_OFF_unless_asked_for(self):
+        """Measured 2026-09-10 on 24,916 folders: 7,906 albums reach this
+        rung, 7,829 of them already bind correctly by title, and its real
+        upside is about 16 albums -- bought with 7,906 to 15,812 rate-limited
+        calls. I shipped it on by default before that number existed."""
+        aid = self._artist("ELO")
+        self._album(aid, "No Answer", 1971, mb_release_group_id=_RG)
+        release = "99999999-8888-7777-6666-555555555555"
+        mb = _FakeClient({f"/release/{release}": {
+            "id": release, "title": "The Electric Light Orchestra",
+            "release-group": {"id": _RG}}})
+        summary = collectionscan.run_scan(
+            _FakeRegistry(musicbrainz=mb), self.db,
+            _FakeStorage({"ELO": [
+                ("The Electric Light Orchestra",
+                 {"year": 1971, "tag_album_ids": [release]})]}),
+            add_artists=False)
+        self.assertEqual(mb.calls, [], "it spent a lookup nobody asked for")
+        self.assertIsNone(summary["stats"].get("albums_matched_via_tag_id"))
+        # And the population is still reported, so the trade stays re-derivable.
+        self.assertEqual(summary["stats"].get("upstream_reachable_tag_id"), 1)
 
     def test_a_release_group_tag_never_pays_for_the_lookup(self):
         """Tier 1a answers first, so the id that already matches costs

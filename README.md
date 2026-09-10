@@ -1015,6 +1015,7 @@ curl -X POST http://localhost:8000/scan/cancel
 | `incremental` | `false` | Skip folders whose audio is unchanged (migration 040) |
 | `add_artists` | `true` | Resolve and add artists not yet in the library |
 | `tag_first` | `false` | Read identity from file tags before the folder name |
+| `album_id_tier` | `false` | Resolve an album's beets id upstream when the free release-group match misses. **Off by default, and measured** — see below |
 | `diagnose` | `false` | Attribute each no-match to a cause, and report unresolved tags |
 | `monitor_mode` | `all` | Monitor mode for artists added during the scan |
 | `workers` | `1` | Artist folders processed at once (1–32) |
@@ -1042,6 +1043,13 @@ way to abandon a folder mid-flight: stopping between folders means what has
 been written is a *prefix* of what a full run would have written, and the
 folders never visited kept no signature, so the next run does them. The summary
 reports `cancelled` and `artist_dirs_cancelled`.
+
+`summary.stats` carries **`upstream_reachable_xref`** and
+**`upstream_reachable_tag_id`** — how many albums would reach each tier that
+costs an upstream call. They are exact rather than estimates (the scan knows
+which tiers missed) and they cost nothing, because the scan counts them while
+it already has the folder open. They are what the `album_id_tier` decision
+should rest on.
 
 `summary.lookups_available` says whether the run could reach the sources at
 all. `false` means artist resolution, the MusicBrainz bridge and the album-id
@@ -1294,6 +1302,7 @@ docker exec collection-agent seekr-agent scan [--dry-run] [--incremental] \
 | `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan. The signature cache lives in the database (migration 040), keyed on the album's path **relative to the collection root** — so it is stable across a switch between local and remote mode, and a database rebuild drops it rather than leaving a stale cache that skips the folders the rebuild un-owned. A folder that matched nothing is never cached, so it is always retried. |
 | `--no-add-artists` | off | Reconcile only artists already in the library. Much faster, though a folder whose files carry artist ids still resolves them — that is how it binds to a row held under a different name. A folder with no tags is left alone |
 | `--tag-first` | off | Read identity from file tags before trying the folder name — the old `import-collection` ordering, as a flag on the one scan rather than a second command |
+| `--album-id-tier` | off | Resolve an album's beets-unified id through an upstream lookup when the free release-group match misses. **Measured on a 70,667-album collection: 7,906 albums reach it, 7,829 of them (99%) already bind correctly by title, and its real upside is about 16 albums — bought with 7,906–15,812 rate-limited calls, 10–20 minutes on a 23.6-minute scan.** Every run reports `upstream_reachable_tag_id`, so re-derive the trade on your own collection rather than inheriting this one |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--workers` | `1` | How many artist folders to process at once (1–32). The scan resolves artists through the same rate-limited sources the sync uses, so this bounds how hard one operation leans on a shared pool — it is not a machine-capacity number |
 | `--diagnose` | off | Attribute every no-match to a cause — `digit-mismatch`, `empty-discography`, `too-short-for-fuzzy`, `near-miss` with its similarity ratio, `unmatchable-title` — with the nearest candidate, and report which file tags failed to resolve and why (`mb_404`, `name_mismatch`, `va_uuid`, `api_failure`, `unknown_format`). Opt-in: it re-walks every candidate by character similarity |

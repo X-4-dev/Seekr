@@ -1689,6 +1689,7 @@ def run_scan(
     workers: int = 1,
     diagnose: bool = False,
     tag_first: bool = False,
+    album_id_tier: bool = False,
     root_key: Optional[str] = None,
     lookups: Optional[SourceLookups] = None,
     progress: Optional[Callable] = None,
@@ -1723,6 +1724,27 @@ def run_scan(
     that off -- `tools/scan_dryrun.py` does it deliberately, to run with no
     server and make no upstream call -- so the run says which it was in
     `lookups_available` rather than leaving it to be inferred.
+
+    `album_id_tier` turns on the SECOND rung of the `tag_id` tier -- the one
+    that resolves a beets-unified album id through an upstream lookup. It is
+    OFF by default, and that default is measured.
+
+    Measured on the production collection 2026-09-10 (24,916 folders, 70,667
+    albums): 7,906 albums reach this rung, of which **7,829 -- 99% -- already
+    bind correctly by title**. It matches within the artist's own candidate
+    set, so `not-in-discography` (59 of the 75 misses) is out of its reach by
+    construction; that is tier 4's job. Its real upside is therefore the
+    remaining **16 albums, 0.023% of the collection**, bought with 7,906
+    MusicBrainz release lookups -- up to 15,812 if the tags are numeric, since
+    those probe Deezer AND Discogs -- which is 10 to 20 minutes added to a
+    23.6-minute scan at 13 proxy IPs.
+
+    It also takes FIRST REFUSAL on those 7,829 working title matches, because
+    an id tier deliberately runs ahead of the title tier. That is the right
+    order for rung 1a, which is free and exact; it is a poor trade here.
+
+    Rung 1a -- the free, exact release-group match -- is unaffected and always
+    runs; it is what binds 62,729 of the 70,667 albums.
 
     `should_stop` is polled at each folder boundary; when it answers True the
     remaining folders are skipped and the run returns normally, reporting
@@ -1762,10 +1784,16 @@ def run_scan(
     if lookups is not None:
         xref = _Memo(lambda rg_id: lookups.mb_release_group_xref(rg_id),
                      empty=None)
-        # Tier 1b. Memoised on (tag_id, title) for the same reason as the
-        # bridge, though it pays off far less often: an album id is unique to
-        # one release, so the cache only saves the duplicate copies of a
-        # release that appear under several artist folders.
+    # Tier 1b, OFF BY DEFAULT and measured rather than assumed -- see
+    # `album_id_tier` in run_scan's docstring. `upstream_reachable_tag_id` in
+    # any run's stats is how many albums would reach it, so the trade can be
+    # re-derived on a different collection instead of inherited from this one.
+    #
+    # Memoised on (tag_id, title) when it IS on, though the cache pays off
+    # far less often than the bridge's: an album id is unique to one release,
+    # so it only saves the duplicate copies of a release that appear under
+    # several artist folders.
+    if lookups is not None and album_id_tier:
         album_tag_resolver = _Memo(
             lambda tag_id, title: resolve_album_tag_id(
                 lookups, tag_id, title, stats=stats),

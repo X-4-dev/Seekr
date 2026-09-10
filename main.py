@@ -2785,6 +2785,18 @@ class ScanRequest(BaseModel):
             "rather than a second code path."
         ),
     )
+    album_id_tier: bool = Field(
+        False,
+        description=(
+            "Resolve each album's beets-unified id through an upstream "
+            "lookup when the free release-group match misses. Off by "
+            "default, and measured: on a 70,667-album collection it would "
+            "spend 7,906–15,812 rate-limited calls (10–20 min on a "
+            "23.6-min scan) to rescue about 16 albums, because 99% of what "
+            "it reaches already binds correctly by title. Run a scan and "
+            "read `upstream_reachable_tag_id` before turning it on."
+        ),
+    )
 
 
 def _run_scan_job(options: ScanRequest) -> None:
@@ -2812,6 +2824,7 @@ def _run_scan_job(options: ScanRequest) -> None:
             workers=options.workers,
             diagnose=options.diagnose,
             tag_first=options.tag_first,
+            album_id_tier=options.album_id_tier,
             progress=_progress,
             should_stop=SCAN_RUN.cancelled.is_set,
         )
