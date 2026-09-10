@@ -846,7 +846,8 @@ def command(db, settings_catalog, action, *, worker=None,
 # Merged across workers rather than taken from one, because showing a single
 # stack's recent imports as though they were the fleet's silently halves the
 # history an operator is reading.
-_STATS_FEEDS = (("imports", "recorded_at"), ("failures", "recorded_at"))
+_STATS_FEEDS = (("imports", "recorded_at"), ("review", "recorded_at"),
+                ("failures", "recorded_at"))
 
 
 def _merge_feed(results, names, key: str, dated_by: str, limit=None) -> list:
@@ -870,6 +871,43 @@ def _merge_feed(results, names, key: str, dated_by: str, limit=None) -> list:
         return []
     merged.sort(key=lambda e: e.get(dated_by) or "", reverse=True)
     return merged[:limit if limit else longest]
+
+
+def _merge_review_dir(results, names, limit=None):
+    """The fleet's live review queue: every configured stack's parked folders,
+    newest first, each tagged with the stack it is sitting on.
+
+    Tagged because this list is a to-do list, not a report. The remedy for a
+    parked album is `beet import` on ONE box, so a row that does not say which
+    box is not actionable -- and showing a single stack's folders while another
+    quietly accumulates its own is exactly how a backlog goes unnoticed.
+
+    `total` sums the stacks' own totals, so it stays the whole queue's depth
+    even when the merged listing is capped. A stack that reports no total is an
+    older Soularr, where the listing IS the whole queue.
+
+    Returns None when no reachable stack reports a review_dir at all, so the
+    caller leaves the pool's value alone. An absent key means "this Soularr
+    predates the live queue", and the panel falls back to the stats history;
+    inventing configured=False would say something stronger and wrong -- that
+    the queue is switched off.
+    """
+    merged, total, configured = [], 0, False
+    for name in names:
+        queue = results[name].get("review_dir")
+        if not isinstance(queue, dict) or not queue.get("configured"):
+            continue
+        configured = True
+        albums = [a for a in (queue.get("albums") or []) if isinstance(a, dict)]
+        merged.extend({**a, "worker": name} for a in albums)
+        count = queue.get("total")
+        total += (count if isinstance(count, int) and not isinstance(count, bool)
+                  else len(albums))
+    if not configured:
+        return None
+    merged.sort(key=lambda a: a.get("parked_at") or "", reverse=True)
+    return {"configured": True, "total": total,
+            "albums": merged[:limit] if limit else merged}
 
 
 def _merge_quality(results, names) -> list:
@@ -987,4 +1025,7 @@ def stats(db, settings_catalog, *, window=None, limit=None,
         merged = merge(results, up)
         if merged or key in pool:
             pool[key] = merged
+    review_dir = _merge_review_dir(results, up, limit=limit)
+    if review_dir is not None:
+        pool["review_dir"] = review_dir
     return pool

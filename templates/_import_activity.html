@@ -97,6 +97,7 @@
           <th>Format</th>
           <th>Size</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -108,6 +109,7 @@
           <td class="muted">{{ i.filetype or '—' }}</td>
           <td class="muted">{{ human_bytes(i.bytes) if i.bytes else '—' }}</td>
           <td class="muted">{{ i.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ i.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -132,7 +134,8 @@
       {{ count(pages.review) }}
     </header>
     <p class="muted">Downloaded but not confidently matched — currently parked
-      in the review folder for a manual <code>beet import</code>.
+      in the review folder for a manual <code>beet import</code>{% if show_worker %}
+      on the stack named beside it{% endif %}.
       {# pages.review.queue_total is the whole parked queue; the listing is
          only as deep as Seekr asked for. When the queue runs deeper, say so —
          paging the capped list while implying it is the whole queue would
@@ -149,6 +152,7 @@
           <th>Audio</th>
           <th>Size</th>
           <th>Parked</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -159,6 +163,7 @@
           <td class="muted">{{ a.audio_files }}</td>
           <td class="muted">{{ human_bytes(a.bytes) if a.bytes else '—' }}</td>
           <td class="muted">{{ a.parked_at[:16]|replace("T", " ") if a.parked_at else '—' }}</td>
+          {% if show_worker %}<td class="muted">{{ a.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -184,6 +189,7 @@
           <th>Format</th>
           <th>Size</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -195,6 +201,7 @@
           <td class="muted">{{ v.filetype or '—' }}</td>
           <td class="muted">{{ human_bytes(v.bytes) if v.bytes else '—' }}</td>
           <td class="muted">{{ v.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ v.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -219,6 +226,7 @@
           <th>Title</th>
           <th>Outcome</th>
           <th>When</th>
+          {% if show_worker %}<th>Stack</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -228,6 +236,7 @@
           <td>{{ f.title }}</td>
           <td class="muted">{{ f.outcome|replace("_", " ") }}</td>
           <td class="muted">{{ f.recorded_at[:16]|replace("T", " ") }}</td>
+          {% if show_worker %}<td class="muted">{{ f.worker or '—' }}</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>

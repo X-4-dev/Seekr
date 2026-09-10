@@ -5390,7 +5390,10 @@ def partial_import_activity(request: Request):
         request,
         "_import_activity.html",
         _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
-             activity_url=_activity_url(pages)),
+             activity_url=_activity_url(pages),
+             # Same rule as the queue panel: name the stack only when there is
+             # more than one to name. A column of identical values is noise.
+             show_worker=(result.get("worker_count") or 0) > 1),
     )
 
 

@@ -2291,6 +2291,67 @@ class ImportActivityPagingTest(_RouteFixture):
                                         headers=_HEADERS)
                 self.assertEqual(r.status_code, 200)
 
+    def _two_stacks(self):
+        """Register two download stacks and answer /api/stats per stack, so the
+        route drives the REAL fleet merge rather than a hand-built pool."""
+        self.db.upsert_worker("stack-a", base_url="http://a")
+        self.db.upsert_worker("stack-b", base_url="http://b")
+
+        def _stats(base_url, api_key, *, window=None, limit=None, **kw):
+            tag = "a" if base_url == "http://a" else "b"
+            when = "10" if tag == "a" else "11"
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "totals": {},
+                "imports": [{"artist": f"Import {tag}", "title": "T",
+                             "year": 2020, "filetype": "flac", "bytes": 1,
+                             "recorded_at": f"2026-06-25T{when}:00:00"}],
+                "review": [],
+                "failures": [{"artist": f"Failure {tag}", "title": "T",
+                              "outcome": "no_match",
+                              "recorded_at": f"2026-06-25T{when}:00:00"}],
+                "review_dir": {"configured": True, "total": 450, "albums": [
+                    {"folder": f"Parked on {tag}", "files": 1,
+                     "audio_files": 1, "bytes": 1,
+                     "parked_at": f"2026-07-01T{when}:00:00"}]},
+            }
+        return _stats
+
+    def test_a_fleet_names_the_stack_each_row_came_from(self):
+        # fleet.stats tags every merged row with its worker, and until now
+        # nothing rendered it. On the review queue especially the tag IS the
+        # instruction: the remedy is `beet import` on one named box.
+        with patch.object(web.downloader, "stats", self._two_stacks()):
+            r = self.client.get("/ui/partials/import-activity",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.count("<th>Stack</th>"), 3)
+        self.assertIn("stack-a", r.text)
+        self.assertIn("stack-b", r.text)
+
+    def test_both_stacks_review_folders_reach_the_page(self):
+        # The gap this closes: the queue used to come from one representative
+        # stack, so a backlog piling up on the other was invisible.
+        with patch.object(web.downloader, "stats", self._two_stacks()):
+            r = self.client.get("/ui/partials/import-activity",
+                                headers=_HEADERS)
+        self.assertIn("Parked on a", r.text)
+        self.assertIn("Parked on b", r.text)
+        # The backlog line reports the FLEET's queue: 450 parked on each stack,
+        # of which two folders were listed.
+        self.assertIn("Showing the newest 2 of 900 parked", r.text)
+
+    def test_a_single_stack_gets_no_stack_column(self):
+        # One stack means the answer is always the same one, and a column of
+        # identical values is noise. Zero registered stacks is the legacy
+        # single-SOULARR_URL deployment, where rows carry no worker at all.
+        for registered in (0, 1):
+            with self.subTest(registered=registered):
+                if registered:
+                    self.db.upsert_worker("only", base_url="http://a")
+                text = self._get(self._stats(imports=2))
+                self.assertNotIn("<th>Stack</th>", text)
+
     def test_the_fetch_asks_for_the_paging_depth(self):
         # 25 rows would leave nothing to page through.
         with patch.object(web.fleet, "stats",
