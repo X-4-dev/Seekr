@@ -14,32 +14,61 @@
    activity_url() writes all three sections' pages into each one; paging the
    failures list must not send the imports list back to page 1. Absent, not
    disabled, at each end: there is nothing there to reach. #}
+{# The ids are load-bearing, not decoration: htmx restores focus after a swap
+   to an element carrying the same id, and this swap replaces the very button
+   that was clicked. Without them a keyboard user is dropped back to the top of
+   the document on every click and cannot page twice in a row.
+
+   Which is also why the ends stay in the document. A removed button has no id
+   to restore focus to, so paging to the last page would lose the user's place
+   at exactly the moment they got there. aria-disabled rather than the disabled
+   attribute: a disabled button cannot hold focus at all, so it would have the
+   same effect as removing it. Focusable, announced as unavailable, and inert
+   because it carries no hx-get. #}
 {% if page.pages > 1 %}
 <nav class="pager" aria-label="More {{ section }}">
-  {% if page.page > 1 %}
-  <button type="button" class="ghost" hx-get="{{ url(section, page.page - 1) }}"
-          hx-target="#import-activity" hx-swap="outerHTML">‹ Prev</button>
-  {% endif %}
+  {% set first_page = page.page <= 1 %}
+  {% set last_page = page.page >= page.pages %}
+  <button type="button" class="ghost" id="activity-pager-{{ section }}-prev"
+          {% if first_page %}aria-disabled="true"{% else %}
+          hx-get="{{ url(section, page.page - 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML"{% endif %}>‹ Prev</button>
   <span class="pager__pos">Page {{ page.page }} of {{ page.pages }}</span>
-  {% if page.page < page.pages %}
-  <button type="button" class="ghost" hx-get="{{ url(section, page.page + 1) }}"
-          hx-target="#import-activity" hx-swap="outerHTML">Next ›</button>
-  {% endif %}
+  <button type="button" class="ghost" id="activity-pager-{{ section }}-next"
+          {% if last_page %}aria-disabled="true"{% else %}
+          hx-get="{{ url(section, page.page + 1) }}"
+          hx-target="#import-activity" hx-swap="outerHTML"{% endif %}>Next ›</button>
 </nav>
 {% endif %}
 {% endmacro %}
 
-{% macro count(page) %}
+{% macro count(page, unit='') %}
 {# The rows on screen, out of the rows there are. Only when there is more than
    one page: on a small deployment the widget must read exactly as it did before
-   paging existed. #}
+   paging existed.
+
+   `unit` names what is being counted, for the one section where two different
+   denominators are on screen at once -- the review queue counts rows fetched
+   here and folders parked in its prose. #}
 {% if page.pages > 1 %}
-<span class="env-count">{{ page.first }}–{{ page.last }} of {{ page.total }}</span>
+<span class="env-count">{{ page.first }}–{{ page.last }} of {{ page.total }}{{ unit }}</span>
 {% endif %}
 {% endmacro %}
 
+{# Out-of-band into #activity-announce on the page itself. It has to live
+   OUTSIDE this container: a live region replaced along with its own content
+   does not reliably announce anything, because the region a screen reader was
+   watching no longer exists. Present only on a deliberate page move — see the
+   route. #}
+{% if announcement %}
+<span id="activity-announce" class="sr-only" role="status" aria-live="polite"
+      hx-swap-oob="true">{{ announcement }}</span>
+{% endif %}
+{# hx-trigger="none", never an absent hx-trigger: htmx's default trigger for a
+   div is `click`, so dropping the attribute would make clicking anywhere in the
+   panel re-fetch it. #}
 <div id="import-activity" hx-get="{{ activity_url() }}"
-     hx-trigger="every 60s" hx-swap="outerHTML">
+     hx-trigger="{{ 'none' if paused else 'every 60s' }}" hx-swap="outerHTML">
 {% if not stats.configured %}
   {# A `.empty` box carrying the fix. The three *error* branches below stay as
      plain prose deliberately: `.empty` reads as a placeholder, and a failure
@@ -80,6 +109,16 @@
       the first completed run.</div>
   </section>
 {% else %}
+  {% if paused %}
+  <p class="activity-paused">
+    <span>Live updates paused while you're reading back.</span>
+    {# The bare partial URL is the page-1 state, and going back to it is what
+       resumes the poll — there is no separate "resume" to get out of step. #}
+    <button type="button" class="ghost" hx-get="/ui/partials/import-activity"
+            hx-target="#import-activity" hx-swap="outerHTML">Back to the latest</button>
+  </p>
+  {% endif %}
+
   {# ── Recently imported ── #}
   {% if pages.imports.total %}
   <section class="env-section" style="animation:none">
@@ -131,17 +170,18 @@
   <section class="env-section" style="animation:none">
     <header class="env-section__head">
       <h2>Needs review</h2>
-      {{ count(pages.review) }}
+      {# pages.review.queue_total is the whole parked queue; the listing is only
+         as deep as Seekr asked for. Both numbers are on screen when they
+         differ, so both are labelled — "of 60" beside "of 900" with nothing
+         saying they count different things is worse than either alone. #}
+      {% set truncated = pages.review.queue_total > pages.review.total %}
+      {{ count(pages.review, ' listed' if truncated else '') }}
     </header>
     <p class="muted">Downloaded but not confidently matched — currently parked
       in the review folder for a manual <code>beet import</code>{% if show_worker %}
       on the stack named beside it{% endif %}.
-      {# pages.review.queue_total is the whole parked queue; the listing is
-         only as deep as Seekr asked for. When the queue runs deeper, say so —
-         paging the capped list while implying it is the whole queue would
-         understate the backlog. #}
-      {% if pages.review.queue_total > pages.review.total %}
-      Showing the newest {{ pages.review.total }} of {{ pages.review.queue_total }} parked.
+      {% if truncated %}
+      {{ pages.review.queue_total }} parked in total — the newest {{ pages.review.total }} are listed here.
       {% endif %}</p>
     <div class="table-scroll">
     <table class="albums">

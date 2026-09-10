@@ -2215,13 +2215,34 @@ class ImportActivityPagingTest(_RouteFixture):
         self.assertNotIn("Next", text)
         self.assertNotIn("of 3", text)
 
-    def test_prev_is_absent_on_the_first_page_and_next_on_the_last(self):
+    def test_the_pager_ends_are_inert_but_still_present(self):
+        """Removing the end button loses a keyboard user's place: htmx restores
+        focus to an element with the SAME id after a swap, and the id it is
+        looking for is the button that just vanished. Kept in the document and
+        marked aria-disabled instead, it stays focusable, is announced as
+        unavailable, and does nothing when pressed -- it carries no hx-get."""
         first = self._get(self._stats(imports=60))
-        self.assertIn("Next", first)
-        self.assertNotIn("Prev", first)
+        self.assertIn('id="activity-pager-imports-prev"', first)
+        self.assertIn('id="activity-pager-imports-next"', first)
+        self.assertEqual(first.count('aria-disabled="true"'), 1)  # Prev only
+
         last = self._get(self._stats(imports=60), "?imports_page=3")
-        self.assertIn("Prev", last)
-        self.assertNotIn("Next", last)
+        self.assertIn('id="activity-pager-imports-prev"', last)
+        self.assertIn('id="activity-pager-imports-next"', last)
+        self.assertEqual(last.count('aria-disabled="true"'), 1)   # Next only
+
+    def test_a_middle_page_has_two_live_buttons(self):
+        middle = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertNotIn('aria-disabled="true"', middle)
+
+    def test_an_inert_end_button_cannot_be_clicked_into_a_request(self):
+        # No hx-get on the disabled end, so a click (or an Enter on the focus
+        # htmx just restored to it) is genuinely a no-op rather than a request
+        # for a page that does not exist.
+        first = self._get(self._stats(imports=60))
+        pager = first.split('<nav class="pager"')[1].split("</nav>")[0]
+        prev = pager.split('id="activity-pager-imports-prev"')[1].split(">")[0]
+        self.assertNotIn("hx-get", prev)
 
     def test_paging_one_section_carries_the_others_pages(self):
         # Every link rebuilds the WHOLE container, so a link that omitted the
@@ -2339,7 +2360,8 @@ class ImportActivityPagingTest(_RouteFixture):
         self.assertIn("Parked on b", r.text)
         # The backlog line reports the FLEET's queue: 450 parked on each stack,
         # of which two folders were listed.
-        self.assertIn("Showing the newest 2 of 900 parked", r.text)
+        self.assertIn("900 parked in total", r.text)
+        self.assertIn("the newest 2 are listed here", r.text)
 
     def test_a_single_stack_gets_no_stack_column(self):
         # One stack means the answer is always the same one, and a column of
@@ -2351,6 +2373,104 @@ class ImportActivityPagingTest(_RouteFixture):
                     self.db.upsert_worker("only", base_url="http://a")
                 text = self._get(self._stats(imports=2))
                 self.assertNotIn("<th>Stack</th>", text)
+
+    # ── the 60s poll, while someone is reading back ──────────────────────
+
+    def _deep_review(self, listed=60, total=900):
+        return {"configured": True, "total": total, "albums": [
+            {"folder": f"Parked {i:02d}", "files": 1, "audio_files": 1,
+             "bytes": 1, "parked_at": f"2026-07-01T09:{i % 60:02d}:00"}
+            for i in range(listed)]}
+
+    def test_page_one_everywhere_keeps_the_poll_live(self):
+        text = self._get(self._stats(imports=60))
+        self.assertIn('hx-trigger="every 60s"', text)
+        self.assertNotIn("Live updates paused", text)
+
+    def test_reading_back_pauses_the_poll(self):
+        # Offset paging over a list that grows underneath it: two imports
+        # landing while you read page 3 shift every row down by two, so you
+        # re-read a couple and two slip past unseen. Someone on page 1 wants
+        # live data; someone on page 3 is reading history.
+        text = self._get(self._stats(imports=60), "?imports_page=3")
+        self.assertIn('hx-trigger="none"', text)
+        self.assertNotIn('hx-trigger="every 60s"', text)
+        self.assertIn("Live updates paused", text)
+
+    def test_any_section_off_page_one_pauses_the_whole_panel(self):
+        # The container is swapped as one, so the poll cannot be live for one
+        # widget and paused for another.
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?failures_page=2")
+        self.assertIn('hx-trigger="none"', text)
+
+    def test_the_pause_notice_offers_the_way_back_to_live(self):
+        text = self._get(self._stats(imports=60), "?imports_page=3")
+        # The bare partial URL IS the page-1 state, and resuming the poll is
+        # what returning to it does.
+        self.assertIn('hx-get="/ui/partials/import-activity"', text)
+
+    def test_returning_to_page_one_resumes_the_poll(self):
+        text = self._get(self._stats(imports=60), "?imports_page=1")
+        self.assertIn('hx-trigger="every 60s"', text)
+
+    # ── the two denominators on the review widget ────────────────────────
+
+    def test_a_truncated_review_queue_labels_both_numbers(self):
+        # "1-25 of 60" (rows fetched) sat next to "of 900" (folders parked)
+        # with nothing saying they counted different things.
+        text = self._get(self._stats(review_dir=self._deep_review()))
+        self.assertIn("1–25 of 60 listed", text)
+        self.assertIn("900 parked in total", text)
+        self.assertIn("the newest 60 are listed here", text)
+
+    def test_an_untruncated_queue_says_nothing_extra(self):
+        text = self._get(self._stats(
+            review_dir=self._deep_review(listed=60, total=60)))
+        self.assertIn("1–25 of 60", text)
+        self.assertNotIn("listed", text)
+        self.assertNotIn("parked in total", text)
+
+    # ── keyboard and screen-reader handling of the swap ──────────────────
+
+    def test_a_pager_click_announces_the_new_page(self):
+        text = self._get(self._stats(imports=60),
+                         "?imports_page=2&announce=imports")
+        self.assertIn('hx-swap-oob="true"', text)
+        self.assertIn('role="status"', text)
+        self.assertIn("Recently imported, page 2 of 3", text)
+
+    def test_the_auto_poll_announces_nothing(self):
+        # The container re-fetches every 60s. An announcement on that path
+        # would read the page position aloud once a minute, forever.
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertNotIn('hx-swap-oob', text)
+        # ...and the poll URL the swapped container carries must not ask for
+        # one either, or the first poll after a click would announce again.
+        self.assertNotIn("announce", text.split('hx-trigger')[0])
+
+    def test_the_pager_links_ask_for_an_announcement(self):
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?imports_page=2")
+        self.assertIn("announce=imports", text)
+        self.assertIn("announce=failures", text)
+
+    def test_pager_buttons_carry_stable_ids_so_focus_survives_the_swap(self):
+        # htmx restores focus after a swap to an element with the same id.
+        # Without one, every Next click drops a keyboard user back to the top
+        # of the document and paging twice in a row is impossible.
+        text = self._get(self._stats(imports=60), "?imports_page=2")
+        self.assertIn('id="activity-pager-imports-next"', text)
+        self.assertIn('id="activity-pager-imports-prev"', text)
+
+    def test_the_page_hosts_a_persistent_live_region(self):
+        # The announcement is swapped out-of-band into a region that OUTLIVES
+        # the container; a live region replaced along with its content does not
+        # reliably announce anything.
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="activity-announce"', r.text)
+        self.assertIn('aria-live="polite"', r.text)
 
     def test_the_fetch_asks_for_the_paging_depth(self):
         # 25 rows would leave nothing to page through.

@@ -5285,6 +5285,10 @@ _ACTIVITY_DEPTH = 250
 # carry all three: every link rebuilds the WHOLE container, so one that named
 # only its own section would reset the other two.
 _ACTIVITY_SECTIONS = ("imports", "review", "failures")
+#: What each section is called out loud, for the screen-reader announcement a
+#: swapped-away pager cannot make for itself.
+_ACTIVITY_LABELS = {"imports": "Recently imported", "review": "Needs review",
+                    "failures": "Recent failures"}
 
 
 def _activity_rows(value) -> list:
@@ -5338,10 +5342,16 @@ def _activity_url(pages: dict) -> Callable[..., str]:
     """
     def url(section: str = "", page: int = 0) -> str:
         nums = {name: pages[name]["page"] for name in _ACTIVITY_SECTIONS}
+        query = {f"{name}_page": num for name, num in nums.items()}
         if section:
             nums[section] = page
-        return "/ui/partials/import-activity?" + urllib.parse.urlencode(
-            {f"{name}_page": num for name, num in nums.items()})
+            query = {f"{name}_page": num for name, num in nums.items()}
+            # Only a deliberate move announces itself. The container's own poll
+            # URL is built by url() with no section and carries no `announce`,
+            # so the 60s refresh does not read the page position aloud once a
+            # minute for ever.
+            query["announce"] = section
+        return "/ui/partials/import-activity?" + urllib.parse.urlencode(query)
     return url
 
 
@@ -5386,11 +5396,27 @@ def partial_import_activity(request: Request):
                                    _activity_page_param(request, "failures")),
     }
     pages["review"]["queue_total"] = queue_total
+    # Reading back is incompatible with a list that grows underneath you: two
+    # imports landing while an operator is on page 3 shift every row down by
+    # two, so they re-read a couple and two slip past unseen. Page 1 wants live
+    # data; anything past it is history, and history should hold still. The
+    # container is swapped as one, so this is all-or-nothing across the three.
+    paused = any(page["page"] > 1 for page in pages.values())
+    # A swap replaces the pager that was clicked, so it cannot announce itself.
+    # The route says what changed instead, and the template puts it in a live
+    # region that outlives the container.
+    announce = request.query_params.get("announce")
+    announcement = None
+    if announce in _ACTIVITY_LABELS:
+        page = pages[announce]
+        announcement = (f"{_ACTIVITY_LABELS[announce]}, "
+                        f"page {page['page']} of {page['pages']}")
     return templates.TemplateResponse(
         request,
         "_import_activity.html",
         _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
-             activity_url=_activity_url(pages),
+             activity_url=_activity_url(pages), paused=paused,
+             announcement=announcement,
              # Same rule as the queue panel: name the stack only when there is
              # more than one to name. A column of identical values is noise.
              show_worker=(result.get("worker_count") or 0) > 1),
