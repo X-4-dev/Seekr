@@ -1537,6 +1537,14 @@ def _own_matched_albums(
             if obs.files:
                 pending_files.append((row["id"], list(obs.files)))
 
+            # The three lines below are per-ALBUM narration, deliberately, and
+            # deliberately not gated behind DEBUG. They existed in the CLI this
+            # scan replaced; losing them left a real run reporting HOW MANY
+            # albums it owned and never WHICH, and a --dry-run re-run cannot
+            # answer that because it changes nothing and so cannot confirm what
+            # the real run did. An album already owned at the right path --
+            # most of a re-scan -- stays silent, or the lines that mean
+            # something are buried under the ones that mean nothing changed.
             if row.get("owned"):
                 _bump(stats, "albums_already_owned")
                 # Backfill or refresh the stored location for albums owned
@@ -1544,14 +1552,25 @@ def _own_matched_albums(
                 if obs.reldir and row.get("path") != obs.reldir:
                     pending_own.append((row["id"], obs.reldir))
                     _bump(stats, "albums_path_updated")
+                    if not dry_run:
+                        log.info("updated path: %s — %s", inv.name, obs.title)
             else:
                 pending_own.append((row["id"], obs.reldir))
                 _bump(stats, "albums_marked_owned")
+                # Suppressed on a dry run: the [DRY] block below already names
+                # every queued write, and "marked owned" would be a lie there
+                # as well as a duplicate.
+                if not dry_run:
+                    log.info("marked owned: %s — %s", inv.name, obs.title)
 
         if hit_any:
             matched_dirs.add(obs.reldir)
         else:
             _bump(stats, "albums_not_matched")
+            # WARNING, as it was before this moved server-side. The summary's
+            # `unmatched` list is capped for rendering, so on a large run the
+            # page shows a sample and this is the only place the whole set is.
+            log.warning("no match: %s — %s", inv.name, obs.title)
 
     if dry_run:
         for album_id, path in pending_own:

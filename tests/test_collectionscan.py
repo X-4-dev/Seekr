@@ -801,6 +801,76 @@ class RunScanTest(unittest.TestCase):
         self.assertFalse(self.db.get_album(alb)["owned"])
         self.assertEqual(summary["stats"].get("albums_not_matched"), 1)
 
+    def test_a_newly_owned_album_is_named_in_the_log(self):
+        """Per-album narration, restored.
+
+        The scan moving server-side turned these three outcomes into counters
+        only, so a real run said HOW MANY albums it owned and never WHICH.
+        The old CLI logged each one; because it ran in the collection-agent
+        container, that read as "the agent logs". Re-running with --dry-run is
+        not a substitute: it changes nothing, so it cannot confirm what a real
+        run actually did.
+        """
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(
+            any("marked owned: Radiohead — Kid A" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_a_backfilled_location_is_named_in_the_log(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(
+            any("updated path: Radiohead — Kid A" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_an_unmatched_album_is_named_in_the_log(self):
+        # WARNING, as it was before: the summary's `unmatched` list is capped
+        # for rendering, so on a large run the page shows a sample and the log
+        # is the only place the whole set exists.
+        self._artist("Radiohead")
+        with self.assertLogs("seekr.collectionscan", level="WARNING") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Amnesiac", {})]}))
+        self.assertTrue(
+            any("no match: Radiohead — Amnesiac" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_an_album_already_owned_at_the_right_path_stays_quiet(self):
+        # Most albums in a re-scan are this. Narrating them would bury the
+        # lines that mean something under the ones that mean nothing changed.
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        # Scoped to the per-album lines: the run legitimately logs other
+        # things, so assertNoLogs would pass or fail for unrelated reasons.
+        narration = [line for line in cm.output
+                     if "marked owned:" in line or "updated path:" in line]
+        self.assertEqual(narration, [], "a no-op re-scan narrated an album")
+
+    def test_a_dry_run_does_not_narrate_an_album_twice(self):
+        # The [DRY] line already names it; a second line saying it was owned
+        # would be a lie as well as a duplicate.
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                      dry_run=True)
+        self.assertFalse(
+            any("marked owned:" in line for line in cm.output), cm.output)
+        self.assertTrue(
+            any("[DRY] would own" in line for line in cm.output), cm.output)
+
     def test_a_compilation_tagged_album_is_skipped(self):
         """Not a single artist's release, so force-fitting it under whichever
         contributor the folder resolved to writes a wrong owner silently."""
