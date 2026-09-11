@@ -69,6 +69,29 @@ class RateLimiter:
         self._remaining: Optional[int] = None  # None = no info yet
         self._next_call_at = 0.0
 
+    @property
+    def min_sleep(self) -> float:
+        """The current floor, in seconds between calls."""
+        with self._lock:
+            return self._min_sleep
+
+    def set_min_sleep(self, seconds: float) -> None:
+        """Re-floor this limiter, in seconds between calls.
+
+        Exists so an operator can retune a source against a RUNNING scan.
+        The per-IP budget these floors spend is shared with whatever else
+        routes through the same proxy, so the correct value is not knowable
+        from inside this process; and applying one by restart is not an
+        option, because a restart kills an in-flight scan and discards the
+        signature pass it had accumulated.
+
+        Takes effect on the next acquire(): the already-scheduled
+        `_next_call_at` is left alone, so a change can never pull a call
+        EARLIER than the previous floor had already promised.
+        """
+        with self._lock:
+            self._min_sleep = max(0.0, float(seconds))
+
     def acquire(self) -> None:
         """Block until it's safe to make a request, then return."""
         with self._lock:
@@ -129,6 +152,17 @@ class LanePool:
         for lane in lanes:
             self._free.put(lane)
 
+    @property
+    def lanes(self) -> list[Lane]:
+        """Every lane, borrowed or free.
+
+        The free QUEUE is not the set of lanes — a borrowed lane has been
+        taken out of it. Anything that must reach all of them (close(), and
+        re-flooring their limiters) reads this, or it would silently skip
+        whichever lanes are busiest at the time.
+        """
+        return list(self._lanes)
+
     @contextmanager
     def borrow(self) -> Iterator[Lane]:
         lane = self._free.get()
@@ -138,7 +172,7 @@ class LanePool:
             self._free.put(lane)
 
     def close(self) -> None:
-        for lane in self._lanes:
+        for lane in self.lanes:
             lane.session.close()
 
 

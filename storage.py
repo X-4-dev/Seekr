@@ -83,6 +83,28 @@ class Member(NamedTuple):
     mtime: float
 
 
+class CollectionUnavailable(OSError):
+    """The collection could not be reached, and another attempt might work.
+
+    The distinction exists for the collection scan, which retries an
+    unreachable agent for minutes rather than losing a whole run to a blip
+    (see collectionscan._with_agent_retry). That is only correct for failures
+    time can fix: a transposed API key or an inventory-version mismatch
+    between two separately-deployed containers will read the same on attempt
+    one and attempt fifty, and spending the budget on them — once per artist
+    folder — only delays the verdict.
+
+    So: transport failures, timeouts, 5xx and unreadable bodies raise this;
+    4xx and a version mismatch stay a plain OSError. It SUBCLASSES OSError
+    deliberately, so every existing caller that catches OSError keeps working
+    and only code that wants the distinction has to know about it.
+
+    LocalStorage never raises it. A missing or wrong SEEKR_MUSIC_ROOT is not
+    going to appear during the next five minutes, and failing in the first
+    second is the useful answer.
+    """
+
+
 class Storage(Protocol):
     """Read access to the owned collection, backend-agnostic."""
 
@@ -402,16 +424,21 @@ class RemoteStorage:
                 f"{self._base}{path}", params=params,
                 headers=headers, timeout=(5, 60))
         except Exception as exc:
-            raise OSError(f"collection agent unreachable: {_describe(exc)}")
+            raise CollectionUnavailable(
+                f"collection agent unreachable: {_describe(exc)}")
         try:
             if resp.status_code != 200:
-                raise OSError(
+                # 5xx is the agent having a bad moment; 4xx is us asking for
+                # something it will refuse just as firmly next time.
+                kind = (CollectionUnavailable if resp.status_code >= 500
+                        else OSError)
+                raise kind(
                     f"collection agent returned HTTP {resp.status_code} "
                     f"for {path}")
             try:
                 payload = resp.json()
             except Exception:
-                raise OSError(
+                raise CollectionUnavailable(
                     f"collection agent returned an unreadable body for {path}")
         finally:
             close = getattr(resp, "close", None)

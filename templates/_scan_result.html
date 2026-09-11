@@ -9,7 +9,15 @@
       {% if summary.cancelled %}<strong>Stopped early</strong> —
         {{ summary.stats.get('artist_dirs_cancelled', 0) }} of
         {{ summary.artist_dirs }} artist folders were not visited. Nothing was
-        undone, and the next run picks them up.{% else %}
+        undone, and the next run picks them up.
+      {%- elif summary.agent_lost %}<strong>Stopped — the collection went
+        away</strong>. The agent stopped answering and had not come back after
+        several minutes of retrying, so
+        {{ summary.stats.get('artist_dirs_skipped_agent_down', 0) }} of
+        {{ summary.artist_dirs }} artist folders were not visited. Nothing was
+        undone; folders already done kept their signatures, so the next run
+        resumes from there rather than starting over. Check the collection
+        agent before re-running.{% else %}
       Walked {{ summary.artist_dirs }} artist folder{{ '' if summary.artist_dirs == 1 else 's' }}.{% endif %}
     </p>
 

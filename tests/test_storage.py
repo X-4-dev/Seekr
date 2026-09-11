@@ -389,6 +389,59 @@ class RemoteInventoryTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.storage.list_artist_dirs()
 
+    # --- transient vs permanent ---------------------------------------------
+    #
+    # The scan retries an unreachable agent for minutes. That is only correct
+    # for failures another attempt could fix: burning the budget on a bad API
+    # key or a version mismatch just delays a verdict that will never change,
+    # once per artist folder.
+
+    def test_a_transport_failure_is_transient(self):
+        self.session.raise_exc = RuntimeError("connection reset")
+        with self.assertRaises(storage.CollectionUnavailable):
+            self.storage.list_artist_dirs()
+
+    def test_a_5xx_is_transient(self):
+        self._serve({}, status_code=503)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self.storage.list_artist_dirs()
+
+    def test_an_unreadable_body_is_transient(self):
+        # A truncated response or a proxy interstitial, not a broken agent.
+        class _Unreadable(_FakeResponse):
+            def json(self):
+                raise ValueError("not json")
+
+        self.session.next_response = _Unreadable(status_code=200)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self.storage.list_artist_dirs()
+
+    def test_a_403_is_permanent(self):
+        self._serve({}, status_code=403)
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIsInstance(ctx.exception, storage.CollectionUnavailable)
+
+    def test_a_404_is_permanent(self):
+        self._serve({}, status_code=404)
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIsInstance(ctx.exception, storage.CollectionUnavailable)
+
+    def test_a_version_mismatch_is_permanent(self):
+        # Separately-deployed containers WILL be out of step; waiting 5
+        # minutes per folder for that to resolve itself helps nobody.
+        self._serve({"version": collectioninv.INVENTORY_VERSION + 1,
+                     "dirs": ["A"]})
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIsInstance(ctx.exception, storage.CollectionUnavailable)
+
+    def test_transient_is_still_an_oserror(self):
+        # Every existing caller catches OSError; the new type must not slip
+        # past them into a 500.
+        self.assertTrue(issubclass(storage.CollectionUnavailable, OSError))
+
     def test_the_tailnet_url_is_scrubbed_from_the_error(self):
         """_describe exists so an agent URL never reaches the logs. The new
         paths have to go through it too, or the scan's degraded report becomes

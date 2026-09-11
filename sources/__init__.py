@@ -249,8 +249,27 @@ class BaseClient:
         ]
         self._pool = LanePool(lanes)
 
+        # The floor this client was BUILT with — its subclass's profile pick,
+        # which is the value a cleared override must revert to. Captured here
+        # because once a lane's limiter is re-floored the original is gone,
+        # and "revert to default" would otherwise mean "restart".
+        self._default_rate_floor = lanes[0].limiter.min_sleep
+
     def close(self) -> None:
         self._pool.close()
+
+    def set_rate_floor(self, seconds: Optional[float]) -> None:
+        """Re-floor every lane's rate limiter, in seconds between calls.
+        None restores the floor this client was constructed with.
+
+        Per-lane, because the floor is a PER-IP budget and a lane is the
+        thing pinned to one exit IP. Reaches borrowed lanes too (see
+        LanePool.lanes) — the lane in flight when an operator retunes is
+        the one whose rate prompted the retune.
+        """
+        floor = self._default_rate_floor if seconds is None else seconds
+        for lane in self._pool.lanes:
+            lane.limiter.set_min_sleep(floor)
 
     def _record_rate_limit(self) -> int:
         """Bump the 429 counter under the lock and return the new total."""

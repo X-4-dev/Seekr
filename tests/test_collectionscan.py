@@ -12,9 +12,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import collectioninv
 import collectionscan
+import storage
 from db import Database
 
 
@@ -238,11 +240,21 @@ class _FakeStorage:
         self.raise_on_inventory = None
         self.inventory_calls = []
         self.signal_calls = []
+        #: Transient (retryable) failures to serve before answering, as a
+        #: flaky tailnet or a restarting agent would.
+        self.transient_list_failures = 0
+        self.transient_inventory_failures = 0
+        #: After this many successful inventory calls, the agent goes away
+        #: and stays away — a mid-run outage rather than a blip.
+        self.fail_inventory_after = None
 
     def available(self):
         return True
 
     def list_artist_dirs(self):
+        if self.transient_list_failures > 0:
+            self.transient_list_failures -= 1
+            raise storage.CollectionUnavailable("agent unreachable")
         if self.raise_on_list is not None:
             raise self.raise_on_list
         return sorted(self.tree)
@@ -250,6 +262,12 @@ class _FakeStorage:
     def inventory(self, artist_reldir, *, with_track_signal=True):
         self.inventory_calls.append(artist_reldir)
         self.signal_calls.append((artist_reldir, with_track_signal))
+        if self.transient_inventory_failures > 0:
+            self.transient_inventory_failures -= 1
+            raise storage.CollectionUnavailable("agent unreachable")
+        if (self.fail_inventory_after is not None
+                and len(self.signal_calls) > self.fail_inventory_after):
+            raise storage.CollectionUnavailable("agent unreachable")
         if self.raise_on_inventory is not None:
             raise self.raise_on_inventory
         albums = []
@@ -264,6 +282,466 @@ class _FakeStorage:
         return collectioninv.ArtistInventory(
             version=collectioninv.INVENTORY_VERSION,
             reldir=artist_reldir, name=artist_reldir, albums=albums)
+
+
+class _FakeClock:
+    """A monotonic clock that advances only when something sleeps.
+
+    Every retry assertion here is about the SCHEDULE — how long it waits and
+    when it gives up — so a real clock would make the suite both slow and
+    flaky while testing the machine's timer rather than our arithmetic.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.slept = []
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    @property
+    def total_slept(self) -> float:
+        return sum(self.slept)
+
+
+class _FlakyCall:
+    """Fails `times` times, then returns `value`.
+
+    Records the clock at each attempt when given one. The schedule has to be
+    asserted from those timestamps rather than from the individual sleep
+    calls: the backoff is deliberately sliced into short waits so it can
+    notice a cancel, so one 4s backoff arrives as eight 0.5s sleeps.
+    """
+
+    def __init__(self, times, value="ok", exc=None, clock=None):
+        self.remaining = times
+        self.value = value
+        self.exc = exc or storage.CollectionUnavailable("agent unreachable")
+        self.calls = 0
+        self._clock = clock
+        self.at = []
+
+    def __call__(self):
+        self.calls += 1
+        if self._clock is not None:
+            self.at.append(self._clock.time())
+        if self.remaining > 0:
+            self.remaining -= 1
+            raise self.exc
+        return self.value
+
+    @property
+    def gaps(self):
+        """Seconds between successive attempts."""
+        return [round(b - a, 6) for a, b in zip(self.at, self.at[1:])]
+
+
+class AgentRetryTest(unittest.TestCase):
+    """A blip between Seekr and the collection agent must not cost a run.
+
+    The budget is deliberately long (minutes), which makes two things matter
+    more than the happy path: that a PERMANENT failure never enters the loop,
+    and that Cancel is answered during a backoff rather than after it.
+    """
+
+    def _retry(self, call, clock=None, **kw):
+        clock = clock or _FakeClock()
+        kw.setdefault("what", "test call")
+        return collectionscan._with_agent_retry(
+            call, sleep=clock.sleep, clock=clock.time, **kw,
+        ), clock
+
+    def test_a_call_that_succeeds_is_not_delayed(self):
+        call = _FlakyCall(times=0)
+        result, clock = self._retry(call)
+        self.assertEqual(result, "ok")
+        self.assertEqual(call.calls, 1)
+        self.assertEqual(clock.slept, [])
+
+    def test_a_transient_failure_is_retried_and_the_value_returned(self):
+        clock = _FakeClock()
+        call = _FlakyCall(times=3, clock=clock)
+        result, _ = self._retry(call, clock=clock)
+        self.assertEqual(result, "ok")
+        self.assertEqual(call.calls, 4)
+        self.assertEqual(call.gaps, [1.0, 2.0, 4.0])
+
+    def test_a_permanent_failure_is_not_retried_at_all(self):
+        # A transposed API key or a version mismatch answers the same way on
+        # attempt fifty. Retrying it just delays the verdict, once per folder.
+        call = _FlakyCall(times=1, exc=OSError("collection agent returned 403"))
+        with self.assertRaises(OSError):
+            self._retry(call)
+        self.assertEqual(call.calls, 1)
+
+    def test_it_gives_up_after_the_budget_and_reraises(self):
+        call = _FlakyCall(times=10_000)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self._retry(call)
+
+    def test_it_waits_at_least_the_full_budget_before_giving_up(self):
+        clock = _FakeClock()
+        call = _FlakyCall(times=10_000)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self._retry(call, clock=clock)
+        self.assertGreaterEqual(
+            clock.total_slept, collectionscan.AGENT_RETRY_BUDGET_S,
+        )
+
+    def test_the_backoff_grows_and_then_caps(self):
+        clock = _FakeClock()
+        call = _FlakyCall(times=10_000, clock=clock)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self._retry(call, clock=clock)
+        self.assertEqual(call.gaps[:5], [1.0, 2.0, 4.0, 8.0, 16.0])
+        self.assertEqual(
+            set(call.gaps[5:]), {30.0},
+            "the backoff must cap rather than grow without bound",
+        )
+
+    def test_cancel_is_answered_during_a_backoff_not_after_it(self):
+        """A 30s sleep would make Cancel look hung for up to 30 seconds.
+
+        The operator has already decided; making them watch a spinner for
+        half a minute is how a working feature reads as a broken one.
+        """
+        clock = _FakeClock()
+        call = _FlakyCall(times=10_000)
+        stop = []
+
+        def should_stop():
+            # Not stopping yet on the first check, so the helper is genuinely
+            # partway into a wait rather than refusing to start one.
+            stop.append(1)
+            return len(stop) > 1
+
+        with self.assertRaises(storage.CollectionUnavailable):
+            self._retry(call, clock=clock, should_stop=should_stop)
+        self.assertLessEqual(
+            clock.total_slept, 1.0,
+            "the backoff was served in full despite a cancel",
+        )
+
+    def test_a_cancel_before_the_first_wait_stops_immediately(self):
+        clock = _FakeClock()
+        call = _FlakyCall(times=10_000)
+        with self.assertRaises(storage.CollectionUnavailable):
+            self._retry(call, clock=clock, should_stop=lambda: True)
+        self.assertEqual(clock.slept, [])
+        self.assertEqual(call.calls, 1)
+
+
+def _minimal_ctx(**overrides):
+    """A _ScanContext with everything named, for driving one helper directly.
+
+    _ScanContext is frozen and declares all its fields precisely so a missing
+    dependency cannot hide; spelling them out here keeps that property in the
+    tests rather than defaulting past it.
+    """
+    fields = dict(
+        db=None, storage=overrides.pop("storage_backend", None),
+        sources_registry=None, lookups=None, blocks=(), xref=None,
+        album_tag_resolver=None, global_lookup=lambda *a, **k: None,
+        cached={}, dry_run=False, incremental=False, add_artists=False,
+        monitor_mode="all", diagnose=False, tag_first=False, should_stop=None,
+    )
+    fields.update(overrides)
+    return collectionscan._ScanContext(**fields)
+
+
+class AgentBlipDuringScanTest(unittest.TestCase):
+    """A blip costs a folder's wait; an outage costs the run its REMAINING
+    folders — never the work it had already finished."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(str(Path(self._tmp.name) / "t.db"))
+        self.db.init()
+        # Instant backoff. The schedule is AgentRetryTest's subject; these
+        # tests are about what the RUN does, and should not take five minutes
+        # of wall clock to say so. Patched rather than passed because run_scan
+        # deliberately exposes no knob for it.
+        patcher = patch.object(
+            collectionscan, "_AGENT_RETRY_BACKOFF", (0.0,))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, backend, **kw):
+        kw.setdefault("add_artists", False)
+        return collectionscan.run_scan(None, self.db, backend, **kw)
+
+    def _no_budget(self):
+        return patch.object(collectionscan, "AGENT_RETRY_BUDGET_S", 0.0)
+
+    def _own(self, artist, title, source_id="1"):
+        """Seed a monitored artist + album so the folder MATCHES.
+
+        Signatures follow retry-on-no-match: only a folder that matched
+        something is cached. A folder with no library row behind it keeps no
+        signature no matter how the run ends, so a test about preserving
+        signatures has to give it one to preserve.
+        """
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=source_id, name=artist)
+        self.db.upsert_albums(aid, [{
+            "title": title, "year": None, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return aid
+
+    # --- the initial listing ------------------------------------------------
+
+    def test_a_blip_on_the_initial_listing_no_longer_kills_the_run(self):
+        backend = _FakeStorage({"Radiohead": [("OK Computer", {})]})
+        backend.transient_list_failures = 3
+        summary = self._run(backend)
+        self.assertEqual(summary["artist_dirs"], 1)
+        self.assertFalse(summary.get("agent_lost"))
+
+    def test_the_initial_listing_still_aborts_when_the_budget_runs_out(self):
+        backend = _FakeStorage({"Radiohead": []})
+        backend.transient_list_failures = 10_000
+        with self._no_budget(), self.assertRaises(collectionscan.ScanAborted):
+            self._run(backend)
+
+    def test_a_permanent_listing_failure_is_not_retried(self):
+        backend = _FakeStorage({"Radiohead": []})
+        backend.raise_on_list = OSError("collection agent returned HTTP 403")
+        with self.assertRaises(collectionscan.ScanAborted):
+            self._run(backend)
+
+    # --- per-folder ---------------------------------------------------------
+
+    def test_a_blip_on_one_folder_no_longer_fails_that_folder(self):
+        backend = _FakeStorage({"Radiohead": [("OK Computer", {})]})
+        backend.transient_inventory_failures = 2
+        summary = self._run(backend)
+        self.assertEqual(summary["stats"].get("artist_dirs_failed", 0), 0)
+        self.assertNotIn("inventory_failed", summary["degraded"])
+
+    def test_a_sustained_outage_stops_the_run_and_says_so(self):
+        backend = _FakeStorage({
+            "A": [("One", {})], "B": [("Two", {})], "C": [("Three", {})],
+        })
+        backend.fail_inventory_after = 1
+        with self._no_budget():
+            summary = self._run(backend, workers=1)
+        self.assertTrue(summary["agent_lost"])
+        self.assertIn("agent_unreachable", summary["degraded"])
+
+    def test_a_sustained_outage_keeps_the_signatures_already_earned(self):
+        """The regression that matters most.
+
+        run_scan writes the incremental signature cache ONCE, after the folder
+        loop. An abort that propagates out of run_scan skips that line and
+        discards the whole run — which is exactly how restarting the container
+        to stop a scan loses its entire pass. Losing a run to a dead agent the
+        same way would be the same bug with a different trigger.
+        """
+        self._own("A", "One", source_id="1")
+        self._own("B", "Two", source_id="2")
+        backend = _FakeStorage({
+            "A": [("One", {})], "B": [("Two", {})], "C": [("Three", {})],
+        })
+        backend.fail_inventory_after = 1
+        with self._no_budget():
+            summary = self._run(backend, workers=1)
+        self.assertTrue(summary["agent_lost"])
+        cached = self.db.get_scan_signatures(
+            collectionscan.db_module.DEFAULT_SCAN_ROOT_KEY)
+        self.assertIn(
+            "A/One", cached,
+            "the folder scanned before the agent died kept no signature, so "
+            "the next --incremental run redoes it",
+        )
+
+    def test_a_sustained_outage_stops_visiting_further_folders(self):
+        # Otherwise a dead agent costs the full budget per folder: on 24,000
+        # folders the run never finishes.
+        backend = _FakeStorage({f"{i:03d}": [("X", {})] for i in range(30)})
+        backend.fail_inventory_after = 1
+        with self._no_budget():
+            self._run(backend, workers=1)
+        self.assertLess(
+            len(backend.inventory_calls), 30,
+            "every folder was still visited after the agent was declared gone",
+        )
+
+    @staticmethod
+    def _stop_after_first_check():
+        """False at the folder boundary, True once a retry is under way.
+
+        A should_stop that is True from the start never reaches the retry at
+        all -- _scan_one_dir returns at its first check, before inventory is
+        called -- so a test using one asserts nothing about cancelling DURING
+        a wait, however it is named.
+        """
+        calls = []
+
+        def should_stop():
+            calls.append(1)
+            return len(calls) > 1
+
+        return should_stop
+
+    def test_a_cancel_during_a_retry_is_not_blamed_on_the_agent(self):
+        # NOTE: no _no_budget() here. Exhausting the budget is the other
+        # path; this one has to be the cancel arriving first.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.fail_inventory_after = 0
+        summary = self._run(backend, workers=1,
+                            should_stop=self._stop_after_first_check())
+        self.assertTrue(
+            backend.inventory_calls,
+            "the retry path was never entered, so this proves nothing",
+        )
+        self.assertTrue(summary["cancelled"])
+        self.assertFalse(
+            summary["agent_lost"],
+            "a run the operator stopped was not let down by the agent",
+        )
+
+    def test_a_folder_abandoned_by_a_cancel_counts_as_cancelled(self):
+        # Not as agent-down: the operator would otherwise be shown a list of
+        # "unreachable" folders for a run they stopped themselves, and sent
+        # to debug an agent that was fine.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.fail_inventory_after = 0
+        summary = self._run(backend, workers=1,
+                            should_stop=self._stop_after_first_check())
+        self.assertNotIn("agent_unreachable", summary["degraded"])
+        self.assertEqual(
+            summary["stats"].get("artist_dirs_skipped_agent_down", 0), 0)
+        self.assertEqual(summary["stats"].get("artist_dirs_cancelled", 0), 1)
+
+    def test_a_cancel_while_waiting_for_the_listing_is_not_an_error(self):
+        """Cancelling during the initial retry must not read as a fault.
+
+        The listing can now wait minutes before failing, which is exactly
+        when an operator watching a stalled panel presses Cancel. Reporting
+        ScanAborted then puts "check the collection agent or the music
+        mount" in front of someone whose agent is merely slow, for a run
+        they stopped on purpose.
+        """
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_list_failures = 10_000
+        summary = self._run(backend,
+                            should_stop=self._stop_after_first_check())
+        self.assertTrue(summary["cancelled"])
+        self.assertFalse(summary["agent_lost"])
+        self.assertEqual(summary["artist_dirs"], 0)
+
+    def test_the_track_signal_reread_is_retried_before_it_degrades(self):
+        """The re-read falls back to thinner evidence rather than failing.
+
+        That is right when the collection is genuinely unreadable and wrong
+        for a blip: this run's identity proof is what decides which artist a
+        folder binds to, and a weaker one fails closed at best and binds the
+        wrong row at worst. Degrading is the floor, not the first response.
+        """
+        # Driven directly: this path is reached only from the ADD flow, which
+        # needs a source registry and a resolved artist. Building all that to
+        # observe one retry would test the add flow, not the retry.
+        backend = _FakeStorage({"A": [("One", {})]})
+        report = collectionscan._ScanReport()
+        ctx = _minimal_ctx(storage_backend=backend)
+        # Read the lean inventory BEFORE arming the blip, so the failures
+        # land on the re-read under test rather than on the setup.
+        lean = backend.inventory("A", with_track_signal=False)
+        backend.transient_inventory_failures = 2
+
+        fresh = collectionscan._with_track_signal(ctx, report, "A", lean)
+
+        self.assertEqual(
+            backend.transient_inventory_failures, 0,
+            "the track-signal re-read gave up on the first blip",
+        )
+        self.assertIsNotNone(fresh)
+        self.assertEqual(
+            report.stats.get("track_signal_reread_failed", 0), 0)
+
+    def test_the_track_signal_reread_still_degrades_once_the_budget_is_gone(self):
+        # The fallback is the floor and must survive: losing the folder means
+        # no artist at all, and thinner evidence fails closed.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_inventory_failures = 10_000
+        report = collectionscan._ScanReport()
+        ctx = _minimal_ctx(storage_backend=backend)
+        lean = collectioninv.ArtistInventory(
+            version=collectioninv.INVENTORY_VERSION,
+            reldir="A", name="A", albums=[])
+
+        with self._no_budget():
+            fresh = collectionscan._with_track_signal(ctx, report, "A", lean)
+
+        self.assertIs(fresh, lean, "the caller lost its fallback inventory")
+        self.assertEqual(
+            report.stats.get("track_signal_reread_failed", 0), 1)
+
+    def test_the_listing_still_aborts_when_nobody_cancelled(self):
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_list_failures = 10_000
+        with self._no_budget(), self.assertRaises(collectionscan.ScanAborted):
+            self._run(backend, should_stop=lambda: False)
+
+
+class ScanResultRenderingTest(unittest.TestCase):
+    """The three ways a run can end must each get their own headline.
+
+    A run stopped by a dead agent is not a cancellation and not a clean walk,
+    and the operator's next move (check the agent) differs from both. Rendered
+    through the real template, because a Jinja branch that never fires reports
+    a successful scan of however many folders it managed.
+    """
+
+    def _render(self, **summary):
+        import web
+        base = {
+            "dry_run": False, "cancelled": False, "agent_lost": False,
+            "artist_dirs": 30, "stats": {}, "degraded": {},
+            "degraded_counts": {}, "unmatched": [], "unmatched_total": 0,
+            "lookups_available": True,
+        }
+        base.update(summary)
+        out = web.templates.get_template("_scan_result.html").render(
+            summary=base, error=None)
+        # Collapsed because the phrases wrap across source lines.
+        return " ".join(out.split())
+
+    def test_a_clean_run_says_what_it_walked(self):
+        self.assertIn("Walked 30 artist folders", self._render())
+
+    def test_a_cancelled_run_says_stopped_early(self):
+        out = self._render(cancelled=True,
+                           stats={"artist_dirs_cancelled": 4})
+        self.assertIn("Stopped early", out)
+        self.assertNotIn("Walked 30", out)
+
+    def test_a_lost_agent_gets_its_own_headline_and_count(self):
+        out = self._render(
+            agent_lost=True,
+            stats={"artist_dirs_skipped_agent_down": 29},
+            degraded={"agent_unreachable": ["B", "C"]},
+            degraded_counts={"agent_unreachable": 2},
+        )
+        self.assertIn("the collection went away", out)
+        self.assertIn("29 of 30 artist folders were not visited", out)
+        self.assertNotIn("Walked 30", out)
+        self.assertNotIn("Stopped early", out)
+
+    def test_a_lost_agent_says_the_next_run_resumes(self):
+        # The operator's real question after this banner is "have I lost the
+        # last six hours?" -- the answer is no, and it has to be on the page.
+        out = self._render(agent_lost=True,
+                           stats={"artist_dirs_skipped_agent_down": 29})
+        self.assertIn("resumes from there", out)
 
 
 class RunScanTest(unittest.TestCase):
@@ -322,6 +800,76 @@ class RunScanTest(unittest.TestCase):
             _FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
         self.assertFalse(self.db.get_album(alb)["owned"])
         self.assertEqual(summary["stats"].get("albums_not_matched"), 1)
+
+    def test_a_newly_owned_album_is_named_in_the_log(self):
+        """Per-album narration, restored.
+
+        The scan moving server-side turned these three outcomes into counters
+        only, so a real run said HOW MANY albums it owned and never WHICH.
+        The old CLI logged each one; because it ran in the collection-agent
+        container, that read as "the agent logs". Re-running with --dry-run is
+        not a substitute: it changes nothing, so it cannot confirm what a real
+        run actually did.
+        """
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(
+            any("marked owned: Radiohead — Kid A" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_a_backfilled_location_is_named_in_the_log(self):
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        self.assertTrue(
+            any("updated path: Radiohead — Kid A" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_an_unmatched_album_is_named_in_the_log(self):
+        # WARNING, as it was before: the summary's `unmatched` list is capped
+        # for rendering, so on a large run the page shows a sample and the log
+        # is the only place the whole set exists.
+        self._artist("Radiohead")
+        with self.assertLogs("seekr.collectionscan", level="WARNING") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Amnesiac", {})]}))
+        self.assertTrue(
+            any("no match: Radiohead — Amnesiac" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_an_album_already_owned_at_the_right_path_stays_quiet(self):
+        # Most albums in a re-scan are this. Narrating them would bury the
+        # lines that mean something under the ones that mean nothing changed.
+        aid = self._artist("Radiohead")
+        alb = self._album(aid, "Kid A", 2000)
+        self.db.set_owned(alb, True)
+        self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}))
+        # Scoped to the per-album lines: the run legitimately logs other
+        # things, so assertNoLogs would pass or fail for unrelated reasons.
+        narration = [line for line in cm.output
+                     if "marked owned:" in line or "updated path:" in line]
+        self.assertEqual(narration, [], "a no-op re-scan narrated an album")
+
+    def test_a_dry_run_does_not_narrate_an_album_twice(self):
+        # The [DRY] line already names it; a second line saying it was owned
+        # would be a lie as well as a duplicate.
+        aid = self._artist("Radiohead")
+        self._album(aid, "Kid A", 2000)
+        with self.assertLogs("seekr.collectionscan", level="INFO") as cm:
+            self._run(_FakeStorage({"Radiohead": [("Kid A", {"year": 2000})]}),
+                      dry_run=True)
+        self.assertFalse(
+            any("marked owned:" in line for line in cm.output), cm.output)
+        self.assertTrue(
+            any("[DRY] would own" in line for line in cm.output), cm.output)
 
     def test_a_compilation_tagged_album_is_skipped(self):
         """Not a single artist's release, so force-fitting it under whichever

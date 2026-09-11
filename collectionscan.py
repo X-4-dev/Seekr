@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
@@ -33,6 +34,7 @@ import collectioninv
 import db as db_module
 import referenceset
 import sourcelookup
+from storage import CollectionUnavailable
 from sources import SourceUnavailable
 from matching import (
     _classify_no_match,
@@ -949,6 +951,120 @@ class ScanRun:
 SCAN_RUN = ScanRun()
 
 
+#: How long the scan keeps retrying an unreachable collection agent before
+#: treating it as gone. A scan is a background job measured in hours, so it
+#: can afford to wait out an agent restart, a tailnet reconnect or a brief
+#: network partition -- losing the run to one of those costs far more than
+#: the wait does (see scan-cancel semantics: a lost run also loses its whole
+#: signature pass).
+AGENT_RETRY_BUDGET_S = 300.0
+
+#: Seconds to wait before each successive retry; the last value repeats. The
+#: cap matters more than the shape: an agent that is coming back does so
+#: within a poll or two, and one that is not should be probed sparsely rather
+#: than hammered by every worker at once.
+#:
+#: These are NOT the intervals between attempts. Each failed call costs ~5-6s
+#: of its own first, because storage._get_session already retries connects
+#: twice with its own backoff before raising. Measured against a stopped agent
+#: in the test environment 2026-09-11: the early attempts landed 7s, 7s and 9s
+#: apart while this tuple said 1, 2, 4, and the budget bought 13 attempts over
+#: 305s rather than the ~14 the unit tests' instant calls imply. So the early
+#: backoff is a minority of the real interval. The budget is wall-clock
+#: either way, which is the only thing it promises.
+_AGENT_RETRY_BACKOFF = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+
+#: Granularity at which a backoff checks for cancellation. Small enough that
+#: Cancel feels immediate, large enough not to spin.
+_AGENT_RETRY_TICK = 0.5
+
+
+def _wait_unless_stopped(
+    seconds: float,
+    should_stop: Optional[Callable[[], bool]],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> bool:
+    """Sleep `seconds`, returning False as soon as `should_stop()` is true.
+
+    Sliced rather than one sleep() call because the backoff reaches 30s: an
+    operator who has pressed Cancel would otherwise watch a spinner for up to
+    half a minute, which is indistinguishable from a hung scan.
+    """
+    deadline = clock() + seconds
+    while True:
+        if should_stop is not None and should_stop():
+            return False
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return True
+        sleep(min(_AGENT_RETRY_TICK, remaining))
+
+
+def _with_agent_retry(
+    call: Callable,
+    *,
+    what: str,
+    should_stop: Optional[Callable[[], bool]] = None,
+    budget: Optional[float] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    clock: Optional[Callable[[], float]] = None,
+):
+    """Run `call`, retrying while the collection is merely UNREACHABLE.
+
+    Retries CollectionUnavailable only. A plain OSError -- a refused API key,
+    a 404, an inventory-version mismatch between two separately-deployed
+    containers -- is re-raised on the first attempt: it will answer the same
+    way on the fiftieth, and the scan would otherwise pay the whole budget
+    for that answer once per artist folder.
+
+    Gives up once `budget` has elapsed, or as soon as `should_stop()` is true,
+    re-raising the last failure either way. Callers distinguish the two by
+    asking should_stop() themselves -- a run that is stopping was not let down
+    by the agent.
+
+    `sleep` and `clock` are injected so the schedule can be tested without
+    one, not because anything else should pass them. They and `budget`
+    resolve their defaults HERE rather than in the signature, so the module
+    constants stay patchable — a default argument binds once at import and
+    would ignore any later change to AGENT_RETRY_BUDGET_S.
+    """
+    budget = AGENT_RETRY_BUDGET_S if budget is None else budget
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+
+    started = clock()
+    attempt = 0
+    while True:
+        try:
+            result = call()
+        except CollectionUnavailable as exc:
+            elapsed = clock() - started
+            if elapsed >= budget:
+                log.error(
+                    "%s: collection agent still unreachable after %.0fs, "
+                    "giving up (%d attempts): %s",
+                    what, elapsed, attempt + 1, exc,
+                )
+                raise
+            wait = _AGENT_RETRY_BACKOFF[
+                min(attempt, len(_AGENT_RETRY_BACKOFF) - 1)
+            ]
+            log.warning(
+                "%s: collection agent unreachable (%s); retrying in %.0fs "
+                "[attempt %d, %.0fs of %.0fs budget used]",
+                what, exc, wait, attempt + 1, elapsed, budget,
+            )
+            if not _wait_unless_stopped(wait, should_stop, sleep, clock):
+                raise
+            attempt += 1
+            continue
+        if attempt:
+            log.info("%s: collection agent answered again after %d retr%s",
+                     what, attempt, "y" if attempt == 1 else "ies")
+        return result
+
+
 class ScanAborted(OSError):
     """The collection could not be read, so the run stopped without writing.
 
@@ -1153,9 +1269,21 @@ def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
     Falls back to the inventory it was given if the re-read fails. A thinner
     reference set means a weaker proof; losing the folder means no artist at
     all, and the collection was readable moments ago.
+
+    But degrading is the FLOOR, not the first response: this read is the only
+    evidence identity-proof stage 3 gets, and which artist row a folder binds
+    to is decided by it. So an unreachable collection is retried like every
+    other agent read, and the fallback is what happens once that budget is
+    spent. The window is narrow by construction -- the lean read of the same
+    folder succeeded moments ago -- which is exactly why a failure here is
+    far more likely to be a blip than a dead agent.
     """
     try:
-        fresh = ctx.storage.inventory(reldir, with_track_signal=True)
+        fresh = _with_agent_retry(
+            lambda: ctx.storage.inventory(reldir, with_track_signal=True),
+            what=f"track-signal re-read of {reldir}",
+            should_stop=ctx.should_stop,
+        )
     except OSError as exc:
         _bump(report.stats, "track_signal_reread_failed")
         log.warning("could not re-read %s for its track signal (%s); adding "
@@ -1418,6 +1546,14 @@ def _own_matched_albums(
             if obs.files:
                 pending_files.append((row["id"], list(obs.files)))
 
+            # The three lines below are per-ALBUM narration, deliberately, and
+            # deliberately not gated behind DEBUG. They existed in the CLI this
+            # scan replaced; losing them left a real run reporting HOW MANY
+            # albums it owned and never WHICH, and a --dry-run re-run cannot
+            # answer that because it changes nothing and so cannot confirm what
+            # the real run did. An album already owned at the right path --
+            # most of a re-scan -- stays silent, or the lines that mean
+            # something are buried under the ones that mean nothing changed.
             if row.get("owned"):
                 _bump(stats, "albums_already_owned")
                 # Backfill or refresh the stored location for albums owned
@@ -1425,14 +1561,25 @@ def _own_matched_albums(
                 if obs.reldir and row.get("path") != obs.reldir:
                     pending_own.append((row["id"], obs.reldir))
                     _bump(stats, "albums_path_updated")
+                    if not dry_run:
+                        log.info("updated path: %s — %s", inv.name, obs.title)
             else:
                 pending_own.append((row["id"], obs.reldir))
                 _bump(stats, "albums_marked_owned")
+                # Suppressed on a dry run: the [DRY] block below already names
+                # every queued write, and "marked owned" would be a lie there
+                # as well as a duplicate.
+                if not dry_run:
+                    log.info("marked owned: %s — %s", inv.name, obs.title)
 
         if hit_any:
             matched_dirs.add(obs.reldir)
         else:
             _bump(stats, "albums_not_matched")
+            # WARNING, as it was before this moved server-side. The summary's
+            # `unmatched` list is capped for rendering, so on a large run the
+            # page shows a sample and this is the only place the whole set is.
+            log.warning("no match: %s — %s", inv.name, obs.title)
 
     if dry_run:
         for album_id, path in pending_own:
@@ -1518,6 +1665,12 @@ class _ScanReport:
     fresh_signatures: list = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     signatures_lock: threading.Lock = field(default_factory=threading.Lock)
+    #: Set when a worker has waited out the whole retry budget on the
+    #: collection agent. Every remaining folder then stops at the same
+    #: boundary cancellation uses, so the loop still EXITS NORMALLY and the
+    #: signature write after it still runs. Raising instead would skip that
+    #: line and throw away everything the run had already earned.
+    agent_lost: threading.Event = field(default_factory=threading.Event)
 
 
 def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
@@ -1540,6 +1693,14 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
         # on a remote collection it is a network round trip per folder.
         _bump(report.stats, "artist_dirs_cancelled")
         return
+    if report.agent_lost.is_set():
+        # Another worker already waited out the whole budget. Re-proving it
+        # folder by folder would cost the budget again for each of them --
+        # on a collection this size the run would never end.
+        _bump(report.stats, "artist_dirs_skipped_agent_down")
+        with report.lock:
+            report.degraded.setdefault("agent_unreachable", []).append(reldir)
+        return
     try:
         # WITHOUT the track signal. Nothing on this pass reads it: it is
         # consumed only by _reference_set_from_inventory, whose only caller
@@ -1547,7 +1708,49 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
         # re-asks for it below. Measured 2026-09-10 on the production
         # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
         # per folder, ~10.5h -> ~89min for 24,916 folders.
-        inv = ctx.storage.inventory(reldir, with_track_signal=False)
+        inv = _with_agent_retry(
+            lambda: ctx.storage.inventory(reldir, with_track_signal=False),
+            what=f"inventory of {reldir}",
+            # Also give up the moment a SIBLING worker declares the agent
+            # gone. Without that, every worker already inside a wait serves
+            # out its own full budget before noticing, so the run's tail is
+            # one budget per in-flight worker instead of one for the run.
+            should_stop=lambda: (
+                (ctx.should_stop is not None and ctx.should_stop())
+                or report.agent_lost.is_set()
+            ),
+        )
+    except CollectionUnavailable as exc:
+        # Two ways to get here, and they are not the same event.
+        #
+        # The operator cancelled while we waited: this folder was abandoned,
+        # not refused. Counting it as agent-down would show them a list of
+        # "unreachable" folders for a run they stopped themselves, and send
+        # them to debug an agent that was fine.
+        if ctx.should_stop is not None and ctx.should_stop():
+            _bump(report.stats, "artist_dirs_cancelled")
+            return
+        # Otherwise the agent stayed unreachable for the whole budget. That
+        # is no longer one unreadable folder -- it is the collection being
+        # gone -- so stop the run at the next boundary rather than marching
+        # through every remaining folder waiting out the budget on each.
+        #
+        # Test-and-set under the report lock, not `is_set()` then `set()`:
+        # every worker reaches this within a few seconds of the others, so
+        # the unguarded version logs the same error once per worker.
+        with report.lock:
+            first = not report.agent_lost.is_set()
+            report.agent_lost.set()
+            report.degraded.setdefault("agent_unreachable", []).append(reldir)
+        if first:
+            log.error(
+                "collection agent unreachable for %.0fs at %s; stopping "
+                "the scan. Folders already done keep their signatures, "
+                "so the next run resumes rather than restarting: %s",
+                AGENT_RETRY_BUDGET_S, reldir, exc,
+            )
+        _bump(report.stats, "artist_dirs_skipped_agent_down")
+        return
     except OSError as exc:
         # One unreadable folder is not a failed run. It is not cached
         # either, so the next run retries it.
@@ -1769,7 +1972,33 @@ def run_scan(
     stats = report.stats
 
     try:
-        artist_dirs = storage_backend.list_artist_dirs()
+        # Retried, because a scan that dies in its first second to a blip is
+        # the most expensive possible failure: nothing is written, so the
+        # whole run has to start over.
+        artist_dirs = _with_agent_retry(
+            storage_backend.list_artist_dirs,
+            what="listing the collection",
+            should_stop=should_stop,
+        )
+    except CollectionUnavailable as exc:
+        # The listing can now wait minutes before failing, which is exactly
+        # when an operator watching a stalled panel presses Cancel. Reporting
+        # that as ScanAborted would put "check the collection agent or the
+        # music mount" in front of someone whose agent is merely slow, for a
+        # run they stopped on purpose. Nothing was scanned either way; the
+        # difference is entirely in what the operator is told to go and do.
+        if should_stop is not None and should_stop():
+            log.warning(
+                "scan cancelled while waiting for the collection to answer; "
+                "nothing was scanned and nothing was changed: %s", exc,
+            )
+            return _summary(report.stats, report.degraded, report.unmatched,
+                            report.fallback, 0, dry_run=dry_run,
+                            lookups_available=lookups is not None,
+                            cancelled=True)
+        raise ScanAborted(
+            f"could not read the collection, so nothing was scanned: {exc}"
+        ) from exc
     except OSError as exc:
         raise ScanAborted(
             f"could not read the collection, so nothing was scanned: {exc}"
@@ -1869,10 +2098,18 @@ def run_scan(
     if cancelled:
         log.warning("scan cancelled: %d of %d artist folders were not visited",
                     stats.get("artist_dirs_cancelled", 0), total)
+    agent_lost = report.agent_lost.is_set()
+    if agent_lost:
+        log.warning(
+            "scan stopped early: the collection agent went away and stayed "
+            "away; %d of %d artist folders were not visited. What was done "
+            "kept its signatures, so the next run resumes from there.",
+            stats.get("artist_dirs_skipped_agent_down", 0), total,
+        )
     return _summary(report.stats, report.degraded, report.unmatched,
                     report.fallback, total,
                     dry_run=dry_run, lookups_available=lookups is not None,
-                    cancelled=cancelled)
+                    cancelled=cancelled, agent_lost=agent_lost)
 
 
 def _add_resolved(
@@ -1932,7 +2169,7 @@ def _add_resolved(
 
 def _summary(stats, degraded, unmatched, fallback, total, *,
              dry_run: bool, lookups_available: bool = True,
-             cancelled: bool = False) -> dict:
+             cancelled: bool = False, agent_lost: bool = False) -> dict:
     """The run's outcome, capped so a 600k-track scan cannot render a page
     that has to be scrolled past to reach the numbers.
 
@@ -1945,6 +2182,12 @@ def _summary(stats, degraded, unmatched, fallback, total, *,
         # prefix of a full run, and the folders never visited kept no
         # signature, so the next run picks them up.
         "cancelled": cancelled,
+        # The collection agent went away mid-run and did not come back within
+        # the retry budget. A sibling of `cancelled`, not of an error: the run
+        # stopped the same orderly way, so what it finished is written and
+        # keeps its signatures. Distinguished from `cancelled` because nobody
+        # asked for this one, and the operator's next move is the agent.
+        "agent_lost": agent_lost,
         # Whether this run could reach the sources at all. False means artist
         # resolution, the cross-namespace bridge and the album-id tier were
         # all off -- legitimate for `scan_dryrun`, and the tell for the class

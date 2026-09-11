@@ -30,7 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sources import RemoteTrack
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from starlette.testclient import TestClient
@@ -42,6 +42,7 @@ import art_cache
 import downloader
 import main
 import storage
+import sync
 import web
 import webauth
 from db import Database
@@ -86,12 +87,21 @@ class _FakeSources:
         self.musicbrainz = _FakeResolver()
         self.deezer = _FakeResolver()
 
+        #: Every (name -> floor) mapping pushed at this fake, in order.
+        self.rate_floor_pushes = []
+
     def ordered_sources(self):
         # Mirrors SourceRegistry's surface so on-demand track fetches that some
         # add/want flows trigger as a side effect run cleanly (and find no
         # tracks) instead of raising AttributeError into the swallow-and-log
         # path, which spewed a stray traceback during otherwise-passing tests.
         return ["discogs", "musicbrainz", "deezer"]
+
+    def apply_rate_floors(self, floors):
+        # Same reason as ordered_sources above: EVERY settings save pushes
+        # floors, so without this every pre-existing settings test ran the
+        # swallow-and-log path and printed a stray AttributeError traceback.
+        self.rate_floor_pushes.append(dict(floors))
 
     def close(self):
         pass
@@ -3729,6 +3739,95 @@ class SettingsPageTest(_RouteFixture):
                 "section": "No such section",
             })
         self.assertEqual(r.status_code, 400)
+
+    def test_saving_a_rate_floor_repaces_a_real_registry_end_to_end(self):
+        """The whole path, with no mock in the middle.
+
+        Every other test here asserts against a MagicMock on one side and a
+        swallowed exception on the other, which would pass even if
+        set_rate_floor never reached a lane. This one POSTs the form and
+        reads the actual limiters afterwards.
+        """
+        env = {
+            "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
+            "PROXY_URL": "", "RATE_LIMIT_PROFILE": "default",
+            "MUSICBRAINZ_API_BASE": "", "RATE_FLOOR_DEEZER": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            registry = sync.build_sources_from_env({})
+        self.addCleanup(registry.close)
+        main.app.state.sources = registry
+
+        lanes = registry.deezer._pool.lanes
+        self.assertEqual({lane.limiter.min_sleep for lane in lanes}, {0.2})
+
+        with self._no_csrf(), patch.dict(os.environ, env, clear=False):
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Source rate limits",
+                "RATE_FLOOR_DEEZER": "0.3",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual({lane.limiter.min_sleep for lane in lanes}, {0.3})
+
+        # And clearing it puts the compiled-in floor back on the live lanes.
+        with self._no_csrf(), patch.dict(os.environ, env, clear=False):
+            r = self.client.post("/ui/settings/reset", headers=_HEADERS, data={
+                "name": "RATE_FLOOR_DEEZER",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual({lane.limiter.min_sleep for lane in lanes}, {0.2})
+
+    def test_saving_a_rate_floor_pushes_it_to_the_live_registry(self):
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Source rate limits",
+                "RATE_FLOOR_DEEZER": "0.3",
+            })
+        self.assertEqual(r.status_code, 200)
+        spy.apply_rate_floors.assert_called_once()
+        self.assertEqual(
+            spy.apply_rate_floors.call_args.args[0]["deezer"], 0.3,
+        )
+
+    def test_resetting_a_rate_floor_pushes_the_cleared_value(self):
+        # Reverting has to reach the registry too, or the page reports a
+        # revert the running process never performed.
+        self.db.set_setting("config.RATE_FLOOR_DEEZER", "0.3")
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/reset", headers=_HEADERS, data={
+                "name": "RATE_FLOOR_DEEZER",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(spy.apply_rate_floors.call_args.args[0]["deezer"])
+
+    def test_the_push_is_not_gated_on_which_section_was_saved(self):
+        # Deliberately unconditional. Gating on the section TITLE would couple
+        # the live push to a display string and stop working silently the day
+        # the section is renamed or a floor is moved into another one.
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Genre aggregation",
+                "SEEKR_GENRE_MAX_PER_ARTIST": "3",
+            })
+        spy.apply_rate_floors.assert_called_once()
+
+    def test_a_failed_push_does_not_fail_the_save(self):
+        spy = MagicMock()
+        spy.apply_rate_floors.side_effect = RuntimeError("boom")
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Source rate limits",
+                "RATE_FLOOR_DEEZER": "0.3",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_setting("config.RATE_FLOOR_DEEZER"), "0.3")
 
     def test_reset_deletes_override(self):
         self.db.set_setting("config.PROXY_IP_COUNT", "9")
