@@ -4,6 +4,16 @@ Deezer source client.
 Deezer's published limit is ~50 req/5sec, so a 0.2s min_sleep is generous.
 The list_albums() pass also returns a normalized-title -> deezer_album_id
 catalog so callers can avoid re-paginating during track fetches.
+
+Two routes, and the difference is WHOSE IP the limit belongs to:
+
+  * proxied (RATE_LIMIT_PROFILE=proxy) -- one lane per rotator exit IP, each
+    floored at the per-IP rate, because a lane owns its IP.
+  * direct (DEEZER_DIRECT, the default) -- a small pool on this host's single
+    IP, its floor multiplied by the lane count so the POOL stays inside the
+    per-IP budget. 50 req/5s is more than one machine needs, and a rotator
+    exit IP arrives at Deezer's edge already hot: an opaque 403 HTML page,
+    not a 429, on a request the same URL answers fine from the host.
 """
 
 from __future__ import annotations
@@ -71,6 +81,19 @@ _DEEZER_THROTTLE_STATUSES = (429, 403)
 # avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
 _DEEZER_PER_IP_FLOOR = 0.1
 
+# DIRECT mode's per-IP spacing: 0.125s = 8 req/sec, a fifth under the
+# published ceiling. The proxied floor sits exactly ON 10 req/sec with
+# nothing left over, which is fine when a lane owns its IP outright and
+# wrong here -- every lane leaves by the one local IP, and the same address
+# also serves the artwork cache's own fetches.
+_DEEZER_DIRECT_IP_FLOOR = 0.125
+
+# Lanes in direct mode. Concurrency still buys throughput once the budget is
+# fixed: a single lane would idle the IP for its whole round-trip (~3 req/sec
+# at a 200ms latency), while four lanes reach the 8 req/sec the floor allows.
+# Not tied to PROXY_IP_COUNT -- that counts exit IPs, and direct mode has one.
+_DEEZER_DIRECT_LANES = 4
+
 # Rate limiter profiles. 'default' = single-IP citizen mode (one lane, a
 # conservative 0.2s). 'proxy' = one lane per upstream IP (lane_count =
 # PROXY_IP_COUNT), each lane a persistent connection throttled at the per-IP
@@ -78,6 +101,20 @@ _DEEZER_PER_IP_FLOOR = 0.1
 # proxy, so there is no division by IP count.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=0.2, max_sleep=1.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_DEEZER_PER_IP_FLOOR, max_sleep=1.0, headroom=0)
+
+
+def _direct_profile(lanes: int) -> dict:
+    """The direct-mode limiter config for `lanes` lanes on ONE exit IP.
+
+    The lane count is multiplied INTO the floor, and that is the whole of
+    direct mode's correctness: every other profile here is per-lane because a
+    lane owns an exit IP, so the per-lane floor and the per-IP budget are the
+    same number. Direct, the lanes share an address -- N lanes at the per-IP
+    floor would spend N times the ceiling, and the symptom would be the exact
+    403 this route exists to escape.
+    """
+    return dict(min_sleep=_DEEZER_DIRECT_IP_FLOOR * max(1, lanes),
+                max_sleep=1.0, headroom=0)
 
 
 def _normalize_track(raw: Optional[dict]) -> Optional[dict]:
@@ -129,10 +166,34 @@ class DeezerClient(BaseClient):
         proxy_ip_count: int = 1,
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
+        direct: bool = False,
+        direct_lanes: Optional[int] = None,
     ):
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
-        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
-        lane_count = max(1, proxy_ip_count) if proxied else 1
+
+        # `direct` only means something to a client that WOULD have been
+        # proxied. An install with no proxy already leaves by the local IP at
+        # the citizen floor, and turning a documented default on must not
+        # retune the installs that never had the problem this route solves.
+        #: Public because the floor that applies depends on it, and the two
+        #: are not interchangeable: proxied it is per-lane, direct it is the
+        #: whole IP's budget. Mirrors MusicBrainzClient.local.
+        self.direct = direct = proxied and direct
+        if direct:
+            # A tailnet-free version of the mirror's reasoning: we are no
+            # longer asking the rotator, so the lane-per-IP model does not
+            # apply. One IP, a small pool on it, and a floor that knows how
+            # many lanes are sharing the budget.
+            proxy_url = None
+            lane_count = max(1, direct_lanes or _DEEZER_DIRECT_LANES)
+            cfg = _direct_profile(lane_count)
+        else:
+            cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+            lane_count = max(1, proxy_ip_count) if proxied else 1
+        #: Scales a configured per-IP floor onto the lanes sharing that IP
+        #: (see set_rate_floor). 1 when not direct, so the scaling is a
+        #: no-op on every other path.
+        self._floor_lane_multiplier = lane_count if direct else 1
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
@@ -146,6 +207,24 @@ class DeezerClient(BaseClient):
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
         self._token = token
+
+    def set_rate_floor(self, seconds: Optional[float]) -> None:
+        """Re-floor the lanes, reading `seconds` as a PER-IP rate.
+
+        The base class applies a floor per lane, which is the same thing as
+        per-IP everywhere except here: in direct mode the lanes share one
+        address, so a configured 0.1 means "10 requests a second from this
+        machine", not "10 from each of four lanes". Scaling it by the lane
+        count is what makes RATE_FLOOR_DEEZER_DIRECT mean Deezer's published
+        ceiling -- the only number an operator has to go on.
+
+        Outside direct mode the multiplier is 1 and this is the base class's
+        behaviour unchanged. None still reverts to the compiled default,
+        which was already scaled at construction.
+        """
+        if seconds is not None:
+            seconds = seconds * self._floor_lane_multiplier
+        super().set_rate_floor(seconds)
 
     def get(self, url: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {}

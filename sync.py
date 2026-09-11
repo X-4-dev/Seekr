@@ -132,12 +132,16 @@ def parse_duration(value: str) -> timedelta:
 #:
 #: 'musicbrainz_local' is not a sixth client: it is the floor that applies
 #: to the MusicBrainz client when it points at a mirror instead of
-#: musicbrainz.org. apply_rate_floors picks between the two.
+#: musicbrainz.org. apply_rate_floors picks between the two. 'deezer_direct'
+#: is the same arrangement for Deezer off the proxy -- and there the two
+#: floors are not even the same UNIT (per-lane proxied, per-IP direct), so
+#: one key could not serve both.
 RATE_FLOOR_SETTINGS = {
     "discogs": "RATE_FLOOR_DISCOGS",
     "musicbrainz": "RATE_FLOOR_MUSICBRAINZ",
     "musicbrainz_local": "RATE_FLOOR_MUSICBRAINZ_LOCAL",
     "deezer": "RATE_FLOOR_DEEZER",
+    "deezer_direct": "RATE_FLOOR_DEEZER_DIRECT",
     "lastfm": "RATE_FLOOR_LASTFM",
     "listenbrainz": "RATE_FLOOR_LISTENBRAINZ",
 }
@@ -181,6 +185,8 @@ class SourceRegistry:
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
         mb_api_base: str = "",
+        deezer_direct: bool = False,
+        deezer_direct_lanes: Optional[int] = None,
     ):
         if rate_limit_profile == "proxy" and not proxy_url:
             # Without a proxy, 'proxy' mode's N lanes would all exit the one
@@ -207,7 +213,17 @@ class SourceRegistry:
         self.musicbrainz = MusicBrainzClient(
             mb_token, mb_user_agent, api_base=mb_api_base or None, **client_kwargs
         )
-        self.deezer = DeezerClient(deezer_token, user_agent, **client_kwargs)
+        # Deezer only: it is the one source whose per-IP allowance a single
+        # host can spend by itself (50 req/5s), and the one whose edge answers
+        # a hot exit IP with an opaque 403 rather than a 429. Direct, it
+        # trades the rotator's aggregate rate for an address nobody else is
+        # burning. The other clients' proxy lanes are untouched -- see
+        # DEEZER_DIRECT.
+        self.deezer = DeezerClient(
+            deezer_token, user_agent,
+            direct=deezer_direct, direct_lanes=deezer_direct_lanes,
+            **client_kwargs,
+        )
         # Discovery-only: Last.fm answers tag -> top artists for the importer.
         # It never supplies albums/tracks and is intentionally absent from the
         # priority chain below.
@@ -252,6 +268,8 @@ class SourceRegistry:
             key = client.source_name
             if key == "musicbrainz" and self.musicbrainz.local:
                 key = "musicbrainz_local"
+            elif key == "deezer" and self.deezer.direct:
+                key = "deezer_direct"
             client.set_rate_floor(floors.get(key))
 
     def priority(self, source: str) -> int:
@@ -5888,6 +5906,26 @@ def build_sources_from_env(
             )
         return value
 
+    def _typed(name: str):
+        """One catalog key, coerced by the rules the settings page uses, with
+        the key's own default when it is unset or unusable.
+
+        The same argument as _floor, applied to a key that HAS a default: a
+        second parser here would make `DEEZER_DIRECT=maybe` mean one thing at
+        boot and another the moment an operator saves any section. Falling
+        back to the catalog default rather than to False also keeps a typo
+        from silently disabling a route that ships enabled.
+        """
+        raw = _cfg(name).strip()
+        value = settings.coerce_or_none(name, raw) if raw else None
+        if value is None:
+            if raw:
+                log.warning(
+                    "ignoring invalid %s=%r; using the default", name, raw,
+                )
+            value = settings.coerce_or_none(name, settings.get(name).default)
+        return value
+
     proxy_url = os.environ.get("PROXY_URL") or None
     rate_limit_profile = _cfg("RATE_LIMIT_PROFILE", "default")
     proxy_ip_count = _optional_int("PROXY_IP_COUNT", 1)
@@ -5920,14 +5958,18 @@ def build_sources_from_env(
         # your own key's rate budget.
         lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip()
         or DEFAULT_LASTFM_API_KEY,
-        # Optional outbound HTTP proxy. Applied to all three source clients.
+        # Optional outbound HTTP proxy. Applied to every source client except
+        # the two that opt out for a reason of their own: MusicBrainz when it
+        # points at the tailnet forwarder, and Deezer under DEEZER_DIRECT.
         # Single URL — a connection-bound sticky proxy pins each persistent
         # connection to one exit IP for its lifetime.
         proxy_url=proxy_url,
         # 'default' = single-IP citizen rates (one lane). 'proxy' = one lane
         # per upstream IP (lane_count = PROXY_IP_COUNT), each lane a persistent
-        # connection throttled at the per-IP floor. Requires PROXY_URL. All
-        # three sources are per-IP throttled (verified empirically).
+        # connection throttled at the per-IP floor. Requires PROXY_URL. Every
+        # source is per-IP throttled (verified empirically), which is why the
+        # model works at all — and why Deezer can leave the proxy without
+        # losing its pacing, only its IP diversity.
         rate_limit_profile=rate_limit_profile,
         # Number of upstream IPs the proxy exposes. In 'proxy' mode this is the
         # lane count — set it to EQUAL your VPN/HAProxy pool size. Too high
@@ -5939,6 +5981,15 @@ def build_sources_from_env(
         # because paginated endpoints can take a long time server-side.
         connect_timeout=_optional_float("HTTP_CONNECT_TIMEOUT"),
         read_timeout=_optional_float("HTTP_READ_TIMEOUT"),
+        # Deezer off the rotator, on this host's own IP. On by default: a
+        # single machine can spend Deezer's whole per-IP allowance, and the
+        # rotator's exit IPs arrive at Deezer's edge already hot (an opaque
+        # 403 HTML page, not a 429). Ignored when there is no proxy to leave.
+        deezer_direct=_typed("DEEZER_DIRECT"),
+        # Concurrent connections on that one IP. The floor below is divided
+        # between them, so this changes how much of the budget is in flight
+        # at once, never how large the budget is.
+        deezer_direct_lanes=_typed("DEEZER_DIRECT_LANES"),
     )
 
     # Configured per-lane rate floors, applied before the registry is handed
