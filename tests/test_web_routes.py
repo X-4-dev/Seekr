@@ -3404,6 +3404,119 @@ class FullSyncRouteTest(_RouteFixture):
         self.assertEqual(kw["track_scope"], "missing")
         self.assertEqual(kw["skip_synced_within"], timedelta(days=7))
 
+    def test_a_bare_integer_is_read_as_days(self):
+        # What the form's number box sends. parse_duration rejects a bare
+        # integer by design, so the handler has to mean days itself.
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "90"},
+            )
+        self.assertEqual(
+            syn.call_args.kwargs["skip_synced_within"], timedelta(days=90))
+
+    def test_the_window_reaches_9999_days(self):
+        # The point of the box: a window longer than the oldest stamp, so
+        # only never-synced artists survive the filter.
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "9999"},
+            )
+        self.assertEqual(
+            syn.call_args.kwargs["skip_synced_within"], timedelta(days=9999))
+
+    def test_an_unusable_window_starts_nothing(self):
+        """Refuse, rather than fall back to the most expensive run there is.
+
+        An unparseable value used to mean "no skip window" — every artist,
+        ~15k of them. Behind a <select> that was unreachable; behind a text
+        box it is one typo away, so it must not be the silent outcome.
+        """
+        for raw in ("-1", "10000", "abc", "7 days", "7d7"):
+            with self.subTest(value=raw):
+                with self._no_csrf(), \
+                     patch.object(web, "sync_all_artists",
+                                  return_value=[]) as syn:
+                    r = self.client.post(
+                        "/ui/sync/start", headers=_HEADERS,
+                        data={"skip": raw},
+                    )
+                self.assertEqual(r.status_code, 200)
+                syn.assert_not_called()
+                self.assertIn("whole number of days", r.text)
+
+    def test_a_refusal_does_not_erase_the_last_run(self):
+        # The message is a response to THIS request, not an outcome. Parking
+        # it in full_sync_state would overwrite the previous run's summary
+        # and read as "the sync failed" when no sync ever started.
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]):
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "7"},
+            )
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]):
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "nope"},
+            )
+        r = self.client.get("/ui/partials/sync-status", headers=_HEADERS)
+        self.assertIn("Last sync", r.text)
+        self.assertNotIn("Full sync failed", r.text)
+
+    def test_zero_syncs_every_artist(self):
+        # Zero days = skip nothing. It carries "sync everyone" because BLANK
+        # cannot: see the test below.
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "0"},
+            )
+        self.assertIsNone(syn.call_args.kwargs["skip_synced_within"])
+
+    def test_a_blank_field_cannot_mean_anything_but_the_default(self):
+        """MEASURED platform behaviour, pinned so nobody "fixes" it back.
+
+        FastAPI substitutes a Form default for an EMPTY-STRING field, and no
+        declaration distinguishes blank from absent (`Form("7d")` yields
+        "7d" for both; `Form(None)` yields None for both). That is why the
+        old <select>'s "Don't skip — sync everyone" option never worked: it
+        posted `skip=` and the handler read the 7d default.
+
+        So blank falls back to the documented default, which is also the
+        safe direction — a cleared box must not launch the most expensive
+        run there is. `0` is the way to ask for that explicitly.
+        """
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": ""},
+            )
+        self.assertEqual(
+            syn.call_args.kwargs["skip_synced_within"], timedelta(days=7))
+
+    def test_the_form_says_how_to_sync_everyone(self):
+        # The convention is only usable if the page states it.
+        r = self.client.get("/ui/sync", headers=_HEADERS)
+        self.assertIn("0 = sync every artist", r.text)
+
+    def test_the_echoed_window_keeps_the_api_spelling(self):
+        # The panel and POST /sync's echo must not drift into two spellings
+        # of one window ("7" here, "7d" there).
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]):
+            self.client.post(
+                "/ui/sync/start", headers=_HEADERS, data={"skip": "7"},
+            )
+        r = self.client.get("/ui/partials/sync-status", headers=_HEADERS)
+        self.assertIn("7d", r.text)
+
+    def test_the_form_offers_a_bounded_number_box(self):
+        r = self.client.get("/ui/sync", headers=_HEADERS)
+        self.assertIn('name="skip"', r.text)
+        self.assertIn('max="9999"', r.text)
+        self.assertNotIn("<select name=\"skip\"", r.text)
+
     def test_status_poll_mid_run_returns_204(self):
         lock = main.app.state.full_sync_lock
         self.assertTrue(lock.acquire(blocking=False))

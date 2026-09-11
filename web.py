@@ -4724,14 +4724,30 @@ async def reorder_wanted(request: Request):
 # ---------------------------------------------------------------------------
 
 
-def _sync_status_response(request: Request) -> Response:
+def _sync_status_response(
+    request: Request, error: Optional[str] = None,
+) -> Response:
     """Render the full-sync status panel: the running badge while a sync is
     active, the last run's summary/error (parked in app.state.full_sync_state
-    by whichever entry point ran it — this UI or POST /sync) once idle."""
+    by whichever entry point ran it — this UI or POST /sync) once idle.
+
+    `error` is for a rejection of THIS request — a skip window that does not
+    parse — and is deliberately not routed through full_sync_state: parking
+    it there would overwrite the last run's summary and read as "the sync
+    failed" when no sync was ever started.
+    """
     running = request.app.state.full_sync_lock.locked()
     # getattr-with-default so a main.py from before full_sync_state existed
     # can't 500 this route (same defensive stance as the lastfm state).
     state = getattr(request.app.state, "full_sync_state", None) or {}
+    if error:
+        # A refusal is about the request, so it outranks the parked outcome
+        # and shows even mid-run (the form is submittable then too).
+        return templates.TemplateResponse(
+            request, "_sync_status.html",
+            {"running": False, "summary": None, "error": error,
+             "params": None},
+        )
     return templates.TemplateResponse(
         request, "_sync_status.html",
         {
@@ -4743,6 +4759,59 @@ def _sync_status_response(request: Request) -> Response:
             "params": None if running else state.get("params"),
         },
     )
+
+
+#: Upper bound on the UI's skip window, in days. ~27 years, and that is the
+#: point: a window longer than the oldest `synced_at` in the library selects
+#: ONLY never-synced artists, which is the population a source outage leaves
+#: behind. The old <select> topped out at 30 days and could not express it.
+_MAX_SKIP_DAYS = 9999
+
+_SKIP_WINDOW_HELP = (
+    f"Skip window must be a whole number of days from 0 to {_MAX_SKIP_DAYS} "
+    "(0 syncs every artist), or a duration with a unit like '12h'."
+)
+
+
+def _parse_skip_window(raw: str):
+    """The sync form's skip window -> (timedelta | None, label, error).
+
+    Two spellings are accepted, because this field is reachable by hand and
+    the JSON API's `skip_synced_within` uses unit strings:
+
+      * a bare integer, meaning DAYS — what the form's number box sends, and
+        what `parse_duration` rejects on purpose. 0 means no window at all.
+      * a duration with an explicit unit ("24h", "2w") — unchanged.
+
+    An unusable value yields an ERROR rather than a window. It used to fall
+    through to None, i.e. no window, i.e. every artist in the library — the
+    most expensive run the server can be asked for. That was unreachable
+    behind a `<select>` and is one typo away from a text box.
+
+    A BLANK field never arrives here blank: FastAPI substitutes the `Form`
+    default for an empty-string value (measured — `Form("7d")` yields "7d"
+    for both blank and absent, `Form(None)` yields None for both), so a
+    cleared box reads as the default window. That is why 0 carries "sync
+    everyone" and blank cannot, and why the old "Don't skip — sync everyone"
+    option silently applied a 7-day window instead.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None, None, None
+    try:
+        days = int(raw)
+    except ValueError:
+        try:
+            return parse_duration(raw), raw, None
+        except ValueError:
+            return None, None, _SKIP_WINDOW_HELP
+    if days == 0:
+        return None, None, None
+    if not 1 <= days <= _MAX_SKIP_DAYS:
+        return None, None, _SKIP_WINDOW_HELP
+    # Normalised to the API's spelling so the status panel and POST /sync's
+    # echo never show two spellings of one window.
+    return timedelta(days=days), f"{days}d", None
 
 
 @router.get("/ui/sync", include_in_schema=False)
@@ -4830,14 +4899,13 @@ def sync_start(
     if tracks not in ("missing", "owned", "all"):
         tracks = "missing"
     clean_prefix = prefix.rstrip("*%").strip() or None
-    skip_within = None
-    if skip:
-        try:
-            skip_within = parse_duration(skip)
-        except ValueError:
-            pass  # unknown select value -> no skip window
+    skip_within, skip_label, skip_error = _parse_skip_window(skip)
+    if skip_error:
+        # Nothing started: a 15k-artist walk is not the right answer to a
+        # typo. The message replaces the panel for this response only.
+        return _sync_status_response(request, error=skip_error)
     run_params = {
-        "skip": skip if skip_within else None,
+        "skip": skip_label if skip_within else None,
         "prefix": clean_prefix,
         "tracks": tracks,
     }

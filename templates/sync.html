@@ -10,13 +10,13 @@
 <form class="lastfm-form sync-form" hx-post="/ui/sync/start" hx-target="#sync-status"
       hx-swap="outerHTML">
   <label class="field">
-    <span>Skip if synced within</span>
-    <select name="skip">
-      <option value="">Don't skip — sync everyone</option>
-      <option value="24h">24 hours</option>
-      <option value="7d" selected>7 days</option>
-      <option value="30d">30 days</option>
-    </select>
+    <span>Skip if synced within (days)</span>
+    <input type="number" name="skip" value="7" min="0" max="9999" step="1"
+           inputmode="numeric" required
+           title="Artists synced more recently than this are left alone.
+Artists never synced are always included, whatever the window.">
+    <small class="muted">0 = sync every artist. Up to 9999 days — a window
+      longer than your oldest sync selects only the never-synced.</small>
   </label>
   <label class="field">
     <span>Name prefix</span>
