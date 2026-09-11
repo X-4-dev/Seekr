@@ -5777,22 +5777,27 @@ def _verify_proxy_lanes(
     cap (the over-subscription ban vector). Advisory only: it logs and returns,
     never blocks startup. Gated by PROXY_VERIFY_LANES at the call site.
     """
-    if not echo_url:
-        # `.strip() or default`, never os.environ.get(name, default): the
-        # two-arg form falls back only when the key is ABSENT, and an
-        # env_file line written as `PROXY_VERIFY_ECHO_URL=` makes the key
-        # PRESENT and empty. That handed probe_exit_ips "" — which requests
-        # rejects as MissingSchema, a RequestException the probe swallows —
-        # so the check reported "could not read any exit IP" and the
-        # over-subscription it exists to catch went unmeasured.
-        #
-        # The default comes from the settings catalog rather than a literal
-        # so the documented default and the applied one cannot drift.
-        echo_url = (
-            os.environ.get("PROXY_VERIFY_ECHO_URL", "").strip()
-            or settings.get("PROXY_VERIFY_ECHO_URL").default
-        )
+    # Resolution is INSIDE the try with the probe, not before it. This
+    # function promises never to block startup, and it is called from the
+    # registry build — so anything here that can raise, including reading the
+    # catalog, has to be caught rather than trusted.
     try:
+        if not echo_url:
+            # `.strip() or default`, never os.environ.get(name, default): the
+            # two-arg form falls back only when the key is ABSENT, and an
+            # env_file line written as `PROXY_VERIFY_ECHO_URL=` makes the key
+            # PRESENT and empty. That handed probe_exit_ips "" — which
+            # requests rejects as MissingSchema, a RequestException the probe
+            # swallows — so the check reported "could not read any exit IP"
+            # and the over-subscription it exists to catch went unmeasured.
+            #
+            # The default comes from the settings catalog rather than a
+            # literal so the documented default and the applied one cannot
+            # drift.
+            echo_url = (
+                os.environ.get("PROXY_VERIFY_ECHO_URL", "").strip()
+                or settings.get("PROXY_VERIFY_ECHO_URL").default
+            )
         results = probe_exit_ips(proxy_url, lane_count, echo_url=echo_url)
     except Exception:
         log.warning("proxy lane self-check failed to run", exc_info=True)

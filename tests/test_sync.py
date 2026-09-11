@@ -1282,6 +1282,20 @@ class VerifyProxyLanesTest(unittest.TestCase):
              self.assertLogs("sync", level="WARNING"):
             sync._verify_proxy_lanes("http://proxy", 2)  # must not raise
 
+    def test_the_self_check_never_blocks_startup(self):
+        """It is advisory, and it is called from the registry build.
+
+        The echo URL now comes from the settings catalog, which means the
+        resolution itself can raise. Anything that escapes here takes the
+        whole process down at boot over a check whose entire contract is to
+        log and continue.
+        """
+        with patch.object(sync.settings, "get", side_effect=KeyError("gone")), \
+             patch.object(sync, "probe_exit_ips", return_value=["1.1.1.1"]), \
+             patch.dict(os.environ, {"PROXY_VERIFY_ECHO_URL": ""}, clear=False), \
+             self.assertLogs("sync", level="WARNING"):
+            sync._verify_proxy_lanes("http://proxy", 2)  # must not raise
+
     def test_empty_env_echo_url_falls_back_to_the_catalog_default(self):
         """A present-but-EMPTY PROXY_VERIFY_ECHO_URL must resolve to the
         default, not to "".
