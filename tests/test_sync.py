@@ -1352,6 +1352,43 @@ class DeezerDirectWiringTest(unittest.TestCase):
         reg.apply_rate_floors(sync.resolve_rate_floors(db))
         self.assertEqual(self._floors(reg.deezer), {0.5})
 
+    def test_a_live_push_scales_a_saved_direct_floor(self):
+        """Saving the floor mid-run must land on the lanes already scaled.
+
+        This is the path an operator uses while watching a scan, and the one
+        where an unscaled value does real damage: saving Deezer's published
+        ceiling (0.1) would put FOUR lanes at 10 req/s each -- 40 from one
+        address -- live, with no restart to notice it at. Boot coverage does
+        not reach here; the scaling lives in set_rate_floor, which the live
+        push calls and the constructor does not.
+        """
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "live-direct-floor.db"))
+        db.init()
+        self.addCleanup(db.close)
+        db.set_setting("config.RATE_FLOOR_DEEZER_DIRECT", "0.2")
+
+        reg = self._registry({})
+        self.assertEqual(self._floors(reg.deezer), {0.5})   # compiled default
+        reg.apply_rate_floors(sync.resolve_rate_floors(db))
+        self.assertEqual(self._floors(reg.deezer), {0.8})   # 0.2 per IP x 4
+
+    def test_a_live_push_ignores_the_proxy_floor_while_direct(self):
+        # Both keys live in the DB at once. The proxied floor must not reach
+        # a direct client: per-lane and per-IP are different units, and 0.15
+        # read as per-lane is ~26 req/s from one address.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "live-both-floors.db"))
+        db.init()
+        self.addCleanup(db.close)
+        db.set_setting("config.RATE_FLOOR_DEEZER", "0.15")
+
+        reg = self._registry({})
+        reg.apply_rate_floors(sync.resolve_rate_floors(db))
+        self.assertEqual(self._floors(reg.deezer), {0.5})
+
     def test_boot_resolves_the_direct_flag_exactly_as_the_catalog_would(self):
         # Same trap as the floors: a hand-rolled truthiness test at boot that
         # disagrees with the catalog means the route silently changes the

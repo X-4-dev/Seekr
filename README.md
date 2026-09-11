@@ -176,7 +176,9 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
 | `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
 | `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
-| `PROXY_URL` | No | Route all outbound HTTP through this proxy. Designed for a connection-bound sticky proxy (e.g. HAProxy over Wireguard tunnels) that pins each persistent connection to one exit IP. All three sources are per-IP throttled, so N upstream IPs lift each source's ceiling by ~N. |
+| `PROXY_URL` | No | Route outbound HTTP through this proxy. Designed for a connection-bound sticky proxy (e.g. HAProxy over Wireguard tunnels) that pins each persistent connection to one exit IP. Sources are per-IP throttled, so N upstream IPs lift a proxied source's ceiling by ~N. Two clients opt out for reasons of their own: MusicBrainz when `MUSICBRAINZ_API_BASE` points at the tailnet forwarder, and Deezer under `DEEZER_DIRECT` (on by default). |
+| `DEEZER_DIRECT` | No | Send Deezer straight out of the host instead of through `PROXY_URL`. Deezer allows 50 req/5s **per IP** — enough for one machine — and its edge answers a hot exit IP with an opaque `403 Access Denied` HTML page rather than a 429, so rotator IPs cost Deezer reliability and buy it no rate. The tell is a URL that 403s from seekr but answers instantly to `curl` on the host. Only affects installs that *have* a proxy. Restart required. Default: on. |
+| `DEEZER_DIRECT_LANES` | No | Concurrent Deezer connections in direct mode. They share the host's single IP, so the per-IP budget is split between them: this changes how much of the budget is in flight at once, never how large it is. Restart required. Default: `4`. |
 | `RATE_LIMIT_PROFILE` | No | `default` (single-IP citizen rates, one lane) or `proxy` (one lane per upstream IP, each a persistent connection throttled at that source's per-IP floor) |
 | `PROXY_IP_COUNT` | No | Number of upstream IPs the proxy exposes. In `proxy` mode this **is** the lane count — set it to equal your real pool size. Default: `1` (single lane). |
 | `PROXY_VERIFY_LANES` | No | Set to `1` to run a startup self-check (proxy mode only) that opens `PROXY_IP_COUNT` simultaneous connections and warns if fewer distinct exit IPs are seen than lanes. Advisory; never blocks startup. Echo endpoint via `PROXY_VERIFY_ECHO_URL` (default api.ipify.org). |
@@ -217,9 +219,11 @@ Three knobs interact, and only one of them needs explicit attention in most case
 |---|---|---|
 | Discogs | 1.0s (60/min) | Per-IP, **measured** — see [Is the Discogs limit per IP or per key?](#is-the-discogs-limit-per-ip-or-per-key). The tightest of the three. |
 | MusicBrainz | 1.0s (60/min) | Documented "be a good citizen" rate. Their server is more lenient in practice but we stay at docs. |
-| Deezer | 0.1s (600/min) | Documented ~50 req/5sec per IP. |
+| Deezer | *n/a — not proxied by default* | Documented ~50 req/5sec per IP, which one host can spend by itself. See [`DEEZER_DIRECT`](#configuration): 4 lanes on the host's own IP at an aggregate 8 req/s. Set `DEEZER_DIRECT=0` to put it back on the rotator at a 0.1s per-lane floor. |
 
-With `PROXY_IP_COUNT=6` you get 6 lanes per source, each running at its per-IP floor — an aggregate of roughly 360/min for Discogs, 360/min for MB, and 3600/min for Deezer, with each individual IP still capped at its per-IP rate. (Deezer's per-lane floor is the 0.1s per-IP value; its single-lane `default` mode uses a more conservative 0.2s.)
+With `PROXY_IP_COUNT=6` you get 6 lanes for each proxied source, each running at its per-IP floor — an aggregate of roughly 360/min for Discogs and 360/min for MB, with each individual IP still capped at its per-IP rate. Deezer is not in that multiplication unless you turn `DEEZER_DIRECT` off: direct, its ceiling is ~480/min regardless of `PROXY_IP_COUNT`, because it is one IP's budget rather than N.
+
+Direct mode is also where the *aggregate* has to be reasoned about rather than the lane: `RATE_FLOOR_DEEZER_DIRECT` is the one floor measured **per IP** instead of per lane, and the lane count is multiplied into it internally. Four lanes at the 0.125s default means one request every 0.125s from the host, not four.
 
 > **Set `PROXY_IP_COUNT` to your pool's real size — measure it, don't guess.**
 > `python diagnostics/diagnose_proxy.py concurrent -n <N>` reports how many
