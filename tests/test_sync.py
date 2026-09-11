@@ -1258,6 +1258,145 @@ class RateFloorWiringTest(unittest.TestCase):
             )
 
 
+class DeezerDirectWiringTest(unittest.TestCase):
+    """DEEZER_DIRECT reaches the client, and reaches nothing else.
+
+    The point of the switch is that ONE source leaves the rotator. A change
+    that also moved Discogs or MusicBrainz would be invisible here unless
+    their lanes are asserted too, so they are.
+    """
+
+    _PROXY_ENV = {
+        "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
+        "PROXY_URL": "http://p:3128", "RATE_LIMIT_PROFILE": "proxy",
+        "PROXY_IP_COUNT": "12", "MUSICBRAINZ_API_BASE": "",
+    }
+
+    def _registry(self, overrides):
+        with patch.dict(os.environ, self._PROXY_ENV, clear=False):
+            reg = build_sources_from_env(overrides)
+        self.addCleanup(reg.close)
+        return reg
+
+    def _floors(self, client) -> set:
+        return {lane.limiter.min_sleep for lane in client._pool.lanes}
+
+    def _proxied(self, client) -> bool:
+        return all(lane.session.proxies for lane in client._pool.lanes)
+
+    def test_deezer_leaves_the_rotator_by_default(self):
+        reg = self._registry({})
+        self.assertTrue(reg.deezer.direct)
+        self.assertFalse(self._proxied(reg.deezer))
+        self.assertEqual(len(reg.deezer._pool.lanes), 4)
+        self.assertEqual(self._floors(reg.deezer), {0.5})
+
+    def test_the_other_sources_keep_their_lanes_and_their_proxy(self):
+        reg = self._registry({})
+        for client in (reg.discogs, reg.musicbrainz, reg.lastfm,
+                       reg.listenbrainz):
+            self.assertTrue(
+                self._proxied(client),
+                f"{client.source_name} lost its proxy",
+            )
+            self.assertEqual(
+                len(client._pool.lanes), 12,
+                f"{client.source_name}'s lane count moved",
+            )
+
+    def test_turning_it_off_puts_deezer_back_on_the_rotator(self):
+        reg = self._registry({"DEEZER_DIRECT": "0"})
+        self.assertFalse(reg.deezer.direct)
+        self.assertTrue(self._proxied(reg.deezer))
+        self.assertEqual(len(reg.deezer._pool.lanes), 12)
+        self.assertEqual(self._floors(reg.deezer), {0.1})
+
+    def test_the_lane_count_is_configurable(self):
+        reg = self._registry({"DEEZER_DIRECT_LANES": "2"})
+        self.assertEqual(len(reg.deezer._pool.lanes), 2)
+        self.assertEqual(self._floors(reg.deezer), {0.25})
+
+    def test_the_direct_floor_applies_in_direct_mode(self):
+        # Both floors configured: the mode decides which is live, exactly as
+        # it does for the MusicBrainz mirror pair.
+        reg = self._registry({
+            "RATE_FLOOR_DEEZER": "0.3",
+            "RATE_FLOOR_DEEZER_DIRECT": "0.2",
+        })
+        self.assertEqual(self._floors(reg.deezer), {0.8})  # 0.2 x 4 lanes
+
+    def test_the_proxy_floor_applies_when_direct_is_off(self):
+        reg = self._registry({
+            "DEEZER_DIRECT": "0",
+            "RATE_FLOOR_DEEZER": "0.3",
+            "RATE_FLOOR_DEEZER_DIRECT": "0.2",
+        })
+        self.assertEqual(self._floors(reg.deezer), {0.3})
+
+    def test_a_live_push_keeps_a_direct_client_on_its_direct_floor(self):
+        """What /ui/settings/save hands the running registry.
+
+        The live path resolves every floor from the DB, so a direct client
+        whose DIRECT floor is unset must revert to its compiled direct value
+        -- not adopt the proxied floor, and not keep an override the operator
+        just cleared.
+        """
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "direct-floors.db"))
+        db.init()
+        self.addCleanup(db.close)
+
+        reg = self._registry({"RATE_FLOOR_DEEZER_DIRECT": "0.2"})
+        self.assertEqual(self._floors(reg.deezer), {0.8})
+        reg.apply_rate_floors(sync.resolve_rate_floors(db))
+        self.assertEqual(self._floors(reg.deezer), {0.5})
+
+    def test_boot_resolves_the_direct_flag_exactly_as_the_catalog_would(self):
+        # Same trap as the floors: a hand-rolled truthiness test at boot that
+        # disagrees with the catalog means the route silently changes the
+        # first time anyone saves any setting.
+        for raw, expected_direct in (
+            ("1", True), ("true", True), ("on", True), ("yes", True),
+            ("0", False), ("false", False), ("off", False),
+            ("", True),           # unset -> the catalog default
+            ("perhaps", True),    # junk -> the catalog default, not "off"
+        ):
+            with self.subTest(value=raw):
+                reg = self._registry({"DEEZER_DIRECT": raw})
+                self.assertEqual(
+                    reg.deezer.direct, expected_direct,
+                    f"DEEZER_DIRECT={raw!r} resolved wrongly",
+                )
+
+    def test_the_catalog_and_the_client_agree_on_the_defaults(self):
+        """Both spellings of each default decide the same request rate.
+
+        The catalog carries what an operator reads and what boot falls back
+        to; the client carries what a direct caller (a diagnostic, a probe)
+        gets. A drift between them is a rate change nobody edited, and the
+        direction that matters -- lanes up or floor down -- is the ban.
+        """
+        from sources import deezer as deezer_module
+
+        self.assertEqual(
+            int(settings_module.get("DEEZER_DIRECT_LANES").default),
+            deezer_module._DEEZER_DIRECT_LANES,
+        )
+        self.assertEqual(
+            float(settings_module.get("RATE_FLOOR_DEEZER_DIRECT")
+                  .default_label),
+            deezer_module._DEEZER_DIRECT_IP_FLOOR,
+        )
+
+    def test_a_malformed_lane_count_falls_back_to_the_default(self):
+        for raw in ("0", "-3", "many", ""):
+            with self.subTest(value=raw):
+                reg = self._registry({"DEEZER_DIRECT_LANES": raw})
+                self.assertEqual(len(reg.deezer._pool.lanes), 4)
+                self.assertEqual(self._floors(reg.deezer), {0.5})
+
+
 class VerifyProxyLanesTest(unittest.TestCase):
     def test_warns_when_fewer_distinct_ips_than_lanes(self):
         with patch.object(sync, "probe_exit_ips", return_value=["1.1.1.1", "1.1.1.1"]), \

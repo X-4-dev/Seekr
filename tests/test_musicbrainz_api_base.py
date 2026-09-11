@@ -145,13 +145,23 @@ class RegistryWiringTest(unittest.TestCase):
         # PROXY_URL goes through the ENVIRONMENT, not the overrides dict: it is
         # deliberately env-only and never DB-backed, so an override for it is
         # ignored by construction (see build_sources_from_env's docstring).
+        #
+        # DEEZER_DIRECT is pinned off because Deezer's lane count is no longer
+        # this test's variable: it now has a route of its own, and leaving it
+        # at its default would make this assertion fail for a reason that has
+        # nothing to do with the forwarder. Pinned rather than dropped —
+        # "MUSICBRAINZ_API_BASE moved a client it does not own" is exactly
+        # what this test is here to catch.
         env = {
             "PROXY_URL": "http://100.64.10.14:3128",
             "RATE_LIMIT_PROFILE": "proxy",
             "PROXY_IP_COUNT": "13",
         }
         with mock.patch.dict(os.environ, env, clear=False):
-            reg = sync.build_sources_from_env({"MUSICBRAINZ_API_BASE": FORWARDER})
+            reg = sync.build_sources_from_env({
+                "MUSICBRAINZ_API_BASE": FORWARDER,
+                "DEEZER_DIRECT": "0",
+            })
             try:
                 self.assertEqual(len(reg.musicbrainz._pool._lanes), 1)
                 self.assertEqual(len(reg.discogs._pool._lanes), 13)

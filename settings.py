@@ -510,6 +510,31 @@ SECTIONS = (
                 "routes those. Empty uses musicbrainz.org.",
             ),
             Setting(
+                "DEEZER_DIRECT", KIND_PLAIN, "on",
+                "Send Deezer straight out of this host instead of through the "
+                "proxy. Deezer allows 50 requests/5s per IP, which one "
+                "machine can spend on its own, and its edge answers a hot "
+                "exit IP with a 403 HTML page -- so the rotator costs Deezer "
+                "reliability and buys it nothing. Only affects installs that "
+                "HAVE a proxy: without one, Deezer already leaves by this "
+                "host. Every other source is untouched.",
+                editable=True, restart_required=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
+                "DEEZER_DIRECT_LANES", KIND_PLAIN, "4",
+                "Concurrent Deezer connections when DEEZER_DIRECT is on. They "
+                "all share this host's one IP, so the per-IP budget is split "
+                "between them -- raising this does NOT raise the request "
+                "rate (RATE_FLOOR_DEEZER_DIRECT sets that); it only keeps the "
+                "budget spent while requests are in flight rather than idle "
+                "waiting for round-trips.",
+                editable=True, restart_required=True,
+                value_type="int", min_value=1, max_value=32,
+                default="4",
+            ),
+            Setting(
                 "RATE_LIMIT_PROFILE", KIND_PLAIN, "default",
                 "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
                 "opens one lane per upstream IP, each throttled at the "
@@ -574,6 +599,18 @@ SECTIONS = (
                 "with nothing left for a co-tenant; raise it to buy headroom. "
                 "A 403 from api.deezer.com is that ceiling being enforced. "
                 "Applies immediately on save — no restart.",
+                editable=True, value_type="float",
+                min_value=0.0, exclusive_min=True, max_value=60.0,
+            ),
+            Setting(
+                "RATE_FLOOR_DEEZER_DIRECT", KIND_PLAIN, "0.125",
+                "Seconds between Deezer calls when DEEZER_DIRECT is on. "
+                "Unlike every other floor here this one is PER IP, not per "
+                "lane: the direct lanes share this host's single address, so "
+                "the value is divided between them. 0.1 is Deezer's "
+                "published ceiling exactly; the default 0.125 (8 req/s) "
+                "leaves a fifth of it spare for the artwork fetches that "
+                "leave by the same address. Applies immediately on save.",
                 editable=True, value_type="float",
                 min_value=0.0, exclusive_min=True, max_value=60.0,
             ),

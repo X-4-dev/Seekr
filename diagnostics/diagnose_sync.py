@@ -502,7 +502,10 @@ def _verdict_single(r: Result, reqs: int, fails: int, conns: int) -> int:
 _HOST_HINT = {
     "discogs": "python diagnose_proxy.py sticky --echo-url https://api.discogs.com/  (expect a JSON hello)",
     "musicbrainz": "python diagnose_proxy.py sticky --echo-url https://musicbrainz.org/ws/2/?fmt=json",
-    "deezer": "python diagnose_proxy.py sticky --echo-url https://api.deezer.com/",
+    # Deezer leaves by this host under DEEZER_DIRECT (the default), so a 403
+    # here is THIS machine's IP, not a rotator lane -- check the route before
+    # probing the proxy, or you will diagnose a path Deezer never took.
+    "deezer": "check DEEZER_DIRECT, then (proxied only): python diagnose_proxy.py sticky --echo-url https://api.deezer.com/",
 }
 
 

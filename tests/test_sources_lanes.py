@@ -165,6 +165,87 @@ class LaneCountTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Deezer's direct route
+# ---------------------------------------------------------------------------
+
+
+class DeezerDirectRouteTest(unittest.TestCase):
+    """Deezer off the rotator, on the local IP.
+
+    Deezer publishes 50 req/5s PER IP. Behind the sticky proxy each lane is a
+    different IP, so the floor is per-lane and per-IP at once. Direct, every
+    lane leaves by the SAME IP — so the lane count has to be carried in the
+    floor, or N lanes at the per-IP floor is N times the published ceiling.
+    """
+
+    PROXY = dict(proxy_url="http://p:3128", rate_limit_profile="proxy",
+                 proxy_ip_count=12)
+
+    def _client(self, **kwargs) -> DeezerClient:
+        client = DeezerClient("t", "ua", **kwargs)
+        self.addCleanup(client.close)
+        return client
+
+    def _floors(self, client) -> set:
+        return {lane.limiter.min_sleep for lane in client._pool.lanes}
+
+    def test_direct_mode_takes_deezer_off_the_proxy(self):
+        dz = self._client(direct=True, **self.PROXY)
+        self.assertTrue(dz.direct)
+        self.assertEqual(
+            [lane.session.proxies for lane in dz._pool.lanes],
+            [{}] * len(dz._pool.lanes),
+        )
+
+    def test_direct_mode_spreads_one_ip_budget_across_its_lanes(self):
+        dz = self._client(direct=True, direct_lanes=4, **self.PROXY)
+        self.assertEqual(len(dz._pool.lanes), 4)
+        # 4 lanes x 0.5s apiece = one request every 0.125s against the single
+        # exit IP: 8 req/s, just under Deezer's published 10.
+        self.assertEqual(self._floors(dz), {0.5})
+
+    def test_direct_lane_count_is_configurable(self):
+        dz = self._client(direct=True, direct_lanes=2, **self.PROXY)
+        self.assertEqual(len(dz._pool.lanes), 2)
+        self.assertEqual(self._floors(dz), {0.25})
+
+    def test_direct_mode_changes_nothing_without_a_proxy(self):
+        # An install with no proxy was ALREADY leaving by the local IP: one
+        # lane at the citizen floor. "Take Deezer off the proxy" has nothing
+        # to do there, and widening it to a pool would be a retune of an
+        # install that never had the problem.
+        dz = self._client(direct=True)
+        self.assertFalse(dz.direct)
+        self.assertEqual(len(dz._pool.lanes), 1)
+        self.assertEqual(self._floors(dz), {0.2})
+
+    def test_proxy_mode_is_untouched_when_direct_is_off(self):
+        dz = self._client(**self.PROXY)
+        self.assertFalse(dz.direct)
+        self.assertEqual(len(dz._pool.lanes), 12)
+        self.assertEqual(self._floors(dz), {0.1})
+
+    def test_a_configured_direct_floor_is_a_per_ip_rate(self):
+        # The knob an operator can reason about is Deezer's published per-IP
+        # ceiling, not a per-lane spacing they must multiply out by hand --
+        # and an error in that direction is the ban itself.
+        dz = self._client(direct=True, direct_lanes=4, **self.PROXY)
+        dz.set_rate_floor(0.1)          # 10 req/s against the one IP
+        self.assertEqual(self._floors(dz), {0.4})
+
+    def test_clearing_the_floor_reverts_to_the_compiled_direct_value(self):
+        dz = self._client(direct=True, direct_lanes=4, **self.PROXY)
+        dz.set_rate_floor(0.1)
+        dz.set_rate_floor(None)
+        self.assertEqual(self._floors(dz), {0.5})
+
+    def test_a_proxied_floor_stays_per_lane(self):
+        dz = self._client(**self.PROXY)
+        dz.set_rate_floor(0.1)
+        self.assertEqual(self._floors(dz), {0.1})
+
+
+# ---------------------------------------------------------------------------
 # Header application across lanes
 # ---------------------------------------------------------------------------
 
