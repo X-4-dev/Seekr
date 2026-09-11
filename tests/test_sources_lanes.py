@@ -320,13 +320,17 @@ class RateFloorTest(unittest.TestCase):
     """
 
     def test_set_min_sleep_changes_pacing(self):
+        # Two acquires at a 0.05 floor must cost >= 0.10, not >= 0.05:
+        # the looser bound is satisfied by only ONE of the two pacing, so it
+        # would still pass if the new floor were applied once and then lost.
+        # time.sleep never returns early, so the sum is a hard lower bound.
         limiter = RateLimiter(min_sleep=0.0, max_sleep=0.0)
         limiter.acquire()
         limiter.set_min_sleep(0.05)
         started = time.monotonic()
         limiter.acquire()
         limiter.acquire()
-        self.assertGreaterEqual(time.monotonic() - started, 0.05)
+        self.assertGreaterEqual(time.monotonic() - started, 0.1)
 
     def test_min_sleep_is_readable(self):
         limiter = RateLimiter(min_sleep=0.2, max_sleep=1.0)

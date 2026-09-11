@@ -172,7 +172,7 @@ class LanePool:
             self._free.put(lane)
 
     def close(self) -> None:
-        for lane in self._lanes:
+        for lane in self.lanes:
             lane.session.close()
 
 

@@ -1166,6 +1166,71 @@ class RateFloorWiringTest(unittest.TestCase):
         finally:
             reg.close()
 
+    def test_a_malformed_floor_never_reaches_the_limiter(self):
+        # float() parses more than a floor can mean. -5 is clamped to 0.0
+        # downstream, i.e. NO pacing at all on the one source whose pacing is
+        # the problem; inf is not clamped and parks every lane for ever.
+        for bad in ("-5", "inf", "nan", "not-a-number"):
+            with self.subTest(value=bad):
+                with patch.dict(os.environ, self._BASE_ENV, clear=False):
+                    reg = build_sources_from_env({"RATE_FLOOR_DEEZER": bad})
+                try:
+                    self.assertEqual(
+                        self._floors(reg, "deezer"), {0.2},
+                        f"{bad!r} was applied as a floor",
+                    )
+                finally:
+                    reg.close()
+
+    def test_boot_resolves_a_floor_exactly_as_the_live_path_would(self):
+        """The same raw value must mean the same floor on both paths.
+
+        Boot reads config itself; the live push resolves through the settings
+        catalog. When the two validators disagree, the floor SILENTLY CHANGES
+        the first time an operator saves any setting in any section — the
+        configuration did not change, only which resolver last spoke.
+        """
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "floors.db"))
+        db.init()
+        self.addCleanup(db.close)
+
+        for raw in ("-5", "inf", "nan", "0.35", "junk", ""):
+            with self.subTest(value=raw):
+                env = dict(self._BASE_ENV, RATE_FLOOR_DEEZER=raw)
+                with patch.dict(os.environ, env, clear=False):
+                    reg = build_sources_from_env({})
+                    try:
+                        booted = self._floors(reg, "deezer")
+                        # Exactly what /ui/settings/save pushes afterwards.
+                        reg.apply_rate_floors(sync.resolve_rate_floors(db))
+                        self.assertEqual(
+                            booted, self._floors(reg, "deezer"),
+                            f"{raw!r} resolves differently at boot than live",
+                        )
+                    finally:
+                        reg.close()
+
+    def test_every_throttled_client_receives_its_configured_floor(self):
+        # Guards the hand-written client list inside apply_rate_floors. A
+        # client present in RATE_FLOOR_SETTINGS but missing from it would ship
+        # a setting that is documented, rendered on the settings page, and
+        # completely inert.
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env(
+                {name: "0.77" for name in sync.RATE_FLOOR_SETTINGS.values()}
+            )
+        try:
+            for attr in ("deezer", "discogs", "musicbrainz",
+                         "lastfm", "listenbrainz"):
+                self.assertEqual(
+                    self._floors(reg, attr), {0.77},
+                    f"{attr}'s configured floor never reached its lanes",
+                )
+        finally:
+            reg.close()
+
     def test_every_rate_limited_source_has_a_floor_setting(self):
         """A new source must not be able to arrive without a floor.
 

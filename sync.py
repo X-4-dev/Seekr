@@ -233,28 +233,26 @@ class SourceRegistry:
     def apply_rate_floors(self, floors: Mapping[str, Optional[float]]) -> None:
         """Push configured per-lane rate floors onto the clients.
 
-        Keyed as RATE_FLOOR_SETTINGS is. A None (unset) floor RESTORES the
-        client's compiled-in value rather than being skipped or applied as
-        zero: skipping would leave a cleared override running until a
-        restart, and zero would mean "no floor at all" — the opposite of
-        what clearing a field asks for.
+        Keyed as RATE_FLOOR_SETTINGS is, and the mapping MUST BE COMPLETE: a
+        missing key reads as unset, so a partial mapping silently reverts
+        every client it omits.
+
+        A None (unset) floor RESTORES the client's compiled-in value rather
+        than being skipped or applied as zero: skipping would leave a cleared
+        override running until a restart, and zero would mean "no floor at
+        all" — the opposite of what clearing a field asks for.
 
         Safe to call on a live registry: the clients update their lanes in
         place, so this is how a floor change takes effect without a restart.
         """
-        targets = {
-            "discogs": self.discogs,
-            "deezer": self.deezer,
-            "lastfm": self.lastfm,
-            "listenbrainz": self.listenbrainz,
-            # Exactly one of the two MusicBrainz floors is live at a time.
-            # The client owns the fact of which, because it is the same fact
-            # that chose its rate profile at construction.
-            ("musicbrainz_local" if self.musicbrainz.local
-             else "musicbrainz"): self.musicbrainz,
-        }
-        for source, client in targets.items():
-            client.set_rate_floor(floors.get(source))
+        for client in self._throttled_clients():
+            # Exactly one of the two MusicBrainz floors is live at a time, and
+            # the client owns the fact of which — it is the same fact that
+            # chose its rate profile at construction.
+            key = client.source_name
+            if key == "musicbrainz" and self.musicbrainz.local:
+                key = "musicbrainz_local"
+            client.set_rate_floor(floors.get(key))
 
     def priority(self, source: str) -> int:
         return self._priority.get(source.lower(), self._default_priority)
@@ -265,12 +263,26 @@ class SourceRegistry:
         items.sort(key=lambda kv: kv[1])
         return [name for name, _ in items]
 
+    def _throttled_clients(self) -> tuple:
+        """Every client that spends a per-IP rate budget.
+
+        ONE list. It was three — this tuple, the 429 tally's, and a target
+        map inside apply_rate_floors — each a hand-written copy of the same
+        fact, so a new source could be added to two of them and be silently
+        inert in the third.
+
+        Spotify is absent by construction, not by omission: the scrape client
+        is deliberately unproxied and unthrottled (see its module docstring),
+        so it has no floor to set and no 429s to count.
+        """
+        return (self.discogs, self.musicbrainz, self.deezer,
+                self.lastfm, self.listenbrainz)
+
     def rate_limit_hits(self) -> dict[str, int]:
         """Per-source running 429 count across every client in the registry."""
         return {
             c.source_name: c.rate_limit_hits
-            for c in (self.discogs, self.musicbrainz, self.deezer,
-                      self.lastfm, self.listenbrainz)
+            for c in self._throttled_clients()
         }
 
     def close(self) -> None:
@@ -5847,6 +5859,30 @@ def build_sources_from_env(
     def _flag(name: str) -> bool:
         return _cfg(name).strip().lower() in ("1", "true", "yes", "on")
 
+    def _floor(name: str) -> Optional[float]:
+        """One rate floor, coerced by the SAME rules the settings page uses.
+
+        Deliberately not _optional_float: float() accepts more than a floor
+        can mean. '-5' parses, then clamps to 0.0 in set_min_sleep — no
+        pacing at all on the source whose pacing is the problem — and 'inf'
+        parses and is not clamped, parking every lane for ever. Both arrive
+        silently.
+
+        The sharper half is that the LIVE path resolves through the catalog,
+        which rejects both. Hand-rolling the parse here made the same .env
+        line mean one thing at boot and another the instant an operator saved
+        any setting in any section.
+        """
+        raw = _cfg(name).strip()
+        if not raw:
+            return None
+        value = settings.coerce_or_none(name, raw)
+        if value is None:
+            log.warning(
+                "ignoring invalid %s=%r; using the built-in floor", name, raw,
+            )
+        return value
+
     proxy_url = os.environ.get("PROXY_URL") or None
     rate_limit_profile = _cfg("RATE_LIMIT_PROFILE", "default")
     proxy_ip_count = _optional_int("PROXY_IP_COUNT", 1)
@@ -5905,7 +5941,7 @@ def build_sources_from_env(
     # same override-then-env precedence as every other non-sensitive key; an
     # unset floor stays None and leaves the client's compiled-in value.
     registry.apply_rate_floors({
-        source: _optional_float(name)
+        source: _floor(name)
         for source, name in RATE_FLOOR_SETTINGS.items()
     })
 
