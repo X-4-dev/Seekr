@@ -39,6 +39,21 @@ services:
       # both the inventory and the bytes.
       # - /path/to/your/music:/music:ro
 
+    # Bound the container log. Docker's default json-file driver has NO size
+    # limit, so the log grows until the disk does -- and a scan is the one
+    # thing here that can write a lot of it: every album it newly owns or
+    # relocates gets a line, so a first full scan of a large collection runs
+    # to hundreds of MB, and it accumulates across runs.
+    #
+    # 5 x 50m is deliberately generous: the per-album lines are the record of
+    # what a run actually did, and the summary only says how many. Losing them
+    # to rotation mid-scan would defeat the reason they exist.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
     healthcheck:
       # python, not wget: the Debian-slim base image ships neither wget nor curl.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
