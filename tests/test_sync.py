@@ -1112,6 +1112,30 @@ class VerifyProxyLanesTest(unittest.TestCase):
              self.assertLogs("sync", level="WARNING"):
             sync._verify_proxy_lanes("http://proxy", 2)  # must not raise
 
+    def test_empty_env_echo_url_falls_back_to_the_catalog_default(self):
+        """A present-but-EMPTY PROXY_VERIFY_ECHO_URL must resolve to the
+        default, not to "".
+
+        os.environ.get(name, default) returns `default` only when the key is
+        ABSENT; an empty value comes back as "". The call site passes
+        echo_url=None precisely to ask for the default, so this fallback was
+        handing probe_exit_ips a URL requests cannot fetch. Every probe then
+        raised MissingSchema, was swallowed as a RequestException, and the
+        check reported "could not read any exit IP from " — so the lane/IP
+        over-subscription it exists to catch went unmeasured on a deployment
+        that had explicitly enabled it.
+        """
+        with patch.dict(os.environ, {"PROXY_VERIFY_ECHO_URL": ""}, clear=False), \
+             patch.object(
+                 sync, "probe_exit_ips", return_value=["1.1.1.1", "2.2.2.2"],
+             ) as probe, \
+             self.assertLogs("sync", level="INFO"):
+            sync._verify_proxy_lanes("http://proxy", 2)
+        self.assertEqual(
+            probe.call_args.kwargs["echo_url"],
+            settings_module.get("PROXY_VERIFY_ECHO_URL").default,
+        )
+
 
 class FetchTracksForAlbumFallbackTest(_SyncDBFixture):
     def test_deezer_catalog_resolves_and_persists_id(self):

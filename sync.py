@@ -5708,8 +5708,19 @@ def _verify_proxy_lanes(
     never blocks startup. Gated by PROXY_VERIFY_LANES at the call site.
     """
     if not echo_url:
-        echo_url = os.environ.get(
-            "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json"
+        # `.strip() or default`, never os.environ.get(name, default): the
+        # two-arg form falls back only when the key is ABSENT, and an
+        # env_file line written as `PROXY_VERIFY_ECHO_URL=` makes the key
+        # PRESENT and empty. That handed probe_exit_ips "" — which requests
+        # rejects as MissingSchema, a RequestException the probe swallows —
+        # so the check reported "could not read any exit IP" and the
+        # over-subscription it exists to catch went unmeasured.
+        #
+        # The default comes from the settings catalog rather than a literal
+        # so the documented default and the applied one cannot drift.
+        echo_url = (
+            os.environ.get("PROXY_VERIFY_ECHO_URL", "").strip()
+            or settings.get("PROXY_VERIFY_ECHO_URL").default
         )
     try:
         results = probe_exit_ips(proxy_url, lane_count, echo_url=echo_url)
