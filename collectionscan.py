@@ -963,6 +963,15 @@ AGENT_RETRY_BUDGET_S = 300.0
 #: cap matters more than the shape: an agent that is coming back does so
 #: within a poll or two, and one that is not should be probed sparsely rather
 #: than hammered by every worker at once.
+#:
+#: These are NOT the intervals between attempts. Each failed call costs ~5-6s
+#: of its own first, because storage._get_session already retries connects
+#: twice with its own backoff before raising. Measured against a stopped agent
+#: in the test environment 2026-09-11: the early attempts landed 7s, 7s and 9s
+#: apart while this tuple said 1, 2, 4, and the budget bought 13 attempts over
+#: 305s rather than the ~14 the unit tests' instant calls imply. So the early
+#: backoff is a minority of the real interval. The budget is wall-clock
+#: either way, which is the only thing it promises.
 _AGENT_RETRY_BACKOFF = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 
 #: Granularity at which a backoff checks for cancellation. Small enough that
