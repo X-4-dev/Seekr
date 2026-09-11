@@ -18,18 +18,24 @@ services:
     env_file:
       - .env
 
-    # Routes the host-side importer caches into a subdirectory of the
-    # persisted ./data volume below, so they survive container recreation.
-    # Kept for the diagnostics tools that still cache here. The collection
-    # scan's own signature cache moved into the database (migration 040) when
-    # the scan moved server-side, so it no longer writes under XDG_CACHE_HOME.
-    environment:
-      - XDG_CACHE_HOME=/data/cache
+    # No XDG_CACHE_HOME, and no `environment:` block at all -- everything is
+    # configured through .env above. This used to set XDG_CACHE_HOME=/data/cache
+    # for the deleted CLI's importer caches and the incremental scan's
+    # signature cache; m040 moved that cache into the database and the scan
+    # runs server-side now, so nothing in the image reads the variable. The
+    # art cache resolves its own path (SEEKR_ART_CACHE_DIR, else next to the
+    # DB), and the lookup cache is in-memory. Same removal as
+    # collection-agent/Dockerfile, for the same reason.
+    #
+    # One thing keeps that true: Playwright falls back to
+    # $XDG_CACHE_HOME/ms-playwright when PLAYWRIGHT_BROWSERS_PATH is unset,
+    # and the Dockerfile sets it to /opt/playwright. Don't drop that ENV.
 
     volumes:
-      # SQLite DB and the importer caches ($XDG_CACHE_HOME/seekr/, i.e.
-      # ./data/cache/seekr/ on the host) persist here. Back this up if you
-      # care about your data.
+      # The SQLite DB (plus its -wal/-shm) and the artwork cache persist
+      # here. Back this up if you care about your data -- and copy the WAL
+      # with it: a clean container stop does NOT checkpoint, so the .db
+      # alone can be missing recent writes.
       - ./data:/data
       # Optional, read-only: enables ZIP downloads of owned albums from the
       # web UI. Point at the same library the scan walks, and set

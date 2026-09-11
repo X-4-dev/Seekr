@@ -31,6 +31,12 @@ FROM python:3.12-slim
 # the invoking user's home cache, which the non-root `seekr` user could not
 # see. Set before the install so both the install below and the app at
 # runtime agree on the path.
+#
+# Load-bearing beyond that: unset, Playwright resolves the browser directory
+# from $XDG_CACHE_HOME/ms-playwright, and it is now the ONLY consumer of that
+# variable in this image -- which is why docker-compose.yaml no longer sets
+# it. Dropping this ENV would silently reintroduce that dependency, and the
+# failure would surface as the Spotify importer not finding Chromium.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
 # Runtime OS deps only — no compilers in the final image. tini gives us
