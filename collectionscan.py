@@ -1260,9 +1260,21 @@ def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
     Falls back to the inventory it was given if the re-read fails. A thinner
     reference set means a weaker proof; losing the folder means no artist at
     all, and the collection was readable moments ago.
+
+    But degrading is the FLOOR, not the first response: this read is the only
+    evidence identity-proof stage 3 gets, and which artist row a folder binds
+    to is decided by it. So an unreachable collection is retried like every
+    other agent read, and the fallback is what happens once that budget is
+    spent. The window is narrow by construction -- the lean read of the same
+    folder succeeded moments ago -- which is exactly why a failure here is
+    far more likely to be a blip than a dead agent.
     """
     try:
-        fresh = ctx.storage.inventory(reldir, with_track_signal=True)
+        fresh = _with_agent_retry(
+            lambda: ctx.storage.inventory(reldir, with_track_signal=True),
+            what=f"track-signal re-read of {reldir}",
+            should_stop=ctx.should_stop,
+        )
     except OSError as exc:
         _bump(report.stats, "track_signal_reread_failed")
         log.warning("could not re-read %s for its track signal (%s); adding "
@@ -1671,29 +1683,45 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
         inv = _with_agent_retry(
             lambda: ctx.storage.inventory(reldir, with_track_signal=False),
             what=f"inventory of {reldir}",
-            should_stop=ctx.should_stop,
+            # Also give up the moment a SIBLING worker declares the agent
+            # gone. Without that, every worker already inside a wait serves
+            # out its own full budget before noticing, so the run's tail is
+            # one budget per in-flight worker instead of one for the run.
+            should_stop=lambda: (
+                (ctx.should_stop is not None and ctx.should_stop())
+                or report.agent_lost.is_set()
+            ),
         )
     except CollectionUnavailable as exc:
-        # The agent stayed unreachable for the whole budget. That is no
-        # longer one unreadable folder -- it is the collection being gone --
-        # so stop the run at the next boundary rather than marching through
-        # every remaining folder waiting out the budget on each.
+        # Two ways to get here, and they are not the same event.
         #
-        # Unless we were already stopping: a run the operator cancelled was
-        # not let down by the agent, and saying so would misreport it.
-        stopping = ctx.should_stop is not None and ctx.should_stop()
-        if not stopping:
-            if not report.agent_lost.is_set():
-                log.error(
-                    "collection agent unreachable for %.0fs at %s; stopping "
-                    "the scan. Folders already done keep their signatures, "
-                    "so the next run resumes rather than restarting: %s",
-                    AGENT_RETRY_BUDGET_S, reldir, exc,
-                )
-            report.agent_lost.set()
-        _bump(report.stats, "artist_dirs_skipped_agent_down")
+        # The operator cancelled while we waited: this folder was abandoned,
+        # not refused. Counting it as agent-down would show them a list of
+        # "unreachable" folders for a run they stopped themselves, and send
+        # them to debug an agent that was fine.
+        if ctx.should_stop is not None and ctx.should_stop():
+            _bump(report.stats, "artist_dirs_cancelled")
+            return
+        # Otherwise the agent stayed unreachable for the whole budget. That
+        # is no longer one unreadable folder -- it is the collection being
+        # gone -- so stop the run at the next boundary rather than marching
+        # through every remaining folder waiting out the budget on each.
+        #
+        # Test-and-set under the report lock, not `is_set()` then `set()`:
+        # every worker reaches this within a few seconds of the others, so
+        # the unguarded version logs the same error once per worker.
         with report.lock:
+            first = not report.agent_lost.is_set()
+            report.agent_lost.set()
             report.degraded.setdefault("agent_unreachable", []).append(reldir)
+        if first:
+            log.error(
+                "collection agent unreachable for %.0fs at %s; stopping "
+                "the scan. Folders already done keep their signatures, "
+                "so the next run resumes rather than restarting: %s",
+                AGENT_RETRY_BUDGET_S, reldir, exc,
+            )
+        _bump(report.stats, "artist_dirs_skipped_agent_down")
         return
     except OSError as exc:
         # One unreadable folder is not a failed run. It is not cached
@@ -1924,6 +1952,25 @@ def run_scan(
             what="listing the collection",
             should_stop=should_stop,
         )
+    except CollectionUnavailable as exc:
+        # The listing can now wait minutes before failing, which is exactly
+        # when an operator watching a stalled panel presses Cancel. Reporting
+        # that as ScanAborted would put "check the collection agent or the
+        # music mount" in front of someone whose agent is merely slow, for a
+        # run they stopped on purpose. Nothing was scanned either way; the
+        # difference is entirely in what the operator is told to go and do.
+        if should_stop is not None and should_stop():
+            log.warning(
+                "scan cancelled while waiting for the collection to answer; "
+                "nothing was scanned and nothing was changed: %s", exc,
+            )
+            return _summary(report.stats, report.degraded, report.unmatched,
+                            report.fallback, 0, dry_run=dry_run,
+                            lookups_available=lookups is not None,
+                            cancelled=True)
+        raise ScanAborted(
+            f"could not read the collection, so nothing was scanned: {exc}"
+        ) from exc
     except OSError as exc:
         raise ScanAborted(
             f"could not read the collection, so nothing was scanned: {exc}"

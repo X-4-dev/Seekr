@@ -435,6 +435,24 @@ class AgentRetryTest(unittest.TestCase):
         self.assertEqual(call.calls, 1)
 
 
+def _minimal_ctx(**overrides):
+    """A _ScanContext with everything named, for driving one helper directly.
+
+    _ScanContext is frozen and declares all its fields precisely so a missing
+    dependency cannot hide; spelling them out here keeps that property in the
+    tests rather than defaulting past it.
+    """
+    fields = dict(
+        db=None, storage=overrides.pop("storage_backend", None),
+        sources_registry=None, lookups=None, blocks=(), xref=None,
+        album_tag_resolver=None, global_lookup=lambda *a, **k: None,
+        cached={}, dry_run=False, incremental=False, add_artists=False,
+        monitor_mode="all", diagnose=False, tag_first=False, should_stop=None,
+    )
+    fields.update(overrides)
+    return collectionscan._ScanContext(**fields)
+
+
 class AgentBlipDuringScanTest(unittest.TestCase):
     """A blip costs a folder's wait; an outage costs the run its REMAINING
     folders — never the work it had already finished."""
@@ -556,16 +574,122 @@ class AgentBlipDuringScanTest(unittest.TestCase):
             "every folder was still visited after the agent was declared gone",
         )
 
+    @staticmethod
+    def _stop_after_first_check():
+        """False at the folder boundary, True once a retry is under way.
+
+        A should_stop that is True from the start never reaches the retry at
+        all -- _scan_one_dir returns at its first check, before inventory is
+        called -- so a test using one asserts nothing about cancelling DURING
+        a wait, however it is named.
+        """
+        calls = []
+
+        def should_stop():
+            calls.append(1)
+            return len(calls) > 1
+
+        return should_stop
+
     def test_a_cancel_during_a_retry_is_not_blamed_on_the_agent(self):
-        backend = _FakeStorage({"A": [("One", {})], "B": [("Two", {})]})
+        # NOTE: no _no_budget() here. Exhausting the budget is the other
+        # path; this one has to be the cancel arriving first.
+        backend = _FakeStorage({"A": [("One", {})]})
         backend.fail_inventory_after = 0
-        with self._no_budget():
-            summary = self._run(backend, workers=1, should_stop=lambda: True)
+        summary = self._run(backend, workers=1,
+                            should_stop=self._stop_after_first_check())
+        self.assertTrue(
+            backend.inventory_calls,
+            "the retry path was never entered, so this proves nothing",
+        )
         self.assertTrue(summary["cancelled"])
         self.assertFalse(
             summary["agent_lost"],
             "a run the operator stopped was not let down by the agent",
         )
+
+    def test_a_folder_abandoned_by_a_cancel_counts_as_cancelled(self):
+        # Not as agent-down: the operator would otherwise be shown a list of
+        # "unreachable" folders for a run they stopped themselves, and sent
+        # to debug an agent that was fine.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.fail_inventory_after = 0
+        summary = self._run(backend, workers=1,
+                            should_stop=self._stop_after_first_check())
+        self.assertNotIn("agent_unreachable", summary["degraded"])
+        self.assertEqual(
+            summary["stats"].get("artist_dirs_skipped_agent_down", 0), 0)
+        self.assertEqual(summary["stats"].get("artist_dirs_cancelled", 0), 1)
+
+    def test_a_cancel_while_waiting_for_the_listing_is_not_an_error(self):
+        """Cancelling during the initial retry must not read as a fault.
+
+        The listing can now wait minutes before failing, which is exactly
+        when an operator watching a stalled panel presses Cancel. Reporting
+        ScanAborted then puts "check the collection agent or the music
+        mount" in front of someone whose agent is merely slow, for a run
+        they stopped on purpose.
+        """
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_list_failures = 10_000
+        summary = self._run(backend,
+                            should_stop=self._stop_after_first_check())
+        self.assertTrue(summary["cancelled"])
+        self.assertFalse(summary["agent_lost"])
+        self.assertEqual(summary["artist_dirs"], 0)
+
+    def test_the_track_signal_reread_is_retried_before_it_degrades(self):
+        """The re-read falls back to thinner evidence rather than failing.
+
+        That is right when the collection is genuinely unreadable and wrong
+        for a blip: this run's identity proof is what decides which artist a
+        folder binds to, and a weaker one fails closed at best and binds the
+        wrong row at worst. Degrading is the floor, not the first response.
+        """
+        # Driven directly: this path is reached only from the ADD flow, which
+        # needs a source registry and a resolved artist. Building all that to
+        # observe one retry would test the add flow, not the retry.
+        backend = _FakeStorage({"A": [("One", {})]})
+        report = collectionscan._ScanReport()
+        ctx = _minimal_ctx(storage_backend=backend)
+        # Read the lean inventory BEFORE arming the blip, so the failures
+        # land on the re-read under test rather than on the setup.
+        lean = backend.inventory("A", with_track_signal=False)
+        backend.transient_inventory_failures = 2
+
+        fresh = collectionscan._with_track_signal(ctx, report, "A", lean)
+
+        self.assertEqual(
+            backend.transient_inventory_failures, 0,
+            "the track-signal re-read gave up on the first blip",
+        )
+        self.assertIsNotNone(fresh)
+        self.assertEqual(
+            report.stats.get("track_signal_reread_failed", 0), 0)
+
+    def test_the_track_signal_reread_still_degrades_once_the_budget_is_gone(self):
+        # The fallback is the floor and must survive: losing the folder means
+        # no artist at all, and thinner evidence fails closed.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_inventory_failures = 10_000
+        report = collectionscan._ScanReport()
+        ctx = _minimal_ctx(storage_backend=backend)
+        lean = collectioninv.ArtistInventory(
+            version=collectioninv.INVENTORY_VERSION,
+            reldir="A", name="A", albums=[])
+
+        with self._no_budget():
+            fresh = collectionscan._with_track_signal(ctx, report, "A", lean)
+
+        self.assertIs(fresh, lean, "the caller lost its fallback inventory")
+        self.assertEqual(
+            report.stats.get("track_signal_reread_failed", 0), 1)
+
+    def test_the_listing_still_aborts_when_nobody_cancelled(self):
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.transient_list_failures = 10_000
+        with self._no_budget(), self.assertRaises(collectionscan.ScanAborted):
+            self._run(backend, should_stop=lambda: False)
 
 
 class ScanResultRenderingTest(unittest.TestCase):
