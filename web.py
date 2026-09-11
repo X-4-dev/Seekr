@@ -97,6 +97,7 @@ from sync import (
     import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
+    resolve_rate_floors,
     summarize_sync_reports,
     sync_all_artists,
     sync_artist,
@@ -5616,6 +5617,30 @@ def settings_page(request: Request):
     )
 
 
+def _push_rate_floors(request: Request) -> None:
+    """Re-apply the configured per-source rate floors to the live registry.
+
+    Called after EVERY successful settings write, not only writes to the
+    rate-limit section. Gating on the section title would couple this to a
+    display string and stop working silently the day a section is renamed or
+    a floor moves into a different one; the push is idempotent and costs a
+    handful of setting reads.
+
+    Never raises: applying a floor is not what a settings save is FOR, and a
+    failure here must not lose a write that already succeeded.
+    """
+    sources = getattr(request.app.state, "sources", None)
+    if sources is None:
+        return
+    try:
+        sources.apply_rate_floors(resolve_rate_floors(request.app.state.db))
+    except Exception:
+        log.exception(
+            "settings saved, but applying rate floors to the live registry "
+            "failed; they will take effect on the next restart",
+        )
+
+
 @router.post("/ui/settings/save", include_in_schema=False)
 async def settings_save(request: Request):
     """Save one section's editable fields. Every field is validated before
@@ -5666,6 +5691,7 @@ async def settings_save(request: Request):
                 db.delete_setting(key)
         elif value != stored:
             db.set_setting(key, value)
+    _push_rate_floors(request)
     return _section_response(request, title, saved=True)
 
 
@@ -5684,6 +5710,7 @@ def settings_reset(request: Request, name: str = Form(...)):
     if not setting.editable:
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
     request.app.state.db.delete_setting(settings_catalog.db_key(name))
+    _push_rate_floors(request)
     title = next(
         spec["title"] for spec in settings_catalog.SECTIONS
         if any(s.name == name for s in spec["vars"])

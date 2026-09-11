@@ -30,7 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sources import RemoteTrack
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from starlette.testclient import TestClient
@@ -3729,6 +3729,58 @@ class SettingsPageTest(_RouteFixture):
                 "section": "No such section",
             })
         self.assertEqual(r.status_code, 400)
+
+    def test_saving_a_rate_floor_pushes_it_to_the_live_registry(self):
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Source rate limits",
+                "RATE_FLOOR_DEEZER": "0.3",
+            })
+        self.assertEqual(r.status_code, 200)
+        spy.apply_rate_floors.assert_called_once()
+        self.assertEqual(
+            spy.apply_rate_floors.call_args.args[0]["deezer"], 0.3,
+        )
+
+    def test_resetting_a_rate_floor_pushes_the_cleared_value(self):
+        # Reverting has to reach the registry too, or the page reports a
+        # revert the running process never performed.
+        self.db.set_setting("config.RATE_FLOOR_DEEZER", "0.3")
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/reset", headers=_HEADERS, data={
+                "name": "RATE_FLOOR_DEEZER",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(spy.apply_rate_floors.call_args.args[0]["deezer"])
+
+    def test_the_push_is_not_gated_on_which_section_was_saved(self):
+        # Deliberately unconditional. Gating on the section TITLE would couple
+        # the live push to a display string and stop working silently the day
+        # the section is renamed or a floor is moved into another one.
+        spy = MagicMock()
+        main.app.state.sources = spy
+        with self._no_csrf():
+            self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Genre aggregation",
+                "SEEKR_GENRE_MAX_PER_ARTIST": "3",
+            })
+        spy.apply_rate_floors.assert_called_once()
+
+    def test_a_failed_push_does_not_fail_the_save(self):
+        spy = MagicMock()
+        spy.apply_rate_floors.side_effect = RuntimeError("boom")
+        main.app.state.sources = spy
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Source rate limits",
+                "RATE_FLOOR_DEEZER": "0.3",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_setting("config.RATE_FLOOR_DEEZER"), "0.3")
 
     def test_reset_deletes_override(self):
         self.db.set_setting("config.PROXY_IP_COUNT", "9")

@@ -551,6 +551,66 @@ SECTIONS = (
         ),
     },
     {
+        # Seconds between calls on ONE lane -- i.e. per exit IP, because a lane
+        # is pinned to one. Every floor is unset by default and falls back to
+        # the value compiled into its client, so an untouched install paces
+        # exactly as it always has.
+        #
+        # These exist because the budget is not Seekr's alone. Anything else
+        # routed through the same proxy -- another stack's beets import, say --
+        # spends the SAME per-IP allowance, and nothing coordinates the
+        # tenants. The right floor therefore depends on what else is running
+        # and can only be found by watching a real run, so these apply LIVE:
+        # restarting to try a value would kill the scan you were measuring.
+        "title": "Source rate limits",
+        "vars": (
+            Setting(
+                "RATE_FLOOR_DEEZER", KIND_PLAIN, "0.2, or 0.1 per proxy lane",
+                "Seconds between Deezer calls on one lane. Deezer publishes "
+                "50 requests/5s per IP, so 0.1 sits exactly ON that ceiling "
+                "with nothing left for a co-tenant; raise it to buy headroom. "
+                "A 403 from api.deezer.com is that ceiling being enforced.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+            Setting(
+                "RATE_FLOOR_DISCOGS", KIND_PLAIN, "1.0",
+                "Seconds between Discogs calls on one lane. Discogs allows 60 "
+                "requests/minute per IP -- and per IP is the whole story: a "
+                "second token buys nothing.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+            Setting(
+                "RATE_FLOOR_MUSICBRAINZ", KIND_PLAIN, "1.0",
+                "Seconds between calls to musicbrainz.org on one lane. The "
+                "published limit is 1 request/second per IP. Ignored when "
+                "MUSICBRAINZ_API_BASE points at a mirror -- see "
+                "RATE_FLOOR_MUSICBRAINZ_LOCAL.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+            Setting(
+                "RATE_FLOOR_MUSICBRAINZ_LOCAL", KIND_PLAIN, "0.05",
+                "Seconds between calls when MUSICBRAINZ_API_BASE points at "
+                "your own mirror. 0.05 (20/s) was measured against a ~47/s "
+                "ceiling, but nothing enforces an AGGREGATE limit -- every "
+                "beets install on the mirror draws on the same box, and the "
+                "remaining headroom is all that absorbs a burst.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+            Setting(
+                "RATE_FLOOR_LASTFM", KIND_PLAIN, "0.25",
+                "Seconds between Last.fm calls on one lane.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+            Setting(
+                "RATE_FLOOR_LISTENBRAINZ", KIND_PLAIN, "0.25",
+                "Seconds between ListenBrainz calls on one lane. LB also "
+                "signals headroom through X-RateLimit-* headers, which back "
+                "off on their own above this floor.",
+                editable=True, value_type="float", min_value=0.0,
+            ),
+        ),
+    },
+    {
         "title": "HTTP timeouts",
         "vars": (
             Setting(

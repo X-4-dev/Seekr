@@ -14,6 +14,7 @@ Locks in the invariants the sticky-proxy throughput work depends on:
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -306,6 +307,85 @@ class SourceRegistryProxyGuardTest(unittest.TestCase):
             )
         finally:
             reg.close()
+
+
+class RateFloorTest(unittest.TestCase):
+    """The per-source rate floor is settable at runtime.
+
+    The floors are shared with co-tenants — other stacks route through the
+    same proxy and draw on the same per-IP budget — so the right value is
+    not knowable from inside Seekr and has to be tunable against a live
+    run. A restart is not an acceptable way to apply one: it kills any
+    scan in flight and discards its whole signature pass.
+    """
+
+    def test_set_min_sleep_changes_pacing(self):
+        limiter = RateLimiter(min_sleep=0.0, max_sleep=0.0)
+        limiter.acquire()
+        limiter.set_min_sleep(0.05)
+        started = time.monotonic()
+        limiter.acquire()
+        limiter.acquire()
+        self.assertGreaterEqual(time.monotonic() - started, 0.05)
+
+    def test_min_sleep_is_readable(self):
+        limiter = RateLimiter(min_sleep=0.2, max_sleep=1.0)
+        self.assertAlmostEqual(limiter.min_sleep, 0.2)
+        limiter.set_min_sleep(0.35)
+        self.assertAlmostEqual(limiter.min_sleep, 0.35)
+
+    def test_set_rate_floor_reaches_every_lane(self):
+        client = BaseClient(
+            user_agent="ua", rate_limiter_factory=_zero_limiter, lane_count=3,
+        )
+        try:
+            client.set_rate_floor(0.25)
+            self.assertEqual(
+                [lane.limiter.min_sleep for lane in client._pool.lanes],
+                [0.25, 0.25, 0.25],
+            )
+        finally:
+            client.close()
+
+    def test_clearing_a_floor_restores_the_compiled_default(self):
+        # Blanking the field on the settings page means "revert to the
+        # built-in", and the page reports it reverted. If clearing only
+        # stopped pushing the override, the client would keep running the
+        # cleared value until a restart -- the page would be lying, and the
+        # restart is the thing this whole knob exists to avoid.
+        client = BaseClient(
+            user_agent="ua",
+            rate_limiter_factory=lambda: RateLimiter(
+                min_sleep=0.2, max_sleep=1.0,
+            ),
+            lane_count=2,
+        )
+        try:
+            client.set_rate_floor(0.75)
+            self.assertEqual(
+                {lane.limiter.min_sleep for lane in client._pool.lanes}, {0.75},
+            )
+            client.set_rate_floor(None)
+            self.assertEqual(
+                {lane.limiter.min_sleep for lane in client._pool.lanes}, {0.2},
+            )
+        finally:
+            client.close()
+
+    def test_set_rate_floor_reaches_a_lane_that_is_in_flight(self):
+        # The operator saves a new floor WHILE a scan is running, which is the
+        # only time it matters. A borrowed lane is not in the free queue, and
+        # it is by definition the busiest one — updating only the idle lanes
+        # would leave the offending lane at the old rate.
+        client = BaseClient(
+            user_agent="ua", rate_limiter_factory=_zero_limiter, lane_count=2,
+        )
+        try:
+            with client._pool.borrow() as busy:
+                client.set_rate_floor(0.5)
+                self.assertAlmostEqual(busy.limiter.min_sleep, 0.5)
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

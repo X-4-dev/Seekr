@@ -125,6 +125,38 @@ def parse_duration(value: str) -> timedelta:
 # ---------------------------------------------------------------------------
 
 
+#: Rate-floor setting name for each throttled client, keyed by the name
+#: `rate_limit_hits()` reports. ONE mapping, read by both producers — the
+#: boot build and the live push from the settings page — so a new source
+#: cannot get a floor on one path and not the other.
+#:
+#: 'musicbrainz_local' is not a sixth client: it is the floor that applies
+#: to the MusicBrainz client when it points at a mirror instead of
+#: musicbrainz.org. apply_rate_floors picks between the two.
+RATE_FLOOR_SETTINGS = {
+    "discogs": "RATE_FLOOR_DISCOGS",
+    "musicbrainz": "RATE_FLOOR_MUSICBRAINZ",
+    "musicbrainz_local": "RATE_FLOOR_MUSICBRAINZ_LOCAL",
+    "deezer": "RATE_FLOOR_DEEZER",
+    "lastfm": "RATE_FLOOR_LASTFM",
+    "listenbrainz": "RATE_FLOOR_LISTENBRAINZ",
+}
+
+
+def resolve_rate_floors(db) -> dict:
+    """Every configured rate floor, keyed as RATE_FLOOR_SETTINGS is.
+
+    For the LIVE path (the settings page), which reads the DB directly.
+    The boot path resolves the same keys through build_sources_from_env's
+    override-then-env precedence instead. None = unset = leave the client's
+    compiled-in floor alone.
+    """
+    return {
+        source: settings.resolve_typed(db, name)
+        for source, name in RATE_FLOOR_SETTINGS.items()
+    }
+
+
 class SourceRegistry:
     """
     Owns the three source clients and exposes priority configuration.
@@ -197,6 +229,32 @@ class SourceRegistry:
             if name.strip()
         }
         self._default_priority = len(self._priority)
+
+    def apply_rate_floors(self, floors: Mapping[str, Optional[float]]) -> None:
+        """Push configured per-lane rate floors onto the clients.
+
+        Keyed as RATE_FLOOR_SETTINGS is. A None (unset) floor RESTORES the
+        client's compiled-in value rather than being skipped or applied as
+        zero: skipping would leave a cleared override running until a
+        restart, and zero would mean "no floor at all" — the opposite of
+        what clearing a field asks for.
+
+        Safe to call on a live registry: the clients update their lanes in
+        place, so this is how a floor change takes effect without a restart.
+        """
+        targets = {
+            "discogs": self.discogs,
+            "deezer": self.deezer,
+            "lastfm": self.lastfm,
+            "listenbrainz": self.listenbrainz,
+            # Exactly one of the two MusicBrainz floors is live at a time.
+            # The client owns the fact of which, because it is the same fact
+            # that chose its rate profile at construction.
+            ("musicbrainz_local" if self.musicbrainz.local
+             else "musicbrainz"): self.musicbrainz,
+        }
+        for source, client in targets.items():
+            client.set_rate_floor(floors.get(source))
 
     def priority(self, source: str) -> int:
         return self._priority.get(source.lower(), self._default_priority)
@@ -5841,6 +5899,15 @@ def build_sources_from_env(
         connect_timeout=_optional_float("HTTP_CONNECT_TIMEOUT"),
         read_timeout=_optional_float("HTTP_READ_TIMEOUT"),
     )
+
+    # Configured per-lane rate floors, applied before the registry is handed
+    # out so the first request already paces correctly. Resolved through the
+    # same override-then-env precedence as every other non-sensitive key; an
+    # unset floor stays None and leaves the client's compiled-in value.
+    registry.apply_rate_floors({
+        source: _optional_float(name)
+        for source, name in RATE_FLOOR_SETTINGS.items()
+    })
 
     # Opt-in self-check: confirm the proxy really exposes one distinct exit IP
     # per lane before per-lane throttling trusts that it does. Advisory — logs

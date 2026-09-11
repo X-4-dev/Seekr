@@ -1088,6 +1088,111 @@ class ProxyWarningTest(unittest.TestCase):
         self.assertTrue(any("PROXY_URL is unset" in m for m in cm.output))
 
 
+class RateFloorWiringTest(unittest.TestCase):
+    """Configured floors reach the clients, and unset ones change nothing.
+
+    Compiled-in defaults asserted here on purpose: this feature adds a knob,
+    it does not retune anything, so an unset install must pace exactly as it
+    did before.
+    """
+
+    _BASE_ENV = {
+        "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
+        "PROXY_URL": "", "RATE_LIMIT_PROFILE": "default",
+        "MUSICBRAINZ_API_BASE": "",
+    }
+
+    def _floors(self, reg, client_attr):
+        client = getattr(reg, client_attr)
+        return {lane.limiter.min_sleep for lane in client._pool.lanes}
+
+    def test_configured_floor_is_applied_at_boot(self):
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({"RATE_FLOOR_DEEZER": "0.25"})
+        try:
+            self.assertEqual(self._floors(reg, "deezer"), {0.25})
+        finally:
+            reg.close()
+
+    def test_unset_floors_leave_every_compiled_default(self):
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({})
+        try:
+            for attr, expected in (
+                ("deezer", 0.2), ("discogs", 1.0), ("musicbrainz", 1.0),
+                ("lastfm", 0.25), ("listenbrainz", 0.25),
+            ):
+                self.assertEqual(
+                    self._floors(reg, attr), {expected},
+                    f"{attr} floor moved without being configured",
+                )
+        finally:
+            reg.close()
+
+    def test_mirror_floor_applies_when_pointed_at_a_forwarder(self):
+        # Against a mirror the public floor is the wrong knob: the budget
+        # being spent belongs to the operator's own box, not to
+        # musicbrainz.org, and the two differ by 20x.
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({
+                "MUSICBRAINZ_API_BASE": "http://100.64.10.3:5001/ws/2",
+                "RATE_FLOOR_MUSICBRAINZ": "9.0",
+                "RATE_FLOOR_MUSICBRAINZ_LOCAL": "0.02",
+            })
+        try:
+            self.assertEqual(self._floors(reg, "musicbrainz"), {0.02})
+        finally:
+            reg.close()
+
+    def test_public_floor_applies_when_not_pointed_at_a_forwarder(self):
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({
+                "RATE_FLOOR_MUSICBRAINZ": "2.5",
+                "RATE_FLOOR_MUSICBRAINZ_LOCAL": "0.02",
+            })
+        try:
+            self.assertEqual(self._floors(reg, "musicbrainz"), {2.5})
+        finally:
+            reg.close()
+
+    def test_clearing_a_floor_reverts_the_client_to_its_default(self):
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({"RATE_FLOOR_DEEZER": "0.25"})
+        try:
+            self.assertEqual(self._floors(reg, "deezer"), {0.25})
+            # What the settings page hands back after the field is blanked.
+            reg.apply_rate_floors(dict.fromkeys(sync.RATE_FLOOR_SETTINGS))
+            self.assertEqual(self._floors(reg, "deezer"), {0.2})
+        finally:
+            reg.close()
+
+    def test_every_rate_limited_source_has_a_floor_setting(self):
+        """A new source must not be able to arrive without a floor.
+
+        rate_limit_hits() is the registry's own list of throttled clients;
+        anything on it spends a per-IP budget and so needs the knob.
+        """
+        with patch.dict(os.environ, self._BASE_ENV, clear=False):
+            reg = build_sources_from_env({})
+        try:
+            throttled = set(reg.rate_limit_hits())
+        finally:
+            reg.close()
+        self.assertTrue(
+            throttled <= set(sync.RATE_FLOOR_SETTINGS),
+            f"no rate floor setting for: {throttled - set(sync.RATE_FLOOR_SETTINGS)}",
+        )
+
+    def test_every_floor_setting_is_a_live_editable_catalog_key(self):
+        for name in sync.RATE_FLOOR_SETTINGS.values():
+            setting = settings_module.get(name)
+            self.assertTrue(setting.editable, f"{name} must be editable")
+            self.assertFalse(
+                setting.restart_required,
+                f"{name} must apply live — a restart discards a running scan",
+            )
+
+
 class VerifyProxyLanesTest(unittest.TestCase):
     def test_warns_when_fewer_distinct_ips_than_lanes(self):
         with patch.object(sync, "probe_exit_ips", return_value=["1.1.1.1", "1.1.1.1"]), \

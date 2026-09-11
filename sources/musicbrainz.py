@@ -241,7 +241,10 @@ class MusicBrainzClient(BaseClient):
         #   * Faster pacing. The per-IP floor protects musicbrainz.org from us;
         #     lookups and browses now come from local Postgres, and the
         #     forwarder enforces the upstream ceiling on everyone's behalf.
-        local = self.api_base != API_BASE
+        #: Public because the rate floor that applies depends on it and the
+        #: two differ by 20x: against a mirror the budget being spent is the
+        #: operator's own box, not musicbrainz.org's 1 req/sec.
+        self.local = local = self.api_base != API_BASE
         if local:
             proxy_url = None
         proxied = bool(proxy_url) and rate_limit_profile == "proxy"
