@@ -39,9 +39,30 @@ function Get-PnConfig {
         BatchTargetTracks    = 500
         BatchMaxGB           = 60
         MaxTransientAttempts = 5
+        # How many times an album may be QUARANTINED before it is condemned and swept
+        # out of failed\. Deliberately not MaxTransientAttempts (5): each quarantine retry
+        # costs a full Platinum Notes pass and a full staging copy, so five attempts on an
+        # album that cannot succeed is five batches of wasted disk and hours of PN time.
+        # Two gives one genuine second chance.
+        #
+        # An entry in failed\ IS the record of one quarantine, so 1 means "condemn on the
+        # first quarantine, never retry" -- which is what to set for the FIRST run after
+        # upgrading if the existing residue is large. See DEPLOY.md.
+        MaxQuarantineAttempts = 2
         TransferWorkers      = 8
         NtfyTimeoutSeconds   = 10
         DiskMarginGB         = 2
+        # Output bytes as a FRACTION OF INPUT, for the disk headroom guard only. It sizes
+        # nothing else and it is not a target -- Platinum Notes writes what it writes.
+        #
+        # 1.0 is what this guard assumed before the key existed (output the same size as
+        # input), so an existing config keeps exactly today's behaviour until an operator
+        # opts in. The measured workload is ~80% FLAC -> MP3 320 (~0.4) and ~20%
+        # MP3 -> MP3 (1.0), which blends to ~0.5; 0.55 is the recommended starting point,
+        # deliberately above the blend, because under-estimating it fills the volume
+        # mid-batch. Values above 1.0 are allowed and are what a deployment converting UP
+        # to FLAC needs.
+        OutputSizeRatio      = 1.0
         StallTimeoutSeconds  = 180
         DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12
@@ -113,6 +134,19 @@ function Get-PnSourceNameProblem {
     if ([string]::IsNullOrWhiteSpace($Name)) {
         return ('every source needs a Name; it is the key that records which host an ' +
                 'album came from.')
+    }
+    # RESERVED. The pipeline registers a source of its own under this name, backed by
+    # failed\, so that albums it quarantined re-enter the next batch as ordinary manifest
+    # entries. A configured source answering to it would shadow that registration and
+    # send the retries to a remote stack instead.
+    #
+    # Case-insensitively, because the name becomes a DIRECTORY name -- _src_Retry and
+    # _src_retry are one directory on Windows.
+    if ($Name.ToLowerInvariant() -eq $script:PnRetrySource) {
+        return ("the name '$Name' is reserved. The pipeline registers a source of its " +
+                "own called '$script:PnRetrySource', backed by failed\, so that albums " +
+                "it quarantined re-enter the next batch. A configured source with that " +
+                "name would shadow it.")
     }
     # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
     # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses

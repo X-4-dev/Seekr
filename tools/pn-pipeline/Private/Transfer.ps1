@@ -219,7 +219,16 @@ function New-PnTransferSet {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name SourceNames -Value {
-        return @(@($this.Config.Sources) | ForEach-Object { [string]$_.Name })
+        # THE RESERVED RETRY SOURCE COMES FIRST, before the remote stacks. A batch fills
+        # from the oldest quarantine forward, so a retry cannot be starved by a large
+        # backlog on the stacks -- and it is subject to the same union-wide track and byte
+        # budget as any other source, so it cannot monopolise a batch either.
+        #
+        # It is NOT in $Config.Sources and never appears in the Seekr registry. A
+        # registry-driven config rewrites Config.Sources on every fleet change; a retry
+        # source living there would be wiped by the next one.
+        return @($script:PnRetrySource) +
+               @(@($this.Config.Sources) | ForEach-Object { [string]$_.Name })
     }
 
     # How many transfers have actually been built. Only the laziness test reads it,
@@ -233,6 +242,19 @@ function New-PnTransferSet {
         param([string]$Name)
         $key = "source:$Name"
         if ($this.Cache.ContainsKey($key)) { return $this.Cache[$key] }
+
+        # Local-backed whatever $this.Kind is: failed\ is on this box. Built from the
+        # BASE config rather than through Get-PnEndpointConfig -- it has no endpoint, and
+        # it reads FailedDir, StateDir and MaxQuarantineAttempts, all top-level.
+        #
+        # Answered even when SourceNames would not offer it, so a manifest naming 'retry'
+        # still pulls after the residue that produced it has been cleared.
+        if ($Name -eq $script:PnRetrySource) {
+            $rt = New-PnRetryTransfer -Config $this.Config
+            $this.Cache[$key] = $rt
+            return $rt
+        }
+
         $spec = @(@($this.Config.Sources) | Where-Object { [string]$_.Name -eq $Name })
         if ($spec.Count -eq 0) {
             # Naming it beats a null reference surfacing three frames into Pull. A
@@ -482,7 +504,27 @@ function New-PnLocalTransfer {
         # session. The two are held together by the mirror test in
         # tests/AlbumPathCollision.Tests.ps1; the WinSCP half cannot share this code
         # because its work block runs in a runspace with no module loaded.
-        $preferred = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
+        # A ROOTED DESTINATION OR NOTHING.
+        #
+        # Path.Combine($null, 'Artist\Album') does not throw and does not return null -- it
+        # returns 'Artist\Album', a RELATIVE path. So an unset or mistyped
+        # LocalMusicDownloadRoot had Ship copy the batch into whatever directory the
+        # process happened to be started from, VERIFY IT THERE, report success, and let
+        # Housekeep delete the staging copies. The albums are not lost, but they are not
+        # where anything will ever look for them again.
+        #
+        # Found 2026-09-12 by a mutation that broke Get-PnEndpointConfig's projection: it
+        # left three albums sitting in tools\pn-pipeline\Artist\, committed by accident.
+        # Nothing in the seam had noticed, because every step of it succeeded.
+        $destRoot = [string]$this.Config.LocalMusicDownloadRoot
+        if ([string]::IsNullOrWhiteSpace($destRoot) -or -not [System.IO.Path]::IsPathRooted($destRoot)) {
+            return [PSCustomObject]@{
+                Success = $false; RemotePath = ''
+                Reason  = ("LocalMusicDownloadRoot is '$destRoot', which is not an absolute " +
+                           "path. Refusing to push: the album would land relative to " +
+                           "wherever this process was started and be reported as shipped.") }
+        }
+        $preferred = [System.IO.Path]::Combine($destRoot, $RelPath)
         $ownNames  = @(@(Get-ChildItem -LiteralPath $LocalDir -File -ErrorAction SilentlyContinue) |
                        ForEach-Object { $_.Name })
         $audio     = Get-PnAudioExtension
@@ -513,6 +555,177 @@ function New-PnLocalTransfer {
             Reason     = $(if ($ok) { '' } else { "the files did not verify at '$chosen'" })
         }
     }
+
+    return $obj
+}
+
+function New-PnRetryTransfer {
+    <#
+        failed/ as a download source.
+
+        WHY A SOURCE RATHER THAN A REQUEUE LIST. Every phase after Assemble already
+        understands "an album that came from a named source": Source is stamped on the
+        album, Get-PnStageRelPath scopes its staging directory, Pull picks a transfer per
+        source group, Prune sweeps per source. Re-entering through that machinery makes a
+        retried album an ORDINARY MANIFEST ENTRY, so Process, Collect, Ship and Housekeep
+        need no special case at all -- a parallel requeue path would need every one of
+        them to tolerate an album with no source.
+
+        It also fixes the residue leak for free. Pull deletes from a source once a copy
+        verifies, so a successfully retried album removes its own failed/ entry through
+        the path that already exists, rather than leaving the copy behind the way
+        `retry -Album` does.
+
+        It answers the INVENTORY seam rather than the walk. Get-PnSourceSelection takes
+        TryGetSourceInventory whenever it returns non-null, so the bounded walk is never
+        reached here and does not have to describe failed/'s shape -- which is
+        <batch>\<stageRel>\{input,output,verdict.json} and nothing like a completed root.
+
+        Backed by the local filesystem WHATEVER KIND the transfer set was built with:
+        failed/ is on this box, and a WinSCP session to it would be nonsense.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    # Index is the SCAN CACHE, and it is a performance requirement rather than a nicety.
+    #
+    # Resolving one album means enumerating failed/ -- a recursive directory walk that
+    # reads every verdict, sizes every entry, and costs an MD5 plus an
+    # Import-PowerShellDataFile per entry to read its counter. Pull resolves each album
+    # TWICE, once to copy it and once to delete it, so an uncached seam is O(n^2) in the
+    # size of failed/ -- measured 2.49s per enumeration at 200 entries, which is ~16.6
+    # minutes of pure overhead for a 200-album retry batch, and worst on exactly the
+    # large-residue first run this feature exists for.
+    #
+    # Held only for the duration of a scan, so the disk stays the source of truth across
+    # phases: a watcher restarting mid-batch builds a fresh one. Safe across the delete
+    # loop too, because deleting one entry cannot change another entry's path, and an
+    # index row for something already gone still resolves to the right (absent) path.
+    $obj = [PSCustomObject]@{ Config = $Config; Index = $null }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ResolveEntry -Value {
+        param([string]$RelPath)
+        if ($null -ne $this.Index) {
+            $k = ([string]$RelPath).ToLowerInvariant()
+            if ($this.Index.ContainsKey($k)) { return $this.Index[$k] }
+            return $null
+        }
+        return (Get-PnRetryEntryForRelPath -Config $this.Config -RelPath $RelPath)
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name TryGetSourceInventory -Value {
+        $cand = @(Select-PnRetryCandidate -Config $this.Config)
+        $albums = @($cand | ForEach-Object {
+            [PSCustomObject]@{
+                RelPath       = $_.RelPath
+                TrackCount    = [int]$_.TrackCount
+                Bytes         = [long]$_.Bytes
+                # Drives Group-PnPackingUnit's OldestWrite and therefore the unit sort, so
+                # a batch fills from the oldest quarantine forward.
+                LastWriteTime = ([datetime]$_.QuarantinedUtc).ToLocalTime()
+            }
+        })
+        return [PSCustomObject]@{
+            Albums   = @($albums)
+            Unparsed = 0
+            # -1 means UNKNOWN, and it must not be a count. Get-PnBatchSelection reads a
+            # positive Files against a zero listing as a SUSPECT source -- an ERROR line
+            # every tick and an ntfy alert -- and a failed/ holding nothing but condemned
+            # entries is exactly that shape while being neither suspect nor a machine
+            # anybody should be sent to look at.
+            Files    = -1
+        }
+    }
+
+    # Deliberately EMPTY. Remove-PnEmptySourceDirectory walks every source's unit names
+    # looking for husks; failed/'s hygiene belongs to Invoke-PnCondemnedSweep, which knows
+    # what an entry is. Returning the batch-id directories here would have the prune
+    # descend a tree it does not understand.
+    $obj | Add-Member -MemberType ScriptMethod -Name ListUnitNames -Value { return @() }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
+        param([string]$RelPath, [string]$LocalDir)
+        $e = $this.ResolveEntry($RelPath)
+        if ($null -eq $e) { return $false }
+        Copy-PnDirectoryFile -SourcePath $e.InputDir -DestinationPath $LocalDir
+        return (Test-PnCopyVerified -SourcePath $e.InputDir -DestinationPath $LocalDir)
+    }
+
+    # Sequential, exactly like the Local seam: there is no round trip to save, and the
+    # first callback is left unguarded so a structurally broken progress callback fails
+    # loudly here rather than being swallowed.
+    $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
+        param([object[]]$Items, [scriptblock]$OnItemDone)
+        # Its own scan, because Pull deliberately does NOT bracket PullAlbums in
+        # Begin/EndSourceScan -- the WinSCP seam opens its own sessions there. $own is the
+        # same idiom that seam uses: build the index only if nobody above us already did,
+        # so a nested call cannot tear down its caller's.
+        $own = ($null -eq $this.Index)
+        if ($own) { $this.BeginSourceScan() }
+        try {
+            $out = New-Object System.Collections.ArrayList
+            $n = 0; $total = @($Items).Count
+            foreach ($i in @($Items)) {
+                $ok = $false; $why = ''
+                try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+                catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+                if (-not $ok -and -not $why) { $why = 'the saved input half did not verify against the staging copy' }
+                [void]$out.Add([PSCustomObject]@{
+                    RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                    Success = $ok; Reason = $why })
+                $n++
+                if ($OnItemDone) {
+                    if ($n -eq 1) { & $OnItemDone $n $total $i $ok }
+                    else { try { & $OnItemDone $n $total $i $ok } catch { } }
+                }
+            }
+            return @($out)
+        }
+        finally { if ($own) { $this.EndSourceScan() } }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
+        param([string]$RelPath)
+        # THIS IS THE RESIDUE FIX. Pull calls it on every album whose copy verified, so a
+        # successfully retried album deletes its own failed/ entry through machinery that
+        # already existed -- rather than leaving the copy behind for ever, which is what
+        # `retry -Album` does because it copies instead of moving.
+        $e = $this.ResolveEntry($RelPath)
+        # ALREADY GONE IS SUCCESS. Reporting it as a failed delete would have Pull log
+        # "could not delete it from the source" and raise an alert on every retry.
+        if ($null -eq $e) { return $true }
+        Remove-Item -LiteralPath $e.Path -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $e.Path) { return $false }
+        Remove-PnEmptyQuarantineParent -Config $this.Config -Path $e.Path
+        return $true
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbums -Value {
+        param([string[]]$RelPaths)
+        $out = @{}
+        foreach ($r in @($RelPaths)) {
+            if ([string]::IsNullOrWhiteSpace($r)) { continue }
+            if (-not (Test-PnSafeRelPath -RelPath $r)) { $out[$r] = $false; continue }
+            $v = $false
+            try { $v = $this.RemoveRemoteAlbum($r) } catch { $v = $false }
+            $out[$r] = $v
+        }
+        return $out
+    }
+
+    # No sessions to pin locally -- but the SAME seam, used for the same purpose. The
+    # WinSCP transfer pins an SSH session here so a sweep does not pay a handshake per
+    # directory; this pins the failed/ enumeration so a batch does not pay a full
+    # directory walk per album. Pull already brackets its delete loop with these, so that
+    # loop gets the cache with no change to the phase.
+    $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value {
+        $m = @{}
+        foreach ($e in @(Select-PnRetryCandidate -Config $this.Config)) {
+            $m[([string]$e.RelPath).ToLowerInvariant()] = $e
+        }
+        $this.Index = $m
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan -Value { $this.Index = $null }
 
     return $obj
 }

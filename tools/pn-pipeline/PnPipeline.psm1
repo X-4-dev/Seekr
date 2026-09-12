@@ -33,6 +33,22 @@ $script:PnLastFaulted = ''
 # line every tick, the ntfy alert only on change.
 $script:PnLastSuspect = ''
 
+# Whether this process has already said that OutputSizeRatio could not be read.
+# Test-PnDiskHeadroom runs inside Assemble's trim loop -- once per unit dropped off the
+# tail -- so a line per call would be hundreds a batch over one mistyped config key.
+$script:PnOutputRatioWarned = $false
+
+# THE RESERVED SOURCE NAME. failed/ re-enters the pipeline as an ordinary download source
+# so that Process, Collect, Ship and Housekeep need no special case for a retried album:
+# `Source` is already stamped on every album, Get-PnStageRelPath already scopes its
+# staging directory, Pull already picks a transfer per source group. A parallel requeue
+# path would need every one of them to tolerate an album with no source.
+#
+# Module-scoped rather than a literal, because three files have to agree on it:
+# Get-PnSourceNameProblem refuses it as a configured name, New-PnTransferSet registers it,
+# and Move-PnAlbumToFailed tests for it.
+$script:PnRetrySource = 'retry'
+
 # Filled by Get-PnBoundedBatchUnit as it descends, read by Get-PnBatchSelection.
 $script:PnWalkUnstageable = New-Object System.Collections.ArrayList
 # How many albums that walk SAW, before the unstageable and attempt filters. It is the

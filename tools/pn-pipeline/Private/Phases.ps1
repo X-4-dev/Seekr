@@ -266,7 +266,11 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
     }
 
-    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    # What SELECTION produced, kept only to measure the trim against. The batch's own
+    # figures are taken below, after it -- see the log line at the end of this function.
+    $pickedUnits  = $selected.Count
+    $pickedTracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    $pickedBytes  = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
 
     # Trim to what the disk can actually hold, dropping whole units from the tail.
     while ($selected.Count -gt 1) {
@@ -275,6 +279,40 @@ function Invoke-PnAssemblePhase {
         $selected = @($selected[0..($selected.Count - 2)])
     }
     $bytes = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+
+    # MEASURED AFTER THE TRIM, and that is the fix. This was taken above the loop, so the
+    # completion line reported the SELECTION's track count beside the SHIPPED batch's
+    # album count and bytes -- one line describing two different batches. On the
+    # production box on 2026-09-11 it read "264 album(s), 4046 track(s), 70.57GB" over a
+    # manifest holding 2,926 tracks, and the 1,120-track gap was the only trace the trim
+    # left anywhere.
+    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+
+    # SAY THAT THE DISK SIZED THIS BATCH. Trimming is correct behaviour -- degrade rather
+    # than fail -- but it was entirely silent, so a batch limited by free space and a
+    # batch limited by an empty source produced identical logs. An operator who has set
+    # BatchTargetTracks and BatchMaxGB and sees neither reached has no way from here to
+    # learn that a third limit applied, and reasonably concludes the limits are ignored.
+    #
+    # Every batch, not on transition: unlike a faulted source this is not a condition
+    # that persists until someone fixes it -- it is a property of THIS batch, and the
+    # figures differ each time. One WARN line per batch, and no alert: the disk staying
+    # full is a steady state, and an ntfy push per batch is how an operator learns to
+    # mute the channel.
+    if ($selected.Count -lt $pickedUnits) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message (
+            ("disk headroom trimmed this batch: dropped {0} unit(s), {1} track(s), {2}GB " +
+             "of the {3} unit(s)/{4} track(s)/{5}GB selected. FREE SPACE on the staging " +
+             "volume(s), not BatchTargetTracks ({6}) or BatchMaxGB ({7}GB), is what sized " +
+             "it - input and output coexist until Housekeep, so a batch needs 1x its bytes " +
+             "on the PnInputDir volume and {9}x (OutputSizeRatio) on the PnOutputDir one, " +
+             "plus DiskMarginGB ({8}GB) on each.") -f `
+            ($pickedUnits - $selected.Count), ($pickedTracks - $tracks),
+            [math]::Round(($pickedBytes - $bytes)/1GB, 2),
+            $pickedUnits, $pickedTracks, [math]::Round($pickedBytes/1GB, 2),
+            $Config.BatchTargetTracks, $Config.BatchMaxGB, $Config.DiskMarginGB,
+            (Get-PnOutputSizeRatio -Config $Config))
+    }
     if (-not (Test-PnDiskHeadroom -Config $Config -Bytes $bytes)) {
         Add-PnPendingAlert -Config $Config -Message "Disk headroom refuses even one unit ($([math]::Round($bytes/1GB,1))GB)"
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
@@ -637,13 +675,30 @@ function Invoke-PnStagePhase {
             if ($long.Count -eq 0) { continue }
 
             $worst = @($long | Sort-Object Length -Descending)[0]
+            # PERMANENT, which here means NO RETRIES AND DELETED AT THE END OF THIS BATCH.
+            #
+            # The mastered path length does not change between runs, so a retry could only
+            # fail identically -- spending MaxQuarantineAttempts full Platinum Notes passes
+            # and staging copies to prove it. This is the one class that skips the budget
+            # rather than exhausting it.
+            #
+            # SAY WHAT THAT COSTS. Pull deleted this album from its source the moment the
+            # local copy verified, so the quarantine entry is the only copy in existence
+            # and the condemned sweep destroys it when this batch retires. The old wording
+            # here said "shorten the name, or stage from a shorter root" as though the
+            # album were still recoverable; it is not, and an operator acting on that would
+            # go looking for a file that is gone from every machine.
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
-                -Source (Get-PnAlbumSource -Album $a) `
+                -Source (Get-PnAlbumSource -Album $a) -Permanent `
                 -Reason ("$($long.Count) of $($names.Count) track(s) would be written to a path " +
                          "Platinum Notes cannot open: '$($worst.Name)' reaches $($worst.Length) " +
                          "characters against a limit of $limit. PN skips those silently, so the " +
-                         "album would come back short with no reason given. Shorten the name, or " +
-                         "stage from a shorter root.")
+                         "album would come back short with no reason given. It is NOT retried " +
+                         "- the path length is the same every run - and it is DELETED when this " +
+                         "batch retires, which destroys the only copy: Pull already removed it " +
+                         "from the source. To get it: download it again under a shorter name, " +
+                         "or first shorten PnOutputDir / raise MaxOutputPathLength so the next " +
+                         "one fits.")
         }
     }
 
@@ -1266,6 +1321,20 @@ function Invoke-PnHousekeepPhase {
         }
     }
 
+    # MAINTENANCE HANGING OFF THIS PHASE, not part of its contract.
+    #
+    # Housekeep's job is to leave the staging trees clean, and it has just done it. The
+    # condemned sweep is here because this is the moment the batch's own quarantines have
+    # been written and the watcher is already in a delete-and-heartbeat phase -- but it
+    # must never be able to abandon a batch, so it is wrapped and its verdict is not
+    # consulted. Every per-entry failure inside it is already best effort; this catches
+    # the case where the sweep itself cannot run at all.
+    try { Invoke-PnCondemnedSweep -Config $Config -Manifest $Manifest | Out-Null }
+    catch {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
+            -Message "condemned sweep failed: $($_.Exception.Message)"
+    }
+
     # A retired batch must not leave a progress file behind, or `watch` shows a stale bar
     # from the batch before while the next one is still assembling.
     Clear-PnProgress -Config $Config
@@ -1284,7 +1353,17 @@ function Move-PnAlbumToFailed {
         [Parameter(Mandatory)][string]$Reason,
         # Which stack the album came from. Optional, because a manifest written before
         # the field existed has none -- and that world had exactly one source.
-        [Parameter()][AllowEmptyString()][string]$Source
+        [Parameter()][AllowEmptyString()][string]$Source,
+        # A QUARANTINE THAT RETRYING CANNOT FIX. Condemned on the spot: no attempt is
+        # counted, the retry source never offers it, and the next condemned sweep takes it.
+        #
+        # Today exactly one call site sets it -- the MAX_PATH guard in Stage. The mastered
+        # path length does not change between runs, so a retry is guaranteed to fail
+        # identically: the same shape as the "an exception re-journals it for ever" trap
+        # already on record for Soularr. Every other call site stays non-permanent, because
+        # "expected N, found M", PN holding a file open, a missing output and a transfer
+        # giving up are all plausibly transient.
+        [switch]$Permanent
     )
 
     # SOURCE-SCOPED throughout, including the quarantine directory itself. Two stacks
@@ -1335,6 +1414,48 @@ function Move-PnAlbumToFailed {
             Remove-Item -LiteralPath $outSrc -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+
+    # The album's SIZE, taken from the manifest, so the counter is keyed to this release
+    # exactly as the pull counter is. Two different releases arrive under one Artist\Album
+    # and the loser's counter must not cap the winner. See Get-PnAlbumRelease.
+    $srcName = $Source
+    if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = 'default' }
+    $mAlb = @(@($Manifest.Albums) | Where-Object {
+                  [string]$_.RelPath -eq $RelPath -and (Get-PnAlbumSource -Album $_) -eq $srcName })[0]
+    $qTracks = 0
+    $qBytes  = [long]0
+    if ($null -ne $mAlb) { $qTracks = [int]$mAlb.TrackCount; $qBytes = [long]$mAlb.Bytes }
+
+    $attempts = 0
+    if (-not $Permanent) {
+        $qKey     = Get-PnQuarantineAttemptKey -RelPath $RelPath
+        $qRelease = Get-PnAlbumRelease -TrackCount $qTracks -Bytes $qBytes
+
+        # AN ALBUM THAT CAME FROM THE RETRY SOURCE HAS BEEN QUARANTINED BEFORE -- that is
+        # what the retry source IS. Residue from before this feature carries no counter, so
+        # without this line its second quarantine records as its first, and it gets one more
+        # pass than MaxQuarantineAttempts promises. The same statement Get-PnQuarantineAttempt
+        # makes when it reads an uncounted entry as 1, made at the moment of writing.
+        if ($srcName -eq $script:PnRetrySource -and
+            (Get-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease) -lt 1) {
+            Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease | Out-Null
+        }
+        $attempts = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease
+    }
+
+    # SELF-DESCRIBING, because manifests retire and both the retry source and the sweep
+    # have to work from this directory alone. The count is mirrored here for a human
+    # reading it; the attempt table is authoritative and this mirror is never read back
+    # as truth.
+    Write-PnQuarantineVerdict -Config $Config -Path $base -Verdict ([PSCustomObject]@{
+        RelPath        = $RelPath
+        Source         = $srcName
+        BatchId        = [string]$Manifest.BatchId
+        Reason         = $Reason
+        Permanent      = [bool]$Permanent
+        Attempts       = $attempts
+        QuarantinedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    })
 
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $RelPath `
                       -Source $Source -Status 'quarantined'

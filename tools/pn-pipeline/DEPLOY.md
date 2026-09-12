@@ -504,27 +504,100 @@ check no longer assumes it does (see below).
 > already use `D:\processed` for hand-run Platinum Notes work, give the pipeline a
 > different folder.
 
-**Disk headroom.** Input and output coexist until Housekeep, so a batch needs one copy on
-each of their volumes. Since 2.23.0 Assemble measures the volumes of **`PnInputDir` and
-`PnOutputDir`**, summing what will land on each: sharing a drive asks for
-`2 x batch bytes + DiskMarginGB` on it, splitting them asks for `1 x + margin` on each.
+**Disk headroom.** Input and output coexist until Housekeep, so a batch needs room on both
+staging volumes at once. Since 2.23.0 Assemble measures the volumes of **`PnInputDir` and
+`PnOutputDir`**, summing what will land on each; since 2.29.0 it charges input `1 x` and
+output **`OutputSizeRatio` x** rather than a full copy each. Sharing a drive asks for
+`(1 + ratio) x batch bytes + DiskMarginGB` on it, splitting them asks for `1x + margin` and
+`ratio x + margin` respectively.
 
-It measured **`Root`'s** drive before that, which was right only while the example put all
+It measured **`Root`'s** drive before 2.23.0, which was right only while the example put all
 three on one volume. Moving the staging pair to `C:` for the MAX_PATH budget while `Root`
 stayed on `D:` left it reporting on a disk that receives none of the batch. `Root` is still
 not sized — it holds manifests, state and logs, which are negligible, plus `failed\`, which
-is not predictable from the batch about to run.
+is not predictable from the batch about to run. (Since 2.29.0 `failed\` is at least
+*bounded*, by the condemned sweep — see the upgrade section below — but it is still not
+predicted here.)
 
-With the defaults `BatchMaxGB = 60` and `DiskMarginGB = 2` and both staging trees on one
-drive, a full-size batch therefore needs `(60 x 2) + 2` = **122 GB free** on that drive
-before it will assemble — and if that drive is `C:`, remember Windows, Platinum Notes'
-own temp `.wav` intermediates and everything else are sharing it. Size `BatchMaxGB`
-to the volume: whatever free space you have, `BatchMaxGB` must be no more than
-`(free - DiskMarginGB) / 2`.
+`OutputSizeRatio` defaults to **1.0**, which is exactly the pre-2.29.0 arithmetic, so
+upgrading changes nothing until you set it. The real workload is ~80% FLAC → MP3 320 and
+~20% MP3 → MP3, so output runs near half of input; **0.55** is the recommended starting
+point. Set it *below* your measured blend, never above — reading it too low fills the
+volume mid-batch, and Platinum Notes' own temporary `.wav` intermediates are not modelled
+here at all. `DiskMarginGB` is what absorbs them, so leave it at `10` on a box that sets a
+ratio.
+
+At the figures measured on this deployment on 2026-09-11 — ~151 GB free on a shared `C:`,
+`DiskMarginGB = 10`:
+
+| `OutputSizeRatio` | ceiling | approx tracks |
+|---|---|---|
+| 1.0 (the default, and the pre-2.29.0 behaviour) | 70 GB | ~2,900 |
+| 0.55 (recommended) | 91 GB | ~3,700 |
+| 0.4 (FLAC → MP3 only) | 100 GB | ~4,100 |
+
+With the defaults `BatchMaxGB = 60`, `DiskMarginGB = 2` and `OutputSizeRatio = 1.0`, and
+both staging trees on one drive, a full-size batch needs `(60 x 2) + 2` = **122 GB free**
+on that drive before it will assemble — and if that drive is `C:`, remember Windows,
+Platinum Notes' own temp `.wav` intermediates and everything else are sharing it. Size
+`BatchMaxGB` to the volume: whatever free space you have, `BatchMaxGB` must be no more than
+`(free - DiskMarginGB) / (1 + OutputSizeRatio)` when the two staging trees share a drive.
 
 Assemble degrades rather than failing — it drops whole units off the tail of the batch until
 what remains fits, and only refuses outright when a single unit will not fit. Step 8b reports
 this answer for your real data before you rely on it.
+
+### Upgrading to 2.29.0 — the first run against an existing `failed\`
+
+There is no migration. On the first run after deploying:
+
+- Every existing `failed\` entry has no `verdict.json`, so it is read conservatively —
+  not permanent, and counted as **one** quarantine, because the entry's own existence is
+  the record of one. With the default `MaxQuarantineAttempts = 2` each one is therefore
+  offered **exactly one** retry pass. Whatever fails again is condemned and swept on the
+  following Housekeep.
+- **That first pass will be large if the residue is large**, and the `retry` source is
+  offered ahead of the download stacks, so a run with a big residue delays new downloads
+  by a batch or two. That is the intended priority — clearing the residue is what frees
+  the disk that sizes every batch — but decide it deliberately.
+- **To condemn the existing residue without re-processing any of it**, set
+  `MaxQuarantineAttempts = 1` for the first run. One quarantine is already on the record
+  for every existing entry, so nothing is offered and the first Housekeep sweeps the lot.
+  Put it back to `2` afterwards.
+
+Check what you are about to do before you decide:
+
+```powershell
+# How much is in failed\, and how much it is holding
+Get-ChildItem C:\pn-pipeline\failed -Directory |
+    ForEach-Object { [PSCustomObject]@{
+        Name = $_.Name
+        GB = [math]::Round((Get-ChildItem $_.FullName -Recurse -File |
+                            Measure-Object Length -Sum).Sum / 1GB, 2) } } |
+    Sort-Object GB -Descending
+```
+
+`OutputSizeRatio` stays at `1.0` until you set it, so batch sizing is unchanged until you
+opt in. Set that in the same edit if you are sizing the volume — see the disk headroom
+section above.
+
+Once the sweep has run, `failed\` is **bounded** for the first time: every entry either
+leaves through a successful retry or is condemned and deleted. Since `FailedDir` hangs off
+`Root` — `C:` on this deployment, the same volume that constrains every batch — that is
+worth a GB check on the second or third day to see where it settles.
+
+> **Know what "condemned" costs before the first sweep runs.** There is no retention window
+> anywhere: nothing in `failed\` is kept on a timer, and an album is either processed or
+> deleted with the route to deletion running through its retries. Pull removes an album
+> from its source the moment the local copy verifies, so a condemned entry is **the only
+> copy in existence** and the `WARN` line naming it is the only record that will remain.
+> If a run condemns more than you expected, the log has every one by path and reason.
+>
+> MAX_PATH quarantines are deleted on their *first* quarantine with no retries at all,
+> because the path length does not change between runs and retrying would only burn
+> `MaxQuarantineAttempts` full Platinum Notes passes to fail identically. If you have
+> long-named albums you care about, raise `MaxOutputPathLength` or shorten `PnOutputDir`
+> **before** deploying, not after.
 
 ## Step 6 — Install WinSCP and write `config.psd1`
 
@@ -1035,7 +1108,8 @@ precisely what this step exists to catch, while nothing has moved yet.
 than one album — a discography of six albums in `/completed` is one unit and the whole
 thing goes in the first batch. `albums in it:` is the number that tells you the real blast
 radius of step 12, and `disk headroom ok:` tells you whether Assemble would accept it
-(it needs `2 x bytes + DiskMarginGB` free on **`Root`'s** drive).
+(it needs `bytes + OutputSizeRatio x bytes + DiskMarginGB` free on the **`PnInputDir`** and
+**`PnOutputDir`** volumes — `Root` is not sized).
 
 > **A singles-heavy `/completed` makes this sharper.** Measured on this deployment,
 > 489 albums held 1,695 tracks — **3.5 tracks per album**, because Soularr delivers a lot of
@@ -2364,7 +2438,8 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | Album in `failed\` with an `input\` folder | Collect found fewer outputs than expected | Inspect, then `retry -Album` |
 | Batch stalls, everything quarantines | START was never actually clicked | Re-run step 10 by hand and watch the screen |
 | Nothing happens at all | Disabled | `.\pn-pipeline.ps1 enable` |
-| "Disk headroom refuses even one unit" | `Root`'s drive lacks `2 x bytes + DiskMarginGB` | Free space, or lower `BatchMaxGB` |
+| "Disk headroom refuses even one unit" | The staging volume(s) lack `bytes + OutputSizeRatio x bytes + DiskMarginGB` | Free space, lower `BatchMaxGB`, or set `OutputSizeRatio` to what mastering really produces — the default of 1.0 reserves a full second copy that FLAC → MP3 never uses |
+| **Every batch stops well short of `BatchTargetTracks` and `BatchMaxGB`, as if a limit were hard-coded** | It is the disk trim, and before 2.28.0 nothing said so. Assemble drops whole units off the tail until the batch fits `bytes x copies + DiskMarginGB`, then logged a completion line whose **track count was measured before the trim** — so the line disagreed with its own manifest and the real ceiling appeared nowhere. Measured 2026-09-11: `264 album(s), 4046 track(s), 70.57GB` logged over a 2,926-track manifest, with `BatchTargetTracks = 5000` / `BatchMaxGB = 100` and ~150GB free on a shared `C:` | Run `.\diagnose-assemble-ceiling.ps1` (read-only) — it prints what the disk permits, what was assembled, and the sizes of recent batches. 2.28.0 logs a `disk headroom trimmed this batch` WARN naming both limits. To lift it: free space, split `PnInputDir`/`PnOutputDir` onto different volumes (1x each instead of 2x on one), or accept the ceiling. `BatchMaxGB` must be no more than `(free - DiskMarginGB) / copies` |
 | **The same artist is processed batch after batch, and is still in `/completed` after a clean run** | The SSH user cannot delete from `CompletedPath`. Pull discards the delete's result, so nothing logs it | Fix the permission on the server — step 6 |
 | **`/completed` fills with empty artist directories, so it no longer shows what is actually queued** | Before 2.6.0, Pull deleted the album it took but never the directory above it, so every consumed unit left a shell behind. They also cost: Assemble lists every top-level entry each tick, ~0.83s of round trip apiece, forever | Update to 2.6.0 — Pull now sweeps empty directories after each batch and logs a `cleanup` line. The backlog of existing shells, `Artist\Album\` skeletons included, goes on the next batch. `CleanEmptySourceDirs = $false` disables it |
 | A `cleanup` line saying some directories `could not be removed` | The SSH user can delete files in `CompletedPath` but not the directories themselves — the same permission problem as the row above, one level up. Harmless to the pipeline: the sweep is best-effort and never fails a pull | Fix the permission on the server — step 6 |

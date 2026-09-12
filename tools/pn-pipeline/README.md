@@ -339,9 +339,46 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
-**`retry -Album` is the one you want.** When Ship gives up on an album it *quarantines that
-album* — both halves saved under `failed\<batch>\<album>\` — and lets the rest of the batch
-finish normally. `retry -Album` restores it for a later batch.
+**Quarantined albums now retry themselves.** When Collect or Ship gives up on an album it
+*quarantines that album* — both halves saved under `failed\<batch>\<album>\`, beside a
+`verdict.json` recording why — and lets the rest of the batch finish normally. From 2.29.0
+the next batch picks it up on its own: `failed\` is registered as a reserved download
+source called **`retry`**, offered *ahead* of the download stacks, so a quarantined album
+re-enters as an ordinary manifest entry and goes through Process, Collect and Ship exactly
+like any other. A retry that works deletes its own `failed\` entry, the same way Pull
+deletes an album from the stack it came from.
+
+**`failed\` is a queue, not an archive, and the policy is deliberately harsh.** An album is
+either processed or it is deleted, and the route to deletion runs through its retries.
+Nothing is kept on a timer — there is no retention window anywhere in the sweep. This is a
+pipeline, and anything sitting in it that cannot move is a blockage: `FailedDir` hangs off
+`Root`, which on this deployment is the same volume that sizes every batch.
+
+`MaxQuarantineAttempts` (default **2**) is how many quarantines an album may accrue before
+it is **condemned** — deleted from `failed\` at the next Housekeep, with a `WARN` line
+naming the album, its last failure and the batch it came from. One ntfy alert covers the
+whole sweep, never one per album.
+
+> **Condemning destroys the only copy.** Pull deletes an album from its source the moment
+> the local copy verifies, so by the time anything is condemned, the `failed\` entry is the
+> only copy in existence. The `WARN` line is the only record that will remain. If you want
+> the album back, download it again.
+
+Three classes are deleted without ever being retried, because no retry could reach them:
+
+- A **MAX_PATH** quarantine. The mastered path length is the same every run, so retrying
+  could only fail identically — it is deleted on its *first* quarantine rather than burning
+  `MaxQuarantineAttempts` full Platinum Notes passes to prove it. To get such an album:
+  download it again under a shorter name, or first shorten `PnOutputDir` / raise
+  `MaxOutputPathLength` so the next one fits.
+- An entry whose saved `input\` half holds no audio — no batch could ever stage it.
+- `failed\orphaned-output-*`, which carries no album identity at all. It holds only
+  mastered outputs; the inputs they belonged to were either shipped or saved as their own
+  entry.
+
+**`retry -Album` is still there** for a deliberate second look: it clears *both* counters
+(the pull one and the quarantine one) and restores the saved input to the staging tree, so
+an album that had spent its budget is offered again on the next batch.
 
 `retry -Batch` exists for a batch marked **abandoned**, which today nothing produces: Ship
 was the only phase that returned a terminal verdict and it now quarantines instead. The
@@ -421,7 +458,49 @@ surprises and both are easy to undo by accident.
 powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-160 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
+No Platinum Notes, no desktop and no network required: both seams have mocks.
+
+### Mutation coverage
+
+```powershell
+powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
+```
+
+**A green test that has never been red is an assertion about nothing.** Several of the
+2.29.0 tests were written alongside their implementation and passed on the first run, so
+they had never been observed to fail. This breaks one specific behaviour at a time, runs
+the suites, and reports two things that should both be empty: mutations that killed
+*nothing* (a behaviour under no observation) and tests that no mutation could kill (an
+assertion under no pressure). **95 of 95 as of 2026-09-12**, across `Disk.ps1`,
+`Quarantine.ps1`, `Transfer.ps1`, `Config.ps1`, `Phases.ps1` and `Invoke-PnCommand.ps1`.
+
+Five real gaps, and two of them were in tests that long predate this work:
+
+- `reads the timestamp back as UTC…` never executed the `[datetime]` branch at all.
+  Measured 2026-09-12: **PowerShell 5.1's `ConvertFrom-Json` returns a `String` for an
+  ISO-8601 field, while PowerShell 7 returns a Local-kind `[datetime]`** — so feeding it a
+  live `ConvertFrom-Json` result tested only the safe path on 5.1, and deleting the
+  `.ToUniversalTime()` from the other one left the test green.
+- `reads a fleet entry back to its ORIGINAL RelPath` could not tell the verdict from the
+  path, because one is derived from the other and they agree for every entry written.
+- Nothing covered the `input`+`output` **pair** requirement, which is what stops an album
+  legitimately named `input` being read as an entry whose parent is the artist directory.
+- `disposes every built transfer, and tolerates being disposed twice` asserted only the
+  second half — and two `Dispose()` calls not throwing is equally true of a `Dispose` that
+  does nothing at all.
+- `allows a ratio above 1.0` used a free-space figure where the *default* ratio refuses
+  too, so it passed whether the ratio was read or not.
+
+It edits source files in place and restores them from their original bytes in a `finally`;
+it refuses to start if those files are dirty in git, so a crash mid-run is always
+recoverable with `git checkout -- tools/pn-pipeline`. It takes about ten minutes.
+
+**A mutation that does not apply is reported separately, never counted as a pass.** The
+source it was written against can move, and a silently unapplied mutation looks exactly
+like a behaviour nobody broke. For the same reason the failing test's name is read from
+Pester's `ExpandedName` rather than by splitting `ExpandedPath` on `.` — several test names
+here contain a dot, and truncating them made four tests that *were* killed report as
+unkillable.
 
 Two habits the suite depends on, worth keeping when adding tests:
 
@@ -440,10 +519,13 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
-| Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
+| Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Nothing to do since 2.29.0 — the `retry` source offers it to the next batch on its own. `retry -Album` still forces it and clears both counters |
+| `WARN cleanup ... condemned and DELETED from failed\` | The album spent its `MaxQuarantineAttempts` budget, or was a permanent class | This is the design working, and that line is the **only** remaining record of the album. It names the last failure reason; if many share one, fix that cause. Raise `MaxQuarantineAttempts` only if PN genuinely succeeds on a third pass |
+| `WARN cleanup ... condemned, but it could not be deleted` | A file in the entry is locked — usually Platinum Notes still holding an output | Nothing to do; the next Housekeep tries again. The sweep is best-effort per entry and never fails the phase |
+| `failed\` never shrinks                         | The pipeline is not reaching Housekeep — the sweep runs there | Check the log for a batch stuck before `batch retired` |
 | `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
 | `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
-| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. Shorten the name, or stage from a shorter root — see below |
+| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. **Not retried, and deleted when the batch retires** — the path length is the same every run, and Pull already removed it from the source, so that is the only copy. Download it again under a shorter name, or first shorten `PnOutputDir` / raise `MaxOutputPathLength` — see below |
 | `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
 | `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
 | `ERROR handover to Platinum Notes failed (attempt N), batch held` | ADD FOLDER or START did not take | Normally self-clearing — it retries on the next tick. Bounded by `MaxTransientAttempts`; see the two rows below for what happens when it runs out |

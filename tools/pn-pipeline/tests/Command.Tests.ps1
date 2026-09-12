@@ -91,6 +91,36 @@ Describe 'Invoke-PnCommand' {
         $r | Should -Be 0
     }
 
+    It 'clears the QUARANTINE counter too, so the retry source will offer the album again' {
+        <#
+            The two counters live in different files by design -- Pull clears an album's
+            counter by its bare RelPath on every successful pull, and a retried album
+            always pulls, so the quarantine budget has to be keyed apart from it.
+
+            The cost of that is this: `retry -Album` cleared only the one it knew about.
+            On an album that had spent its budget it would restore the bytes, print
+            "Restored ... for the next batch", and the retry source would go on refusing
+            it -- with the next Housekeep deleting what had just been restored.
+        #>
+        Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'status' | Out-Null
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes 10
+            1..2 | ForEach-Object {
+                Add-PnAttempt -Config $c -Key (Get-PnQuarantineAttemptKey -RelPath 'Spent\Album') `
+                              -Phase 'quarantine' -Release $rel | Out-Null }
+        }
+        Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'retry' -Album 'Spent\Album'
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Get-PnAttempt -Config $c -Key (Get-PnQuarantineAttemptKey -RelPath 'Spent\Album') `
+                          -Phase 'quarantine' -Release (Get-PnAlbumRelease -TrackCount 1 -Bytes 10)
+        }
+        $r | Should -Be 0
+    }
+
     It 'requires an album for retry' {
         { Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'retry' } | Should -Throw '*Album*'
     }

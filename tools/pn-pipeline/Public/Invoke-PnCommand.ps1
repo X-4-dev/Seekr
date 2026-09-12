@@ -144,7 +144,16 @@ function Invoke-PnCommand {
             if ([string]::IsNullOrWhiteSpace($Album)) {
                 throw "The retry command requires -Album <relative path> or -Batch <batch id>."
             }
+            # BOTH counters, because they are deliberately in different files.
+            #
+            # Pull clears an album's counter by its bare RelPath on every successful pull,
+            # and a retried album ALWAYS pulls -- the pull is a local copy out of failed\ --
+            # so the quarantine budget has to be keyed apart from it or it would never be
+            # reached. The cost of that separation is that an operator command clearing
+            # only the first would restore the bytes, print "Restored ... for the next
+            # batch", and leave the retry source still refusing the album.
             Clear-PnAttempt -Config $Config -Key $Album
+            Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $Album)
 
             # A Collect-quarantined album is no longer in /completed, so restore the
             # saved input copy. One quarantined by record at Pull just needs the
