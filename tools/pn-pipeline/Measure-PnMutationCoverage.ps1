@@ -135,6 +135,8 @@ $mutations = @(
     @{ F=$Q; N='husk parents not removed';        From='        Remove-PnEmptyQuarantineParent -Config $Config -Path $e.Path'; To='        ' }
     @{ F=$Q; N='no-audio entry is kept';          From='        elseif ($e.TrackCount -le 0) {'; To='        elseif ($false) {' }
     @{ F=$Q; N='orphaned outputs never swept';    From='    $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId'; To='    $orph = [PSCustomObject]@{ Removed = 0; Bytes = [long]0; Failed = 0 }' }
+    @{ F=$Q; N='the condemned album keeps its counter'; From='    if ($condemned.Count -gt 0) {'; To='    if ($false) {' }
+    @{ F=$Q; N='a surviving twin does not protect the counter'; From='            if ($survivors.ContainsKey($rel.ToLowerInvariant())) { continue }'; To='            if ($false) { continue }' }
 
     # ------------------------------------------------------------ Transfer.ps1
     @{ F=$T; N='inventory Files is 0 not -1';     From='            Files    = -1'; To='            Files    = 0' }

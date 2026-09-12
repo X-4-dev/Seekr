@@ -451,6 +451,10 @@ function Invoke-PnCondemnedSweep {
     if ($null -ne $Manifest) { $batchId = [string]$Manifest.BatchId }
 
     $n = 0; $bytes = [long]0; $stuck = 0
+    # The RelPaths whose entries actually went, so their counters can go too. See the
+    # block after the loop.
+    $condemned = New-Object System.Collections.ArrayList
+
     foreach ($e in @(Get-PnQuarantineEntry -Config $Config)) {
         Write-PnHeartbeat -Config $Config -Activity 'housekeep'
 
@@ -490,6 +494,42 @@ function Invoke-PnCondemnedSweep {
                 "Last reason: $lastReason. Source: $($e.Source), quarantined in batch " +
                 "$($e.BatchId), $([math]::Round($size/1MB, 1))MB reclaimed.")
         $n++; $bytes += $size
+        [void]$condemned.Add([string]$e.RelPath)
+    }
+
+    # THE COUNTER GOES WITH THE ALBUM IT COUNTED.
+    #
+    # Found by driving this against real Platinum Notes on 2026-09-12: failed\ came back
+    # empty, both staging trees were clean, and state\ still held
+    # attempts-quarantine_Fleet_Games-<hash>.psd1 reading `quarantine = 2` for an album
+    # that no longer existed anywhere. Three things follow from leaving it:
+    #
+    #   * state\ grows one file per condemned album, for ever -- the same unbounded
+    #     growth this sweep exists to stop, one directory over.
+    #   * A LATER DOWNLOAD OF THE SAME ALBUM IS CONDEMNED ON SIGHT. Same tracks and bytes
+    #     means the same release key, so Get-PnQuarantineAttempt reads the dead album's 2
+    #     and the fresh copy is deleted at its FIRST quarantine with no retry at all.
+    #   * Test-PnAnyAttemptRecorded stays true for ever, so Assemble runs its per-album
+    #     pull filter across the whole source on every poll -- a cost that was only ever
+    #     acceptable because it was supposed to be temporary.
+    #
+    # NOT CLEARED WHEN ANOTHER ENTRY STILL SHARES THE PATH. Two origins' copies of one
+    # Artist\Album share a counter (see Get-PnQuarantineAttemptKey), so clearing it while
+    # the second is still waiting would hand that one a budget it has already spent.
+    if ($condemned.Count -gt 0) {
+        $survivors = @{}
+        foreach ($s in @(Get-PnQuarantineEntry -Config $Config)) {
+            $survivors[([string]$s.RelPath).ToLowerInvariant()] = $true
+        }
+        foreach ($rel in @($condemned | Sort-Object -Unique)) {
+            if ($survivors.ContainsKey($rel.ToLowerInvariant())) { continue }
+            try { Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $rel) }
+            catch {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $batchId `
+                    -Album $rel -Message ("deleted the entry but could not clear its " +
+                        "quarantine counter: $($_.Exception.Message)")
+            }
+        }
     }
 
     $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId

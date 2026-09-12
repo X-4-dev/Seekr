@@ -81,6 +81,66 @@ Describe 'Invoke-PnCondemnedSweep' {
         @($r.Left)  | Should -Be @('A\Alive')
     }
 
+    It 'clears the quarantine counter of the album it just condemned' {
+        <#
+            FOUND BY DRIVING THIS AGAINST REAL PLATINUM NOTES, 2026-09-12. failed\ came
+            back empty, both staging trees were clean, and state\ still held
+            attempts-quarantine_Fleet_Games-<hash>.psd1 reading `quarantine = 2` for an
+            album that no longer existed anywhere. No test saw it, because every test
+            asserted on failed\ and none of them looked at state\.
+
+            It is not only a leak. A later download of the same album has the same tracks
+            and bytes, so it resolves to the same release key, reads the dead album's 2,
+            and is deleted at its FIRST quarantine with no retry.
+        #>
+        New-SweepEntry -Config $script:cfg -Attempts 2 | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $key = Get-PnQuarantineAttemptKey -RelPath 'Artist\Album'
+            $rel = Get-PnAlbumRelease -TrackCount 1 -Bytes 10
+            $before = Get-PnAttempt -Config $c -Key $key -Phase 'quarantine' -Release $rel
+            Invoke-PnCondemnedSweep -Config $c | Out-Null
+            [PSCustomObject]@{
+                Before = $before
+                After  = (Get-PnAttempt -Config $c -Key $key -Phase 'quarantine' -Release $rel)
+                Files  = @(Get-ChildItem -LiteralPath $c.StateDir -Filter 'attempts-*.psd1' -File).Count
+            }
+        }
+        $r.Before | Should -Be 2
+        $r.After  | Should -Be 0   # a re-download starts with its full budget
+        $r.Files  | Should -Be 0   # and state\ does not grow one file per dead album
+    }
+
+    It 'keeps the counter while another entry still shares that RelPath' {
+        <#
+            Two origins' copies of one Artist\Album share ONE counter (see
+            Get-PnQuarantineAttemptKey), so clearing it while the second is still waiting
+            would hand that one a budget it has already spent.
+
+            The twin has to be condemned for a reason that does NOT read the counter, or
+            the shared counter condemns them both together and there is no survivor to
+            protect. PERMANENT is exactly that reason: it skips the budget entirely.
+        #>
+        New-SweepEntry -Config $script:cfg -BatchId 'B1' -StageRel '_src_stack1\Artist\Album' `
+                       -RelPath 'Artist\Album' -Permanent -Attempts 0 | Out-Null
+        New-SweepEntry -Config $script:cfg -BatchId 'B2' -StageRel '_src_stack2\Artist\Album' `
+                       -RelPath 'Artist\Album' -Attempts 1 | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            Invoke-PnCondemnedSweep -Config $c | Out-Null
+            [PSCustomObject]@{
+                Counter = (Get-PnAttempt -Config $c `
+                              -Key (Get-PnQuarantineAttemptKey -RelPath 'Artist\Album') `
+                              -Phase 'quarantine' -Release (Get-PnAlbumRelease -TrackCount 1 -Bytes 10))
+                Left    = @(Get-PnQuarantineEntry -Config $c).Count
+            }
+        }
+        $r.Left    | Should -Be 1   # the second origin's copy is still waiting
+        $r.Counter | Should -Be 1   # and its spent budget was not handed back
+    }
+
     It 'deletes a permanent entry however young it is' {
         New-SweepEntry -Config $script:cfg -Permanent -Attempts 0 | Out-Null
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
@@ -334,16 +394,22 @@ Describe 'End to end at MaxQuarantineAttempts = 2: quarantine, retry, quarantine
                               -Phase 'quarantine' -Release (Get-PnAlbumRelease -TrackCount 1 -Bytes 10))
             }
         }
-        $after2.Counter | Should -Be 2
+        # ZERO, NOT TWO, and that is the point of the fix. The counter is cleared with the
+        # album it counted: leaving it would grow state\ by a file per dead album, and
+        # would condemn a LATER download of the same album on sight, because the same
+        # tracks and bytes resolve to the same release key.
+        $after2.Counter | Should -Be 0
         $after2.Entries | Should -Be 0
         $after2.Left    | Should -Be 0
 
-        # And the album is named in the log, because that is all that is left of it.
+        # THE LOG IS NOW THE ONLY RECORD THAT THE BUDGET WAS REACHED, so it is what the
+        # count is asserted from. It is also all that is left of the album.
         $named = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
             param($c)
             @(Get-ChildItem -LiteralPath $c.LogDir -Filter '*.log' |
               ForEach-Object { Get-Content -LiteralPath $_.FullName } |
-              Where-Object { $_ -match 'condemned and DELETED' -and $_ -match 'Artist\\Album' }).Count
+              Where-Object { $_ -match 'condemned and DELETED' -and $_ -match 'Artist\\Album' -and
+                             $_ -match '2 quarantine\(s\) against a budget of 2' }).Count
         }
         $named | Should -BeGreaterThan 0
     }
