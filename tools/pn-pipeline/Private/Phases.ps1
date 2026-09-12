@@ -266,7 +266,11 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
     }
 
-    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    # What SELECTION produced, kept only to measure the trim against. The batch's own
+    # figures are taken below, after it -- see the log line at the end of this function.
+    $pickedUnits  = $selected.Count
+    $pickedTracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    $pickedBytes  = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
 
     # Trim to what the disk can actually hold, dropping whole units from the tail.
     while ($selected.Count -gt 1) {
@@ -275,6 +279,38 @@ function Invoke-PnAssemblePhase {
         $selected = @($selected[0..($selected.Count - 2)])
     }
     $bytes = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+
+    # MEASURED AFTER THE TRIM, and that is the fix. This was taken above the loop, so the
+    # completion line reported the SELECTION's track count beside the SHIPPED batch's
+    # album count and bytes -- one line describing two different batches. On the
+    # production box on 2026-09-11 it read "264 album(s), 4046 track(s), 70.57GB" over a
+    # manifest holding 2,926 tracks, and the 1,120-track gap was the only trace the trim
+    # left anywhere.
+    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+
+    # SAY THAT THE DISK SIZED THIS BATCH. Trimming is correct behaviour -- degrade rather
+    # than fail -- but it was entirely silent, so a batch limited by free space and a
+    # batch limited by an empty source produced identical logs. An operator who has set
+    # BatchTargetTracks and BatchMaxGB and sees neither reached has no way from here to
+    # learn that a third limit applied, and reasonably concludes the limits are ignored.
+    #
+    # Every batch, not on transition: unlike a faulted source this is not a condition
+    # that persists until someone fixes it -- it is a property of THIS batch, and the
+    # figures differ each time. One WARN line per batch, and no alert: the disk staying
+    # full is a steady state, and an ntfy push per batch is how an operator learns to
+    # mute the channel.
+    if ($selected.Count -lt $pickedUnits) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message (
+            ("disk headroom trimmed this batch: dropped {0} unit(s), {1} track(s), {2}GB " +
+             "of the {3} unit(s)/{4} track(s)/{5}GB selected. FREE SPACE on the staging " +
+             "volume(s), not BatchTargetTracks ({6}) or BatchMaxGB ({7}GB), is what sized " +
+             "it - input and output coexist until Housekeep, so a batch needs one copy on " +
+             "each of their volumes plus DiskMarginGB ({8}GB).") -f `
+            ($pickedUnits - $selected.Count), ($pickedTracks - $tracks),
+            [math]::Round(($pickedBytes - $bytes)/1GB, 2),
+            $pickedUnits, $pickedTracks, [math]::Round($pickedBytes/1GB, 2),
+            $Config.BatchTargetTracks, $Config.BatchMaxGB, $Config.DiskMarginGB)
+    }
     if (-not (Test-PnDiskHeadroom -Config $Config -Bytes $bytes)) {
         Add-PnPendingAlert -Config $Config -Message "Disk headroom refuses even one unit ($([math]::Round($bytes/1GB,1))GB)"
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
