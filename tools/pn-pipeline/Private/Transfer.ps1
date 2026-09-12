@@ -504,7 +504,27 @@ function New-PnLocalTransfer {
         # session. The two are held together by the mirror test in
         # tests/AlbumPathCollision.Tests.ps1; the WinSCP half cannot share this code
         # because its work block runs in a runspace with no module loaded.
-        $preferred = [System.IO.Path]::Combine($this.Config.LocalMusicDownloadRoot, $RelPath)
+        # A ROOTED DESTINATION OR NOTHING.
+        #
+        # Path.Combine($null, 'Artist\Album') does not throw and does not return null -- it
+        # returns 'Artist\Album', a RELATIVE path. So an unset or mistyped
+        # LocalMusicDownloadRoot had Ship copy the batch into whatever directory the
+        # process happened to be started from, VERIFY IT THERE, report success, and let
+        # Housekeep delete the staging copies. The albums are not lost, but they are not
+        # where anything will ever look for them again.
+        #
+        # Found 2026-09-12 by a mutation that broke Get-PnEndpointConfig's projection: it
+        # left three albums sitting in tools\pn-pipeline\Artist\, committed by accident.
+        # Nothing in the seam had noticed, because every step of it succeeded.
+        $destRoot = [string]$this.Config.LocalMusicDownloadRoot
+        if ([string]::IsNullOrWhiteSpace($destRoot) -or -not [System.IO.Path]::IsPathRooted($destRoot)) {
+            return [PSCustomObject]@{
+                Success = $false; RemotePath = ''
+                Reason  = ("LocalMusicDownloadRoot is '$destRoot', which is not an absolute " +
+                           "path. Refusing to push: the album would land relative to " +
+                           "wherever this process was started and be reported as shipped.") }
+        }
+        $preferred = [System.IO.Path]::Combine($destRoot, $RelPath)
         $ownNames  = @(@(Get-ChildItem -LiteralPath $LocalDir -File -ErrorAction SilentlyContinue) |
                        ForEach-Object { $_.Name })
         $audio     = Get-PnAudioExtension
