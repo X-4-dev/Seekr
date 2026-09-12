@@ -226,9 +226,27 @@ function Get-PnBatchSelection {
             continue
         }
 
-        $answered++
-        [void]$answeredNames.Add([string]$name)
-        [void]$routes.Add([string]$picked.Source)
+        # THE RETRY SOURCE TEACHES NOTHING ABOUT THE FLEET, and must not be allowed to
+        # testify about it. It is local state, not a host: it is always reachable, it
+        # always answers, and it says nothing about whether any download stack did.
+        #
+        # Counted as a source that ANSWERED, it makes "every stack is down" arithmetically
+        # identical to "every stack is empty" -- and Assemble reports the second as 'idle',
+        # so a watcher would sit silent through a whole-fleet outage. That is the
+        # failure-as-plausible-value shape this entire function is written against, and
+        # tests/FleetPipeline.Tests.ps1 caught it the first time it was introduced.
+        #
+        # Its ROUTE is excluded for the same reason: it always answers 'inventory', so
+        # folding it in would have Assemble announce it had read the sources in one
+        # command on a fleet where every one of them was walked.
+        #
+        # Only its testimony is excluded. Its UNITS count exactly like any other source's.
+        $isRetry = ($name -eq $script:PnRetrySource)
+        if (-not $isRetry) {
+            $answered++
+            [void]$answeredNames.Add([string]$name)
+            [void]$routes.Add([string]$picked.Source)
+        }
         foreach ($u in @($picked.Units)) {
             [void]$units.Add($u)
             $tracks += [int]$u.TrackCount
@@ -280,6 +298,12 @@ function Get-PnBatchSelection {
         if ($null -ne $picked -and $picked.PSObject.Properties['Files']) {
             $files = [int]$picked.Files
         }
+
+        # Same exclusion, and the same reason. 'Empty' and 'suspect' are conclusions about
+        # a HOST -- they feed D14's retirement rule, which decides that a departed stack
+        # will never be contacted again. The retry source is neither a host nor ever
+        # departed, so nothing about it belongs in either list.
+        if ($isRetry) { continue }
 
         if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0) {
             if ($unparsed -gt 0 -or $files -gt 0) {
