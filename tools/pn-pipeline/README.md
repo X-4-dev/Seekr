@@ -458,7 +458,36 @@ surprises and both are easy to undo by accident.
 powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-160 tests, no Platinum Notes, no desktop and no network required: both seams have mocks.
+No Platinum Notes, no desktop and no network required: both seams have mocks.
+
+### Mutation testing the quarantine suites
+
+```powershell
+powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\mutate-quarantine.ps1"
+```
+
+**A green test that has never been red is an assertion about nothing.** The quarantine
+record tests were written alongside their implementation and passed on the first run, so
+none had ever been observed to fail. `mutate-quarantine.ps1` breaks one specific behaviour
+at a time, runs the suites, and reports two things that should both be empty: mutations
+that killed *nothing* (a behaviour under no observation) and tests that no mutation could
+kill (an assertion under no pressure).
+
+It found three real gaps the first time it ran:
+
+- `reads the timestamp back as UTC…` never executed the `[datetime]` branch at all.
+  Measured 2026-09-12: **PowerShell 5.1's `ConvertFrom-Json` returns a `String` for an
+  ISO-8601 field, while PowerShell 7 returns a Local-kind `[datetime]`** — so feeding it a
+  live `ConvertFrom-Json` result tested only the safe path on 5.1, and deleting the
+  `.ToUniversalTime()` from the other one left the test green.
+- `reads a fleet entry back to its ORIGINAL RelPath` could not tell the verdict from the
+  path, because one is derived from the other and they agree for every entry written.
+- Nothing covered the `input`+`output` **pair** requirement, which is what stops an album
+  legitimately named `input` being read as an entry whose parent is the artist directory.
+
+It edits source files in place and restores them from their original bytes in a `finally`;
+it refuses to start if those files are dirty in git, so a crash mid-run is always
+recoverable with `git checkout -- tools/pn-pipeline`.
 
 Two habits the suite depends on, worth keeping when adding tests:
 

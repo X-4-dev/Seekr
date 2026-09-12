@@ -97,21 +97,39 @@ Describe 'The verdict record' {
         $r | Should -BeNullOrEmpty
     }
 
-    It 'reads the timestamp back as UTC whatever ConvertFrom-Json made of it' {
-        # ConvertFrom-Json PARSES an ISO-8601 string into a [datetime] on the way in, in
-        # Local kind. Stringifying one back drops the zone -- measured 3,600x wrong in the
-        # PN watch view, and invisible on a machine that happens to be on UTC.
+    It 'reads the timestamp back as UTC from BOTH shapes ConvertFrom-Json can produce' {
+        <#
+            ConvertFrom-Json does not agree with itself across hosts. MEASURED
+            2026-09-12 on this box: Windows PowerShell 5.1 hands back a [string] for an
+            ISO-8601 field, while PowerShell 7 PARSES it into a [datetime] in LOCAL kind
+            -- the shape that cost 3,600x-wrong timestamps in the PN watch view, and that
+            is invisible on a machine which happens to sit on UTC.
+
+            So BOTH shapes are fed in explicitly rather than via a live ConvertFrom-Json
+            call. The earlier version of this test did the latter, and on 5.1 that meant
+            the [datetime] branch -- the whole reason this function exists -- was never
+            executed: a mutation deleting its .ToUniversalTime() left the test green.
+            Machine timezone at the time of writing: W. Europe Standard Time, UTC+1 in
+            September, so a dropped conversion is an hour out and cannot hide.
+        #>
         $r = InModuleScope PnPipeline {
-            $want    = ([datetime]'2026-09-11T22:51:03Z').ToUniversalTime()
-            $viaJson = (('{"t":"2026-09-11T22:51:03.0000000Z"}' | ConvertFrom-Json).t)
+            $want = ([datetime]'2026-09-11T22:51:03Z').ToUniversalTime()
+            # Exactly what PowerShell 7's ConvertFrom-Json yields: Local kind, shifted.
+            $asLocal = ([datetime]'2026-09-11T22:51:03Z').ToLocalTime()
             [PSCustomObject]@{
-                FromDateTime = (ConvertTo-PnUtcTime -Value $viaJson -Fallback ([datetime]::MinValue))
+                LocalKind = $asLocal.Kind.ToString()
+                FromDateTime = (ConvertTo-PnUtcTime -Value $asLocal -Fallback ([datetime]::MinValue))
                 FromString   = (ConvertTo-PnUtcTime -Value '2026-09-11T22:51:03.0000000Z' -Fallback ([datetime]::MinValue))
                 Want         = $want
+                # An unqualified string must not be read as if it were already UTC.
+                FromNoZone   = (ConvertTo-PnUtcTime -Value '2026-09-11T22:51:03' -Fallback ([datetime]::MinValue))
+                WantNoZone   = ([datetime]'2026-09-11T22:51:03').ToUniversalTime()
             }
         }
+        $r.LocalKind    | Should -Be 'Local'   # the fixture really is the dangerous shape
         $r.FromDateTime | Should -Be $r.Want
         $r.FromString   | Should -Be $r.Want
+        $r.FromNoZone   | Should -Be $r.WantNoZone
     }
 
     It 'falls back when the timestamp is missing or unreadable' {
@@ -157,6 +175,29 @@ Describe 'Get-PnQuarantineEntry reads failed/ from the directory alone' {
         $r[0].Source  | Should -Be 'stack2'
     }
 
+    It 'takes RelPath and Source from the VERDICT, not from the failed/ path' {
+        <#
+            The test above cannot tell those two apart: Move-PnAlbumToFailed derives the
+            path FROM the RelPath, so stripping the _src_ segment off the path and reading
+            the verdict give the same answer for every entry it writes. A mutation making
+            Read-PnQuarantineEntry ignore the verdict entirely left it green.
+
+            The spec's requirement is specific -- "RelPath is the album's ORIGINAL RelPath,
+            read from verdict.json, not the failed/ path" -- so it needs a fixture where
+            the two disagree and the verdict is the one that wins. That matters because
+            the path is a LOSSY encoding: Get-PnStageRelPath replaces anything Windows
+            refuses in a source name with '_', so a path can no longer name the source
+            that produced it.
+        #>
+        New-QEntry -Config $script:cfg -StageRel '_src_stack2\Artist\Album' `
+                   -RelPath 'Original Artist\Original Album' -Source 'origin-2' | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c); @(Get-PnQuarantineEntry -Config $c)
+        }
+        $r[0].RelPath | Should -Be 'Original Artist\Original Album'
+        $r[0].Source  | Should -Be 'origin-2'
+    }
+
     It 'recovers RelPath and Source from the path when there is no verdict at all' {
         # Every entry quarantined before this feature. Manifests retire, so the directory
         # has to be able to answer on its own.
@@ -168,6 +209,25 @@ Describe 'Get-PnQuarantineEntry reads failed/ from the directory alone' {
         $r[0].Source     | Should -Be 'stack2'
         $r[0].HasVerdict | Should -BeFalse
         $r[0].Permanent  | Should -BeFalse   # conservative: it gets its chance
+    }
+
+    It 'is not fooled by an album literally named "input"' {
+        <#
+            An entry is recognised by holding BOTH an `input` and an `output` child -- the
+            pair Move-PnAlbumToFailed always creates. Requiring both is not belt-and-braces:
+            it is what stops `Artist\input`, a perfectly legal album name, being read as an
+            entry whose parent is `Artist`. That would report a RelPath of 'Artist', offer
+            the wrong directory to a batch, and hand the sweep an artist folder to delete.
+
+            The requirement was documented in the code and covered by nothing: a mutation
+            dropping the `output` half killed no test at all.
+        #>
+        New-QEntry -Config $script:cfg -StageRel 'Artist\input' -RelPath 'Artist\input' | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c); @(Get-PnQuarantineEntry -Config $c)
+        }
+        @($r).Count   | Should -Be 1              # 'Artist' is NOT a second entry
+        $r[0].RelPath | Should -Be 'Artist\input'
     }
 
     It 'ignores orphaned-output-* directories' {
@@ -183,9 +243,25 @@ Describe 'Get-PnQuarantineEntry reads failed/ from the directory alone' {
     }
 
     It 'returns nothing, and does not throw, when failed/ does not exist yet' {
+        # The state every install is in before its first quarantine.
         Remove-Item -LiteralPath $script:cfg.FailedDir -Recurse -Force
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c); @(Get-PnQuarantineEntry -Config $c)
+        }
+        @($r).Count | Should -Be 0
+    }
+
+    It 'returns nothing, and does not throw, when the config names no FailedDir at all' {
+        <#
+            The other half of the same guard, and the half that is actually load-bearing.
+            A missing DIRECTORY is already absorbed by Get-ChildItem -ErrorAction
+            SilentlyContinue -- a mutation deleting the Test-Path left the test above
+            green -- but a missing or blank KEY reaches Get-ChildItem as -LiteralPath ''
+            and throws. Hand-built configs without FailedDir are common in this suite, and
+            the sweep runs on every Housekeep.
+        #>
+        $r = InModuleScope PnPipeline {
+            @(Get-PnQuarantineEntry -Config @{ StateDir = 'x'; MaxQuarantineAttempts = 2 })
         }
         @($r).Count | Should -Be 0
     }

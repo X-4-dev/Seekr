@@ -142,13 +142,33 @@ Describe 'Test-PnDiskHeadroom charges output OutputSizeRatio x input' {
     }
 
     It 'allows a ratio above 1.0 for a deployment that converts up' {
+        <#
+            THE FREE-SPACE FIGURE IS CHOSEN TO DISCRIMINATE, and the first version of this
+            test was not. It used 40GB, where a ratio of 1.5 needs 52GB and refuses -- but
+            so does the default 1.0, which needs 42GB. The test therefore passed whether
+            the ratio was read at all, and mutation testing could not kill it.
+
+            45GB splits them: 1.0 needs 42 and would ALLOW, 1.5 needs 52 and must refuse.
+            So a refusal here can only mean the ratio above 1.0 was honoured.
+        #>
         $r = InModuleScope PnPipeline {
-            Mock Get-PnFreeBytes { return [long](40GB) }
+            Mock Get-PnFreeBytes { return [long](45GB) }
             Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
                 Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'C:\pn\out'
                 DiskMarginGB = 2; OutputSizeRatio = 1.5; LogDir = 'D:\p\logs' }
         }
-        $r | Should -BeFalse    # needs 20 + 30 + 2 = 52GB, has 40GB. No upper clamp.
+        $r | Should -BeFalse    # needs 20 + 30 + 2 = 52GB, has 45GB. No upper clamp.
+    }
+
+    It 'would have allowed that same batch at the default ratio' {
+        # The control for the test above: same bytes, same free space, ratio 1.0.
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](45GB) }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'C:\pn\out'
+                DiskMarginGB = 2; OutputSizeRatio = 1.0; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeTrue     # needs 20 + 20 + 2 = 42GB, has 45GB
     }
 
     It 'uses the ratio in the no-staging-dirs fallback too' {
