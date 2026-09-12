@@ -547,6 +547,45 @@ Assemble degrades rather than failing — it drops whole units off the tail of t
 what remains fits, and only refuses outright when a single unit will not fit. Step 8b reports
 this answer for your real data before you rely on it.
 
+### Upgrading to 2.29.0 — the first run against an existing `failed\`
+
+There is no migration. On the first run after deploying:
+
+- Every existing `failed\` entry has no `verdict.json`, so it is read conservatively —
+  not permanent, and counted as **one** quarantine, because the entry's own existence is
+  the record of one. With the default `MaxQuarantineAttempts = 2` each one is therefore
+  offered **exactly one** retry pass. Whatever fails again is condemned and swept on the
+  following Housekeep.
+- **That first pass will be large if the residue is large**, and the `retry` source is
+  offered ahead of the download stacks, so a run with a big residue delays new downloads
+  by a batch or two. That is the intended priority — clearing the residue is what frees
+  the disk that sizes every batch — but decide it deliberately.
+- **To condemn the existing residue without re-processing any of it**, set
+  `MaxQuarantineAttempts = 1` for the first run. One quarantine is already on the record
+  for every existing entry, so nothing is offered and the first Housekeep sweeps the lot.
+  Put it back to `2` afterwards.
+
+Check what you are about to do before you decide:
+
+```powershell
+# How much is in failed\, and how much it is holding
+Get-ChildItem C:\pn-pipeline\failed -Directory |
+    ForEach-Object { [PSCustomObject]@{
+        Name = $_.Name
+        GB = [math]::Round((Get-ChildItem $_.FullName -Recurse -File |
+                            Measure-Object Length -Sum).Sum / 1GB, 2) } } |
+    Sort-Object GB -Descending
+```
+
+`OutputSizeRatio` stays at `1.0` until you set it, so batch sizing is unchanged until you
+opt in. Set that in the same edit if you are sizing the volume — see the disk headroom
+section above.
+
+Once the sweep has run, `failed\` is **bounded** for the first time: every entry either
+leaves through a successful retry or is condemned and deleted. Since `FailedDir` hangs off
+`Root` — `C:` on this deployment, the same volume that constrains every batch — that is
+worth a GB check on the second or third day to see where it settles.
+
 ## Step 6 — Install WinSCP and write `config.psd1`
 
 Install WinSCP including the **.NET assembly** (`WinSCPnet.dll`). The usual locations are

@@ -339,9 +339,33 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
-**`retry -Album` is the one you want.** When Ship gives up on an album it *quarantines that
-album* — both halves saved under `failed\<batch>\<album>\` — and lets the rest of the batch
-finish normally. `retry -Album` restores it for a later batch.
+**Quarantined albums now retry themselves.** When Collect or Ship gives up on an album it
+*quarantines that album* — both halves saved under `failed\<batch>\<album>\`, beside a
+`verdict.json` recording why — and lets the rest of the batch finish normally. From 2.29.0
+the next batch picks it up on its own: `failed\` is registered as a reserved download
+source called **`retry`**, offered *ahead* of the download stacks, so a quarantined album
+re-enters as an ordinary manifest entry and goes through Process, Collect and Ship exactly
+like any other. A retry that works deletes its own `failed\` entry, the same way Pull
+deletes an album from the stack it came from.
+
+It is bounded. `MaxQuarantineAttempts` (default **2**) is how many quarantines an album may
+accrue before it is **condemned**: deleted from `failed\` at the next Housekeep, with a
+`WARN` line naming the album, its last failure and the batch it came from. That line is the
+only record that will remain of it, so the log is where to look. One ntfy alert covers the
+whole sweep, never one per album. `failed\orphaned-output-*` directories carry no album
+identity, so they are swept on age instead, using `LogRetentionDays`.
+
+Two classes never retry:
+
+- A **MAX_PATH** quarantine, which is marked permanent — the mastered path length does not
+  change between runs, so a retry could only fail identically. Shorten the name at the
+  source, or stage from a shorter root.
+- An entry whose saved `input\` half holds no audio, which no batch could stage. Swept on
+  age, because its `output\` half may still hold mastered audio nothing shipped.
+
+**`retry -Album` is still there** for a deliberate second look: it clears *both* counters
+(the pull one and the quarantine one) and restores the saved input to the staging tree, so
+an album that had spent its budget is offered again on the next batch.
 
 `retry -Batch` exists for a batch marked **abandoned**, which today nothing produces: Ship
 was the only phase that returned a terminal verdict and it now quarantines instead. The
@@ -440,7 +464,10 @@ Two habits the suite depends on, worth keeping when adding tests:
 | Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
 | Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
-| Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Inspect, then `retry -Album` to restage it                          |
+| Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Nothing to do since 2.29.0 — the `retry` source offers it to the next batch on its own. `retry -Album` still forces it and clears both counters |
+| `WARN cleanup ... condemned and DELETED from failed\` | The album spent its `MaxQuarantineAttempts` budget, or was a permanent class | This is the design working, and that line is the **only** remaining record of the album. It names the last failure reason; if many share one, fix that cause. Raise `MaxQuarantineAttempts` only if PN genuinely succeeds on a third pass |
+| `WARN cleanup ... condemned, but it could not be deleted` | A file in the entry is locked — usually Platinum Notes still holding an output | Nothing to do; the next Housekeep tries again. The sweep is best-effort per entry and never fails the phase |
+| `failed\` never shrinks                         | The pipeline is not reaching Housekeep — the sweep runs there | Check the log for a batch stuck before `batch retired` |
 | `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
 | `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
 | `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. Shorten the name, or stage from a shorter root — see below |
