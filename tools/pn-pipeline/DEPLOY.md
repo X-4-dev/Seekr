@@ -586,6 +586,19 @@ leaves through a successful retry or is condemned and deleted. Since `FailedDir`
 `Root` — `C:` on this deployment, the same volume that constrains every batch — that is
 worth a GB check on the second or third day to see where it settles.
 
+> **Know what "condemned" costs before the first sweep runs.** There is no retention window
+> anywhere: nothing in `failed\` is kept on a timer, and an album is either processed or
+> deleted with the route to deletion running through its retries. Pull removes an album
+> from its source the moment the local copy verifies, so a condemned entry is **the only
+> copy in existence** and the `WARN` line naming it is the only record that will remain.
+> If a run condemns more than you expected, the log has every one by path and reason.
+>
+> MAX_PATH quarantines are deleted on their *first* quarantine with no retries at all,
+> because the path length does not change between runs and retrying would only burn
+> `MaxQuarantineAttempts` full Platinum Notes passes to fail identically. If you have
+> long-named albums you care about, raise `MaxOutputPathLength` or shorten `PnOutputDir`
+> **before** deploying, not after.
+
 ## Step 6 — Install WinSCP and write `config.psd1`
 
 Install WinSCP including the **.NET assembly** (`WinSCPnet.dll`). The usual locations are

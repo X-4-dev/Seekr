@@ -567,7 +567,31 @@ function New-PnRetryTransfer {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    $obj = [PSCustomObject]@{ Config = $Config }
+    # Index is the SCAN CACHE, and it is a performance requirement rather than a nicety.
+    #
+    # Resolving one album means enumerating failed/ -- a recursive directory walk that
+    # reads every verdict, sizes every entry, and costs an MD5 plus an
+    # Import-PowerShellDataFile per entry to read its counter. Pull resolves each album
+    # TWICE, once to copy it and once to delete it, so an uncached seam is O(n^2) in the
+    # size of failed/ -- measured 2.49s per enumeration at 200 entries, which is ~16.6
+    # minutes of pure overhead for a 200-album retry batch, and worst on exactly the
+    # large-residue first run this feature exists for.
+    #
+    # Held only for the duration of a scan, so the disk stays the source of truth across
+    # phases: a watcher restarting mid-batch builds a fresh one. Safe across the delete
+    # loop too, because deleting one entry cannot change another entry's path, and an
+    # index row for something already gone still resolves to the right (absent) path.
+    $obj = [PSCustomObject]@{ Config = $Config; Index = $null }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ResolveEntry -Value {
+        param([string]$RelPath)
+        if ($null -ne $this.Index) {
+            $k = ([string]$RelPath).ToLowerInvariant()
+            if ($this.Index.ContainsKey($k)) { return $this.Index[$k] }
+            return $null
+        }
+        return (Get-PnRetryEntryForRelPath -Config $this.Config -RelPath $RelPath)
+    }
 
     $obj | Add-Member -MemberType ScriptMethod -Name TryGetSourceInventory -Value {
         $cand = @(Select-PnRetryCandidate -Config $this.Config)
@@ -601,7 +625,7 @@ function New-PnRetryTransfer {
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
         param([string]$RelPath, [string]$LocalDir)
-        $e = Get-PnRetryEntryForRelPath -Config $this.Config -RelPath $RelPath
+        $e = $this.ResolveEntry($RelPath)
         if ($null -eq $e) { return $false }
         Copy-PnDirectoryFile -SourcePath $e.InputDir -DestinationPath $LocalDir
         return (Test-PnCopyVerified -SourcePath $e.InputDir -DestinationPath $LocalDir)
@@ -612,23 +636,32 @@ function New-PnRetryTransfer {
     # loudly here rather than being swallowed.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
         param([object[]]$Items, [scriptblock]$OnItemDone)
-        $out = New-Object System.Collections.ArrayList
-        $n = 0; $total = @($Items).Count
-        foreach ($i in @($Items)) {
-            $ok = $false; $why = ''
-            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
-            catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
-            if (-not $ok -and -not $why) { $why = 'the saved input half did not verify against the staging copy' }
-            [void]$out.Add([PSCustomObject]@{
-                RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
-                Success = $ok; Reason = $why })
-            $n++
-            if ($OnItemDone) {
-                if ($n -eq 1) { & $OnItemDone $n $total $i $ok }
-                else { try { & $OnItemDone $n $total $i $ok } catch { } }
+        # Its own scan, because Pull deliberately does NOT bracket PullAlbums in
+        # Begin/EndSourceScan -- the WinSCP seam opens its own sessions there. $own is the
+        # same idiom that seam uses: build the index only if nobody above us already did,
+        # so a nested call cannot tear down its caller's.
+        $own = ($null -eq $this.Index)
+        if ($own) { $this.BeginSourceScan() }
+        try {
+            $out = New-Object System.Collections.ArrayList
+            $n = 0; $total = @($Items).Count
+            foreach ($i in @($Items)) {
+                $ok = $false; $why = ''
+                try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+                catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
+                if (-not $ok -and -not $why) { $why = 'the saved input half did not verify against the staging copy' }
+                [void]$out.Add([PSCustomObject]@{
+                    RelPath = $i.RelPath; Key = (Get-PnTransferItemKey -Item $i)
+                    Success = $ok; Reason = $why })
+                $n++
+                if ($OnItemDone) {
+                    if ($n -eq 1) { & $OnItemDone $n $total $i $ok }
+                    else { try { & $OnItemDone $n $total $i $ok } catch { } }
+                }
             }
+            return @($out)
         }
-        return @($out)
+        finally { if ($own) { $this.EndSourceScan() } }
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name RemoveRemoteAlbum -Value {
@@ -637,7 +670,7 @@ function New-PnRetryTransfer {
         # successfully retried album deletes its own failed/ entry through machinery that
         # already existed -- rather than leaving the copy behind for ever, which is what
         # `retry -Album` does because it copies instead of moving.
-        $e = Get-PnRetryEntryForRelPath -Config $this.Config -RelPath $RelPath
+        $e = $this.ResolveEntry($RelPath)
         # ALREADY GONE IS SUCCESS. Reporting it as a failed delete would have Pull log
         # "could not delete it from the source" and raise an alert on every retry.
         if ($null -eq $e) { return $true }
@@ -660,9 +693,19 @@ function New-PnRetryTransfer {
         return $out
     }
 
-    # No sessions to pin locally; Pull's delete loop brackets every source with these.
-    $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value { }
-    $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan   -Value { }
+    # No sessions to pin locally -- but the SAME seam, used for the same purpose. The
+    # WinSCP transfer pins an SSH session here so a sweep does not pay a handshake per
+    # directory; this pins the failed/ enumeration so a batch does not pay a full
+    # directory walk per album. Pull already brackets its delete loop with these, so that
+    # loop gets the cache with no change to the phase.
+    $obj | Add-Member -MemberType ScriptMethod -Name BeginSourceScan -Value {
+        $m = @{}
+        foreach ($e in @(Select-PnRetryCandidate -Config $this.Config)) {
+            $m[([string]$e.RelPath).ToLowerInvariant()] = $e
+        }
+        $this.Index = $m
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name EndSourceScan -Value { $this.Index = $null }
 
     return $obj
 }

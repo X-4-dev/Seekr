@@ -675,16 +675,30 @@ function Invoke-PnStagePhase {
             if ($long.Count -eq 0) { continue }
 
             $worst = @($long | Sort-Object Length -Descending)[0]
-            # PERMANENT. The mastered path length does not change between runs, so a retry
-            # could only fail identically -- re-journalling it for ever is exactly the trap
-            # the retry budget exists to prevent. The alert text still says what to rename.
+            # PERMANENT, which here means NO RETRIES AND DELETED AT THE END OF THIS BATCH.
+            #
+            # The mastered path length does not change between runs, so a retry could only
+            # fail identically -- spending MaxQuarantineAttempts full Platinum Notes passes
+            # and staging copies to prove it. This is the one class that skips the budget
+            # rather than exhausting it.
+            #
+            # SAY WHAT THAT COSTS. Pull deleted this album from its source the moment the
+            # local copy verified, so the quarantine entry is the only copy in existence
+            # and the condemned sweep destroys it when this batch retires. The old wording
+            # here said "shorten the name, or stage from a shorter root" as though the
+            # album were still recoverable; it is not, and an operator acting on that would
+            # go looking for a file that is gone from every machine.
             Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
                 -Source (Get-PnAlbumSource -Album $a) -Permanent `
                 -Reason ("$($long.Count) of $($names.Count) track(s) would be written to a path " +
                          "Platinum Notes cannot open: '$($worst.Name)' reaches $($worst.Length) " +
                          "characters against a limit of $limit. PN skips those silently, so the " +
-                         "album would come back short with no reason given. Shorten the name, or " +
-                         "stage from a shorter root.")
+                         "album would come back short with no reason given. It is NOT retried " +
+                         "- the path length is the same every run - and it is DELETED when this " +
+                         "batch retires, which destroys the only copy: Pull already removed it " +
+                         "from the source. To get it: download it again under a shorter name, " +
+                         "or first shorten PnOutputDir / raise MaxOutputPathLength so the next " +
+                         "one fits.")
         }
     }
 

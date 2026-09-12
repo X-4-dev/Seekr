@@ -133,42 +133,61 @@ Describe 'Invoke-PnCondemnedSweep' {
         $r | Should -BeFalse
     }
 
-    It 'sweeps orphaned-output directories on age alone' {
-        # No verdict and no album identity, so no counter can apply. They hold only
-        # mastered outputs -- the inputs they belonged to were either shipped or saved as
-        # their own entry -- so age is a sufficient test.
-        $old = Join-Path $script:cfg.FailedDir 'orphaned-output-20260101-010101'
-        $new = Join-Path $script:cfg.FailedDir 'orphaned-output-20991231-235959'
-        foreach ($d in @($old, $new)) {
+    It 'deletes orphaned-output directories however young they are' {
+        <#
+            NO AGE WINDOW ANYWHERE, and that is the policy rather than an oversight. This
+            is a pipeline: anything sitting in it that cannot move is a blockage, and
+            FailedDir hangs off Root -- on the production box, the same volume that sizes
+            every batch. An orphaned output carries no verdict and no album identity, so
+            no counter can apply and no batch can ever reprocess it. Holding storage for
+            an outcome that will never arrive is exactly what this sweep exists to stop.
+        #>
+        foreach ($n in @('orphaned-output-20260101-010101', 'orphaned-output-20991231-235959')) {
+            $d = Join-Path $script:cfg.FailedDir $n
             New-Item -ItemType Directory -Path $d -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $d 'x_pn.mp3') -Value 'x' -NoNewline
         }
-        (Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddDays(-90)
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c); Mock Invoke-RestMethod { }
-            Invoke-PnCondemnedSweep -Config $c | Out-Null
-            @(Get-ChildItem -LiteralPath $c.FailedDir -Directory) | ForEach-Object { $_.Name }
+            $s = Invoke-PnCondemnedSweep -Config $c
+            [PSCustomObject]@{ Removed = $s.Removed
+                               Left = @(Get-ChildItem -LiteralPath $c.FailedDir -Directory).Count }
         }
-        @($r) | Should -Be @('orphaned-output-20991231-235959')
+        $r.Removed | Should -Be 2
+        $r.Left    | Should -Be 0
     }
 
-    It 'sweeps an entry with no audio to retry from on age, not at once' {
-        # It can NEVER be offered -- the retry source needs a non-empty input/ -- so no
-        # counter will ever reach the budget and it would sit here for ever, which is the
-        # unbounded growth this sweep exists to remove, reached by the one path the budget
-        # cannot see. On AGE rather than at once, because its output/ half may still hold
-        # mastered audio nothing ever shipped.
-        New-SweepEntry -Config $script:cfg -BatchId 'B1' -StageRel 'A\Young' `
-                       -RelPath 'A\Young' -EmptyInput -Attempts 1 | Out-Null
-        New-SweepEntry -Config $script:cfg -BatchId 'B2' -StageRel 'A\Old' `
-                       -RelPath 'A\Old' -EmptyInput -Attempts 1 `
-                       -QuarantinedUtc ([datetime]::UtcNow.AddDays(-90)) | Out-Null
+    It 'deletes an entry with no audio at once, because no retry can ever reach it' {
+        # It can NEVER be offered -- the retry source needs audio in input/ -- so no
+        # counter will ever reach the budget. An age window would be the only thing
+        # keeping it alive, and there is no age window.
+        New-SweepEntry -Config $script:cfg -BatchId 'B1' -StageRel 'A\Empty' `
+                       -RelPath 'A\Empty' -EmptyInput -Attempts 1 | Out-Null
+        New-SweepEntry -Config $script:cfg -BatchId 'B2' -StageRel 'A\Alive' `
+                       -RelPath 'A\Alive' -Attempts 1 | Out-Null
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c); Mock Invoke-RestMethod { }
             Invoke-PnCondemnedSweep -Config $c | Out-Null
             @(@(Get-PnQuarantineEntry -Config $c) | ForEach-Object { $_.RelPath })
         }
-        @($r) | Should -Be @('A\Young')
+        @($r) | Should -Be @('A\Alive')
+    }
+
+    It 'never consults LogRetentionDays at all' {
+        # The sweep used to read it for two classes. Nothing in failed\ is kept on a
+        # timer any more: an album is either processed or deleted, and the route to
+        # deletion runs through its retries.
+        $c0 = New-SweepConfig -LogRetentionDays 3650
+        New-SweepEntry -Config $c0 -StageRel 'A\Empty' -RelPath 'A\Empty' -EmptyInput -Attempts 1 | Out-Null
+        $d = Join-Path $c0.FailedDir 'orphaned-output-20991231-235959'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d 'x_pn.mp3') -Value 'x' -NoNewline
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $c0 } {
+            param($c); Mock Invoke-RestMethod { }
+            (Invoke-PnCondemnedSweep -Config $c).Removed
+        }
+        $r | Should -Be 2   # a ten-year retention buys nothing, because nothing reads it
     }
 
     It 'never fails Housekeep when an entry cannot be deleted' {

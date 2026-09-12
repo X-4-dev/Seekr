@@ -348,20 +348,33 @@ re-enters as an ordinary manifest entry and goes through Process, Collect and Sh
 like any other. A retry that works deletes its own `failed\` entry, the same way Pull
 deletes an album from the stack it came from.
 
-It is bounded. `MaxQuarantineAttempts` (default **2**) is how many quarantines an album may
-accrue before it is **condemned**: deleted from `failed\` at the next Housekeep, with a
-`WARN` line naming the album, its last failure and the batch it came from. That line is the
-only record that will remain of it, so the log is where to look. One ntfy alert covers the
-whole sweep, never one per album. `failed\orphaned-output-*` directories carry no album
-identity, so they are swept on age instead, using `LogRetentionDays`.
+**`failed\` is a queue, not an archive, and the policy is deliberately harsh.** An album is
+either processed or it is deleted, and the route to deletion runs through its retries.
+Nothing is kept on a timer — there is no retention window anywhere in the sweep. This is a
+pipeline, and anything sitting in it that cannot move is a blockage: `FailedDir` hangs off
+`Root`, which on this deployment is the same volume that sizes every batch.
 
-Two classes never retry:
+`MaxQuarantineAttempts` (default **2**) is how many quarantines an album may accrue before
+it is **condemned** — deleted from `failed\` at the next Housekeep, with a `WARN` line
+naming the album, its last failure and the batch it came from. One ntfy alert covers the
+whole sweep, never one per album.
 
-- A **MAX_PATH** quarantine, which is marked permanent — the mastered path length does not
-  change between runs, so a retry could only fail identically. Shorten the name at the
-  source, or stage from a shorter root.
-- An entry whose saved `input\` half holds no audio, which no batch could stage. Swept on
-  age, because its `output\` half may still hold mastered audio nothing shipped.
+> **Condemning destroys the only copy.** Pull deletes an album from its source the moment
+> the local copy verifies, so by the time anything is condemned, the `failed\` entry is the
+> only copy in existence. The `WARN` line is the only record that will remain. If you want
+> the album back, download it again.
+
+Three classes are deleted without ever being retried, because no retry could reach them:
+
+- A **MAX_PATH** quarantine. The mastered path length is the same every run, so retrying
+  could only fail identically — it is deleted on its *first* quarantine rather than burning
+  `MaxQuarantineAttempts` full Platinum Notes passes to prove it. To get such an album:
+  download it again under a shorter name, or first shorten `PnOutputDir` / raise
+  `MaxOutputPathLength` so the next one fits.
+- An entry whose saved `input\` half holds no audio — no batch could ever stage it.
+- `failed\orphaned-output-*`, which carries no album identity at all. It holds only
+  mastered outputs; the inputs they belonged to were either shipped or saved as their own
+  entry.
 
 **`retry -Album` is still there** for a deliberate second look: it clears *both* counters
 (the pull one and the quarantine one) and restores the saved input to the staging tree, so
@@ -470,7 +483,7 @@ Two habits the suite depends on, worth keeping when adding tests:
 | `failed\` never shrinks                         | The pipeline is not reaching Housekeep — the sweep runs there | Check the log for a batch stuck before `batch retired` |
 | `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
 | `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
-| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. Shorten the name, or stage from a shorter root — see below |
+| `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. **Not retried, and deleted when the batch retires** — the path length is the same every run, and Pull already removed it from the source, so that is the only copy. Download it again under a shorter name, or first shorten `PnOutputDir` / raise `MaxOutputPathLength` — see below |
 | `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
 | `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
 | `ERROR handover to Platinum Notes failed (attempt N), batch held` | ADD FOLDER or START did not take | Normally self-clearing — it retries on the next tick. Bounded by `MaxTransientAttempts`; see the two rows below for what happens when it runs out |

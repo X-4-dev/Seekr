@@ -525,6 +525,44 @@ Describe 'The retry transfer' {
         $r | Should -BeTrue
     }
 
+    It 'enumerates failed/ once per scan, not once per album' {
+        <#
+            Resolving ONE album means a recursive walk of failed\ that reads every verdict,
+            sizes every entry and costs an MD5 plus an Import-PowerShellDataFile per entry
+            to read its counter. Pull resolves each album twice -- once to copy, once to
+            delete -- so an uncached seam is O(n^2) in the size of failed\.
+
+            Measured before the fix: 2.49s per enumeration at 200 entries, which is ~16.6
+            minutes of pure overhead for a 200-album retry batch, and worst on exactly the
+            large-residue first run this feature exists for.
+        #>
+        1..5 | ForEach-Object {
+            New-QEntry -Config $script:cfg -StageRel "A\Alb$_" -RelPath "A\Alb$_" | Out-Null }
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            # A HASHTABLE, not a plain $calls++. An assignment inside the mock's
+            # scriptblock creates a LOCAL and the outer variable never moves -- the same
+            # trap Invoke-PnAssemblePhase documents for its progress throttle. Mutating a
+            # captured hashtable is what actually crosses the boundary.
+            $probe = @{ N = 0 }
+            $t = New-PnRetryTransfer -Config $c
+            Mock Get-PnQuarantineEntry { $probe.N++; return @() }
+
+            # Inside a scan: one walk, however many albums are resolved.
+            $t.BeginSourceScan()
+            1..5 | ForEach-Object { $null = $t.ResolveEntry("A\Alb$_") }
+            $t.EndSourceScan()
+            $inScan = $probe.N
+
+            # Outside one: the disk stays the source of truth, so each resolve walks.
+            $probe.N = 0
+            1..5 | ForEach-Object { $null = $t.ResolveEntry("A\Alb$_") }
+            [PSCustomObject]@{ InScan = $inScan; OutOfScan = $probe.N }
+        }
+        $r.InScan    | Should -Be 1
+        $r.OutOfScan | Should -Be 5
+    }
+
     It 'lists no unit names, so the empty-source-directory prune never descends failed/' {
         New-QEntry -Config $script:cfg | Out-Null
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {

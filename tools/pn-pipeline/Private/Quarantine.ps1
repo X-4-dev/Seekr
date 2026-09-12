@@ -302,12 +302,16 @@ function Get-PnRetryEntryForRelPath {
     <#
         The one entry a retried album's RelPath refers to, or $null.
 
-        DERIVED FROM DISK EVERY TIME, never cached. Pull can run against a transfer set
-        built on a later tick than the Assemble that chose the album -- a watcher restart
-        mid-batch, a fleet rebuild -- so an index held in memory would be empty exactly
-        when it was needed. Re-applying Select-PnRetryCandidate's ordering gives the same
-        answer the listing gave, which is what makes the delete hit the entry that was
-        pulled and not its collision twin.
+        DERIVED FROM DISK, and never from anything that outlives a scan. Pull can run
+        against a transfer set built on a later tick than the Assemble that chose the album
+        -- a watcher restart mid-batch, a fleet rebuild -- so an index held across phases
+        would be empty or stale exactly when it was needed. Re-applying
+        Select-PnRetryCandidate's ordering gives the same answer the listing gave, which is
+        what makes the delete hit the entry that was pulled and not its collision twin.
+
+        The retry transfer caches this for the duration of ONE scan (see its Index), which
+        is a different thing: within a scan nothing changes an entry's path, and the walk
+        this does is far too expensive to repeat per album.
     #>
     [CmdletBinding()]
     param(
@@ -335,9 +339,14 @@ function Remove-PnEmptyQuarantineParent {
         [Parameter(Mandatory)][string]$Path
     )
 
-    $stop = ([string]$Config.FailedDir).TrimEnd('\', '/')
+    # Both sides through GetFullPath before they are compared. In practice FailedDir is
+    # already absolute (Path.Combine over Root) and $Path comes off Get-ChildItem's
+    # FullName -- but this loop DELETES DIRECTORIES, and a prefix test is the only thing
+    # stopping it walking out of failed\ and up the tree. It gets the strict comparison.
+    $stop = [string]$Config.FailedDir
     if ([string]::IsNullOrWhiteSpace($stop)) { return }
-    $cur = [System.IO.Path]::GetDirectoryName($Path)
+    $stop = ([System.IO.Path]::GetFullPath($stop)).TrimEnd('\', '/')
+    $cur  = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
     while (-not [string]::IsNullOrWhiteSpace($cur)) {
         $c = $cur.TrimEnd('\', '/')
         if ($c -eq $stop) { break }
@@ -349,19 +358,23 @@ function Remove-PnEmptyQuarantineParent {
 
 function Remove-PnOrphanedOutput {
     <#
-        failed\orphaned-output-* on AGE alone.
+        failed\orphaned-output-* -- deleted on sight, whatever their age.
 
         Stage moves a dead batch's mastered outputs here when it finds PnOutputDir
-        non-empty, and they carry no verdict and no album identity -- so no counter can
-        apply to them and the retry budget has nothing to say. They hold only outputs; the
-        inputs they belonged to were either shipped or saved as their own quarantine entry.
-        LogRetentionDays is the window already configured for "how long is this worth
-        keeping", and reusing it means there is not a second retention knob to get wrong.
+        non-empty. They carry no verdict and no album identity, so no counter can apply to
+        them and no batch can ever reprocess them: they are bytes that will never become
+        anything. They hold only OUTPUTS -- the inputs they belonged to were either
+        shipped or saved as their own quarantine entry -- so there is nothing here that
+        exists nowhere else.
+
+        NO AGE WINDOW, deliberately. This is a pipeline and anything sitting in it that
+        cannot move is a blockage: FailedDir hangs off Root, which on the production box
+        is the same volume that sizes every batch. A retention window would be storage
+        held for something that will never happen.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][datetime]$Cutoff,
         [string]$BatchId = ''
     )
 
@@ -373,7 +386,6 @@ function Remove-PnOrphanedOutput {
 
     foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'orphaned-output-*' `
                                    -ErrorAction SilentlyContinue)) {
-        if ($d.LastWriteTime.ToUniversalTime() -ge $Cutoff) { continue }
         $size = Get-PnDirectorySize -Path $d.FullName
         try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop }
         catch {
@@ -384,7 +396,7 @@ function Remove-PnOrphanedOutput {
         }
         Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $BatchId -Message (
             "deleted $($d.Name) ($([math]::Round($size/1GB, 2))GB): mastered output with no " +
-            "album identity, older than LogRetentionDays ($($Config.LogRetentionDays))")
+            "album identity, which no batch can ever reprocess")
         $removed++; $bytes += $size
     }
     return [PSCustomObject]@{ Removed = $removed; Bytes = $bytes; Failed = $failed }
@@ -398,12 +410,31 @@ function Invoke-PnCondemnedSweep {
         batch's own quarantines have just been written and the watcher is already in a
         delete-and-heartbeat phase.
 
-        An entry goes when it is permanent, or when its quarantine counter has reached
-        MaxQuarantineAttempts. One more class goes on AGE: an entry with no audio in its
-        input/ can never be offered by the retry source, so no counter will ever reach the
-        budget and it would sit here for ever -- the unbounded growth this exists to
-        remove, reached by the one path the budget cannot see. Age rather than at once,
-        because its output/ half may still hold mastered audio nothing ever shipped.
+        THE WHOLE RULE, in one sentence: an entry that cannot be processed, or has run out
+        of retries, goes. Nothing else keeps it.
+
+          permanent            a MAX_PATH quarantine. The mastered path length does not
+                               change between runs, so no retry could do anything but fail
+                               identically -- it is deleted on its FIRST quarantine rather
+                               than burning MaxQuarantineAttempts full Platinum Notes
+                               passes to prove it.
+          budget spent         it has had its retries and used them.
+          no audio in input/   the retry source will never offer it (TrackCount 0 would
+                               reach the manifest and make Collect's "expected N, found M"
+                               check pass over an empty album), so no counter can ever
+                               reach the budget.
+
+        NO AGE WINDOW ANYWHERE, and that is a deliberate policy rather than an oversight.
+        This is a pipeline: anything sitting in it that cannot move is a blockage, and
+        FailedDir hangs off Root -- on the production box, the same volume that sizes every
+        batch. An album is either processed or it is deleted, and the route to deletion
+        runs through its retries. Holding storage for an outcome that will never arrive is
+        the thing this sweep exists to stop.
+
+        THAT MEANS THE LAST COPY. Pull deletes an album from its source the moment the
+        local copy verifies, so by the time anything here fires, the failed/ entry is the
+        only copy that exists. The WARN line per condemnation is the only record that will
+        remain, which is why it names the album, the reason and the batch.
 
         BEST EFFORT PER ENTRY. A locked file fails that entry, is logged, and never fails
         the phase. Housekeep's contract is to leave the staging trees clean; this is
@@ -416,7 +447,6 @@ function Invoke-PnCondemnedSweep {
     )
 
     $max = Get-PnMaxQuarantineAttempts -Config $Config
-    $cut = (Get-Date).ToUniversalTime().AddDays(-1 * [int]$Config['LogRetentionDays'])
     $batchId = ''
     if ($null -ne $Manifest) { $batchId = [string]$Manifest.BatchId }
 
@@ -426,14 +456,14 @@ function Invoke-PnCondemnedSweep {
 
         $why = ''
         if ($e.Permanent) {
-            $why = 'the quarantine was permanent - retrying it could only fail identically'
+            $why = ('the quarantine was permanent - retrying it could only fail ' +
+                    'identically, so it gets no retries rather than wasting them')
         }
         elseif ($e.Attempts -ge $max) {
             $why = "$($e.Attempts) quarantine(s) against a budget of $max"
         }
-        elseif ($e.TrackCount -le 0 -and $e.QuarantinedUtc -lt $cut) {
-            $why = ("there is no audio in its input half, so no batch can ever retry it, " +
-                    "and it is older than LogRetentionDays ($($Config.LogRetentionDays))")
+        elseif ($e.TrackCount -le 0) {
+            $why = 'there is no audio in its input half, so no batch can ever retry it'
         }
         if ($why -eq '') { continue }
 
@@ -462,7 +492,7 @@ function Invoke-PnCondemnedSweep {
         $n++; $bytes += $size
     }
 
-    $orph = Remove-PnOrphanedOutput -Config $Config -Cutoff $cut -BatchId $batchId
+    $orph = Remove-PnOrphanedOutput -Config $Config -BatchId $batchId
     $n     += [int]$orph.Removed
     $bytes += [long]$orph.Bytes
     $stuck += [int]$orph.Failed
