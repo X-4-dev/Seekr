@@ -304,12 +304,14 @@ function Invoke-PnAssemblePhase {
             ("disk headroom trimmed this batch: dropped {0} unit(s), {1} track(s), {2}GB " +
              "of the {3} unit(s)/{4} track(s)/{5}GB selected. FREE SPACE on the staging " +
              "volume(s), not BatchTargetTracks ({6}) or BatchMaxGB ({7}GB), is what sized " +
-             "it - input and output coexist until Housekeep, so a batch needs one copy on " +
-             "each of their volumes plus DiskMarginGB ({8}GB).") -f `
+             "it - input and output coexist until Housekeep, so a batch needs 1x its bytes " +
+             "on the PnInputDir volume and {9}x (OutputSizeRatio) on the PnOutputDir one, " +
+             "plus DiskMarginGB ({8}GB) on each.") -f `
             ($pickedUnits - $selected.Count), ($pickedTracks - $tracks),
             [math]::Round(($pickedBytes - $bytes)/1GB, 2),
             $pickedUnits, $pickedTracks, [math]::Round($pickedBytes/1GB, 2),
-            $Config.BatchTargetTracks, $Config.BatchMaxGB, $Config.DiskMarginGB)
+            $Config.BatchTargetTracks, $Config.BatchMaxGB, $Config.DiskMarginGB,
+            (Get-PnOutputSizeRatio -Config $Config))
     }
     if (-not (Test-PnDiskHeadroom -Config $Config -Bytes $bytes)) {
         Add-PnPendingAlert -Config $Config -Message "Disk headroom refuses even one unit ($([math]::Round($bytes/1GB,1))GB)"

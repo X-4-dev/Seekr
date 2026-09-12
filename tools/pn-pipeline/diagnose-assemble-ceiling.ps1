@@ -52,35 +52,42 @@ $pnModule = Get-Module PnPipeline
     Write-Host ("  PnOutputDir       : {0}" -f $cfg.PnOutputDir)
 
     # ---------------------------------------------------------------- headroom
-    # Mirrors Test-PnDiskHeadroom exactly: requirements are summed PER VOLUME,
-    # so sharing a drive asks for 2x the batch on it and splitting asks 1x each.
+    # Mirrors Test-PnDiskHeadroom exactly: requirements are summed PER VOLUME, with
+    # input charged 1x and output OutputSizeRatio x -- so a shared drive asks for
+    # (1 + ratio) x the batch on it, and split drives ask 1x and ratio x.
     Write-Section 'disk headroom -- THE SILENT CEILING'
 
     $margin = [long]$cfg['DiskMarginGB'] * 1GB
-    $copies = @{}
-    foreach ($dir in @($cfg['PnInputDir'], $cfg['PnOutputDir'])) {
-        $vol = Get-PnPathVolume -Path ([string]$dir)
+    $ratio  = Get-PnOutputSizeRatio -Config $cfg
+    Write-Host ("  OutputSizeRatio   : {0}" -f $ratio)
+
+    # A SHARE, not a copy count.
+    $share = @{}
+    foreach ($pair in @(
+        @{ Dir = [string]$cfg['PnInputDir'];  S = [double]1.0 },
+        @{ Dir = [string]$cfg['PnOutputDir']; S = [double]$ratio })) {
+        $vol = Get-PnPathVolume -Path ([string]$pair.Dir)
         if ($vol -eq '') { continue }
-        if (-not $copies.ContainsKey($vol)) { $copies[$vol] = 0 }
-        $copies[$vol] = $copies[$vol] + 1
+        if (-not $share.ContainsKey($vol)) { $share[$vol] = [double]0 }
+        $share[$vol] = $share[$vol] + $pair.S
     }
 
-    if ($copies.Count -eq 0) {
+    if ($share.Count -eq 0) {
         Write-Warning '  No staging volumes resolved; Test-PnDiskHeadroom falls back to Root.'
         $vol = Get-PnPathVolume -Path ([string]$cfg.Root)
-        $copies[$vol] = 2
+        $share[$vol] = [double](1.0 + $ratio)
     }
 
     $ceilingGB = [double]::MaxValue
-    foreach ($vol in $copies.Keys) {
+    foreach ($vol in $share.Keys) {
         $free    = Get-PnFreeBytes -Path "$vol\"
-        $n       = [int]$copies[$vol]
+        $n       = [double]$share[$vol]
         # free >= (Bytes * n) + margin   ->   Bytes <= (free - margin) / n
         $allowed = [double]($free - $margin) / $n
         if ($allowed -lt 0) { $allowed = 0 }
         $allowedGB = [math]::Round($allowed / 1GB, 2)
-        Write-Host ("  {0}  free {1} GB, holds {2} copy/copies of the batch -> permits {3} GB" -f `
-            $vol, [math]::Round($free / 1GB, 2), $n, $allowedGB)
+        Write-Host ("  {0}  free {1} GB, holds {2}x the batch -> permits {3} GB" -f `
+            $vol, [math]::Round($free / 1GB, 2), [math]::Round($n, 2), $allowedGB)
         if ($allowedGB -lt $ceilingGB) { $ceilingGB = $allowedGB }
     }
 

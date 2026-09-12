@@ -99,3 +99,121 @@ Describe 'Test-PnDiskHeadroom measures the volumes that actually receive the byt
         $r | Should -BeTrue
     }
 }
+
+Describe 'Test-PnDiskHeadroom charges output OutputSizeRatio x input' {
+    <#
+        Test-PnDiskHeadroom summed $Bytes once per staging directory per volume, so with
+        PnInputDir and PnOutputDir on one drive a batch had to fit 2 x bytes + margin.
+        The real workload is ~80% FLAC -> MP3 320 and ~20% MP3 -> MP3, so output runs near
+        half of input: the guard reserved space that would never be used, and the silent
+        tail-trim in Assemble then halved every batch. Measured 2026-09-11: ~151GB free,
+        margin 10GB, ceiling (151-10)/2 = ~70GB against BatchMaxGB = 100.
+    #>
+
+    It 'asks for (1 + ratio) x bytes when input and output share a volume' {
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](32GB) }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'C:\pn\out'
+                DiskMarginGB = 2; OutputSizeRatio = 0.5; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeTrue     # C: needs 20 + 10 + 2 = 32GB, has 32GB
+    }
+
+    It 'refuses when the shared volume is one byte short of (1 + ratio) x bytes' {
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](32GB) - 1 }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'C:\pn\out'
+                DiskMarginGB = 2; OutputSizeRatio = 0.5; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeFalse
+    }
+
+    It 'charges the output volume only the ratio when the two are split' {
+        # The point of splitting: the output volume no longer has to hold a full copy.
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { param($Path) if ($Path -like 'E:*') { [long]12GB } else { [long]22GB } }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'E:\pn\out'
+                DiskMarginGB = 2; OutputSizeRatio = 0.5; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeTrue     # C: needs 22, has 22.  E: needs 10 + 2 = 12, has 12
+    }
+
+    It 'allows a ratio above 1.0 for a deployment that converts up' {
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](40GB) }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; PnInputDir = 'C:\pn\in'; PnOutputDir = 'C:\pn\out'
+                DiskMarginGB = 2; OutputSizeRatio = 1.5; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeFalse    # needs 20 + 30 + 2 = 52GB, has 40GB. No upper clamp.
+    }
+
+    It 'uses the ratio in the no-staging-dirs fallback too' {
+        $r = InModuleScope PnPipeline {
+            Mock Get-PnFreeBytes { return [long](32GB) }
+            Test-PnDiskHeadroom -Bytes ([long]20GB) -Config @{
+                Root = 'D:\p'; DiskMarginGB = 2; OutputSizeRatio = 0.5; LogDir = 'D:\p\logs' }
+        }
+        $r | Should -BeTrue     # 20 * (1 + 0.5) + 2 = 32GB
+    }
+}
+
+Describe 'Get-PnOutputSizeRatio refuses to believe a ratio that would overfill the disk' {
+    <#
+        Under-estimating the ratio fills the volume mid-batch, so every reading that is
+        not a usable positive number falls back to 1.0 -- what this guard assumed before
+        the key existed -- rather than to something smaller.
+    #>
+    BeforeEach {
+        $script:logDir = Join-Path $TestDrive ('ratio' + [guid]::NewGuid().ToString('n').Substring(0, 6))
+        New-Item -ItemType Directory -Path $script:logDir -Force | Out-Null
+    }
+
+    It 'reads a missing key as 1.0 and says nothing' {
+        $r = InModuleScope PnPipeline -Parameters @{ l = $script:logDir } {
+            param($l)
+            $script:PnOutputRatioWarned = $false
+            $v = Get-PnOutputSizeRatio -Config @{ LogDir = $l }
+            [PSCustomObject]@{ Value = $v; Logged = @(Get-ChildItem -LiteralPath $l -File).Count }
+        }
+        $r.Value  | Should -Be 1.0
+        $r.Logged | Should -Be 0   # a default is not a mistake and must not be reported as one
+    }
+
+    It 'reads zero, negative and non-numeric as 1.0' {
+        $r = InModuleScope PnPipeline -Parameters @{ l = $script:logDir } {
+            param($l)
+            @(0, -0.5, 'half', '', $null) | ForEach-Object {
+                Get-PnOutputSizeRatio -Config @{ LogDir = $l; OutputSizeRatio = $_ }
+            }
+        }
+        @($r) | ForEach-Object { $_ | Should -Be 1.0 }
+    }
+
+    It 'warns once, not once per call' {
+        # Test-PnDiskHeadroom runs inside Assemble's trim loop -- once per unit dropped --
+        # so a line per call is hundreds per batch.
+        $r = InModuleScope PnPipeline -Parameters @{ l = $script:logDir } {
+            param($l)
+            $script:PnOutputRatioWarned = $false
+            1..5 | ForEach-Object { Get-PnOutputSizeRatio -Config @{ LogDir = $l; OutputSizeRatio = 0 } | Out-Null }
+            @(Get-ChildItem -LiteralPath $l -Filter '*.log' -File |
+              ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+              Where-Object { $_ -match 'OutputSizeRatio' }).Count
+        }
+        $r | Should -Be 1
+    }
+
+    It 'reads a decimal string the same way whatever the machine culture is' {
+        # config.psd1 values arrive as doubles, but a hand-edited one can arrive as a
+        # string. PowerShell's string -> double conversion is invariant; [double]::TryParse
+        # is not, and would read '0.55' as 55 on a comma-decimal machine.
+        $r = InModuleScope PnPipeline -Parameters @{ l = $script:logDir } {
+            param($l); Get-PnOutputSizeRatio -Config @{ LogDir = $l; OutputSizeRatio = '0.55' }
+        }
+        $r | Should -Be 0.55
+    }
+}

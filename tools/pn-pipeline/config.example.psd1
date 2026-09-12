@@ -133,6 +133,14 @@
     BatchTargetTracks    = 500
     BatchMaxGB           = 60
     MaxTransientAttempts = 5
+    # How many times an album may be QUARANTINED before it is condemned: deleted from
+    # failed\ at the next Housekeep, with a WARN line naming it and its last failure.
+    #
+    # Deliberately not MaxTransientAttempts. Each quarantine retry costs a full Platinum
+    # Notes pass and a full staging copy, so five attempts on an album that cannot succeed
+    # is five batches of wasted disk and hours of PN time. 2 gives one genuine second
+    # chance; 1 means "never retry, condemn on the first quarantine".
+    MaxQuarantineAttempts = 2
     # Parallel SFTP sessions for Pull and Ship. This is the TOTAL session count for a
     # phase, not a session per album: each worker opens one and keeps it for the whole
     # batch. Raising it costs the Download Server that many concurrent connections and
@@ -140,6 +148,20 @@
     TransferWorkers      = 8
     NtfyTimeoutSeconds   = 10
     DiskMarginGB         = 2
+    # Output bytes as a fraction of input, for the disk headroom guard ONLY. It is not a
+    # target and it sizes nothing else; Platinum Notes writes what it writes.
+    #
+    # Input and output coexist until Housekeep, so a batch must fit on BOTH staging
+    # volumes at once. 1.0 -- the default -- charges the output volume a full copy of the
+    # input, which is what this guard assumed before the key existed. The measured
+    # workload is ~80% FLAC -> MP3 320 (~0.4) and ~20% MP3 -> MP3 (1.0), blending to ~0.5.
+    #
+    # Set it BELOW your real blend, never above: reading it too low fills the volume
+    # mid-batch. 0.55 against a measured ~0.5 is the recommended starting point, and
+    # DiskMarginGB should stay at 10 on a box that sets one -- PN's temporary .wav
+    # intermediates are not modelled here and the margin is what absorbs them.
+    # Values above 1.0 are allowed, for a deployment converting UP to FLAC.
+    # OutputSizeRatio      = 0.55
     # How long `pn-control.ps1 stop` blocks watching for the watcher to exit.
     # NOT a timeout on the drain itself: nothing is cancelled when this expires. The
     # drain flag stays set and the watcher still exits at the next PHASE boundary --
