@@ -135,6 +135,19 @@ function Get-PnSourceNameProblem {
         return ('every source needs a Name; it is the key that records which host an ' +
                 'album came from.')
     }
+    # RESERVED. The pipeline registers a source of its own under this name, backed by
+    # failed\, so that albums it quarantined re-enter the next batch as ordinary manifest
+    # entries. A configured source answering to it would shadow that registration and
+    # send the retries to a remote stack instead.
+    #
+    # Case-insensitively, because the name becomes a DIRECTORY name -- _src_Retry and
+    # _src_retry are one directory on Windows.
+    if ($Name.ToLowerInvariant() -eq $script:PnRetrySource) {
+        return ("the name '$Name' is reserved. The pipeline registers a source of its " +
+                "own called '$script:PnRetrySource', backed by failed\, so that albums " +
+                "it quarantined re-enter the next batch. A configured source with that " +
+                "name would shadow it.")
+    }
     # A source Name BECOMES A DIRECTORY NAME: albums from it stage under
     # PnInputDir\_src_<name>\. Get-PnStageRelPath replaces anything Windows refuses
     # with '_', which keeps a bad name from throwing three phases later -- but it also

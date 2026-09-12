@@ -38,13 +38,32 @@ Describe 'New-PnTransferSet' {
 
     BeforeEach { $script:Cfg = New-PnFleetConfig }
 
-    It 'lists its sources in config order' {
+    It 'offers the reserved retry source first, then its configured sources in order' {
+        # RETRY FIRST. A batch fills from the oldest quarantine forward, so clearing the
+        # residue cannot be starved by a large backlog on the stacks -- and it is that
+        # residue, on Root's volume, that lowers the ceiling for every batch. It is
+        # subject to the same union-wide budget as any stack, so it cannot monopolise
+        # a batch either.
         $names = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
             param($c)
             $set = New-PnTransferSet -Config $c -Kind 'Local'
             try { @($set.SourceNames()) } finally { $set.Dispose() }
         }
-        @($names) | Should -Be @('stack1', 'stack2')
+        @($names) | Should -Be @('retry', 'stack1', 'stack2')
+    }
+
+    It 'backs the retry source with failed/, not with a remote stack' {
+        # Local-backed whatever Kind the set was built with: failed\ is on this box.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:Cfg } {
+            param($c)
+            $c2 = @{} ; foreach ($k in $c.Keys) { $c2[$k] = $c[$k] }
+            $c2['FailedDir'] = (Join-Path $c.Root 'failed')
+            $c2['StateDir']  = (Join-Path $c.Root 'state')
+            $set = New-PnTransferSet -Config $c2 -Kind 'Local'
+            try { @($set.Source('retry').PSObject.Methods['TryGetSourceInventory']).Count }
+            finally { $set.Dispose() }
+        }
+        $r | Should -Be 1
     }
 
     It 'hands each source a transfer scoped to that source' {
