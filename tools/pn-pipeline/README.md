@@ -66,7 +66,12 @@ recovers about 31 characters, which measured against that same log would have re
 257 characters — and need shorter names or long-path support in Platinum Notes itself.
 
 Those two settings also decide **which volumes the disk-headroom check measures**, so a
-full batch needs room on whichever drive you put them on. See step 5 of `DEPLOY.md`.
+full batch needs room on whichever drive you put them on. Input is charged one copy and
+output **`OutputSizeRatio`** of one — that key defaults to `1.0`, which reserves a full
+second copy that FLAC → MP3 never uses, so a shared drive silently caps every batch at
+half the free space. Measured on real output: FLAC → MP3 320 is **0.372**, MP3 → MP3 is
+**0.999**, blending to **0.50** at this deployment's mix; **0.55** is the recommended
+setting. See step 5 of `DEPLOY.md`.
 
 **Emptied source directories.** Pull deletes the album it took but not the artist
 directory above it, so a consumed unit would otherwise stay in `/completed` forever as an
@@ -364,6 +369,14 @@ whole sweep, never one per album.
 > only copy in existence. The `WARN` line is the only record that will remain. If you want
 > the album back, download it again.
 
+**Downloading it again gives it a full budget.** The counter is deleted with the album it
+counted, so a fresh copy is a fresh album. That is not housekeeping: the counter is keyed
+on `Artist\Album` plus track count and bytes, so an identical re-download resolves to the
+same key — had the counter survived, the new copy would have been condemned at its *first*
+quarantine with no retry at all. The one exception is a counter shared with a second
+origin's copy that is still waiting its turn; that one is kept, because its budget is
+genuinely spent.
+
 Three classes are deleted without ever being retried, because no retry could reach them:
 
 - A **MAX_PATH** quarantine. The mastered path length is the same every run, so retrying
@@ -391,6 +404,11 @@ Know its limit before relying on it: an abandoned batch keeps its mastered outpu
 and quarantines them to `failed\orphaned-output-*`. So `retry -Batch` only restores
 something useful if it is used before the next batch runs. That is why Ship no longer takes
 this route — measured 2026-08-27, the outputs were gone one Stage later.
+
+**Since 2.29.0 that window is shorter still.** Those `orphaned-output-*` directories carry
+no album identity, so no batch can ever reprocess them, and the condemned sweep deletes
+them at the *next* Housekeep with no age window at all. `retry -Batch` is now a
+same-batch escape hatch or nothing.
 
 The two are not interchangeable in any case, because the attempt counters live in separate
 namespaces: **Pull counts against the album**, **Ship counts against the batch**.
@@ -518,16 +536,16 @@ Two habits the suite depends on, worth keeping when adding tests:
 | "Another PnPipeline watcher is already running" | The mutex is held                               | Check for a second `powershell.exe` running the watcher             |
 | Systemic stop: "no outputs found"               | PN's output folder or mirroring setting changed | Fix PN's settings so they match `PnOutputDir`, then re-enable       |
 | Systemic stop: "could not empty ..."            | A file in the staging trees is locked           | Close Platinum Notes, then re-enable                                |
-| Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
+| Orphaned output quarantined at Stage            | A previous batch died before Housekeep          | The current batch is unaffected. **Inspect it now if you want it**: since 2.29.0 the condemned sweep deletes `failed\orphaned-output-*` when this batch retires — it carries no album identity, so no batch could ever reprocess it |
 | Album in `failed\` with an `input\` folder      | Collect found fewer outputs than expected       | Nothing to do since 2.29.0 — the `retry` source offers it to the next batch on its own. `retry -Album` still forces it and clears both counters |
 | `WARN cleanup ... condemned and DELETED from failed\` | The album spent its `MaxQuarantineAttempts` budget, or was a permanent class | This is the design working, and that line is the **only** remaining record of the album. It names the last failure reason; if many share one, fix that cause. Raise `MaxQuarantineAttempts` only if PN genuinely succeeds on a third pass |
 | `WARN cleanup ... condemned, but it could not be deleted` | A file in the entry is locked — usually Platinum Notes still holding an output | Nothing to do; the next Housekeep tries again. The sweep is best-effort per entry and never fails the phase |
 | `failed\` never shrinks                         | The pipeline is not reaching Housekeep — the sweep runs there | Check the log for a batch stuck before `batch retired` |
-| `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged, fix it at the destination, then `retry -Album 'Artist\Album'`. The rest of the batch shipped normally |
-| `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | `retry -Album 'Artist\Album'` puts it through PN again. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
+| `ERROR quarantine ... ship failed N time(s) and gave up` | Ship could not place that album after its full retry budget | Read the reason it logged and fix it at the destination. The rest of the batch shipped normally, and since 2.29.0 the next batch retries this album on its own — but only `MaxQuarantineAttempts` times, so fix the cause before the budget runs out or it is deleted |
+| `ERROR quarantine ... expected N output(s), found M` | Platinum Notes did not produce every track | Nothing to do since 2.29.0 — the next batch puts it through PN again by itself, up to `MaxQuarantineAttempts` times. Checked at Collect **and** again at Ship, because only the second is the moment the bytes leave |
 | `ERROR quarantine ... Platinum Notes cannot open ... reaches N characters` | A track's mastered path hits MAX_PATH | PN skips those **silently**, so the album would come back short with no reason given. **Not retried, and deleted when the batch retires** — the path length is the same every run, and Pull already removed it from the source, so that is the only copy. Download it again under a shorter name, or first shorten `PnOutputDir` / raise `MaxOutputPathLength` — see below |
 | `ERROR quarantine ... Platinum Notes still had '...' open` | The readiness wait timed out with PN still writing that album | Usually PN being slow. `retry -Album` re-runs it. Shipping it would have sent a truncated file that verifies perfectly against itself |
-| `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**, or recover from `failed\orphaned-output-*` |
+| `status` shows an **abandoned** batch           | Some phase returned a terminal verdict — nothing does today | Read the reason it prints, fix the cause, then `retry -Batch <id>` **before the next batch runs**. Recovering by hand from `failed\orphaned-output-*` is no longer a fallback: since 2.29.0 the sweep deletes those at the next Housekeep |
 | `ERROR handover to Platinum Notes failed (attempt N), batch held` | ADD FOLDER or START did not take | Normally self-clearing — it retries on the next tick. Bounded by `MaxTransientAttempts`; see the two rows below for what happens when it runs out |
 | `WARN handover failed N time(s), but M output(s) ... already mastered` | Platinum Notes crashed mid-batch and could not be re-driven | Nothing to do. PN demonstrably ran, so the batch advances to Collect, which ships the complete albums and quarantines the short ones for `retry -Album` |
 | Systemic stop: "handover ... and nothing has ever been mastered" | PN is down, misconfigured, or the desktop is not rendering | Fix PN (check `Test-PnUnattendedDesktop.ps1`), then `retry -Batch <id>` and re-enable. The batch is **not** abandoned — its albums are intact in the staging tree |

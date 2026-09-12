@@ -520,12 +520,23 @@ is not predictable from the batch about to run. (Since 2.29.0 `failed\` is at le
 predicted here.)
 
 `OutputSizeRatio` defaults to **1.0**, which is exactly the pre-2.29.0 arithmetic, so
-upgrading changes nothing until you set it. The real workload is ~80% FLAC → MP3 320 and
-~20% MP3 → MP3, so output runs near half of input; **0.55** is the recommended starting
-point. Set it *below* your measured blend, never above — reading it too low fills the
-volume mid-batch, and Platinum Notes' own temporary `.wav` intermediates are not modelled
+upgrading changes nothing until you set it.
+
+**The conversion ratio is measured, not estimated.** Driving real albums through real
+Platinum Notes on 2026-09-12, output format MP3 320:
+
+| Conversion | Input bytes | Output bytes | Ratio |
+|---|---|---|---|
+| FLAC → MP3 320 | 59,951,927 | 22,314,913 | **0.372** |
+| MP3 320 → MP3 320 | 20,316,546 | 20,298,830 | **0.999** |
+
+At the ~80/20 mix this deployment sees, that blends to **0.50**. **0.55** is the
+recommended setting: above the measured blend, and far below the 1.0 default.
+
+Set it *below* your real blend, never above — reading it too low fills the volume
+mid-batch, and Platinum Notes' own temporary `.wav` intermediates are not modelled
 here at all. `DiskMarginGB` is what absorbs them, so leave it at `10` on a box that sets a
-ratio.
+ratio. A library that is already mostly MP3 sits near 1.0, where this key buys little.
 
 At the figures measured on this deployment on 2026-09-11 — ~151 GB free on a shared `C:`,
 `DiskMarginGB = 10`:
@@ -2434,7 +2445,7 @@ the batch again — which from 2.2.0 is what it is supposed to do.
 | "Another PnPipeline watcher is already running" | The global mutex is held — Platinum Notes cannot serve two | Find the other `powershell.exe` running the watcher |
 | Systemic stop: "no outputs found under ..." | PN's output folder or mirroring setting changed | Fix PN's settings to match `PnOutputDir`, re-enable |
 | Systemic stop: "could not empty ..." | A file in a staging tree is locked | Close Platinum Notes, re-enable |
-| Orphaned output quarantined at Stage | A previous batch died before Housekeep | Inspect `failed\orphaned-output-*`; the current batch is unaffected |
+| Orphaned output quarantined at Stage | A previous batch died before Housekeep | The current batch is unaffected. **Inspect it now if you want it**: since 2.29.0 the condemned sweep deletes `failed\orphaned-output-*` when this batch retires, with no age window — it carries no album identity, so no batch could ever reprocess it |
 | Album in `failed\` with an `input\` folder | Collect found fewer outputs than expected | Inspect, then `retry -Album` |
 | Batch stalls, everything quarantines | START was never actually clicked | Re-run step 10 by hand and watch the screen |
 | Nothing happens at all | Disabled | `.\pn-pipeline.ps1 enable` |
