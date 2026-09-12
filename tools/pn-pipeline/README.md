@@ -460,20 +460,21 @@ powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
 
 No Platinum Notes, no desktop and no network required: both seams have mocks.
 
-### Mutation testing the quarantine suites
+### Mutation coverage
 
 ```powershell
-powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\mutate-quarantine.ps1"
+powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
 ```
 
-**A green test that has never been red is an assertion about nothing.** The quarantine
-record tests were written alongside their implementation and passed on the first run, so
-none had ever been observed to fail. `mutate-quarantine.ps1` breaks one specific behaviour
-at a time, runs the suites, and reports two things that should both be empty: mutations
-that killed *nothing* (a behaviour under no observation) and tests that no mutation could
-kill (an assertion under no pressure).
+**A green test that has never been red is an assertion about nothing.** Several of the
+2.29.0 tests were written alongside their implementation and passed on the first run, so
+they had never been observed to fail. This breaks one specific behaviour at a time, runs
+the suites, and reports two things that should both be empty: mutations that killed
+*nothing* (a behaviour under no observation) and tests that no mutation could kill (an
+assertion under no pressure). **95 of 95 as of 2026-09-12**, across `Disk.ps1`,
+`Quarantine.ps1`, `Transfer.ps1`, `Config.ps1`, `Phases.ps1` and `Invoke-PnCommand.ps1`.
 
-It found three real gaps the first time it ran:
+Five real gaps, and two of them were in tests that long predate this work:
 
 - `reads the timestamp back as UTC…` never executed the `[datetime]` branch at all.
   Measured 2026-09-12: **PowerShell 5.1's `ConvertFrom-Json` returns a `String` for an
@@ -484,10 +485,22 @@ It found three real gaps the first time it ran:
   path, because one is derived from the other and they agree for every entry written.
 - Nothing covered the `input`+`output` **pair** requirement, which is what stops an album
   legitimately named `input` being read as an entry whose parent is the artist directory.
+- `disposes every built transfer, and tolerates being disposed twice` asserted only the
+  second half — and two `Dispose()` calls not throwing is equally true of a `Dispose` that
+  does nothing at all.
+- `allows a ratio above 1.0` used a free-space figure where the *default* ratio refuses
+  too, so it passed whether the ratio was read or not.
 
 It edits source files in place and restores them from their original bytes in a `finally`;
 it refuses to start if those files are dirty in git, so a crash mid-run is always
-recoverable with `git checkout -- tools/pn-pipeline`.
+recoverable with `git checkout -- tools/pn-pipeline`. It takes about ten minutes.
+
+**A mutation that does not apply is reported separately, never counted as a pass.** The
+source it was written against can move, and a silently unapplied mutation looks exactly
+like a behaviour nobody broke. For the same reason the failing test's name is read from
+Pester's `ExpandedName` rather than by splitting `ExpandedPath` on `.` — several test names
+here contain a dot, and truncating them made four tests that *were* killed report as
+unkillable.
 
 Two habits the suite depends on, worth keeping when adding tests:
 

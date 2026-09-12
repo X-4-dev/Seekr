@@ -84,15 +84,26 @@ Describe 'New-PnTransferSet' {
             New-Item -ItemType Directory -Path $src -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $src '01.flac') -Value 'x' -NoNewline
 
-            $t = New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = ''
-                                                MaxAlbumDisambiguation = 20 }
-            $res = $t.PushAlbum($src, 'Artist\Album')
+            # THE TEST OWNS THE WORKING DIRECTORY, because the working directory is where
+            # the failure lands. Every write on this path goes through a PowerShell cmdlet,
+            # so it follows Push-Location -- and without that, a run with the guard removed
+            # writes into the module directory. Which is exactly how it reached a commit.
+            $sandbox = Join-Path $c.Root 'cwd'
+            New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+            Push-Location -LiteralPath $sandbox
+            try {
+                $t = New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = ''
+                                                    MaxAlbumDisambiguation = 20 }
+                $res = $t.PushAlbum($src, 'Artist\Album')
+            }
+            finally { Pop-Location }
+
             [PSCustomObject]@{ Success = $res.Success; Reason = $res.Reason
-                               Landed  = (Test-Path -LiteralPath (Join-Path $PWD 'Artist\Album')) }
+                               Landed  = (Test-Path -LiteralPath (Join-Path $sandbox 'Artist\Album')) }
         }
         $r.Success | Should -BeFalse
         $r.Reason  | Should -Match 'absolute path'
-        $r.Landed  | Should -BeFalse   # and nothing was written next to the module
+        $r.Landed  | Should -BeFalse   # and nothing was written relative to the CWD
     }
 
     It 'hands each source a transfer scoped to that source' {

@@ -1,6 +1,7 @@
 <#
     .SYNOPSIS
-        Mutation-tests the quarantine retry and condemned-sweep suites.
+        Measures how much of the disk-headroom, quarantine-retry and condemned-sweep
+        behaviour the tests are actually watching.
 
     .DESCRIPTION
         A GREEN TEST THAT HAS NEVER BEEN RED IS AN ASSERTION ABOUT NOTHING.
@@ -22,10 +23,25 @@
             an album legitimately named 'input' being read as an entry whose parent is the
             artist directory.
 
+        Extending it past the 2.29.0 tests to the pre-existing ones around them found two
+        more, because "never been red" is not a property of new tests:
+
+          * "disposes every built transfer, and tolerates being disposed twice" asserted
+            only the second half. Two Dispose() calls not throwing is equally true of a
+            Dispose that does nothing at all. It now proves the call reached the transfer
+            it had built, by disposing one whose EndSourceScan leaves a trace.
+          * "allows a ratio above 1.0" used a free-space figure where the default ratio
+            refuses too, so it passed whether the ratio was read or not.
+
         Each mutation breaks one specific behaviour, runs the suites, and records which
         tests died. Two reports come out: mutations that KILLED NOTHING (a behaviour under
         no observation), and tests that NO mutation could kill (an assertion under no
-        pressure). Both should be empty. They were, at 56/56, on 2026-09-12.
+        pressure). Both should be empty. They were, at 95/95, on 2026-09-12.
+
+        THE REPORT CAN LIE IN ONE DIRECTION. A mutation that does not apply -- because the
+        source it was written against moved -- proves nothing, and is listed separately
+        rather than counted as a pass. Keep it that way: a silently unapplied mutation
+        looks exactly like a behaviour nobody broke.
 
         Line endings are normalised per file before matching. This repo has both -- the
         newer Private/*.ps1 are LF, Config.ps1 and Phases.ps1 are CRLF -- and a multi-line
@@ -38,7 +54,9 @@
         mid-run is always recoverable with `git checkout -- tools/pn-pipeline`.
 
         Run from tools/pn-pipeline:
-            powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\mutate-quarantine.ps1"
+            powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
+
+        Takes about ten minutes: every mutation runs five test files.
 #>
 [CmdletBinding()]
 param()
@@ -70,6 +88,13 @@ if ($dirty.Count -gt 0) {
            "mid-run could not be undone with git. Commit or stash first.`n  " +
            ($dirty -join "`n  "))
 }
+
+# WHAT THE TREE LOOKED LIKE BEFORE. Restoring the mutated FILES is not enough: mutated
+# code RUNS, and broken code writes things. On 2026-09-12 a mutation that emptied
+# LocalMusicDownloadRoot made Ship copy three albums into tools\pn-pipeline\Artist\ --
+# Path.Combine turns an empty root into a relative path -- and they were committed by
+# accident, because the restore left every tracked file perfect and nothing looked wider.
+$before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
 foreach ($f in @($Q, $T, $C, $P, $D, $I)) {
@@ -152,6 +177,39 @@ $mutations = @(
 
     # ------------------------------------------- Transfer.ps1, the retry registration
     @{ F=$T; N='Source() does not answer for retry'; From='        if ($Name -eq $script:PnRetrySource) {'; To='        if ($false) {' }
+
+    # ================================================================================
+    # Below this line the mutations target code the 2.29.0 work did NOT write. They
+    # exist because "never been red" applies to a pre-existing test just as much, and
+    # the harness was already built. Fourteen tests were passing here without any
+    # mutation able to kill them.
+    # ================================================================================
+
+    # ---- Disk.ps1: the no-staging-dirs fallback, and Get-PnFreeBytes itself
+    @{ F=$D; N='the fallback verdict is inverted'; From='        return ((Get-PnFreeBytes -Path $Config.Root) -ge $want)'; To='        return ((Get-PnFreeBytes -Path $Config.Root) -lt $want)' }
+    @{ F=$D; N='free space always reports zero';  From='    return [long]$drive.Free'; To='    return [long]0' }
+    @{ F=$D; N='an unmounted drive throws';       From='    if ($null -eq $drive) { return [long]0 }'; To='    if ($null -eq $drive) { throw "no such drive" }' }
+    @{ F=$D; N='every path reports no volume';    From='    return $q.ToUpperInvariant()'; To='    return ''''' }
+
+    # ---- Config.ps1: the per-endpoint projection the whole fleet design rests on
+    @{ F=$C; N='endpoint keys are not projected'; From='        $out[$k] = $Endpoint[$k]'; To='        $null = $Endpoint[$k]' }
+
+    # ---- Transfer.ps1: the transfer set's cache, laziness, destination and errors
+    @{ F=$T; N='the source cache is never read';  From='        if ($this.Cache.ContainsKey($key)) { return $this.Cache[$key] }'; To='        if ($false) { return $this.Cache[$key] }' }
+    @{ F=$T; N='Built() miscounts';               From='        return $this.Cache.Count'; To='        return $this.Cache.Count + 1' }
+    @{ F=$T; N='the destination is a source';     From='        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $this.Config.Destination) `'; To='        $t = New-PnTransfer -Config (Get-PnEndpointConfig -Config $this.Config -Endpoint $this.Config.Sources[0]) `' }
+    @{ F=$T; N='an unknown source returns null';  From="            throw (`"No download source named '`$Name' in this config. Known sources: `" +"; To="            return `$null; throw (`"No download source named '`$Name' in this config. Known sources: `" +" }
+    @{ F=$T; N='the error names no known sources';From="                   ((@(`$this.SourceNames()) -join ', ')) + '.')"; To="                   '' + '.')" }
+    @{ F=$T; N='Dispose keeps its transfers';     From='        $this.Cache = @{}'; To='        ' }
+    @{ F=$T; N='Dispose never ends a scan';       From="            try { if (`$t.PSObject.Methods['EndSourceScan']) { `$t.EndSourceScan() } } catch { }"; To='            ' }
+
+    # The guard that stops a push landing relative to the working directory. Its own test
+    # is sandboxed with Push-Location, so removing this writes into that sandbox and not
+    # into the module directory -- which is what it did the first time, and how three
+    # albums reached a commit.
+    @{ F=$T; N='a push with no destination root is allowed'
+       From='        if ([string]::IsNullOrWhiteSpace($destRoot) -or -not [System.IO.Path]::IsPathRooted($destRoot)) {'
+       To  ='        if ($false) {' }
 )
 
 $killed = @{}
@@ -208,6 +266,23 @@ Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
 if ($never.Count -eq 0) { Write-Host '  (none)' }
 else { $never | ForEach-Object { Write-Host "  - $_" } }
 
+# Anything the mutated code left behind. Reported, never deleted: this cannot tell an
+# artefact of a broken push from a file the operator created while it was running, and
+# guessing wrong here destroys work. The paths are enough to clean up by hand.
+$after   = @(& git -C $mod status --porcelain -- $mod 2>$null)
+$strayed = @(Compare-Object -ReferenceObject $before -DifferenceObject $after |
+             Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject })
+
 Write-Host ''
-if ($bad.Count -eq 0 -and $never.Count -eq 0) { Write-Host 'CLEAN.' -ForegroundColor Green }
+Write-Host '== files the mutated code left behind =='
+if ($strayed.Count -eq 0) { Write-Host '  (none)' }
+else {
+    $strayed | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+    Write-Host '  Broken code RUNS during this. Check these before committing anything.'
+}
+
+Write-Host ''
+if ($bad.Count -eq 0 -and $never.Count -eq 0 -and $strayed.Count -eq 0) {
+    Write-Host 'CLEAN.' -ForegroundColor Green
+}
 else { Write-Host 'GAPS ABOVE.' -ForegroundColor Yellow }
