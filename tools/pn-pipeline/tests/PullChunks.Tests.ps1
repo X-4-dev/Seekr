@@ -264,3 +264,86 @@ Describe 'Chunked, committed Pull' {
         $n | Should -BeGreaterThan 0
     }
 }
+
+Describe 'Claims this batch never recorded, across stacks' {
+    BeforeEach {
+        $script:root   = Join-Path $TestDrive ('u' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:cfg    = New-PullConfig -Root $script:root
+        $script:stack1 = $script:cfg.Sources[0].LocalCompletedRoot
+        $script:stack2 = Join-Path $script:root 'stack2'
+        New-Item -ItemType Directory -Path $script:stack2 -Force | Out-Null
+        $script:cfg['Sources'] = @($script:cfg.Sources[0],
+                                   @{ Name = 'stack2'; CompletedPath = $script:stack2; LocalCompletedRoot = $script:stack2 })
+        foreach ($i in 1..2) { New-PnTestAlbum -Path (Join-Path $script:stack1 "Artist$i\Album") -Size 100 }
+    }
+
+    It 'returns an unrecorded claim on a stack with no album in the batch before the first transfer' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; s2 = $script:stack2 } {
+            param($c, $s2)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $slotsBefore = @($m.Albums | ForEach-Object { "$($_.RelPath)=$($_.ClaimSlot)" } | Sort-Object)
+                # A claim whose reply was lost: it landed in THIS batch's directory on stack2,
+                # the manifest never heard of it, and stack2 has no album in this batch -- so
+                # the end-of-Pull cleanup, which visits stacks by their manifest albums, never
+                # looked there. The album was hidden from every pipeline until the next Assemble.
+                # Created HERE, after Assemble, so it is not in the manifest -- and inline, because
+                # the test helpers are not visible inside InModuleScope.
+                $strayDir = [IO.Path]::Combine($s2, 'Stray', 'Album')
+                [void][IO.Directory]::CreateDirectory($strayDir)
+                [IO.File]::WriteAllBytes([IO.Path]::Combine($strayDir, '01.mp3'), (New-Object byte[] 100))
+                $id = Get-PnPipelineIdentity -Config $c
+                $null = Invoke-PnLocalClaim -Root $s2 -Name $id.Name -Token $id.Token -BatchId $m.BatchId `
+                    -Items @([PSCustomObject]@{ Slot = 'a0099'; RelPath = 'Stray\Album' })
+
+                $script:strayBackAtTransfer = $null
+                $t = $set.Source('stack1')
+                $t | Add-Member NoteProperty StrayProbe (Join-Path $s2 'Stray\Album\01.mp3') -Force
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    if ($null -eq $script:strayBackAtTransfer) { $script:strayBackAtTransfer = (Test-Path -LiteralPath $this.StrayProbe) }
+                    @(@($Items) | ForEach-Object {
+                        $src = [IO.Path]::Combine($this.Config.LocalCompletedRoot, ([string]$_.RemoteRelPath -replace '/', '\'))
+                        Copy-PnDirectoryFile -SourcePath $src -DestinationPath $_.LocalDir
+                        [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Reason = ''
+                                           Success = (Test-PnCopyVerified -SourcePath $src -DestinationPath $_.LocalDir) }
+                    })
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{
+                    Pull = $p; BackAtTransfer = $script:strayBackAtTransfer; Batch = $m.BatchId; Name = $id.Name
+                    SlotsBefore = $slotsBefore
+                    SlotsAfter  = @($m.Albums | ForEach-Object { "$($_.RelPath)=$($_.ClaimSlot)" } | Sort-Object) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $r.BackAtTransfer | Should -BeTrue -Because 'the stray album is released when Pull starts, not hours later'
+        Test-Path -LiteralPath (Join-Path $script:stack2 'Stray\Album\01.mp3') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:stack2 ".pn-claim\$($r.Name)\$($r.Batch)") | Should -BeFalse
+        # A release that also touched stack1 would hand back this batch's RECORDED claims, and
+        # Pull would quietly re-claim them under new slot numbers -- still shipping, but after
+        # a window in which another pipeline could take them. The slots must not move.
+        @($r.SlotsAfter) | Should -Be @($r.SlotsBefore)
+    }
+
+    It 'cleans every stack at the end of Pull even when one stack''s cleanup throws' {
+        foreach ($i in 3..4) { New-PnTestAlbum -Path (Join-Path $script:stack2 "Artist$i\Album") -Size 100 }
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod CleanClaimBatch { param($pName, $pBatch, $pDone, $pKeep, $pCap) throw 'stack1 went away' } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Batch = $m.BatchId; Name = (Get-PnPipelineIdentity -Config $c).Name
+                                   Stack2Albums = @($m.Albums | Where-Object { $_.Source -eq 'stack2' }).Count }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $r.Stack2Albums | Should -Be 2
+        Test-Path -LiteralPath (Join-Path $script:stack2 ".pn-claim\$($r.Name)\$($r.Batch)") |
+            Should -BeFalse -Because 'stack1 failing its cleanup must not stop stack2 being cleaned'
+    }
+}

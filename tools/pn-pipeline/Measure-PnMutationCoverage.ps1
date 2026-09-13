@@ -250,6 +250,10 @@ $mutations = @(
     @{ F=$CF; N='exhaustion ignores the evidence rule'; From='        if ($evidence) {'; To='        if ($true) {'; Tests=$tPull }
     @{ F=$P;  N='a local copy skips the commit';       From='                if ($a.ClaimRelPath -and ($viaPull -or $isLocalComplete[$id])) { [void]$claimedOk.Add($a) }'; To='                if ($a.ClaimRelPath -and $viaPull) { [void]$claimedOk.Add($a) } elseif ($isLocalComplete[$id]) { Add-PnManifestProperty -Manifest $a -Name ''Committed'' -Value $true }'; Tests=$tPull }
     @{ F=$P;  N='a ceded commit is treated as a failure'; From="                elseif (`$v -eq 'CEDED') {"; To='                elseif ($false) {'; Tests=$tPull }
+    # Claims a batch never recorded, on stacks with no album in it.
+    @{ F=$P;  N='unrecorded claims wait for the end of Pull'; From='    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest'; To='    $null = $null'; Tests=$tPull }
+    @{ F=$CF; N='unrecorded-claim release touches stacks with albums'; From='        if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }'; To='        if ($src -eq $script:PnRetrySource) { continue }'; Tests=$tPull }
+    @{ F=$CF; N='one stack''s cleanup failure stops the rest'; From='        catch { Write-PnLog -Config $Config -Level ''WARN'' -Event ''pull'' -Batch $Manifest.BatchId -Message "could not clean up this batch''s claims on ''$src'' (the next Assemble retries): $($_.Exception.Message)" }'; To='        catch { throw }'; Tests=$tPull }
 )
 
 $killed = @{}

@@ -399,6 +399,11 @@ function Invoke-PnPullPhase {
     $claimCache  = @{}
     $identity    = $null
 
+    # FIRST: a stack with no recorded claim in this batch may still hold one whose reply was
+    # lost, hiding its album from every pipeline. Nothing there is this pipeline's; give it
+    # back now rather than at the end of Pull or the next Assemble.
+    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
+
     $chunkGB = [double]$Config['PullChunkGB']
     if ($chunkGB -le 0) { $chunkGB = 10 }
     $chunkBytes = [long]($chunkGB * 1GB)

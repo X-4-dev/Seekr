@@ -692,21 +692,82 @@ function Invoke-PnPullCleanup {
     $identity = $null
     foreach ($grp in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot } | Group-Object -Property { Get-PnAlbumSource -Album $_ })) {
         $src = [string]$grp.Name
-        $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
-        if ($null -eq $t) { continue }
-        if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
-        $done = [string[]]@($grp.Group | Where-Object { $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
-        $keep = [string[]]@($grp.Group | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
-        $r = $t.CleanClaimBatch($identity.Name, $Manifest.BatchId, $done, $keep, (Get-PnClaimCap -Config $Config))
-        if (@($r.Left).Count -gt 0) {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
-                "$(@($r.Left).Count) committed album(s) on '$src' still hold files that would not delete; " +
-                "the next Assemble tries again: " + ((@($r.Left) -join ', ')))
+        # PER STACK: one stack that throws must not stop the others being cleaned.
+        try {
+            $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
+            if ($null -eq $t) { continue }
+            if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
+            $done = [string[]]@($grp.Group | Where-Object { $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
+            $keep = [string[]]@($grp.Group | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed } | ForEach-Object { [string]$_.ClaimSlot })
+            $r = $t.CleanClaimBatch($identity.Name, $Manifest.BatchId, $done, $keep, (Get-PnClaimCap -Config $Config))
+            if (@($r.Left).Count -gt 0) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "$(@($r.Left).Count) committed album(s) on '$src' still hold files that would not delete; " +
+                    "the next Assemble tries again: " + ((@($r.Left) -join ', ')))
+            }
+            $stray = @($r.Released | Where-Object { $_.Verdict -eq 'RELEASED' })
+            if ($stray.Count -gt 0) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "released $($stray.Count) claim(s) on '$src' this batch never recorded (a claim reply was lost)")
+            }
         }
-        $stray = @($r.Released | Where-Object { $_.Verdict -eq 'RELEASED' })
-        if ($stray.Count -gt 0) {
+        catch { Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message "could not clean up this batch's claims on '$src' (the next Assemble retries): $($_.Exception.Message)" }
+    }
+
+    # The stacks the loop above never visits: no recorded claim of this batch is on them. The
+    # second pass of Invoke-PnReleaseUnrecordedClaims -- the first ran when Pull started.
+    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
+}
+
+function Invoke-PnReleaseUnrecordedClaims {
+    <#
+        This batch's claim directory on a stack with NO recorded claim in the manifest holds
+        nothing this pipeline owns. An Assemble round that won nothing there left the
+        directory behind, and a claim whose reply was lost left an ALBUM in a slot nobody
+        recorded -- hidden from every pipeline, because Invoke-PnPullCleanup visits stacks by
+        their manifest albums, until this pipeline's next Assemble reconciled it.
+
+        Pull runs this when it STARTS, so such an album is back on its stack within seconds,
+        and again at its end, so a stack that could not be reached at the start is asked once
+        more. The partition is exact: a stack with any recorded claim is Invoke-PnPullCleanup's,
+        with the manifest's Done and Keep. Releasing THERE with nothing kept would hand this
+        batch's own claims back to the stack.
+
+        Transfers are resolved WITHOUT Get-PnClaimingTransfer's per-Pull cache, which would
+        remember a failed probe from the start and skip the stack at the end.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$TransferSet,
+        [Parameter(Mandatory)][object]$Manifest
+    )
+    $withClaims = @{}
+    foreach ($a in @(@($Manifest.Albums) | Where-Object { $_.ClaimSlot })) {
+        $withClaims[[string](Get-PnAlbumSource -Album $a)] = $true
+    }
+    $identity = $null
+    foreach ($src in @($TransferSet.SourceNames())) {
+        if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }
+        try {
+            $t = $TransferSet.Source($src)
+            if (-not (Test-PnTransferClaims -Transfer $t)) { continue }
+            if (-not $t.SupportsClaims()) { continue }
+            if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
+            $r = $t.CleanClaimBatch($identity.Name, $Manifest.BatchId, [string[]]@(), [string[]]@(), (Get-PnClaimCap -Config $Config))
+            $back = @($r.Released | Where-Object { $_.Verdict -eq 'RELEASED' })
+            if ($back.Count -gt 0) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "released $($back.Count) claim(s) on '$src' that this batch never recorded (a claim reply was lost); " +
+                    "those album(s) are back on the stack for any pipeline")
+            }
+            foreach ($x in @($r.Released | Where-Object { $_.Verdict -eq 'STUCK' -or $_.Verdict -eq 'NOREL' })) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "an unrecorded claim $($x.Key) on '$src' could not go back to its original path ($($x.Verdict) $($x.Extra))")
+            }
+        }
+        catch {
             Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
-                "released $($stray.Count) claim(s) on '$src' this batch never recorded (a claim reply was lost)")
+                "could not check '$src' for claims this batch never recorded (retried at the end of Pull and by the next Assemble): $($_.Exception.Message)")
         }
     }
 }
