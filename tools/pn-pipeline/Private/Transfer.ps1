@@ -284,6 +284,7 @@ function New-PnTransferSet {
             # a no-op on the Local seam and idempotent on the WinSCP one. Swallowed per
             # transfer so one wedged session cannot strand the others.
             try { if ($t.PSObject.Methods['EndSourceScan']) { $t.EndSourceScan() } } catch { }
+            try { if ($t.PSObject.Methods['EndTouch']) { $t.EndTouch() } } catch { }
         }
         $this.Cache = @{}
     }
@@ -1772,6 +1773,129 @@ function New-PnWinScpTransfer {
             return $true
         }
         finally { $s.Dispose() }
+    }
+
+    # --- claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md) ---
+    # Every method follows the scan-pin idiom: use the pinned session if there is one, else
+    # open and dispose its own. The TOUCH uses a session of its own, because it runs from
+    # the transfer pool's wait loop while the pool's workers hold theirs and Pull must not
+    # pin ScanSession around PullAlbums (Phases.Tests.ps1 pins that pair to one per phase).
+    $obj | Add-Member -MemberType NoteProperty -Name ClaimCapable -Value $null
+    $obj | Add-Member -MemberType NoteProperty -Name TouchSession -Value $null
+
+    $obj | Add-Member -MemberType ScriptMethod -Name WithClaimSession -Value {
+        param([scriptblock]$Body)
+        $s = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try { return (& $Body $s ([string]$this.Config.CompletedPath)) }
+        finally { if ($own) { $s.Dispose() } }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value {
+        if ($this.NoRemoteShell) { return $false }
+        if ($null -ne $this.ClaimCapable) { return [bool]$this.ClaimCapable }
+        try {
+            $text = $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteText -Session $s -Command (Get-PnClaimCapabilityCommand) })
+        }
+        catch { return $false }   # an outage is not a verdict about the server; ask again next time
+        if ($text -notmatch 'PN_CAP_DONE') { return $false }
+        $this.ClaimCapable = ($text -match 'PN_CLAIM_CAP_OK')
+        return [bool]$this.ClaimCapable
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Value {
+        param([string]$Name, [string]$Token, [string]$BatchId, [object[]]$Items)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteClaim -Session $s -Root $root -Name $Name -Token $Token -BatchId $BatchId -Items $Items })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SlotStates -Value {
+        param([string]$Name, [string]$BatchId, [object[]]$Items)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteSlotState -Session $s -Root $root -Name $Name -BatchId $BatchId -Items $Items })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name CommitAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots `
+                -Allowed @('COMMITTED', 'COMMITTED_LEFT', 'ALREADY', 'FAILED', 'CEDED') `
+                -Build { param($x) Get-PnCommitCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReleaseAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots -Objects `
+                -Allowed @('RELEASED', 'GONE', 'STUCK', 'NOREL') `
+                -Build { param($x) Get-PnReleaseCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x -Cap $Cap } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name FailAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots -Objects `
+                -Allowed @('MOVED', 'FAILED', 'GONE') `
+                -Build { param($x) Get-PnFailCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListClaims -Value {
+        return $this.WithClaimSession({ param($s, $root)
+            ConvertFrom-PnClaimListing -Output (Invoke-PnRemoteTextSafe -Session $s -Command (Get-PnClaimListCommand -Root $root)) })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReapBatch -Value {
+        param([string]$Other, [string]$BatchId, [int]$Minutes, [int]$ExpireMinutes, [int]$Cap, [bool]$Force)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteReap -Session $s -Root $root -Other $Other -BatchId $BatchId -Minutes $Minutes `
+                -ExpireMinutes $ExpireMinutes -Cap $Cap -Force $Force })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Value {
+        param([string]$Name, [string]$Token, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteReconcile -Session $s -Root $root -Name $Name -Token $Token -Cap $Cap })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireFailed -Value {
+        param([int]$Days)
+        return $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteExpireFailed -Session $s -Root $root -Days $Days })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireOwner -Value {
+        param([string]$Other, [int]$Minutes, [bool]$Force)
+        return $this.WithClaimSession({ param($s, $root)
+            (Invoke-PnRemoteTextSafe -Session $s -Command (Get-PnExpireOwnerCommand -Root $root -Other $Other -Minutes $Minutes -Force:$Force)) -match 'OWNER_EXPIRED' })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name TouchClaim -Value {
+        param([string]$Name, [string]$BatchId)
+        try {
+            if ($null -eq $this.TouchSession) { $this.TouchSession = $this.OpenSession() }
+            $text = Invoke-PnRemoteText -Session $this.TouchSession -Command (Get-PnTouchCommand -Root ([string]$this.Config.CompletedPath) -Name $Name -BatchId $BatchId)
+            return ($text -match 'PN_TOUCHED')
+        }
+        catch {
+            # A touch that fails costs, at worst, wasted transfer (spec I5). Never throw into
+            # the pool's wait loop; drop the session so the next touch reconnects.
+            try { if ($null -ne $this.TouchSession) { $this.TouchSession.Dispose() } } catch { }
+            $this.TouchSession = $null
+            return $false
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name EndTouch -Value {
+        if ($null -ne $this.TouchSession) {
+            try { $this.TouchSession.Dispose() } catch { }
+            $this.TouchSession = $null
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name CleanClaimBatch -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Done, [string[]]$Keep, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteCleanup -Session $s -Root $root -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap })
     }
 
     return $obj
