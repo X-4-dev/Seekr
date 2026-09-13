@@ -93,9 +93,20 @@ function Invoke-PnAssemblePhase {
         $retiredNames = @((Get-PnRetired).Keys)
     }
 
+    # CLAIM MAINTENANCE BEFORE SELECTION (claims spec 5.4 steps 1-2): this pipeline's own
+    # orphaned claims go back, other pipelines' stale ones are released and .pn-failed
+    # expires -- before anything is listed, so what it frees is in THIS batch.
+    try {
+        $claimCtx = Invoke-PnClaimMaintenance -Config $Config -TransferSet $TransferSet -RetiredSources $retiredNames
+    }
+    catch {
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "claim maintenance failed: $($_.Exception.Message)")
+    }
+
     try {
         $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
-                                       -OnProgress $onProgress -RetiredSources $retiredNames
+                                       -OnProgress $onProgress -RetiredSources $retiredNames `
+                                       -ClaimHeld $claimCtx.Held
     }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
 
@@ -244,6 +255,10 @@ function Invoke-PnAssemblePhase {
         }
     }
 
+    if ($selected.Count -eq 0 -and $claimCtx.Refused.Count -gt 0) {
+        Write-PnClaimRefusals -Config $Config -Context $claimCtx
+    }
+
     if ($selected.Count -eq 0) {
         # NOT IDLE when nothing answered. An empty batch has two causes that look
         # identical from here -- every source is empty, or every source is unreachable --
@@ -318,7 +333,31 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
     }
 
-    $batchId  = New-PnBatchId -Now $Now
+    $batchId = New-PnBatchId -Now $Now
+
+    # CLAIM what was selected (claims spec 5.4 steps 5-7). Only a won album enters the
+    # manifest; an unclaimed source (the retry source, a transfer without claims) passes
+    # through unchanged.
+    $claim    = Invoke-PnAssembleClaims -Config $Config -TransferSet $TransferSet -Units $selected `
+                                        -BatchId $batchId -Context $claimCtx
+    $selected = @($claim.Units)
+    if ($claim.Lost -gt 0) {
+        $selected = @(Invoke-PnAssembleRefill -Config $Config -TransferSet $TransferSet -Won $selected `
+                          -BatchId $batchId -Context $claimCtx -NextSlot $claim.NextSlot `
+                          -RetiredSources $retiredNames -FirstLost $claim.Lost)
+    }
+    Write-PnClaimRefusals -Config $Config -Context $claimCtx
+
+    if ($selected.Count -eq 0) {
+        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message (
+                "claiming was refused on: " + ((@($claimCtx.Refused.Keys) | Sort-Object) -join ', ')))
+        }
+        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'every selected album was claimed by another pipeline')
+    }
+    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    $bytes  = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+
     $manifest = New-PnManifest -BatchId $batchId -Units $selected -Now $Now
     Save-PnManifest -Config $Config -Manifest $manifest
 

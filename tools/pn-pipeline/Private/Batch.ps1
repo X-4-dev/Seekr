@@ -150,7 +150,14 @@ function Get-PnBatchSelection {
         [scriptblock]$OnProgress,
         # Sources PN has FINISHED with: departed, drained, and never to be contacted
         # again until Seekr reports them present. See Invoke-PnAssemblePhase.
-        [string[]]$RetiredSources = @()
+        [string[]]$RetiredSources = @(),
+        # What a first claim round already WON, so a refill fills the remainder of the batch
+        # rather than a fresh budget (claims spec 5.4 step 7).
+        [int]$TracksSoFar = 0,
+        [long]$BytesSoFar = 0,
+        # Source -> $true when any pipeline holds claims or committed content on it. Such a
+        # host is NOT drained, whatever its listing says (claims spec 5.9).
+        [hashtable]$ClaimHeld = @{}
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -180,8 +187,8 @@ function Get-PnBatchSelection {
     # had no room for: it looks exactly like 'empty' and means the opposite.
     $suspect     = New-Object System.Collections.ArrayList
 
-    $tracks   = 0
-    $bytes    = [long]0
+    $tracks   = $TracksSoFar
+    $bytes    = [long]$BytesSoFar
     $answered = 0
     $target   = [int]$Config.BatchTargetTracks
     $maxB     = [long]$Config.BatchMaxGB * 1GB
@@ -305,7 +312,8 @@ function Get-PnBatchSelection {
         # departed, so nothing about it belongs in either list.
         if ($isRetry) { continue }
 
-        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0) {
+        $heldHere = ($ClaimHeld.ContainsKey([string]$name) -and [bool]$ClaimHeld[[string]$name])
+        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0 -and -not $heldHere) {
             if ($unparsed -gt 0 -or $files -gt 0) {
                 [void]$suspect.Add([string]$name)
                 $reasons[[string]$name] = (

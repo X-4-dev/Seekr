@@ -1,0 +1,163 @@
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+    . "$PSScriptRoot\ClaimTestHelpers.ps1"
+
+    function New-ClaimFleetConfig {
+        param([string]$Root, [string]$Name = 'pnA', [int]$Target = 500)
+        $cfg = @{
+            Root = $Root
+            BatchesDir = (Join-Path $Root 'batches'); FailedDir = (Join-Path $Root 'failed')
+            StateDir = (Join-Path $Root 'state'); LogDir = (Join-Path $Root 'logs')
+            PnInputDir = (Join-Path $Root 'in'); PnOutputDir = (Join-Path $Root 'out')
+            NtfyUrl = ''; BatchTargetTracks = $Target; BatchMaxGB = 60; DiskMarginGB = 0
+            MaxTransientAttempts = 3; CleanEmptySourceDirs = $true; MaxAlbumDisambiguation = 20
+            PipelineName = $Name; ClaimReleaseMinutes = 30; PullChunkGB = 10; StackFailedRetentionDays = 7
+        }
+        $stack = Join-Path $Root 'stack1'
+        $cfg['Sources'] = @(@{ Name = 'stack1'; CompletedPath = $stack; LocalCompletedRoot = $stack })
+        $dest = Join-Path $Root 'dest'
+        $cfg['Destination'] = @{ MusicDownloadPath = $dest; LocalMusicDownloadRoot = $dest }
+        foreach ($d in @($cfg.BatchesDir, $cfg.FailedDir, $cfg.StateDir, $cfg.LogDir, $cfg.PnInputDir, $cfg.PnOutputDir, $stack, $dest)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+        }
+        return $cfg
+    }
+
+    function Invoke-ClaimAssemble {
+        param([hashtable]$Config)
+        InModuleScope PnPipeline -Parameters @{ c = $Config } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date) } finally { $set.Dispose() }
+        }
+    }
+
+    function Get-ClaimLog {
+        param([hashtable]$Config)
+        $p = Join-Path $Config.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log"
+        if (Test-Path -LiteralPath $p) { return (Get-Content -LiteralPath $p -Raw) }
+        return ''
+    }
+}
+
+Describe 'Assemble claims what it selects' {
+    BeforeEach {
+        $script:root  = Join-Path $TestDrive ('a' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:cfg   = New-ClaimFleetConfig -Root $script:root
+        $script:stack = $script:cfg.Sources[0].LocalCompletedRoot
+        foreach ($i in 1..4) { New-PnTestAlbum -Path (Join-Path $script:stack "Artist$i\Album") }
+    }
+
+    It 'claims every selected album into a numbered slot and records it on the manifest' {
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        $r.Outcome | Should -Be 'ok'
+        $albums = @($r.Manifest.Albums)
+        $albums.Count | Should -Be 4
+        foreach ($a in $albums) {
+            $a.ClaimSlot | Should -Match '^a\d{4}$'
+            $a.ClaimRelPath | Should -Be ".pn-claim/pnA/$($r.Manifest.BatchId)/$($a.ClaimSlot)"
+            Test-Path -LiteralPath (Join-Path $script:stack ($a.ClaimRelPath -replace '/', '\')) | Should -BeTrue
+        }
+        @(Get-ChildItem -LiteralPath $script:stack -Directory | Where-Object { $_.Name -like 'Artist*' } |
+          ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory }).Count | Should -Be 0
+        [IO.File]::ReadAllText((Join-Path $script:cfg.StateDir "claim-slot-$($r.Manifest.BatchId)")).Trim() | Should -Be '5'
+    }
+
+    It 'claims a flat album and the album beneath it, child first' {
+        New-PnTestAlbum -Path (Join-Path $script:stack 'Solo')
+        New-PnTestAlbum -Path (Join-Path $script:stack 'Solo\Live')
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        @($r.Manifest.Albums | Where-Object { $_.RelPath -eq 'Solo' -or $_.RelPath -eq 'Solo\Live' }).Count | Should -Be 2
+        @($r.Manifest.Albums | Where-Object { -not $_.ClaimSlot }).Count | Should -Be 0
+    }
+
+    It 'returns its own orphaned claims before selecting, and selects them again' {
+        $null = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; s = $script:stack } {
+            param($c, $s)
+            $id = Get-PnPipelineIdentity -Config $c
+            Invoke-PnLocalClaim -Root $s -Name $id.Name -Token $id.Token -BatchId 'OLD' `
+                -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = 'Artist1\Album' })
+        }
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        @($r.Manifest.Albums).Count | Should -Be 4
+        Test-Path -LiteralPath (Join-Path $script:stack '.pn-claim\pnA\OLD') | Should -BeFalse
+        (Get-ClaimLog -Config $script:cfg) | Should -Match 'orphaned claim'
+    }
+
+    It 'reaps another pipeline''s stale claims before selecting, and gathers those albums' {
+        $null = InModuleScope PnPipeline -Parameters @{ s = $script:stack } {
+            param($s)
+            Invoke-PnLocalClaim -Root $s -Name 'pnB' -Token ('b' * 32) -BatchId 'B9' `
+                -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = 'Artist1\Album' }, [PSCustomObject]@{ Slot = 'a0002'; RelPath = 'Artist2\Album' })
+        }
+        Set-PnTestDirAge -Path (Join-Path $script:stack '.pn-claim\pnB\B9') -Minutes 120
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        @($r.Manifest.Albums).Count | Should -Be 4
+        (Get-ClaimLog -Config $script:cfg) | Should -Match "released 2 claim\(s\).*pipeline 'pnB'"
+    }
+
+    It 'leaves another pipeline''s FRESH claims alone' {
+        $null = InModuleScope PnPipeline -Parameters @{ s = $script:stack } {
+            param($s)
+            Invoke-PnLocalClaim -Root $s -Name 'pnB' -Token ('b' * 32) -BatchId 'B9' `
+                -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = 'Artist1\Album' })
+        }
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        @($r.Manifest.Albums).Count | Should -Be 3
+        Test-Path -LiteralPath (Join-Path $script:stack '.pn-claim\pnB\B9\a0001') | Should -BeTrue
+    }
+
+    It 'refuses a source whose claim directory another token owns, loudly' {
+        New-Item -ItemType Directory -Path (Join-Path $script:stack ('.pn-claim\pnA\.owner-' + ('f' * 32))) -Force | Out-Null
+        $r = Invoke-ClaimAssemble -Config $script:cfg
+        $r.Success | Should -BeFalse
+        $r.Outcome | Should -Be 'transient'
+        (Get-ClaimLog -Config $script:cfg) | Should -Match "source 'stack1' was NOT gathered from"
+        Test-Path -LiteralPath (Join-Path $script:stack 'Artist1\Album\01.mp3') | Should -BeTrue
+    }
+
+    It 'loses a same-moment race, refills exactly once, and keeps only what it won' {
+        $out = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; s = $script:stack } {
+            param($c, $s)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $script:claimSnap = Get-PnBatchSelection -Config $c -TransferSet $set
+                # Another pipeline takes two of the listed albums after this one listed them.
+                $null = Invoke-PnLocalClaim -Root $s -Name 'pnB' -Token ('b' * 32) -BatchId 'B9' `
+                    -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = 'Artist1\Album' }, [PSCustomObject]@{ Slot = 'a0002'; RelPath = 'Artist2\Album' })
+                $script:claimCalls = 0
+                Mock Get-PnBatchSelection {
+                    $script:claimCalls++
+                    if ($script:claimCalls -eq 1) { return $script:claimSnap }
+                    return [PSCustomObject]@{ Source = 'walk'; Units = @(); Unstageable = @(); SkippedSources = @()
+                        FaultedSources = @(); SkippedReasons = @{}; EmptySources = @(); SuspectSources = @()
+                        AnsweredSources = @('stack1'); SourcesAnswered = 1 }
+                }
+                $r = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)
+                [PSCustomObject]@{ Result = $r; Calls = $script:claimCalls }
+            }
+            finally { $set.Dispose() }
+        }
+        $out.Calls | Should -Be 2 -Because 'exactly one refill round'
+        @($out.Result.Manifest.Albums).Count | Should -Be 2
+        (Get-ClaimLog -Config $script:cfg) | Should -Match 'another pipeline claimed 2 album\(s\) first'
+    }
+}
+
+Describe 'Get-PnBatchSelection and held claims' {
+    It 'does not call a source empty while claims are held on it' {
+        $root = Join-Path $TestDrive 'held'
+        $cfg  = New-ClaimFleetConfig -Root $root
+        $sel = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                [PSCustomObject]@{
+                    Plain = (Get-PnBatchSelection -Config $c -TransferSet $set)
+                    Held  = (Get-PnBatchSelection -Config $c -TransferSet $set -ClaimHeld @{ stack1 = $true }) }
+            } finally { $set.Dispose() }
+        }
+        @($sel.Plain.EmptySources) | Should -Be @('stack1')
+        @($sel.Held.EmptySources).Count | Should -Be 0
+    }
+}
