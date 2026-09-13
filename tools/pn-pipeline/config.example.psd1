@@ -178,6 +178,19 @@
     # anything holding a file is left alone. Set to $false to leave the source untouched.
     CleanEmptySourceDirs = $true
 
+    # --- Running more than one pipeline ---------------------------------------
+    # Every box gathering from the same stacks needs a DIFFERENT PipelineName (it
+    # defaults to the computer name). Two boxes with one name refuse to claim anything
+    # and alert, rather than sharing claims. Albums are claimed by renaming them into
+    # <CompletedPath>/.pn-claim/<PipelineName>/ on the stack.
+    # PipelineName             = 'pn1'
+    # A pipeline whose claims sit untouched this long has them returned by any other.
+    # ClaimReleaseMinutes      = 30
+    # Pull commits and deletes from the stack every this-many GB, not at the end.
+    # PullChunkGB              = 10
+    # Albums no pipeline could pull wait in <CompletedPath>/.pn-failed this long.
+    # StackFailedRetentionDays = 7
+
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
 

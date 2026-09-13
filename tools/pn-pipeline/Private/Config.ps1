@@ -107,15 +107,53 @@ function Get-PnConfig {
         SeekrUrl             = ''
         SeekrApiKey          = ''
         SeekrTimeoutSeconds  = 10
+        # Parallel pipelines (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md).
+        # PipelineName names this box's claim directory on every stack; empty means the
+        # computer name, resolved below. ClaimReleaseMinutes is how long another pipeline's
+        # claims may sit untouched before any pipeline returns them -- a waste/space trade,
+        # never a correctness knob (spec I5). PullChunkGB is how much Pull moves before it
+        # commits and frees that space on the stack. StackFailedRetentionDays is how long an
+        # album no pipeline could pull stays in .pn-failed; 0 keeps it for ever.
+        PipelineName             = ''
+        ClaimReleaseMinutes      = 30
+        PullChunkGB              = 10
+        StackFailedRetentionDays = 7
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$raw['PipelineName'])) {
+        $raw['PipelineName'] = [string]$env:COMPUTERNAME
+    }
+    $nameProblem = Get-PnPipelineNameProblem -Name ([string]$raw['PipelineName'])
+    if ($nameProblem) { throw $nameProblem }
+    if ([double]$raw['PullChunkGB'] -le 0) {
+        throw "PullChunkGB must be greater than 0 (it is $($raw['PullChunkGB']))."
+    }
+    if ([int]$raw['ClaimReleaseMinutes'] -lt 0 -or [int]$raw['StackFailedRetentionDays'] -lt 0) {
+        throw 'ClaimReleaseMinutes and StackFailedRetentionDays must not be negative.'
     }
 
     # AFTER the defaults, deliberately: a source inherits its connection from the top
     # level, and inheriting before SshPort/SshProtocol/SshTimeoutSeconds are defaulted
     # would hand every source a null port.
     Resolve-PnSourceTopology -Config $raw
+
+    # A claim root is placed in `find -path` patterns and shell globs, where * ? [ ] are
+    # metacharacters. Refused rather than escaped: no real completed root needs them.
+    # NOT backslash: a Local-transfer config legitimately carries a Windows path here, and
+    # the remote commands already refuse any root that does not start with '/'.
+    $roots = @([string]$raw['CompletedPath'])
+    foreach ($s in @($raw['Sources'])) {
+        if ($null -eq $s) { continue }
+        if ($s -is [hashtable]) { $roots += [string]$s['CompletedPath'] }
+        else { $roots += [string]$s.CompletedPath }
+    }
+    foreach ($r in $roots) {
+        if ($r -match '[\*\?\[\]]') {
+            throw "CompletedPath '$r' contains a glob character (* ? [ ]), which the claim commands cannot use safely."
+        }
+    }
 
     # The connection is NOT validated here: a Local-transfer run has no use for SSH
     # settings. New-PnTransferSet validates every endpoint when the kind is WinScp,
