@@ -72,4 +72,7 @@ $script:PnClaimUnsafe      = @{}
 $script:PnReapAlerted      = @{}
 $script:PnLastClaimRefused = ''
 
+# When Assemble last swept this pipeline's .pn-ship+ temporaries off the destination.
+$script:PnLastShipSweep = [datetime]::MinValue
+
 Export-ModuleMember -Function 'Start-PnPipeline', 'Invoke-PnCommand'

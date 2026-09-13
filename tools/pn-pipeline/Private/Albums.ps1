@@ -117,6 +117,20 @@ function Get-PnShipTempLeaf {
     return ".pn-ship+$PipelineName+$BatchId+$slot"
 }
 
+function Get-PnShipSweepCommand {
+    <#
+        Removes this pipeline's ship temporaries from the destination (claims spec 6.3).
+        -prune is correct here: this find has no -delete, so it is not under -depth. The
+        name is bounded by '+' on BOTH sides, so 'box' never matches 'box-2' or 'boxer'.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$PipelineName)
+    if ($PipelineName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') { throw "PipelineName '$PipelineName' is not safe for the ship sweep." }
+    $r = "'" + ($Root.TrimEnd('/') -replace "'", "'\''") + "'"
+    return ("if [ -d $r ]; then find $r -mindepth 1 -maxdepth 6 -type d -name '.pn-ship+$PipelineName+*' -prune " +
+            "-print -exec rm -rf -- {} + 2>/dev/null; fi; echo PN_OK")
+}
+
 function Get-PnDestinationCandidate {
     <#
         The sequence of directories an album may be shipped to, preferred first.

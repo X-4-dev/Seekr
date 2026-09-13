@@ -103,6 +103,25 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "claim maintenance failed: $($_.Exception.Message)")
     }
 
+    # This pipeline's leftover ship temporaries: with no active batch, every one is an
+    # orphan -- an abandoned batch never reaches the end of Ship. At most hourly: it opens a
+    # session to the destination, and Assemble runs every poll while the fleet is idle.
+    if (((Get-Date) - $script:PnLastShipSweep).TotalMinutes -ge 60) {
+        $script:PnLastShipSweep = Get-Date
+        try {
+            $destT = (ConvertTo-PnTransferSet -InputObject $TransferSet).Destination()
+            if ($destT.PSObject.Methods['SweepShipTemps']) {
+                $gone = [int]$destT.SweepShipTemps((Get-PnPipelineIdentity -Config $Config).Name)
+                if ($gone -gt 0) {
+                    Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "removed $gone orphaned ship temporar(ies) from the destination"
+                }
+            }
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "ship temporary sweep failed: $($_.Exception.Message)"
+        }
+    }
+
     try {
         $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
                                        -OnProgress $onProgress -RetiredSources $retiredNames `
@@ -1073,6 +1092,27 @@ function Invoke-PnShipPhase {
         }
     }
 
+    # EXCLUSIVE DESTINATION (claims spec Part B): every album is uploaded beside its
+    # destination and renamed into place. Said once per pass when the destination cannot.
+    #
+    # GUARDED. Identity needs StateDir, and a hand-built test config may have none; a
+    # transfer without the probe (a test fake) cannot rename either. Both ship the
+    # pre-2.31.0 way rather than failing the phase.
+    $shipName = ''
+    try { $shipName = (Get-PnPipelineIdentity -Config $Config).Name } catch { $shipName = '' }
+    $canRename = $false
+    if ($shipName -and $Transfer.PSObject.Methods['SupportsClaims']) {
+        try { $canRename = [bool]$Transfer.SupportsClaims() } catch { $canRename = $false }
+        if (-not $canRename) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId -Message (
+                'the destination cannot run the atomic-rename probe, so this pass ships directly into place; ' +
+                'two pipelines shipping one Artist\Album at the same moment could merge them')
+        }
+    }
+    $shipIndex = @{}
+    $idx = 0
+    foreach ($mA in @($Manifest.Albums)) { $idx++; $shipIndex[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $mA) -RelPath $mA.RelPath)] = $idx }
+
     # Same shape as Pull: move the bytes concurrently, then do all the bookkeeping here.
     $wanted = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
@@ -1156,10 +1196,16 @@ function Invoke-PnShipPhase {
         # verdict map applies one transfer's outcome to both -- so the second is marked
         # shipped without ever being sent, and is neither retried nor quarantined. The
         # same shape Set-PnAlbumStatus was keyed against; this is the other half of it.
+        $shipKeyId = Get-PnAlbumIdentity -Source $albSource -RelPath $a.RelPath
+        $shipLeaf  = ''
+        if ($canRename) {
+            $shipLeaf = Get-PnShipTempLeaf -PipelineName $shipName -BatchId $Manifest.BatchId -Album $a -Index ([int]$shipIndex[$shipKeyId])
+        }
         [void]$wanted.Add([PSCustomObject]@{
-            RelPath = $a.RelPath; LocalDir = $outDir; Bytes = $size
-            Source  = $albSource
-            Key     = (Get-PnAlbumIdentity -Source $albSource -RelPath $a.RelPath) })
+            RelPath  = $a.RelPath; LocalDir = $outDir; Bytes = $size
+            Source   = $albSource
+            Key      = $shipKeyId
+            TempLeaf = $shipLeaf })
     }
 
     $shipped   = @{}
@@ -1364,6 +1410,16 @@ function Invoke-PnShipPhase {
     }
 
     Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
+
+    # A quarantined album's upload is waste on the destination (spec 6.3).
+    if ($canRename -and $Transfer.PSObject.Methods['RemoveShipTemp']) {
+        foreach ($qa in @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'quarantined' })) {
+            $qid  = Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $qa) -RelPath $qa.RelPath
+            $leaf = Get-PnShipTempLeaf -PipelineName $shipName -BatchId $Manifest.BatchId -Album $qa -Index ([int]$shipIndex[$qid])
+            try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }
+        }
+    }
+
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'shipped'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'ship complete' -Manifest $Manifest)
 }

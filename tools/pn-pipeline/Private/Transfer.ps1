@@ -667,6 +667,28 @@ function New-PnLocalTransfer {
         Invoke-PnLocalCleanup -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap
     }
 
+    # --- ship temporaries (claims spec Part B, 6.3), mirroring the WinSCP seam ---
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveShipTemp -Value {
+        param([string]$RelPath, [string]$TempLeaf)
+        $preferred = [System.IO.Path]::Combine([string]$this.Config.LocalMusicDownloadRoot, $RelPath)
+        $temp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($preferred), $TempLeaf)
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+        return (-not (Test-Path -LiteralPath $temp))
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
+        param([string]$PipelineName)
+        $root = [string]$this.Config.LocalMusicDownloadRoot
+        if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { return 0 }
+        $n = 0
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Depth 5 -ErrorAction SilentlyContinue |
+                         Where-Object { $_.Name.StartsWith(".pn-ship+$PipelineName+", [StringComparison]::Ordinal) })) {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $d.FullName)) { $n++ }
+        }
+        return $n
+    }
+
     return $obj
 }
 
@@ -2113,6 +2135,32 @@ function New-PnWinScpTransfer {
         param([string]$Name, [string]$BatchId, [string[]]$Done, [string[]]$Keep, [int]$Cap)
         return $this.WithClaimSession({ param($s, $root)
             Invoke-PnRemoteCleanup -Session $s -Root $root -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap })
+    }
+
+    # --- ship temporaries (claims spec Part B, 6.3) ---
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveShipTemp -Value {
+        param([string]$RelPath, [string]$TempLeaf)
+        $remote = $this.ToRemote($this.Config.MusicDownloadPath, $RelPath)
+        $temp = $remote.Substring(0, $remote.LastIndexOf('/')) + '/' + $TempLeaf
+        $s = $this.OpenSession()
+        try {
+            if (-not $s.FileExists($temp)) { return $true }
+            # A MASK, not a path: an album name with brackets would otherwise delete nothing.
+            $s.RemoveFiles([WinSCP.RemotePath]::EscapeFileMask($temp)) | Out-Null
+            return (-not $s.FileExists($temp))
+        }
+        catch { return $false }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
+        param([string]$PipelineName)
+        $s = $this.OpenSession()
+        try {
+            $out = [string]$s.ExecuteCommand((Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName)).Output
+            return @($out -split "`r?`n" | Where-Object { $_ -match '/\.pn-ship\+' }).Count
+        }
+        finally { $s.Dispose() }
     }
 
     return $obj

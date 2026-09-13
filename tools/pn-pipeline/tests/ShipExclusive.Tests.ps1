@@ -179,3 +179,93 @@ Describe 'Local seam: temp and rename, mirroring the work block' {
         [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album'
     }
 }
+
+Describe 'Temporaries always go away' {
+    It 'the sweep removes this pipeline''s temps and never another''s' {
+        $dest = Join-Path $TestDrive 'sweep'
+        foreach ($leaf in @('.pn-ship+box+B1+a0001', '.pn-ship+box-2+B1+a0001', '.pn-ship+boxer+B1+a0001')) {
+            New-Item -ItemType Directory -Path (Join-Path $dest "Artist\$leaf") -Force | Out-Null
+        }
+        $n = InModuleScope PnPipeline -Parameters @{ d = $dest } {
+            param($d) (New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $d }).SweepShipTemps('box')
+        }
+        $n | Should -Be 1
+        Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+box-2+B1+a0001') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+boxer+B1+a0001') | Should -BeTrue
+    }
+
+    It 'the WinSCP sweep command bounds the name with + on both sides' {
+        $cmd = InModuleScope PnPipeline { Get-PnShipSweepCommand -Root '/music_download' -PipelineName 'box' }
+        $cmd | Should -Match ([regex]::Escape("-name '.pn-ship+box+*'"))
+        $cmd | Should -Not -Match '\bexit\b'
+    }
+
+    It 'Ship removes the temp of an album it quarantined' {
+        $dest = Join-Path $TestDrive 'q'
+        New-Item -ItemType Directory -Path (Join-Path $dest 'Artist\.pn-ship+pnA+B1+a0001') -Force | Out-Null
+        $gone = InModuleScope PnPipeline -Parameters @{ d = $dest } {
+            param($d) (New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $d }).RemoveShipTemp('Artist\Album', '.pn-ship+pnA+B1+a0001')
+        }
+        $gone | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+pnA+B1+a0001') | Should -BeFalse
+    }
+}
+
+Describe 'Ship switches the guard on' {
+    It 'hands every album its temp leaf when the destination can rename' {
+        # Nothing else proves this. Every test above drives a seam directly, and a Ship that
+        # never set TempLeaf would ship the pre-2.31.0 way while all of them stayed green --
+        # the guard silently off. So Ship runs for real, and the destination records what
+        # each album was handed.
+        $root = Join-Path $TestDrive ('sg' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $completed = Join-Path $root 'completed'
+        $cfg = @{
+            Root = $root
+            BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+            StateDir = (Join-Path $root 'state'); LogDir = (Join-Path $root 'logs')
+            PnInputDir = (Join-Path $root '2process'); PnOutputDir = (Join-Path $root 'processed')
+            LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
+            BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5; DiskMarginGB = 0
+            StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
+            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
+        }
+        foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
+            New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
+        }
+        $album = Join-Path $completed 'Artist\One'
+        New-Item -ItemType Directory -Path $album -Force | Out-Null
+        ('a' * 40) | Set-Content (Join-Path $album '01.flac') -NoNewline
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+
+            $script:shipLeaves = New-Object System.Collections.ArrayList
+            $fake = [PSCustomObject]@{}
+            $fake | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value { $true }
+            $fake | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
+                param([object[]]$Items, [scriptblock]$OnItemDone)
+                $out = foreach ($i in @($Items)) {
+                    $leaf = ''
+                    if ($i.PSObject.Properties['TempLeaf']) { $leaf = [string]$i.TempLeaf }
+                    [void]$script:shipLeaves.Add($leaf)
+                    [PSCustomObject]@{ RelPath = $i.RelPath; Success = $true }
+                }
+                return @($out)
+            }
+            $null = Invoke-PnShipPhase -Config $c -Transfer $fake -Manifest $a.Manifest
+            [PSCustomObject]@{
+                Leaves = @($script:shipLeaves); Batch = [string]$a.Manifest.BatchId
+                Slot = [string]@($a.Manifest.Albums)[0].ClaimSlot }
+        }
+        $r.Slot | Should -Match '^a\d{4}$'
+        @($r.Leaves) | Should -Be @(".pn-ship+pnA+$($r.Batch)+$($r.Slot)")
+    }
+}
