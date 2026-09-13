@@ -1,0 +1,266 @@
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PnPipeline.psd1" -Force
+    . "$PSScriptRoot\ClaimTestHelpers.ps1"
+
+    function New-PullConfig {
+        param([string]$Root, [double]$ChunkGB = 0.0000005, [int]$Attempts = 3)
+        $cfg = @{
+            Root = $Root
+            BatchesDir = (Join-Path $Root 'batches'); FailedDir = (Join-Path $Root 'failed')
+            StateDir = (Join-Path $Root 'state'); LogDir = (Join-Path $Root 'logs')
+            PnInputDir = (Join-Path $Root 'in'); PnOutputDir = (Join-Path $Root 'out')
+            NtfyUrl = ''; BatchTargetTracks = 500; BatchMaxGB = 60; DiskMarginGB = 0
+            MaxTransientAttempts = $Attempts; CleanEmptySourceDirs = $true; MaxAlbumDisambiguation = 20
+            PipelineName = 'pnA'; ClaimReleaseMinutes = 30; PullChunkGB = $ChunkGB; StackFailedRetentionDays = 7
+        }
+        $stack = Join-Path $Root 'stack1'
+        $cfg['Sources'] = @(@{ Name = 'stack1'; CompletedPath = $stack; LocalCompletedRoot = $stack })
+        $dest = Join-Path $Root 'dest'
+        $cfg['Destination'] = @{ MusicDownloadPath = $dest; LocalMusicDownloadRoot = $dest }
+        foreach ($d in @($cfg.BatchesDir, $cfg.FailedDir, $cfg.StateDir, $cfg.LogDir, $cfg.PnInputDir, $cfg.PnOutputDir, $stack, $dest)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+        }
+        return $cfg
+    }
+}
+
+Describe 'Split-PnPullChunk' {
+    It 'puts the largest albums first and keeps each chunk within budget' {
+        # Assigned, NOT wrapped in @(): the function returns ,$list, and @(f) would be one
+        # element holding every chunk. Same pattern as BatchDelete.Tests.ps1's Split-PnBatch.
+        $chunks = InModuleScope PnPipeline {
+            $albums = @(100, 700, 300, 250, 50) | ForEach-Object { [PSCustomObject]@{ RelPath = "A$_"; Bytes = [long]$_ } }
+            Split-PnPullChunk -Albums $albums -ChunkBytes 600
+        }
+        @($chunks).Count | Should -Be 3
+        @($chunks[0])[0].Bytes | Should -Be 700 -Because 'an album larger than a chunk is a chunk on its own'
+        ([long](@($chunks[1]) | Measure-Object -Property Bytes -Sum).Sum) | Should -BeLessOrEqual 600
+    }
+
+    It 'returns nothing for nothing' {
+        $none = InModuleScope PnPipeline { Split-PnPullChunk -Albums @() -ChunkBytes 10 }
+        @($none).Count | Should -Be 0
+    }
+}
+
+Describe 'Chunked, committed Pull' {
+    BeforeEach {
+        $script:root  = Join-Path $TestDrive ('p' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:cfg   = New-PullConfig -Root $script:root
+        $script:stack = $script:cfg.Sources[0].LocalCompletedRoot
+        # Sizes descend Artist1 -> Artist4, so chunks follow that order (~537 byte budget).
+        $size = @{ 1 = 250; 2 = 200; 3 = 150; 4 = 100 }
+        foreach ($i in 1..4) { New-PnTestAlbum -Path (Join-Path $script:stack "Artist$i\Album") -Size $size[$i] }
+    }
+
+    It 'commits every chunk, frees the stack, and leaves only the owner marker' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member NoteProperty Commits (New-Object System.Collections.ArrayList) -Force
+                $t | Add-Member ScriptMethod CommitAlbums {
+                    param($Name, $BatchId, $Slots)
+                    [void]$this.Commits.Add(@($Slots).Count)
+                    Invoke-PnLocalCommit -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots)
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Commits = @($t.Commits) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        @($r.Commits).Count | Should -BeGreaterThan 1 -Because 'one commit per chunk, not one at the end'
+        @($r.Manifest.Albums | Where-Object { -not $_.Committed }).Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath (Join-Path $script:stack '.pn-claim') -Recurse -Force |
+          Where-Object { $_.Name -notmatch '^(pnA|\.owner-[0-9a-f]{32})$' }).Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath $script:stack -Force | Where-Object { $_.Name -ne '.pn-claim' }).Count | Should -Be 0
+    }
+
+    It 'keeps what earlier chunks committed when a later chunk fails' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    @(@($Items) | ForEach-Object {
+                        $ok = $false
+                        if ($_.RelPath -notlike 'Artist4*') {
+                            $src = [IO.Path]::Combine($this.Config.LocalCompletedRoot, ([string]$_.RemoteRelPath -replace '/', '\'))
+                            Copy-PnDirectoryFile -SourcePath $src -DestinationPath $_.LocalDir
+                            $ok = Test-PnCopyVerified -SourcePath $src -DestinationPath $_.LocalDir
+                        }
+                        [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $ok; Reason = 'injected' }
+                    })
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        @($r.Manifest.Albums | Where-Object { $_.Committed }).Count | Should -Be 3
+        $a4 = @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0]
+        $a4.Status | Should -Be 'pending'
+        Test-Path -LiteralPath (Join-Path $script:stack ($a4.ClaimRelPath -replace '/', '\')) | Should -BeTrue
+    }
+
+    It 'adopts a manifest written before claims existed' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $units = @(1..4 | ForEach-Object {
+                    $alb = [PSCustomObject]@{ RelPath = "Artist$_\Album"; TrackCount = 2; Bytes = [long]100; Source = 'stack1' }
+                    [PSCustomObject]@{ Name = "Artist$_"; Albums = @($alb); TrackCount = 2; Bytes = [long]100; OldestWrite = (Get-Date) } })
+                $m = New-PnManifest -BatchId 'LEGACY' -Units $units -Now (Get-Date)
+                Save-PnManifest -Config $c -Manifest $m
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        @($r.Manifest.Albums | Where-Object { $_.ClaimSlot -and $_.Committed }).Count | Should -Be 4
+    }
+
+    It 'cedes an album whose claim went elsewhere while it was down, and discards its local copy' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $a1 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist1*' })[0]
+                $root = $c.Sources[0].LocalCompletedRoot
+                # A verified local copy exists (a crash after the transfer) ...
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath $a1.RelPath
+                Copy-PnDirectoryFile -SourcePath ([IO.Path]::Combine($root, ($a1.ClaimRelPath -replace '/', '\'))) -DestinationPath $local
+                # ... then a reaper released the slot and another pipeline took and committed it.
+                $null = Invoke-PnLocalRelease -Root $root -Name 'pnA' -BatchId $m.BatchId -Slots @($a1.ClaimSlot) -Cap 5
+                $null = Invoke-PnLocalClaim -Root $root -Name 'pnB' -Token ('b' * 32) -BatchId 'X' -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = $a1.RelPath })
+                $null = Invoke-PnLocalCommit -Root $root -Name 'pnB' -BatchId 'X' -Slots @('a0001')
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; A1 = $a1; Local = $local }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $r.A1.Status | Should -Be 'ceded'
+        Test-Path -LiteralPath $r.Local | Should -BeFalse
+    }
+
+    It 'cedes at COMMIT when the slot is released between transfer and commit' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod CommitAlbums {
+                    param($Name, $BatchId, $Slots)
+                    $root = $this.Config.LocalCompletedRoot
+                    # A reaper wins the race for the first slot of every commit.
+                    $null = Invoke-PnLocalRelease -Root $root -Name $Name -BatchId $BatchId -Slots @(@($Slots)[0]) -Cap 5
+                    Invoke-PnLocalCommit -Root $root -Name $Name -BatchId $BatchId -Slots @($Slots)
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        @($r.Manifest.Albums | Where-Object Status -eq 'ceded').Count | Should -BeGreaterThan 0
+        foreach ($a in @($r.Manifest.Albums | Where-Object Status -eq 'ceded')) {
+            # A fleet source stages under _src_<name>\ (Get-PnStageRelPath).
+            Test-Path -LiteralPath (Join-Path $script:cfg.PnInputDir "_src_stack1\$($a.RelPath)") | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $script:stack "$($a.RelPath)\01.mp3") | Should -BeTrue -Because 'the album went back to the stack'
+        }
+    }
+
+    It 'sends an exhausted album to .pn-failed when another album from its source committed' {
+        $script:cfg.MaxTransientAttempts = 1
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    @(@($Items) | ForEach-Object {
+                        $ok = $false
+                        if ($_.RelPath -notlike 'Artist4*') {
+                            $src = [IO.Path]::Combine($this.Config.LocalCompletedRoot, ([string]$_.RemoteRelPath -replace '/', '\'))
+                            Copy-PnDirectoryFile -SourcePath $src -DestinationPath $_.LocalDir
+                            $ok = Test-PnCopyVerified -SourcePath $src -DestinationPath $_.LocalDir
+                        }
+                        [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $ok; Reason = 'injected' }
+                    })
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0].Status | Should -Be 'quarantined'
+        @(Get-ChildItem -LiteralPath (Join-Path $script:stack '.pn-failed') -Recurse -Filter 'pnA+*.rel').Count | Should -Be 1
+    }
+
+    It 'releases an exhausted album back when nothing from its source has committed' {
+        $script:cfg.MaxTransientAttempts = 1
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    @(@($Items) | ForEach-Object { [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $false; Reason = 'link down' } })
+                } -Force
+                $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                $m
+            } finally { $set.Dispose() }
+        }
+        @($r.Albums | Where-Object Status -eq 'quarantined').Count | Should -Be 4
+        foreach ($i in 1..4) { Test-Path -LiteralPath (Join-Path $script:stack "Artist$i\Album\01.mp3") | Should -BeTrue }
+        Test-Path -LiteralPath (Join-Path $script:stack '.pn-failed') | Should -BeFalse
+    }
+
+    It 'commits an album whose complete local copy predates this attempt, rather than releasing it' {
+        # A resumed Pull finds the bytes already staged. Skipping the TRANSFER is right;
+        # skipping the COMMIT would leave the slot on the stack, and the end-of-Pull cleanup
+        # would then hand the album back to /completed -- to be processed a second time.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $a1 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist1*' })[0]
+                $root = $c.Sources[0].LocalCompletedRoot
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath $a1.RelPath
+                Copy-PnDirectoryFile -SourcePath ([IO.Path]::Combine($root, ($a1.ClaimRelPath -replace '/', '\'))) -DestinationPath $local
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; A1 = $a1 }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $r.A1.Committed | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:stack 'Artist1\Album') | Should -BeFalse -Because 'a committed album never goes back to the stack'
+    }
+
+    It 'touches its claim while it transfers' {
+        $n = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member NoteProperty Touches 0 -Force
+                $t | Add-Member ScriptMethod TouchClaim { param($Name, $BatchId) $this.Touches++; $true } -Force
+                $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                $t.Touches
+            } finally { $set.Dispose() }
+        }
+        $n | Should -BeGreaterThan 0
+    }
+}

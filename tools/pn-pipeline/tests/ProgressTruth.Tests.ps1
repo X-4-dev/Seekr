@@ -107,6 +107,24 @@ Describe 'Progress counts only what actually moved' {
             $a    = Invoke-PnAssemblePhase -Config $c -Transfer $real -Now (Get-Date)
 
             $fake = [PSCustomObject]@{ Inner = $real }
+            # Since 2.30.0 Assemble CLAIMS these albums through $real, and Pull refuses to
+            # fetch a claimed album through a transfer that cannot reach its claim. Only the
+            # TRANSFER is faked here, so every claim operation goes to the real Local seam.
+            $fake | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value { $this.Inner.SupportsClaims() }
+            $fake | Add-Member -MemberType ScriptMethod -Name SlotStates -Value {
+                param($pName, $pBatch, $pItems) $this.Inner.SlotStates($pName, $pBatch, $pItems) }
+            $fake | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Value {
+                param($pName, $pToken, $pBatch, $pItems) $this.Inner.ClaimAlbums($pName, $pToken, $pBatch, $pItems) }
+            $fake | Add-Member -MemberType ScriptMethod -Name CommitAlbums -Value {
+                param($pName, $pBatch, $pSlots) $this.Inner.CommitAlbums($pName, $pBatch, $pSlots) }
+            $fake | Add-Member -MemberType ScriptMethod -Name ReleaseAlbums -Value {
+                param($pName, $pBatch, $pSlots, $pCap) $this.Inner.ReleaseAlbums($pName, $pBatch, $pSlots, $pCap) }
+            $fake | Add-Member -MemberType ScriptMethod -Name FailAlbums -Value {
+                param($pName, $pBatch, $pSlots) $this.Inner.FailAlbums($pName, $pBatch, $pSlots) }
+            $fake | Add-Member -MemberType ScriptMethod -Name TouchClaim -Value {
+                param($pName, $pBatch) $this.Inner.TouchClaim($pName, $pBatch) }
+            $fake | Add-Member -MemberType ScriptMethod -Name CleanClaimBatch -Value {
+                param($pName, $pBatch, $pDone, $pKeep, $pCap) $this.Inner.CleanClaimBatch($pName, $pBatch, $pDone, $pKeep, $pCap) }
             $fake | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
                 param([object[]]$Items, [scriptblock]$OnItemDone)
                 $n = 0
