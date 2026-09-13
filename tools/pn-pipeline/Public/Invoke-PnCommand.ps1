@@ -193,13 +193,14 @@ function Invoke-PnCommand {
             $m = Get-PnActiveManifest -Config $Config
             $failed = @(Get-ChildItem -LiteralPath $Config.FailedDir -Directory -ErrorAction SilentlyContinue)
 
-            $albums = 0; $tracks = 0; $quarantined = 0; $batchId = $null; $phase = $null
+            $albums = 0; $tracks = 0; $quarantined = 0; $ceded = 0; $batchId = $null; $phase = $null
             if ($null -ne $m) {
                 $batchId     = $m.BatchId
                 $phase       = $m.Phase
                 $albums      = @($m.Albums).Count
                 $tracks      = [int](@($m.Albums | Measure-Object -Property TrackCount -Sum).Sum)
                 $quarantined = @($m.Albums | Where-Object { $_.Status -eq 'quarantined' }).Count
+                $ceded       = @($m.Albums | Where-Object { $_.Status -eq 'ceded' }).Count
             }
 
             # Abandoned batches are NOT active, so nothing above would mention them. A
@@ -215,6 +216,7 @@ function Invoke-PnCommand {
                 Albums      = $albums
                 Tracks      = $tracks
                 Quarantined = $quarantined
+                Ceded       = $ceded
                 Failed      = $failed.Count
                 Abandoned   = $abandoned.Count
                 AbandonedBatches = $abandoned

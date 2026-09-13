@@ -647,6 +647,16 @@ function New-PnManifest {
                 # a field this literal does not create simply never exists.
                 Source     = $(if ([string]::IsNullOrWhiteSpace([string]$a.Source)) { 'default' }
                                else { [string]$a.Source })
+                # THE CLAIM (claims spec 5.5). Set by Assemble on albums it claimed; $null for
+                # a source that does not claim (the retry source) and for any manifest written
+                # before 2.30.0 -- Pull's ensure-claimed step adopts those. ClaimRelPath is
+                # STORED rather than derived so a PipelineName change mid-batch cannot point
+                # Pull at the wrong directory.
+                ClaimSlot    = $(if ($a.PSObject.Properties['ClaimSlot']) { [string]$a.ClaimSlot } else { $null })
+                ClaimRelPath = $(if ($a.PSObject.Properties['ClaimRelPath']) { [string]$a.ClaimRelPath } else { $null })
+                # True once the commit rename is RECORDED. Only a committed album is this
+                # pipeline's; until then a pulled copy is provisional (spec I4).
+                Committed    = $false
             })
         }
     }
@@ -880,7 +890,9 @@ function Set-PnAlbumStatus {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Manifest,
         [Parameter(Mandatory)][string]$RelPath,
-        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status,
+        # 'ceded': another pipeline, a reaper or an operator now has this album. Terminal and
+        # NOT a failure -- no counter, no quarantine (claims spec 5.5).
+        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined','ceded')][string]$Status,
         [Parameter()][AllowEmptyString()][string]$Source
     )
     $scoped = -not [string]::IsNullOrWhiteSpace($Source)

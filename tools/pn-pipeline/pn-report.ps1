@@ -89,6 +89,7 @@ $rows = foreach ($m in $manifests) {
         Albums      = $al.Count
         Shipped     = @($al | Where-Object { $_.Status -eq 'shipped' }).Count
         Quarantined = @($al | Where-Object { $_.Status -eq 'quarantined' }).Count
+        Ceded       = @($al | Where-Object { $_.Status -eq 'ceded' }).Count
         Tracks      = [int](@($al | Measure-Object -Property TrackCount -Sum).Sum)
         GB          = [math]::Round(([double](@($al | Measure-Object -Property Bytes -Sum).Sum) / 1GB), 2)
     }
@@ -124,7 +125,8 @@ $bad = 0
 foreach ($m in $manifests) {
     if ($shown -notcontains [string]$m.BatchId) { continue }
     foreach ($a in @($m.Albums)) {
-        if ($a.Status -ne 'shipped') {
+        # A CEDED album was shipped by another pipeline, not lost by this one.
+        if ($a.Status -ne 'shipped' -and $a.Status -ne 'ceded') {
             $bad++
             Write-Host ("  {0}  {1,-12} {2}" -f $m.BatchId, $a.Status, $a.RelPath)
         }
