@@ -430,7 +430,9 @@ function New-PnLocalTransfer {
         foreach ($i in @($Items)) {
             $ok = $false; $why = ''; $where = ''
             try {
-                $res   = $this.PushAlbum($i.LocalDir, $i.RelPath)
+                $leaf = ''
+                if ($i.PSObject.Properties['TempLeaf']) { $leaf = [string]$i.TempLeaf }
+                $res   = $this.PushAlbum($i.LocalDir, $i.RelPath, $leaf)
                 $ok    = [bool]$res.Success
                 $why   = [string]$res.Reason
                 $where = [string]$res.RemotePath
@@ -510,7 +512,7 @@ function New-PnLocalTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
-        param([string]$LocalDir, [string]$RelPath)
+        param([string]$LocalDir, [string]$RelPath, [string]$TempLeaf = '')
 
         # The same destination rule as Get-PnPushWork, over the filesystem instead of a
         # session. The two are held together by the mirror test in
@@ -542,6 +544,51 @@ function New-PnLocalTransfer {
         $audio     = Get-PnAudioExtension
         $cap       = [int]$this.Config['MaxAlbumDisambiguation']
         if ($cap -lt 1) { $cap = 20 }
+
+        # EXCLUSIVE DESTINATION (claims spec Part B), mirroring Get-PnPushWork. Directory.Move
+        # refuses ANY existing target where POSIX rename replaces an empty one, so an empty
+        # candidate is deleted non-recursively first -- which the OS refuses if anything
+        # landed in it meanwhile (deviation 2).
+        if (-not [string]::IsNullOrWhiteSpace($TempLeaf)) {
+            $parent = [System.IO.Path]::GetDirectoryName($preferred)
+            [void][System.IO.Directory]::CreateDirectory($parent)
+            $temp  = [System.IO.Path]::Combine($parent, $TempLeaf)
+            $cands = @(Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)
+            $legacy = $false
+            if (-not (Test-Path -LiteralPath $temp)) {
+                foreach ($cand in $cands) {
+                    if (-not (Test-Path -LiteralPath $cand)) { continue }
+                    if (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand) {
+                        return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
+                    }
+                    $present = @(@(Get-ChildItem -LiteralPath $cand -File -ErrorAction SilentlyContinue) | ForEach-Object { $_.Name })
+                    $ownAudio = @($present | Where-Object { ($ownNames -contains $_) -and ($audio -contains (Get-PnNameExtension -Name $_)) })
+                    if ($ownAudio.Count -gt 0 -and (Test-PnDestinationFree -PresentNames $present -OwnNames $ownNames -AudioExtensions $audio)) {
+                        $legacy = $true; break
+                    }
+                }
+            }
+            if (-not $legacy) {
+                Copy-PnDirectoryFile -SourcePath $LocalDir -DestinationPath $temp
+                if (-not (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $temp)) {
+                    return [PSCustomObject]@{ Success = $false; RemotePath = ''; Reason = "the files did not verify at '$temp'" }
+                }
+                foreach ($cand in $cands) {
+                    if ([System.IO.Directory]::Exists($cand) -and @([System.IO.Directory]::GetFileSystemEntries($cand)).Count -eq 0) {
+                        try { [System.IO.Directory]::Delete($cand, $false) } catch { }
+                    }
+                    try { [System.IO.Directory]::Move($temp, $cand) }
+                    catch {
+                        if (Test-Path -LiteralPath $cand) { continue }
+                        return [PSCustomObject]@{ Success = $false; RemotePath = ''; Reason = "renaming '$temp' to '$cand' failed: $($_.Exception.Message)" }
+                    }
+                    $ok = Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand
+                    return [PSCustomObject]@{ Success = $ok; RemotePath = $cand; Reason = $(if ($ok) { '' } else { "the files did not verify at '$cand'" }) }
+                }
+                return [PSCustomObject]@{ Success = $false; RemotePath = ''
+                    Reason = "all $cap candidate destinations under '$preferred' are held by other release(s); the copy waits in '$temp'" }
+            }
+        }
 
         $chosen = ''
         foreach ($cand in (Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)) {
@@ -1254,6 +1301,84 @@ function Get-PnPushWork {
                 }
             }
 
+            # EXCLUSIVE DESTINATION (claims spec Part B, I8). With a TempLeaf the album is
+            # uploaded BESIDE its destination and renamed into place with `mv -T`, which fails
+            # when the target is a non-empty directory. Two boxes can both see `Album` free;
+            # only one rename lands, and the other moves to `Album (2)`. Without a TempLeaf, or
+            # with no shell rename, everything below this block runs exactly as before.
+            $leaf = ''
+            if ($Item.PSObject.Properties['TempLeaf']) { $leaf = [string]$Item.TempLeaf }
+            $shellRename = ($Item.PSObject.Properties['UseShellRename'] -and [bool]$Item.UseShellRename)
+            if ($leaf -and $shellRename) {
+                $cap = [int]$Item.MaxDisambiguation
+                if ($cap -lt 1) { $cap = 20 }
+                $q = { param($v) "'" + ($v -replace "'", "'\''") + "'" }
+                $cut    = ([string]$Item.Remote).LastIndexOf('/')
+                $parent = ([string]$Item.Remote).Substring(0, $cut)
+                $temp   = "$parent/$leaf"
+                $cands  = @(for ($n = 1; $n -le $cap; $n++) { if ($n -eq 1) { [string]$Item.Remote } else { "$($Item.Remote) ($n)" } })
+
+                # '' when every local file is at $dir with its size, else why not.
+                $verify = {
+                    param($dir)
+                    $byName = @{}
+                    foreach ($f in @($Session.ListDirectory($dir).Files | Where-Object { -not $_.IsDirectory })) {
+                        $byName[$f.Name.ToLowerInvariant()] = $f.Length
+                    }
+                    foreach ($f in $localFiles) {
+                        $k = $f.Name.ToLowerInvariant()
+                        if (-not $byName.ContainsKey($k)) { return "'$($f.Name)' is missing from '$dir'" }
+                        if ($byName[$k] -ne $f.Length) { return "'$($f.Name)' is $($byName[$k]) byte(s) at '$dir', $($f.Length) locally" }
+                    }
+                    return ''
+                }
+
+                $legacy = $false
+                if (-not $Session.FileExists($temp)) {
+                    foreach ($cand in $cands) {
+                        if (-not $Session.FileExists($cand)) { continue }
+                        # A previous attempt already renamed into place and lost its result.
+                        if ((& $verify $cand) -eq '') { return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand } }
+                        # Only OUR audio names, but incomplete: an interrupted pre-2.31.0 ship.
+                        $present = @($Session.ListDirectory($cand).Files | Where-Object { -not $_.IsDirectory })
+                        $audioHere = @($present | Where-Object { $e = & $extOf $_.Name; ($e -ne '') -and ($audio -contains $e) })
+                        $foreignHere = @($audioHere | Where-Object { -not $ownNames.ContainsKey($_.Name.ToLowerInvariant()) })
+                        if ($audioHere.Count -gt 0 -and $foreignHere.Count -eq 0) { $legacy = $true; break }
+                    }
+                }
+
+                if (-not $legacy) {
+                    if (-not $Session.FileExists($temp)) {
+                        try { $Session.CreateDirectory($temp) | Out-Null } catch { }
+                        if (-not $Session.FileExists($temp)) { return (& $no "could not create the temporary directory '$temp'") }
+                    }
+                    $up = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$temp/")
+                    if (-not $up.IsSuccess) {
+                        $detail = ''
+                        try { $detail = (@($up.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                        if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                        return (& $no "PutFiles to '$temp' failed: $detail")
+                    }
+                    $why = & $verify $temp
+                    if ($why) { return (& $no $why) }
+
+                    foreach ($cand in $cands) {
+                        $cmd = "if mv -T -- $(& $q $temp) $(& $q $cand) 2>/dev/null; then echo PN_MOVED; " +
+                               "elif [ -e $(& $q $cand) ]; then echo PN_HELD; else echo PN_FAILED; fi"
+                        $out = [string]$Session.ExecuteCommand($cmd).Output
+                        if ($out -match 'PN_MOVED') {
+                            $why = & $verify $cand
+                            if ($why) { return (& $no $why) }
+                            return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
+                        }
+                        if ($out -match 'PN_HELD') { continue }
+                        return (& $no "renaming '$temp' to '$cand' failed: $out")
+                    }
+                    return (& $no ("all $cap candidate destinations under '$($Item.Remote)' are held by other " +
+                                   "release(s); the upload waits in '$temp'"))
+                }
+            }
+
             # CHOOSE THE DESTINATION. `Artist\Album` is not unique -- Soularr can file two
             # different releases under one name -- and /music_download is a beets inbox
             # where one directory means one album. Sharing a directory would hand beets a
@@ -1659,6 +1784,13 @@ function New-PnWinScpTransfer {
         $base = $this.Config.MusicDownloadPath
         $cap  = [int]$this.Config['MaxAlbumDisambiguation']
         if ($cap -lt 1) { $cap = 20 }
+        # Probed only when an item asks for the temp-and-rename path, so a Ship pass without
+        # TempLeaf (every pre-2.31.0 caller, every test fake) opens no extra session. A
+        # destination that cannot run the probe ships the pre-2.31.0 way; Ship says so.
+        $shellRename = $false
+        $wantsTemp = (@(@($Items) | Where-Object {
+            $_.PSObject.Properties['TempLeaf'] -and -not [string]::IsNullOrWhiteSpace([string]$_.TempLeaf) }).Count -gt 0)
+        if ($wantsTemp) { try { $shellRename = [bool]$this.SupportsClaims() } catch { $shellRename = $false } }
         foreach ($i in @($Items)) {
             # PARENTS ONLY -- RemoteAncestors includes the leaf, and the leaf is no longer
             # ours to assume: Get-PnPushWork picks it, because the preferred one may be
@@ -1670,6 +1802,7 @@ function New-PnWinScpTransfer {
             $i | Add-Member -NotePropertyName Ancestors         -NotePropertyValue $parents -Force
             $i | Add-Member -NotePropertyName AudioExtensions   -NotePropertyValue (Get-PnAudioExtension) -Force
             $i | Add-Member -NotePropertyName MaxDisambiguation -NotePropertyValue $cap -Force
+            $i | Add-Member -NotePropertyName UseShellRename    -NotePropertyValue ([bool]$shellRename) -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
                    -OnItemDone $OnItemDone -Work (Get-PnPushWork)

@@ -98,6 +98,25 @@ function Get-PnNameExtension {
     return $Name.Substring($i).ToLowerInvariant()
 }
 
+function Get-PnShipTempLeaf {
+    <#
+        The hidden sibling an album is uploaded into before it is renamed into place (claims
+        spec 6.1). '+' separates the fields because a pipeline name may contain '-' and may
+        not contain '+', so one pipeline's cleanup pattern can never match another's.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PipelineName,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][object]$Album,
+        [Parameter(Mandatory)][int]$Index
+    )
+    $slot = ''
+    if ($Album.PSObject.Properties['ClaimSlot']) { $slot = [string]$Album.ClaimSlot }
+    if ([string]::IsNullOrWhiteSpace($slot)) { $slot = ('i{0:D4}' -f $Index) }
+    return ".pn-ship+$PipelineName+$BatchId+$slot"
+}
+
 function Get-PnDestinationCandidate {
     <#
         The sequence of directories an album may be shipped to, preferred first.
