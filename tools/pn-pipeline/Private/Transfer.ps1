@@ -388,12 +388,21 @@ function New-PnLocalTransfer {
     # tests run against, so keeping it simple means those tests still prove the phase
     # logic rather than the concurrency.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
+            # Sequential seam: poll once per item, first call unguarded (same rule as the pool).
+            if ($OnPoll) {
+                if ($n -eq 0) { & $OnPoll } else { try { & $OnPoll } catch { } }
+            }
             $ok = $false; $why = ''
-            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+            # A claimed album is read from its SLOT; RelPath still keys the result.
+            $from = [string]$i.RelPath
+            if ($i.PSObject.Properties['RemoteRelPath'] -and -not [string]::IsNullOrWhiteSpace([string]$i.RemoteRelPath)) {
+                $from = [string]$i.RemoteRelPath
+            }
+            try { $ok = $this.PullAlbum($from, $i.LocalDir) }
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
             [void]$out.Add([PSCustomObject]@{
@@ -710,7 +719,7 @@ function New-PnRetryTransfer {
     # first callback is left unguarded so a structurally broken progress callback fails
     # loudly here rather than being swallowed.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         # Its own scan, because Pull deliberately does NOT bracket PullAlbums in
         # Begin/EndSourceScan -- the WinSCP seam opens its own sessions there. $own is the
         # same idiom that seam uses: build the index only if nobody above us already did,
@@ -721,6 +730,9 @@ function New-PnRetryTransfer {
             $out = New-Object System.Collections.ArrayList
             $n = 0; $total = @($Items).Count
             foreach ($i in @($Items)) {
+                if ($OnPoll) {
+                    if ($n -eq 0) { & $OnPoll } else { try { & $OnPoll } catch { } }
+                }
                 $ok = $false; $why = ''
                 try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
                 catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
@@ -830,6 +842,11 @@ function Invoke-PnParallelTransfer {
         # workers, because the log and manifest.json are shared files that concurrent
         # writers corrupt.
         [scriptblock]$OnItemDone,
+        # Called on THIS thread on every pass of the wait loop (~100ms), so a caller can do
+        # small periodic work while the workers move bytes -- Pull refreshes its claim here
+        # (claims spec 5.6). The first call is UNGUARDED so a structurally broken callback
+        # fails loudly in the tests; later ones are swallowed, like the item callback.
+        [scriptblock]$OnPoll,
         # Builds one session, called as ($SessionContext) inside a worker runspace. The
         # default opens a real WinSCP session; the tests inject their own, which is what
         # lets the pool be exercised with no WinSCP and no server.
@@ -1032,12 +1049,21 @@ function Invoke-PnParallelTransfer {
         if ($ceilingMin -le 0) { $ceilingMin = [double]([int]$Config['PnBatchCeilingHours'] * 60) }
         if ($ceilingMin -le 0) { $ceilingMin = 720 }
         $poolDeadline = (Get-Date).AddMinutes($ceilingMin)
+        $pnPollCalls = 0
 
         while ($true) {
             # This loop can legitimately run for the whole of a long transfer, so it has to
             # beat -- otherwise a healthy Pull or Ship would read as a hung watcher.
             # Write-PnHeartbeat throttles itself, so calling it every 100ms costs nothing.
             Write-PnHeartbeat -Config $Config -Activity 'transfer'
+
+            if ($OnPoll) {
+                $pnPollCalls++
+                if ($pnPollCalls -eq 1) { & $OnPoll }
+                else {
+                    try { & $OnPoll } catch { Write-Verbose "poll callback failed: $($_.Exception.Message)" }
+                }
+            }
 
             $landed = $false
             $r = $null
@@ -1613,13 +1639,19 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         $base = $this.Config.CompletedPath
         foreach ($i in @($Items)) {
-            $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
+            # A claimed album is fetched from its SLOT; RelPath still keys the result and the
+            # local staging directory (claims spec 5.6).
+            $from = [string]$i.RelPath
+            if ($i.PSObject.Properties['RemoteRelPath'] -and -not [string]::IsNullOrWhiteSpace([string]$i.RemoteRelPath)) {
+                $from = [string]$i.RemoteRelPath
+            }
+            $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $from)) -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
-                   -OnItemDone $OnItemDone -Work (Get-PnPullWork)
+                   -OnItemDone $OnItemDone -OnPoll $OnPoll -Work (Get-PnPullWork)
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
