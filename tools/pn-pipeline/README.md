@@ -474,6 +474,35 @@ surprises and both are easy to undo by accident.
    contingency once planned for it is withdrawn. An album that quarantines twice has a real
    cause.
 
+## Running more than one pipeline
+
+Two or more Windows boxes, each with its own Platinum Notes, can gather from the same
+download stacks. Give each a different `PipelineName` in its config (the default is the
+computer name). Nothing else is shared or coordinated: exclusion lives on the stacks.
+
+- **Claim.** Assemble renames each album it takes into
+  `<CompletedPath>/.pn-claim/<PipelineName>/<BatchId>/aNNNN`. Only one box's rename can
+  succeed; the other drops that album and refills its batch once.
+- **Commit.** Pull moves the batch in chunks of `PullChunkGB` and, after each chunk, renames
+  the verified albums into `.committed/` and empties them — the stack frees space as the
+  batch moves. Only a committed album is that box's; a copy whose claim was released
+  meanwhile is discarded (`ceded` in the manifest and in `pn-report`).
+- **Release.** Any box returns another box's claims once they have been untouched for
+  `ClaimReleaseMinutes`. That is safe at any moment, because ownership is decided at commit;
+  the setting trades wasted transfer against held space.
+- **Failures.** An album no box can pull goes to `<CompletedPath>/.pn-failed/<date>/` and is
+  deleted after `StackFailedRetentionDays`.
+
+`.\pn-pipeline.ps1 claims` shows every box's claims and `.pn-failed` entries;
+`.\pn-pipeline.ps1 release-claims -Pipeline <name> [-Force]` releases sooner than the
+automatic path. Design: `docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md`.
+Before trusting a new stack with claims, run `verify-claims.ps1` against a scratch root on it.
+
+The exclusion rests on POSIX `rename(2)` on the stacks. A Windows directory rename is NOT
+exclusive — two processes renaming one directory can both succeed — so the Local transfer
+(tests and the `verify-*.ps1` harnesses only) serializes its claim operations under a
+machine-wide mutex instead. See the header of `Private/ClaimsLocal.ps1`.
+
 ## Tests
 
 ```powershell

@@ -1110,3 +1110,24 @@ What changes:
 
 For quarantine verdicts, condemned-album lines, destination collisions and Platinum Notes
 recovery messages, see the Troubleshooting table in `README.md`.
+
+## Appendix: a second (or Nth) pipeline box
+
+Scripts and the README cite this runbook's step numbers, so this is an appendix, not new steps.
+
+1. Deploy the new box with steps 1–12 exactly as for the first, with ONE difference in step 6
+   (config): set `PipelineName` to a value no other box uses. Two boxes sharing a name refuse
+   to claim anything and alert "pipeline name collision" — that is the guard working.
+2. Before the new box's first batch, from either box, run
+   `powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source <stack> -ScratchRoot /completed-claimtest`
+   for each stack. Every check must pass. Never use a live completed path as the scratch root.
+3. Confirm the destination guard (Part B) is deployed and verified on both boxes before both
+   ship at once.
+4. Start the new box with step 13. Watch the first Assemble on each box: a
+   `claimed W of N album(s)` line per stack, and no `NOT gathered from` ERROR.
+5. In the first week, grep both logs for `were released while this pipeline was idle` and
+   `another pipeline claimed`. Either appearing often is a tuning signal
+   (`ClaimReleaseMinutes`, poll offsets), not a correctness problem.
+6. Retiring a box: stop it with `stop`, let its active batch finish, then remove it. Its claim
+   directory expires on its own within `7 × ClaimReleaseMinutes`; `release-claims -Pipeline
+   <name> -Force` removes it at once.

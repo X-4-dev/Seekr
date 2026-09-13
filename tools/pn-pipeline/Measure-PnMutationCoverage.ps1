@@ -70,6 +70,23 @@ $C = Join-Path $mod 'Private\Config.ps1'
 $P = Join-Path $mod 'Private\Phases.ps1'
 $D = Join-Path $mod 'Private\Disk.ps1'
 $I = Join-Path $mod 'Public\Invoke-PnCommand.ps1'
+$CL = Join-Path $mod 'Private\Claims.ps1'
+$CR = Join-Path $mod 'Private\ClaimsRemote.ps1'
+$LO = Join-Path $mod 'Private\ClaimsLocal.ps1'
+$CF = Join-Path $mod 'Private\ClaimFlow.ps1'
+$AL = Join-Path $mod 'Private\Albums.ps1'
+
+# Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
+# original run time and the unkillable-tests report built from $tests are unchanged.
+$tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
+             (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
+             (Join-Path $mod 'tests\ClaimShellRelease.Tests.ps1'))
+$tInv    = @(Join-Path $mod 'tests\ClaimInventory.Tests.ps1')
+$tRemote = @(Join-Path $mod 'tests\ClaimsRemote.Tests.ps1')
+$tLocal  = @(Join-Path $mod 'tests\ClaimsLocal.Tests.ps1')
+$tAssem  = @(Join-Path $mod 'tests\AssembleClaims.Tests.ps1')
+$tPull   = @((Join-Path $mod 'tests\PullChunks.Tests.ps1'),
+             (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -82,7 +99,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL 2>$null)
 if ($dirty.Count -gt 0) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -97,7 +114,7 @@ if ($dirty.Count -gt 0) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -212,6 +229,27 @@ $mutations = @(
     @{ F=$T; N='a push with no destination root is allowed'
        From='        if ([string]::IsNullOrWhiteSpace($destRoot) -or -not [System.IO.Path]::IsPathRooted($destRoot)) {'
        To  ='        if ($false) {' }
+
+    # ------------------------------------------------------------------ claims (2.30.0)
+    # Each carries its own Tests: the claim suites do not join $tests (see above). The
+    # Claims.ps1 mutations need Git Bash -- without it their shell tests SKIP, the mutations
+    # survive, and that is a false result, not a pass.
+    @{ F=$AL; N='inventory lists claimed albums';     From='    $find = ("find $quoted -mindepth 1 -path $prune -prune -o -type f " +'; To='    $find = ("find $quoted -mindepth 1 -type f " +'; Tests=$tInv }
+    @{ F=$AL; N='sweep deletes inside .pn-*';          From='"find $quoted -mindepth 1 -type d -empty ! -path $pn ! -path $pnDeep -delete -print 2>/dev/null; " +'; To='"find $quoted -mindepth 1 -type d -empty -delete -print 2>/dev/null; " +'; Tests=$tInv }
+    @{ F=$CL; N='claim skips the device check';        From='elif [ "$(stat -c %d "$s")" != "$rd" ]; then echo "XDEV|$i";'; To='elif false; then echo "XDEV|$i";'; Tests=$tShell }
+    @{ F=$CL; N='claim skips the inode check';         From='if [ "$(stat -c %d:%i "$d" 2>/dev/null)" = "$rd:$ino" ]; then echo "WON|$i"; else echo "COPIED|$i"; fi;'; To='echo "WON|$i";'; Tests=$tShell }
+    @{ F=$CL; N='claim ignores a foreign owner';       From='if [ ! -d "$B/.owner-@@TOKEN@@" ] || [ -n "$o" ]; then echo "PN_OWNER|$o";'; To='if false; then echo "PN_OWNER|$o";'; Tests=$tShell }
+    @{ F=$CL; N='claim overwrites an existing slot';   From='elif [ -e "$d" ] || [ -e "$d.rel" ]; then echo "FAILED|$i";'; To='elif false; then echo "FAILED|$i";'; Tests=$tShell }
+    @{ F=$CL; N='commit is a plain rm';                From='if mv -T -- "$C/$slot" "$C/.committed/$slot" 2>/dev/null; then'; To='if rm -rf -- "$C/$slot" && mkdir -p "$C/.committed/$slot"; then'; Tests=$tShell }
+    @{ F=$CL; N='reaper deletes tombstones';           From='for k in "$C"/.committed/a[0-9]*; do if [ -d "$k" ]; then find "$k" -mindepth 1 -delete 2>/dev/null; fi; done;'; To='rm -rf -- "$C/.committed";'; Tests=$tShell }
+    @{ F=$CL; N='reaper skips its staleness re-check'; From='    if (-not $Force) { $fresh = ''[ -z "$(find "$C" -maxdepth 0 -mmin +'' + [int]$Minutes + '' 2>/dev/null)" ]'' }'; To='    if ($false) { }'; Tests=$tShell }
+    @{ F=$CR; N='uncovered claim assumed WON';         From="            elseif (`$s -eq 'ORIGIN' -or `$s -eq 'NONE') { `$res.Verdicts[`$slot] = 'LOST' }"; To="            elseif (`$true) { `$res.Verdicts[`$slot] = 'WON' }"; Tests=$tRemote }
+    # 12 spaces, not the plan's 8: the per-root claim lock put this function's body in a try.
+    @{ F=$LO; N='local commit reads CEDED as COMMITTED'; From="            else { `$res.Verdicts[`$slot] = 'CEDED' }"; To="            else { `$res.Verdicts[`$slot] = 'COMMITTED' }"; Tests=$tLocal }
+    @{ F=$CF; N='refill trims round two alone';        From='        $union = $wonBytes + [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; To='        $union = [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; Tests=$tAssem }
+    @{ F=$CF; N='exhaustion ignores the evidence rule'; From='        if ($evidence) {'; To='        if ($true) {'; Tests=$tPull }
+    @{ F=$P;  N='a local copy skips the commit';       From='                if ($a.ClaimRelPath -and ($viaPull -or $isLocalComplete[$id])) { [void]$claimedOk.Add($a) }'; To='                if ($a.ClaimRelPath -and $viaPull) { [void]$claimedOk.Add($a) } elseif ($isLocalComplete[$id]) { Add-PnManifestProperty -Manifest $a -Name ''Committed'' -Value $true }'; Tests=$tPull }
+    @{ F=$P;  N='a ceded commit is treated as a failure'; From="                elseif (`$v -eq 'CEDED') {"; To='                elseif ($false) {'; Tests=$tPull }
 )
 
 $killed = @{}
@@ -235,7 +273,9 @@ try {
 
         [System.IO.File]::WriteAllText($f, $orig[$f].Text.Replace($from, $to), (New-Object System.Text.UTF8Encoding($false)))
         try {
-            $r = Invoke-Pester -Path $tests -PassThru -Output None -ErrorAction SilentlyContinue
+            $mutTests = $tests
+            if ($m.ContainsKey('Tests')) { $mutTests = @($m.Tests) }
+            $r = Invoke-Pester -Path $mutTests -PassThru -Output None -ErrorAction SilentlyContinue
             # ExpandedName, NOT a split of ExpandedPath on '.'. Pester joins Describe and
             # It with a dot, but an It name may CONTAIN one -- "reads a missing key as 1.0
             # and says nothing" truncates to "0 and says nothing" -- and a mangled name

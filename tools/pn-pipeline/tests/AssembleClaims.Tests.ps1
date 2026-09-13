@@ -142,6 +142,40 @@ Describe 'Assemble claims what it selects' {
         @($out.Result.Manifest.Albums).Count | Should -Be 2
         (Get-ClaimLog -Config $script:cfg) | Should -Match 'another pipeline claimed 2 album\(s\) first'
     }
+
+    It 'trims a refill against the UNION of both rounds, not the second round alone' {
+        # Four 200-byte albums, input and output on one volume at ratio 1.0: a batch of B
+        # bytes needs 2B free. 1000 bytes free => at most 500 bytes of batch.
+        $out = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; s = $script:stack } {
+            param($c, $s)
+            Mock Get-PnFreeBytes { return [long]1000 }
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $snap = Get-PnBatchSelection -Config $c -TransferSet $set
+                $script:unionFirst  = [PSCustomObject]@{ Source = 'walk'; Units = @($snap.Units | Select-Object -First 2)
+                    Unstageable = @(); SkippedSources = @(); FaultedSources = @(); SkippedReasons = @{}; EmptySources = @()
+                    SuspectSources = @(); AnsweredSources = @('stack1'); SourcesAnswered = 1 }
+                $script:unionSecond = [PSCustomObject]@{ Source = 'walk'; Units = @($snap.Units | Select-Object -Skip 2)
+                    Unstageable = @(); SkippedSources = @(); FaultedSources = @(); SkippedReasons = @{}; EmptySources = @()
+                    SuspectSources = @(); AnsweredSources = @('stack1'); SourcesAnswered = 1 }
+                # Another pipeline takes the first album of round one after it was listed.
+                $firstRel = [string]@($snap.Units)[0].Albums[0].RelPath
+                $null = Invoke-PnLocalClaim -Root $s -Name 'pnB' -Token ('b' * 32) -BatchId 'B9' `
+                    -Items @([PSCustomObject]@{ Slot = 'a0001'; RelPath = $firstRel })
+                $script:unionCalls = 0
+                Mock Get-PnBatchSelection {
+                    $script:unionCalls++
+                    if ($script:unionCalls -eq 1) { return $script:unionFirst }
+                    return $script:unionSecond
+                }
+                Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)
+            }
+            finally { $set.Dispose() }
+        }
+        # Round one wins 1 album (200). Round two offers 2 more (400): the union of 600 needs
+        # 1200 > 1000, so exactly one is kept. Trimming round two alone (400 -> 800) keeps both.
+        @($out.Manifest.Albums).Count | Should -Be 2
+    }
 }
 
 Describe 'Get-PnBatchSelection and held claims' {
