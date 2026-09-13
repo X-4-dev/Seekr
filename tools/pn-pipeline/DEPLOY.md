@@ -624,13 +624,16 @@ probe from a one-off task, as the pipeline account with an **Interactive** logon
 disconnect before it fires. A task running as SYSTEM cannot see the user's desktop and
 always reports it as locked.
 
-RDP in, then in an elevated window in the code folder:
+RDP in, then in an elevated window. **Set `$dir` to the code folder.** Task Scheduler
+registers an action pointing at a file that does not exist without complaint, then the task
+fails silently when it fires. The `throw` below catches a wrong path before registration:
 
 ```powershell
-$dir   = (Get-Location).Path
+$dir   = 'C:\pn\pipeline'                      # the code folder from step 2
 $exe   = [IO.Path]::Combine($env:SystemRoot, 'System32\WindowsPowerShell\v1.0\powershell.exe')
 $user  = "$env:COMPUTERNAME\$env:USERNAME"
 $probe = [IO.Path]::Combine($dir, 'Test-PnUnattendedDesktop.ps1')
+if (-not (Test-Path -LiteralPath $probe)) { throw "Not found: '$probe'. Set `$dir to the code folder." }
 # Concatenate. '...{0}...' + '...' -f $x formats only the right-hand string.
 $arg   = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $probe +
          '" -ReportPath C:\pn-desktop-probe.txt -SaveScreenshot -Append'
@@ -647,6 +650,19 @@ session back on the console. Wait five minutes, reconnect, and read the report:
 ```powershell
 Get-Content C:\pn-desktop-probe.txt
 ```
+
+**No report file?** Ask the task what happened:
+
+```powershell
+Get-ScheduledTaskInfo -TaskName PnDesktopProbe | Select-Object LastRunTime, LastTaskResult
+(Get-ScheduledTask -TaskName PnDesktopProbe).Actions.Arguments
+```
+
+| Result | Meaning |
+| --- | --- |
+| `LastRunTime` empty or before registration, `LastTaskResult 267011` | It has not fired yet. The trigger is three minutes after registration |
+| `LastTaskResult 4294770688` (0xFFFD0000) | PowerShell could not find the `-File` path. Check the path in `Arguments`, then re-register with the right `$dir` |
+| `LastTaskResult 0`, but still no report | The probe ran but could not write to `C:\`. Pass a `-ReportPath` the account can write to |
 
 Every section should read `[PASS]`, and the last line *"This session has a real rendering
 desktop."* Open the saved PNG as well: it should show the real desktop. An all-black image
