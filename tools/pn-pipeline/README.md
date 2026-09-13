@@ -504,7 +504,7 @@ exclusive — two processes renaming one directory can both succeed — so the L
 machine-wide mutex instead. See the header of `Private/ClaimsLocal.ps1`.
 
 **The destination is exclusive too (2.31.0).** Ship uploads each album into a hidden
-`.pn-ship+<PipelineName>+<BatchId>+<slot>` beside its destination and renames it into place;
+`.pn-ship+<PipelineName>+<token>+<BatchId>+<slot>` beside its destination and renames it into place;
 the rename fails when another release already holds the name, so the second goes to
 `Album (2)`. Before relying on it, run `verify-ship-rename.ps1` against the destination and
 confirm the importer ignores dot-directories (beets does by default; an `ignore:` key in its

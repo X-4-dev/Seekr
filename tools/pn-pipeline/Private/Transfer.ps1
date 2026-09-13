@@ -554,6 +554,12 @@ function New-PnLocalTransfer {
             [void][System.IO.Directory]::CreateDirectory($parent)
             $temp  = [System.IO.Path]::Combine($parent, $TempLeaf)
             $cands = @(Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)
+            # OUR files by name AND size, mirroring Get-PnPushWork: two releases of one album
+            # routinely share track names, and a name-only match wrote over the other release.
+            $ownSizes = @{}
+            foreach ($lf in @(Get-ChildItem -LiteralPath $LocalDir -File -ErrorAction SilentlyContinue)) {
+                $ownSizes[$lf.Name.ToLowerInvariant()] = $lf.Length
+            }
             $legacy = $false
             if (-not (Test-Path -LiteralPath $temp)) {
                 foreach ($cand in $cands) {
@@ -561,9 +567,12 @@ function New-PnLocalTransfer {
                     if (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand) {
                         return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
                     }
-                    $present = @(@(Get-ChildItem -LiteralPath $cand -File -ErrorAction SilentlyContinue) | ForEach-Object { $_.Name })
-                    $ownAudio = @($present | Where-Object { ($ownNames -contains $_) -and ($audio -contains (Get-PnNameExtension -Name $_)) })
-                    if ($ownAudio.Count -gt 0 -and (Test-PnDestinationFree -PresentNames $present -OwnNames $ownNames -AudioExtensions $audio)) {
+                    $audioHere = @(@(Get-ChildItem -LiteralPath $cand -File -ErrorAction SilentlyContinue) |
+                                   Where-Object { $audio -contains (Get-PnNameExtension -Name $_.Name) })
+                    $foreignHere = @($audioHere | Where-Object {
+                        $nm = $_.Name.ToLowerInvariant()
+                        (-not $ownSizes.ContainsKey($nm)) -or ($ownSizes[$nm] -ne $_.Length) })
+                    if ($audioHere.Count -gt 0 -and $foreignHere.Count -eq 0) {
                         $legacy = $true; break
                     }
                 }
@@ -677,12 +686,15 @@ function New-PnLocalTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
-        param([string]$PipelineName)
+        param([string]$PipelineName, [string]$Token)
+        # Name AND token, mirroring Get-PnShipSweepCommand.
+        if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
+        $prefix = ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+"
         $root = [string]$this.Config.LocalMusicDownloadRoot
         if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { return 0 }
         $n = 0
         foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Depth 5 -ErrorAction SilentlyContinue |
-                         Where-Object { $_.Name.StartsWith(".pn-ship+$PipelineName+", [StringComparison]::Ordinal) })) {
+                         Where-Object { $_.Name.StartsWith($prefix, [StringComparison]::Ordinal) })) {
             Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
             if (-not (Test-Path -LiteralPath $d.FullName)) { $n++ }
         }
@@ -1355,16 +1367,27 @@ function Get-PnPushWork {
                     return ''
                 }
 
+                # OUR files by name AND size. Name alone is not ours: two releases of one album
+                # routinely share track names, and reading the other release as our interrupted
+                # ship sent it down the pre-2.31.0 path, which wrote our files over it. An
+                # interrupted upload's COMPLETED files are full size (WinSCP writes a file in
+                # progress under a .filepart name, which is not audio), so a size that differs
+                # is another release.
+                $ownSize = @{}
+                foreach ($f in $localFiles) { $ownSize[$f.Name.ToLowerInvariant()] = $f.Length }
+
                 $legacy = $false
                 if (-not $Session.FileExists($temp)) {
                     foreach ($cand in $cands) {
                         if (-not $Session.FileExists($cand)) { continue }
                         # A previous attempt already renamed into place and lost its result.
                         if ((& $verify $cand) -eq '') { return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand } }
-                        # Only OUR audio names, but incomplete: an interrupted pre-2.31.0 ship.
+                        # Only OUR audio, by name and size, but incomplete: an interrupted pre-2.31.0 ship.
                         $present = @($Session.ListDirectory($cand).Files | Where-Object { -not $_.IsDirectory })
                         $audioHere = @($present | Where-Object { $e = & $extOf $_.Name; ($e -ne '') -and ($audio -contains $e) })
-                        $foreignHere = @($audioHere | Where-Object { -not $ownNames.ContainsKey($_.Name.ToLowerInvariant()) })
+                        $foreignHere = @($audioHere | Where-Object {
+                            $nm = $_.Name.ToLowerInvariant()
+                            (-not $ownSize.ContainsKey($nm)) -or ($ownSize[$nm] -ne $_.Length) })
                         if ($audioHere.Count -gt 0 -and $foreignHere.Count -eq 0) { $legacy = $true; break }
                     }
                 }
@@ -2154,10 +2177,10 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
-        param([string]$PipelineName)
+        param([string]$PipelineName, [string]$Token)
         $s = $this.OpenSession()
         try {
-            $out = [string]$s.ExecuteCommand((Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName)).Output
+            $out = [string]$s.ExecuteCommand((Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName -Token $Token)).Output
             return @($out -split "`r?`n" | Where-Object { $_ -match '/\.pn-ship\+' }).Count
         }
         finally { $s.Dispose() }

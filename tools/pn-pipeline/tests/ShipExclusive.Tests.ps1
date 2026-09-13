@@ -53,9 +53,9 @@ BeforeAll {
     }
 
     function New-ShipAlbum {
-        param([string]$Path, [string[]]$Files = @('01_pn.mp3', '02_pn.mp3'))
+        param([string]$Path, [string[]]$Files = @('01_pn.mp3', '02_pn.mp3'), [int]$Size = 50)
         New-Item -ItemType Directory -Path $Path -Force | Out-Null
-        foreach ($n in $Files) { [IO.File]::WriteAllBytes((Join-Path $Path $n), (New-Object byte[] 50)) }
+        foreach ($n in $Files) { [IO.File]::WriteAllBytes((Join-Path $Path $n), (New-Object byte[] $Size)) }
     }
 
     function Invoke-RemotePush {
@@ -71,13 +71,13 @@ BeforeAll {
 }
 
 Describe 'Get-PnShipTempLeaf' {
-    It 'uses the claim slot, or the manifest index' {
+    It 'names the box by pipeline AND token, and uses the claim slot or the manifest index' {
         InModuleScope PnPipeline {
-            Get-PnShipTempLeaf -PipelineName 'pnA' -BatchId 'B1' -Album ([PSCustomObject]@{ ClaimSlot = 'a0007' }) -Index 3
-        } | Should -Be '.pn-ship+pnA+B1+a0007'
+            Get-PnShipTempLeaf -PipelineName 'pnA' -Token ('c' * 32) -BatchId 'B1' -Album ([PSCustomObject]@{ ClaimSlot = 'a0007' }) -Index 3
+        } | Should -Be '.pn-ship+pnA+cccccccc+B1+a0007'
         InModuleScope PnPipeline {
-            Get-PnShipTempLeaf -PipelineName 'pnA' -BatchId 'B1' -Album ([PSCustomObject]@{ RelPath = 'x' }) -Index 3
-        } | Should -Be '.pn-ship+pnA+B1+i0003'
+            Get-PnShipTempLeaf -PipelineName 'pnA' -Token ('c' * 32) -BatchId 'B1' -Album ([PSCustomObject]@{ RelPath = 'x' }) -Index 3
+        } | Should -Be '.pn-ship+pnA+cccccccc+B1+i0003'
     }
 }
 
@@ -100,6 +100,16 @@ Describe 'WinSCP work block: temp and rename' {
         $r = Invoke-RemotePush -Server $srv -LocalDir $script:local
         $r.RemotePath | Should -Be '/m/Artist/Album (2)'
         $srv.Dirs['/m/Artist/Album'].ContainsKey('01_pn.mp3') | Should -BeFalse -Because 'the two releases were not merged'
+    }
+
+    It 'moves to (2) when Album holds a DIFFERENT release whose tracks have the same names' {
+        # Same names, different sizes: another release, not our interrupted ship. Reading it as
+        # ours sent it down the pre-2.31.0 path, which wrote our files over that release's.
+        $srv = New-ShipServer -Dirs @{ '/m' = @{}; '/m/Artist' = @{}; '/m/Artist/Album' = @{ '01_pn.mp3' = [long]99; '02_pn.mp3' = [long]99 } }
+        $r = Invoke-RemotePush -Server $srv -LocalDir $script:local
+        $r.RemotePath | Should -Be '/m/Artist/Album (2)'
+        $srv.Dirs['/m/Artist/Album']['01_pn.mp3'] | Should -Be 99 -Because 'the other release was not overwritten'
+        $srv.Dirs['/m/Artist/Album']['02_pn.mp3'] | Should -Be 99
     }
 
     It 'answers success without uploading when a previous attempt already landed' {
@@ -153,6 +163,25 @@ Describe 'Local seam: temp and rename, mirroring the work block' {
         [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album (2)'
     }
 
+    It 'goes to (2) when Album holds a DIFFERENT release whose tracks have the same names' {
+        # The Local twin of the work-block test of the same name.
+        $other = Join-Path $script:dest 'Artist\Album'
+        New-ShipAlbum -Path $other -Size 99
+        $r = $script:t.PushAlbum($script:local, 'Artist\Album', '.pn-ship+pnA+B1+a0001')
+        [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album (2)'
+        (Get-Item -LiteralPath (Join-Path $other '01_pn.mp3')).Length | Should -Be 99 -Because 'the other release was not overwritten'
+        (Get-Item -LiteralPath (Join-Path $other '02_pn.mp3')).Length | Should -Be 99
+    }
+
+    It 'finishes an interrupted pre-2.31.0 ship in place when its files match ours' {
+        # The guard on the fix above: a genuine partial of OUR files, name and size, is still ours.
+        $partial = Join-Path $script:dest 'Artist\Album'
+        New-ShipAlbum -Path $partial -Files @('01_pn.mp3')
+        $r = $script:t.PushAlbum($script:local, 'Artist\Album', '.pn-ship+pnA+B1+a0001')
+        [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album'
+        @(Get-ChildItem -LiteralPath $partial -File).Count | Should -Be 2
+    }
+
     It 'takes an EMPTY Album directory, as POSIX rename would' {
         New-Item -ItemType Directory -Path (Join-Path $script:dest 'Artist\Album') -Force | Out-Null
         $r = $script:t.PushAlbum($script:local, 'Artist\Album', '.pn-ship+pnA+B1+a0001')
@@ -181,22 +210,26 @@ Describe 'Local seam: temp and rename, mirroring the work block' {
 }
 
 Describe 'Temporaries always go away' {
-    It 'the sweep removes this pipeline''s temps and never another''s' {
+    It 'the sweep removes this box''s temps and never another''s, even one misconfigured with the same name' {
         $dest = Join-Path $TestDrive 'sweep'
-        foreach ($leaf in @('.pn-ship+box+B1+a0001', '.pn-ship+box-2+B1+a0001', '.pn-ship+boxer+B1+a0001')) {
+        $mine = '.pn-ship+box+aaaaaaaa+B1+a0001'
+        # A name that starts the same, a longer name, and a DIFFERENT box given the same
+        # PipelineName by mistake -- told apart only by its token, and possibly mid-Ship.
+        $others = @('.pn-ship+box-2+aaaaaaaa+B1+a0001', '.pn-ship+boxer+aaaaaaaa+B1+a0001', '.pn-ship+box+bbbbbbbb+B1+a0001')
+        foreach ($leaf in @(@($mine) + $others)) {
             New-Item -ItemType Directory -Path (Join-Path $dest "Artist\$leaf") -Force | Out-Null
         }
         $n = InModuleScope PnPipeline -Parameters @{ d = $dest } {
-            param($d) (New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $d }).SweepShipTemps('box')
+            param($d) (New-PnLocalTransfer -Config @{ LocalMusicDownloadRoot = $d }).SweepShipTemps('box', ('a' * 32))
         }
         $n | Should -Be 1
-        Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+box-2+B1+a0001') | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+boxer+B1+a0001') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $dest "Artist\$mine") | Should -BeFalse
+        foreach ($o in $others) { Test-Path -LiteralPath (Join-Path $dest "Artist\$o") | Should -BeTrue -Because "$o is not this box's" }
     }
 
-    It 'the WinSCP sweep command bounds the name with + on both sides' {
-        $cmd = InModuleScope PnPipeline { Get-PnShipSweepCommand -Root '/music_download' -PipelineName 'box' }
-        $cmd | Should -Match ([regex]::Escape("-name '.pn-ship+box+*'"))
+    It 'the WinSCP sweep command bounds name and token with + on both sides' {
+        $cmd = InModuleScope PnPipeline { Get-PnShipSweepCommand -Root '/music_download' -PipelineName 'box' -Token ('a' * 32) }
+        $cmd | Should -Match ([regex]::Escape("-name '.pn-ship+box+aaaaaaaa+*'"))
         $cmd | Should -Not -Match '\bexit\b'
     }
 
@@ -263,9 +296,11 @@ Describe 'Ship switches the guard on' {
             $null = Invoke-PnShipPhase -Config $c -Transfer $fake -Manifest $a.Manifest
             [PSCustomObject]@{
                 Leaves = @($script:shipLeaves); Batch = [string]$a.Manifest.BatchId
-                Slot = [string]@($a.Manifest.Albums)[0].ClaimSlot }
+                Slot = [string]@($a.Manifest.Albums)[0].ClaimSlot
+                Tok  = (Get-PnPipelineIdentity -Config $c).Token.Substring(0, 8) }
         }
         $r.Slot | Should -Match '^a\d{4}$'
-        @($r.Leaves) | Should -Be @(".pn-ship+pnA+$($r.Batch)+$($r.Slot)")
+        $r.Tok  | Should -Match '^[0-9a-f]{8}$'
+        @($r.Leaves) | Should -Be @(".pn-ship+pnA+$($r.Tok)+$($r.Batch)+$($r.Slot)")
     }
 }

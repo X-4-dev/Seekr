@@ -111,7 +111,8 @@ function Invoke-PnAssemblePhase {
         try {
             $destT = (ConvertTo-PnTransferSet -InputObject $TransferSet).Destination()
             if ($destT.PSObject.Methods['SweepShipTemps']) {
-                $gone = [int]$destT.SweepShipTemps((Get-PnPipelineIdentity -Config $Config).Name)
+                $sweepId = Get-PnPipelineIdentity -Config $Config
+                $gone = [int]$destT.SweepShipTemps($sweepId.Name, $sweepId.Token)
                 if ($gone -gt 0) {
                     Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "removed $gone orphaned ship temporar(ies) from the destination"
                 }
@@ -1099,7 +1100,13 @@ function Invoke-PnShipPhase {
     # transfer without the probe (a test fake) cannot rename either. Both ship the
     # pre-2.31.0 way rather than failing the phase.
     $shipName = ''
-    try { $shipName = (Get-PnPipelineIdentity -Config $Config).Name } catch { $shipName = '' }
+    $shipTok  = ''
+    try {
+        $shipId   = Get-PnPipelineIdentity -Config $Config
+        $shipName = [string]$shipId.Name
+        $shipTok  = [string]$shipId.Token
+    }
+    catch { $shipName = ''; $shipTok = '' }
     $canRename = $false
     if ($shipName -and $Transfer.PSObject.Methods['SupportsClaims']) {
         try { $canRename = [bool]$Transfer.SupportsClaims() } catch { $canRename = $false }
@@ -1199,7 +1206,7 @@ function Invoke-PnShipPhase {
         $shipKeyId = Get-PnAlbumIdentity -Source $albSource -RelPath $a.RelPath
         $shipLeaf  = ''
         if ($canRename) {
-            $shipLeaf = Get-PnShipTempLeaf -PipelineName $shipName -BatchId $Manifest.BatchId -Album $a -Index ([int]$shipIndex[$shipKeyId])
+            $shipLeaf = Get-PnShipTempLeaf -PipelineName $shipName -Token $shipTok -BatchId $Manifest.BatchId -Album $a -Index ([int]$shipIndex[$shipKeyId])
         }
         [void]$wanted.Add([PSCustomObject]@{
             RelPath  = $a.RelPath; LocalDir = $outDir; Bytes = $size
@@ -1415,7 +1422,7 @@ function Invoke-PnShipPhase {
     if ($canRename -and $Transfer.PSObject.Methods['RemoveShipTemp']) {
         foreach ($qa in @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'quarantined' })) {
             $qid  = Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $qa) -RelPath $qa.RelPath
-            $leaf = Get-PnShipTempLeaf -PipelineName $shipName -BatchId $Manifest.BatchId -Album $qa -Index ([int]$shipIndex[$qid])
+            $leaf = Get-PnShipTempLeaf -PipelineName $shipName -Token $shipTok -BatchId $Manifest.BatchId -Album $qa -Index ([int]$shipIndex[$qid])
             try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }
         }
     }

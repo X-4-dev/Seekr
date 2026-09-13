@@ -101,20 +101,28 @@ function Get-PnNameExtension {
 function Get-PnShipTempLeaf {
     <#
         The hidden sibling an album is uploaded into before it is renamed into place (claims
-        spec 6.1). '+' separates the fields because a pipeline name may contain '-' and may
-        not contain '+', so one pipeline's cleanup pattern can never match another's.
+        spec 6.1): `.pn-ship+<PipelineName>+<token8>+<BatchId>+<slot>`. '+' separates the
+        fields because a pipeline name may contain '-' and may not contain '+', so one
+        pipeline's cleanup pattern can never match another's.
+
+        THE TOKEN (its first 8 hex) is what a name cannot give. Two boxes given one
+        PipelineName by mistake are refused by the claims -- but the one that loses keeps
+        running Assemble, and a sweep bounded by name alone would delete the OTHER box's
+        uploads while it was still shipping them. Whichever box won the owner marker.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$PipelineName,
+        [Parameter(Mandatory)][string]$Token,
         [Parameter(Mandatory)][string]$BatchId,
         [Parameter(Mandatory)][object]$Album,
         [Parameter(Mandatory)][int]$Index
     )
+    if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
     $slot = ''
     if ($Album.PSObject.Properties['ClaimSlot']) { $slot = [string]$Album.ClaimSlot }
     if ([string]::IsNullOrWhiteSpace($slot)) { $slot = ('i{0:D4}' -f $Index) }
-    return ".pn-ship+$PipelineName+$BatchId+$slot"
+    return ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+$BatchId+$slot"
 }
 
 function Get-PnShipSweepCommand {
@@ -124,10 +132,17 @@ function Get-PnShipSweepCommand {
         name is bounded by '+' on BOTH sides, so 'box' never matches 'box-2' or 'boxer'.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$PipelineName)
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$PipelineName,
+        [Parameter(Mandatory)][string]$Token
+    )
     if ($PipelineName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') { throw "PipelineName '$PipelineName' is not safe for the ship sweep." }
+    # Name AND token: see Get-PnShipTempLeaf for why a name alone is not this box.
+    if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
+    $tok = $Token.Substring(0, 8)
     $r = "'" + ($Root.TrimEnd('/') -replace "'", "'\''") + "'"
-    return ("if [ -d $r ]; then find $r -mindepth 1 -maxdepth 6 -type d -name '.pn-ship+$PipelineName+*' -prune " +
+    return ("if [ -d $r ]; then find $r -mindepth 1 -maxdepth 6 -type d -name '.pn-ship+$PipelineName+$tok+*' -prune " +
             "-print -exec rm -rf -- {} + 2>/dev/null; fi; echo PN_OK")
 }
 
