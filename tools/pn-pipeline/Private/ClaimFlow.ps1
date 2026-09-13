@@ -710,3 +710,16 @@ function Invoke-PnPullCleanup {
         }
     }
 }
+
+# --- operator commands ----------------------------------------------------------------
+
+function New-PnCommandTransferSet {
+    # A registry-driven config gets its sources from Seekr, exactly as the watcher's tick does.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][ValidateSet('Local', 'WinScp')][string]$Kind)
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])) {
+        $fleet = Get-PnFleet -Config $Config
+        $Config['Sources'] = @($fleet.Sources)
+    }
+    return (New-PnTransferSet -Config $Config -Kind $Kind)
+}
