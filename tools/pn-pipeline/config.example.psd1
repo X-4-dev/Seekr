@@ -156,7 +156,7 @@
     # input, which is what this guard assumed before the key existed. The measured
     # workload is ~80% FLAC -> MP3 320 (~0.4) and ~20% MP3 -> MP3 (1.0), blending to ~0.5.
     #
-    # Set it BELOW your real blend, never above: reading it too low fills the volume
+    # Set it AT OR ABOVE your real blend, never below: reading it too low fills the volume
     # mid-batch. 0.55 against a measured ~0.5 is the recommended starting point, and
     # DiskMarginGB should stay at 10 on a box that sets one -- PN's temporary .wav
     # intermediates are not modelled here and the margin is what absorbs them.

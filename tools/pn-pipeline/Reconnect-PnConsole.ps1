@@ -14,7 +14,7 @@
 
     MUST RUN AS SYSTEM. An ordinary administrator cannot reassign a session; tscon fails
     with "Access is denied". Register it against event 24 (session disconnected) in
-    Microsoft-Windows-TerminalServices-LocalSessionManager/Operational -- see step 16 of
+    Microsoft-Windows-TerminalServices-LocalSessionManager/Operational -- see step 10 of
     DEPLOY.md, which has the registration block.
 
     Doing nothing is the normal outcome: the event fires for every disconnect, including

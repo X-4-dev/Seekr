@@ -13,7 +13,7 @@
       LogonType               must be Interactive. S4U or Password ("run whether the user
                               is logged on or not") runs the task in session 0, which has
                               no desktop, which is the exact `no foreground window at all`
-                              failure step 16 exists to prevent.
+                              failure DEPLOY.md step 10 exists to prevent.
       MultipleInstancesPolicy defaults to starting a parallel instance. Start-PnPipeline
                               already holds a Global\PnPipelineWatcher mutex so the second
                               copy would warn and exit, but IgnoreNew stops it starting.
@@ -93,7 +93,7 @@ $ScriptRoot = (Resolve-Path -LiteralPath $ScriptRoot).ProviderPath
 
 $psExe = [IO.Path]::Combine($env:SystemRoot, 'System32\WindowsPowerShell\v1.0\powershell.exe')
 
-# -ExecutionPolicy Bypass is unconditional here: it is harmless when step 1's RemoteSigned
+# -ExecutionPolicy Bypass is unconditional here: it is harmless when step 2's RemoteSigned
 # took, and it is the whole difference when machine policy overrode it.
 $argument = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" run' -f $entry
 
@@ -225,7 +225,7 @@ $auto = "$($w.DefaultDomainName)\$($w.DefaultUserName)"
 Write-Host "  trigger fires for : $User"
 Write-Host "  auto-logon is     : $auto   (AutoAdminLogon '$($w.AutoAdminLogon)')"
 if ([string]$w.AutoAdminLogon -ne '1') {
-    Write-Warning '  auto-logon is NOT enabled -- nothing will log on, so this task will never fire. See step 16.'
+    Write-Warning '  auto-logon is NOT enabled -- nothing will log on, so this task will never fire. See DEPLOY.md step 10.'
 } elseif ($auto -ne $User) {
     Write-Warning "  MISMATCH: the trigger wants '$User' but auto-logon signs in '$auto'. The console will log on with no watcher on it."
 }

@@ -70,7 +70,7 @@ function Write-PnProgress {
         #   Windows PowerShell 5.1 -> System.String   (ISO text kept verbatim)
         #   PowerShell 7           -> System.DateTime (parsed, Kind Utc)
         #
-        # DEPLOY.md step 2 pins the deployment to 5.1 ("Not pwsh"), so testing
+        # DEPLOY.md step 3 pins the deployment to 5.1 ("Not pwsh"), so testing
         # `-is [datetime]` classified EVERY value -- including the correct one
         # this function had just written itself -- as unrecoverable legacy and
         # discarded it. StartedUtc was therefore re-stamped on every update, so

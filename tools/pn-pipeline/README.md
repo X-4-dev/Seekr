@@ -285,7 +285,7 @@ that; there is no desktop to click on.
 **The durable answer is auto-logon to the console session**, which renders whether anyone
 is connected or not. `Set-PnUnattendedDesktop.ps1` stops the desktop locking or blanking
 (the machine inactivity limit is usually the real culprit on a server), and `DEPLOY.md`
-step 16 is the full procedure, including setting auto-logon with Sysinternals Autologon so
+step 10 is the full procedure, including setting auto-logon with Sysinternals Autologon so
 the password is an LSA secret rather than clear text in the registry.
 
 If you do connect over RDP, that takes the session off the console, so put it back from an
@@ -301,7 +301,7 @@ tscon <sessionid> /dest:console
 
 `tscon` drops your connection immediately — that is the success case. `Reconnect-PnConsole.ps1`
 does this automatically when registered as a SYSTEM task against session-disconnect event 24;
-`DEPLOY.md` step 16 has that registration block.
+`Register-PnReconnectTask.ps1` registers it; see `DEPLOY.md` step 10.
 
 Disconnecting with the RDP window's X button keeps the session alive; **signing out ends it
 and kills the pipeline mid-batch**. The two are not the same thing.
@@ -328,7 +328,7 @@ and kills the pipeline mid-batch**. The two are not the same thing.
    user is logged on or not" puts the task in session 0 where there is no desktop to
    click on; and `MultipleInstancesPolicy` should be `IgnoreNew`. The script sets all
    three, then prints the registered definition back and cross-checks it against
-   auto-logon. `DEPLOY.md` step 15 has the full reasoning and the verification table.
+   auto-logon. `DEPLOY.md` step 12 has the full reasoning.
 
    An **At logon** trigger fires at the *next* logon — it does not start the watcher now.
 

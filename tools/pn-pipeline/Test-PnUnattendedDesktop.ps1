@@ -3,7 +3,7 @@
     Prove the session has a real rendering desktop -- ideally while nobody is connected.
 
 .DESCRIPTION
-    Step 16 exists because synthetic clicks need a desktop that is actually rendering, and
+    DEPLOY.md step 10 exists because synthetic clicks need a desktop that is actually rendering, and
     `query session` showing "console / Active" does NOT prove that. A session can be on the
     console and still be locked, blanked or covered by a screensaver, and every click then
     lands nowhere.
@@ -84,7 +84,7 @@ Say "  console session id: $console"
 Verdict ($mySession -eq $console) "this process is in the console session (id $console)"
 if ($env:SESSIONNAME -like 'RDP-Tcp*') {
     Say '  NOTE: running over RDP. This probe then describes YOUR connected session, which is'
-    Say '        not the question step 16 asks. Re-run it from a scheduled task with nobody connected.'
+    Say '        not the question step 10 asks. Re-run it from a scheduled task with nobody connected.'
 }
 
 # ---------------------------------------------------------------- 2. locked?
@@ -105,7 +105,7 @@ Say '3. foreground window'
 $h = [PnProbe.Native]::GetForegroundWindow()
 if ($h -eq [IntPtr]::Zero) {
     Verdict $false 'GetForegroundWindow returned 0 -- "no foreground window at all"'
-    Say '  This is THE failure step 16 exists to prevent: a locked, disconnected or'
+    Say '  This is THE failure step 10 exists to prevent: a locked, disconnected or'
     Say '  non-rendering session. ADD FOLDER would fail and every album would quarantine.'
 } else {
     $pid2 = [uint32]0
@@ -181,7 +181,7 @@ if ($null -ne $w2.DefaultPassword) { Say '  [WARN] DefaultPassword is set IN CLE
 Say ''
 Say "=== $pass passed, $fail failed ==="
 if ($fail -eq 0) {
-    Say 'This session has a real rendering desktop. If this ran with nobody connected, step 16 is working.'
+    Say 'This session has a real rendering desktop. If this ran with nobody connected, step 10 is working.'
 } else {
     Say 'Synthetic clicks will NOT reliably land in this session. Do not run a batch until this is clean.'
 }
