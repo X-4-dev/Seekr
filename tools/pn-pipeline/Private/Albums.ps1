@@ -421,7 +421,12 @@ function Get-PnSourceInventoryCommand {
     #
     # PN_OK is written last, so a reply that arrives truncated is detectable rather than
     # looking like a smaller but perfectly healthy source.
-    $find = ("find $quoted -mindepth 1 -type f " +
+    # CLAIMED ALBUMS ARE NOT INVENTORY (claims spec I3). Everything under a top-level .pn-*
+    # entry belongs to a pipeline's claim or to .pn-failed, and listing it would hand one
+    # album to two pipelines. -prune is correct HERE because this find has no -delete; see
+    # Get-PnSweepCommand for why the sweep cannot use it.
+    $prune = "'" + (($root + '/.pn-*') -replace "'", "'\''") + "'"
+    $find = ("find $quoted -mindepth 1 -path $prune -prune -o -type f " +
              "\( $names \) -printf 'A|%s|%T@|%h\n' -o " +
              "-type f -printf 'F|%s|%T@|%h\n'")
 
@@ -452,8 +457,14 @@ function Get-PnSweepCommand {
     $root   = $Root.TrimEnd('/')
     $quoted = "'" + ($root -replace "'", "'\''") + "'"
 
+    # NOT -prune. -delete implies -depth, and -prune has no effect under -depth (GNU find
+    # manual), so a pruned sweep would still descend into .pn-claim and delete empty slot
+    # scaffolding while another pipeline's claim command is creating it. A path test
+    # excludes by name at every depth instead.
+    $pn     = "'" + (($root + '/.pn-*') -replace "'", "'\''") + "'"
+    $pnDeep = "'" + (($root + '/.pn-*/*') -replace "'", "'\''") + "'"
     return ("if [ -d $quoted ]; then " +
-            "find $quoted -mindepth 1 -type d -empty -delete -print 2>/dev/null; " +
+            "find $quoted -mindepth 1 -type d -empty ! -path $pn ! -path $pnDeep -delete -print 2>/dev/null; " +
             "echo PN_OK; else echo PN_NO_ROOT; fi")
 }
 

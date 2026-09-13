@@ -345,7 +345,9 @@ function New-PnLocalTransfer {
         if (-not (Test-Path -LiteralPath $root)) {
             throw "Source root '$root' does not exist."
         }
-        return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+        # .pn-* is claim state, never a unit (claims spec I3).
+        return @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue |
+                 Where-Object { -not $_.Name.StartsWith('.pn-') } |
                  ForEach-Object { $_.Name })
     }
 
@@ -1474,7 +1476,8 @@ function New-PnWinScpTransfer {
         if ($own) { $s = $this.OpenSession() }
         try {
             return @($s.ListDirectory($this.Config.CompletedPath).Files |
-                     Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' } |
+                     Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' -and
+                                    -not $_.Name.StartsWith('.pn-') } |
                      ForEach-Object { $_.Name })
         }
         finally { if ($own) { $s.Dispose() } }
