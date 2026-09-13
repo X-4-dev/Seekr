@@ -383,3 +383,386 @@ fi
     return (ConvertTo-PnOneLineScript -Template $t -Values @{
         ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; BATCH = $BatchId; SLOTS = $words })
 }
+
+# --- commands: release family --------------------------------------------------------
+
+function Get-PnReleaseSlotScript {
+    <#
+        The one release loop, shared by explicit release, reap, own-reconcile and cleanup.
+        Expects shell variables: R (root), s (slot dir), sn (slot name), key (verdict key),
+        tag (<pipeline>+<batch>).
+
+        A .rel that is absent, absolute or climbs out with '..' cannot name where the album
+        came from, so the slot goes to .pn-failed -- still bounded by retention -- rather
+        than to a guessed path (spec 5.8 NOREL).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$Cap)
+    if ($Cap -lt 1) { $Cap = 1 }
+    $t = @'
+rel=; if [ -f "$s.rel" ]; then rel=$(cat "$s.rel"); fi;
+case "/$rel/" in */../*) rel=;; esac;
+case "$rel" in /*) rel=;; esac;
+if [ ! -d "$s" ]; then echo "GONE|$key";
+elif [ -z "$rel" ]; then
+today=$(date +%F); mkdir -p "$R/.pn-failed/$today"; f="$R/.pn-failed/$today/$tag+$sn";
+if mv -T -- "$s" "$f" 2>/dev/null; then mv -f -- "$s.rel" "$f.rel" 2>/dev/null; echo "NOREL|$key|$today/$tag+$sn";
+elif [ -d "$s" ]; then echo "STUCK|$key"; else echo "GONE|$key"; fi;
+else
+t="$R/$rel"; mkdir -p "$(dirname "$t")"; n=1; res=;
+while [ $n -le @@CAP@@ ]; do
+if [ $n -eq 1 ]; then c="$t"; sfx=; else c="$t ($n)"; sfx=" ($n)"; fi;
+if mv -T -- "$s" "$c" 2>/dev/null; then rm -f -- "$s.rel"; res="RELEASED|$key|$sfx"; break; fi;
+if [ ! -d "$s" ]; then res="GONE|$key"; break; fi;
+n=$((n+1));
+done;
+if [ -z "$res" ]; then res="STUCK|$key"; fi;
+echo "$res";
+fi;
+'@
+    # Flattened HERE: ConvertTo-PnOneLineScript inserts values verbatim, so a fragment
+    # inserted into another template must already be one line.
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{ CAP = [string]$Cap })
+}
+
+function Get-PnReleaseCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Slots,
+        [Parameter(Mandatory)][int]$Cap
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Name -What 'PipelineName'
+    Assert-PnShellWord -Value $BatchId -What 'BatchId'
+    $t = @'
+R=@@ROOT@@; C="$R/.pn-claim/@@NAME@@/@@BATCH@@"; tag='@@NAME@@+@@BATCH@@';
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+elif [ -d "$R/.pn-claim" ] && [ "$(stat -c %d "$R")" != "$(stat -c %d "$R/.pn-claim")" ]; then echo PN_XDEV;
+else i=0;
+for sn in @@SLOTS@@; do
+i=$((i+1)); key=$i; s="$C/$sn";
+@@RELEASE@@
+done;
+touch -c "$C" 2>/dev/null;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; BATCH = $BatchId
+        SLOTS = (Get-PnClaimSlotWords -Slots $Slots); RELEASE = (Get-PnReleaseSlotScript -Cap $Cap) })
+}
+
+function Get-PnFailCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Slots
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Name -What 'PipelineName'
+    Assert-PnShellWord -Value $BatchId -What 'BatchId'
+    $t = @'
+R=@@ROOT@@; C="$R/.pn-claim/@@NAME@@/@@BATCH@@"; tag='@@NAME@@+@@BATCH@@';
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+else today=$(date +%F); mkdir -p "$R/.pn-failed/$today"; i=0;
+for sn in @@SLOTS@@; do
+i=$((i+1)); s="$C/$sn"; f="$R/.pn-failed/$today/$tag+$sn";
+if mv -T -- "$s" "$f" 2>/dev/null; then mv -f -- "$s.rel" "$f.rel" 2>/dev/null; echo "MOVED|$i|$today/$tag+$sn";
+elif [ -d "$s" ]; then echo "FAILED|$i"; else echo "GONE|$i"; fi;
+done;
+touch -c "$C" 2>/dev/null;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; BATCH = $BatchId
+        SLOTS = (Get-PnClaimSlotWords -Slots $Slots) })
+}
+
+function Get-PnReapCommand {
+    <#
+        Spec 5.9. Staleness is re-checked INSIDE the command, immediately before the
+        renames: the listing that nominated this batch may be seconds old. Committed content
+        is deleted; TOMBSTONES ARE KEPT, because they are what tells a returning owner
+        ALREADY rather than CEDED. The batch directory itself only goes once it has been
+        idle for ExpireMinutes with nothing left in it.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Other,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][int]$Minutes,
+        [Parameter(Mandatory)][int]$ExpireMinutes,
+        [Parameter(Mandatory)][int]$Cap,
+        [switch]$Force
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Other -What 'PipelineName'
+    Assert-PnShellWord -Value $BatchId -What 'BatchId'
+    $fresh = 'false'
+    if (-not $Force) { $fresh = '[ -z "$(find "$C" -maxdepth 0 -mmin +' + [int]$Minutes + ' 2>/dev/null)" ]' }
+    $t = @'
+R=@@ROOT@@; C="$R/.pn-claim/@@OTHER@@/@@BATCH@@"; tag='@@OTHER@@+@@BATCH@@';
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+elif [ ! -d "$C" ]; then echo PN_GONE;
+elif [ "$(stat -c %d "$R")" != "$(stat -c %d "$R/.pn-claim")" ]; then echo PN_XDEV;
+elif @@FRESH@@; then echo PN_FRESH;
+else
+for s in "$C"/a[0-9]*; do
+[ -d "$s" ] || continue; sn=$(basename "$s"); key=$sn;
+@@RELEASE@@
+done;
+f=0;
+if [ -d "$C/.committed" ]; then
+f=$(du -sb "$C/.committed" 2>/dev/null | cut -f1);
+for k in "$C"/.committed/a[0-9]*; do if [ -d "$k" ]; then find "$k" -mindepth 1 -delete 2>/dev/null; fi; done;
+fi;
+echo "FREED|$f";
+if [ -n "$(find "$C" -maxdepth 0 -mmin +@@EXPIRE@@ 2>/dev/null)" ] && [ -z "$(find "$C" -mindepth 1 -maxdepth 1 -type d -name 'a[0-9]*' -print -quit)" ] && [ -z "$(find "$C/.committed" -mindepth 2 -print -quit 2>/dev/null)" ]; then
+for k in "$C"/.committed/a[0-9]*; do rmdir "$k" 2>/dev/null; done;
+rmdir "$C/.committed" 2>/dev/null;
+if rmdir "$C" 2>/dev/null; then echo EXPIRED; fi;
+fi;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); OTHER = $Other; BATCH = $BatchId
+        FRESH = $fresh; EXPIRE = [string][int]$ExpireMinutes; RELEASE = (Get-PnReleaseSlotScript -Cap $Cap) })
+}
+
+function Get-PnReconcileCommand {
+    <#
+        This pipeline's OWN leftovers, run only by Assemble -- which only runs with no active
+        batch, so every claim found here is orphaned by definition (spec 5.8). Refuses a
+        directory whose owner marker is someone else's.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Token,
+        [Parameter(Mandatory)][int]$Cap
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Name -What 'PipelineName'
+    Assert-PnShellWord -Value $Token -What 'token'
+    $t = @'
+R=@@ROOT@@; B="$R/.pn-claim/@@NAME@@";
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+elif [ ! -d "$B" ]; then echo PN_OK;
+elif [ ! -d "$B/.owner-@@TOKEN@@" ] && [ -n "$(ls -A "$B" 2>/dev/null | grep '^\.owner-')" ]; then echo "PN_OWNER|$(ls -A "$B" 2>/dev/null | grep '^\.owner-' | head -n 1)";
+elif [ "$(stat -c %d "$R")" != "$(stat -c %d "$R/.pn-claim")" ]; then echo PN_XDEV;
+else
+for C in "$B"/*/; do
+C=${C%/}; [ -d "$C" ] || continue; bn=$(basename "$C"); tag="@@NAME@@+$bn"; echo "BATCH|$bn";
+for s in "$C"/a[0-9]*; do
+[ -d "$s" ] || continue; sn=$(basename "$s"); key="$bn/$sn";
+@@RELEASE@@
+done;
+if [ -d "$C/.committed" ]; then
+for k in "$C"/.committed/a[0-9]*; do if [ -d "$k" ]; then find "$k" -mindepth 1 -delete 2>/dev/null; if ! rmdir "$k" 2>/dev/null; then echo "LEFT|$bn/$(basename "$k")"; fi; fi; done;
+rmdir "$C/.committed" 2>/dev/null;
+fi;
+rmdir "$C" 2>/dev/null;
+done;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; TOKEN = $Token
+        RELEASE = (Get-PnReleaseSlotScript -Cap $Cap) })
+}
+
+function Get-PnClaimListCommand {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root)
+    $r = Assert-PnClaimRoot -Root $Root
+    $t = @'
+R=@@ROOT@@;
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+else echo "PN_NOW $(date +%s)";
+for b in "$R"/.pn-claim/*/; do
+[ -d "$b" ] || continue; b=${b%/}; pn=$(basename "$b"); nb=0;
+for c in "$b"/*/; do
+[ -d "$c" ] || continue; c=${c%/}; nb=$((nb+1));
+s=$(find "$c" -mindepth 1 -maxdepth 1 -type d -name 'a[0-9]*' | wc -l);
+k=$(find "$c/.committed" -mindepth 2 -print -quit 2>/dev/null | wc -l);
+echo "C|$pn|$(basename "$c")|$s|$k|$(stat -c %Y "$c")";
+done;
+echo "O|$pn|$nb|$(stat -c %Y "$b")";
+done;
+for f in "$R"/.pn-failed/*/; do
+[ -d "$f" ] || continue; f=${f%/};
+echo "X|$(basename "$f")|$(find "$f" -mindepth 1 -maxdepth 1 -type d | wc -l)";
+done;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{ ROOT = (ConvertTo-PnShellQuote -Value $r) })
+}
+
+function ConvertFrom-PnClaimListing {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Output)
+    $now     = [long]0
+    $batches = New-Object System.Collections.ArrayList
+    $owners  = New-Object System.Collections.ArrayList
+    $failed  = New-Object System.Collections.ArrayList
+    foreach ($line in @($Output -split "`r?`n")) {
+        if ($line -match '^PN_NOW\s+(\d+)\s*$') { $now = [long]$Matches[1]; continue }
+        $p = $line.Split('|')
+        if ($p[0] -ceq 'C' -and $p.Count -eq 6) {
+            $s = 0; $k = 0; $m = [long]0
+            if ([int]::TryParse($p[3].Trim(), [ref]$s) -and [int]::TryParse($p[4].Trim(), [ref]$k) -and
+                [long]::TryParse($p[5].Trim(), [ref]$m)) {
+                [void]$batches.Add([PSCustomObject]@{
+                    Pipeline = $p[1]; Batch = $p[2]; Slots = $s; Committed = ($k -gt 0); Mtime = $m })
+            }
+        }
+        elseif ($p[0] -ceq 'O' -and $p.Count -eq 4) {
+            $n = 0; $m = [long]0
+            if ([int]::TryParse($p[2].Trim(), [ref]$n) -and [long]::TryParse($p[3].Trim(), [ref]$m)) {
+                [void]$owners.Add([PSCustomObject]@{ Pipeline = $p[1]; Batches = $n; Mtime = $m })
+            }
+        }
+        elseif ($p[0] -ceq 'X' -and $p.Count -eq 3) {
+            $n = 0
+            if ([int]::TryParse($p[2].Trim(), [ref]$n)) {
+                [void]$failed.Add([PSCustomObject]@{ Date = $p[1]; Count = $n })
+            }
+        }
+    }
+    $sent   = (Get-PnClaimSentinel -Output $Output).Name
+    $status = 'error'
+    if ($sent -eq 'PN_OK') { $status = 'ok' }
+    elseif ($sent -eq 'PN_NO_ROOT') { $status = 'no-root' }
+    return [PSCustomObject]@{
+        Status = $status; Now = $now; Batches = @($batches); Owners = @($owners); Failed = @($failed) }
+}
+
+function Get-PnTouchCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$BatchId
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Name -What 'PipelineName'
+    Assert-PnShellWord -Value $BatchId -What 'BatchId'
+    $t = @'
+R=@@ROOT@@; C="$R/.pn-claim/@@NAME@@/@@BATCH@@";
+if [ -d "$C" ]; then touch -c "$C" && echo PN_TOUCHED; fi;
+echo PN_OK
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; BATCH = $BatchId })
+}
+
+function Get-PnClaimCleanupCommand {
+    <#
+        End of a successful Pull (spec 5.6). Done = slots the manifest records as committed,
+        whose tombstones may now go. Keep = slots still pending. Any OTHER slot in this
+        batch directory is one the manifest never recorded -- a claim whose verdict was
+        lost -- and is released rather than left hidden.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Done,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Keep,
+        [Parameter(Mandatory)][int]$Cap
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Name -What 'PipelineName'
+    Assert-PnShellWord -Value $BatchId -What 'BatchId'
+    foreach ($k in @($Keep)) { Assert-PnShellWord -Value $k -What 'slot' }
+    $t = @'
+R=@@ROOT@@; C="$R/.pn-claim/@@NAME@@/@@BATCH@@"; tag='@@NAME@@+@@BATCH@@';
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+elif [ ! -d "$C" ]; then echo PN_OK;
+else
+for sn in @@DONE@@; do
+[ -n "$sn" ] || continue; k="$C/.committed/$sn";
+if [ -d "$k" ]; then find "$k" -mindepth 1 -delete 2>/dev/null; if rmdir "$k" 2>/dev/null; then echo "CLEARED|$sn"; else echo "LEFT|$sn"; fi; fi;
+done;
+for s in "$C"/a[0-9]*; do
+[ -d "$s" ] || continue; sn=$(basename "$s");
+case " @@KEEP@@ " in *" $sn "*) continue;; esac;
+key=$sn;
+@@RELEASE@@
+done;
+rmdir "$C/.committed" 2>/dev/null;
+if rmdir "$C" 2>/dev/null; then echo REMOVED; fi;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); NAME = $Name; BATCH = $BatchId
+        DONE = (Get-PnClaimSlotWords -Slots $Done -AllowEmpty); KEEP = (@($Keep) -join ' ')
+        RELEASE = (Get-PnReleaseSlotScript -Cap $Cap) })
+}
+
+function Get-PnExpireFailedCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][int]$Days
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    if ($Days -lt 1) { throw 'Get-PnExpireFailedCommand needs Days >= 1; 0 means keep for ever and must not reach here.' }
+    $t = @'
+R=@@ROOT@@; F="$R/.pn-failed";
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+else cut=$(date -d "-@@DAYS@@ days" +%Y%m%d);
+for d in "$F"/*/; do
+[ -d "$d" ] || continue; d=${d%/}; dn=$(basename "$d");
+case "$dn" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) continue;; esac;
+if [ "$(echo "$dn" | tr -d -)" -lt "$cut" ]; then
+for rf in "$d"/*.rel; do if [ -f "$rf" ]; then printf 'REL|%s|%s\n' "$dn" "$(cat "$rf")"; fi; done;
+n=$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l); b=$(du -sb "$d" 2>/dev/null | cut -f1);
+if rm -rf -- "$d"; then echo "EXPIRED|$dn|$n|$b"; fi;
+fi;
+done;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); DAYS = [string]$Days })
+}
+
+function Get-PnExpireOwnerCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$Other,
+        [Parameter(Mandatory)][int]$Minutes,
+        [switch]$Force
+    )
+    $r = Assert-PnClaimRoot -Root $Root
+    Assert-PnShellWord -Value $Other -What 'PipelineName'
+    $stale = 'true'
+    if (-not $Force) { $stale = '[ -n "$(find "$B" -maxdepth 0 -mmin +' + [int]$Minutes + ' 2>/dev/null)" ]' }
+    $t = @'
+R=@@ROOT@@; B="$R/.pn-claim/@@OTHER@@";
+if [ ! -d "$R" ]; then echo PN_NO_ROOT;
+else
+if [ -d "$B" ] && [ -z "$(ls "$B" 2>/dev/null)" ] && @@STALE@@; then
+for o in "$B"/.owner-*; do rmdir "$o" 2>/dev/null; done;
+if rmdir "$B" 2>/dev/null; then echo OWNER_EXPIRED; fi;
+fi;
+echo PN_OK;
+fi
+'@
+    return (ConvertTo-PnOneLineScript -Template $t -Values @{
+        ROOT = (ConvertTo-PnShellQuote -Value $r); OTHER = $Other; STALE = $stale })
+}
