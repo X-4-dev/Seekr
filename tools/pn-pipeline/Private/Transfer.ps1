@@ -559,6 +559,58 @@ function New-PnLocalTransfer {
         }
     }
 
+    # --- claims: the filesystem twin of the WinSCP seam (ClaimsLocal.ps1) ---
+    $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value { return $true }
+    $obj | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Value {
+        param([string]$Name, [string]$Token, [string]$BatchId, [object[]]$Items)
+        Invoke-PnLocalClaim -Root $this.Config.LocalCompletedRoot -Name $Name -Token $Token -BatchId $BatchId -Items @($Items)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name SlotStates -Value {
+        param([string]$Name, [string]$BatchId, [object[]]$Items)
+        Invoke-PnLocalSlotState -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Items @($Items)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name CommitAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        Invoke-PnLocalCommit -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReleaseAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots, [int]$Cap)
+        Invoke-PnLocalRelease -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots) -Cap $Cap
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name FailAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        Invoke-PnLocalFail -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ListClaims -Value {
+        Invoke-PnLocalListClaims -Root $this.Config.LocalCompletedRoot
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReapBatch -Value {
+        param([string]$Other, [string]$BatchId, [int]$Minutes, [int]$ExpireMinutes, [int]$Cap, [bool]$Force)
+        Invoke-PnLocalReap -Root $this.Config.LocalCompletedRoot -Other $Other -BatchId $BatchId -Minutes $Minutes `
+            -ExpireMinutes $ExpireMinutes -Cap $Cap -Force:$Force
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Value {
+        param([string]$Name, [string]$Token, [int]$Cap)
+        Invoke-PnLocalReconcile -Root $this.Config.LocalCompletedRoot -Name $Name -Token $Token -Cap $Cap
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireFailed -Value {
+        param([int]$Days)
+        Invoke-PnLocalExpireFailed -Root $this.Config.LocalCompletedRoot -Days $Days
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireOwner -Value {
+        param([string]$Other, [int]$Minutes, [bool]$Force)
+        Invoke-PnLocalExpireOwner -Root $this.Config.LocalCompletedRoot -Other $Other -Minutes $Minutes -Force:$Force
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name TouchClaim -Value {
+        param([string]$Name, [string]$BatchId)
+        Invoke-PnLocalTouch -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name EndTouch -Value { }
+    $obj | Add-Member -MemberType ScriptMethod -Name CleanClaimBatch -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Done, [string[]]$Keep, [int]$Cap)
+        Invoke-PnLocalCleanup -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap
+    }
+
     return $obj
 }
 
