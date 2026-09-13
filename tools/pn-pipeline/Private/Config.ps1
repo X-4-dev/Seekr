@@ -20,6 +20,35 @@ function Get-PnConfig {
         }
     }
 
+    # A PATH WRAPPED IN DOUBLE QUOTES. Explorer's "Copy as path" adds them, and pasted
+    # between the psd1's single quotes they load cleanly as part of the value. Nothing
+    # downstream says why it then fails: PnExePath became '"C:\...\Platinum Notes.exe"' on
+    # a production box (2026-09-13), Test-Path answered false, and the watcher could launch
+    # Platinum Notes only when it was already open. A Windows path cannot contain a double
+    # quote, so refusing one costs no legitimate value -- single quotes are legal and stay.
+    #
+    # BEFORE the defaults and the topology, so Destination and every Sources entry are
+    # checked as written, and before [IO.Path]::Combine turns a quoted Root into an
+    # "Illegal characters in path" that names nothing.
+    $pathKeys = @('Root', 'PnExePath', 'PnInputDir', 'PnOutputDir', 'SshKeyPath', 'WinScpDllPath')
+    $where = @(@{ Label = ''; Table = $raw })
+    if ($raw['Destination'] -is [hashtable]) {
+        $where += @{ Label = 'Destination.'; Table = $raw['Destination'] }
+    }
+    foreach ($s in @($raw['Sources'])) {
+        if ($s -is [hashtable]) { $where += @{ Label = "Sources[$([string]$s['Name'])]."; Table = $s } }
+    }
+    foreach ($w in $where) {
+        foreach ($key in $pathKeys) {
+            $value = [string]$w.Table[$key]
+            if ($value.Contains('"')) {
+                throw ("Config key $($w.Label)$key contains a double quote: $value. Remove the " +
+                       "quotes -- Explorer's 'Copy as path' adds them, and a Windows path cannot " +
+                       "contain one.")
+            }
+        }
+    }
+
     $defaults = @{
         SshPort              = 22
         SshProtocol          = 'Sftp'

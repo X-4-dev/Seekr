@@ -120,6 +120,7 @@ and `Public\`. The operator scripts next to it:
 | `Register-PnScheduledTask.ps1` | The watcher task (step 12) |
 | `Set-PnUnattendedDesktop.ps1`, `Test-PnUnattendedDesktop.ps1` | Keeping the console desktop rendering (step 10) |
 | `Register-PnReconnectTask.ps1`, `Reconnect-PnConsole.ps1` | Moving a disconnected RDP session back to the console (step 10) |
+| `diagnose-clicks.ps1`, `Test-PnHandover.ps1` | Where the clicks land, and a real ADD FOLDER and START against probe albums (step 11) |
 | `diagnose-gather.ps1` | Read-only: what each source resolves to and what it reports |
 | `diagnose-assemble-ceiling.ps1` | Read-only: why batches stop short of the configured size |
 | `Measure-PnTransfer.ps1` | SFTP throughput, one session against several |
@@ -266,6 +267,10 @@ not commit it.
 
 **Required in every config:** `Root`, `PnExePath`, `PnInputDir`, `PnOutputDir`, `NtfyUrl`.
 The comments in `config.example.psd1` document every optional key and its default.
+
+**Paste paths without double quotes.** Explorer's "Copy as path" wraps a path in `"`, and
+inside the config's single quotes that becomes part of the value. The loader refuses a path
+key containing one and names the key.
 
 ### Pick the config shape
 
@@ -633,7 +638,7 @@ $dir   = 'C:\pn\pipeline'                      # the code folder from step 2
 $exe   = [IO.Path]::Combine($env:SystemRoot, 'System32\WindowsPowerShell\v1.0\powershell.exe')
 $user  = "$env:COMPUTERNAME\$env:USERNAME"
 $probe = [IO.Path]::Combine($dir, 'Test-PnUnattendedDesktop.ps1')
-if (-not (Test-Path -LiteralPath $probe)) { throw "Not found: '$probe'. Set `$dir to the code folder." }
+if (-not (Test-Path -LiteralPath $probe)) { throw "Test-PnUnattendedDesktop.ps1 is not in '$dir'. Copy it there (and Unblock-File it), or fix `$dir." }
 # Concatenate. '...{0}...' + '...' -f $x formats only the right-hand string.
 $arg   = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $probe +
          '" -ReportPath C:\pn-desktop-probe.txt -SaveScreenshot -Append'
@@ -685,68 +690,110 @@ terminal or Explorer window at that moment can keep Platinum Notes behind it. Co
 what you need, and close with the X. If a window must stay open, put Platinum Notes in
 front.
 
-## Step 11 — Prove ADD FOLDER and START on this desktop
+## Step 11 — Prove ADD FOLDER and START in the console session
 
-This is the one check nothing else can do for you. Click points are computed from the
-window edges and DPI scaling, and this machine's geometry has never been tested.
+This is the one check nothing else can do for you: it clicks Platinum Notes' real buttons on
+this machine's real desktop.
 
-**Preconditions.** Any one of these missing looks like a missed click:
+**It must run in the console session, with nobody connected.** The click points are computed
+from the window's edges, and Platinum Notes scales its whole layout with the window size. So
+the clicks are right only at the screen size the watcher sees, which is the console's. From
+an RDP session at another resolution they miss. With Platinum Notes maximised on a 1920×1080
+RDP session, ADD FOLDER landed on empty space; the same code at a 1024×768 console hit both
+buttons. Both checks below therefore run from one-off scheduled tasks, like the desktop
+probe in 10f. `Test-PnHandover.ps1` refuses to run anywhere else.
 
-1. `PnInputDir` and `PnOutputDir` are **empty**. ADD FOLDER is pointed at the whole staging
-   root.
-2. Platinum Notes' own queue is empty.
-3. You are in a connected, un-minimised RDP session, or at the console.
-4. **The window runs elevated.** If the watcher runs at a lower integrity level than
-   Platinum Notes, Windows silently blocks the synthetic input. The watcher task runs
-   elevated, so do the same here.
-5. You have a real audio file of **30 seconds or longer**. Very short synthetic tones make
-   Platinum Notes error.
+> **Changing the console's resolution means running this step again.** That includes a
+> hypervisor display setting, or a monitor attached to a physical server. The clicks are
+> proven at the resolution you test here and no other.
+
+**Before you start:**
+
+1. **Nothing else may stage or click.** The watcher task does not exist until step 12; if you
+   are re-running this later, `.\pn-control.ps1 stop` first. The test refuses to run beside
+   a watcher.
+2. `PnInputDir` and `PnOutputDir` are **empty**. ADD FOLDER takes the whole staging root, so
+   the test refuses otherwise.
+3. Platinum Notes' own queue is empty.
+4. A real audio file of **30 seconds or longer** is on this machine (`.flac .mp3 .wav .m4a
+   .aiff .aif`). Very short synthetic tones make Platinum Notes error.
+
+**Register both tasks.** RDP in, open an elevated window, and set `$dir` and `$track`. The
+block throws before registering anything if either is wrong:
 
 ```powershell
-Import-Module .\PnPipeline.psd1 -Force
-$in = & (Get-Module PnPipeline) { param($p) (Get-PnConfig -Path $p).PnInputDir } "$PWD\config.psd1"
+$dir   = 'C:\pn\pipeline'                               # the code folder from step 2
+$track = 'D:\music\Some Artist\01 Some Track.flac'      # a real track, 30 seconds or longer
 
-# Two albums with the same track name: the case mirroring must get right.
-foreach ($rel in @('ProbeArtist A\Album One [2026]', 'ProbeArtist B\Album Two [2026]')) {
-    $d = [IO.Path]::Combine($in, $rel)
-    New-Item -ItemType Directory -Force -Path $d | Out-Null
-    Copy-Item -LiteralPath 'C:\path\to\a-real-track.flac' -Destination ([IO.Path]::Combine($d, '01 track.flac'))
+foreach ($f in @('diagnose-clicks.ps1', 'Test-PnHandover.ps1')) {
+    if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($dir, $f)))) {
+        throw "$f is not in '$dir'. Copy it there (and Unblock-File it), or fix `$dir."
+    }
 }
+if (-not (Test-Path -LiteralPath $track -PathType Leaf)) { throw "No file at '$track'. Set `$track to a real audio file." }
 
-& (Get-Module PnPipeline) {
-    param($p)
-    $c = Get-PnConfig -Path $p
-    Start-PnApplication -Config $c
-    Invoke-PnAddFolder -Path $c.PnInputDir
-    Start-Sleep -Seconds 2
-    Invoke-PnStartButton
+$exe  = [IO.Path]::Combine($env:SystemRoot, 'System32\WindowsPowerShell\v1.0\powershell.exe')
+$user = "$env:COMPUTERNAME\$env:USERNAME"
+$p    = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 
-    # The same confirm-and-re-click-once the real worker uses after START.
-    $out = $c.PnOutputDir
-    $started = Wait-PnProcessingStarted -FirstOutputTimeoutSeconds 120 `
-        -CountOutputs { @(Get-ChildItem -LiteralPath $out -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue).Count }.GetNewClosure() `
-        -Retry { Invoke-PnStartButton }
-    "processing started: $($started.Started)  (after $($started.Attempts) attempt(s))"
-} "$PWD\config.psd1"
+# Concatenate. '...{0}...' + '...' -f $x formats only the right-hand string.
+$clicks   = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' +
+            [IO.Path]::Combine($dir, 'diagnose-clicks.ps1') + '" -Launch -ReportPath C:\pn-click-probe.txt'
+$handover = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' +
+            [IO.Path]::Combine($dir, 'Test-PnHandover.ps1') + '" -TrackPath "' + $track +
+            '" -ReportPath C:\pn-handover-test.txt'
+
+Register-ScheduledTask -TaskName PnClickProbe -Principal $p -Force `
+    -Action  (New-ScheduledTaskAction -Execute $exe -WorkingDirectory $dir -Argument $clicks) `
+    -Trigger (New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(3)))
+Register-ScheduledTask -TaskName PnHandoverTest -Principal $p -Force `
+    -Action  (New-ScheduledTaskAction -Execute $exe -WorkingDirectory $dir -Argument $handover) `
+    -Trigger (New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)))
 ```
 
-**Once it is running, click on Platinum Notes, or leave the desktop alone.** Windows does
-not give the foreground to a process that does not already own it. A focused terminal
-therefore stays on top, and a click computed for Platinum Notes lands on the terminal.
+**Close the RDP window with the X** and wait about ten minutes; the handover test waits for
+Platinum Notes to master both tracks. Then reconnect and read both reports:
 
-Watch the screen and check:
+```powershell
+Get-Content C:\pn-click-probe.txt
+Get-Content C:\pn-handover-test.txt
+```
 
-- The **Browse For Folder** dialog opens, then closes with the staging path selected.
-- **START** is pressed, not a neighbouring control.
-- `processing started: True`. A result of `after 2 attempt(s)` is still a pass: losing the
-  first START on a cold Platinum Notes is ordinary, and the worker re-clicks too.
-- Output lands at `PnOutputDir\ProbeArtist A\Album One [2026]\01 track_pn.mp3` **and** at
-  the matching path under `ProbeArtist B`. One file, or files loose in `PnOutputDir`, means
-  mirroring is off: go back to step 4.
+**The click probe** (`diagnose-clicks.ps1`, read-only) reports the console's resolution,
+Platinum Notes' window and both click points, and saves `C:\pn-clicks-*.png` with a red
+crosshair on each point. **Open the screenshot.** Each crosshair must sit on its button:
+ADD FOLDER on the left, START PROCESSING on the right.
 
-Then **close Platinum Notes** (the watcher launches its own), and **empty both staging
-trees**. A leftover in `PnInputDir` would join the first real batch, and a leftover in
-`PnOutputDir` would be quarantined as orphaned output.
+**The handover test** (`Test-PnHandover.ps1`) does what a batch does. It stages two probe
+albums that both hold a track with the same name, clicks ADD FOLDER and START exactly as the
+worker does, waits for both outputs, and checks they came back mirrored. Pass or fail, it
+then removes the probe albums from both staging directories. Every check must read
+`[PASS]`:
+
+| Check | If it fails |
+| --- | --- |
+| `running in the console session` | It fired while you were connected. Re-register, and close the RDP window with the X before it fires |
+| `no pipeline watcher is running` / `... is empty` | Stop the watcher, or look at what is in the staging directory before removing it: it may be the only copy of an album |
+| `Platinum Notes' settings match the config` | Step 4 |
+| `ADD FOLDER opened ...` (or `threw: ADD FOLDER did not open ...`) | The click missed. Compare the click probe's screenshot |
+| `START was pressed ...` | START missed, or Platinum Notes could not process the track. Try a different file before suspecting the click |
+| `both outputs came back mirrored` / `no output landed loose` | Mirroring is off (step 4) |
+
+**No report file?** Use the result-code table in 10f, with `-TaskName PnClickProbe` or
+`-TaskName PnHandoverTest`.
+
+Finally, clear the two probe tracks from Platinum Notes' queue and remove both tasks. You can
+leave Platinum Notes open; the watcher uses a running one and launches one otherwise.
+
+```powershell
+Unregister-ScheduledTask -TaskName PnClickProbe   -Confirm:$false
+Unregister-ScheduledTask -TaskName PnHandoverTest -Confirm:$false
+```
+
+> **Integrity levels.** Both tasks run elevated (`-RunLevel Highest`), as the watcher does.
+> A watcher at a lower integrity level than Platinum Notes has its synthetic input silently
+> blocked by Windows, which looks exactly like a missed click. Start Platinum Notes only
+> through the pipeline, or from an elevated window.
 
 ## Step 12 — Register the watcher task
 
@@ -1038,8 +1085,11 @@ What changes:
 | "Another PnPipeline watcher is already running" | The global mutex is held | Another `powershell.exe` is running the watcher; `pn-control.ps1 status` shows it |
 | `Foreground is: no foreground window at all`, then `ADD FOLDER did not open the Browse For Folder dialog` | No rendering desktop: the RDP window was minimised or disconnected with the reconnect task missing, the session is locked, or the task is running in session 0 | Step 10. Re-run the desktop probe (10f). `Export-ScheduledTask -TaskName PnPipeline` must show `<LogonType>InteractiveToken` |
 | `Could not confirm Platinum Notes is in the foreground; clicking anyway.` | A warning. The window it names is in front | If that window is your terminal, click Platinum Notes or disconnect with the X |
-| `handover to Platinum Notes failed (attempt N), batch held` | ADD FOLDER or START did not take | Usually clears itself on the next tick. If it repeats, re-run step 11 with the screen visible |
-| Clicks worked when you drove them by hand, but fail from the task | Integrity mismatch: one of the watcher and PN is elevated and the other is not | The task runs elevated; start PN only through the watcher (step 11) |
+| `handover to Platinum Notes failed (attempt N), batch held` | ADD FOLDER or START did not take | Usually clears itself on the next tick. If it repeats, run step 11 again and open the click probe's screenshot |
+| ADD FOLDER or START misses when driven from an RDP session, but works from the console | Platinum Notes scales its layout with the window size, and the click points are right only at the console's screen size | Expected. Test from the console with nobody connected (step 11) |
+| Clicks that used to land now miss, in the console too | The console's resolution changed (a hypervisor display setting, or a monitor attached) | Run step 11 again at the new resolution, and compare the click probe's screenshot |
+| The click probe's crosshairs sit on the buttons, but nothing happens | Integrity mismatch: Platinum Notes is elevated and the clicking process is not, or the reverse | The watcher task runs elevated; start Platinum Notes only through the pipeline or from an elevated window |
+| `Config key ... contains a double quote` | A path was pasted with Explorer's "Copy as path", which adds `"` around it | Remove the double quotes, keeping the config's own single quotes (step 6) |
 | The console logs on by itself, but no watcher starts | The logon trigger's account name does not match auto-logon's `Domain\User` (a blank or `.` domain, or a renamed machine) | Re-run `Register-PnScheduledTask.ps1`; it prints both names and warns (steps 10b and 12) |
 | Nothing logs on at boot, despite `AutoAdminLogon = 1` | A logon banner stops auto-logon | Clear `LegalNoticeCaption` and `LegalNoticeText` (step 10a) |
 | The watcher dies after about three days, with nothing in the log | The task's `ExecutionTimeLimit` is the 3-day default | `<ExecutionTimeLimit>` must be `PT0S`; re-run `Register-PnScheduledTask.ps1` |

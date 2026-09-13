@@ -79,6 +79,101 @@ Describe 'Get-PnConfig' {
             { Get-PnConfig -Path $p } | Should -Throw '*not found*'
         }
     }
+
+    # Explorer's "Copy as path" wraps the path in double quotes, and pasting that between
+    # the psd1's single quotes loads cleanly: PnExePath became '"C:\...\Platinum Notes.exe"'
+    # on a production box (2026-09-13). Test-Path then fails on it, so the watcher could
+    # launch Platinum Notes only if it was already open. A Windows path cannot contain a
+    # double quote, so there is no legitimate value this refuses.
+    It 'refuses <Key> wrapped in double quotes, and names the key' -TestCases @(
+        @{ Key = 'Root' }
+        @{ Key = 'PnExePath' }
+        @{ Key = 'PnInputDir' }
+        @{ Key = 'PnOutputDir' }
+        @{ Key = 'SshKeyPath' }
+        @{ Key = 'WinScpDllPath' }
+    ) {
+        param($Key)
+        $text   = Get-Content $script:cfgPath -Raw
+        $quoted = "    $Key = '`"C:\quoted\path`"'"
+        if ($text -match "(?m)^\s*$Key\s*=") { $text = $text -replace "(?m)^\s*$Key\s*=.*$", $quoted }
+        else                                 { $text = $text.Replace('}', "$quoted`n}") }
+        Set-Content -Path $script:cfgPath -Value $text -Encoding UTF8
+
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath; k = $Key } {
+            param($p, $k)
+            { Get-PnConfig -Path $p } | Should -Throw "*$k*double quote*"
+        }
+    }
+
+    It 'refuses a double-quoted path inside Destination, and says it is in Destination' {
+        @'
+@{
+    Root    = 'C:\pn'
+    Sources = @(
+        @{ Name = 'stack1'; SshHost = 'one.example.net'; SshUser = 'pn'
+           SshKeyPath = 'C:\keys\one.ppk'
+           SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:AAAA'
+           CompletedPath = '/completed' }
+    )
+    Destination = @{
+        SshHost = 'store.example.net'; SshUser = 'pn'
+        SshKeyPath = '"C:\keys\store.ppk"'
+        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CCCC'
+        MusicDownloadPath = '/music_download'
+    }
+    PnExePath   = 'C:\pn\pn.exe'
+    PnInputDir  = 'C:\pn\in'
+    PnOutputDir = 'C:\pn\out'
+    NtfyUrl     = 'https://ntfy.sh/pn-test'
+}
+'@ | Set-Content -Path $script:cfgPath -Encoding UTF8
+
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            { Get-PnConfig -Path $p } | Should -Throw '*Destination*SshKeyPath*double quote*'
+        }
+    }
+
+    It 'refuses a double-quoted path on a Sources entry, and names the source' {
+        @'
+@{
+    Root    = 'C:\pn'
+    Sources = @(
+        @{ Name = 'stack1'; SshHost = 'one.example.net'; SshUser = 'pn'
+           SshKeyPath = '"C:\keys\one.ppk"'
+           SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:AAAA'
+           CompletedPath = '/completed' }
+    )
+    Destination = @{
+        SshHost = 'store.example.net'; SshUser = 'pn'
+        SshKeyPath = 'C:\keys\store.ppk'
+        SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CCCC'
+        MusicDownloadPath = '/music_download'
+    }
+    PnExePath   = 'C:\pn\pn.exe'
+    PnInputDir  = 'C:\pn\in'
+    PnOutputDir = 'C:\pn\out'
+    NtfyUrl     = 'https://ntfy.sh/pn-test'
+}
+'@ | Set-Content -Path $script:cfgPath -Encoding UTF8
+
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            { Get-PnConfig -Path $p } | Should -Throw '*stack1*SshKeyPath*double quote*'
+        }
+    }
+
+    # The guard is for DOUBLE quotes only. A single quote is legal in a Windows path, and
+    # an artist folder like O'Brien is ordinary.
+    It 'accepts a single quote inside a path' {
+        (Get-Content $script:cfgPath -Raw).Replace("PnInputDir        = 'D:\2process'", "PnInputDir        = 'D:\O''Brien'") |
+            Set-Content -Path $script:cfgPath -Encoding UTF8
+        $c = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p); Get-PnConfig -Path $p
+        }
+        $c.PnInputDir | Should -Be "D:\O'Brien"
+    }
 }
 
 Describe 'Initialize-PnDirectories' {

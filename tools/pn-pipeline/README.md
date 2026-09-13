@@ -458,11 +458,15 @@ surprises and both are easy to undo by accident.
    Collect waits for every file to be closed. Without that, Ship copies a track PN still
    holds open — and a truncated file would copy cleanly, verify size-for-size against its
    own truncated source, ship, and then be deleted by Housekeep.
-3. **The click target.** Verify START is actually pressed rather than some neighbouring
-   control, especially if the display scaling differs from 150%. If the watcher runs at a
-   *lower* integrity level than Platinum Notes, Windows blocks the synthetic input
-   entirely and the symptom is identical to a missed click — run both elevated or
-   neither.
+3. **The click target.** The click points are fixed offsets from Platinum Notes' window
+   edges, but Platinum Notes scales its whole layout with the window size — so they are
+   right only at the screen size they were proven at. MEASURED 2026-09-13: at a 1024×768
+   console both points land on their buttons; on a 1920×1080 RDP session with PN maximised
+   ADD FOLDER lands on empty space. Test from the console with nobody connected, and again
+   after any change to its resolution — `DEPLOY.md` step 11 runs `diagnose-clicks.ps1` and
+   `Test-PnHandover.ps1` that way. If the watcher runs at a *lower* integrity level than
+   Platinum Notes, Windows blocks the synthetic input entirely and the symptom is identical
+   to a missed click — run both elevated or neither.
 4. **Whether an already-processed file is skipped — SETTLED 2026-08-23.** Platinum Notes
    writes the `PlatinumNotes` tag to the **output only**; inputs are left untouched. So a
    restaged album looks brand new to PN and `retry` produces a full set of outputs. There is
