@@ -13,11 +13,17 @@
             cleared, so a plain start after "run N batches" runs without a limit; a budget
             with batches left is kept. -Batches N sets a new budget instead.
 
-    stop    Request a drain: the watcher finishes the current batch and the process exits.
-            Returns immediately unless -Wait. Use -Now to kill it instead.
+    stop    Request a drain: the watcher stops when its current PHASE returns (the batch
+            resumes at that phase on the next start) and the process exits. Waits for it
+            to exit by default; -NoWait returns at once, -Now kills it instead. With no
+            watcher running it only disables the pipeline.
 
     status  Everything `pn-pipeline.ps1 status` reports, plus whether a watcher is
-            actually running and what the scheduled task thinks.
+            actually running, its heartbeat, what the scheduled task thinks, the batch's
+            progress, the newest log lines and a one-line verdict.
+
+    watch   A live view of the batch, redrawn every -RefreshSeconds. It only reads, so
+            Ctrl+C stops the watching and never the pipeline.
 
     budget  Show or change the BATCH BUDGET: how many more batches the watcher assembles
             before it stops on its own. With no budget it runs until stopped. The budget is
@@ -34,6 +40,9 @@
     drain therefore only completes while the pipeline is ENABLED. `stop` refuses to
     pretend otherwise and tells you to use -Now.
 
+.PARAMETER Action
+    What to do: start, stop, status, watch or budget (first positional argument).
+
 .PARAMETER Now
     stop only. Kill the watcher instead of draining: disable first (so a restart does not
     pick work straight back up), then stop the scheduled task. Nothing permanent is lost --
@@ -47,12 +56,13 @@
 
 .PARAMETER Wait
     Accepted and ignored: waiting is the default. Kept so existing notes and scripts
-    do not break.
+    do not break. Passed together with -NoWait, -NoWait wins.
 
-    How long stop waits is -TimeoutMinutes, defaulting to DrainWaitMinutes from
-    config.psd1, itself defaulting to 60. That bounds only how long this command
-    WATCHES. It is not a timeout on the drain: when it expires nothing is cancelled,
-    the drain flag stays set, and the watcher still exits when the batch ends.
+.PARAMETER TimeoutMinutes
+    stop only. How long to wait for the watcher to exit, up to 10080 (7 days). Omitted or
+    0, it is DrainWaitMinutes from config.psd1, itself defaulting to 60. It bounds only how
+    long this command WATCHES. It is not a timeout on the drain: when it expires nothing is
+    cancelled, the drain flag stays set, and the watcher still exits when its phase returns.
 
 .PARAMETER Batches
     budget: set the budget to N more batches, counted from now. start: the same, then start --
@@ -72,26 +82,135 @@
     budget only: remove the budget, so the watcher runs until stopped. The count of completed
     batches is kept. A plain `start` does this itself when the budget is spent.
 
-.EXAMPLE
-    .\pn-control.ps1 start -Batches 1
-.EXAMPLE
-    .\pn-control.ps1 budget
-.EXAMPLE
-    .\pn-control.ps1 budget -Add 2
-.EXAMPLE
-    .\pn-control.ps1 budget -Clear
+.PARAMETER RefreshSeconds
+    watch only. Seconds between redraws, 1 to 60. Default 2.
+
+.PARAMETER TaskName
+    The scheduled task that runs the watcher. Default 'PnPipeline', the name
+    Register-PnScheduledTask.ps1 registers. start starts it, stop -Now stops it, and status
+    reports its last run and result.
+
+.PARAMETER ScriptRoot
+    The pipeline folder: where PnPipeline.psd1 is, and where config.psd1 is looked for when
+    -ConfigPath is not given. Default: the folder this script is in.
+
+.PARAMETER ConfigPath
+    The config file to read and change. Default: config.psd1 in -ScriptRoot. It should be the
+    config the scheduled task's watcher runs with.
+
+.NOTES
+    -WhatIf and -Confirm cover every change this script makes: enabling, starting the task,
+    requesting a drain, disabling and killing, and setting, topping up or clearing the budget.
+    Reading -- status, watch, and budget with no flag -- is unaffected.
+
 .EXAMPLE
     .\pn-control.ps1 start
+
+    Start the watcher through the scheduled task and enable the pipeline. A SPENT batch budget
+    is cleared, so it runs until stopped; a budget with batches left is kept.
+
+.EXAMPLE
+    .\pn-control.ps1 start -Batches 1
+
+    Run one batch, then stop.
+
+.EXAMPLE
+    .\pn-control.ps1 start -Batches 5
+
+    Run five batches, then stop. A later plain start after those five runs without a limit.
+
+.EXAMPLE
+    .\pn-control.ps1 start -Batches 0
+
+    Start the watcher so a batch already in flight finishes, but start no new one.
+
 .EXAMPLE
     .\pn-control.ps1 stop
-.EXAMPLE
-    .\pn-control.ps1 stop -NoWait
+
+    Drain: the watcher stops when its current phase returns, and this waits up to
+    DrainWaitMinutes for it to exit. The batch resumes at that phase on the next start.
+
 .EXAMPLE
     .\pn-control.ps1 stop -TimeoutMinutes 240
+
+    Drain, and wait up to 4 hours for the watcher to exit -- for example while Platinum Notes
+    is mastering a large batch.
+
+.EXAMPLE
+    .\pn-control.ps1 stop -NoWait
+
+    Request the drain and return at once. The watcher keeps running until its phase returns.
+
 .EXAMPLE
     .\pn-control.ps1 stop -Now
+
+    Disable, stop the scheduled task and kill the watcher immediately. It can leave Platinum
+    Notes mid-batch; prefer a plain stop.
+
 .EXAMPLE
     .\pn-control.ps1 status
+
+    One snapshot: flags, budget, batch, watcher and heartbeat, task, progress, the newest log
+    lines and a verdict.
+
+.EXAMPLE
+    .\pn-control.ps1 watch
+
+    A live view, redrawn every 2 seconds. Ctrl+C stops watching; the pipeline keeps running.
+
+.EXAMPLE
+    .\pn-control.ps1 watch -RefreshSeconds 10
+
+    The same live view, redrawn every 10 seconds.
+
+.EXAMPLE
+    .\pn-control.ps1 budget
+
+    Show the budget ("unlimited", "N of M batch(es) remaining" or "SPENT") and how many
+    batches this pipeline has completed in total. Changes nothing.
+
+.EXAMPLE
+    .\pn-control.ps1 budget -Batches 3
+
+    Allow 3 more batches, counted from now, without starting anything. A running watcher
+    applies it between batches.
+
+.EXAMPLE
+    .\pn-control.ps1 budget -Batches 0
+
+    Finish the batch in progress and start no other: a stop that never interrupts a phase.
+
+.EXAMPLE
+    .\pn-control.ps1 budget -Add 2
+
+    Top the budget up by 2, even mid-batch. A watcher already stopped on a spent budget
+    resumes at the next watchdog tick (within 5 minutes), or at once with start.
+
+.EXAMPLE
+    .\pn-control.ps1 budget -Clear
+
+    Remove the budget, so the watcher runs until stopped. The completed-batch count is kept.
+
+.EXAMPLE
+    .\pn-control.ps1 start -WhatIf
+
+    Say what start would change (the budget, the enabled flag, starting the task) and change
+    nothing.
+
+.EXAMPLE
+    .\pn-control.ps1 stop -Now -Confirm
+
+    Ask before disabling the pipeline and killing the watcher.
+
+.EXAMPLE
+    .\pn-control.ps1 status -TaskName PnPipelineTest -ConfigPath D:\pn-test\config.psd1
+
+    Look at a second pipeline registered under another task name, with its own config.
+
+.EXAMPLE
+    C:\tools\pn-control.ps1 status -ScriptRoot D:\pn-pipeline
+
+    Run a copy of this script kept elsewhere against the pipeline folder D:\pn-pipeline.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
