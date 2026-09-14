@@ -523,7 +523,11 @@ on the stacks.
 - **Commit.** Pull moves the batch in chunks of `PullChunkGB` and, after each chunk, renames
   the verified albums into `.committed/` and empties them — the stack frees space as the
   batch moves. Only a committed album is that box's; a copy whose claim was released
-  meanwhile is discarded (`ceded` in the manifest and in `pn-report`).
+  meanwhile is discarded (`ceded` in the manifest and in `pn-report`). An album that fails
+  does not stop the later chunks; they are pulled in the same pass and the failure is retried
+  on the next tick. Only a stack that stops answering (nothing pulled and its claim touch
+  unanswered, or its transfer threw) sits out the rest of the pass, and its albums spend no
+  attempts doing so.
 - **Release.** Any box returns another box's claims once they have been untouched for
   `ClaimReleaseMinutes`. That is safe at any moment, because ownership is decided at commit;
   the setting trades wasted transfer against held space.

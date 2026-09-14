@@ -340,6 +340,12 @@ $mutations = @(
     @{ F=$CF; N='review: unslotted albums share one probe key'; From='if (-not $ps) { $ps = (''u{0:D4}'' -f ($pi + 1)) }'; To='if (-not $ps) { $ps = ''u0000'' }'; Tests=$tPull }
     @{ F=$CF; N='review: a pre-claims pulled album is ceded'; From='if ($st -eq ''NONE'' -and -not $a.ClaimSlot) {'; To='if ($false) {'; Tests=$tPull }
     @{ F=$P;  N='review: failed claims report idle'; From='        if ($claim.Lost -eq 0) {'; To='        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {'; Tests=$tAssem }
+
+    # ------------------------------------------- a failed chunk no longer ends the pass
+    @{ F=$P;  N='chunk: a failed chunk ends the pass'; From='        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a'; To='        if ($transient) { break }'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a silent stack is never marked down'; From='            if ($why) {'; To='            if ($false) {'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a silent stack''s albums are still sent'; From='            $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })'; To='            $null = $null'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a thrown pull ends the phase'; From='                $chunkThrew[$srcName] = [string]$_.Exception.Message'; To='                return (New-PnPhaseResult -Success $false -Outcome ''transient'' -Message ''mutated'')'; Tests=$tPull }
 )
 
 if ($Only) {
