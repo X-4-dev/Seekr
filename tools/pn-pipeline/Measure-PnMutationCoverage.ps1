@@ -286,7 +286,9 @@ $mutations = @(
     @{ F=$AL; N='sweep command does not prune';       From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune " +'; To='-name ''.pn-ship+$PipelineName+$tok+*'' " +'; Tests=$tShipSh }
     @{ F=$AL; N='sweep stops short of the deepest album'; From='find $r -mindepth 1 -maxdepth 6 -type d'; To='find $r -mindepth 1 -maxdepth 5 -type d'; Tests=$tShipSh }
     @{ F=$T;  N='Local sweep drops the token';        From='$prefix = ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+"'; To='$prefix = ".pn-ship+$PipelineName+"'; Tests=@($tShip + $tSweep) }
-    @{ F=$T;  N='work block fails on a held candidate'; From='if ($out -match ''PN_HELD'') { continue }'; To='$null = $out'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='work block fails on a held candidate'; From='if ($out -match ''PN_HELD'') {'; To='if ($false) {'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='one copy: work block steps aside from its own release'; From='if ($sameRelease) {'; To='if ($false) {'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='one copy: Local seam steps aside from its own release'; From='if ($landedHere) {'; To='if ($false) {'; Tests=$tShip }
     @{ F=$T;  N='Local seam never frees an empty candidate'; From='try { [System.IO.Directory]::Delete($cand, $false) } catch { }'; To='$null = $cand'; Tests=$tShip }
     @{ F=$P;  N='Ship leaves a quarantined album''s temp'; From='try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }'; To='$null = $leaf'; Tests=$tShip }
     @{ F=$P;  N='the ship sweep runs on every Assemble'; From='if (((Get-Date) - $script:PnLastShipSweep).TotalMinutes -ge 60) {'; To='if ($true) {'; Tests=$tSweep }
@@ -318,6 +320,7 @@ $mutations = @(
     @{ F=$CF; N='refusal: the schedule never steps';           From='$minutes = [int]$steps[$failures - 1]'; To='$minutes = [int]$steps[0]'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a re-check trusts the cached no';    From='if ($null -ne $prior -and $t.PSObject.Properties[''ClaimCapable'']) { $t.ClaimCapable = $null }'; To='$null = $prior'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a recovered stack is not forgotten'; From='[void]$script:PnClaimRefusals.Remove([string]$name)'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a maintenance fault leaves the stack gatherable'; From='if (-not $ctx.Capable.ContainsKey($name)) {'; To='if ($false) {'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: an outage counts toward giving up';  From='$verdict = (-not $t.PSObject.Properties[''ClaimCapable'']) -or ($null -ne $t.ClaimCapable)'; To='$verdict = $true'; Tests=$tRefusal }
 )
 

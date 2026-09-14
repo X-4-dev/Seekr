@@ -588,6 +588,13 @@ function New-PnLocalTransfer {
                     }
                     try { [System.IO.Directory]::Move($temp, $cand) }
                     catch {
+                        # ONE COPY OF ONE RELEASE, mirroring Get-PnPushWork: a candidate that
+                        # already holds our exact files is where this release landed.
+                        $landedHere = Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand
+                        if ($landedHere) {
+                            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+                            return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
+                        }
                         if (Test-Path -LiteralPath $cand) { continue }
                         return [PSCustomObject]@{ Success = $false; RemotePath = ''; Reason = "renaming '$temp' to '$cand' failed: $($_.Exception.Message)" }
                     }
@@ -1416,7 +1423,20 @@ function Get-PnPushWork {
                             if ($why) { return (& $no $why) }
                             return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
                         }
-                        if ($out -match 'PN_HELD') { continue }
+                        if ($out -match 'PN_HELD') {
+                            # ONE COPY OF ONE RELEASE (operator, 2026-09-14). The candidate may hold
+                            # our exact files, by name and size, because another box shipped the
+                            # same release there after our "already landed" check ran -- a
+                            # same-moment race, or an upload resumed from a temp, which skips that
+                            # check. That is landed, not taken: stepping aside to (2) put a
+                            # duplicate in beets' inbox. Our temp is then redundant.
+                            $sameRelease = ((& $verify $cand) -eq '')
+                            if ($sameRelease) {
+                                try { [void]$Session.ExecuteCommand("rm -rf -- $(& $q $temp); echo PN_OK") } catch { }
+                                return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
+                            }
+                            continue
+                        }
                         return (& $no "renaming '$temp' to '$cand' failed: $out")
                     }
                     return (& $no ("all $cap candidate destinations under '$($Item.Remote)' are held by other " +

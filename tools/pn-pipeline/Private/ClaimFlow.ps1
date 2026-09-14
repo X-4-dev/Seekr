@@ -266,9 +266,21 @@ function Invoke-PnClaimMaintenance {
             }
         }
         catch {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "claim maintenance failed on '$name': $($_.Exception.Message)"
+            $fault = $_.Exception.Message
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "claim maintenance failed on '$name': $fault"
             # Conservative: a host we could not inspect is not concluded empty.
             $ctx.Held[$name] = $true
+            # UNCONFIRMED IS NOT GATHERABLE (2026-09-14). A fault before the owner check finished
+            # left this stack neither capable nor refused, and Invoke-PnAssembleClaims keeps an
+            # unconfirmed source's albums UNCLAIMED -- the path for the retry source and
+            # transfers without claims. Pull usually claims them late, but a claim route that is
+            # also down at Pull let them be pulled with no claim at all. Refused as an outage:
+            # this Assemble only, never backed off, never given up.
+            if (-not $ctx.Capable.ContainsKey($name)) {
+                $ctx.Refused[$name] = "claim maintenance failed: $fault"
+                $ctx.Checked[$name] = [PSCustomObject]@{
+                    Reason = $ctx.Refused[$name]; Failures = 0; Minutes = 0; NextCheck = $Now; GaveUp = $false; Outage = $true }
+            }
         }
     }
     return $ctx

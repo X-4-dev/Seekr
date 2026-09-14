@@ -116,6 +116,44 @@ Describe 'A refused stack is kept out of selection' {
         Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot '.pn-claim') | Should -BeFalse -Because 'nothing was attempted on stackA'
     }
 
+    It 'keeps a stack whose claim maintenance FAULTED out of the batch, and asks it again at the next Assemble' {
+        # A throw before the owner check completed left the stack neither capable nor refused, and
+        # the claim step keeps an unconfirmed source's albums UNCLAIMED -- the path meant for the
+        # retry source and transfers without claims. Treated as an outage now: refused for this
+        # Assemble only, never backed off, never given up.
+        $cfg = New-RefusalConfig -Root $script:root
+        New-PnTestAlbum -Path (Join-Path $cfg.Sources[0].LocalCompletedRoot 'ArtistA\Album')
+        New-PnTestAlbum -Path (Join-Path $cfg.Sources[1].LocalCompletedRoot 'ArtistB\Album')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $script:faultOn = $true
+                $set.Source('stackA') | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Force -Value {
+                    param([string]$Name, [string]$Token, [int]$Cap)
+                    if ($script:faultOn) { throw 'Connection reset by peer' }
+                    Invoke-PnLocalReconcile -Root $this.Config.LocalCompletedRoot -Name $Name -Token $Token -Cap $Cap
+                }
+                # Different minutes, so the two batches do not share an id; 20s apart, inside any 1-minute backoff.
+                $first = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now ([datetime]'2026-09-14T10:00:50')
+                $script:faultOn = $false
+                $second = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now ([datetime]'2026-09-14T10:01:10')
+                [PSCustomObject]@{
+                    First      = @(@($first.Manifest.Albums) | ForEach-Object { [string]$_.Source })
+                    Unclaimed  = @(@($first.Manifest.Albums) | Where-Object { -not $_.ClaimSlot }).Count
+                    Second     = @(@($second.Manifest.Albums) | ForEach-Object { [string]$_.Source })
+                    Remembered = $script:PnClaimRefusals.Count }
+            }
+            finally { $set.Dispose() }
+        }
+        @($r.First) | Should -Be @('stackB') -Because 'an unconfirmed stack contributes nothing'
+        $r.Unclaimed | Should -Be 0
+        @($r.Second) | Should -Contain 'stackA' -Because 'a fault is asked again at the next Assemble, with no backoff'
+        $r.Remembered | Should -Be 0
+        (Get-Content -LiteralPath (Join-Path $cfg.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") -Raw) |
+            Should -Match "source 'stackA' was NOT gathered from: claim maintenance failed"
+    }
+
     It 'is never reported empty by selection, so it cannot be judged drained' {
         $cfg = New-RefusalConfig -Root $script:root
         New-PnTestAlbum -Path (Join-Path $cfg.Sources[1].LocalCompletedRoot 'ArtistB\Album')

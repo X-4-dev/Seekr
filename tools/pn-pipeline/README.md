@@ -551,7 +551,10 @@ machine-wide mutex instead. See the header of `Private/ClaimsLocal.ps1`.
 **The destination is exclusive too (2.31.0).** Ship uploads each album into a hidden
 `.pn-ship+<PipelineName>+<token>+<BatchId>+<slot>` beside its destination and renames it into place;
 the rename fails when another release already holds the name, so the second goes to
-`Album (2)`. Before relying on it, run `verify-ship-rename.ps1` against the destination and
+`Album (2)`. Two boxes shipping the SAME release -- the same file names and sizes, as when two
+stacks downloaded one release -- end with ONE copy: a box that finds its own files already in
+`Album` treats that as landed and deletes its redundant upload, whether it notices before
+uploading or only when its rename is refused. Before relying on it, run `verify-ship-rename.ps1` against the destination and
 confirm the importer ignores dot-directories (beets does by default; an `ignore:` key in its
 config replaces that default).
 

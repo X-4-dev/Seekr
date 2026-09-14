@@ -217,6 +217,18 @@ Describe 'The ship work block''s mv -T executed in bash' -Skip:$script:NoBash {
         @(Get-ChildItem -LiteralPath (Join-Path $script:win 'Artist\Album') -File).Count | Should -Be 2
     }
 
+    It 'ends with ONE copy when the SAME release is already in Album and our upload sat in a temp (rm -rf executed)' {
+        New-ShipTestAlbum -Path (Join-Path $script:win 'Artist\Album')
+        $temp = Join-Path $script:win 'Artist\.pn-ship+pnA+cccccccc+B1+a0001'
+        New-ShipTestAlbum -Path $temp -Files @('01_pn.mp3')
+        $r = Invoke-BashPush -Session $script:sess -LocalDir $script:local -Remote "$script:root/Artist/Album" -Ancestors @("$script:root/Artist")
+        $r.Success | Should -BeTrue -Because ([string]$r.Reason)
+        $r.RemotePath | Should -Be "$script:root/Artist/Album"
+        Test-Path -LiteralPath (Join-Path $script:win 'Artist\Album (2)') | Should -BeFalse
+        Test-Path -LiteralPath $temp | Should -BeFalse -Because 'the redundant upload was removed on the server'
+        @(Get-ChildItem -LiteralPath (Join-Path $script:win 'Artist\Album') -File).Count | Should -Be 2
+    }
+
     It 'quotes a name holding an apostrophe, brackets and spaces' {
         $r = Invoke-BashPush -Session $script:sess -LocalDir $script:local `
                              -Remote "$script:root/Guns N' Roses/Appetite [1987]" -Ancestors @("$script:root/Guns N' Roses")

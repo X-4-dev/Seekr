@@ -10,8 +10,9 @@ BeforeAll {
     # understands the one `mv -T` the work block sends. -HoldOnce names a candidate that some
     # other box fills in the instant before our rename: the race, made deterministic.
     function New-ShipServer {
-        param([hashtable]$Dirs = @{}, [string[]]$HoldOnce = @(), [switch]$NoShell)
-        $s = [PSCustomObject]@{ Dirs = @{}; Puts = 0; HoldOnce = (New-Object System.Collections.ArrayList); NoShell = [bool]$NoShell }
+        # -HoldWith: what the other box lands in a -HoldOnce candidate (default: another release).
+        param([hashtable]$Dirs = @{}, [string[]]$HoldOnce = @(), [switch]$NoShell, [hashtable]$HoldWith = $null)
+        $s = [PSCustomObject]@{ Dirs = @{}; Puts = 0; HoldOnce = (New-Object System.Collections.ArrayList); NoShell = [bool]$NoShell; HoldWith = $HoldWith }
         foreach ($k in $Dirs.Keys) { $s.Dirs[$k] = $Dirs[$k] }
         foreach ($h in $HoldOnce) { [void]$s.HoldOnce.Add($h) }
         $s | Add-Member ScriptMethod FileExists { param($p) return $this.Dirs.ContainsKey($p) }
@@ -35,12 +36,22 @@ BeforeAll {
         $s | Add-Member ScriptMethod ExecuteCommand {
             param($cmd)
             if ($this.NoShell) { throw 'no shell' }
+            $rm = [regex]::Match($cmd, "^rm -rf -- '((?:[^']|'\\'')*)'")
+            if ($rm.Success) {
+                [void]$this.Dirs.Remove(($rm.Groups[1].Value -replace "'\\''", "'"))
+                return [PSCustomObject]@{ Output = 'PN_OK' }
+            }
             $m = [regex]::Match($cmd, "mv -T -- '((?:[^']|'\\'')*)' '((?:[^']|'\\'')*)'")
             $src = $m.Groups[1].Value -replace "'\\''", "'"
             $dst = $m.Groups[2].Value -replace "'\\''", "'"
             if ($this.HoldOnce.Contains($dst)) {
                 [void]$this.HoldOnce.Remove($dst)
-                $this.Dirs[$dst] = @{ 'someone_else_pn.mp3' = [long]9 }
+                if ($null -ne $this.HoldWith) {
+                    $copy = @{}
+                    foreach ($k in $this.HoldWith.Keys) { $copy[$k] = $this.HoldWith[$k] }
+                    $this.Dirs[$dst] = $copy
+                }
+                else { $this.Dirs[$dst] = @{ 'someone_else_pn.mp3' = [long]9 } }
             }
             if (-not $this.Dirs.ContainsKey($src)) { return [PSCustomObject]@{ Output = 'PN_FAILED' } }
             if ($this.Dirs.ContainsKey($dst) -and $this.Dirs[$dst].Count -gt 0) { return [PSCustomObject]@{ Output = 'PN_HELD' } }
@@ -100,6 +111,19 @@ Describe 'WinSCP work block: temp and rename' {
         $r = Invoke-RemotePush -Server $srv -LocalDir $script:local
         $r.RemotePath | Should -Be '/m/Artist/Album (2)'
         $srv.Dirs['/m/Artist/Album'].ContainsKey('01_pn.mp3') | Should -BeFalse -Because 'the two releases were not merged'
+    }
+
+    It 'ends with ONE copy when another box lands the SAME release in Album the instant before the rename' {
+        # Operator decision 2026-09-14: two boxes shipping the same release end with one copy.
+        # The "already landed" check runs only before the upload, so a same-moment race used
+        # to be refused at the rename and step aside to Album (2) -- a duplicate in beets' inbox.
+        $srv = New-ShipServer -Dirs @{ '/m' = @{} } -HoldOnce @('/m/Artist/Album') `
+                              -HoldWith @{ '01_pn.mp3' = [long]50; '02_pn.mp3' = [long]50 }
+        $r = Invoke-RemotePush -Server $srv -LocalDir $script:local
+        $r.Success | Should -BeTrue
+        $r.RemotePath | Should -Be '/m/Artist/Album'
+        $srv.Dirs.ContainsKey('/m/Artist/Album (2)') | Should -BeFalse
+        $srv.Dirs.ContainsKey('/m/Artist/.pn-ship+pnA+B1+a0001') | Should -BeFalse -Because 'the redundant upload is removed'
     }
 
     It 'moves to (2) when Album holds a DIFFERENT release whose tracks have the same names' {
@@ -199,6 +223,19 @@ Describe 'Local seam: temp and rename, mirroring the work block' {
         [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album'
         @(Get-ChildItem -LiteralPath (Join-Path $script:dest 'Artist\Album') -File).Count | Should -Be 2
         Test-Path -LiteralPath $temp | Should -BeFalse
+    }
+
+    It 'ends with ONE copy when the SAME release reached Album while our upload sat in its temp' {
+        # The Local twin of the race above, reached through a resumed upload: a temp exists, so
+        # the "already landed" check never ran, and the rename onto Album is refused.
+        New-ShipAlbum -Path (Join-Path $script:dest 'Artist\Album')
+        $temp = Join-Path $script:dest 'Artist\.pn-ship+pnA+B1+a0001'
+        New-ShipAlbum -Path $temp -Files @('01_pn.mp3')
+        $r = $script:t.PushAlbum($script:local, 'Artist\Album', '.pn-ship+pnA+B1+a0001')
+        $r.Success | Should -BeTrue
+        [IO.Path]::GetFileName($r.RemotePath) | Should -Be 'Album'
+        Test-Path -LiteralPath (Join-Path $script:dest 'Artist\Album (2)') | Should -BeFalse
+        Test-Path -LiteralPath $temp | Should -BeFalse -Because 'the redundant upload is removed'
     }
 
     It 'answers success without copying when a previous attempt already landed' {
