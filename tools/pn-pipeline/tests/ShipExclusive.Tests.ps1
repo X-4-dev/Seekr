@@ -233,7 +233,8 @@ Describe 'Temporaries always go away' {
         $cmd | Should -Not -Match '\bexit\b'
     }
 
-    It 'Ship removes the temp of an album it quarantined' {
+    It 'the Local seam removes one album''s temp by its leaf' {
+        # The seam method alone. 'Ship removes a quarantined album''s temp' below proves Ship calls it.
         $dest = Join-Path $TestDrive 'q'
         New-Item -ItemType Directory -Path (Join-Path $dest 'Artist\.pn-ship+pnA+B1+a0001') -Force | Out-Null
         $gone = InModuleScope PnPipeline -Parameters @{ d = $dest } {
@@ -241,6 +242,80 @@ Describe 'Temporaries always go away' {
         }
         $gone | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $dest 'Artist\.pn-ship+pnA+B1+a0001') | Should -BeFalse
+    }
+}
+
+Describe 'Ship removes a quarantined album''s temp' {
+    It 'keeps the temp while a retry can resume into it, and removes it once the album is quarantined' {
+        # Through a real Ship. The seam method is tested above; nothing proved Ship reaches it,
+        # or that it names the temp with the same slot/index the upload used.
+        $root = Join-Path $TestDrive ('sq' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $completed = Join-Path $root 'completed'
+        $cfg = @{
+            Root = $root
+            BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+            StateDir = (Join-Path $root 'state'); LogDir = (Join-Path $root 'logs')
+            PnInputDir = (Join-Path $root '2process'); PnOutputDir = (Join-Path $root 'processed')
+            LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
+            BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 2; DiskMarginGB = 0
+            StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
+            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'; OutputRecheckMs = 50
+        }
+        foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
+            New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
+        }
+        foreach ($name in @('Bad', 'Good')) {
+            $album = Join-Path $completed "Artist\$name"
+            New-Item -ItemType Directory -Path $album -Force | Out-Null
+            ('a' * 40) | Set-Content (Join-Path $album '01.flac') -NoNewline
+        }
+        # Another box's upload beside ours. Ship's cleanup names temps exactly; it never sweeps.
+        $foreign = Join-Path $cfg.LocalMusicDownloadRoot 'Artist\.pn-ship+pnB+dddddddd+B9+a0001'
+        New-Item -ItemType Directory -Path $foreign -Force | Out-Null
+
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $script:sqLeaf = ''
+            # 'Bad' is an upload interrupted mid-way: bytes in its temp, never renamed into place.
+            $t | Add-Member -MemberType ScriptMethod -Name PushAlbums -Force -Value {
+                param([object[]]$Items, [scriptblock]$OnItemDone)
+                $out = foreach ($i in @($Items)) {
+                    $ok = ($i.RelPath -ne 'Artist\Bad')
+                    if (-not $ok) {
+                        $script:sqLeaf = [string]$i.TempLeaf
+                        $tmp = [System.IO.Path]::Combine([string]$this.Config.LocalMusicDownloadRoot, 'Artist', $script:sqLeaf)
+                        [void][System.IO.Directory]::CreateDirectory($tmp)
+                        [System.IO.File]::WriteAllText([System.IO.Path]::Combine($tmp, '01_pn.flac'), 'partial')
+                    }
+                    [PSCustomObject]@{ RelPath = $i.RelPath; Success = $ok; Reason = $(if ($ok) { '' } else { 'the far end will not have it' }) }
+                }
+                return @($out)
+            }
+            $w = New-PnWorker -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+
+            $first = Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest    # attempt 1: transient
+            $tempPath = [System.IO.Path]::Combine([string]$c.LocalMusicDownloadRoot, 'Artist', $script:sqLeaf)
+            $afterFirst = Test-Path -LiteralPath $tempPath
+            $second = Invoke-PnShipPhase -Config $c -Transfer $t -Manifest $a.Manifest   # attempt 2: quarantines
+            [PSCustomObject]@{
+                First = $first.Outcome; Second = $second.Outcome; Leaf = $script:sqLeaf
+                AfterFirst = $afterFirst; AfterSecond = (Test-Path -LiteralPath $tempPath)
+                Bad = [string]@($a.Manifest.Albums | Where-Object { $_.RelPath -eq 'Artist\Bad' })[0].Status }
+        }
+        $r.Leaf | Should -Match '^\.pn-ship\+pnA\+[0-9a-f]{8}\+' -Because 'the guard was on, so the album had a temp at all'
+        $r.First | Should -Be 'transient'
+        $r.AfterFirst | Should -BeTrue -Because 'a retry resumes the upload from its temp'
+        $r.Second | Should -Be 'ok'
+        $r.Bad | Should -Be 'quarantined'
+        $r.AfterSecond | Should -BeFalse -Because 'a quarantined album''s upload is waste on the destination'
+        Test-Path -LiteralPath $foreign | Should -BeTrue -Because 'another box''s temp is not this Ship''s to remove'
     }
 }
 

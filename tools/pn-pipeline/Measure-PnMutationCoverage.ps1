@@ -43,10 +43,10 @@
         rather than counted as a pass. Keep it that way: a silently unapplied mutation
         looks exactly like a behaviour nobody broke.
 
-        Line endings are normalised per file before matching. This repo has both -- the
-        newer Private/*.ps1 are LF, Config.ps1 and Phases.ps1 are CRLF -- and a multi-line
-        mutation written with the wrong one silently matches nothing, which looks exactly
-        like a mutation that cannot be expressed.
+        Line endings are normalised per file before matching. Git stores every .ps1 as LF,
+        but core.autocrlf=true checks some working copies out as CRLF -- so a working tree
+        holds both -- and a multi-line mutation written with the wrong one silently matches
+        nothing, which looks exactly like a mutation that cannot be expressed.
 
     .NOTES
         THIS EDITS SOURCE FILES IN PLACE and restores them from their original bytes in a
@@ -87,6 +87,10 @@ $tLocal  = @(Join-Path $mod 'tests\ClaimsLocal.Tests.ps1')
 $tAssem  = @(Join-Path $mod 'tests\AssembleClaims.Tests.ps1')
 $tPull   = @((Join-Path $mod 'tests\PullChunks.Tests.ps1'),
              (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
+# Part B (2.31.0), the exclusive destination. Same arrangement: not in $tests.
+$tShip   = @(Join-Path $mod 'tests\ShipExclusive.Tests.ps1')
+$tShipSh = @(Join-Path $mod 'tests\ShipShell.Tests.ps1')
+$tSweep  = @(Join-Path $mod 'tests\ShipSweep.Tests.ps1')
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -254,6 +258,25 @@ $mutations = @(
     @{ F=$P;  N='unrecorded claims wait for the end of Pull'; From='    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest'; To='    $null = $null'; Tests=$tPull }
     @{ F=$CF; N='unrecorded-claim release touches stacks with albums'; From='        if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }'; To='        if ($src -eq $script:PnRetrySource) { continue }'; Tests=$tPull }
     @{ F=$CF; N='one stack''s cleanup failure stops the rest'; From='        catch { Write-PnLog -Config $Config -Level ''WARN'' -Event ''pull'' -Batch $Manifest.BatchId -Message "could not clean up this batch''s claims on ''$src'' (the next Assemble retries): $($_.Exception.Message)" }'; To='        catch { throw }'; Tests=$tPull }
+
+    # ------------------------------------------------- exclusive destination (2.31.0)
+    # Every From below occurs exactly ONCE in its file (checked 2026-09-14): the harness
+    # replaces every occurrence. ShipShell's tests need Git Bash, and its RemoveShipTemp tests
+    # the WinSCP assembly -- without them they SKIP and those mutations survive falsely.
+    @{ F=$P;  N='Ship never hands out a temp leaf';                    From='if ($canRename) {'; To='if ($false) {'; Tests=$tShip }
+    @{ F=$T;  N='work block reads a same-named release as our partial'; From='(-not $ownSize.ContainsKey($nm)) -or ($ownSize[$nm] -ne $_.Length) })'; To='(-not $ownSize.ContainsKey($nm)) })'; Tests=$tShip }
+    @{ F=$T;  N='Local seam reads a same-named release as our partial'; From='(-not $ownSizes.ContainsKey($nm)) -or ($ownSizes[$nm] -ne $_.Length) })'; To='(-not $ownSizes.ContainsKey($nm)) })'; Tests=$tShip }
+    @{ F=$AL; N='sweep command drops the token';      From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune'; To='-name ''.pn-ship+$PipelineName+*'' -prune'; Tests=@($tShip + $tShipSh) }
+    @{ F=$AL; N='sweep command does not prune';       From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune " +'; To='-name ''.pn-ship+$PipelineName+$tok+*'' " +'; Tests=$tShipSh }
+    @{ F=$AL; N='sweep stops short of the deepest album'; From='find $r -mindepth 1 -maxdepth 6 -type d'; To='find $r -mindepth 1 -maxdepth 5 -type d'; Tests=$tShipSh }
+    @{ F=$T;  N='Local sweep drops the token';        From='$prefix = ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+"'; To='$prefix = ".pn-ship+$PipelineName+"'; Tests=@($tShip + $tSweep) }
+    @{ F=$T;  N='work block fails on a held candidate'; From='if ($out -match ''PN_HELD'') { continue }'; To='$null = $out'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='Local seam never frees an empty candidate'; From='try { [System.IO.Directory]::Delete($cand, $false) } catch { }'; To='$null = $cand'; Tests=$tShip }
+    @{ F=$P;  N='Ship leaves a quarantined album''s temp'; From='try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }'; To='$null = $leaf'; Tests=$tShip }
+    @{ F=$P;  N='the ship sweep runs on every Assemble'; From='if (((Get-Date) - $script:PnLastShipSweep).TotalMinutes -ge 60) {'; To='if ($true) {'; Tests=$tSweep }
+    @{ F=$P;  N='a failed ship sweep fails Assemble';  From='-Message "ship temporary sweep failed: $($_.Exception.Message)"'; To='-Message "x"; throw'; Tests=$tSweep }
+    @{ F=$T;  N='WinSCP RemoveShipTemp looks inside the album'; From='$temp = $remote.Substring(0, $remote.LastIndexOf(''/'')) + ''/'' + $TempLeaf'; To='$temp = $remote + ''/'' + $TempLeaf'; Tests=$tShipSh }
+    @{ F=$T;  N='WinSCP sweep counts the sentinel';    From='Where-Object { $_ -match ''/\.pn-ship\+'' }).Count'; To='Where-Object { $_ -ne '''' }).Count'; Tests=$tShipSh }
 )
 
 $killed = @{}
