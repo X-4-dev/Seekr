@@ -86,6 +86,8 @@ $BU = Join-Path $mod 'Private\Budget.ps1'
 $SP = Join-Path $mod 'Public\Start-PnPipeline.ps1'
 $CT = Join-Path $mod 'pn-control.ps1'
 $BT = Join-Path $mod 'Private\Batch.ps1'
+$VF = Join-Path $mod 'Private\Verify.ps1'
+$ST = Join-Path $mod 'Private\State.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -122,7 +124,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -137,7 +139,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -215,7 +217,7 @@ $mutations = @(
 
     # ------------------------------------------------- Public/Invoke-PnCommand.ps1
     @{ F=$I; N='retry -Album leaves the quarantine counter'; From='            Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $Album)'; To='            ' }
-    @{ F=$I; N='retry -Album clears nothing at all';         From='            Clear-PnAttempt -Config $Config -Key $Album'; To='            ' }
+    @{ F=$I; N='retry -Album clears nothing at all';         From='            Clear-PnPullAttempt -Config $Config -RelPath $Album'; To='            ' }
 
     # ------------------------------------------- Transfer.ps1, the retry registration
     @{ F=$T; N='Source() does not answer for retry'; From='        if ($Name -eq $script:PnRetrySource) {'; To='        if ($false) {' }
@@ -271,7 +273,6 @@ $mutations = @(
     @{ F=$LO; N='local commit reads CEDED as COMMITTED'; From="            else { `$res.Verdicts[`$slot] = 'CEDED' }"; To="            else { `$res.Verdicts[`$slot] = 'COMMITTED' }"; Tests=$tLocal }
     @{ F=$CF; N='refill trims round two alone';        From='        $union = $wonBytes + [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; To='        $union = [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; Tests=$tAssem }
     @{ F=$CF; N='exhaustion ignores the evidence rule'; From='        if ($evidence) {'; To='        if ($true) {'; Tests=$tPull }
-    @{ F=$P;  N='a local copy skips the commit';       From='                if ($a.ClaimRelPath -and ($viaPull -or $isLocalComplete[$id])) { [void]$claimedOk.Add($a) }'; To='                if ($a.ClaimRelPath -and $viaPull) { [void]$claimedOk.Add($a) } elseif ($isLocalComplete[$id]) { Add-PnManifestProperty -Manifest $a -Name ''Committed'' -Value $true }'; Tests=$tPull }
     @{ F=$P;  N='a ceded commit is treated as a failure'; From="                elseif (`$v -eq 'CEDED') {"; To='                elseif ($false) {'; Tests=$tPull }
     # Claims a batch never recorded, on stacks with no album in it.
     @{ F=$P;  N='unrecorded claims wait for the end of Pull'; From='    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest'; To='    $null = $null'; Tests=$tPull }
@@ -345,6 +346,15 @@ $mutations = @(
     @{ F=$P;  N='chunk: a failed chunk ends the pass'; From='        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a'; To='        if ($transient) { break }'; Tests=$tPull }
     @{ F=$P;  N='chunk: a silent stack is never marked down'; From='            if ($why) {'; To='            if ($false) {'; Tests=$tPull }
     @{ F=$P;  N='chunk: a silent stack''s albums are still sent'; From='            $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })'; To='            $null = $null'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a partly-successful chunk skips the touch'; From='            if ($stackDown.ContainsKey($downSrc)) { continue }'; To='            if ($stackDown.ContainsKey($downSrc) -or @($live | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc -and $pulled[(Get-PnAlbumIdentity -Source $downSrc -RelPath $_.RelPath)] }).Count -gt 0) { continue }'; Tests=$tPull }
+
+    # ----------------------------------- staged copies, and pull counters per stack
+    @{ F=$P;  N='resume: a claimed staged copy is trusted'; From='        if ($complete -and ($a.ClaimRelPath -or $null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache))) {'; To='        if ($false) {'; Tests=$tPull }
+    @{ F=$VF; N='resume: completeness counts every file'; From='    $tracks = @($files | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }).Count'; To='    $tracks = $files.Count'; Tests=$tPull }
+    @{ F=$VF; N='resume: a .filepart counts as complete'; From='    if (@($files | Where-Object { $_.Name -like ''*.filepart'' }).Count -gt 0) { return $false }'; To='    '; Tests=$tPull }
+    @{ F=$CF; N='resume: adoption counts every file'; From='                if (Test-PnLocalCopyComplete -LocalDir $legacyLocal -TrackCount ([int]$a.TrackCount)) {'; To='                if ((Test-Path -LiteralPath $legacyLocal) -and @(Get-ChildItem -LiteralPath $legacyLocal -File).Count -ge [int]$a.TrackCount) {'; Tests=$tPull }
+    @{ F=$ST; N='counters: pull counters shared across stacks'; From='    return "pull|$Source|$RelPath"'; To='    return $RelPath'; Tests=$tPull }
+    @{ F=$ST; N='counters: retry -Album leaves the per-stack counters'; From='            Remove-Item -LiteralPath $f.FullName -Force'; To='            $null = $null'; Tests=@(Join-Path $mod 'tests\Command.Tests.ps1') }
     @{ F=$P;  N='chunk: a thrown pull ends the phase'; From='                $chunkThrew[$srcName] = [string]$_.Exception.Message'; To='                return (New-PnPhaseResult -Success $false -Outcome ''transient'' -Message ''mutated'')'; Tests=$tPull }
 )
 

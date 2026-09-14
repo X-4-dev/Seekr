@@ -158,7 +158,8 @@ function Invoke-PnCommand {
             # reached. The cost of that separation is that an operator command clearing
             # only the first would restore the bytes, print "Restored ... for the next
             # batch", and leave the retry source still refusing the album.
-            Clear-PnAttempt -Config $Config -Key $Album
+            # The pull counter is PER STACK in a fleet (Get-PnPullAttemptKey), so all of them.
+            Clear-PnPullAttempt -Config $Config -RelPath $Album
             Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $Album)
 
             # A Collect-quarantined album is no longer in /completed, so restore the

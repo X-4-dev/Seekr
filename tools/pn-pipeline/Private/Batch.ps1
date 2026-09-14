@@ -434,7 +434,7 @@ function Get-PnSourceSelection {
                 # Against THIS release. An exhausted counter excludes an album from every
                 # future batch, so keying it on the path alone made a counter left by a
                 # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
                         -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
@@ -592,7 +592,7 @@ function Get-PnBoundedBatchUnit {
                 # Against THIS release. An exhausted counter excludes an album from every
                 # future batch, so keying it on the path alone made a counter left by a
                 # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
                         -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }

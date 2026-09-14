@@ -441,16 +441,22 @@ function Invoke-PnPullPhase {
     if ($chunkGB -le 0) { $chunkGB = 10 }
     $chunkBytes = [long]($chunkGB * 1GB)
 
-    # Resume: a verified copy already present is TRANSFERRED already -- never re-pulled --
-    # but not necessarily COMMITTED, so it still goes through the commit below.
+    # Resume: a copy already staged is TRUSTED -- never pulled again -- only where its source's
+    # copy may be gone for good: a source that does not claim (the retry source), whose album
+    # was deleted as soon as a copy verified. A CLAIMED album that is not committed still has
+    # its whole copy in its slot (a commit that landed reads TOMB in ensure-claimed), so it is
+    # pulled again and the seam verifies it against the stack before the commit. Trusting a
+    # count there committed interrupted pulls and emptied the only whole copy.
     $pending = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed })
     $isLocalComplete = @{}
     foreach ($a in $pending) {
         $src = Get-PnAlbumSource -Album $a
         $localDir = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $a.RelPath
-        $complete = $false
-        if (Test-Path -LiteralPath $localDir) {
-            $complete = (@(Get-ChildItem -LiteralPath $localDir -File -ErrorAction SilentlyContinue).Count -ge $a.TrackCount)
+        $complete = Test-PnLocalCopyComplete -LocalDir $localDir -TrackCount ([int]$a.TrackCount)
+        if ($complete -and ($a.ClaimRelPath -or $null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache))) {
+            $complete = $false
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath `
+                -Message "a staged copy is present; pulled again so '$src' verifies it before it is committed"
         }
         $isLocalComplete[(Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath)] = $complete
         if ($complete) {
@@ -629,7 +635,8 @@ function Invoke-PnPullPhase {
             $id  = Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath
             $viaPull = ($pulled.ContainsKey($id) -and $pulled[$id])
             if ($null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache)) {
-                if ($a.ClaimRelPath -and ($viaPull -or $isLocalComplete[$id])) { [void]$claimedOk.Add($a) }
+                # Only a pull verified THIS pass: a claimed album's staged copy is never trusted.
+                if ($a.ClaimRelPath -and $viaPull) { [void]$claimedOk.Add($a) }
             }
             elseif ($viaPull) { [void]$unclaimedOk.Add($a) }
         }
@@ -655,11 +662,11 @@ function Invoke-PnPullPhase {
                 }
                 $v = [string]$commit[$id]
                 if ($v -eq 'COMMITTED' -or $v -eq 'ALREADY') {
-                    Clear-PnAttempt -Config $Config -Key $a.RelPath
+                    Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled, verified and committed'
                 }
                 elseif ($v -eq 'COMMITTED_LEFT') {
-                    Clear-PnAttempt -Config $Config -Key $a.RelPath
+                    Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                     Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message (
                         'committed, but some of its files would not delete from the stack; retried at the end of Pull and at the next Assemble')
                 }
@@ -692,7 +699,7 @@ function Invoke-PnPullPhase {
             # An album with no verdict at all counts as NOT deleted, which is the safe reading:
             # it costs a redundant cycle, where the opposite loses the album.
             $wentAway = ($removed.ContainsKey($id) -and $removed[$id])
-            Clear-PnAttempt -Config $Config -Key $a.RelPath
+            Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
             if ($wentAway) {
                 Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled and verified'
             }
@@ -709,18 +716,12 @@ function Invoke-PnPullPhase {
         #    failed chunk is right for an album that will not pull. For a link that has gone,
         #    every later chunk would fail too, and each album there would spend an attempt: a
         #    short outage walking the whole batch towards .pn-failed, where the old stop-at-
-        #    the-first-failure limited it to one chunk. So a stack with a failure and nothing
-        #    to show for this chunk is asked once, through its claim touch, if it still answers.
+        #    the-first-failure limited it to one chunk. So a stack with ANY failure in this chunk
+        #    is asked, through its claim touch, if it still answers -- even one whose other
+        #    albums pulled, because a link can die part-way through a chunk, and the next
+        #    chunk's claim-state read would then spend an attempt on every album in it.
         foreach ($downSrc in @(@(@($chunkFailed.Keys) + @($chunkThrew.Keys)) | Sort-Object -Unique)) {
             if ($stackDown.ContainsKey($downSrc)) { continue }
-            $answered = $false
-            foreach ($la in @($live | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc })) {
-                $lid = Get-PnAlbumIdentity -Source $downSrc -RelPath $la.RelPath
-                if (($pulled.ContainsKey($lid) -and $pulled[$lid]) -or
-                    (@('COMMITTED', 'COMMITTED_LEFT', 'ALREADY', 'CEDED') -contains [string]$commit[$lid])) { $answered = $true; break }
-            }
-            if ($answered) { continue }
-
             $why = ''
             if ($chunkThrew.ContainsKey($downSrc)) { $why = "its transfer threw ($($chunkThrew[$downSrc]))" }
             else {

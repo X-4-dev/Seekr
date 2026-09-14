@@ -527,7 +527,9 @@ on the stacks.
   does not stop the later chunks; they are pulled in the same pass and the failure is retried
   on the next tick. Only a stack that stops answering (nothing pulled and its claim touch
   unanswered, or its transfer threw) sits out the rest of the pass, and its albums spend no
-  attempts doing so.
+  attempts doing so. A claimed album's staged copy is never trusted on resume: it is pulled
+  again, verified against its slot, and only then committed. Pull attempt counters are kept
+  per stack, and `retry -Album` clears every stack's.
 - **Release.** Any box returns another box's claims once they have been untouched for
   `ClaimReleaseMinutes`. That is safe at any moment, because ownership is decided at commit;
   the setting trades wasted transfer against held space.

@@ -24,6 +24,36 @@ BeforeAll {
     }
 }
 
+Describe 'Test-PnLocalCopyComplete' {
+    BeforeEach {
+        $script:dir = Join-Path $TestDrive ('l' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:dir -Force | Out-Null
+    }
+
+    It 'counts tracks, not every file' {
+        foreach ($f in '01.mp3', 'cover.jpg', 'album.cue') { Set-Content -LiteralPath (Join-Path $script:dir $f) -Value 'x' }
+        InModuleScope PnPipeline -Parameters @{ d = $script:dir } { param($d) Test-PnLocalCopyComplete -LocalDir $d -TrackCount 2 } |
+            Should -BeFalse
+    }
+
+    It 'is never complete while a file is still being transferred' {
+        foreach ($f in '01.mp3', '02.mp3', '03.mp3.filepart') { Set-Content -LiteralPath (Join-Path $script:dir $f) -Value 'x' }
+        InModuleScope PnPipeline -Parameters @{ d = $script:dir } { param($d) Test-PnLocalCopyComplete -LocalDir $d -TrackCount 2 } |
+            Should -BeFalse
+    }
+
+    It 'is complete with every track present' {
+        foreach ($f in '01.mp3', '02.FLAC', 'cover.jpg') { Set-Content -LiteralPath (Join-Path $script:dir $f) -Value 'x' }
+        InModuleScope PnPipeline -Parameters @{ d = $script:dir } { param($d) Test-PnLocalCopyComplete -LocalDir $d -TrackCount 2 } |
+            Should -BeTrue
+    }
+
+    It 'is not complete when the directory is missing' {
+        InModuleScope PnPipeline -Parameters @{ d = (Join-Path $script:dir 'nope') } { param($d) Test-PnLocalCopyComplete -LocalDir $d -TrackCount 1 } |
+            Should -BeFalse
+    }
+}
+
 Describe 'Split-PnPullChunk' {
     It 'puts the largest albums first and keeps each chunk within budget' {
         # Assigned, NOT wrapped in @(): the function returns ,$list, and @(f) would be one
@@ -276,9 +306,10 @@ Describe 'Chunked, committed Pull' {
     }
 
     It 'commits an album whose complete local copy predates this attempt, rather than releasing it' {
-        # A resumed Pull finds the bytes already staged. Skipping the TRANSFER is right;
-        # skipping the COMMIT would leave the slot on the stack, and the end-of-Pull cleanup
-        # would then hand the album back to /completed -- to be processed a second time.
+        # A resumed Pull finds the bytes already staged. A claimed album is pulled again, so
+        # the stack verifies them (its slot still holds the whole copy); what must not be
+        # skipped is the COMMIT, or the end-of-Pull cleanup would hand the album back to
+        # /completed -- to be processed a second time.
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             $set = New-PnTransferSet -Config $c -Kind 'Local'
@@ -295,6 +326,94 @@ Describe 'Chunked, committed Pull' {
         $r.Pull.Outcome | Should -Be 'ok'
         $r.A1.Committed | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $script:stack 'Artist1\Album') | Should -BeFalse -Because 'a committed album never goes back to the stack'
+    }
+
+    It 'never commits a claimed local copy that was not verified against the stack' {
+        # What an interrupted WinSCP pull leaves: one whole track, one still under its
+        # .filepart name, and the cover. Three files for a two-track album used to read as
+        # COMPLETE, skip the transfer and COMMIT -- emptying the stack's copy, the only whole
+        # one, and handing a broken album to Stage.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $a1 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist1*' })[0]
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath $a1.RelPath
+                [void][IO.Directory]::CreateDirectory($local)
+                [IO.File]::WriteAllBytes([IO.Path]::Combine($local, '01.mp3'), (New-Object byte[] 250))
+                [IO.File]::WriteAllBytes([IO.Path]::Combine($local, '02.mp3.filepart'), (New-Object byte[] 40))
+                [IO.File]::WriteAllBytes([IO.Path]::Combine($local, 'cover.jpg'), (New-Object byte[] 10))
+                $t = $set.Source('stack1')
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    @(@($Items) | ForEach-Object {
+                        $ok = $false
+                        if ($_.RelPath -notlike 'Artist1*') {
+                            $src = [IO.Path]::Combine($this.Config.LocalCompletedRoot, ([string]$_.RemoteRelPath -replace '/', '\'))
+                            Copy-PnDirectoryFile -SourcePath $src -DestinationPath $_.LocalDir
+                            $ok = Test-PnCopyVerified -SourcePath $src -DestinationPath $_.LocalDir
+                        }
+                        [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $ok; Reason = 'link still failing' }
+                    })
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; A1 = $a1 }
+            } finally { $set.Dispose() }
+        }
+        $r.A1.Committed | Should -Not -BeTrue
+        $r.A1.Status | Should -Be 'pending'
+        Test-Path -LiteralPath (Join-Path $script:stack (($r.A1.ClaimRelPath -replace '/', '\') + '\02.mp3')) |
+            Should -BeTrue -Because 'the stack holds the only whole copy until a verified pull commits it'
+    }
+
+    It 'does not adopt a pre-claims album whose local copy is missing a track' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $c['PullChunkGB'] = 10
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $root = $c.Sources[0].LocalCompletedRoot
+                $alb = [PSCustomObject]@{ RelPath = 'Artist1\Album'; TrackCount = 2; Bytes = [long]500; Source = 'stack1' }
+                $units = @([PSCustomObject]@{ Name = 'Artist1'; Albums = @($alb); TrackCount = 2; Bytes = [long]500; OldestWrite = (Get-Date) })
+                $m = New-PnManifest -BatchId 'LEGACY3' -Units $units -Now (Get-Date)
+                Save-PnManifest -Config $c -Manifest $m
+                # Two files for a two-track album, but only ONE of them is a track.
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath 'Artist1\Album'
+                [void][IO.Directory]::CreateDirectory($local)
+                Copy-Item -LiteralPath (Join-Path $root 'Artist1\Album\01.mp3') -Destination $local
+                [IO.File]::WriteAllBytes([IO.Path]::Combine($local, 'cover.jpg'), (New-Object byte[] 10))
+                Remove-Item -LiteralPath (Join-Path $root 'Artist1\Album') -Recurse -Force
+                $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                @($m.Albums)[0]
+            } finally { $set.Dispose() }
+        }
+        $r.Committed | Should -Not -BeTrue
+        $r.Status | Should -Be 'ceded'
+    }
+
+    It 'pulls again an unclaimed album whose local copy only looks complete' {
+        New-PnTestAlbum -Path (Join-Path $script:stack 'Plain\Album') -Tracks @('01.mp3', '02.mp3', 'cover.jpg') -Size 50
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $c['PullChunkGB'] = 10
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $root = $c.Sources[0].LocalCompletedRoot
+                $set.Source('stack1') | Add-Member ScriptMethod SupportsClaims { $false } -Force
+                $alb = [PSCustomObject]@{ RelPath = 'Plain\Album'; TrackCount = 2; Bytes = [long]150; Source = 'stack1' }
+                $units = @([PSCustomObject]@{ Name = 'Plain'; Albums = @($alb); TrackCount = 2; Bytes = [long]150; OldestWrite = (Get-Date) })
+                $m = New-PnManifest -BatchId 'NOCLAIM' -Units $units -Now (Get-Date)
+                Save-PnManifest -Config $c -Manifest $m
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath 'Plain\Album'
+                [void][IO.Directory]::CreateDirectory($local)
+                foreach ($f in '01.mp3', 'cover.jpg') { Copy-Item -LiteralPath (Join-Path $root "Plain\Album\$f") -Destination $local }
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Local = $local }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        Test-Path -LiteralPath (Join-Path $r.Local '02.mp3') | Should -BeTrue -Because 'one track and a cover is not a two-track album'
     }
 
     It 'touches its claim while it transfers' {
@@ -351,7 +470,7 @@ Describe 'A failed chunk does not stop the rest of Pull' {
                 $a1 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist1*' })[0]
                 [PSCustomObject]@{
                     Pull = $p; Manifest = $m; A1 = $a1
-                    A1Attempts = (Get-PnAttempt -Config $c -Key $a1.RelPath -Phase 'pull' `
+                    A1Attempts = (Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath $a1.RelPath) -Phase 'pull' `
                                    -Release (Get-PnAlbumRelease -TrackCount ([int]$a1.TrackCount) -Bytes ([long]$a1.Bytes))) }
             } finally { $set.Dispose() }
         }
@@ -395,7 +514,7 @@ Describe 'A failed chunk does not stop the rest of Pull' {
                 $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
                 $attempts = @{}
                 foreach ($a in @($m.Albums)) {
-                    $attempts[($a.RelPath -split '\\')[0]] = Get-PnAttempt -Config $c -Key $a.RelPath -Phase 'pull' `
+                    $attempts[($a.RelPath -split '\\')[0]] = Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath $a.RelPath) -Phase 'pull' `
                         -Release (Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes))
                 }
                 [PSCustomObject]@{ Pull = $p; Manifest = $m; Asked = @($t.Asked); Attempts = $attempts }
@@ -409,6 +528,55 @@ Describe 'A failed chunk does not stop the rest of Pull' {
         foreach ($n in 'Artist3', 'Artist4') {
             @($r.Manifest.Albums | Where-Object { $_.RelPath -like "$n*" })[0].Status | Should -Be 'pending'
         }
+    }
+
+    It 'asks a stack that failed part-way through a chunk whether it still answers' {
+        # ~799 bytes: chunks are {Artist1}, {Artist2, Artist3}, {Artist4}. The link dies
+        # inside the second chunk, after Artist2 pulled. A stack with ANY success used to be
+        # taken as answering, so Artist4 was sent to a dead link and spent an attempt.
+        $script:cfg['PullChunkGB'] = 0.000000745
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $t = $set.Source('stack1')
+                $t | Add-Member NoteProperty Down $false -Force
+                $t | Add-Member NoteProperty Calls 0 -Force
+                $t | Add-Member NoteProperty Asked (New-Object System.Collections.ArrayList) -Force
+                $t | Add-Member ScriptMethod PullAlbums {
+                    param($Items, $OnItemDone, $OnPoll)
+                    $this.Calls++
+                    $call = $this.Calls
+                    @(@($Items) | ForEach-Object {
+                        [void]$this.Asked.Add([string]$_.RelPath)
+                        $ok = $false
+                        if ($call -eq 1 -or ($call -eq 2 -and $_.RelPath -like 'Artist2*')) {
+                            $src = [IO.Path]::Combine($this.Config.LocalCompletedRoot, ([string]$_.RemoteRelPath -replace '/', '\'))
+                            Copy-PnDirectoryFile -SourcePath $src -DestinationPath $_.LocalDir
+                            $ok = Test-PnCopyVerified -SourcePath $src -DestinationPath $_.LocalDir
+                        }
+                        [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $ok; Reason = 'link down' }
+                    })
+                    if ($call -ge 2) { $this.Down = $true }
+                } -Force
+                $t | Add-Member ScriptMethod TouchClaim {
+                    param($Name, $BatchId)
+                    if ($this.Down) { return $false }
+                    Invoke-PnLocalTouch -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId
+                } -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                $a4 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0]
+                [PSCustomObject]@{
+                    Pull = $p; Manifest = $m; Asked = @($t.Asked)
+                    A4Attempts = (Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath $a4.RelPath) -Phase 'pull' `
+                                   -Release (Get-PnAlbumRelease -TrackCount ([int]$a4.TrackCount) -Bytes ([long]$a4.Bytes))) }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'transient'
+        @($r.Asked | ForEach-Object { ($_ -split '\\')[0] }) | Should -Be @('Artist1', 'Artist2', 'Artist3')
+        $r.A4Attempts | Should -Be 0
+        @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist2*' })[0].Committed | Should -BeTrue
     }
 
     It 'keeps pulling from the other stacks when one stack''s transfer throws' {
@@ -436,7 +604,7 @@ Describe 'A failed chunk does not stop the rest of Pull' {
                 $a2 = @($m.Albums | Where-Object { $_.RelPath -like 'Artist2*' })[0]
                 [PSCustomObject]@{
                     Pull = $p; Manifest = $m; A2 = $a2
-                    A2Attempts = (Get-PnAttempt -Config $c -Key $a2.RelPath -Phase 'pull' `
+                    A2Attempts = (Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath $a2.RelPath) -Phase 'pull' `
                                    -Release (Get-PnAlbumRelease -TrackCount ([int]$a2.TrackCount) -Bytes ([long]$a2.Bytes))) }
             } finally { $set.Dispose() }
         }
@@ -445,6 +613,63 @@ Describe 'A failed chunk does not stop the rest of Pull' {
             Should -Be 2 -Because 'stack1 throwing must not stop stack2''s albums in the later chunks'
         $r.A2.Status | Should -Be 'pending'
         $r.A2Attempts | Should -Be 0 -Because 'a thrown transfer is not a verdict on the album'
+    }
+}
+
+Describe 'Pull attempt counters, per stack' {
+    # The counter file was keyed on the path alone and holds ONE release fingerprint. Two
+    # stacks holding different releases at one path, both failing, reset each other's count
+    # on every attempt, so neither ever reached MaxTransientAttempts and the batch was
+    # transient for ever. A success on one stack also wiped the other's count.
+    BeforeEach {
+        $script:root   = Join-Path $TestDrive ('k' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $script:cfg    = New-PullConfig -Root $script:root -Attempts 2
+        $script:stack1 = $script:cfg.Sources[0].LocalCompletedRoot
+        $script:stack2 = Join-Path $script:root 'stack2'
+        New-Item -ItemType Directory -Path $script:stack2 -Force | Out-Null
+        $script:cfg['Sources'] = @($script:cfg.Sources[0],
+                                   @{ Name = 'stack2'; CompletedPath = $script:stack2; LocalCompletedRoot = $script:stack2 })
+    }
+
+    It 'quarantines two different releases at one path on two stacks, instead of resetting each other for ever' {
+        New-PnTestAlbum -Path (Join-Path $script:stack1 'Artist\Album') -Size 100
+        New-PnTestAlbum -Path (Join-Path $script:stack2 'Artist\Album') -Size 120
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                foreach ($n in 'stack1', 'stack2') {
+                    $set.Source($n) | Add-Member ScriptMethod PullAlbums {
+                        param($Items, $OnItemDone, $OnPoll)
+                        @(@($Items) | ForEach-Object { [PSCustomObject]@{ RelPath = $_.RelPath; Key = $_.RelPath; Success = $false; Reason = 'bad files' } })
+                    } -Force
+                }
+                $outcomes = @(for ($pass = 1; $pass -le 4; $pass++) {
+                    $o = (Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m).Outcome
+                    $o
+                    if ($o -ne 'transient') { break }
+                })
+                [PSCustomObject]@{ Manifest = $m; Outcomes = $outcomes }
+            } finally { $set.Dispose() }
+        }
+        @($r.Manifest.Albums).Count | Should -Be 2
+        @($r.Manifest.Albums | Where-Object Status -eq 'quarantined').Count | Should -Be 2
+        @($r.Outcomes)[-1] | Should -Be 'ok'
+    }
+
+    It 'an exhausted counter on one stack does not hide the same release on another' {
+        New-PnTestAlbum -Path (Join-Path $script:stack1 'Artist\Album') -Size 100
+        New-PnTestAlbum -Path (Join-Path $script:stack2 'Artist\Album') -Size 100
+        $m = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $rel = Get-PnAlbumRelease -TrackCount 2 -Bytes ([long]200)
+            1..2 | ForEach-Object { $null = Add-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Album') -Phase 'pull' -Release $rel }
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try { (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest }
+            finally { $set.Dispose() }
+        }
+        @($m.Albums | ForEach-Object { "$($_.Source)=$($_.RelPath)" }) | Should -Be @('stack2=Artist\Album')
     }
 }
 

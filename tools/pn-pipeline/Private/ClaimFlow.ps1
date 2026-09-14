@@ -680,9 +680,10 @@ function Invoke-PnEnsureClaimed {
                 # adopted). The old Pull deleted the source as soon as a copy verified, so an album
                 # with a complete local copy and nothing on the stack is this pipeline's and its
                 # copy is the ONLY one. Ceding it discarded that copy and lost the album.
+                # TRACKS, not files, and nothing still in transfer: a cover and a .filepart made a
+                # broken copy count as complete, and it was adopted as the album.
                 $legacyLocal = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $a.RelPath
-                if ((Test-Path -LiteralPath $legacyLocal) -and
-                    @(Get-ChildItem -LiteralPath $legacyLocal -File -ErrorAction SilentlyContinue).Count -ge [int]$a.TrackCount) {
+                if (Test-PnLocalCopyComplete -LocalDir $legacyLocal -TrackCount ([int]$a.TrackCount)) {
                     Add-PnManifestProperty -Manifest $a -Name 'Committed' -Value $true
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message (
                         "adopted: a run from before claims already pulled it and deleted it from '$src'; its local copy is kept")
@@ -824,10 +825,12 @@ function Invoke-PnPullFailure {
     )
     # Counted against THIS release, not the path. See Get-PnAlbumRelease.
     $rel = Get-PnAlbumRelease -TrackCount ([int]$Album.TrackCount) -Bytes ([long]$Album.Bytes)
-    $n = Add-PnAttempt -Config $Config -Key $Album.RelPath -Phase 'pull' -Release $rel
+    # And per stack. See Get-PnPullAttemptKey.
+    $pullKey = Get-PnPullAttemptKey -Source (Get-PnAlbumSource -Album $Album) -RelPath $Album.RelPath
+    $n = Add-PnAttempt -Config $Config -Key $pullKey -Phase 'pull' -Release $rel
     Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
         -Album $Album.RelPath -Message "$Why (attempt $n)"
-    if (-not (Test-PnAttemptExceeded -Config $Config -Key $Album.RelPath -Phase 'pull' -Release $rel)) {
+    if (-not (Test-PnAttemptExceeded -Config $Config -Key $pullKey -Phase 'pull' -Release $rel)) {
         return "pull failed: $($Album.RelPath)"
     }
 
