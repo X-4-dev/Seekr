@@ -84,7 +84,10 @@ function Register-PnClaimRefusal {
     $steps   = @($script:PnClaimRecheckMinutes)
     $gaveUp  = ($failures -gt $steps.Count)
     $minutes = 0
-    $next    = [datetime]::MaxValue
+    # GaveUp ALONE ends the re-checks. NextCheck stays the time of this last check rather than a
+    # far-future sentinel: with [datetime]::MaxValue here the GaveUp test in Invoke-PnClaimMaintenance
+    # was redundant, and a mutation deleting it changed nothing any test could see.
+    $next    = $when
     if (-not $gaveUp) {
         $minutes = [int]$steps[$failures - 1]
         $next    = $when.AddMinutes($minutes)
