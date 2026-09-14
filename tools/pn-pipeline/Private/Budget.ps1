@@ -104,6 +104,11 @@ function Get-PnBatchBudget {
         }
     }
 
+    # A corrupt counter reads as 0 -- but never below where this budget was measured from.
+    # Granted is lifetime + N, so a lifetime of 0 would hand back every batch ever run (500 of
+    # them, for `-Batches 1` set after 500). Floored, the worst case is the allotment again.
+    if ($active -and $spent -lt $atSet) { $spent = $atSet }
+
     $remaining = $null
     $allotted = $null
     $used = $null
@@ -179,9 +184,10 @@ function Add-PnBatchSpent {
         ONCE PER BATCH ID: a watcher that crashed after writing the count but before moving on
         restarts into the same batch, and must not spend it twice.
 
-        JustSpent is true on the count that leaves an active budget at zero -- the one moment
-        the watcher alerts. The restart check never alerts, or the watchdog's 5-minute restarts
-        would page every time.
+        JustSpent is true on the count that TAKES an active budget to zero -- the one moment the
+        watcher alerts. Not one that was already at zero: after `-Batches 0` the operator asked
+        for the stop, as `stop` does, and neither alerts. The restart check never alerts, or the
+        watchdog's 5-minute restarts would page every time.
     #>
     [CmdletBinding()]
     param(
@@ -199,7 +205,7 @@ function Add-PnBatchSpent {
     $after = Get-PnBatchBudget -Config $Config
     return [PSCustomObject]@{
         Counted   = $true
-        JustSpent = ($after.Active -and $after.Remaining -eq 0)
+        JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)
         Budget    = $after
     }
 }

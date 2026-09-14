@@ -62,7 +62,10 @@
 param(
     # A regex over mutation NAMES: run only those, e.g. -Only 'budget'. The unkillable-tests
     # report is skipped when set -- it is about $tests as a whole and means nothing for a subset.
-    [string]$Only
+    [string]$Only,
+    # Read-only: report every anchor that does not match EXACTLY once, then stop. Mutates
+    # nothing, so it runs on a dirty tree.
+    [switch]$CheckAnchors
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,7 +116,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
 $dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT 2>$null)
-if ($dirty.Count -gt 0) {
+if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
            ($dirty -join "`n  "))
@@ -292,7 +295,9 @@ $mutations = @(
     @{ F=$SP; N='budget: a failed batch is counted';            From='if ($r.Success) {'; To='if ($true) {'; Tests=$tBudget }
     @{ F=$SP; N='budget: every restart alerts';                 From='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"'; To='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
     @{ F=$BU; N='budget: the same batch is counted twice';      From='if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {'; To='if ($false) {'; Tests=$tBudget }
-    @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0)'; To='JustSpent = $false'; Tests=$tBudget }
+    @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)'; To='JustSpent = $false'; Tests=$tBudget }
+    @{ F=$BU; N='budget: an already-spent budget alerts again'; From=' -and $before.Active -and $before.Remaining -gt 0)'; To=')'; Tests=$tBudget }
+    @{ F=$BU; N='budget: a corrupt counter hands back every batch'; From='if ($active -and $spent -lt $atSet) { $spent = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
     @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
     @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
     @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
@@ -308,6 +313,29 @@ if ($Only) {
     if ($mutations.Count -eq 0) { throw "-Only '$Only' matches no mutation name." }
 }
 
+# A mutation's text in the file's own line endings: a working tree holds both (see .DESCRIPTION).
+function ConvertTo-PnMutationText {
+    param([string]$Text, [string]$FileText)
+    $nl = "`n"
+    if ($FileText.Contains("`r`n")) { $nl = "`r`n" }
+    return (($Text -replace "`r`n", "`n")).Replace("`n", $nl)
+}
+
+if ($CheckAnchors) {
+    $off = 0
+    foreach ($m in $mutations) {
+        $from = ConvertTo-PnMutationText -Text $m.From -FileText $orig[$m.F].Text
+        $hits = [regex]::Matches($orig[$m.F].Text, [regex]::Escape($from)).Count
+        if ($hits -ne 1) {
+            $off++
+            Write-Host ("  {0} match(es)  {1}  [{2}]" -f $hits, $m.N, [System.IO.Path]::GetFileName($m.F)) -ForegroundColor Yellow
+        }
+    }
+    if ($off -eq 0) { Write-Host "all $($mutations.Count) anchors match exactly once" -ForegroundColor Green }
+    else { Write-Host "$off of $($mutations.Count) anchors do not match exactly once" -ForegroundColor Yellow }
+    return
+}
+
 $killed = @{}
 $rows   = @()
 try {
@@ -315,15 +343,22 @@ try {
     foreach ($m in $mutations) {
         $i++
         Write-Progress -Activity 'Mutation testing' -Status $m.N -PercentComplete (100 * $i / $mutations.Count)
-        $f  = $m.F
-        $nl = $(if ($orig[$f].Text.Contains("`r`n")) { "`r`n" } else { "`n" })
-        $from = (($m.From -replace "`r`n", "`n")).Replace("`n", $nl)
-        $to   = (($m.To   -replace "`r`n", "`n")).Replace("`n", $nl)
+        $f    = $m.F
+        $from = ConvertTo-PnMutationText -Text $m.From -FileText $orig[$f].Text
+        $to   = ConvertTo-PnMutationText -Text $m.To   -FileText $orig[$f].Text
 
         if (-not $orig[$f].Text.Contains($from)) {
             # Not a passing grade. The mutation never ran, so it proves nothing -- and it
             # is indistinguishable from a survivor unless it is reported separately.
             $rows += [PSCustomObject]@{ Mutation = $m.N; Result = '!! DID NOT APPLY !!' }
+            continue
+        }
+
+        # AMBIGUOUS IS NOT APPLIED EITHER. String.Replace changes EVERY occurrence, so an
+        # anchor that matches twice mutates two places, and its kill may belong to the other.
+        $hits = [regex]::Matches($orig[$f].Text, [regex]::Escape($from)).Count
+        if ($hits -gt 1) {
+            $rows += [PSCustomObject]@{ Mutation = $m.N; Result = "!! AMBIGUOUS: $hits matches !!" }
             continue
         }
 
@@ -363,10 +398,15 @@ if ($bad.Count -eq 0) { Write-Host '  (none)' }
 else { $bad | ForEach-Object { Write-Host ("  - {0}  [{1}]" -f $_.Mutation, $_.Result) } }
 
 Write-Host ''
-Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
-Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
-if ($never.Count -eq 0) { Write-Host '  (none)' }
-else { $never | ForEach-Object { Write-Host "  - $_" } }
+if ($Only) {
+    Write-Host ("== {0} test(s) killed by at least one mutation; the unkillable-tests report is skipped under -Only ==" -f $killed.Count)
+}
+else {
+    Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
+    Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
+    if ($never.Count -eq 0) { Write-Host '  (none)' }
+    else { $never | ForEach-Object { Write-Host "  - $_" } }
+}
 
 # Anything the mutated code left behind. Reported, never deleted: this cannot tell an
 # artefact of a broken push from a file the operator created while it was running, and

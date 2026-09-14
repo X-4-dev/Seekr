@@ -207,6 +207,16 @@ Describe 'The ship work block''s mv -T executed in bash' -Skip:$script:NoBash {
         @(Get-ChildItem -LiteralPath (Join-Path $script:win 'Artist\Album (2)') -File).Count | Should -Be 2
     }
 
+    It 'takes an EMPTY Album directory, which the rename replaces (PN_MOVED)' {
+        # The work block never deletes an empty candidate (Part B deviation 2): it relies on
+        # `mv -T` replacing one. verify-ship-rename.ps1 measured that on the real destination.
+        New-Item -ItemType Directory -Path (Join-Path $script:win 'Artist\Album') -Force | Out-Null
+        $r = Invoke-BashPush -Session $script:sess -LocalDir $script:local -Remote "$script:root/Artist/Album" -Ancestors @("$script:root/Artist")
+        $r.Success | Should -BeTrue -Because ([string]$r.Reason)
+        $r.RemotePath | Should -Be "$script:root/Artist/Album"
+        @(Get-ChildItem -LiteralPath (Join-Path $script:win 'Artist\Album') -File).Count | Should -Be 2
+    }
+
     It 'quotes a name holding an apostrophe, brackets and spaces' {
         $r = Invoke-BashPush -Session $script:sess -LocalDir $script:local `
                              -Remote "$script:root/Guns N' Roses/Appetite [1987]" -Ancestors @("$script:root/Guns N' Roses")

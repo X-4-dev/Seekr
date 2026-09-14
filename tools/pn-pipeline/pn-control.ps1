@@ -510,7 +510,15 @@ switch ($Action) {
         Write-Host ("  {0,-12} {1} batch(es) completed by this pipeline in total" -f 'Completed', $budgetNow.Spent)
         if ($budgetNow.Active -and [int]$budgetNow.Remaining -gt 0 -and (Get-PnWatcherProcess).Count -eq 0) {
             Write-Host ''
-            Write-Host 'No watcher is running. The watchdog starts one within 5 minutes, or start it now with:  .\pn-control.ps1 start'
+            # The watchdog only restarts a REGISTERED task, and a watcher it starts only works
+            # while the pipeline is ENABLED. Promise the 5 minutes only when both are true.
+            $enabledNow = [bool](Invoke-PnCommand -ConfigPath $configPath -Command 'status').Enabled
+            if ($null -ne (Get-PnTaskInfo) -and $enabledNow) {
+                Write-Host 'No watcher is running. The scheduled task''s watchdog starts one within 5 minutes, or start it now with:  .\pn-control.ps1 start'
+            }
+            else {
+                Write-Host 'No watcher is running, and nothing will start one on its own (the task is not registered, or the pipeline is disabled). Run:  .\pn-control.ps1 start'
+            }
         }
         break
     }

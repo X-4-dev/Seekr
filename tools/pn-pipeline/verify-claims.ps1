@@ -43,34 +43,15 @@ function Check {
     catch { Write-Host "  FAIL  $What -- $($_.Exception.Message)" -ForegroundColor Red; $script:fails++ }
 }
 
-$newTransfer = {
-    param($ModuleObj, $CfgPath, $Src, $Root)
-    & $ModuleObj {
-        param($p, $s, $r)
-        $c = Get-PnConfig -Path $p
-        if (-not [string]::IsNullOrWhiteSpace([string]$c['SeekrUrl'])) { $c['Sources'] = @((Get-PnFleet -Config $c).Sources) }
-        $spec = @(@($c.Sources) | Where-Object { [string]$_.Name -eq $s })
-        if ($spec.Count -eq 0) { throw "No source '$s' in the config." }
-        $e = Get-PnEndpointConfig -Config $c -Endpoint $spec[0]
-        $e['CompletedPath'] = $r
-        New-PnWinScpTransfer -Config $e
-    } $CfgPath $Src $Root
-}
-
-$t = & $newTransfer $m $ConfigPath $Source $ScratchRoot
+$built = & $m { param($p, $s, $r) New-PnVerifyTransfer -ConfigPath $p -Source $s -ScratchRoot $r } $ConfigPath $Source $ScratchRoot
+$t = $built.Transfer
 
 # The source's REAL CompletedPath, which the transfer above no longer carries. Rename
 # exclusivity is a property of a filesystem: a scratch root on another mount (the example
 # `/completed-claimtest` sits on / when the stack's path is /mnt/data/.../completed)
 # measures the wrong one and passes with false confidence. And a scratch root INSIDE the
 # live path would put 200 synthetic albums in the pipeline's inventory.
-$realCompleted = [string](& $m {
-    param($p, $s)
-    $c = Get-PnConfig -Path $p
-    if (-not [string]::IsNullOrWhiteSpace([string]$c['SeekrUrl'])) { $c['Sources'] = @((Get-PnFleet -Config $c).Sources) }
-    $spec = @(@($c.Sources) | Where-Object { [string]$_.Name -eq $s })
-    (Get-PnEndpointConfig -Config $c -Endpoint $spec[0]).CompletedPath
-} $ConfigPath $Source).TrimEnd('/')
+$realCompleted = $built.RealPath
 if ($ScratchRoot.TrimEnd('/') -eq $realCompleted -or $ScratchRoot.StartsWith($realCompleted + '/')) {
     throw "ScratchRoot '$ScratchRoot' is, or is inside, the live CompletedPath '$realCompleted'. Use a sibling such as '$realCompleted-claimtest'."
 }
@@ -98,14 +79,7 @@ try {
         param($ModulePath, $CfgPath, $Src, $Root, $Name, $Token, $Items, $Gate)
         Import-Module $ModulePath -Force
         $mm = Get-Module PnPipeline
-        $tt = & $mm {
-            param($p, $s, $r)
-            $c = Get-PnConfig -Path $p
-            if (-not [string]::IsNullOrWhiteSpace([string]$c['SeekrUrl'])) { $c['Sources'] = @((Get-PnFleet -Config $c).Sources) }
-            $spec = @(@($c.Sources) | Where-Object { [string]$_.Name -eq $s })
-            $e = Get-PnEndpointConfig -Config $c -Endpoint $spec[0]; $e['CompletedPath'] = $r
-            New-PnWinScpTransfer -Config $e
-        } $CfgPath $Src $Root
+        $tt = (& $mm { param($p, $s, $r) New-PnVerifyTransfer -ConfigPath $p -Source $s -ScratchRoot $r } $CfgPath $Src $Root).Transfer
         $tt.BeginSourceScan()
         [IO.File]::WriteAllText("$Gate.ready-$Name", '')
         while (-not (Test-Path -LiteralPath "$Gate.go")) { Start-Sleep -Milliseconds 20 }
@@ -155,14 +129,7 @@ try {
         param($ModulePath, $CfgPath, $Src, $Root, $Slots, $Gate, $Mode)
         Import-Module $ModulePath -Force
         $mm = Get-Module PnPipeline
-        $tt = & $mm {
-            param($p, $s, $r)
-            $c = Get-PnConfig -Path $p
-            if (-not [string]::IsNullOrWhiteSpace([string]$c['SeekrUrl'])) { $c['Sources'] = @((Get-PnFleet -Config $c).Sources) }
-            $spec = @(@($c.Sources) | Where-Object { [string]$_.Name -eq $s })
-            $e = Get-PnEndpointConfig -Config $c -Endpoint $spec[0]; $e['CompletedPath'] = $r
-            New-PnWinScpTransfer -Config $e
-        } $CfgPath $Src $Root
+        $tt = (& $mm { param($p, $s, $r) New-PnVerifyTransfer -ConfigPath $p -Source $s -ScratchRoot $r } $CfgPath $Src $Root).Transfer
         $tt.BeginSourceScan()
         [IO.File]::WriteAllText("$Gate.ready-$Mode", '')
         while (-not (Test-Path -LiteralPath "$Gate.go")) { Start-Sleep -Milliseconds 20 }
@@ -189,6 +156,8 @@ try {
 finally {
     try { [void]$sess.ExecuteCommand("rm -rf -- $q; echo PN_OK") } catch { }
     $sess.Dispose()
+    # TouchClaim above keeps its own session open for the next touch, as the watcher's does.
+    try { $t.EndTouch() } catch { }
 }
 
 Write-Host ''

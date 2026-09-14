@@ -169,6 +169,36 @@ Describe 'Batch budget state' {
         @($r) | Should -Be @($false, $true, $false)
     }
 
+    It 'never reports JustSpent for a budget that was already at zero (-Batches 0 is the operator''s own stop)' {
+        # Hand-off 4.2: alert when THIS count made Remaining reach 0. After -Batches 0 it was
+        # already 0; the operator asked for the stop, exactly as `stop` does, which never alerts.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Batches 0
+            (Add-PnBatchSpent -Config $c -BatchId 'INFLIGHT').JustSpent
+        }
+        $r | Should -BeFalse
+    }
+
+    It 'a corrupt counter never lets an active budget run past its allotment' {
+        # Granted is lifetime + N. Reading a corrupt counter as 0 turned "-Batches 1 after 500
+        # batches" into 501 more. Floored at SpentAtSet, the worst case is the allotment again.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            foreach ($id in 'B1', 'B2', 'B3', 'B4', 'B5') { $null = Add-PnBatchSpent -Config $c -BatchId $id }
+            $null = Set-PnBatchBudget -Config $c -Batches 1
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent'), 'garbage')
+            $during = Get-PnBatchBudget -Config $c
+            $after  = (Add-PnBatchSpent -Config $c -BatchId 'B6').Budget
+            [PSCustomObject]@{ Remaining = $during.Remaining; Spent = $during.Spent; AfterRemaining = $after.Remaining }
+        }
+        $r.Remaining | Should -Be 1 -Because 'the allotment was 1, whatever the lifetime count was'
+        $r.Spent | Should -Be 5
+        $r.AfterRemaining | Should -Be 0
+    }
+
     It 'never reports JustSpent without a budget' {
         $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
             param($p) (Add-PnBatchSpent -Config (Get-PnConfig -Path $p) -BatchId 'B1').JustSpent
@@ -335,6 +365,7 @@ Describe 'The watcher honours the batch budget' {
         $r.Assembled | Should -Be 0
         $r.Budget.Spent | Should -Be 1
         $r.Budget.Remaining | Should -Be 0
+        $r.BudgetAlerts | Should -Be 0 -Because 'the operator asked for this stop'
     }
 }
 

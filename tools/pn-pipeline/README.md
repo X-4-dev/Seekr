@@ -435,7 +435,8 @@ which it stops on its own.
 - **Checked only between batches.** A batch in flight always finishes, including one that was
   already running when the budget was set; it counts.
 - **When the last batch completes** the log says `batch budget spent after batch <id>`, one
-  ntfy alert goes out, and the watcher exits. The scheduled task's 5-minute watchdog restarts
+  ntfy alert goes out, and the watcher exits. After `-Batches 0` there is no alert: that stop
+  was your own, exactly as `stop` sends none. The scheduled task's 5-minute watchdog restarts
   it, and each restart logs `batch budget spent (N of N), stopping` and exits again with no
   further alert, the same log noise a drained watcher makes. `status` says
   `STOPPED - batch budget spent`.
@@ -542,6 +543,14 @@ the rename fails when another release already holds the name, so the second goes
 `Album (2)`. Before relying on it, run `verify-ship-rename.ps1` against the destination and
 confirm the importer ignores dot-directories (beets does by default; an `ignore:` key in its
 config replaces that default).
+
+**Moving albums out of the destination by hand.** The temporary lives INSIDE the artist
+directory, so moving a whole `Artist` folder while a box is shipping to that artist takes the
+in-flight upload with it: that album's rename fails and Ship retries it, and the
+`.pn-ship+…` folder is left wherever the artist went. The hourly sweep only looks under
+`MusicDownloadPath`, so nothing ever removes it there (the importer ignores it). Move album
+folders rather than artist folders, or move while `pn-control.ps1 status` shows no batch at
+`collected`, or delete `.pn-ship+*` folders you find at the new location.
 
 ## Tests
 

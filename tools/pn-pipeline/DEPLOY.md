@@ -1140,5 +1140,7 @@ Scripts and the README cite this runbook's step numbers, so this is an appendix,
    `another pipeline claimed`. Either appearing often is a tuning signal
    (`ClaimReleaseMinutes`, poll offsets), not a correctness problem.
 6. Retiring a box: stop it with `stop`, let its active batch finish, then remove it. Its claim
-   directory expires on its own within `7 × ClaimReleaseMinutes`; `release-claims -Pipeline
-   <name> -Force` removes it at once.
+   directory and owner marker expire on their own once idle for `7 × ClaimReleaseMinutes`.
+   `release-claims -Pipeline <name> -Force` returns any albums it still holds at once, but does
+   NOT remove the directory: its `.committed` tombstones are what stop a box that is still alive
+   discarding its only copy, so they expire on the same clock as everything else.

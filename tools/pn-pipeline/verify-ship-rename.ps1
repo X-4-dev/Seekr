@@ -28,23 +28,12 @@ if ($ScratchRoot -notmatch '^/[A-Za-z0-9._/-]+$' -or $ScratchRoot -match '(^|/)m
     throw "ScratchRoot '$ScratchRoot' must be a plain absolute path and not the live music_download root."
 }
 
-$t = & $m {
-    param($p)
-    $c = Get-PnConfig -Path $p
-    $dest = $c.Destination
-    if ($null -eq $dest) { $dest = @{} }
-    New-PnWinScpTransfer -Config (Get-PnEndpointConfig -Config $c -Endpoint $dest)
-} $ConfigPath
+$built = & $m { param($p) New-PnVerifyTransfer -ConfigPath $p -Destination } $ConfigPath
+$t = $built.Transfer
 
 # The REAL MusicDownloadPath: rename semantics belong to a filesystem, and the example
 # scratch root `/music_download-renametest` sits on / when the real path is on another mount.
-$realMusic = [string](& $m {
-    param($p)
-    $c = Get-PnConfig -Path $p
-    $dest = $c.Destination
-    if ($null -eq $dest) { $dest = @{} }
-    (Get-PnEndpointConfig -Config $c -Endpoint $dest).MusicDownloadPath
-} $ConfigPath).TrimEnd('/')
+$realMusic = $built.RealPath
 if ($ScratchRoot.TrimEnd('/') -eq $realMusic -or $ScratchRoot.StartsWith($realMusic + '/')) {
     throw "ScratchRoot '$ScratchRoot' is, or is inside, the live MusicDownloadPath '$realMusic' -- the importer would see it. Use a sibling such as '$realMusic-renametest'."
 }
