@@ -150,7 +150,16 @@ function Get-PnBatchSelection {
         [scriptblock]$OnProgress,
         # Sources PN has FINISHED with: departed, drained, and never to be contacted
         # again until Seekr reports them present. See Invoke-PnAssemblePhase.
-        [string[]]$RetiredSources = @()
+        [string[]]$RetiredSources = @(),
+        # What a first claim round already WON, so a refill fills the remainder of the batch
+        # rather than a fresh budget (claims spec 5.4 step 7).
+        [int]$TracksSoFar = 0,
+        [long]$BytesSoFar = 0,
+        # Source -> $true when any pipeline holds claims or committed content on it. Such a
+        # host is NOT drained, whatever its listing says (claims spec 5.9).
+        [hashtable]$ClaimHeld = @{},
+        # Sources whose claims are refused for this box this Assemble. See the loop below.
+        [string[]]$ClaimRefused = @()
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -180,20 +189,25 @@ function Get-PnBatchSelection {
     # had no room for: it looks exactly like 'empty' and means the opposite.
     $suspect     = New-Object System.Collections.ArrayList
 
-    $tracks   = 0
-    $bytes    = [long]0
+    $tracks   = $TracksSoFar
+    $bytes    = [long]$BytesSoFar
     $answered = 0
     $target   = [int]$Config.BatchTargetTracks
     $maxB     = [long]$Config.BatchMaxGB * 1GB
 
     foreach ($name in @($TransferSet.SourceNames())) {
-        # THE ONLY LEGITIMATE EXCLUSION, and it is not -OnlySources wearing a hat. An
-        # -OnlySources filter excludes a source because a flag says so; -RetiredSources
-        # excludes one because its stack announced it was leaving and PN then FINISHED
-        # with it -- drained it, or twice failed to reach it. Nothing else may ever be
-        # filtered here: `enabled`, an operator pause and a closed disk gate all leave
-        # albums on a stack that only PN can move.
+        # TWO LEGITIMATE EXCLUSIONS, and neither is -OnlySources wearing a hat. -RetiredSources
+        # excludes a stack that announced it was leaving and PN then FINISHED with -- drained
+        # it, or twice failed to reach it. Nothing else may be filtered here: `enabled`, an
+        # operator pause and a closed disk gate all leave albums on a stack that only PN can
+        # move.
         if ($RetiredSources -contains $name) { continue }
+        # -ClaimRefused excludes a stack THIS BOX may take nothing from (its claims are refused).
+        # Selecting its albums only filled the batch with albums the claim step then dropped,
+        # and when it came first it took the whole batch every time and starved every healthy
+        # stack (2026-09-14). The refusal is logged and alerted by Assemble, so nothing is
+        # hidden; and a source never visited here is never concluded empty, so never drained.
+        if ($ClaimRefused -contains $name) { continue }
 
         # Room left, measured across the union so far. Nothing to gain from opening a
         # session to the next source once the batch is already full.
@@ -305,7 +319,8 @@ function Get-PnBatchSelection {
         # departed, so nothing about it belongs in either list.
         if ($isRetry) { continue }
 
-        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0) {
+        $heldHere = ($ClaimHeld.ContainsKey([string]$name) -and [bool]$ClaimHeld[[string]$name])
+        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0 -and -not $heldHere) {
             if ($unparsed -gt 0 -or $files -gt 0) {
                 [void]$suspect.Add([string]$name)
                 $reasons[[string]$name] = (
@@ -419,7 +434,7 @@ function Get-PnSourceSelection {
                 # Against THIS release. An exhausted counter excludes an album from every
                 # future batch, so keying it on the path alone made a counter left by a
                 # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
                         -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
@@ -577,7 +592,7 @@ function Get-PnBoundedBatchUnit {
                 # Against THIS release. An exhausted counter excludes an album from every
                 # future batch, so keying it on the path alone made a counter left by a
                 # release that is long gone silently hide a different album for ever.
-                -not (Test-PnAttemptExceeded -Config $Config -Key $_.RelPath -Phase 'pull' `
+                -not (Test-PnAttemptExceeded -Config $Config -Key (Get-PnPullAttemptKey -Source $Source -RelPath $_.RelPath) -Phase 'pull' `
                         -Release (Get-PnAlbumRelease -TrackCount ([int]$_.TrackCount) -Bytes ([long]$_.Bytes)))
             })
         }
@@ -647,6 +662,16 @@ function New-PnManifest {
                 # a field this literal does not create simply never exists.
                 Source     = $(if ([string]::IsNullOrWhiteSpace([string]$a.Source)) { 'default' }
                                else { [string]$a.Source })
+                # THE CLAIM (claims spec 5.5). Set by Assemble on albums it claimed; $null for
+                # a source that does not claim (the retry source) and for any manifest written
+                # before 2.30.0 -- Pull's ensure-claimed step adopts those. ClaimRelPath is
+                # STORED rather than derived so a PipelineName change mid-batch cannot point
+                # Pull at the wrong directory.
+                ClaimSlot    = $(if ($a.PSObject.Properties['ClaimSlot']) { [string]$a.ClaimSlot } else { $null })
+                ClaimRelPath = $(if ($a.PSObject.Properties['ClaimRelPath']) { [string]$a.ClaimRelPath } else { $null })
+                # True once the commit rename is RECORDED. Only a committed album is this
+                # pipeline's; until then a pulled copy is provisional (spec I4).
+                Committed    = $false
             })
         }
     }
@@ -880,7 +905,9 @@ function Set-PnAlbumStatus {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$Manifest,
         [Parameter(Mandatory)][string]$RelPath,
-        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined')][string]$Status,
+        # 'ceded': another pipeline, a reaper or an operator now has this album. Terminal and
+        # NOT a failure -- no counter, no quarantine (claims spec 5.5).
+        [Parameter(Mandatory)][ValidateSet('pending','shipped','quarantined','ceded')][string]$Status,
         [Parameter()][AllowEmptyString()][string]$Source
     )
     $scoped = -not [string]::IsNullOrWhiteSpace($Source)

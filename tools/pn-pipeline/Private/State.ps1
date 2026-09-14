@@ -163,8 +163,58 @@ function Add-PnAttempt {
     $n++
     $t[$Phase] = $n
     if (-not [string]::IsNullOrEmpty($Release)) { $t['Release'] = $Release }
+    # The key itself, because the file name only carries a flattened, truncated copy of it.
+    # Clear-PnPullAttempt finds an album's per-stack counters by this field.
+    $t['Key'] = $Key
     Save-PnAttemptTable -Config $Config -Key $Key -Table $t -Kind $Kind
     return $n
+}
+
+function Get-PnPullAttemptKey {
+    <#
+        The counter key for an album's PULL attempts, PER STACK.
+
+        One counter file holds one release fingerprint. Keyed on the path alone, two stacks
+        holding different releases at one path reset each other's count on every failed
+        attempt, so neither ever reached MaxTransientAttempts and the batch stayed transient
+        for ever. A success on one stack also cleared the other's count.
+
+        The bare RelPath where a path has only one copy to count: a single-source config
+        ('default') and the retry source. Their counters, and the quarantine key built beside
+        them, are exactly as before.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Source,
+        [Parameter(Mandatory)][string]$RelPath
+    )
+    if ([string]::IsNullOrWhiteSpace($Source) -or $Source -eq 'default' -or $Source -eq $script:PnRetrySource) {
+        return $RelPath
+    }
+    return "pull|$Source|$RelPath"
+}
+
+function Clear-PnPullAttempt {
+    <#
+        Every pull counter for one album path: the path-keyed one and each stack's.
+
+        Found through the Key each counter records (Add-PnAttempt), not a list of stacks: a
+        registry-driven config only learns its stacks from Seekr, and `retry -Album` must not
+        need the network to clear a counter.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$RelPath)
+    Clear-PnAttempt -Config $Config -Key $RelPath
+    if ([string]::IsNullOrWhiteSpace([string]$Config['StateDir']) -or -not (Test-Path -LiteralPath $Config.StateDir)) { return }
+    # Get-PnAttemptPath flattens '|' to '_', so every per-stack pull counter starts 'attempts-pull_'.
+    foreach ($f in @(Get-ChildItem -LiteralPath $Config.StateDir -Filter 'attempts-pull_*.psd1' -File -ErrorAction SilentlyContinue)) {
+        $table = $null
+        try { $table = Import-PowerShellDataFile -LiteralPath $f.FullName } catch { continue }
+        $parts = @(([string]$table['Key']) -split '\|', 3)
+        if ($parts.Count -eq 3 -and $parts[0] -eq 'pull' -and $parts[2] -ieq $RelPath) {
+            Remove-Item -LiteralPath $f.FullName -Force
+        }
+    }
 }
 
 function Clear-PnAttempt {

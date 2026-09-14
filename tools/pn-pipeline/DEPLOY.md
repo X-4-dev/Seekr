@@ -1110,3 +1110,39 @@ What changes:
 
 For quarantine verdicts, condemned-album lines, destination collisions and Platinum Notes
 recovery messages, see the Troubleshooting table in `README.md`.
+
+## Appendix: a second (or Nth) pipeline box
+
+Scripts and the README cite this runbook's step numbers, so this is an appendix, not new steps.
+
+1. Deploy the new box with steps 1–12 exactly as for the first, with ONE difference in step 6
+   (config): set `PipelineName` to a value no other box uses. Two boxes sharing a name refuse
+   to claim anything and alert "pipeline name collision" — that is the guard working. Give the box
+   a unique computer name too: its claim identity is derived from the hostname, which is also why
+   deleting `StateDir` or redeploying never locks a box out of its own claims.
+2. Before the new box's first batch, from either box, run
+   `powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source <stack> -ScratchRoot <that stack's CompletedPath>-claimtest`
+   for each stack (e.g. `-ScratchRoot /mnt/data/soularr_downloads/completed-claimtest`). Every check
+   must pass. The scratch root must be a SIBLING of the live completed path: on the same filesystem,
+   never inside it. The script refuses either mistake before measuring anything.
+3. Confirm the destination guard (Part B, 2.31.0) is deployed on both boxes and VERIFIED on the
+   destination before both ship at once. From either box, once:
+   `powershell.exe -NoProfile -File .\verify-ship-rename.ps1 -ConfigPath .\config.psd1 -ScratchRoot <MusicDownloadPath>-renametest -BeetsConfig <path to the importer's config.yaml>`
+   - Every rename check must pass (Q2: `mv -T` refuses a non-empty directory). The scratch root
+     must be a sibling of `MusicDownloadPath` (e.g. `/mnt/data/music_download-renametest`): same
+     filesystem, never inside the live inbox. The script refuses either mistake.
+   - Read its Q1 output yourself: the importer must ignore dot-directories, or it could import a
+     half-uploaded `.pn-ship+…` folder. beets' default `ignore` includes `.*`, but a config that
+     sets `ignore:` REPLACES the default, so `.*` must be in that list. If the script says it cannot
+     read the config (for example beets runs in a container and the path is inside it), check the
+     file by hand. Do not run two boxes until Q1 is answered.
+4. Start the new box with step 13. Watch the first Assemble on each box: a
+   `claimed W of N album(s)` line per stack, and no `NOT gathered from` ERROR.
+5. In the first week, grep both logs for `were released while this pipeline was idle` and
+   `another pipeline claimed`. Either appearing often is a tuning signal
+   (`ClaimReleaseMinutes`, poll offsets), not a correctness problem.
+6. Retiring a box: stop it with `stop`, let its active batch finish, then remove it. Its claim
+   directory and owner marker expire on their own once idle for `7 × ClaimReleaseMinutes`.
+   `release-claims -Pipeline <name> -Force` returns any albums it still holds at once, but does
+   NOT remove the directory: its `.committed` tombstones are what stop a box that is still alive
+   discarding its only copy, so they expire on the same clock as everything else.

@@ -416,6 +416,40 @@ namespaces: **Pull counts against the album**, **Ship counts against the batch**
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
 is no SSH and no polling.
 
+### Running a fixed number of batches
+
+`pn-control.ps1` can give the watcher a **batch budget**: a number of batches to run, after
+which it stops on its own.
+
+```powershell
+.\pn-control.ps1 start -Batches 1     # run one batch (assemble through housekeep), then stop
+.\pn-control.ps1 budget               # how many are left, or "unlimited"
+.\pn-control.ps1 budget -Add 2        # top up, even while a batch is running
+.\pn-control.ps1 budget -Batches 0    # finish the current batch, start no other
+.\pn-control.ps1 budget -Clear        # unlimited again
+```
+
+- **Only a batch that reaches `done` spends budget.** Idle polls, transient retries and an
+  abandoned batch spend nothing. A batch whose every album was ceded to another pipeline still
+  reaches `done`, so it counts.
+- **Checked only between batches.** A batch in flight always finishes, including one that was
+  already running when the budget was set; it counts.
+- **When the last batch completes** the log says `batch budget spent after batch <id>`, one
+  ntfy alert goes out, and the watcher exits. After `-Batches 0` there is no alert: that stop
+  was your own, exactly as `stop` sends none. The scheduled task's 5-minute watchdog restarts
+  it, and each restart logs `batch budget spent (N of N), stopping` and exits again with no
+  further alert, the same log noise a drained watcher makes. `status` says
+  `STOPPED - batch budget spent`.
+- **A spent budget stops `start`**: it refuses and says how to top up or clear.
+  `start -Batches N` sets a new budget and starts in one step. `enable` never touches it.
+- **Two accepted edges.** `-Batches N` is measured from the watcher's count, so a set landing at
+  the very moment a batch completes can grant one batch fewer (`-Add` has no such race). A
+  watcher that dies in the instant between a batch reaching `done` and counting it lets one
+  extra batch run.
+- State lives in `StateDir\batch-budget` (written only by `pn-control.ps1`) and
+  `StateDir\batch-budget-spent` (written only by the watcher, a lifetime count). A corrupt
+  `batch-budget` reads as **no budget**, with one `WARN`, never as zero.
+
 ## First run
 
 Run it against mocks before pointing it at the real servers:
@@ -473,6 +507,73 @@ surprises and both are easy to undo by accident.
    no quarantine loop of this shape, and no tag-stripping is needed on the retry path — the
    contingency once planned for it is withdrawn. An album that quarantines twice has a real
    cause.
+
+## Running more than one pipeline
+
+Two or more Windows boxes, each with its own Platinum Notes, can gather from the same
+download stacks. Give each a different `PipelineName` in its config (the default is the
+computer name), and a unique computer name: a box's claim identity is derived from its hostname,
+so deleting `StateDir` or redeploying keeps it, and two machines sharing both a hostname and a
+`PipelineName` would be treated as one box. Nothing else is shared or coordinated: exclusion lives
+on the stacks.
+
+- **Claim.** Assemble renames each album it takes into
+  `<CompletedPath>/.pn-claim/<PipelineName>/<BatchId>/aNNNN`. Only one box's rename can
+  succeed; the other drops that album and refills its batch once.
+- **Commit.** Pull moves the batch in chunks of `PullChunkGB` and, after each chunk, renames
+  the verified albums into `.committed/` and empties them — the stack frees space as the
+  batch moves. Only a committed album is that box's; a copy whose claim was released
+  meanwhile is discarded (`ceded` in the manifest and in `pn-report`). An album that fails
+  does not stop the later chunks; they are pulled in the same pass and the failure is retried
+  on the next tick. Only a stack that stops answering (nothing pulled and its claim touch
+  unanswered, or its transfer threw) sits out the rest of the pass, and its albums spend no
+  attempts doing so. A claimed album's staged copy is never trusted on resume: it is pulled
+  again, verified against its slot, and only then committed. Pull attempt counters are kept
+  per stack, and `retry -Album` clears every stack's.
+- **Release.** Any box returns another box's claims once they have been untouched for
+  `ClaimReleaseMinutes`. That is safe at any moment, because ownership is decided at commit;
+  the setting trades wasted transfer against held space.
+- **Failures.** An album no box can pull goes to `<CompletedPath>/.pn-failed/<date>/` and is
+  deleted after `StackFailedRetentionDays`.
+- **A stack that refuses claims** is left out of the batch, so the other stacks fill it. It is
+  refused when the stack lacks the shell tools claims need, when another box's token owns this
+  box's `PipelineName` there, or when a claim on it copied instead of renaming. The first two are
+  re-checked after 1, 2, 5, 10, 15 and 30 minutes (at the first Assemble after each), and if still
+  refused after that, not again until the watcher restarts. A copied claim is never re-checked
+  during a run, because checking it means making a real claim that could copy again. A probe
+  that gets no answer at all is an outage, not a refusal: it is asked again at the next Assemble
+  and never counts toward giving up. The log says `source '<name>' was NOT gathered from` at
+  each check; ntfy alerts when the refused set changes, when re-checks give up, and when a stack
+  works again. All of it is in the watcher's memory: **stop and start the watcher to try every
+  stack again at once.**
+
+`.\pn-pipeline.ps1 claims` shows every box's claims and `.pn-failed` entries;
+`.\pn-pipeline.ps1 release-claims -Pipeline <name> [-Force]` releases sooner than the
+automatic path. Design: `docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md`.
+Before trusting a new stack with claims, run `verify-claims.ps1` against a scratch root on it.
+
+The exclusion rests on POSIX `rename(2)` on the stacks. A Windows directory rename is NOT
+exclusive — two processes renaming one directory can both succeed — so the Local transfer
+(tests and the `verify-*.ps1` harnesses only) serializes its claim operations under a
+machine-wide mutex instead. See the header of `Private/ClaimsLocal.ps1`.
+
+**The destination is exclusive too (2.31.0).** Ship uploads each album into a hidden
+`.pn-ship+<PipelineName>+<token>+<BatchId>+<slot>` beside its destination and renames it into place;
+the rename fails when another release already holds the name, so the second goes to
+`Album (2)`. Two boxes shipping the SAME release -- the same file names and sizes, as when two
+stacks downloaded one release -- end with ONE copy: a box that finds its own files already in
+`Album` treats that as landed and deletes its redundant upload, whether it notices before
+uploading or only when its rename is refused. Before relying on it, run `verify-ship-rename.ps1` against the destination and
+confirm the importer ignores dot-directories (beets does by default; an `ignore:` key in its
+config replaces that default).
+
+**Moving albums out of the destination by hand.** The temporary lives INSIDE the artist
+directory, so moving a whole `Artist` folder while a box is shipping to that artist takes the
+in-flight upload with it: that album's rename fails and Ship retries it, and the
+`.pn-ship+…` folder is left wherever the artist went. The hourly sweep only looks under
+`MusicDownloadPath`, so nothing ever removes it there (the importer ignores it). Move album
+folders rather than artist folders, or move while `pn-control.ps1 status` shows no batch at
+`collected`, or delete `.pn-ship+*` folders you find at the new location.
 
 ## Tests
 

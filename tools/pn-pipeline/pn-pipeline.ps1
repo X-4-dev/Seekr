@@ -18,7 +18,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey')]
+    [ValidateSet('status','enable','disable','retry','drain','run','scan-hostkey','claims','release-claims')]
     [string]$Command,
 
     [string]$Album,
@@ -33,7 +33,15 @@ param(
     # name fails at CALL time -- "Cannot overwrite variable Host because it is
     # read-only or constant" -- not at parse time, which is what makes it worth
     # writing down. Measured 2026-09-04.
-    [string]$SshHost
+    [string]$SshHost,
+
+    # claims / release-claims:
+    #     .\pn-pipeline.ps1 claims
+    #     .\pn-pipeline.ps1 release-claims -Pipeline pn2            # only once pn2 has been idle ClaimReleaseMinutes
+    #     .\pn-pipeline.ps1 release-claims -Pipeline pn2 -Force     # now; also frees the name for a rebuilt box
+    [string]$Pipeline,
+    [string]$Source,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -117,7 +125,7 @@ try {
     }
 
     Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album -Batch $Batch `
-                     -SshHost $SshHost | Format-List
+                     -SshHost $SshHost -Pipeline $Pipeline -Source $Source -Force:$Force | Format-List
 }
 catch {
     if (-not $crashDirs) { $crashDirs = @($PSScriptRoot) }

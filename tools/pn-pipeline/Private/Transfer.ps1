@@ -284,6 +284,7 @@ function New-PnTransferSet {
             # a no-op on the Local seam and idempotent on the WinSCP one. Swallowed per
             # transfer so one wedged session cannot strand the others.
             try { if ($t.PSObject.Methods['EndSourceScan']) { $t.EndSourceScan() } } catch { }
+            try { if ($t.PSObject.Methods['EndTouch']) { $t.EndTouch() } } catch { }
         }
         $this.Cache = @{}
     }
@@ -345,7 +346,9 @@ function New-PnLocalTransfer {
         if (-not (Test-Path -LiteralPath $root)) {
             throw "Source root '$root' does not exist."
         }
-        return @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+        # .pn-* is claim state, never a unit (claims spec I3).
+        return @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue |
+                 Where-Object { -not $_.Name.StartsWith('.pn-') } |
                  ForEach-Object { $_.Name })
     }
 
@@ -385,12 +388,21 @@ function New-PnLocalTransfer {
     # tests run against, so keeping it simple means those tests still prove the phase
     # logic rather than the concurrency.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         $out = New-Object System.Collections.ArrayList
         $n = 0; $total = @($Items).Count
         foreach ($i in @($Items)) {
+            # Sequential seam: poll once per item, first call unguarded (same rule as the pool).
+            if ($OnPoll) {
+                if ($n -eq 0) { & $OnPoll } else { try { & $OnPoll } catch { } }
+            }
             $ok = $false; $why = ''
-            try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
+            # A claimed album is read from its SLOT; RelPath still keys the result.
+            $from = [string]$i.RelPath
+            if ($i.PSObject.Properties['RemoteRelPath'] -and -not [string]::IsNullOrWhiteSpace([string]$i.RemoteRelPath)) {
+                $from = [string]$i.RemoteRelPath
+            }
+            try { $ok = $this.PullAlbum($from, $i.LocalDir) }
             catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
             if (-not $ok -and -not $why) { $why = 'the local copy did not verify against its source' }
             [void]$out.Add([PSCustomObject]@{
@@ -418,7 +430,9 @@ function New-PnLocalTransfer {
         foreach ($i in @($Items)) {
             $ok = $false; $why = ''; $where = ''
             try {
-                $res   = $this.PushAlbum($i.LocalDir, $i.RelPath)
+                $leaf = ''
+                if ($i.PSObject.Properties['TempLeaf']) { $leaf = [string]$i.TempLeaf }
+                $res   = $this.PushAlbum($i.LocalDir, $i.RelPath, $leaf)
                 $ok    = [bool]$res.Success
                 $why   = [string]$res.Reason
                 $where = [string]$res.RemotePath
@@ -498,7 +512,7 @@ function New-PnLocalTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
-        param([string]$LocalDir, [string]$RelPath)
+        param([string]$LocalDir, [string]$RelPath, [string]$TempLeaf = '')
 
         # The same destination rule as Get-PnPushWork, over the filesystem instead of a
         # session. The two are held together by the mirror test in
@@ -531,6 +545,67 @@ function New-PnLocalTransfer {
         $cap       = [int]$this.Config['MaxAlbumDisambiguation']
         if ($cap -lt 1) { $cap = 20 }
 
+        # EXCLUSIVE DESTINATION (claims spec Part B), mirroring Get-PnPushWork. Directory.Move
+        # refuses ANY existing target where POSIX rename replaces an empty one, so an empty
+        # candidate is deleted non-recursively first -- which the OS refuses if anything
+        # landed in it meanwhile (deviation 2).
+        if (-not [string]::IsNullOrWhiteSpace($TempLeaf)) {
+            $parent = [System.IO.Path]::GetDirectoryName($preferred)
+            [void][System.IO.Directory]::CreateDirectory($parent)
+            $temp  = [System.IO.Path]::Combine($parent, $TempLeaf)
+            $cands = @(Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)
+            # OUR files by name AND size, mirroring Get-PnPushWork: two releases of one album
+            # routinely share track names, and a name-only match wrote over the other release.
+            $ownSizes = @{}
+            foreach ($lf in @(Get-ChildItem -LiteralPath $LocalDir -File -ErrorAction SilentlyContinue)) {
+                $ownSizes[$lf.Name.ToLowerInvariant()] = $lf.Length
+            }
+            $legacy = $false
+            if (-not (Test-Path -LiteralPath $temp)) {
+                foreach ($cand in $cands) {
+                    if (-not (Test-Path -LiteralPath $cand)) { continue }
+                    if (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand) {
+                        return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
+                    }
+                    $audioHere = @(@(Get-ChildItem -LiteralPath $cand -File -ErrorAction SilentlyContinue) |
+                                   Where-Object { $audio -contains (Get-PnNameExtension -Name $_.Name) })
+                    $foreignHere = @($audioHere | Where-Object {
+                        $nm = $_.Name.ToLowerInvariant()
+                        (-not $ownSizes.ContainsKey($nm)) -or ($ownSizes[$nm] -ne $_.Length) })
+                    if ($audioHere.Count -gt 0 -and $foreignHere.Count -eq 0) {
+                        $legacy = $true; break
+                    }
+                }
+            }
+            if (-not $legacy) {
+                Copy-PnDirectoryFile -SourcePath $LocalDir -DestinationPath $temp
+                if (-not (Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $temp)) {
+                    return [PSCustomObject]@{ Success = $false; RemotePath = ''; Reason = "the files did not verify at '$temp'" }
+                }
+                foreach ($cand in $cands) {
+                    if ([System.IO.Directory]::Exists($cand) -and @([System.IO.Directory]::GetFileSystemEntries($cand)).Count -eq 0) {
+                        try { [System.IO.Directory]::Delete($cand, $false) } catch { }
+                    }
+                    try { [System.IO.Directory]::Move($temp, $cand) }
+                    catch {
+                        # ONE COPY OF ONE RELEASE, mirroring Get-PnPushWork: a candidate that
+                        # already holds our exact files is where this release landed.
+                        $landedHere = Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand
+                        if ($landedHere) {
+                            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+                            return [PSCustomObject]@{ Success = $true; RemotePath = $cand; Reason = '' }
+                        }
+                        if (Test-Path -LiteralPath $cand) { continue }
+                        return [PSCustomObject]@{ Success = $false; RemotePath = ''; Reason = "renaming '$temp' to '$cand' failed: $($_.Exception.Message)" }
+                    }
+                    $ok = Test-PnFilesLanded -SourcePath $LocalDir -DestinationPath $cand
+                    return [PSCustomObject]@{ Success = $ok; RemotePath = $cand; Reason = $(if ($ok) { '' } else { "the files did not verify at '$cand'" }) }
+                }
+                return [PSCustomObject]@{ Success = $false; RemotePath = ''
+                    Reason = "all $cap candidate destinations under '$preferred' are held by other release(s); the copy waits in '$temp'" }
+            }
+        }
+
         $chosen = ''
         foreach ($cand in (Get-PnDestinationCandidate -Preferred $preferred -Cap $cap)) {
             if (-not (Test-Path -LiteralPath $cand)) { $chosen = $cand; break }
@@ -554,6 +629,83 @@ function New-PnLocalTransfer {
             RemotePath = $chosen
             Reason     = $(if ($ok) { '' } else { "the files did not verify at '$chosen'" })
         }
+    }
+
+    # --- claims: the filesystem twin of the WinSCP seam (ClaimsLocal.ps1) ---
+    $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value { return $true }
+    $obj | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Value {
+        param([string]$Name, [string]$Token, [string]$BatchId, [object[]]$Items)
+        Invoke-PnLocalClaim -Root $this.Config.LocalCompletedRoot -Name $Name -Token $Token -BatchId $BatchId -Items @($Items)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name SlotStates -Value {
+        param([string]$Name, [string]$BatchId, [object[]]$Items)
+        Invoke-PnLocalSlotState -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Items @($Items)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name CommitAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        Invoke-PnLocalCommit -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReleaseAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots, [int]$Cap)
+        Invoke-PnLocalRelease -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots) -Cap $Cap
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name FailAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        Invoke-PnLocalFail -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Slots @($Slots)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ListClaims -Value {
+        Invoke-PnLocalListClaims -Root $this.Config.LocalCompletedRoot
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReapBatch -Value {
+        param([string]$Other, [string]$BatchId, [int]$Minutes, [int]$ExpireMinutes, [int]$Cap, [bool]$Force)
+        Invoke-PnLocalReap -Root $this.Config.LocalCompletedRoot -Other $Other -BatchId $BatchId -Minutes $Minutes `
+            -ExpireMinutes $ExpireMinutes -Cap $Cap -Force:$Force
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Value {
+        param([string]$Name, [string]$Token, [int]$Cap)
+        Invoke-PnLocalReconcile -Root $this.Config.LocalCompletedRoot -Name $Name -Token $Token -Cap $Cap
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireFailed -Value {
+        param([int]$Days)
+        Invoke-PnLocalExpireFailed -Root $this.Config.LocalCompletedRoot -Days $Days
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireOwner -Value {
+        param([string]$Other, [int]$Minutes, [bool]$Force)
+        Invoke-PnLocalExpireOwner -Root $this.Config.LocalCompletedRoot -Other $Other -Minutes $Minutes -Force:$Force
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name TouchClaim -Value {
+        param([string]$Name, [string]$BatchId)
+        Invoke-PnLocalTouch -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name EndTouch -Value { }
+    $obj | Add-Member -MemberType ScriptMethod -Name CleanClaimBatch -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Done, [string[]]$Keep, [int]$Cap)
+        Invoke-PnLocalCleanup -Root $this.Config.LocalCompletedRoot -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap
+    }
+
+    # --- ship temporaries (claims spec Part B, 6.3), mirroring the WinSCP seam ---
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveShipTemp -Value {
+        param([string]$RelPath, [string]$TempLeaf)
+        $preferred = [System.IO.Path]::Combine([string]$this.Config.LocalMusicDownloadRoot, $RelPath)
+        $temp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($preferred), $TempLeaf)
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+        return (-not (Test-Path -LiteralPath $temp))
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
+        param([string]$PipelineName, [string]$Token)
+        # Name AND token, mirroring Get-PnShipSweepCommand.
+        if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
+        $prefix = ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+"
+        $root = [string]$this.Config.LocalMusicDownloadRoot
+        if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { return 0 }
+        $n = 0
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Depth 5 -ErrorAction SilentlyContinue |
+                         Where-Object { $_.Name.StartsWith($prefix, [StringComparison]::Ordinal) })) {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $d.FullName)) { $n++ }
+        }
+        return $n
     }
 
     return $obj
@@ -655,7 +807,7 @@ function New-PnRetryTransfer {
     # first callback is left unguarded so a structurally broken progress callback fails
     # loudly here rather than being swallowed.
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         # Its own scan, because Pull deliberately does NOT bracket PullAlbums in
         # Begin/EndSourceScan -- the WinSCP seam opens its own sessions there. $own is the
         # same idiom that seam uses: build the index only if nobody above us already did,
@@ -666,6 +818,9 @@ function New-PnRetryTransfer {
             $out = New-Object System.Collections.ArrayList
             $n = 0; $total = @($Items).Count
             foreach ($i in @($Items)) {
+                if ($OnPoll) {
+                    if ($n -eq 0) { & $OnPoll } else { try { & $OnPoll } catch { } }
+                }
                 $ok = $false; $why = ''
                 try { $ok = $this.PullAlbum($i.RelPath, $i.LocalDir) }
                 catch { $ok = $false; $why = "threw $($_.Exception.GetType().Name): $($_.Exception.Message)" }
@@ -775,6 +930,11 @@ function Invoke-PnParallelTransfer {
         # workers, because the log and manifest.json are shared files that concurrent
         # writers corrupt.
         [scriptblock]$OnItemDone,
+        # Called on THIS thread on every pass of the wait loop (~100ms), so a caller can do
+        # small periodic work while the workers move bytes -- Pull refreshes its claim here
+        # (claims spec 5.6). The first call is UNGUARDED so a structurally broken callback
+        # fails loudly in the tests; later ones are swallowed, like the item callback.
+        [scriptblock]$OnPoll,
         # Builds one session, called as ($SessionContext) inside a worker runspace. The
         # default opens a real WinSCP session; the tests inject their own, which is what
         # lets the pool be exercised with no WinSCP and no server.
@@ -977,12 +1137,21 @@ function Invoke-PnParallelTransfer {
         if ($ceilingMin -le 0) { $ceilingMin = [double]([int]$Config['PnBatchCeilingHours'] * 60) }
         if ($ceilingMin -le 0) { $ceilingMin = 720 }
         $poolDeadline = (Get-Date).AddMinutes($ceilingMin)
+        $pnPollCalls = 0
 
         while ($true) {
             # This loop can legitimately run for the whole of a long transfer, so it has to
             # beat -- otherwise a healthy Pull or Ship would read as a hung watcher.
             # Write-PnHeartbeat throttles itself, so calling it every 100ms costs nothing.
             Write-PnHeartbeat -Config $Config -Activity 'transfer'
+
+            if ($OnPoll) {
+                $pnPollCalls++
+                if ($pnPollCalls -eq 1) { & $OnPoll }
+                else {
+                    try { & $OnPoll } catch { Write-Verbose "poll callback failed: $($_.Exception.Message)" }
+                }
+            }
 
             $landed = $false
             $r = $null
@@ -1170,6 +1339,108 @@ function Get-PnPushWork {
                     if (-not $Session.FileExists($level)) {
                         return (& $no "could not create the remote directory '$level'")
                     }
+                }
+            }
+
+            # EXCLUSIVE DESTINATION (claims spec Part B, I8). With a TempLeaf the album is
+            # uploaded BESIDE its destination and renamed into place with `mv -T`, which fails
+            # when the target is a non-empty directory. Two boxes can both see `Album` free;
+            # only one rename lands, and the other moves to `Album (2)`. Without a TempLeaf, or
+            # with no shell rename, everything below this block runs exactly as before.
+            $leaf = ''
+            if ($Item.PSObject.Properties['TempLeaf']) { $leaf = [string]$Item.TempLeaf }
+            $shellRename = ($Item.PSObject.Properties['UseShellRename'] -and [bool]$Item.UseShellRename)
+            if ($leaf -and $shellRename) {
+                $cap = [int]$Item.MaxDisambiguation
+                if ($cap -lt 1) { $cap = 20 }
+                $q = { param($v) "'" + ($v -replace "'", "'\''") + "'" }
+                $cut    = ([string]$Item.Remote).LastIndexOf('/')
+                $parent = ([string]$Item.Remote).Substring(0, $cut)
+                $temp   = "$parent/$leaf"
+                $cands  = @(for ($n = 1; $n -le $cap; $n++) { if ($n -eq 1) { [string]$Item.Remote } else { "$($Item.Remote) ($n)" } })
+
+                # '' when every local file is at $dir with its size, else why not.
+                $verify = {
+                    param($dir)
+                    $byName = @{}
+                    foreach ($f in @($Session.ListDirectory($dir).Files | Where-Object { -not $_.IsDirectory })) {
+                        $byName[$f.Name.ToLowerInvariant()] = $f.Length
+                    }
+                    foreach ($f in $localFiles) {
+                        $k = $f.Name.ToLowerInvariant()
+                        if (-not $byName.ContainsKey($k)) { return "'$($f.Name)' is missing from '$dir'" }
+                        if ($byName[$k] -ne $f.Length) { return "'$($f.Name)' is $($byName[$k]) byte(s) at '$dir', $($f.Length) locally" }
+                    }
+                    return ''
+                }
+
+                # OUR files by name AND size. Name alone is not ours: two releases of one album
+                # routinely share track names, and reading the other release as our interrupted
+                # ship sent it down the pre-2.31.0 path, which wrote our files over it. An
+                # interrupted upload's COMPLETED files are full size (WinSCP writes a file in
+                # progress under a .filepart name, which is not audio), so a size that differs
+                # is another release.
+                $ownSize = @{}
+                foreach ($f in $localFiles) { $ownSize[$f.Name.ToLowerInvariant()] = $f.Length }
+
+                $legacy = $false
+                if (-not $Session.FileExists($temp)) {
+                    foreach ($cand in $cands) {
+                        if (-not $Session.FileExists($cand)) { continue }
+                        # A previous attempt already renamed into place and lost its result.
+                        if ((& $verify $cand) -eq '') { return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand } }
+                        # Only OUR audio, by name and size, but incomplete: an interrupted pre-2.31.0 ship.
+                        $present = @($Session.ListDirectory($cand).Files | Where-Object { -not $_.IsDirectory })
+                        $audioHere = @($present | Where-Object { $e = & $extOf $_.Name; ($e -ne '') -and ($audio -contains $e) })
+                        $foreignHere = @($audioHere | Where-Object {
+                            $nm = $_.Name.ToLowerInvariant()
+                            (-not $ownSize.ContainsKey($nm)) -or ($ownSize[$nm] -ne $_.Length) })
+                        if ($audioHere.Count -gt 0 -and $foreignHere.Count -eq 0) { $legacy = $true; break }
+                    }
+                }
+
+                if (-not $legacy) {
+                    if (-not $Session.FileExists($temp)) {
+                        try { $Session.CreateDirectory($temp) | Out-Null } catch { }
+                        if (-not $Session.FileExists($temp)) { return (& $no "could not create the temporary directory '$temp'") }
+                    }
+                    $up = $Session.PutFiles((Join-Path $Item.LocalDir '*'), "$temp/")
+                    if (-not $up.IsSuccess) {
+                        $detail = ''
+                        try { $detail = (@($up.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                        if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                        return (& $no "PutFiles to '$temp' failed: $detail")
+                    }
+                    $why = & $verify $temp
+                    if ($why) { return (& $no $why) }
+
+                    foreach ($cand in $cands) {
+                        $cmd = "if mv -T -- $(& $q $temp) $(& $q $cand) 2>/dev/null; then echo PN_MOVED; " +
+                               "elif [ -e $(& $q $cand) ]; then echo PN_HELD; else echo PN_FAILED; fi"
+                        $out = [string]$Session.ExecuteCommand($cmd).Output
+                        if ($out -match 'PN_MOVED') {
+                            $why = & $verify $cand
+                            if ($why) { return (& $no $why) }
+                            return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
+                        }
+                        if ($out -match 'PN_HELD') {
+                            # ONE COPY OF ONE RELEASE (operator, 2026-09-14). The candidate may hold
+                            # our exact files, by name and size, because another box shipped the
+                            # same release there after our "already landed" check ran -- a
+                            # same-moment race, or an upload resumed from a temp, which skips that
+                            # check. That is landed, not taken: stepping aside to (2) put a
+                            # duplicate in beets' inbox. Our temp is then redundant.
+                            $sameRelease = ((& $verify $cand) -eq '')
+                            if ($sameRelease) {
+                                try { [void]$Session.ExecuteCommand("rm -rf -- $(& $q $temp); echo PN_OK") } catch { }
+                                return [PSCustomObject]@{ Success = $true; Reason = ''; RemotePath = $cand }
+                            }
+                            continue
+                        }
+                        return (& $no "renaming '$temp' to '$cand' failed: $out")
+                    }
+                    return (& $no ("all $cap candidate destinations under '$($Item.Remote)' are held by other " +
+                                   "release(s); the upload waits in '$temp'"))
                 }
             }
 
@@ -1474,7 +1745,8 @@ function New-PnWinScpTransfer {
         if ($own) { $s = $this.OpenSession() }
         try {
             return @($s.ListDirectory($this.Config.CompletedPath).Files |
-                     Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' } |
+                     Where-Object { $_.IsDirectory -and $_.Name -ne '.' -and $_.Name -ne '..' -and
+                                    -not $_.Name.StartsWith('.pn-') } |
                      ForEach-Object { $_.Name })
         }
         finally { if ($own) { $s.Dispose() } }
@@ -1557,13 +1829,19 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbums -Value {
-        param([object[]]$Items, [scriptblock]$OnItemDone)
+        param([object[]]$Items, [scriptblock]$OnItemDone, [scriptblock]$OnPoll)
         $base = $this.Config.CompletedPath
         foreach ($i in @($Items)) {
-            $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $i.RelPath)) -Force
+            # A claimed album is fetched from its SLOT; RelPath still keys the result and the
+            # local staging directory (claims spec 5.6).
+            $from = [string]$i.RelPath
+            if ($i.PSObject.Properties['RemoteRelPath'] -and -not [string]::IsNullOrWhiteSpace([string]$i.RemoteRelPath)) {
+                $from = [string]$i.RemoteRelPath
+            }
+            $i | Add-Member -NotePropertyName Remote -NotePropertyValue ($this.ToRemote($base, $from)) -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
-                   -OnItemDone $OnItemDone -Work (Get-PnPullWork)
+                   -OnItemDone $OnItemDone -OnPoll $OnPoll -Work (Get-PnPullWork)
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
@@ -1571,6 +1849,13 @@ function New-PnWinScpTransfer {
         $base = $this.Config.MusicDownloadPath
         $cap  = [int]$this.Config['MaxAlbumDisambiguation']
         if ($cap -lt 1) { $cap = 20 }
+        # Probed only when an item asks for the temp-and-rename path, so a Ship pass without
+        # TempLeaf (every pre-2.31.0 caller, every test fake) opens no extra session. A
+        # destination that cannot run the probe ships the pre-2.31.0 way; Ship says so.
+        $shellRename = $false
+        $wantsTemp = (@(@($Items) | Where-Object {
+            $_.PSObject.Properties['TempLeaf'] -and -not [string]::IsNullOrWhiteSpace([string]$_.TempLeaf) }).Count -gt 0)
+        if ($wantsTemp) { try { $shellRename = [bool]$this.SupportsClaims() } catch { $shellRename = $false } }
         foreach ($i in @($Items)) {
             # PARENTS ONLY -- RemoteAncestors includes the leaf, and the leaf is no longer
             # ours to assume: Get-PnPushWork picks it, because the preferred one may be
@@ -1582,6 +1867,7 @@ function New-PnWinScpTransfer {
             $i | Add-Member -NotePropertyName Ancestors         -NotePropertyValue $parents -Force
             $i | Add-Member -NotePropertyName AudioExtensions   -NotePropertyValue (Get-PnAudioExtension) -Force
             $i | Add-Member -NotePropertyName MaxDisambiguation -NotePropertyValue $cap -Force
+            $i | Add-Member -NotePropertyName UseShellRename    -NotePropertyValue ([bool]$shellRename) -Force
         }
         return Invoke-PnParallelTransfer -Config $this.Config -Items $Items `
                    -OnItemDone $OnItemDone -Work (Get-PnPushWork)
@@ -1767,6 +2053,155 @@ function New-PnWinScpTransfer {
                 if ($remoteByName[$f.Name] -ne $f.Length)    { return $false }
             }
             return $true
+        }
+        finally { $s.Dispose() }
+    }
+
+    # --- claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md) ---
+    # Every method follows the scan-pin idiom: use the pinned session if there is one, else
+    # open and dispose its own. The TOUCH uses a session of its own, because it runs from
+    # the transfer pool's wait loop while the pool's workers hold theirs and Pull must not
+    # pin ScanSession around PullAlbums (Phases.Tests.ps1 pins that pair to one per phase).
+    $obj | Add-Member -MemberType NoteProperty -Name ClaimCapable -Value $null
+    $obj | Add-Member -MemberType NoteProperty -Name TouchSession -Value $null
+
+    $obj | Add-Member -MemberType ScriptMethod -Name WithClaimSession -Value {
+        param([scriptblock]$Body)
+        $s = $this.ScanSession
+        $own = ($null -eq $s)
+        if ($own) { $s = $this.OpenSession() }
+        try { return (& $Body $s ([string]$this.Config.CompletedPath)) }
+        finally { if ($own) { $s.Dispose() } }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value {
+        if ($this.NoRemoteShell) { return $false }
+        if ($null -ne $this.ClaimCapable) { return [bool]$this.ClaimCapable }
+        try {
+            $text = $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteText -Session $s -Command (Get-PnClaimCapabilityCommand) })
+        }
+        catch { return $false }   # an outage is not a verdict about the server; ask again next time
+        if ($text -notmatch 'PN_CAP_DONE') { return $false }
+        $this.ClaimCapable = ($text -match 'PN_CLAIM_CAP_OK')
+        return [bool]$this.ClaimCapable
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Value {
+        param([string]$Name, [string]$Token, [string]$BatchId, [object[]]$Items)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteClaim -Session $s -Root $root -Name $Name -Token $Token -BatchId $BatchId -Items $Items })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SlotStates -Value {
+        param([string]$Name, [string]$BatchId, [object[]]$Items)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteSlotState -Session $s -Root $root -Name $Name -BatchId $BatchId -Items $Items })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name CommitAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots `
+                -Allowed @('COMMITTED', 'COMMITTED_LEFT', 'ALREADY', 'FAILED', 'CEDED') `
+                -Build { param($x) Get-PnCommitCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReleaseAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots -Objects `
+                -Allowed @('RELEASED', 'GONE', 'STUCK', 'NOREL') `
+                -Build { param($x) Get-PnReleaseCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x -Cap $Cap } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name FailAlbums -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Slots)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteIndexed -Session $s -Slots $Slots -Objects `
+                -Allowed @('MOVED', 'FAILED', 'GONE') `
+                -Build { param($x) Get-PnFailCommand -Root $root -Name $Name -BatchId $BatchId -Slots $x } })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ListClaims -Value {
+        return $this.WithClaimSession({ param($s, $root)
+            ConvertFrom-PnClaimListing -Output (Invoke-PnRemoteTextSafe -Session $s -Command (Get-PnClaimListCommand -Root $root)) })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReapBatch -Value {
+        param([string]$Other, [string]$BatchId, [int]$Minutes, [int]$ExpireMinutes, [int]$Cap, [bool]$Force)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteReap -Session $s -Root $root -Other $Other -BatchId $BatchId -Minutes $Minutes `
+                -ExpireMinutes $ExpireMinutes -Cap $Cap -Force $Force })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Value {
+        param([string]$Name, [string]$Token, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteReconcile -Session $s -Root $root -Name $Name -Token $Token -Cap $Cap })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireFailed -Value {
+        param([int]$Days)
+        return $this.WithClaimSession({ param($s, $root) Invoke-PnRemoteExpireFailed -Session $s -Root $root -Days $Days })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name ExpireOwner -Value {
+        param([string]$Other, [int]$Minutes, [bool]$Force)
+        return $this.WithClaimSession({ param($s, $root)
+            (Invoke-PnRemoteTextSafe -Session $s -Command (Get-PnExpireOwnerCommand -Root $root -Other $Other -Minutes $Minutes -Force:$Force)) -match 'OWNER_EXPIRED' })
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name TouchClaim -Value {
+        param([string]$Name, [string]$BatchId)
+        try {
+            if ($null -eq $this.TouchSession) { $this.TouchSession = $this.OpenSession() }
+            $text = Invoke-PnRemoteText -Session $this.TouchSession -Command (Get-PnTouchCommand -Root ([string]$this.Config.CompletedPath) -Name $Name -BatchId $BatchId)
+            return ($text -match 'PN_TOUCHED')
+        }
+        catch {
+            # A touch that fails costs, at worst, wasted transfer (spec I5). Never throw into
+            # the pool's wait loop; drop the session so the next touch reconnects.
+            try { if ($null -ne $this.TouchSession) { $this.TouchSession.Dispose() } } catch { }
+            $this.TouchSession = $null
+            return $false
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name EndTouch -Value {
+        if ($null -ne $this.TouchSession) {
+            try { $this.TouchSession.Dispose() } catch { }
+            $this.TouchSession = $null
+        }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name CleanClaimBatch -Value {
+        param([string]$Name, [string]$BatchId, [string[]]$Done, [string[]]$Keep, [int]$Cap)
+        return $this.WithClaimSession({ param($s, $root)
+            Invoke-PnRemoteCleanup -Session $s -Root $root -Name $Name -BatchId $BatchId -Done @($Done) -Keep @($Keep) -Cap $Cap })
+    }
+
+    # --- ship temporaries (claims spec Part B, 6.3) ---
+    $obj | Add-Member -MemberType ScriptMethod -Name RemoveShipTemp -Value {
+        param([string]$RelPath, [string]$TempLeaf)
+        $remote = $this.ToRemote($this.Config.MusicDownloadPath, $RelPath)
+        $temp = $remote.Substring(0, $remote.LastIndexOf('/')) + '/' + $TempLeaf
+        $s = $this.OpenSession()
+        try {
+            if (-not $s.FileExists($temp)) { return $true }
+            # A MASK, not a path: an album name with brackets would otherwise delete nothing.
+            $s.RemoveFiles([WinSCP.RemotePath]::EscapeFileMask($temp)) | Out-Null
+            return (-not $s.FileExists($temp))
+        }
+        catch { return $false }
+        finally { $s.Dispose() }
+    }
+
+    $obj | Add-Member -MemberType ScriptMethod -Name SweepShipTemps -Value {
+        param([string]$PipelineName, [string]$Token)
+        $s = $this.OpenSession()
+        try {
+            $out = [string]$s.ExecuteCommand((Get-PnShipSweepCommand -Root ([string]$this.Config.MusicDownloadPath) -PipelineName $PipelineName -Token $Token)).Output
+            return @($out -split "`r?`n" | Where-Object { $_ -match '/\.pn-ship\+' }).Count
         }
         finally { $s.Dispose() }
     }

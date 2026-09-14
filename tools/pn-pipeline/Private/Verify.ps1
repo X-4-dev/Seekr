@@ -34,6 +34,30 @@ function Test-PnFilesLanded {
     return $true
 }
 
+function Test-PnLocalCopyComplete {
+    <#
+        Does a staged copy hold every TRACK of its album, with nothing still in transfer?
+
+        For the one case where nothing better exists: the album's copy on its source is gone,
+        so there is nothing to verify against. Pull used to count FILES, and an interrupted
+        WinSCP pull -- one whole track, one under its .filepart name, the cover -- is three
+        files for a two-track album. That read as complete, and a claimed album was committed
+        from it, emptying the only whole copy. Wherever the source's copy still exists, pull
+        again and verify instead: this test cannot see a truncated track.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$LocalDir,
+        [Parameter(Mandatory)][int]$TrackCount
+    )
+    if (-not (Test-Path -LiteralPath $LocalDir)) { return $false }
+    $files = @(Get-ChildItem -LiteralPath $LocalDir -File -Force -ErrorAction SilentlyContinue)
+    if (@($files | Where-Object { $_.Name -like '*.filepart' }).Count -gt 0) { return $false }
+    $exts   = Get-PnAudioExtension
+    $tracks = @($files | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }).Count
+    return ($tracks -ge $TrackCount)
+}
+
 function Test-PnCopyVerified {
     [CmdletBinding()]
     param(

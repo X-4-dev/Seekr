@@ -98,6 +98,54 @@ function Get-PnNameExtension {
     return $Name.Substring($i).ToLowerInvariant()
 }
 
+function Get-PnShipTempLeaf {
+    <#
+        The hidden sibling an album is uploaded into before it is renamed into place (claims
+        spec 6.1): `.pn-ship+<PipelineName>+<token8>+<BatchId>+<slot>`. '+' separates the
+        fields because a pipeline name may contain '-' and may not contain '+', so one
+        pipeline's cleanup pattern can never match another's.
+
+        THE TOKEN (its first 8 hex) is what a name cannot give. Two boxes given one
+        PipelineName by mistake are refused by the claims -- but the one that loses keeps
+        running Assemble, and a sweep bounded by name alone would delete the OTHER box's
+        uploads while it was still shipping them. Whichever box won the owner marker.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PipelineName,
+        [Parameter(Mandatory)][string]$Token,
+        [Parameter(Mandatory)][string]$BatchId,
+        [Parameter(Mandatory)][object]$Album,
+        [Parameter(Mandatory)][int]$Index
+    )
+    if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
+    $slot = ''
+    if ($Album.PSObject.Properties['ClaimSlot']) { $slot = [string]$Album.ClaimSlot }
+    if ([string]::IsNullOrWhiteSpace($slot)) { $slot = ('i{0:D4}' -f $Index) }
+    return ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+$BatchId+$slot"
+}
+
+function Get-PnShipSweepCommand {
+    <#
+        Removes this pipeline's ship temporaries from the destination (claims spec 6.3).
+        -prune is correct here: this find has no -delete, so it is not under -depth. The
+        name is bounded by '+' on BOTH sides, so 'box' never matches 'box-2' or 'boxer'.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$PipelineName,
+        [Parameter(Mandatory)][string]$Token
+    )
+    if ($PipelineName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') { throw "PipelineName '$PipelineName' is not safe for the ship sweep." }
+    # Name AND token: see Get-PnShipTempLeaf for why a name alone is not this box.
+    if ($Token -cnotmatch '^[0-9a-f]{8}') { throw "Token '$Token' is not a pipeline token." }
+    $tok = $Token.Substring(0, 8)
+    $r = "'" + ($Root.TrimEnd('/') -replace "'", "'\''") + "'"
+    return ("if [ -d $r ]; then find $r -mindepth 1 -maxdepth 6 -type d -name '.pn-ship+$PipelineName+$tok+*' -prune " +
+            "-print -exec rm -rf -- {} + 2>/dev/null; fi; echo PN_OK")
+}
+
 function Get-PnDestinationCandidate {
     <#
         The sequence of directories an album may be shipped to, preferred first.
@@ -421,7 +469,12 @@ function Get-PnSourceInventoryCommand {
     #
     # PN_OK is written last, so a reply that arrives truncated is detectable rather than
     # looking like a smaller but perfectly healthy source.
-    $find = ("find $quoted -mindepth 1 -type f " +
+    # CLAIMED ALBUMS ARE NOT INVENTORY (claims spec I3). Everything under a top-level .pn-*
+    # entry belongs to a pipeline's claim or to .pn-failed, and listing it would hand one
+    # album to two pipelines. -prune is correct HERE because this find has no -delete; see
+    # Get-PnSweepCommand for why the sweep cannot use it.
+    $prune = "'" + (($root + '/.pn-*') -replace "'", "'\''") + "'"
+    $find = ("find $quoted -mindepth 1 -path $prune -prune -o -type f " +
              "\( $names \) -printf 'A|%s|%T@|%h\n' -o " +
              "-type f -printf 'F|%s|%T@|%h\n'")
 
@@ -452,8 +505,14 @@ function Get-PnSweepCommand {
     $root   = $Root.TrimEnd('/')
     $quoted = "'" + ($root -replace "'", "'\''") + "'"
 
+    # NOT -prune. -delete implies -depth, and -prune has no effect under -depth (GNU find
+    # manual), so a pruned sweep would still descend into .pn-claim and delete empty slot
+    # scaffolding while another pipeline's claim command is creating it. A path test
+    # excludes by name at every depth instead.
+    $pn     = "'" + (($root + '/.pn-*') -replace "'", "'\''") + "'"
+    $pnDeep = "'" + (($root + '/.pn-*/*') -replace "'", "'\''") + "'"
     return ("if [ -d $quoted ]; then " +
-            "find $quoted -mindepth 1 -type d -empty -delete -print 2>/dev/null; " +
+            "find $quoted -mindepth 1 -type d -empty ! -path $pn ! -path $pnDeep -delete -print 2>/dev/null; " +
             "echo PN_OK; else echo PN_NO_ROOT; fi")
 }
 

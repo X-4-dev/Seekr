@@ -2,7 +2,7 @@ function Invoke-PnCommand {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey')][string]$Command,
+        [Parameter(Mandatory)][ValidateSet('status','enable','disable','retry','drain','scan-hostkey','claims','release-claims')][string]$Command,
         [string]$Album,
         [string]$Batch,
         # scan-hostkey only: one ad-hoc address instead of the config's endpoints.
@@ -11,7 +11,13 @@ function Invoke-PnCommand {
         # read-only automatic variable, and binding a parameter to it fails at call
         # time with "Cannot overwrite variable Host because it is read-only or
         # constant" -- measured 2026-09-04.
-        [string]$SshHost
+        [string]$SshHost,
+        # claims / release-claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md 5.12)
+        [string]$Pipeline,
+        [string]$Source,
+        [switch]$Force,
+        # The tests drive these commands through the Local seam; production is WinScp.
+        [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp'
     )
 
     $Config = Get-PnConfig -Path $ConfigPath
@@ -152,7 +158,8 @@ function Invoke-PnCommand {
             # reached. The cost of that separation is that an operator command clearing
             # only the first would restore the bytes, print "Restored ... for the next
             # batch", and leave the retry source still refusing the album.
-            Clear-PnAttempt -Config $Config -Key $Album
+            # The pull counter is PER STACK in a fleet (Get-PnPullAttemptKey), so all of them.
+            Clear-PnPullAttempt -Config $Config -RelPath $Album
             Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $Album)
 
             # A Collect-quarantined album is no longer in /completed, so restore the
@@ -189,17 +196,114 @@ function Invoke-PnCommand {
             else           { Write-Host "Cleared counters for $Album; it will be picked up from /completed again." }
             return
         }
+        'claims' {
+            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind
+            try {
+                $id        = Get-PnPipelineIdentity -Config $Config
+                $active    = Get-PnActiveManifest -Config $Config
+                $retention = [int]$Config['StackFailedRetentionDays']
+                $rows = New-Object System.Collections.ArrayList
+                foreach ($name in @($set.SourceNames())) {
+                    if ($name -eq $script:PnRetrySource) { continue }
+                    if ($Source -and $name -ne $Source) { continue }
+                    $t = $null
+                    try { $t = $set.Source($name) } catch { continue }
+                    if (-not (Test-PnTransferClaims -Transfer $t)) { continue }
+                    $l = $t.ListClaims()
+                    foreach ($b in @($l.Batches)) {
+                        [void]$rows.Add([PSCustomObject]@{
+                            Source = $name; Kind = 'claim'; Pipeline = $b.Pipeline; Batch = $b.Batch; Slots = $b.Slots
+                            CommittedContent = $b.Committed; IdleMinutes = [math]::Floor(($l.Now - $b.Mtime) / 60)
+                            Mine = ($b.Pipeline -eq $id.Name)
+                            Active = ($null -ne $active -and $b.Pipeline -eq $id.Name -and $b.Batch -eq $active.BatchId)
+                            DaysLeft = $null })
+                    }
+                    foreach ($f in @($l.Failed)) {
+                        $left = $null
+                        $d = [datetime]::MinValue
+                        if ($retention -gt 0 -and [datetime]::TryParseExact($f.Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+                                                                              [Globalization.DateTimeStyles]::None, [ref]$d)) {
+                            $left = [int]($retention - ((Get-Date).Date - $d).TotalDays)
+                        }
+                        [void]$rows.Add([PSCustomObject]@{
+                            Source = $name; Kind = 'failed'; Pipeline = ''; Batch = $f.Date; Slots = $f.Count
+                            CommittedContent = $false; IdleMinutes = $null; Mine = $false; Active = $false; DaysLeft = $left })
+                    }
+                }
+                return @($rows)
+            }
+            finally { $set.Dispose() }
+        }
+        'release-claims' {
+            if ([string]::IsNullOrWhiteSpace($Pipeline)) { throw 'release-claims requires -Pipeline <name>.' }
+            $set = New-PnCommandTransferSet -Config $Config -Kind $TransferKind
+            try {
+                $id     = Get-PnPipelineIdentity -Config $Config
+                $active = Get-PnActiveManifest -Config $Config
+                $cap    = [int]$Config['MaxAlbumDisambiguation']; if ($cap -lt 1) { $cap = 20 }
+                $min    = [int]$Config['ClaimReleaseMinutes']
+
+                # PASS 1: every refusal is decided before anything is touched on any source.
+                $plan = New-Object System.Collections.ArrayList
+                foreach ($name in @($set.SourceNames())) {
+                    if ($name -eq $script:PnRetrySource) { continue }
+                    if ($Source -and $name -ne $Source) { continue }
+                    $t = $null
+                    try { $t = $set.Source($name) } catch { continue }
+                    if (-not (Test-PnTransferClaims -Transfer $t)) { continue }
+                    $l = $t.ListClaims()
+                    foreach ($b in @($l.Batches | Where-Object { $_.Pipeline -eq $Pipeline -and (-not $Batch -or $_.Batch -eq $Batch) })) {
+                        if ($Pipeline -eq $id.Name -and $null -ne $active -and $b.Batch -eq $active.BatchId) {
+                            throw ("Refusing: batch $($b.Batch) is this pipeline's active batch and holds claims on '$name'. " +
+                                   "Use retry, or let the batch finish; its claims end with its Pull.")
+                        }
+                        $idle = [math]::Floor(($l.Now - $b.Mtime) / 60)
+                        if ($Pipeline -ne $id.Name -and -not $Force -and $idle -lt $min) {
+                            throw ("Refusing: pipeline '$Pipeline' touched batch $($b.Batch) on '$name' $idle minute(s) ago " +
+                                   "(ClaimReleaseMinutes is $min), so it may still be pulling. Add -Force to release anyway: " +
+                                   "that costs its in-flight transfers but cannot duplicate an album.")
+                        }
+                        [void]$plan.Add([PSCustomObject]@{ Source = $name; Transfer = $t; Batch = $b.Batch })
+                    }
+                }
+
+                # PASS 2: act.
+                $rows = New-Object System.Collections.ArrayList
+                foreach ($p in @($plan)) {
+                    $r = $p.Transfer.ReapBatch($Pipeline, $p.Batch, $min, $min * 7, $cap, $true)
+                    [void]$rows.Add([PSCustomObject]@{
+                        Source = $p.Source; Pipeline = $Pipeline; Batch = $p.Batch
+                        Released = @($r.Released | Where-Object Verdict -eq 'RELEASED').Count
+                        Stuck    = @($r.Released | Where-Object { $_.Verdict -eq 'STUCK' -or $_.Verdict -eq 'NOREL' }).Count })
+                }
+                if ($Force) {
+                    foreach ($name in @($set.SourceNames())) {
+                        if ($name -eq $script:PnRetrySource) { continue }
+                        if ($Source -and $name -ne $Source) { continue }
+                        $t = $null
+                        try { $t = $set.Source($name) } catch { continue }
+                        if (-not (Test-PnTransferClaims -Transfer $t)) { continue }
+                        if (@($t.ListClaims().Batches | Where-Object { $_.Pipeline -eq $Pipeline }).Count -eq 0) {
+                            [void]$t.ExpireOwner($Pipeline, 0, $true)
+                        }
+                    }
+                }
+                return @($rows)
+            }
+            finally { $set.Dispose() }
+        }
         'status' {
             $m = Get-PnActiveManifest -Config $Config
             $failed = @(Get-ChildItem -LiteralPath $Config.FailedDir -Directory -ErrorAction SilentlyContinue)
 
-            $albums = 0; $tracks = 0; $quarantined = 0; $batchId = $null; $phase = $null
+            $albums = 0; $tracks = 0; $quarantined = 0; $ceded = 0; $batchId = $null; $phase = $null
             if ($null -ne $m) {
                 $batchId     = $m.BatchId
                 $phase       = $m.Phase
                 $albums      = @($m.Albums).Count
                 $tracks      = [int](@($m.Albums | Measure-Object -Property TrackCount -Sum).Sum)
                 $quarantined = @($m.Albums | Where-Object { $_.Status -eq 'quarantined' }).Count
+                $ceded       = @($m.Albums | Where-Object { $_.Status -eq 'ceded' }).Count
             }
 
             # Abandoned batches are NOT active, so nothing above would mention them. A
@@ -207,7 +311,15 @@ function Invoke-PnCommand {
             # 2026-08-27 expensive, so status names them and their ids.
             $abandoned = @(Get-PnAbandonedBatch -Config $Config)
 
+            # The batch budget, read here so `status`, `watch` and pn-control see one answer.
+            $budget = Get-PnBatchBudget -Config $Config
+
             return [PSCustomObject]@{
+                BudgetActive     = $budget.Active
+                BudgetGranted    = $budget.Granted
+                BudgetAllotted   = $budget.Allotted
+                BudgetRemaining  = $budget.Remaining
+                BatchesCompleted = $budget.Spent
                 Enabled     = (Get-PnEnabled -Config $Config)
                 Draining    = (Get-PnDrainRequested -Config $Config)
                 BatchId     = $batchId
@@ -215,6 +327,7 @@ function Invoke-PnCommand {
                 Albums      = $albums
                 Tracks      = $tracks
                 Quarantined = $quarantined
+                Ceded       = $ceded
                 Failed      = $failed.Count
                 Abandoned   = $abandoned.Count
                 AbandonedBatches = $abandoned

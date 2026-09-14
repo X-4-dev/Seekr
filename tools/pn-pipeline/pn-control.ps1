@@ -17,6 +17,12 @@
     status  Everything `pn-pipeline.ps1 status` reports, plus whether a watcher is
             actually running and what the scheduled task thinks.
 
+    budget  Show or change the BATCH BUDGET: how many more batches the watcher assembles
+            before it stops on its own. With no budget it runs until stopped. The budget is
+            consulted only BETWEEN batches, so a batch in flight always finishes. Only a
+            batch that reaches 'done' spends it; idle polls, retries and abandoned batches
+            do not.
+
     ONE INTERACTION MATTERS MORE THAN ANY OTHER, and it is why this script exists:
 
         DISABLED + DRAIN = THE WATCHER NEVER EXITS.
@@ -46,6 +52,32 @@
     WATCHES. It is not a timeout on the drain: when it expires nothing is cancelled,
     the drain flag stays set, and the watcher still exits when the batch ends.
 
+.PARAMETER Batches
+    budget: set the budget to N more batches, counted from now. start: the same, then start --
+    so `start -Batches 1` is "run one batch, then stop". 0 means "finish the current batch and
+    start no other", a gentler stop that never interrupts a phase.
+
+    One race is accepted rather than locked against: -Batches is measured from the watcher's
+    count, so a set that lands in the instant a batch completes can grant one batch fewer.
+    -Add has no such race.
+
+.PARAMETER Add
+    budget only: top the budget up by N. Works while the watcher runs. A watcher that already
+    stopped on a spent budget resumes at the next watchdog tick (within 5 minutes), or at once
+    with `start`. With no budget set, -Add N is the same as -Batches N.
+
+.PARAMETER Clear
+    budget only: remove the budget, so the watcher runs until stopped. The count of completed
+    batches is kept.
+
+.EXAMPLE
+    .\pn-control.ps1 start -Batches 1
+.EXAMPLE
+    .\pn-control.ps1 budget
+.EXAMPLE
+    .\pn-control.ps1 budget -Add 2
+.EXAMPLE
+    .\pn-control.ps1 budget -Clear
 .EXAMPLE
     .\pn-control.ps1 start
 .EXAMPLE
@@ -62,7 +94,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('start', 'stop', 'status', 'watch')]
+    [ValidateSet('start', 'stop', 'status', 'watch', 'budget')]
     [string]$Action,
 
     [switch]$Now,
@@ -74,6 +106,12 @@ param(
     # 0 = unset: take DrainWaitMinutes from config.psd1. An explicit value wins, so a
     # one-off long wait needs no config edit. Up to 7 days for a very large batch.
     [ValidateRange(0, 10080)][int]$TimeoutMinutes = 0,
+
+    # budget / start -Batches. No defaults: "not passed" is read from $PSBoundParameters,
+    # because 0 is a meaningful -Batches.
+    [ValidateRange(0, 100000)][int]$Batches,
+    [ValidateRange(1, 100000)][int]$Add,
+    [switch]$Clear,
 
     [string]$TaskName   = 'PnPipeline',
     [string]$ScriptRoot,
@@ -98,6 +136,31 @@ Import-Module $manifestPath -Force
 # imported from more than one path, and `& <array> {...}` then stringifies them into a
 # command name -- "The term 'PnPipeline PnPipeline' is not recognized". Pin one.
 $script:pnModule = @(Get-Module PnPipeline)[-1]
+
+# The batch budget's flags: one per call, and only where they mean something. Captured into
+# $bound because inside a Where-Object block $PSBoundParameters is that block's own, empty one.
+$bound = $PSBoundParameters
+$budgetFlags = @(@('Batches', 'Add', 'Clear') | Where-Object { $bound.ContainsKey($_) })
+if ($budgetFlags.Count -gt 1) {
+    throw '-Batches, -Add and -Clear cannot be combined; pass one of them.'
+}
+if ($budgetFlags.Count -gt 0 -and @('stop', 'status', 'watch') -contains $Action) {
+    Write-Warning "-$($budgetFlags[0]) applies to budget (and -Batches to start); ignored."
+}
+if ($Action -eq 'start' -and ($bound.ContainsKey('Add') -or $bound.ContainsKey('Clear'))) {
+    Write-Warning '-Add and -Clear apply to budget only; ignored. start -Batches N sets a budget and starts.'
+}
+
+function Get-PnBudgetNow {
+    & $script:pnModule { param($p) Get-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
+}
+
+function Format-PnBudgetText {
+    param($Active, $Remaining, $Allotted)
+    if (-not $Active) { return 'unlimited' }
+    if ([int]$Remaining -le 0) { return ("SPENT ({0} of {0}) - no new batch will start" -f $Allotted) }
+    return ("{0} of {1} batch(es) remaining" -f $Remaining, $Allotted)
+}
 
 function Get-PnWatcherProcess {
     # The watcher is `powershell.exe ... -File "...\pn-pipeline.ps1" run`, so match that
@@ -164,6 +227,7 @@ function Show-PnState {
     Write-Host 'pipeline:'
     Write-Host ("  {0,-12} {1}" -f 'Enabled',  $st.Enabled)
     Write-Host ("  {0,-12} {1}" -f 'Draining', $st.Draining)
+    Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $st.BudgetActive -Remaining $st.BudgetRemaining -Allotted $st.BudgetAllotted))
     Write-Host ("  {0,-12} {1}" -f 'BatchId',  $(if ($st.BatchId) { $st.BatchId } else { '(none)' }))
     Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
     Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
@@ -287,7 +351,15 @@ function Show-PnState {
 
     # ---- verdict: one line an operator can act on ----
     Write-Host 'verdict:'
-    if ($proc.Count -eq 0 -and $st.Enabled) {
+    $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
+    if ($proc.Count -eq 0 -and $budgetSpent) {
+        Write-Host '  STOPPED - batch budget spent. Top up: .\pn-control.ps1 budget -Add N'
+    }
+    elseif ($proc.Count -gt 0 -and $st.Enabled -and -not $st.BatchId -and $budgetSpent) {
+        # Also exactly what a watchdog restart looks like in the second before it exits again.
+        Write-Host '  STOPPING - batch budget spent; the watcher exits on its next tick'
+    }
+    elseif ($proc.Count -eq 0 -and $st.Enabled) {
         Write-Host '  STOPPED - enabled but no watcher. Run: .\pn-control.ps1 start'
     }
     elseif ($proc.Count -eq 0) {
@@ -412,8 +484,67 @@ switch ($Action) {
         break
     }
 
+    'budget' {
+        if ($bound.ContainsKey('Batches')) {
+            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
+                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
+                Write-Host "batch budget set to $Batches more batch(es), counted from now."
+            }
+        }
+        elseif ($bound.ContainsKey('Add')) {
+            if ($PSCmdlet.ShouldProcess('batch budget', "top up by $Add batch(es)")) {
+                $null = & $script:pnModule { param($p, $n) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Add
+                Write-Host "batch budget topped up by $Add."
+            }
+        }
+        elseif ($bound.ContainsKey('Clear')) {
+            if ($PSCmdlet.ShouldProcess('batch budget', 'clear')) {
+                $null = & $script:pnModule { param($p) Clear-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
+                Write-Host 'batch budget cleared: the watcher runs until stopped.'
+            }
+        }
+
+        $budgetNow = Get-PnBudgetNow
+        Write-Host ''
+        Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $budgetNow.Active -Remaining $budgetNow.Remaining -Allotted $budgetNow.Allotted))
+        Write-Host ("  {0,-12} {1} batch(es) completed by this pipeline in total" -f 'Completed', $budgetNow.Spent)
+        if ($budgetNow.Active -and [int]$budgetNow.Remaining -gt 0 -and (Get-PnWatcherProcess).Count -eq 0) {
+            Write-Host ''
+            # The watchdog only restarts a REGISTERED task, and a watcher it starts only works
+            # while the pipeline is ENABLED. Promise the 5 minutes only when both are true.
+            $enabledNow = [bool](Invoke-PnCommand -ConfigPath $configPath -Command 'status').Enabled
+            if ($null -ne (Get-PnTaskInfo) -and $enabledNow) {
+                Write-Host 'No watcher is running. The scheduled task''s watchdog starts one within 5 minutes, or start it now with:  .\pn-control.ps1 start'
+            }
+            else {
+                Write-Host 'No watcher is running, and nothing will start one on its own (the task is not registered, or the pipeline is disabled). Run:  .\pn-control.ps1 start'
+            }
+        }
+        break
+    }
+
     'start' {
         if ($Now -or $Wait -or $NoWait) { Write-Warning '-Now, -Wait and -NoWait apply to stop only; ignored.' }
+
+        # THE BATCH BUDGET, before anything else is touched. -Batches sets it. Without it, a
+        # SPENT budget refuses to start: the watcher would log "budget spent" and exit cleanly
+        # within a second, and the clean-exit diagnosis below would blame the mutex or
+        # preflight. Refusing before `enable` leaves every flag exactly as it was.
+        if ($bound.ContainsKey('Batches')) {
+            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
+                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
+                Write-Host "batch budget set to $Batches more batch(es), counted from now."
+            }
+        }
+        else {
+            $budgetNow = Get-PnBudgetNow
+            if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {
+                Write-Warning ("the batch budget is spent ({0} of {1}); top it up with 'budget -Add N', or clear it with 'budget -Clear'. Not starting." -f `
+                    $budgetNow.Used, $budgetNow.Allotted)
+                [void](Show-PnState)
+                break
+            }
+        }
 
         # Enable FIRST -- this must happen BEFORE the task is started.
         #
@@ -462,11 +593,12 @@ switch ($Action) {
                     }
                     elseif ($rc -eq 0) {
                         Write-Warning ("no watcher appeared within 90s (task LastTaskResult {0})." -f $rc)
-                        # A CLEAN exit. Start-PnPipeline returns 0 in exactly two cases.
-                        Write-Warning 'It started and exited CLEANLY. That is one of two things:'
-                        Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher, or'
-                        Write-Warning '  - Platinum Notes failed preflight, which alerts and returns by design.'
-                        Write-Warning 'Check the log for a `preflight` line to tell them apart.'
+                        # A CLEAN exit. Start-PnPipeline returns 0 in exactly three cases.
+                        Write-Warning 'It started and exited CLEANLY. That is one of three things:'
+                        Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher,'
+                        Write-Warning '  - Platinum Notes failed preflight, which alerts and returns by design, or'
+                        Write-Warning '  - the batch budget is spent (start -Batches 0 does exactly that).'
+                        Write-Warning 'Check the log for a `preflight` or `budget` line to tell them apart.'
                     }
                     else {
                         Write-Warning ("no watcher appeared within 90s (task LastTaskResult {0})." -f $rc)

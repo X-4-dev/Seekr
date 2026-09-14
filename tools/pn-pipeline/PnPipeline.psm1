@@ -63,4 +63,16 @@ $script:PnWalkListed = 0
 $script:PnRetired      = @{}
 $script:PnListFailures = @{}
 
+# Claims (docs/superpowers/specs/2026-09-13-pn-parallel-pipeline-claims-design.md).
+#   PnClaimUnsafe       source -> $true once a claim came back COPIED: claiming stops there
+#                       until the watcher restarts, because mv was not atomic.
+#   PnReapAlerted       '<pipeline>|<batch>' -> $true, so a dead box alerts once, not per tick.
+#   PnLastClaimRefused  the refused-source set last alerted about (alert on change only).
+$script:PnClaimUnsafe      = @{}
+$script:PnReapAlerted      = @{}
+$script:PnLastClaimRefused = ''
+
+# When Assemble last swept this pipeline's .pn-ship+ temporaries off the destination.
+$script:PnLastShipSweep = [datetime]::MinValue
+
 Export-ModuleMember -Function 'Start-PnPipeline', 'Invoke-PnCommand'

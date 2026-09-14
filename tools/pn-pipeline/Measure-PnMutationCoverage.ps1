@@ -43,10 +43,10 @@
         rather than counted as a pass. Keep it that way: a silently unapplied mutation
         looks exactly like a behaviour nobody broke.
 
-        Line endings are normalised per file before matching. This repo has both -- the
-        newer Private/*.ps1 are LF, Config.ps1 and Phases.ps1 are CRLF -- and a multi-line
-        mutation written with the wrong one silently matches nothing, which looks exactly
-        like a mutation that cannot be expressed.
+        Line endings are normalised per file before matching. Git stores every .ps1 as LF,
+        but core.autocrlf=true checks some working copies out as CRLF -- so a working tree
+        holds both -- and a multi-line mutation written with the wrong one silently matches
+        nothing, which looks exactly like a mutation that cannot be expressed.
 
     .NOTES
         THIS EDITS SOURCE FILES IN PLACE and restores them from their original bytes in a
@@ -59,7 +59,14 @@
         Takes about ten minutes: every mutation runs five test files.
 #>
 [CmdletBinding()]
-param()
+param(
+    # A regex over mutation NAMES: run only those, e.g. -Only 'budget'. The unkillable-tests
+    # report is skipped when set -- it is about $tests as a whole and means nothing for a subset.
+    [string]$Only,
+    # Read-only: report every anchor that does not match EXACTLY once, then stop. Mutates
+    # nothing, so it runs on a dirty tree.
+    [switch]$CheckAnchors
+)
 
 $ErrorActionPreference = 'Stop'
 $mod = $PSScriptRoot
@@ -70,6 +77,41 @@ $C = Join-Path $mod 'Private\Config.ps1'
 $P = Join-Path $mod 'Private\Phases.ps1'
 $D = Join-Path $mod 'Private\Disk.ps1'
 $I = Join-Path $mod 'Public\Invoke-PnCommand.ps1'
+$CL = Join-Path $mod 'Private\Claims.ps1'
+$CR = Join-Path $mod 'Private\ClaimsRemote.ps1'
+$LO = Join-Path $mod 'Private\ClaimsLocal.ps1'
+$CF = Join-Path $mod 'Private\ClaimFlow.ps1'
+$AL = Join-Path $mod 'Private\Albums.ps1'
+$BU = Join-Path $mod 'Private\Budget.ps1'
+$SP = Join-Path $mod 'Public\Start-PnPipeline.ps1'
+$CT = Join-Path $mod 'pn-control.ps1'
+$BT = Join-Path $mod 'Private\Batch.ps1'
+$VF = Join-Path $mod 'Private\Verify.ps1'
+$ST = Join-Path $mod 'Private\State.ps1'
+
+# Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
+# original run time and the unkillable-tests report built from $tests are unchanged.
+$tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
+             (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
+             (Join-Path $mod 'tests\ClaimShellRelease.Tests.ps1'))
+$tInv    = @(Join-Path $mod 'tests\ClaimInventory.Tests.ps1')
+$tRemote = @(Join-Path $mod 'tests\ClaimsRemote.Tests.ps1')
+$tLocal  = @(Join-Path $mod 'tests\ClaimsLocal.Tests.ps1')
+$tAssem  = @(Join-Path $mod 'tests\AssembleClaims.Tests.ps1')
+$tPull   = @((Join-Path $mod 'tests\PullChunks.Tests.ps1'),
+             (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
+# Part B (2.31.0), the exclusive destination. Same arrangement: not in $tests.
+$tShip   = @(Join-Path $mod 'tests\ShipExclusive.Tests.ps1')
+$tShipSh = @(Join-Path $mod 'tests\ShipShell.Tests.ps1')
+$tSweep  = @(Join-Path $mod 'tests\ShipSweep.Tests.ps1')
+# The batch budget (2.32.0).
+$tBudget = @(Join-Path $mod 'tests\BatchBudget.Tests.ps1')
+# Claim refusals: excluded from selection, re-checked on a backoff (2026-09-14).
+$tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
+              (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
+# Pipeline identity derived from the hostname (2026-09-14).
+$tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
+               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -82,8 +124,8 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I 2>$null)
-if ($dirty.Count -gt 0) {
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST 2>$null)
+if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
            ($dirty -join "`n  "))
@@ -97,7 +139,7 @@ if ($dirty.Count -gt 0) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -175,7 +217,7 @@ $mutations = @(
 
     # ------------------------------------------------- Public/Invoke-PnCommand.ps1
     @{ F=$I; N='retry -Album leaves the quarantine counter'; From='            Clear-PnAttempt -Config $Config -Key (Get-PnQuarantineAttemptKey -RelPath $Album)'; To='            ' }
-    @{ F=$I; N='retry -Album clears nothing at all';         From='            Clear-PnAttempt -Config $Config -Key $Album'; To='            ' }
+    @{ F=$I; N='retry -Album clears nothing at all';         From='            Clear-PnPullAttempt -Config $Config -RelPath $Album'; To='            ' }
 
     # ------------------------------------------- Transfer.ps1, the retry registration
     @{ F=$T; N='Source() does not answer for retry'; From='        if ($Name -eq $script:PnRetrySource) {'; To='        if ($false) {' }
@@ -212,7 +254,137 @@ $mutations = @(
     @{ F=$T; N='a push with no destination root is allowed'
        From='        if ([string]::IsNullOrWhiteSpace($destRoot) -or -not [System.IO.Path]::IsPathRooted($destRoot)) {'
        To  ='        if ($false) {' }
+
+    # ------------------------------------------------------------------ claims (2.30.0)
+    # Each carries its own Tests: the claim suites do not join $tests (see above). The
+    # Claims.ps1 mutations need Git Bash -- without it their shell tests SKIP, the mutations
+    # survive, and that is a false result, not a pass.
+    @{ F=$AL; N='inventory lists claimed albums';     From='    $find = ("find $quoted -mindepth 1 -path $prune -prune -o -type f " +'; To='    $find = ("find $quoted -mindepth 1 -type f " +'; Tests=$tInv }
+    @{ F=$AL; N='sweep deletes inside .pn-*';          From='"find $quoted -mindepth 1 -type d -empty ! -path $pn ! -path $pnDeep -delete -print 2>/dev/null; " +'; To='"find $quoted -mindepth 1 -type d -empty -delete -print 2>/dev/null; " +'; Tests=$tInv }
+    @{ F=$CL; N='claim skips the device check';        From='elif [ "$(stat -c %d "$s")" != "$rd" ]; then echo "XDEV|$i";'; To='elif false; then echo "XDEV|$i";'; Tests=$tShell }
+    @{ F=$CL; N='claim skips the inode check';         From='if [ "$(stat -c %d:%i "$d" 2>/dev/null)" = "$rd:$ino" ]; then echo "WON|$i"; else echo "COPIED|$i"; fi;'; To='echo "WON|$i";'; Tests=$tShell }
+    @{ F=$CL; N='claim ignores a foreign owner';       From='if [ ! -d "$B/.owner-@@TOKEN@@" ] || [ -n "$o" ]; then echo "PN_OWNER|$o";'; To='if false; then echo "PN_OWNER|$o";'; Tests=$tShell }
+    @{ F=$CL; N='claim overwrites an existing slot';   From='elif [ -e "$d" ] || [ -e "$d.rel" ]; then echo "FAILED|$i";'; To='elif false; then echo "FAILED|$i";'; Tests=$tShell }
+    @{ F=$CL; N='commit is a plain rm';                From='if mv -T -- "$C/$slot" "$C/.committed/$slot" 2>/dev/null; then'; To='if rm -rf -- "$C/$slot" && mkdir -p "$C/.committed/$slot"; then'; Tests=$tShell }
+    @{ F=$CL; N='reaper deletes tombstones';           From='for k in "$C"/.committed/a[0-9]*; do if [ -d "$k" ]; then find "$k" -mindepth 1 -delete 2>/dev/null; fi; done;'; To='rm -rf -- "$C/.committed";'; Tests=$tShell }
+    @{ F=$CL; N='reaper skips its staleness re-check'; From='    if (-not $Force) { $fresh = ''[ -z "$(find "$C" -maxdepth 0 -mmin +'' + [int]$Minutes + '' 2>/dev/null)" ]'' }'; To='    if ($false) { }'; Tests=$tShell }
+    @{ F=$CR; N='uncovered claim assumed WON';         From="            elseif (`$s -eq 'ORIGIN' -or `$s -eq 'NONE') { `$res.Verdicts[`$slot] = 'LOST' }"; To="            elseif (`$true) { `$res.Verdicts[`$slot] = 'WON' }"; Tests=$tRemote }
+    # 12 spaces, not the plan's 8: the per-root claim lock put this function's body in a try.
+    @{ F=$LO; N='local commit reads CEDED as COMMITTED'; From="            else { `$res.Verdicts[`$slot] = 'CEDED' }"; To="            else { `$res.Verdicts[`$slot] = 'COMMITTED' }"; Tests=$tLocal }
+    @{ F=$CF; N='refill trims round two alone';        From='        $union = $wonBytes + [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; To='        $union = [long]($moreArr | Measure-Object -Property Bytes -Sum).Sum'; Tests=$tAssem }
+    @{ F=$CF; N='exhaustion ignores the evidence rule'; From='        if ($evidence) {'; To='        if ($true) {'; Tests=$tPull }
+    @{ F=$P;  N='a ceded commit is treated as a failure'; From="                elseif (`$v -eq 'CEDED') {"; To='                elseif ($false) {'; Tests=$tPull }
+    # Claims a batch never recorded, on stacks with no album in it.
+    @{ F=$P;  N='unrecorded claims wait for the end of Pull'; From='    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest'; To='    $null = $null'; Tests=$tPull }
+    @{ F=$CF; N='unrecorded-claim release touches stacks with albums'; From='        if ($src -eq $script:PnRetrySource -or $withClaims.ContainsKey([string]$src)) { continue }'; To='        if ($src -eq $script:PnRetrySource) { continue }'; Tests=$tPull }
+    @{ F=$CF; N='one stack''s cleanup failure stops the rest'; From='        catch { Write-PnLog -Config $Config -Level ''WARN'' -Event ''pull'' -Batch $Manifest.BatchId -Message "could not clean up this batch''s claims on ''$src'' (the next Assemble retries): $($_.Exception.Message)" }'; To='        catch { throw }'; Tests=$tPull }
+
+    # ------------------------------------------------- exclusive destination (2.31.0)
+    # Every From below occurs exactly ONCE in its file (checked 2026-09-14): the harness
+    # replaces every occurrence. ShipShell's tests need Git Bash, and its RemoveShipTemp tests
+    # the WinSCP assembly -- without them they SKIP and those mutations survive falsely.
+    @{ F=$P;  N='Ship never hands out a temp leaf';                    From='if ($canRename) {'; To='if ($false) {'; Tests=$tShip }
+    @{ F=$P;  N='fallback: an unreadable identity ships silently';     From='        if (-not $shipName) {'; To='        if ($false) {'; Tests=$tShip }
+    @{ F=$T;  N='work block reads a same-named release as our partial'; From='(-not $ownSize.ContainsKey($nm)) -or ($ownSize[$nm] -ne $_.Length) })'; To='(-not $ownSize.ContainsKey($nm)) })'; Tests=$tShip }
+    @{ F=$T;  N='Local seam reads a same-named release as our partial'; From='(-not $ownSizes.ContainsKey($nm)) -or ($ownSizes[$nm] -ne $_.Length) })'; To='(-not $ownSizes.ContainsKey($nm)) })'; Tests=$tShip }
+    @{ F=$AL; N='sweep command drops the token';      From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune'; To='-name ''.pn-ship+$PipelineName+*'' -prune'; Tests=@($tShip + $tShipSh) }
+    @{ F=$AL; N='sweep command does not prune';       From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune " +'; To='-name ''.pn-ship+$PipelineName+$tok+*'' " +'; Tests=$tShipSh }
+    @{ F=$AL; N='sweep stops short of the deepest album'; From='find $r -mindepth 1 -maxdepth 6 -type d'; To='find $r -mindepth 1 -maxdepth 5 -type d'; Tests=$tShipSh }
+    @{ F=$T;  N='Local sweep drops the token';        From='$prefix = ".pn-ship+$PipelineName+$($Token.Substring(0, 8))+"'; To='$prefix = ".pn-ship+$PipelineName+"'; Tests=@($tShip + $tSweep) }
+    @{ F=$T;  N='work block fails on a held candidate'; From='if ($out -match ''PN_HELD'') {'; To='if ($false) {'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='one copy: work block steps aside from its own release'; From='if ($sameRelease) {'; To='if ($false) {'; Tests=@($tShip + $tShipSh) }
+    @{ F=$T;  N='one copy: Local seam steps aside from its own release'; From='if ($landedHere) {'; To='if ($false) {'; Tests=$tShip }
+    @{ F=$T;  N='Local seam never frees an empty candidate'; From='try { [System.IO.Directory]::Delete($cand, $false) } catch { }'; To='$null = $cand'; Tests=$tShip }
+    @{ F=$P;  N='Ship leaves a quarantined album''s temp'; From='try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }'; To='$null = $leaf'; Tests=$tShip }
+    @{ F=$P;  N='the ship sweep runs on every Assemble'; From='if (((Get-Date) - $script:PnLastShipSweep).TotalMinutes -ge 60) {'; To='if ($true) {'; Tests=$tSweep }
+    @{ F=$P;  N='a failed ship sweep fails Assemble';  From='-Message "ship temporary sweep failed: $($_.Exception.Message)"'; To='-Message "x"; throw'; Tests=$tSweep }
+    @{ F=$T;  N='WinSCP RemoveShipTemp looks inside the album'; From='$temp = $remote.Substring(0, $remote.LastIndexOf(''/'')) + ''/'' + $TempLeaf'; To='$temp = $remote + ''/'' + $TempLeaf'; Tests=$tShipSh }
+    @{ F=$T;  N='WinSCP sweep counts the sentinel';    From='Where-Object { $_ -match ''/\.pn-ship\+'' }).Count'; To='Where-Object { $_ -ne '''' }).Count'; Tests=$tShipSh }
+
+    # ------------------------------------------------------------- batch budget (2.32.0)
+    @{ F=$SP; N='budget: the watcher never checks it';          From='if ($budget.Active -and $budget.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+    @{ F=$SP; N='budget: a failed batch is counted';            From='if ($r.Success) {'; To='if ($true) {'; Tests=$tBudget }
+    @{ F=$SP; N='budget: every restart alerts';                 From='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"'; To='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
+    @{ F=$BU; N='budget: the same batch is counted twice';      From='if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {'; To='if ($false) {'; Tests=$tBudget }
+    @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)'; To='JustSpent = $false'; Tests=$tBudget }
+    @{ F=$BU; N='budget: an already-spent budget alerts again'; From=' -and $before.Active -and $before.Remaining -gt 0)'; To=')'; Tests=$tBudget }
+    @{ F=$BU; N='budget: a corrupt counter hands back every batch'; From='if ($active -and $spent -lt $atSet) { $spent = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
+    @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
+    @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
+    @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
+    @{ F=$I;  N='budget: enable wipes it'
+       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-Host 'Pipeline enabled.'"
+       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
+       Tests=$tBudget }
+    @{ F=$CT; N='budget: start ignores a spent budget';         From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+
+    # ------------------------------------------------ pipeline identity (2026-09-14)
+    @{ F=$CL; N='identity: the token ignores the hostname';    From='("pn-pipeline-token:$machine")'; To='("pn-pipeline-token:")'; Tests=$tIdentity }
+    @{ F=$CL; N='identity: the hostname case splits one machine'; From='([string](Get-PnHostName)).Trim().ToUpperInvariant()'; To='([string](Get-PnHostName)).Trim()'; Tests=$tIdentity }
+
+    # ------------------------------------------------ claim refusal backoff (2026-09-14)
+    @{ F=$BT; N='refusal: selection still picks a refused stack'; From='if ($ClaimRefused -contains $name) { continue }'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the backoff is ignored';             From='if ($null -ne $prior -and ($prior.GaveUp -or $Now -lt $prior.NextCheck)) {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: giving up is ignored';               From='($prior.GaveUp -or $Now -lt $prior.NextCheck)'; To='($Now -lt $prior.NextCheck)'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the schedule never steps';           From='$minutes = [int]$steps[$failures - 1]'; To='$minutes = [int]$steps[0]'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a re-check trusts the cached no';    From='if ($null -ne $prior -and $t.PSObject.Properties[''ClaimCapable'']) { $t.ClaimCapable = $null }'; To='$null = $prior'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a recovered stack is not forgotten'; From='[void]$script:PnClaimRefusals.Remove([string]$name)'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: an outage alerts on every changed message'; From='if ($classes.ContainsKey($_)) { $cls = [string]$classes[$_] }'; To='$null = $classes'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the claim step keeps an unconfirmed stack'; From='if ($claimable) {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a maintenance fault leaves the stack gatherable'; From='if (-not $ctx.Capable.ContainsKey($name)) {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: an outage counts toward giving up';  From='$verdict = (-not $t.PSObject.Properties[''ClaimCapable'']) -or ($null -ne $t.ClaimCapable)'; To='$verdict = $true'; Tests=$tRefusal }
+
+    # ---------------------------------------------------- pre-merge review fixes
+    @{ F=$CF; N='review: an unanswered reconcile reads as capable'; From='if ($own.Status -ne ''ok'') {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='review: an unanswered claim listing holds nothing'; From='if ($list.Status -ne ''ok'') { $ctx.Held[$name] = $true }'; To='if ($false) { $ctx.Held[$name] = $true }'; Tests=$tAssem }
+    @{ F=$CF; N='review: a source gone from the config fails its pull'; From='if (-not $inConfig) { continue }'; To='if ($false) { continue }'; Tests=$tPull }
+    @{ F=$CF; N='review: unslotted albums share one probe key'; From='if (-not $ps) { $ps = (''u{0:D4}'' -f ($pi + 1)) }'; To='if (-not $ps) { $ps = ''u0000'' }'; Tests=$tPull }
+    @{ F=$CF; N='review: a pre-claims pulled album is ceded'; From='if ($st -eq ''NONE'' -and -not $a.ClaimSlot) {'; To='if ($false) {'; Tests=$tPull }
+    @{ F=$P;  N='review: failed claims report idle'; From='        if ($claim.Lost -eq 0) {'; To='        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {'; Tests=$tAssem }
+
+    # ------------------------------------------- a failed chunk no longer ends the pass
+    @{ F=$P;  N='chunk: a failed chunk ends the pass'; From='        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a'; To='        if ($transient) { break }'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a silent stack is never marked down'; From='            if ($why) {'; To='            if ($false) {'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a silent stack''s albums are still sent'; From='            $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })'; To='            $null = $null'; Tests=$tPull }
+    @{ F=$P;  N='chunk: a partly-successful chunk skips the touch'; From='            if ($stackDown.ContainsKey($downSrc)) { continue }'; To='            if ($stackDown.ContainsKey($downSrc) -or @($live | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc -and $pulled[(Get-PnAlbumIdentity -Source $downSrc -RelPath $_.RelPath)] }).Count -gt 0) { continue }'; Tests=$tPull }
+
+    # ----------------------------------- staged copies, and pull counters per stack
+    @{ F=$P;  N='resume: a claimed staged copy is trusted'; From='        if ($complete -and ($a.ClaimRelPath -or $null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache))) {'; To='        if ($false) {'; Tests=$tPull }
+    @{ F=$VF; N='resume: completeness counts every file'; From='    $tracks = @($files | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }).Count'; To='    $tracks = $files.Count'; Tests=$tPull }
+    @{ F=$VF; N='resume: a .filepart counts as complete'; From='    if (@($files | Where-Object { $_.Name -like ''*.filepart'' }).Count -gt 0) { return $false }'; To='    '; Tests=$tPull }
+    @{ F=$CF; N='resume: adoption counts every file'; From='                if (Test-PnLocalCopyComplete -LocalDir $legacyLocal -TrackCount ([int]$a.TrackCount)) {'; To='                if ((Test-Path -LiteralPath $legacyLocal) -and @(Get-ChildItem -LiteralPath $legacyLocal -File).Count -ge [int]$a.TrackCount) {'; Tests=$tPull }
+    @{ F=$ST; N='counters: pull counters shared across stacks'; From='    return "pull|$Source|$RelPath"'; To='    return $RelPath'; Tests=$tPull }
+    @{ F=$ST; N='counters: retry -Album leaves the per-stack counters'; From='            Remove-Item -LiteralPath $f.FullName -Force'; To='            $null = $null'; Tests=@(Join-Path $mod 'tests\Command.Tests.ps1') }
+    @{ F=$P;  N='chunk: a thrown pull ends the phase'; From='                $chunkThrew[$srcName] = [string]$_.Exception.Message'; To='                return (New-PnPhaseResult -Success $false -Outcome ''transient'' -Message ''mutated'')'; Tests=$tPull }
 )
+
+if ($Only) {
+    $mutations = @($mutations | Where-Object { $_.N -match $Only })
+    if ($mutations.Count -eq 0) { throw "-Only '$Only' matches no mutation name." }
+}
+
+# A mutation's text in the file's own line endings: a working tree holds both (see .DESCRIPTION).
+function ConvertTo-PnMutationText {
+    param([string]$Text, [string]$FileText)
+    $nl = "`n"
+    if ($FileText.Contains("`r`n")) { $nl = "`r`n" }
+    return (($Text -replace "`r`n", "`n")).Replace("`n", $nl)
+}
+
+if ($CheckAnchors) {
+    $off = 0
+    foreach ($m in $mutations) {
+        $from = ConvertTo-PnMutationText -Text $m.From -FileText $orig[$m.F].Text
+        $hits = [regex]::Matches($orig[$m.F].Text, [regex]::Escape($from)).Count
+        if ($hits -ne 1) {
+            $off++
+            Write-Host ("  {0} match(es)  {1}  [{2}]" -f $hits, $m.N, [System.IO.Path]::GetFileName($m.F)) -ForegroundColor Yellow
+        }
+    }
+    if ($off -eq 0) { Write-Host "all $($mutations.Count) anchors match exactly once" -ForegroundColor Green }
+    else { Write-Host "$off of $($mutations.Count) anchors do not match exactly once" -ForegroundColor Yellow }
+    return
+}
 
 $killed = @{}
 $rows   = @()
@@ -221,10 +393,9 @@ try {
     foreach ($m in $mutations) {
         $i++
         Write-Progress -Activity 'Mutation testing' -Status $m.N -PercentComplete (100 * $i / $mutations.Count)
-        $f  = $m.F
-        $nl = $(if ($orig[$f].Text.Contains("`r`n")) { "`r`n" } else { "`n" })
-        $from = (($m.From -replace "`r`n", "`n")).Replace("`n", $nl)
-        $to   = (($m.To   -replace "`r`n", "`n")).Replace("`n", $nl)
+        $f    = $m.F
+        $from = ConvertTo-PnMutationText -Text $m.From -FileText $orig[$f].Text
+        $to   = ConvertTo-PnMutationText -Text $m.To   -FileText $orig[$f].Text
 
         if (-not $orig[$f].Text.Contains($from)) {
             # Not a passing grade. The mutation never ran, so it proves nothing -- and it
@@ -233,9 +404,19 @@ try {
             continue
         }
 
+        # AMBIGUOUS IS NOT APPLIED EITHER. String.Replace changes EVERY occurrence, so an
+        # anchor that matches twice mutates two places, and its kill may belong to the other.
+        $hits = [regex]::Matches($orig[$f].Text, [regex]::Escape($from)).Count
+        if ($hits -gt 1) {
+            $rows += [PSCustomObject]@{ Mutation = $m.N; Result = "!! AMBIGUOUS: $hits matches !!" }
+            continue
+        }
+
         [System.IO.File]::WriteAllText($f, $orig[$f].Text.Replace($from, $to), (New-Object System.Text.UTF8Encoding($false)))
         try {
-            $r = Invoke-Pester -Path $tests -PassThru -Output None -ErrorAction SilentlyContinue
+            $mutTests = $tests
+            if ($m.ContainsKey('Tests')) { $mutTests = @($m.Tests) }
+            $r = Invoke-Pester -Path $mutTests -PassThru -Output None -ErrorAction SilentlyContinue
             # ExpandedName, NOT a split of ExpandedPath on '.'. Pester joins Describe and
             # It with a dot, but an It name may CONTAIN one -- "reads a missing key as 1.0
             # and says nothing" truncates to "0 and says nothing" -- and a mangled name
@@ -253,8 +434,12 @@ finally {
     Write-Progress -Activity 'Mutation testing' -Completed
 }
 
-$all   = @((Invoke-Pester -Path $tests -PassThru -Output None).Tests | ForEach-Object { $_.ExpandedName })
-$never = @($all | Where-Object { -not $killed.ContainsKey($_) })
+$all   = @()
+$never = @()
+if (-not $Only) {
+    $all   = @((Invoke-Pester -Path $tests -PassThru -Output None).Tests | ForEach-Object { $_.ExpandedName })
+    $never = @($all | Where-Object { -not $killed.ContainsKey($_) })
+}
 $bad   = @($rows | Where-Object { $_.Result -notlike 'killed*' })
 
 Write-Host ''
@@ -263,10 +448,15 @@ if ($bad.Count -eq 0) { Write-Host '  (none)' }
 else { $bad | ForEach-Object { Write-Host ("  - {0}  [{1}]" -f $_.Mutation, $_.Result) } }
 
 Write-Host ''
-Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
-Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
-if ($never.Count -eq 0) { Write-Host '  (none)' }
-else { $never | ForEach-Object { Write-Host "  - $_" } }
+if ($Only) {
+    Write-Host ("== {0} test(s) killed by at least one mutation; the unkillable-tests report is skipped under -Only ==" -f $killed.Count)
+}
+else {
+    Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
+    Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
+    if ($never.Count -eq 0) { Write-Host '  (none)' }
+    else { $never | ForEach-Object { Write-Host "  - $_" } }
+}
 
 # Anything the mutated code left behind. Reported, never deleted: this cannot tell an
 # artefact of a broken push from a file the operator created while it was running, and

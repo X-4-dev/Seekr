@@ -93,9 +93,40 @@ function Invoke-PnAssemblePhase {
         $retiredNames = @((Get-PnRetired).Keys)
     }
 
+    # CLAIM MAINTENANCE BEFORE SELECTION (claims spec 5.4 steps 1-2): this pipeline's own
+    # orphaned claims go back, other pipelines' stale ones are released and .pn-failed
+    # expires -- before anything is listed, so what it frees is in THIS batch.
+    try {
+        $claimCtx = Invoke-PnClaimMaintenance -Config $Config -TransferSet $TransferSet -RetiredSources $retiredNames -Now $Now
+    }
+    catch {
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "claim maintenance failed: $($_.Exception.Message)")
+    }
+
+    # This pipeline's leftover ship temporaries: with no active batch, every one is an
+    # orphan -- an abandoned batch never reaches the end of Ship. At most hourly: it opens a
+    # session to the destination, and Assemble runs every poll while the fleet is idle.
+    if (((Get-Date) - $script:PnLastShipSweep).TotalMinutes -ge 60) {
+        $script:PnLastShipSweep = Get-Date
+        try {
+            $destT = (ConvertTo-PnTransferSet -InputObject $TransferSet).Destination()
+            if ($destT.PSObject.Methods['SweepShipTemps']) {
+                $sweepId = Get-PnPipelineIdentity -Config $Config
+                $gone = [int]$destT.SweepShipTemps($sweepId.Name, $sweepId.Token)
+                if ($gone -gt 0) {
+                    Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "removed $gone orphaned ship temporar(ies) from the destination"
+                }
+            }
+        }
+        catch {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message "ship temporary sweep failed: $($_.Exception.Message)"
+        }
+    }
+
     try {
         $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
-                                       -OnProgress $onProgress -RetiredSources $retiredNames
+                                       -OnProgress $onProgress -RetiredSources $retiredNames `
+                                       -ClaimHeld $claimCtx.Held -ClaimRefused @($claimCtx.Refused.Keys)
     }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
 
@@ -244,6 +275,10 @@ function Invoke-PnAssemblePhase {
         }
     }
 
+    if ($selected.Count -eq 0 -and $claimCtx.Refused.Count -gt 0) {
+        Write-PnClaimRefusals -Config $Config -Context $claimCtx
+    }
+
     if ($selected.Count -eq 0) {
         # NOT IDLE when nothing answered. An empty batch has two causes that look
         # identical from here -- every source is empty, or every source is unreachable --
@@ -318,7 +353,39 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
     }
 
-    $batchId  = New-PnBatchId -Now $Now
+    $batchId = New-PnBatchId -Now $Now
+
+    # CLAIM what was selected (claims spec 5.4 steps 5-7). Only a won album enters the
+    # manifest; an unclaimed source (the retry source, a transfer without claims) passes
+    # through unchanged.
+    $claim    = Invoke-PnAssembleClaims -Config $Config -TransferSet $TransferSet -Units $selected `
+                                        -BatchId $batchId -Context $claimCtx
+    $selected = @($claim.Units)
+    if ($claim.Lost -gt 0) {
+        $selected = @(Invoke-PnAssembleRefill -Config $Config -TransferSet $TransferSet -Won $selected `
+                          -BatchId $batchId -Context $claimCtx -NextSlot $claim.NextSlot `
+                          -RetiredSources $retiredNames -FirstLost $claim.Lost)
+    }
+    Write-PnClaimRefusals -Config $Config -Context $claimCtx
+
+    if ($selected.Count -eq 0) {
+        Remove-PnUnusedClaimBatch -Config $Config -TransferSet $TransferSet -BatchId $batchId -Context $claimCtx
+        # IDLE ONLY WHEN ANOTHER PIPELINE TOOK THEM. Nothing won and nothing lost means the claims
+        # themselves did not work (refused, a claim command with no answer, FAILED, XDEV, NESTED).
+        # 'idle' is said once and then nothing, while the same albums are selected and fail to
+        # claim again on every poll.
+        if ($claim.Lost -eq 0) {
+            $why = 'no selected album could be claimed, and none was lost to another pipeline; see the per-album claim lines'
+            if ($claimCtx.Refused.Count -gt 0) {
+                $why = "claiming was refused on: " + ((@($claimCtx.Refused.Keys) | Sort-Object) -join ', ')
+            }
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $why)
+        }
+        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'every selected album was claimed by another pipeline')
+    }
+    $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
+    $bytes  = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)
+
     $manifest = New-PnManifest -BatchId $batchId -Units $selected -Now $Now
     Save-PnManifest -Config $Config -Manifest $manifest
 
@@ -337,6 +404,21 @@ function Invoke-PnPullPhase {
         pulled into one local directory and merged into a single album of mixed
         tracks -- the design's 10.1 collision one layer below where it expects it,
         and PN is the only component that can see both copies.
+
+        CHUNKED, AND OWNERSHIP IS DECIDED AT COMMIT (2.30.0; claims spec 5.6-5.7). The
+        batch moves in chunks of about PullChunkGB. Each chunk's verified albums are
+        COMMITTED -- renamed into this pipeline's .committed area on the stack and emptied
+        -- before the next chunk starts, so a stack frees space as the batch moves instead
+        of holding all of it until the end. A pulled copy is PROVISIONAL until then: if
+        another pipeline released the claim meanwhile, the commit answers CEDED and the
+        copy is discarded. Sources that do not claim (the retry source, test fakes) keep
+        the pre-2.30.0 path through Invoke-PnPullDelete.
+
+        A FAILED CHUNK DOES NOT END THE PASS. Pull used to stop at the first chunk with an
+        album to retry, and every later chunk sat claimed but untouched until the next tick
+        -- idle long enough, reaped for another box. Now every chunk runs, and the phase is
+        transient at the end. Only a stack that has stopped answering sits out the rest of
+        the pass (step 5), so a link outage spends no attempts on albums it never tried.
     #>
     [CmdletBinding()]
     param(
@@ -347,238 +429,329 @@ function Invoke-PnPullPhase {
 
     # A single transfer is a one-source fleet named 'default'.
     $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
+    $claimCache  = @{}
+    $identity    = $null
 
-    # Work out what actually needs transferring, THEN move it all at once. The transfer
-    # runs concurrently on the WinSCP seam; everything below -- counters, quarantine, the
-    # delete, the log -- stays on this thread, because those append to shared files and
-    # rewrite manifest.json.
-    $wanted = New-Object System.Collections.ArrayList
-    foreach ($a in @($Manifest.Albums)) {
-        if ($a.Status -ne 'pending') { continue }
+    # FIRST: a stack with no recorded claim in this batch may still hold one whose reply was
+    # lost, hiding its album from every pipeline. Nothing there is this pipeline's; give it
+    # back now rather than at the end of Pull or the next Assemble.
+    Invoke-PnReleaseUnrecordedClaims -Config $Config -TransferSet $TransferSet -Manifest $Manifest
 
-        $source   = Get-PnAlbumSource -Album $a
-        $localDir = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $source -RelPath $a.RelPath
+    $chunkGB = [double]$Config['PullChunkGB']
+    if ($chunkGB -le 0) { $chunkGB = 10 }
+    $chunkBytes = [long]($chunkGB * 1GB)
 
-        # Resume: a verified copy already present is reconciled, never re-pulled.
-        if (Test-Path -LiteralPath $localDir) {
-            $existing = @(Get-ChildItem -LiteralPath $localDir -File -ErrorAction SilentlyContinue)
-            if ($existing.Count -ge $a.TrackCount) {
-                Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-                    -Album $a.RelPath -Message "already present, reconciled (source $source)"
-                continue
-            }
+    # Resume: a copy already staged is TRUSTED -- never pulled again -- only where its source's
+    # copy may be gone for good: a source that does not claim (the retry source), whose album
+    # was deleted as soon as a copy verified. A CLAIMED album that is not committed still has
+    # its whole copy in its slot (a commit that landed reads TOMB in ensure-claimed), so it is
+    # pulled again and the seam verifies it against the stack before the commit. Trusting a
+    # count there committed interrupted pulls and emptied the only whole copy.
+    $pending = @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'pending' -and -not $_.Committed })
+    $isLocalComplete = @{}
+    foreach ($a in $pending) {
+        $src = Get-PnAlbumSource -Album $a
+        $localDir = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $a.RelPath
+        $complete = Test-PnLocalCopyComplete -LocalDir $localDir -TrackCount ([int]$a.TrackCount)
+        if ($complete -and ($a.ClaimRelPath -or $null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache))) {
+            $complete = $false
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath `
+                -Message "a staged copy is present; pulled again so '$src' verifies it before it is committed"
         }
-        # Bytes rides along so the pool can start the big albums first; without it the
-        # tail of the batch is one large album transferring alone. Source rides along
-        # because the connection that fetches this album is that source's, not one
-        # shared one -- and because two sources' copies of one path are two items.
-        [void]$wanted.Add([PSCustomObject]@{
-            RelPath = $a.RelPath; LocalDir = $localDir; Bytes = [long]$a.Bytes
-            Source = $source })
+        $isLocalComplete[(Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath)] = $complete
+        if ($complete) {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+                -Album $a.RelPath -Message "already present, reconciled (source $src)"
+        }
     }
 
-    $pulled = @{}
-    if ($wanted.Count -gt 0) {
+    # $pullBytes, NOT $byRel, and the name is the fix.
+    #
+    # This map was called $byRel, and so is a DIFFERENT map inside
+    # Invoke-PnParallelTransfer -- the function that invokes the callback below, where
+    # it holds RelPath -> the ITEM object rather than RelPath -> bytes. A scriptblock
+    # resolves a variable it does not define by walking the RUNTIME call stack, not the
+    # scope it was written in, so the callback read the pool's map and threw casting an
+    # object to a long. The pool swallows callback faults by design, so Write-PnProgress
+    # was simply never reached and Pull's progress bar never worked once in production.
+    # Found by running a real batch and reading the error stack; no test saw it, because
+    # New-PnLocalTransfer calls the callback directly and never puts the pool on the
+    # stack. Ship was correct only because it happened to name its map $shipBytes.
+    # Keyed on (source, path), not path: two sources' copies of one album are two
+    # rows with two sizes, and a path-keyed table would bill both to one of them.
+    $pullBytes = @{}
+    foreach ($mA in @($Manifest.Albums)) {
+        $pullBytes[(Get-PnAlbumIdentity -Source $mA.Source -RelPath $mA.RelPath)] = [long]$mA.Bytes
+    }
+    $toTransfer = @($pending | Where-Object {
+        -not $isLocalComplete[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)] })
+    $pullTotal      = $toTransfer.Count
+    $pullBytesTotal = [long](@($toTransfer | ForEach-Object { $pullBytes[(Get-PnAlbumIdentity -Source $_.Source -RelPath $_.RelPath)] }) |
+                             Measure-Object -Sum).Sum
+    if ($pullTotal -gt 0) {
         # Entry lines matter because each of these phases is a single blocking call that
-        # can run for many minutes with nothing to show. Without them the log jumps
-        # straight from one completion to the next and `status` is the only hint.
-        $todoGB = [math]::Round(([long](@($Manifest.Albums | Where-Object {
-            $_.Status -eq 'pending' }) | Measure-Object -Property Bytes -Sum).Sum) / 1GB, 2)
+        # can run for many minutes with nothing to show.
         Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-            -Message ("starting: $($wanted.Count) album(s), about ${todoGB}GB down from " +
-                      ((@($wanted | ForEach-Object { $_.Source } | Sort-Object -Unique) -join ', ')))
-        # In-flight progress. The callback runs on THIS thread (see Invoke-PnParallelTransfer),
-        # so writing the progress file from it is safe. Throttled to ~1/s, with the final
-        # item always written so the display ends on 100% rather than whatever the last
-        # tick happened to catch.
-        # $pullBytes, NOT $byRel, and the name is the fix.
-        #
-        # This map was called $byRel, and so is a DIFFERENT map inside
-        # Invoke-PnParallelTransfer -- the function that invokes the callback below, where
-        # it holds RelPath -> the ITEM object rather than RelPath -> bytes. A scriptblock
-        # resolves a variable it does not define by walking the RUNTIME call stack, not the
-        # scope it was written in, so the callback read the pool's map and threw casting an
-        # object to a long. The pool swallows callback faults by design, so Write-PnProgress
-        # was simply never reached and Pull's progress bar never worked once in production.
-        # Found by running a real batch and reading the error stack; no test saw it, because
-        # New-PnLocalTransfer calls the callback directly and never puts the pool on the
-        # stack. Ship was correct only because it happened to name its map $shipBytes.
-        # Keyed on (source, path), not path: two sources' copies of one album are two
-        # rows with two sizes, and a path-keyed table would bill both to one of them.
-        $pullBytes = @{}
-        foreach ($mA in @($Manifest.Albums)) {
-            $pullBytes[(Get-PnAlbumIdentity -Source $mA.Source -RelPath $mA.RelPath)] = [long]$mA.Bytes
-        }
-        $totalBytes = [long](@(@($wanted) | ForEach-Object {
-                                  $pullBytes[(Get-PnAlbumIdentity -Source $_.Source -RelPath $_.RelPath)] } |
-                              Measure-Object -Sum).Sum)
-        # $ok is READ, and that is the whole point. See the note on Ship's callback below:
-        # a failed album used to advance this bar by its full size, so the display could
-        # reach 100% over work that did not happen.
-        $pp = @{ Bytes = [long]0; Moved = 0; Last = [datetime]::MinValue }
-        $onPulled = {
-            param($done, $total, $item, $ok)
-            if ($ok) {
-                $pp.Moved++
-                $pp.Bytes += [long]$pullBytes[(Get-PnAlbumIdentity -Source $item.Source -RelPath $item.RelPath)]
-            }
-            # The THROTTLE still keys off $done -- items retired, successful or not -- so
-            # the last one always forces a write and the display never ends mid-second.
-            if ($done -lt $total -and ((Get-Date) - $pp.Last).TotalMilliseconds -lt 1000) { return }
-            $pp.Last = Get-Date
-            Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'pull' `
-                -Done $pp.Moved -Total $total -BytesDone $pp.Bytes -BytesTotal $totalBytes
-        }
+            -Message ("starting: $pullTotal album(s), about $([math]::Round($pullBytesTotal / 1GB, 2))GB down from " +
+                      ((@($toTransfer | ForEach-Object { Get-PnAlbumSource -Album $_ } | Sort-Object -Unique) -join ', ')))
+    }
 
-        $started = Get-Date
-        foreach ($group in @($wanted | Group-Object -Property Source)) {
+    # In-flight progress, on THIS thread (see Invoke-PnParallelTransfer), throttled to ~1/s
+    # with the final item always written. $ok is READ, and that is the whole point: a
+    # failed album used to advance this bar by its full size, so the display could reach
+    # 100% over work that did not happen. Counted across chunks, so the bar spans the batch.
+    $pp = @{ Bytes = [long]0; Moved = 0; Done = 0; Last = [datetime]::MinValue }
+    $onPulled = {
+        param($done, $total, $item, $ok)
+        $pp.Done++
+        if ($ok) {
+            $pp.Moved++
+            $pp.Bytes += [long]$pullBytes[(Get-PnAlbumIdentity -Source $item.Source -RelPath $item.RelPath)]
+        }
+        if ($pp.Done -lt $pullTotal -and ((Get-Date) - $pp.Last).TotalMilliseconds -lt 1000) { return }
+        $pp.Last = Get-Date
+        Write-PnProgress -Config $Config -BatchId $Manifest.BatchId -Phase 'pull' `
+            -Done $pp.Moved -Total $pullTotal -BytesDone $pp.Bytes -BytesTotal $pullBytesTotal
+    }
+
+    # The progress touch (spec 5.6): at most every 60s, from the pool's wait loop. Its
+    # state is named $pullTouch for the same runtime-scope reason as $pullBytes.
+    $pullTouch = @{ Transfer = $null; Name = ''; Batch = [string]$Manifest.BatchId; Last = [datetime]::MinValue }
+    $onPoll = {
+        if ($null -eq $pullTouch.Transfer) { return }
+        if (((Get-Date) - $pullTouch.Last).TotalSeconds -lt 60) { return }
+        $pullTouch.Last = Get-Date
+        [void]$pullTouch.Transfer.TouchClaim($pullTouch.Name, $pullTouch.Batch)
+    }
+
+    $transient = ''
+    # Stacks that stopped answering during this pass (step 5): name -> why. Their albums stay
+    # pending, untouched and uncounted, for the next attempt.
+    $stackDown = @{}
+    # (Split-PnPullChunk), NEVER @(...): it returns ,$list like Split-PnBatch.
+    foreach ($chunk in (Split-PnPullChunk -Albums $pending -ChunkBytes $chunkBytes)) {
+        $chunk = @($chunk)
+        Write-PnHeartbeat -Config $Config -Activity 'pull'
+
+        $sittingOut = @($chunk | Where-Object { $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })
+        if ($sittingOut.Count -gt 0) {
+            $chunk = @($chunk | Where-Object { -not $stackDown.ContainsKey([string](Get-PnAlbumSource -Album $_)) })
+            $transient = 'pull held: ' + ((@($sittingOut | ForEach-Object { Get-PnAlbumSource -Album $_ }) | Sort-Object -Unique) -join ', ') +
+                         ' stopped answering'
+        }
+        if ($chunk.Count -eq 0) { continue }
+        # Per source, this chunk only: which had an album counted as failed, and which threw.
+        $chunkFailed = @{}
+        $chunkThrew  = @{}
+
+        # 1. Every album is this pipeline's claim, or resolved otherwise. What could not be
+        #    resolved is COUNTED like a failed pull, so it cannot hold the phase for ever, and
+        #    it sits out the rest of this chunk.
+        $unresolvedIds = @{}
+        foreach ($u in @(Invoke-PnEnsureClaimed -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Albums $chunk -Cache $claimCache)) {
+            $unresolvedIds[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $u.Album) -RelPath $u.Album.RelPath)] = $true
+            if ($u.Album.Status -ne 'pending') { continue }
+            $chunkFailed[[string](Get-PnAlbumSource -Album $u.Album)] = $true
+            $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $u.Album `
+                     -Cache $claimCache -Why $u.Why
+            if ($m) { $transient = $m }
+        }
+        $live = @($chunk | Where-Object {
+            $_.Status -eq 'pending' -and -not $_.Committed -and
+            -not $unresolvedIds.ContainsKey((Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)) })
+
+        # 2. Transfer.
+        $pulled = @{}
+        foreach ($group in @($live | Group-Object -Property { Get-PnAlbumSource -Album $_ })) {
+            $srcName = [string]$group.Name
+            $claimT  = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $srcName -Cache $claimCache
+            $items = New-Object System.Collections.ArrayList
+            foreach ($a in @($group.Group)) {
+                if ($isLocalComplete[(Get-PnAlbumIdentity -Source $srcName -RelPath $a.RelPath)]) { continue }
+                if ($null -ne $claimT -and -not $a.ClaimRelPath) { continue }   # not claimed; step 1 counted it
+                # Bytes rides along so the pool can start the big albums first. Source rides
+                # along because the connection that fetches this album is that source's.
+                $item = [PSCustomObject]@{
+                    RelPath = $a.RelPath; Bytes = [long]$a.Bytes; Source = $srcName
+                    LocalDir = (Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $srcName -RelPath $a.RelPath) }
+                if ($null -ne $claimT) { $item | Add-Member -NotePropertyName RemoteRelPath -NotePropertyValue ([string]$a.ClaimRelPath) }
+                [void]$items.Add($item)
+            }
+            if ($items.Count -eq 0) { continue }
+
             $t = $null
-            try { $t = $TransferSet.Source($group.Name) }
+            try { $t = $TransferSet.Source($srcName) }
             catch {
                 # A manifest can name a source the config no longer has -- an operator
                 # removed a stack mid-batch. SKIPPED, not failed: these albums stay
                 # pending and the rest of the batch proceeds (design 10.3).
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
-                    -Message ("source '$($group.Name)' is not in the config; leaving " +
-                              "$(@($group.Group).Count) album(s) pending")
+                    -Message "source '$srcName' is not in the config; leaving $($items.Count) album(s) pending"
                 continue
+            }
+            if ($null -ne $claimT) {
+                if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
+                [void]$claimT.TouchClaim($identity.Name, $Manifest.BatchId)
+                $pullTouch.Transfer = $claimT; $pullTouch.Name = $identity.Name; $pullTouch.Last = Get-Date
             }
             # DELIBERATELY no BeginSourceScan here. The WinSCP seam's PullAlbums runs a
             # worker pool that opens its own sessions, so pinning one around it buys
             # nothing and costs an extra handshake per source. The pin belongs on the
-            # DELETE loop below, which is sequential and on this thread.
-            try { $results = @($t.PullAlbums(@($group.Group), $onPulled)) }
-            catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($_.Exception.Message)") }
-            foreach ($r in $results) {
-                $pulled[(Get-PnAlbumIdentity -Source $group.Name -RelPath $r.RelPath)] = [bool]$r.Success
-            }
-        }
-
-        # Only what this phase actually moved: PnInputDir may also hold albums that were
-        # reconciled from a previous attempt, and counting those would flatter the rate.
-        $bytes = [long]((@($wanted) | ForEach-Object {
-                     Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
-                     Measure-Object -Property Length -Sum).Sum)
-        $secs  = [math]::Max(((Get-Date) - $started).TotalSeconds, 0.001)
-        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-            -Message ("$($wanted.Count) album(s), $([math]::Round($bytes/1MB,1))MB in " +
-                      "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
-    }
-
-    # Delete everything that landed, in ONE call, BEFORE any of the bookkeeping below.
-    #
-    # Order is deliberate. The bookkeeping loop can return early on a pull failure, and
-    # anything not yet deleted when it does is stranded: the next attempt finds it already
-    # in PnInputDir, reconciles it, and therefore never adds it to $pulled -- so it is never
-    # considered for deletion again, and Assemble rediscovers it for ever. Deleting first
-    # means a later album's failure cannot strand the albums that succeeded.
-    #
-    # One session for the lot, and on a server with a shell, one command per 40 albums
-    # rather than two round trips each. Closed in the finally BEFORE the empty-directory
-    # sweep below, which pins its own -- nesting them would have the inner EndSourceScan
-    # dispose the outer's session.
-    # Per source, because an album is deleted from the host it came from. Keyed by
-    # identity for the same reason the pull results are: two stacks' copies of one
-    # path are two deletes with two verdicts.
-    $removed = @{}
-    $delStart = Get-Date
-    $delCount = 0
-    $delOk    = 0
-    foreach ($grp in @(@($Manifest.Albums) | Where-Object {
-                 $_.Status -eq 'pending' -and
-                 $pulled.ContainsKey((Get-PnAlbumIdentity -Source $_.Source -RelPath $_.RelPath)) -and
-                 $pulled[(Get-PnAlbumIdentity -Source $_.Source -RelPath $_.RelPath)]
-             } | Group-Object -Property Source)) {
-
-        $srcName  = [string]$grp.Name
-        $toDelete = @(@($grp.Group) | ForEach-Object { [string]$_.RelPath })
-        if ($toDelete.Count -eq 0) { continue }
-
-        $t = $null
-        try { $t = $TransferSet.Source($srcName) }
-        catch {
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
-                -Message "cannot delete from source '$srcName': it is not in the config"
-            continue
-        }
-        # Counted only once a transfer exists to attempt it. Counting before the lookup
-        # made the summary line report deletes that were never tried.
-        $delCount += $toDelete.Count
-
-        $t.BeginSourceScan()
-        try {
-            $r = @{}
-            try { $r = $t.RemoveRemoteAlbums([string[]]$toDelete) }
+            # DELETE, which is sequential and on this thread.
+            $started = Get-Date
+            $results = @()
+            try { $results = @($t.PullAlbums(@($items), $onPulled, $onPoll)) }
             catch {
-                # A batch delete that blew up must not be read as "nothing was deleted":
-                # fall back to asking one album at a time rather than guessing.
+                # NOT the end of the phase: that parked every later chunk, and every other
+                # stack's, until the next tick. These albums stay pending and uncounted -- a
+                # thrown transfer is no verdict on them -- and this stack sits out the rest of
+                # the pass (step 5).
+                $chunkThrew[$srcName] = [string]$_.Exception.Message
+                $transient = "pull failed: $($_.Exception.Message)"
                 Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
-                    -Message "batch delete failed on '$srcName', falling back to one at a time: $($_.Exception.Message)"
-                $r = @{}
-                foreach ($k in $toDelete) {
-                    try { $r[$k] = $t.RemoveRemoteAlbum($k) } catch { $r[$k] = $false }
-                }
+                    -Message "pull from '$srcName' threw; $($items.Count) album(s) left pending: $($_.Exception.Message)"
             }
-            foreach ($k in @($r.Keys)) {
-                $removed[(Get-PnAlbumIdentity -Source $srcName -RelPath $k)] = [bool]$r[$k]
-                if ($r[$k]) { $delOk++ }
-            }
+            finally { $pullTouch.Transfer = $null }
+            if ($chunkThrew.ContainsKey($srcName)) { continue }
+            foreach ($r in $results) { $pulled[(Get-PnAlbumIdentity -Source $srcName -RelPath $r.RelPath)] = [bool]$r.Success }
+
+            # Only what this call actually moved: PnInputDir may also hold albums that were
+            # reconciled from a previous attempt, and counting those would flatter the rate.
+            $bytes = [long]((@($items) | ForEach-Object { Get-ChildItem -LiteralPath $_.LocalDir -File -ErrorAction SilentlyContinue } |
+                             Measure-Object -Property Length -Sum).Sum)
+            $secs = [math]::Max(((Get-Date) - $started).TotalSeconds, 0.001)
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
+                -Message ("$($items.Count) album(s), $([math]::Round($bytes/1MB,1))MB in " +
+                          "$([math]::Round($secs,1))s = $([math]::Round(($bytes/1MB)/$secs,2)) MB/s")
         }
-        finally { $t.EndSourceScan() }
-    }
 
-    if ($delCount -gt 0) {
-        $delSecs = [math]::Max(((Get-Date) - $delStart).TotalSeconds, 0.001)
-        Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-            -Message ("deleted $delOk of $delCount source album(s) in " +
-                      "$([math]::Round($delSecs,1))s")
-    }
+        # 3. Commit (claimed) or delete (unclaimed) everything that verified, BEFORE any
+        #    bookkeeping. Order is deliberate: an album's failure must not strand the ones
+        #    that succeeded.
+        $claimedOk   = New-Object System.Collections.ArrayList
+        $unclaimedOk = New-Object System.Collections.ArrayList
+        foreach ($a in $live) {
+            $src = Get-PnAlbumSource -Album $a
+            $id  = Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath
+            $viaPull = ($pulled.ContainsKey($id) -and $pulled[$id])
+            if ($null -ne (Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache)) {
+                # Only a pull verified THIS pass: a claimed album's staged copy is never trusted.
+                if ($a.ClaimRelPath -and $viaPull) { [void]$claimedOk.Add($a) }
+            }
+            elseif ($viaPull) { [void]$unclaimedOk.Add($a) }
+        }
+        $commit  = Invoke-PnCommitChunk -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Albums @($claimedOk) -Cache $claimCache
+        $removed = Invoke-PnPullDelete -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Albums @($unclaimedOk)
 
-    foreach ($a in @($Manifest.Albums)) {
-        if ($a.Status -ne 'pending') { continue }
-        $ident = Get-PnAlbumIdentity -Source $a.Source -RelPath $a.RelPath
-        if (-not $pulled.ContainsKey($ident)) { continue }   # reconciled or skipped above
+        # 4. Bookkeeping.
+        foreach ($a in $live) {
+            if ($a.Status -ne 'pending') { continue }
+            $src = Get-PnAlbumSource -Album $a
+            $id  = Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath
+            $claimT = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $claimCache
 
-        if (-not $pulled[$ident]) {
-            # Counted against THIS release, not against the path. Two different releases
-            # arrive under one Artist\Album, and the loser's counter used to cap the
-            # winner. See Get-PnAlbumRelease.
-            $rel = Get-PnAlbumRelease -TrackCount ([int]$a.TrackCount) -Bytes ([long]$a.Bytes)
-            $n = Add-PnAttempt -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel
-            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId `
-                -Album $a.RelPath -Message "pull failed (attempt $n)"
-            if (Test-PnAttemptExceeded -Config $Config -Key $a.RelPath -Phase 'pull' -Release $rel) {
-                # Quarantine by record: nothing local to move, and it is still in /completed.
-                Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($a.RelPath)"
-                Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
-                                  -Source ([string]$a.Source) -Status 'quarantined'
+            if ($null -ne $claimT) {
+                if (-not $a.ClaimRelPath) { continue }
+                if (-not $commit.ContainsKey($id)) {
+                    if ($pulled.ContainsKey($id) -and -not $pulled[$id]) {
+                        $chunkFailed[[string]$src] = $true
+                        $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache
+                        if ($m) { $transient = $m }
+                    }
+                    continue
+                }
+                $v = [string]$commit[$id]
+                if ($v -eq 'COMMITTED' -or $v -eq 'ALREADY') {
+                    Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
+                    Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled, verified and committed'
+                }
+                elseif ($v -eq 'COMMITTED_LEFT') {
+                    Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
+                    Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message (
+                        'committed, but some of its files would not delete from the stack; retried at the end of Pull and at the next Assemble')
+                }
+                elseif ($v -eq 'CEDED') {
+                    Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Reason 'its claim was released to another pipeline before it could be committed'
+                }
+                else {
+                    $chunkFailed[[string]$src] = $true
+                    $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache `
+                             -Why "the commit on its stack answered $v"
+                    if ($m) { $transient = $m }
+                }
                 continue
             }
-            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "pull failed: $($a.RelPath)")
-        }
 
-        # The delete already happened, above, for everything that pulled. What is left here
-        # is reading its verdict -- and that verdict must NOT be assumed. A delete that
-        # failed leaves the album in CompletedPath, so the next Assemble finds it again:
-        # pulled, mastered, shipped, rediscovered, forever, re-shipping over itself each
-        # cycle. Measured against a real server -- an unescaped bracketed name deleted
-        # nothing at all -- and a discarded return value made it completely silent.
-        #
-        # An album with no verdict at all counts as NOT deleted, which is the safe reading:
-        # it costs a redundant cycle, where the opposite loses the album.
-        $wentAway = ($removed.ContainsKey($ident) -and $removed[$ident])
+            if (-not $pulled.ContainsKey($id)) { continue }   # reconciled or skipped above
+            if (-not $pulled[$id]) {
+                $chunkFailed[[string]$src] = $true
+                $m = Invoke-PnPullFailure -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Album $a -Cache $claimCache
+                if ($m) { $transient = $m }
+                continue
+            }
+            # The delete already happened, above, for everything that pulled. What is left here
+            # is reading its verdict -- and that verdict must NOT be assumed. A delete that
+            # failed leaves the album in CompletedPath, so the next Assemble finds it again:
+            # pulled, mastered, shipped, rediscovered, forever, re-shipping over itself each
+            # cycle. Measured against a real server -- an unescaped bracketed name deleted
+            # nothing at all -- and a discarded return value made it completely silent.
+            #
+            # An album with no verdict at all counts as NOT deleted, which is the safe reading:
+            # it costs a redundant cycle, where the opposite loses the album.
+            $wentAway = ($removed.ContainsKey($id) -and $removed[$id])
+            Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
+            if ($wentAway) {
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message 'pulled and verified'
+            }
+            else {
+                Write-PnLog -Config $Config -Level 'ERROR' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath `
+                    -Message 'pulled, but the source could NOT be deleted; it will be assembled again'
+                Add-PnPendingAlert -Config $Config `
+                    -Message "Pulled $($a.RelPath) but could not delete it from the source; it will be processed again until that is fixed."
+            }
+        }
+        Save-PnManifest -Config $Config -Manifest $Manifest
 
-        Clear-PnAttempt -Config $Config -Key $a.RelPath
-        if ($wentAway) {
-            Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId `
-                -Album $a.RelPath -Message 'pulled and verified'
+        # 5. A STACK THAT ANSWERED NOTHING sits out the rest of this pass. Carrying on after a
+        #    failed chunk is right for an album that will not pull. For a link that has gone,
+        #    every later chunk would fail too, and each album there would spend an attempt: a
+        #    short outage walking the whole batch towards .pn-failed, where the old stop-at-
+        #    the-first-failure limited it to one chunk. So a stack with ANY failure in this chunk
+        #    is asked, through its claim touch, if it still answers -- even one whose other
+        #    albums pulled, because a link can die part-way through a chunk, and the next
+        #    chunk's claim-state read would then spend an attempt on every album in it.
+        foreach ($downSrc in @(@(@($chunkFailed.Keys) + @($chunkThrew.Keys)) | Sort-Object -Unique)) {
+            if ($stackDown.ContainsKey($downSrc)) { continue }
+            $why = ''
+            if ($chunkThrew.ContainsKey($downSrc)) { $why = "its transfer threw ($($chunkThrew[$downSrc]))" }
+            else {
+                $probeT = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $downSrc -Cache $claimCache
+                if ($null -ne $probeT) {
+                    if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
+                    $touched = $false
+                    try { $touched = [bool]$probeT.TouchClaim($identity.Name, $Manifest.BatchId) } catch { $touched = $false }
+                    if (-not $touched) { $why = 'nothing in its chunk pulled and its claim touch went unanswered' }
+                }
+                elseif (@($chunk | Where-Object { (Get-PnAlbumSource -Album $_) -eq $downSrc -and $_.ClaimRelPath }).Count -gt 0) {
+                    $why = 'its claim route cannot be reached'
+                }
+            }
+            if ($why) {
+                $stackDown[$downSrc] = $why
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                    "'$downSrc' stopped answering ($why); its remaining albums wait for the next attempt, uncounted")
+            }
         }
-        else {
-            Write-PnLog -Config $Config -Level 'ERROR' -Event 'pull' -Batch $Manifest.BatchId `
-                -Album $a.RelPath -Message 'pulled, but the source could NOT be deleted; it will be assembled again'
-            Add-PnPendingAlert -Config $Config `
-                -Message "Pulled $($a.RelPath) but could not delete it from the source; it will be processed again until that is fixed."
-        }
+    }
+
+    if ($transient) {
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $transient)
+    }
+
+    try { Invoke-PnPullCleanup -Config $Config -TransferSet $TransferSet -Manifest $Manifest -Cache $claimCache }
+    catch {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
+            -Message "claim cleanup failed: $($_.Exception.Message)"
     }
 
     # The source is now missing everything this batch took, which leaves the artist
@@ -999,6 +1172,43 @@ function Invoke-PnShipPhase {
         }
     }
 
+    # EXCLUSIVE DESTINATION (claims spec Part B): every album is uploaded beside its
+    # destination and renamed into place. Said once per pass when the destination cannot.
+    #
+    # GUARDED. Identity needs StateDir, and a hand-built test config may have none; a
+    # transfer without the probe (a test fake) cannot rename either. Both ship the
+    # pre-2.31.0 way rather than failing the phase.
+    $shipName = ''
+    $shipTok  = ''
+    $shipIdProblem = ''
+    try {
+        $shipId   = Get-PnPipelineIdentity -Config $Config
+        $shipName = [string]$shipId.Name
+        $shipTok  = [string]$shipId.Token
+    }
+    catch { $shipName = ''; $shipTok = ''; $shipIdProblem = $_.Exception.Message }
+    $canRename = $false
+    # SHIPPING WITHOUT THE GUARD IS A WARN, NEVER AN ALERT (operator, 2026-09-14) -- but never
+    # silent either. A transfer without the probe (a test fake) says nothing: it never had a guard.
+    if ($Transfer.PSObject.Methods['SupportsClaims']) {
+        if (-not $shipName) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId -Message (
+                "the pipeline identity could not be read ($shipIdProblem), and the ship temporaries are named by it, " +
+                'so this pass ships directly into place; two pipelines shipping one Artist\Album at the same moment could merge them')
+        }
+        else {
+            try { $canRename = [bool]$Transfer.SupportsClaims() } catch { $canRename = $false }
+            if (-not $canRename) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId -Message (
+                    'the destination cannot run the atomic-rename probe, so this pass ships directly into place; ' +
+                    'two pipelines shipping one Artist\Album at the same moment could merge them')
+            }
+        }
+    }
+    $shipIndex = @{}
+    $idx = 0
+    foreach ($mA in @($Manifest.Albums)) { $idx++; $shipIndex[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $mA) -RelPath $mA.RelPath)] = $idx }
+
     # Same shape as Pull: move the bytes concurrently, then do all the bookkeeping here.
     $wanted = New-Object System.Collections.ArrayList
     foreach ($a in @($Manifest.Albums)) {
@@ -1082,10 +1292,16 @@ function Invoke-PnShipPhase {
         # verdict map applies one transfer's outcome to both -- so the second is marked
         # shipped without ever being sent, and is neither retried nor quarantined. The
         # same shape Set-PnAlbumStatus was keyed against; this is the other half of it.
+        $shipKeyId = Get-PnAlbumIdentity -Source $albSource -RelPath $a.RelPath
+        $shipLeaf  = ''
+        if ($canRename) {
+            $shipLeaf = Get-PnShipTempLeaf -PipelineName $shipName -Token $shipTok -BatchId $Manifest.BatchId -Album $a -Index ([int]$shipIndex[$shipKeyId])
+        }
         [void]$wanted.Add([PSCustomObject]@{
-            RelPath = $a.RelPath; LocalDir = $outDir; Bytes = $size
-            Source  = $albSource
-            Key     = (Get-PnAlbumIdentity -Source $albSource -RelPath $a.RelPath) })
+            RelPath  = $a.RelPath; LocalDir = $outDir; Bytes = $size
+            Source   = $albSource
+            Key      = $shipKeyId
+            TempLeaf = $shipLeaf })
     }
 
     $shipped   = @{}
@@ -1290,6 +1506,16 @@ function Invoke-PnShipPhase {
     }
 
     Clear-PnAttempt -Config $Config -Key $Manifest.BatchId
+
+    # A quarantined album's upload is waste on the destination (spec 6.3).
+    if ($canRename -and $Transfer.PSObject.Methods['RemoveShipTemp']) {
+        foreach ($qa in @(@($Manifest.Albums) | Where-Object { $_.Status -eq 'quarantined' })) {
+            $qid  = Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $qa) -RelPath $qa.RelPath
+            $leaf = Get-PnShipTempLeaf -PipelineName $shipName -Token $shipTok -BatchId $Manifest.BatchId -Album $qa -Index ([int]$shipIndex[$qid])
+            try { [void]$Transfer.RemoveShipTemp([string]$qa.RelPath, $leaf) } catch { }
+        }
+    }
+
     Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'shipped'
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'ship complete' -Manifest $Manifest)
 }

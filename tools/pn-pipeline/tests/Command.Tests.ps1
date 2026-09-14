@@ -91,6 +91,27 @@ Describe 'Invoke-PnCommand' {
         $r | Should -Be 0
     }
 
+    It 'clears every stack''s pull counter for the album, and no other album''s' {
+        Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'status' | Out-Null
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            foreach ($s in 'downloader1', 'downloader2') {
+                1..5 | ForEach-Object { Add-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source $s -RelPath 'Gone\Album') -Phase 'pull' | Out-Null }
+            }
+            Add-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'downloader1' -RelPath 'Other\Album') -Phase 'pull' | Out-Null
+        }
+        Invoke-PnCommand -ConfigPath $script:cfgPath -Command 'retry' -Album 'Gone\Album'
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            @((Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'downloader1' -RelPath 'Gone\Album') -Phase 'pull'),
+              (Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'downloader2' -RelPath 'Gone\Album') -Phase 'pull'),
+              (Get-PnAttempt -Config $c -Key (Get-PnPullAttemptKey -Source 'downloader1' -RelPath 'Other\Album') -Phase 'pull'))
+        }
+        @($r) | Should -Be @(0, 0, 1)
+    }
+
     It 'clears the QUARANTINE counter too, so the retry source will offer the album again' {
         <#
             The two counters live in different files by design -- Pull clears an album's
