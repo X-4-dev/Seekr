@@ -416,6 +416,39 @@ namespaces: **Pull counts against the album**, **Ship counts against the batch**
 `disable` is the switch to use for weeks with no downloads: the loop only sleeps, so there
 is no SSH and no polling.
 
+### Running a fixed number of batches
+
+`pn-control.ps1` can give the watcher a **batch budget**: a number of batches to run, after
+which it stops on its own.
+
+```powershell
+.\pn-control.ps1 start -Batches 1     # run one batch (assemble through housekeep), then stop
+.\pn-control.ps1 budget               # how many are left, or "unlimited"
+.\pn-control.ps1 budget -Add 2        # top up, even while a batch is running
+.\pn-control.ps1 budget -Batches 0    # finish the current batch, start no other
+.\pn-control.ps1 budget -Clear        # unlimited again
+```
+
+- **Only a batch that reaches `done` spends budget.** Idle polls, transient retries and an
+  abandoned batch spend nothing. A batch whose every album was ceded to another pipeline still
+  reaches `done`, so it counts.
+- **Checked only between batches.** A batch in flight always finishes, including one that was
+  already running when the budget was set; it counts.
+- **When the last batch completes** the log says `batch budget spent after batch <id>`, one
+  ntfy alert goes out, and the watcher exits. The scheduled task's 5-minute watchdog restarts
+  it, and each restart logs `batch budget spent (N of N), stopping` and exits again with no
+  further alert, the same log noise a drained watcher makes. `status` says
+  `STOPPED - batch budget spent`.
+- **A spent budget stops `start`**: it refuses and says how to top up or clear.
+  `start -Batches N` sets a new budget and starts in one step. `enable` never touches it.
+- **Two accepted edges.** `-Batches N` is measured from the watcher's count, so a set landing at
+  the very moment a batch completes can grant one batch fewer (`-Add` has no such race). A
+  watcher that dies in the instant between a batch reaching `done` and counting it lets one
+  extra batch run.
+- State lives in `StateDir\batch-budget` (written only by `pn-control.ps1`) and
+  `StateDir\batch-budget-spent` (written only by the watcher, a lifetime count). A corrupt
+  `batch-budget` reads as **no budget**, with one `WARN`, never as zero.
+
 ## First run
 
 Run it against mocks before pointing it at the real servers:

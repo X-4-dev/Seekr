@@ -384,6 +384,20 @@ function Start-PnPipeline {
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Message 'drained, stopping'
                     break
                 }
+
+                # THE BATCH BUDGET, checked here and only here: BETWEEN batches, never between
+                # phases, so a batch in flight always finishes -- including one already running
+                # when the budget was set. `break`, like drain, so the finally releases the
+                # mutex and clears the heartbeat. NO alert: the watchdog restarts a spent
+                # watcher every five minutes and each restart lands here. The alert went out
+                # once, on the count that emptied the budget, below.
+                $budget = Get-PnBatchBudget -Config $Config
+                if ($budget.Active -and $budget.Remaining -le 0) {
+                    Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' `
+                        -Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"
+                    break
+                }
+
                 $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet `
                                             -Fleet $fleet -Now (Get-Date)
                 if (-not $a.Success) {
@@ -416,6 +430,26 @@ function Start-PnPipeline {
             }
 
             $r = Invoke-PnBatchCycle -Config $Config -TransferSet $transferSet -Worker $worker -Manifest $manifest
+
+            # COUNT a batch that reached 'done', and nothing else: terminal, systemic,
+            # transient and drained all come back Success $false. Before the alert flush
+            # below, so a budget-spent alert leaves on this tick. A count that cannot be
+            # written costs, at worst, one extra batch -- never a stopped pipeline.
+            if ($r.Success) {
+                try {
+                    $spend = Add-PnBatchSpent -Config $Config -BatchId ([string]$manifest.BatchId)
+                    if ($spend.JustSpent) {
+                        Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' -Batch $manifest.BatchId `
+                            -Message "batch budget spent after batch $($manifest.BatchId); the watcher stops before assembling another"
+                        Add-PnPendingAlert -Config $Config -Message ("Batch budget spent ($($spend.Budget.Used) of $($spend.Budget.Allotted)) " +
+                            "after batch $($manifest.BatchId); the watcher has stopped. Top up: pn-control.ps1 budget -Add N")
+                    }
+                }
+                catch {
+                    Write-PnLog -Config $Config -Level 'WARN' -Event 'budget' -Batch $manifest.BatchId `
+                        -Message "could not count batch $($manifest.BatchId) against the batch budget: $($_.Exception.Message)"
+                }
+            }
 
             # A drain that came due mid-batch. Same exit as the between-batches one below,
             # and deliberately the same log line, because to an operator it is the same

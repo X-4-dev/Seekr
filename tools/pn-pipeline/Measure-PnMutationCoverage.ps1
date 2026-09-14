@@ -59,7 +59,11 @@
         Takes about ten minutes: every mutation runs five test files.
 #>
 [CmdletBinding()]
-param()
+param(
+    # A regex over mutation NAMES: run only those, e.g. -Only 'budget'. The unkillable-tests
+    # report is skipped when set -- it is about $tests as a whole and means nothing for a subset.
+    [string]$Only
+)
 
 $ErrorActionPreference = 'Stop'
 $mod = $PSScriptRoot
@@ -75,6 +79,9 @@ $CR = Join-Path $mod 'Private\ClaimsRemote.ps1'
 $LO = Join-Path $mod 'Private\ClaimsLocal.ps1'
 $CF = Join-Path $mod 'Private\ClaimFlow.ps1'
 $AL = Join-Path $mod 'Private\Albums.ps1'
+$BU = Join-Path $mod 'Private\Budget.ps1'
+$SP = Join-Path $mod 'Public\Start-PnPipeline.ps1'
+$CT = Join-Path $mod 'pn-control.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -91,6 +98,8 @@ $tPull   = @((Join-Path $mod 'tests\PullChunks.Tests.ps1'),
 $tShip   = @(Join-Path $mod 'tests\ShipExclusive.Tests.ps1')
 $tShipSh = @(Join-Path $mod 'tests\ShipShell.Tests.ps1')
 $tSweep  = @(Join-Path $mod 'tests\ShipSweep.Tests.ps1')
+# The batch budget (2.32.0).
+$tBudget = @(Join-Path $mod 'tests\BatchBudget.Tests.ps1')
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -103,7 +112,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT 2>$null)
 if ($dirty.Count -gt 0) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -118,7 +127,7 @@ if ($dirty.Count -gt 0) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -277,7 +286,27 @@ $mutations = @(
     @{ F=$P;  N='a failed ship sweep fails Assemble';  From='-Message "ship temporary sweep failed: $($_.Exception.Message)"'; To='-Message "x"; throw'; Tests=$tSweep }
     @{ F=$T;  N='WinSCP RemoveShipTemp looks inside the album'; From='$temp = $remote.Substring(0, $remote.LastIndexOf(''/'')) + ''/'' + $TempLeaf'; To='$temp = $remote + ''/'' + $TempLeaf'; Tests=$tShipSh }
     @{ F=$T;  N='WinSCP sweep counts the sentinel';    From='Where-Object { $_ -match ''/\.pn-ship\+'' }).Count'; To='Where-Object { $_ -ne '''' }).Count'; Tests=$tShipSh }
+
+    # ------------------------------------------------------------- batch budget (2.32.0)
+    @{ F=$SP; N='budget: the watcher never checks it';          From='if ($budget.Active -and $budget.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+    @{ F=$SP; N='budget: a failed batch is counted';            From='if ($r.Success) {'; To='if ($true) {'; Tests=$tBudget }
+    @{ F=$SP; N='budget: every restart alerts';                 From='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"'; To='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
+    @{ F=$BU; N='budget: the same batch is counted twice';      From='if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {'; To='if ($false) {'; Tests=$tBudget }
+    @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0)'; To='JustSpent = $false'; Tests=$tBudget }
+    @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
+    @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
+    @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
+    @{ F=$I;  N='budget: enable wipes it'
+       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-Host 'Pipeline enabled.'"
+       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
+       Tests=$tBudget }
+    @{ F=$CT; N='budget: start ignores a spent budget';         From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
 )
+
+if ($Only) {
+    $mutations = @($mutations | Where-Object { $_.N -match $Only })
+    if ($mutations.Count -eq 0) { throw "-Only '$Only' matches no mutation name." }
+}
 
 $killed = @{}
 $rows   = @()
@@ -320,8 +349,12 @@ finally {
     Write-Progress -Activity 'Mutation testing' -Completed
 }
 
-$all   = @((Invoke-Pester -Path $tests -PassThru -Output None).Tests | ForEach-Object { $_.ExpandedName })
-$never = @($all | Where-Object { -not $killed.ContainsKey($_) })
+$all   = @()
+$never = @()
+if (-not $Only) {
+    $all   = @((Invoke-Pester -Path $tests -PassThru -Output None).Tests | ForEach-Object { $_.ExpandedName })
+    $never = @($all | Where-Object { -not $killed.ContainsKey($_) })
+}
 $bad   = @($rows | Where-Object { $_.Result -notlike 'killed*' })
 
 Write-Host ''

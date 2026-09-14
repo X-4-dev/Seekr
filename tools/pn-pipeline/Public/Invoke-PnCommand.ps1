@@ -310,7 +310,15 @@ function Invoke-PnCommand {
             # 2026-08-27 expensive, so status names them and their ids.
             $abandoned = @(Get-PnAbandonedBatch -Config $Config)
 
+            # The batch budget, read here so `status`, `watch` and pn-control see one answer.
+            $budget = Get-PnBatchBudget -Config $Config
+
             return [PSCustomObject]@{
+                BudgetActive     = $budget.Active
+                BudgetGranted    = $budget.Granted
+                BudgetAllotted   = $budget.Allotted
+                BudgetRemaining  = $budget.Remaining
+                BatchesCompleted = $budget.Spent
                 Enabled     = (Get-PnEnabled -Config $Config)
                 Draining    = (Get-PnDrainRequested -Config $Config)
                 BatchId     = $batchId
