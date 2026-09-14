@@ -526,6 +526,17 @@ computer name). Nothing else is shared or coordinated: exclusion lives on the st
   the setting trades wasted transfer against held space.
 - **Failures.** An album no box can pull goes to `<CompletedPath>/.pn-failed/<date>/` and is
   deleted after `StackFailedRetentionDays`.
+- **A stack that refuses claims** is left out of the batch, so the other stacks fill it. It is
+  refused when the stack lacks the shell tools claims need, when another box's token owns this
+  box's `PipelineName` there, or when a claim on it copied instead of renaming. The first two are
+  re-checked after 1, 2, 5, 10, 15 and 30 minutes (at the first Assemble after each), and if still
+  refused after that, not again until the watcher restarts. A copied claim is never re-checked
+  during a run, because checking it means making a real claim that could copy again. A probe
+  that gets no answer at all is an outage, not a refusal: it is asked again at the next Assemble
+  and never counts toward giving up. The log says `source '<name>' was NOT gathered from` at
+  each check; ntfy alerts when the refused set changes, when re-checks give up, and when a stack
+  works again. All of it is in the watcher's memory: **stop and start the watcher to try every
+  stack again at once.**
 
 `.\pn-pipeline.ps1 claims` shows every box's claims and `.pn-failed` entries;
 `.\pn-pipeline.ps1 release-claims -Pipeline <name> [-Force]` releases sooner than the

@@ -157,7 +157,9 @@ function Get-PnBatchSelection {
         [long]$BytesSoFar = 0,
         # Source -> $true when any pipeline holds claims or committed content on it. Such a
         # host is NOT drained, whatever its listing says (claims spec 5.9).
-        [hashtable]$ClaimHeld = @{}
+        [hashtable]$ClaimHeld = @{},
+        # Sources whose claims are refused for this box this Assemble. See the loop below.
+        [string[]]$ClaimRefused = @()
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -194,13 +196,18 @@ function Get-PnBatchSelection {
     $maxB     = [long]$Config.BatchMaxGB * 1GB
 
     foreach ($name in @($TransferSet.SourceNames())) {
-        # THE ONLY LEGITIMATE EXCLUSION, and it is not -OnlySources wearing a hat. An
-        # -OnlySources filter excludes a source because a flag says so; -RetiredSources
-        # excludes one because its stack announced it was leaving and PN then FINISHED
-        # with it -- drained it, or twice failed to reach it. Nothing else may ever be
-        # filtered here: `enabled`, an operator pause and a closed disk gate all leave
-        # albums on a stack that only PN can move.
+        # TWO LEGITIMATE EXCLUSIONS, and neither is -OnlySources wearing a hat. -RetiredSources
+        # excludes a stack that announced it was leaving and PN then FINISHED with -- drained
+        # it, or twice failed to reach it. Nothing else may be filtered here: `enabled`, an
+        # operator pause and a closed disk gate all leave albums on a stack that only PN can
+        # move.
         if ($RetiredSources -contains $name) { continue }
+        # -ClaimRefused excludes a stack THIS BOX may take nothing from (its claims are refused).
+        # Selecting its albums only filled the batch with albums the claim step then dropped,
+        # and when it came first it took the whole batch every time and starved every healthy
+        # stack (2026-09-14). The refusal is logged and alerted by Assemble, so nothing is
+        # hidden; and a source never visited here is never concluded empty, so never drained.
+        if ($ClaimRefused -contains $name) { continue }
 
         # Room left, measured across the union so far. Nothing to gain from opening a
         # session to the next source once the batch is already full.

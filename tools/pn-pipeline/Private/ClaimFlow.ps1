@@ -55,6 +55,47 @@ function Get-PnClaimCap {
     return $cap
 }
 
+# THE REFUSAL BACKOFF (operator decisions 2026-09-14). MODULE STATE, so it lives exactly as
+# long as the watcher process: a stop and restart forgets every refusal and tries each stack
+# again, and one refused again is excluded again.
+#   PnClaimRefusals  source name -> { Reason; Failures; Minutes; NextCheck; GaveUp; Outage }
+$script:PnClaimRefusals = @{}
+# Minutes until the re-check after the 1st, 2nd, ... refusal in a row. After the last one
+# fails too, the stack is not re-checked again this run.
+$script:PnClaimRecheckMinutes = @(1, 2, 5, 10, 15, 30)
+
+function Register-PnClaimRefusal {
+    <#
+        A CHECK refused this stack: count the refusal and schedule the next check. Returns the
+        entry. Only a VERDICT comes here -- an outage is not one (see Invoke-PnClaimMaintenance)
+        -- and a copied claim never does: re-checking that means making a real claim that could
+        copy again, so it stays off for the run through PnClaimUnsafe instead.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Context,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $when = Get-Date
+    if ($Context.PSObject.Properties['Now']) { $when = [datetime]$Context.Now }
+    $failures = 1
+    if ($script:PnClaimRefusals.ContainsKey($Name)) { $failures = [int]$script:PnClaimRefusals[$Name].Failures + 1 }
+    $steps   = @($script:PnClaimRecheckMinutes)
+    $gaveUp  = ($failures -gt $steps.Count)
+    $minutes = 0
+    $next    = [datetime]::MaxValue
+    if (-not $gaveUp) {
+        $minutes = [int]$steps[$failures - 1]
+        $next    = $when.AddMinutes($minutes)
+    }
+    $entry = [PSCustomObject]@{
+        Reason = $Reason; Failures = $failures; Minutes = $minutes; NextCheck = $next; GaveUp = $gaveUp; Outage = $false }
+    $script:PnClaimRefusals[$Name] = $entry
+    if ($Context.PSObject.Properties['Checked']) { $Context.Checked[$Name] = $entry }
+    return $entry
+}
+
 function Invoke-PnClaimMaintenance {
     <#
         Assemble step 1-2 (spec 5.4). Runs only with no active batch, so:
@@ -69,9 +110,14 @@ function Invoke-PnClaimMaintenance {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][object]$TransferSet,
-        [string[]]$RetiredSources = @()
+        [string[]]$RetiredSources = @(),
+        # The Assemble's clock: the refusal backoff is measured on it.
+        [datetime]$Now = (Get-Date)
     )
-    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{} }
+    # Refused: every stack this box takes nothing from this Assemble, which selection excludes.
+    # Checked: the ones a CHECK refused this time (name -> entry) -- the only ones logged, so a
+    # stack still backing off is refused silently.
+    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = $Now }
     $cap        = Get-PnClaimCap -Config $Config
     $releaseMin = [int]$Config['ClaimReleaseMinutes']
     $retention  = [int]$Config['StackFailedRetentionDays']
@@ -94,10 +140,36 @@ function Invoke-PnClaimMaintenance {
             $ctx.Held[$name] = $true
             continue
         }
+        # BACKING OFF: refused by an earlier check whose re-check is not due yet, or whose
+        # re-checks ran out this run. Not probed, not selected, still held, not logged again.
+        $prior = $null
+        if ($script:PnClaimRefusals.ContainsKey([string]$name)) { $prior = $script:PnClaimRefusals[[string]$name] }
+        if ($null -ne $prior -and ($prior.GaveUp -or $Now -lt $prior.NextCheck)) {
+            $ctx.Refused[$name] = $prior.Reason
+            $ctx.Held[$name] = $true
+            continue
+        }
+        # A RE-CHECK MUST ASK AGAIN. The WinSCP seam caches a negative capability verdict for
+        # the life of the transfer, so without this every re-check would read the old 'no'.
+        if ($null -ne $prior -and $t.PSObject.Properties['ClaimCapable']) { $t.ClaimCapable = $null }
+
         $supported = $false
         try { $supported = [bool]$t.SupportsClaims() } catch { $supported = $false }
         if (-not $supported) {
-            $ctx.Refused[$name] = 'cannot claim: the source has no remote shell with GNU mv -T, stat -c, touch -c, find -mmin, date -d and du -sb'
+            # AN OUTAGE IS NOT A VERDICT. SupportsClaims answers false WITHOUT caching when the
+            # probe got no reply. Counting that toward the give-up would shut a healthy stack out
+            # for the rest of the run after an hour-long network blip, so an outage is refused
+            # for this Assemble only and asked again at the next.
+            $verdict = (-not $t.PSObject.Properties['ClaimCapable']) -or ($null -ne $t.ClaimCapable)
+            if ($verdict) {
+                $ctx.Refused[$name] = 'cannot claim: the source has no remote shell with GNU mv -T, stat -c, touch -c, find -mmin, date -d and du -sb'
+                $null = Register-PnClaimRefusal -Context $ctx -Name $name -Reason $ctx.Refused[$name]
+            }
+            else {
+                $ctx.Refused[$name] = 'cannot claim: the claim capability probe got no answer'
+                $ctx.Checked[$name] = [PSCustomObject]@{
+                    Reason = $ctx.Refused[$name]; Failures = 0; Minutes = 0; NextCheck = $Now; GaveUp = $false; Outage = $true }
+            }
             $ctx.Held[$name] = $true
             continue
         }
@@ -110,10 +182,18 @@ function Invoke-PnClaimMaintenance {
                 $ctx.Refused[$name] = ("pipeline name collision: '$($id.Name)' on this stack is owned by $($own.Detail), " +
                                        "not this box's token. Give each box its own PipelineName.")
                 $ctx.Held[$name] = $true
+                $null = Register-PnClaimRefusal -Context $ctx -Name $name -Reason $ctx.Refused[$name]
                 continue
             }
             if ($own.Status -eq 'no-root') { continue }   # selection reports the unreachable root
             $ctx.Capable[$name] = $true
+            if ($null -ne $prior) {
+                [void]$script:PnClaimRefusals.Remove([string]$name)
+                Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message (
+                    "claiming on '$name' works again after $($prior.Failures) refusal(s); it is gathered from again")
+                Add-PnPendingAlert -Config $Config -Message (
+                    "Claiming on '$name' works again after $($prior.Failures) refusal(s); its albums are gathered again.")
+            }
 
             $back = @($own.Released | Where-Object { $_.Verdict -eq 'RELEASED' })
             if ($back.Count -gt 0) {
@@ -257,6 +337,7 @@ function Invoke-PnAssembleClaims {
                             @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
         if ($r.Status -eq 'owner') {
             $Context.Refused[$src] = "pipeline name collision: '$($Context.Identity.Name)' is owned by $($r.Detail) on this stack"
+            $null = Register-PnClaimRefusal -Context $Context -Name $src -Reason $Context.Refused[$src]
         }
         elseif ($r.Status -ne 'ok') {
             Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Message "claiming on '$src' failed: $($r.Status) $($r.Detail)"
@@ -322,7 +403,8 @@ function Invoke-PnAssembleRefill {
     }
 
     $again = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -RetiredSources $RetiredSources `
-                                  -ClaimHeld $Context.Held -TracksSoFar $wonTracks -BytesSoFar $wonBytes
+                                  -ClaimHeld $Context.Held -TracksSoFar $wonTracks -BytesSoFar $wonBytes `
+                                  -ClaimRefused @($Context.Refused.Keys)
 
     # The retry source and unclaimed sources are listed again; never take one album twice.
     $taken = @{}
@@ -383,9 +465,23 @@ function Write-PnClaimRefusals {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][object]$Context)
     $keys = @($Context.Refused.Keys | Sort-Object)
-    foreach ($k in $keys) {
+    # LOGGED WHEN A CHECK REFUSED IT, not on every Assemble it spends backing off: a refused
+    # stack is excluded while the pipeline carries on, so a line per batch would be noise, and
+    # the set-change alert below already covers a refusal that persists.
+    $checked = @{}
+    if ($Context.PSObject.Properties['Checked'] -and $null -ne $Context.Checked) { $checked = $Context.Checked }
+    foreach ($k in @($checked.Keys | Sort-Object)) {
+        $e = $checked[$k]
+        $next = "next check in $($e.Minutes) min"
+        if ($e.Outage) { $next = 'it did not answer, so it is asked again at the next Assemble' }
+        elseif ($e.GaveUp) { $next = 'not checked again until the watcher restarts' }
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Message (
-            "source '$k' was NOT gathered from: $($Context.Refused[$k])")
+            "source '$k' was NOT gathered from: $($e.Reason); $next")
+        if ($e.GaveUp) {
+            Add-PnPendingAlert -Config $Config -Message (
+                "Stopped re-checking claims on '$k' after $($e.Failures) refusal(s) in a row; its albums are not gathered " +
+                "until the watcher restarts. Last reason: $($e.Reason)")
+        }
     }
     $sig = (@($keys | ForEach-Object { "$_=$($Context.Refused[$_])" }) -join '|')
     if ($sig -ne $script:PnLastClaimRefused) {

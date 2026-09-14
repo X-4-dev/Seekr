@@ -97,7 +97,7 @@ function Invoke-PnAssemblePhase {
     # orphaned claims go back, other pipelines' stale ones are released and .pn-failed
     # expires -- before anything is listed, so what it frees is in THIS batch.
     try {
-        $claimCtx = Invoke-PnClaimMaintenance -Config $Config -TransferSet $TransferSet -RetiredSources $retiredNames
+        $claimCtx = Invoke-PnClaimMaintenance -Config $Config -TransferSet $TransferSet -RetiredSources $retiredNames -Now $Now
     }
     catch {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "claim maintenance failed: $($_.Exception.Message)")
@@ -126,7 +126,7 @@ function Invoke-PnAssemblePhase {
     try {
         $picked = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet `
                                        -OnProgress $onProgress -RetiredSources $retiredNames `
-                                       -ClaimHeld $claimCtx.Held
+                                       -ClaimHeld $claimCtx.Held -ClaimRefused @($claimCtx.Refused.Keys)
     }
     catch { return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message "list failed: $($_.Exception.Message)") }
 

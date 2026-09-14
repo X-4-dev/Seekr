@@ -42,6 +42,9 @@ BeforeAll {
 
 Describe 'Assemble claims what it selects' {
     BeforeEach {
+        # Refusals live for the WATCHER PROCESS, and a Pester run is one process: a stack refused
+        # by one test would still be backing off in the next, and its albums dropped as refused.
+        InModuleScope PnPipeline { $script:PnClaimRefusals = @{}; $script:PnClaimUnsafe = @{}; $script:PnLastClaimRefused = '' }
         $script:root  = Join-Path $TestDrive ('a' + [guid]::NewGuid().ToString('n').Substring(0, 8))
         $script:cfg   = New-ClaimFleetConfig -Root $script:root
         $script:stack = $script:cfg.Sources[0].LocalCompletedRoot
@@ -111,7 +114,9 @@ Describe 'Assemble claims what it selects' {
         New-Item -ItemType Directory -Path (Join-Path $script:stack ('.pn-claim\pnA\.owner-' + ('f' * 32))) -Force | Out-Null
         $r = Invoke-ClaimAssemble -Config $script:cfg
         $r.Success | Should -BeFalse
-        $r.Outcome | Should -Be 'transient'
+        # IDLE, not transient (2026-09-14): a refused stack is kept out of selection, so with
+        # it the only source there is nothing to assemble. 'transient' repeated every poll.
+        $r.Outcome | Should -Be 'idle'
         (Get-ClaimLog -Config $script:cfg) | Should -Match "source 'stack1' was NOT gathered from"
         Test-Path -LiteralPath (Join-Path $script:stack 'Artist1\Album\01.mp3') | Should -BeTrue
     }

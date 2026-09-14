@@ -85,6 +85,7 @@ $AL = Join-Path $mod 'Private\Albums.ps1'
 $BU = Join-Path $mod 'Private\Budget.ps1'
 $SP = Join-Path $mod 'Public\Start-PnPipeline.ps1'
 $CT = Join-Path $mod 'pn-control.ps1'
+$BT = Join-Path $mod 'Private\Batch.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -103,6 +104,9 @@ $tShipSh = @(Join-Path $mod 'tests\ShipShell.Tests.ps1')
 $tSweep  = @(Join-Path $mod 'tests\ShipSweep.Tests.ps1')
 # The batch budget (2.32.0).
 $tBudget = @(Join-Path $mod 'tests\BatchBudget.Tests.ps1')
+# Claim refusals: excluded from selection, re-checked on a backoff (2026-09-14).
+$tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
+              (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -115,7 +119,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -130,7 +134,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -306,6 +310,15 @@ $mutations = @(
        To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
        Tests=$tBudget }
     @{ F=$CT; N='budget: start ignores a spent budget';         From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+
+    # ------------------------------------------------ claim refusal backoff (2026-09-14)
+    @{ F=$BT; N='refusal: selection still picks a refused stack'; From='if ($ClaimRefused -contains $name) { continue }'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the backoff is ignored';             From='if ($null -ne $prior -and ($prior.GaveUp -or $Now -lt $prior.NextCheck)) {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: giving up is ignored';               From='($prior.GaveUp -or $Now -lt $prior.NextCheck)'; To='($Now -lt $prior.NextCheck)'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the schedule never steps';           From='$minutes = [int]$steps[$failures - 1]'; To='$minutes = [int]$steps[0]'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a re-check trusts the cached no';    From='if ($null -ne $prior -and $t.PSObject.Properties[''ClaimCapable'']) { $t.ClaimCapable = $null }'; To='$null = $prior'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: a recovered stack is not forgotten'; From='[void]$script:PnClaimRefusals.Remove([string]$name)'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: an outage counts toward giving up';  From='$verdict = (-not $t.PSObject.Properties[''ClaimCapable'']) -or ($null -ne $t.ClaimCapable)'; To='$verdict = $true'; Tests=$tRefusal }
 )
 
 if ($Only) {
