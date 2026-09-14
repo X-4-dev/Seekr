@@ -1101,19 +1101,29 @@ function Invoke-PnShipPhase {
     # pre-2.31.0 way rather than failing the phase.
     $shipName = ''
     $shipTok  = ''
+    $shipIdProblem = ''
     try {
         $shipId   = Get-PnPipelineIdentity -Config $Config
         $shipName = [string]$shipId.Name
         $shipTok  = [string]$shipId.Token
     }
-    catch { $shipName = ''; $shipTok = '' }
+    catch { $shipName = ''; $shipTok = ''; $shipIdProblem = $_.Exception.Message }
     $canRename = $false
-    if ($shipName -and $Transfer.PSObject.Methods['SupportsClaims']) {
-        try { $canRename = [bool]$Transfer.SupportsClaims() } catch { $canRename = $false }
-        if (-not $canRename) {
+    # SHIPPING WITHOUT THE GUARD IS A WARN, NEVER AN ALERT (operator, 2026-09-14) -- but never
+    # silent either. A transfer without the probe (a test fake) says nothing: it never had a guard.
+    if ($Transfer.PSObject.Methods['SupportsClaims']) {
+        if (-not $shipName) {
             Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId -Message (
-                'the destination cannot run the atomic-rename probe, so this pass ships directly into place; ' +
-                'two pipelines shipping one Artist\Album at the same moment could merge them')
+                "the pipeline identity could not be read ($shipIdProblem), and the ship temporaries are named by it, " +
+                'so this pass ships directly into place; two pipelines shipping one Artist\Album at the same moment could merge them')
+        }
+        else {
+            try { $canRename = [bool]$Transfer.SupportsClaims() } catch { $canRename = $false }
+            if (-not $canRename) {
+                Write-PnLog -Config $Config -Level 'WARN' -Event 'ship' -Batch $Manifest.BatchId -Message (
+                    'the destination cannot run the atomic-rename probe, so this pass ships directly into place; ' +
+                    'two pipelines shipping one Artist\Album at the same moment could merge them')
+            }
         }
     }
     $shipIndex = @{}

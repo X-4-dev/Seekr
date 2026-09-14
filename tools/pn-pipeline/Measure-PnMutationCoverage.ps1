@@ -280,6 +280,7 @@ $mutations = @(
     # replaces every occurrence. ShipShell's tests need Git Bash, and its RemoveShipTemp tests
     # the WinSCP assembly -- without them they SKIP and those mutations survive falsely.
     @{ F=$P;  N='Ship never hands out a temp leaf';                    From='if ($canRename) {'; To='if ($false) {'; Tests=$tShip }
+    @{ F=$P;  N='fallback: an unreadable identity ships silently';     From='        if (-not $shipName) {'; To='        if ($false) {'; Tests=$tShip }
     @{ F=$T;  N='work block reads a same-named release as our partial'; From='(-not $ownSize.ContainsKey($nm)) -or ($ownSize[$nm] -ne $_.Length) })'; To='(-not $ownSize.ContainsKey($nm)) })'; Tests=$tShip }
     @{ F=$T;  N='Local seam reads a same-named release as our partial'; From='(-not $ownSizes.ContainsKey($nm)) -or ($ownSizes[$nm] -ne $_.Length) })'; To='(-not $ownSizes.ContainsKey($nm)) })'; Tests=$tShip }
     @{ F=$AL; N='sweep command drops the token';      From='-name ''.pn-ship+$PipelineName+$tok+*'' -prune'; To='-name ''.pn-ship+$PipelineName+*'' -prune'; Tests=@($tShip + $tShipSh) }

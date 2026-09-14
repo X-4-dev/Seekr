@@ -356,6 +356,67 @@ Describe 'Ship removes a quarantined album''s temp' {
     }
 }
 
+Describe 'Ship says when it ships without the guard' {
+    It 'logs a WARN, not silence, when the pipeline identity cannot be read' {
+        # Operator decision 2026-09-14: shipping without the exclusive guard is a WARN, not an
+        # alert. The probe failure already warned; an identity that would not load fell back
+        # with no line at all, so the guard could be off with nothing anywhere to say so.
+        $root = Join-Path $TestDrive ('si' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $completed = Join-Path $root 'completed'
+        $cfg = @{
+            Root = $root
+            BatchesDir = (Join-Path $root 'batches'); FailedDir = (Join-Path $root 'failed')
+            StateDir = (Join-Path $root 'state'); LogDir = (Join-Path $root 'logs')
+            PnInputDir = (Join-Path $root '2process'); PnOutputDir = (Join-Path $root 'processed')
+            LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
+            BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5; DiskMarginGB = 0
+            StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
+            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
+        }
+        foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
+            New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
+        }
+        $album = Join-Path $completed 'Artist\One'
+        New-Item -ItemType Directory -Path $album -Force | Out-Null
+        ('a' * 40) | Set-Content (Join-Path $album '01.flac') -NoNewline
+
+        $leaves = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            $w = New-PnWorker   -Config $c -Kind 'Mock'
+            $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+            Invoke-PnPullPhase    -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+            Invoke-PnStagePhase   -Config $c -Manifest $a.Manifest              | Out-Null
+            Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest   | Out-Null
+            Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest              | Out-Null
+
+            # From here on the identity will not load, as with an unwritable StateDir.
+            Mock Get-PnPipelineIdentity { throw 'the state directory is not writable' }
+            $script:idLeaves = New-Object System.Collections.ArrayList
+            $fake = [PSCustomObject]@{}
+            $fake | Add-Member -MemberType ScriptMethod -Name SupportsClaims -Value { $true }
+            $fake | Add-Member -MemberType ScriptMethod -Name PushAlbums -Value {
+                param([object[]]$Items, [scriptblock]$OnItemDone)
+                $out = foreach ($i in @($Items)) {
+                    $leaf = ''
+                    if ($i.PSObject.Properties['TempLeaf']) { $leaf = [string]$i.TempLeaf }
+                    [void]$script:idLeaves.Add($leaf)
+                    [PSCustomObject]@{ RelPath = $i.RelPath; Success = $true }
+                }
+                return @($out)
+            }
+            $null = Invoke-PnShipPhase -Config $c -Transfer $fake -Manifest $a.Manifest
+            @($script:idLeaves)
+        }
+        @($leaves) | Should -Be @('') -Because 'without an identity there is no temp name, so it ships the old way'
+        $warn = @(Get-Content -LiteralPath (Join-Path $cfg.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") |
+                  Where-Object { $_ -match "`tWARN`tship`t" -and $_ -match 'pipeline identity could not be read' })
+        $warn.Count | Should -Be 1
+        $warn[0] | Should -Match 'the state directory is not writable'
+    }
+}
+
 Describe 'Ship switches the guard on' {
     It 'hands every album its temp leaf when the destination can rename' {
         # Nothing else proves this. Every test above drives a seam directly, and a Ship that
