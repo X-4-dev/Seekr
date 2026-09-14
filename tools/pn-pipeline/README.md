@@ -440,8 +440,9 @@ which it stops on its own.
   it, and each restart logs `batch budget spent (N of N), stopping` and exits again with no
   further alert, the same log noise a drained watcher makes. `status` says
   `STOPPED - batch budget spent`.
-- **A spent budget stops `start`**: it refuses and says how to top up or clear.
-  `start -Batches N` sets a new budget and starts in one step. `enable` never touches it.
+- **`start` after a spent budget runs without a limit**: it clears the spent budget and
+  starts, in one command. `start -Batches N` sets a new budget and starts instead. A budget
+  that still has batches left is kept by a plain `start`. `enable` never touches it.
 - **Two accepted edges.** `-Batches N` is measured from the watcher's count, so a set landing at
   the very moment a batch completes can grant one batch fewer (`-Add` has no such race). A
   watcher that dies in the instant between a batch reaching `done` and counting it lets one

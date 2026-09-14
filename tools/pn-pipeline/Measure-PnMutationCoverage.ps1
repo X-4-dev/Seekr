@@ -316,7 +316,7 @@ $mutations = @(
        From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-Host 'Pipeline enabled.'"
        To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
        Tests=$tBudget }
-    @{ F=$CT; N='budget: start ignores a spent budget';         From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+    @{ F=$CT; N='budget: start leaves a spent budget in place';       From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
 
     # ------------------------------------------------ pipeline identity (2026-09-14)
     @{ F=$CL; N='identity: the token ignores the hostname';    From='("pn-pipeline-token:$machine")'; To='("pn-pipeline-token:")'; Tests=$tIdentity }

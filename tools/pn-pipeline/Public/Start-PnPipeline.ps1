@@ -442,7 +442,7 @@ function Start-PnPipeline {
                         Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' -Batch $manifest.BatchId `
                             -Message "batch budget spent after batch $($manifest.BatchId); the watcher stops before assembling another"
                         Add-PnPendingAlert -Config $Config -Message ("Batch budget spent ($($spend.Budget.Used) of $($spend.Budget.Allotted)) " +
-                            "after batch $($manifest.BatchId); the watcher has stopped. Top up: pn-control.ps1 budget -Add N")
+                            "after batch $($manifest.BatchId); the watcher has stopped. Continue without a limit: pn-control.ps1 start, or top up: pn-control.ps1 budget -Add N")
                     }
                 }
                 catch {

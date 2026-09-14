@@ -431,11 +431,24 @@ Describe 'pn-control.ps1 budget through powershell.exe -File' {
         $r.Text | Should -Match 'STOPPED - batch budget spent'
     }
 
-    It 'start refuses a spent budget before enabling or touching the task' {
+    It 'start with no -Batches clears a SPENT budget and starts without a limit' {
+        # Operator, 2026-09-14: "it should stop after n batches, but it should then be able to
+        # immediately start without a batch count rather than hanging up on an exhausted
+        # budget". start used to refuse, and the way on was two commands (budget -Clear, start).
         $null = Invoke-Control -Arguments @('budget', '-Batches', '0', '-ConfigPath', $script:cfg.Path)
         $r = Invoke-Control -Arguments @('start', '-ConfigPath', $script:cfg.Path)
-        $r.Text | Should -Match 'the batch budget is spent'
-        $r.Text | Should -Not -Match 'Register-PnScheduledTask' -Because 'the refusal comes before the scheduled task is looked up'
-        (Invoke-PnCommand -ConfigPath $script:cfg.Path -Command 'status').Enabled | Should -BeFalse
+        $r.Text | Should -Match 'budget .*cleared'
+        Test-Path -LiteralPath $script:budgetFile | Should -BeFalse -Because 'unlimited is the absence of the budget file'
+        $r.Text | Should -Match 'Register-PnScheduledTask' -Because 'start carried on to the scheduled task (a bogus one here)'
+        (Invoke-PnCommand -ConfigPath $script:cfg.Path -Command 'status').Enabled | Should -BeTrue
+    }
+
+    It 'start with no -Batches keeps a budget that still has batches left' {
+        $null = Invoke-Control -Arguments @('budget', '-Batches', '2', '-ConfigPath', $script:cfg.Path)
+        $r = Invoke-Control -Arguments @('start', '-ConfigPath', $script:cfg.Path)
+        $r.Text | Should -Not -Match 'budget .*cleared'
+        $left = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } { param($p) Get-PnBatchBudget -Config (Get-PnConfig -Path $p) }
+        $left.Active | Should -BeTrue
+        $left.Remaining | Should -Be 2
     }
 }
