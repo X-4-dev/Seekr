@@ -320,6 +320,8 @@ $mutations = @(
     @{ F=$CF; N='refusal: the schedule never steps';           From='$minutes = [int]$steps[$failures - 1]'; To='$minutes = [int]$steps[0]'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a re-check trusts the cached no';    From='if ($null -ne $prior -and $t.PSObject.Properties[''ClaimCapable'']) { $t.ClaimCapable = $null }'; To='$null = $prior'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a recovered stack is not forgotten'; From='[void]$script:PnClaimRefusals.Remove([string]$name)'; To='$null = $name'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: an outage alerts on every changed message'; From='if ($classes.ContainsKey($_)) { $cls = [string]$classes[$_] }'; To='$null = $classes'; Tests=$tRefusal }
+    @{ F=$CF; N='refusal: the claim step keeps an unconfirmed stack'; From='if ($claimable) {'; To='if ($false) {'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a maintenance fault leaves the stack gatherable'; From='if (-not $ctx.Capable.ContainsKey($name)) {'; To='if ($false) {'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: an outage counts toward giving up';  From='$verdict = (-not $t.PSObject.Properties[''ClaimCapable'']) -or ($null -ne $t.ClaimCapable)'; To='$verdict = $true'; Tests=$tRefusal }
 )

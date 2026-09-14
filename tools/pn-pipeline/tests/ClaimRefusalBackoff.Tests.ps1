@@ -154,6 +154,70 @@ Describe 'A refused stack is kept out of selection' {
             Should -Match "source 'stackA' was NOT gathered from: claim maintenance failed"
     }
 
+    It 'alerts ONCE for a fault that persists with a changing message, not on every Assemble' {
+        # The alert fires when the refused set changes, and the set's signature carried each
+        # reason -- which for a fault is the raw exception text. A timeout that reports its
+        # elapsed milliseconds changed the signature on every Assemble and paged every time.
+        $cfg = New-RefusalConfig -Root $script:root
+        InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $script:faultN = 0
+                $set.Source('stackA') | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Force -Value {
+                    param([string]$Name, [string]$Token, [int]$Cap)
+                    $script:faultN++
+                    throw "Connection timed out after $($script:faultN * 1000) ms"
+                }
+                foreach ($m in 0..2) {
+                    $null = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now ([datetime]'2026-09-14T10:00:00').AddMinutes($m)
+                }
+            }
+            finally { $set.Dispose() }
+        }
+        @(Get-StackALines -Config $cfg).Count | Should -Be 3 -Because 'each fault is still logged'
+        @(Get-StackAAlerts -Config $cfg | Where-Object { $_ -match 'Claiming refused' }).Count | Should -Be 1
+    }
+
+    It 'the claim step never keeps albums from a claim-capable stack that maintenance did not confirm' {
+        # Defence in depth behind the maintenance-fault fix: an unconfirmed stack reaching the
+        # claim step by ANY route must not have its albums kept unclaimed.
+        $cfg = New-RefusalConfig -Root $script:root
+        New-PnTestAlbum -Path (Join-Path $cfg.Sources[0].LocalCompletedRoot 'ArtistA\Album')
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $sel = Get-PnBatchSelection -Config $c -TransferSet $set
+                $ctx = [PSCustomObject]@{ Identity = (Get-PnPipelineIdentity -Config $c); Capable = @{}; Refused = @{}
+                                          Held = @{}; Checked = @{}; Now = (Get-Date) }
+                $out = Invoke-PnAssembleClaims -Config $c -TransferSet $set -Units @($sel.Units) -BatchId 'B1' -Context $ctx
+                [PSCustomObject]@{ Selected = @($sel.Units).Count; Kept = @($out.Units).Count; Refused = $ctx.Refused.ContainsKey('stackA') }
+            }
+            finally { $set.Dispose() }
+        }
+        $r.Selected | Should -Be 1
+        $r.Kept | Should -Be 0
+        $r.Refused | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $cfg.Sources[0].LocalCompletedRoot '.pn-claim') | Should -BeFalse -Because 'no claim was attempted'
+    }
+
+    It 'the claim step still passes through albums from a source that does not claim' {
+        # The retry source and any transfer without SupportsClaims: unchanged.
+        $kept = InModuleScope PnPipeline -Parameters @{ r = $script:root } {
+            param($r)
+            $set = [PSCustomObject]@{}
+            $set | Add-Member ScriptMethod Source { param($n) return [PSCustomObject]@{ Name = $n } }
+            $unit = [PSCustomObject]@{
+                Name = 'Artist'; TrackCount = 2; Bytes = [long]200; OldestWrite = (Get-Date)
+                Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 2; Bytes = [long]200; Source = 'plain' }) }
+            $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = (Get-Date) }
+            @((Invoke-PnAssembleClaims -Config @{ StateDir = (Join-Path $r 'state'); LogDir = (Join-Path $r 'logs') } `
+                -TransferSet $set -Units @($unit) -BatchId 'B1' -Context $ctx).Units).Count
+        }
+        $kept | Should -Be 1
+    }
+
     It 'is never reported empty by selection, so it cannot be judged drained' {
         $cfg = New-RefusalConfig -Root $script:root
         New-PnTestAlbum -Path (Join-Path $cfg.Sources[1].LocalCompletedRoot 'ArtistB\Album')

@@ -120,7 +120,9 @@ function Invoke-PnClaimMaintenance {
     # Refused: every stack this box takes nothing from this Assemble, which selection excludes.
     # Checked: the ones a CHECK refused this time (name -> entry) -- the only ones logged, so a
     # stack still backing off is refused silently.
-    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = $Now }
+    # RefusedClass: name -> 'outage' for a refusal whose REASON TEXT varies (a raw exception
+    # message); the alert signature uses the class so a changing message is not a changed set.
+    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = $Now; RefusedClass = @{} }
     $cap        = Get-PnClaimCap -Config $Config
     $releaseMin = [int]$Config['ClaimReleaseMinutes']
     $retention  = [int]$Config['StackFailedRetentionDays']
@@ -170,6 +172,7 @@ function Invoke-PnClaimMaintenance {
             }
             else {
                 $ctx.Refused[$name] = 'cannot claim: the claim capability probe got no answer'
+                $ctx.RefusedClass[$name] = 'outage'
                 $ctx.Checked[$name] = [PSCustomObject]@{
                     Reason = $ctx.Refused[$name]; Failures = 0; Minutes = 0; NextCheck = $Now; GaveUp = $false; Outage = $true }
             }
@@ -278,6 +281,7 @@ function Invoke-PnClaimMaintenance {
             # this Assemble only, never backed off, never given up.
             if (-not $ctx.Capable.ContainsKey($name)) {
                 $ctx.Refused[$name] = "claim maintenance failed: $fault"
+                $ctx.RefusedClass[$name] = 'outage'
                 $ctx.Checked[$name] = [PSCustomObject]@{
                     Reason = $ctx.Refused[$name]; Failures = 0; Minutes = 0; NextCheck = $Now; GaveUp = $false; Outage = $true }
             }
@@ -333,6 +337,26 @@ function Invoke-PnAssembleClaims {
         $albums = @($bySource[$src])
         if ($Context.Refused.ContainsKey($src)) { $refused += $albums.Count; continue }
         if (-not $Context.Capable.ContainsKey($src)) {
+            # UNCONFIRMED IS NOT UNCLAIMED. A source that SUPPORTS claims but was not confirmed
+            # capable this Assemble -- by whatever route it got here -- gives nothing: keeping its
+            # albums would let Pull take them with no claim. Maintenance refuses such stacks
+            # already; this makes the unclaimed path impossible rather than merely unreached.
+            $claimable = $false
+            if ($src -ne $script:PnRetrySource) {
+                try { $claimable = [bool](Test-PnTransferClaims -Transfer $TransferSet.Source($src)) } catch { $claimable = $false }
+            }
+            if ($claimable) {
+                $refused += $albums.Count
+                if (-not $Context.Refused.ContainsKey($src)) {
+                    $Context.Refused[$src] = 'claiming on this stack was not confirmed this Assemble'
+                    if ($Context.PSObject.Properties['RefusedClass']) { $Context.RefusedClass[$src] = 'outage' }
+                    if ($Context.PSObject.Properties['Checked']) {
+                        $Context.Checked[$src] = [PSCustomObject]@{
+                            Reason = $Context.Refused[$src]; Failures = 0; Minutes = 0; NextCheck = (Get-Date); GaveUp = $false; Outage = $true }
+                    }
+                }
+                continue
+            }
             # The retry source and any transfer that does not claim: unchanged behaviour.
             foreach ($a in $albums) { $keep[(Get-PnAlbumIdentity -Source $src -RelPath $a.RelPath)] = $true }
             continue
@@ -498,7 +522,15 @@ function Write-PnClaimRefusals {
                 "until the watcher restarts. Last reason: $($e.Reason)")
         }
     }
-    $sig = (@($keys | ForEach-Object { "$_=$($Context.Refused[$_])" }) -join '|')
+    # By CLASS where one is recorded, not by reason text: a fault's reason is the raw exception
+    # message, and a timeout that reports its elapsed milliseconds changed the signature -- and
+    # paged -- on every Assemble. The alert itself still quotes each reason in full.
+    $classes = @{}
+    if ($Context.PSObject.Properties['RefusedClass'] -and $null -ne $Context.RefusedClass) { $classes = $Context.RefusedClass }
+    $sig = (@($keys | ForEach-Object {
+        $cls = [string]$Context.Refused[$_]
+        if ($classes.ContainsKey($_)) { $cls = [string]$classes[$_] }
+        "$_=$cls" }) -join '|')
     if ($sig -ne $script:PnLastClaimRefused) {
         $script:PnLastClaimRefused = $sig
         if ($keys.Count -gt 0) {
