@@ -351,4 +351,31 @@ Describe 'A refused stack is re-checked on a backoff' {
         $ok.RefusedAfter | Should -BeFalse
         $ok.CapableAfter | Should -BeTrue
     }
+
+    It 'does not read a re-check whose reconcile got no answer as a recovery' {
+        # An empty reply parses as Status 'error'. It used to mark the stack capable, forget its
+        # refusal and alert "works again" on a stack that had not answered at all.
+        $cfg = New-RefusalConfig -Root $script:root
+        New-PnTestAlbum -Path (Join-Path $cfg.Sources[0].LocalCompletedRoot 'ArtistA\Album')
+        Set-ForeignOwner -Config $cfg
+        $null = Invoke-RefusalAssemble -Config $cfg -Now $script:t0
+        Remove-ForeignOwner -Config $cfg
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; n = $script:t0.AddMinutes(1) } {
+            param($c, $n)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $set.Source('stackA') | Add-Member -MemberType ScriptMethod -Name ReconcileOwn -Force -Value {
+                    param([string]$Name, [string]$Token, [int]$Cap)
+                    [PSCustomObject]@{ Status = 'error'; Detail = 'the reply carried no sentinel'; Batches = @(); Released = @(); Left = @() }
+                }
+                $a = Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now $n
+                [PSCustomObject]@{
+                    Sources    = @(@($a.Manifest.Albums) | Where-Object { $_ } | ForEach-Object { [string]$_.Source })
+                    Remembered = $script:PnClaimRefusals.ContainsKey('stackA') }
+            } finally { $set.Dispose() }
+        }
+        @($r.Sources) | Should -Not -Contain 'stackA'
+        $r.Remembered | Should -BeTrue -Because 'an unanswered re-check is neither a recovery nor a new refusal'
+        @(Get-StackAAlerts -Config $cfg | Where-Object { $_ -match 'works again' }).Count | Should -Be 0
+    }
 }

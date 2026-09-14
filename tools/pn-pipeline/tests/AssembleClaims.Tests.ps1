@@ -137,6 +137,25 @@ Describe 'Assemble claims what it selects' {
         Test-Path -LiteralPath (Join-Path $script:stack 'Artist1\Album\01.mp3') | Should -BeTrue
     }
 
+    It 'reports transient, not idle, when nothing was won and nothing was lost to another pipeline' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $set.Source('stack1') | Add-Member -MemberType ScriptMethod -Name ClaimAlbums -Force -Value {
+                    param([string]$Name, [string]$Token, [string]$BatchId, [object[]]$Items)
+                    $res = New-PnClaimResult
+                    foreach ($i in @($Items)) { $res.Verdicts[[string]$i.Slot] = 'FAILED' }
+                    $res
+                }
+                Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)
+            } finally { $set.Dispose() }
+        }
+        $r.Success | Should -BeFalse
+        $r.Outcome | Should -Be 'transient'
+        $r.Message | Should -Not -Match 'claimed by another pipeline'
+    }
+
     It 'loses a same-moment race, refills exactly once, and keeps only what it won' {
         $out = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; s = $script:stack } {
             param($c, $s)
@@ -214,5 +233,33 @@ Describe 'Get-PnBatchSelection and held claims' {
         }
         @($sel.Plain.EmptySources) | Should -Be @('stack1')
         @($sel.Held.EmptySources).Count | Should -Be 0
+    }
+
+    It 'holds a stack whose claim listing did not answer, rather than calling it empty' {
+        # Not held is what lets selection report a stack EMPTY, and empty feeds retirement. A
+        # listing with no answer parses as Status 'error' with no batches, which used to read as
+        # "nothing held" on a stack whose claims had simply not been seen.
+        $root = Join-Path $TestDrive 'heldunanswered'
+        $cfg  = New-ClaimFleetConfig -Root $root
+        $held = InModuleScope PnPipeline -Parameters @{ c = $cfg } {
+            param($c)
+            $script:PnClaimRefusals = @{}; $script:PnClaimUnsafe = @{}
+            $out = @{}
+            foreach ($status in @('ok', 'error')) {
+                $set = New-PnTransferSet -Config $c -Kind 'Local'
+                try {
+                    if ($status -eq 'error') {
+                        $set.Source('stack1') | Add-Member -MemberType ScriptMethod -Name ListClaims -Force -Value {
+                            [PSCustomObject]@{ Status = 'error'; Now = [long]0; Batches = @(); Owners = @(); Failed = @() }
+                        }
+                    }
+                    $ctx = Invoke-PnClaimMaintenance -Config $c -TransferSet $set -Now (Get-Date)
+                    $out[$status] = [bool]$ctx.Held['stack1']
+                } finally { $set.Dispose() }
+            }
+            $out
+        }
+        $held['ok'] | Should -BeFalse -Because 'an answered, empty listing holds nothing'
+        $held['error'] | Should -BeTrue
     }
 }

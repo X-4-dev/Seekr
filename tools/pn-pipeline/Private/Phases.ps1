@@ -370,9 +370,16 @@ function Invoke-PnAssemblePhase {
 
     if ($selected.Count -eq 0) {
         Remove-PnUnusedClaimBatch -Config $Config -TransferSet $TransferSet -BatchId $batchId -Context $claimCtx
-        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {
-            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message (
-                "claiming was refused on: " + ((@($claimCtx.Refused.Keys) | Sort-Object) -join ', ')))
+        # IDLE ONLY WHEN ANOTHER PIPELINE TOOK THEM. Nothing won and nothing lost means the claims
+        # themselves did not work (refused, a claim command with no answer, FAILED, XDEV, NESTED).
+        # 'idle' is said once and then nothing, while the same albums are selected and fail to
+        # claim again on every poll.
+        if ($claim.Lost -eq 0) {
+            $why = 'no selected album could be claimed, and none was lost to another pipeline; see the per-album claim lines'
+            if ($claimCtx.Refused.Count -gt 0) {
+                $why = "claiming was refused on: " + ((@($claimCtx.Refused.Keys) | Sort-Object) -join ', ')
+            }
+            return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $why)
         }
         return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'every selected album was claimed by another pipeline')
     }

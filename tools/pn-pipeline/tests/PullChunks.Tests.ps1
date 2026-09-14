@@ -126,6 +126,55 @@ Describe 'Chunked, committed Pull' {
         @($r.Manifest.Albums | Where-Object { $_.ClaimSlot -and $_.Committed }).Count | Should -Be 4
     }
 
+    It 'adopts a pre-claims album the old Pull already moved, keeping its only copy, beside one still on the stack' {
+        # A pre-2.30 Pull deleted each source album as soon as its copy verified, then went
+        # transient on another. Both reach ensure-claimed with no slot. They used to share ONE
+        # probe key ('a0000'), so the moved album read the other's ORIGIN, lost its claim, and
+        # was ceded with its local copy -- the only copy left anywhere.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $c['PullChunkGB'] = 10
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $root = $c.Sources[0].LocalCompletedRoot
+                $units = @(@(@{ N = 1; B = 250 }, @{ N = 2; B = 200 }) | ForEach-Object {
+                    $alb = [PSCustomObject]@{ RelPath = "Artist$($_.N)\Album"; TrackCount = 2; Bytes = [long]$_.B; Source = 'stack1' }
+                    [PSCustomObject]@{ Name = "Artist$($_.N)"; Albums = @($alb); TrackCount = 2; Bytes = [long]$_.B; OldestWrite = (Get-Date) } })
+                $m = New-PnManifest -BatchId 'LEGACY2' -Units $units -Now (Get-Date)
+                Save-PnManifest -Config $c -Manifest $m
+                $local = Get-PnSourceStagePath -InputDir $c.PnInputDir -Source 'stack1' -RelPath 'Artist1\Album'
+                Copy-PnDirectoryFile -SourcePath (Join-Path $root 'Artist1\Album') -DestinationPath $local
+                Remove-Item -LiteralPath (Join-Path $root 'Artist1\Album') -Recurse -Force
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Manifest = $m; Local = $local }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok'
+        $a1 = @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist1*' })[0]
+        $a2 = @($r.Manifest.Albums | Where-Object { $_.RelPath -like 'Artist2*' })[0]
+        $a1.Status | Should -Be 'pending' -Because 'it was pulled and its source deleted before the upgrade; it is this pipeline''s'
+        Test-Path -LiteralPath $r.Local | Should -BeTrue
+        $a2.ClaimSlot | Should -Match '^a\d{4}$' -Because 'the album still on the stack is claimed, not ceded'
+        $a2.Committed | Should -BeTrue
+    }
+
+    It 'leaves a claimed album pending, not failed, when its source has left the config' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $set = New-PnTransferSet -Config $c -Kind 'Local'
+            try {
+                $m = (Invoke-PnAssemblePhase -Config $c -TransferSet $set -Now (Get-Date)).Manifest
+                $gone = @($m.Albums | Where-Object { $_.RelPath -like 'Artist4*' })[0]
+                $gone.Source = 'removed-stack'
+                $p = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $m
+                [PSCustomObject]@{ Pull = $p; Gone = $gone; Manifest = $m }
+            } finally { $set.Dispose() }
+        }
+        $r.Pull.Outcome | Should -Be 'ok' -Because 'design 10.3: a source removed mid-batch is skipped and the batch proceeds'
+        $r.Gone.Status | Should -Be 'pending'
+        @($r.Manifest.Albums | Where-Object { $_.Status -eq 'quarantined' }).Count | Should -Be 0
+    }
+
     It 'cedes an album whose claim went elsewhere while it was down, and discards its local copy' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)

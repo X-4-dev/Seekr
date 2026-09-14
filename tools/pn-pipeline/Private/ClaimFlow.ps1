@@ -194,6 +194,13 @@ function Invoke-PnClaimMaintenance {
                 continue
             }
             if ($own.Status -eq 'no-root') { continue }   # selection reports the unreachable root
+            # ONLY 'ok' CONFIRMS. A session that drops mid-command comes back as an empty reply
+            # (Invoke-PnRemoteTextSafe), which parses as 'error'. Read as capable, it cleared a
+            # refusal's backoff and alerted "works again" on a stack that had not answered.
+            # Thrown, it is the outage the catch below already handles.
+            if ($own.Status -ne 'ok') {
+                throw "reconciling this pipeline's own claims answered '$($own.Status)' $($own.Detail)".TrimEnd()
+            }
             $ctx.Capable[$name] = $true
             if ($null -ne $prior) {
                 [void]$script:PnClaimRefusals.Remove([string]$name)
@@ -259,7 +266,9 @@ function Invoke-PnClaimMaintenance {
                 }
             }
             if ($reaped) { $list = $t.ListClaims() }
-            $ctx.Held[$name] = (@($list.Batches | Where-Object { $_.Slots -gt 0 -or $_.Committed }).Count -gt 0)
+            # A listing that did not answer is not an empty one: conservative, like the catch below.
+            if ($list.Status -ne 'ok') { $ctx.Held[$name] = $true }
+            else { $ctx.Held[$name] = (@($list.Batches | Where-Object { $_.Slots -gt 0 -or $_.Committed }).Count -gt 0) }
 
             if ($retention -gt 0) {
                 $e = $t.ExpireFailed($retention)
@@ -365,6 +374,8 @@ function Invoke-PnAssembleClaims {
         }
 
         $t = $TransferSet.Source($src)
+        # Per source for the log line below; $lost and $nested are the totals the caller reads.
+        $srcLost = 0; $srcNested = 0
         $items = New-Object System.Collections.ArrayList
         foreach ($a in @(Get-PnClaimOrder -Albums $albums)) {
             [void]$items.Add([PSCustomObject]@{ Slot = (Format-PnClaimSlot -Index $NextSlot); RelPath = [string]$a.RelPath; Album = $a })
@@ -398,8 +409,8 @@ function Invoke-PnAssembleClaims {
                     Add-PnPendingAlert -Config $Config -Message "Claiming on '$src' copied instead of renaming; claiming there is off until the watcher restarts. Check for a mount under its completed path."
                 }
             }
-            elseif ($v -eq 'LOST') { $lost++ }
-            elseif ($v -eq 'NESTED') { $nested++ }
+            elseif ($v -eq 'LOST') { $lost++; $srcLost++ }
+            elseif ($v -eq 'NESTED') { $nested++; $srcNested++ }
             elseif ($v -eq 'XDEV') {
                 Write-PnLog -Config $Config -Level 'ERROR' -Event 'assemble' -Album $it.RelPath -Message "not claimed: it is on a different filesystem from '$src''s completed root"
             }
@@ -409,7 +420,7 @@ function Invoke-PnAssembleClaims {
         }
         $won = @($items | Where-Object { $keep.ContainsKey((Get-PnAlbumIdentity -Source $src -RelPath $_.RelPath)) }).Count
         Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message (
-            "claimed $won of $($items.Count) album(s) on '$src' ($lost lost to another pipeline, $nested nested)")
+            "claimed $won of $($items.Count) album(s) on '$src' ($srcLost lost to another pipeline, $srcNested nested)")
     }
 
     $out = New-Object System.Collections.ArrayList
@@ -629,6 +640,13 @@ function Invoke-PnEnsureClaimed {
         # $groupAlbums, NOT $albums: that would be the $Albums parameter (PowerShell
         # variable names are case-insensitive).
         $groupAlbums = @($grp.Group)
+        # A SOURCE NO LONGER IN THE CONFIG is skipped, not failed (design 10.3): its albums stay
+        # pending and the rest of the batch proceeds, exactly as Pull's transfer step says. Read
+        # as an unreachable claim route, every one was counted as a failed pull, held the phase
+        # transient and was quarantined as "unpullable" within MaxTransientAttempts.
+        $inConfig = $true
+        try { $null = $TransferSet.Source($src) } catch { $inConfig = $false }
+        if (-not $inConfig) { continue }
         $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
         if ($null -eq $t) {
             foreach ($ca in @($groupAlbums | Where-Object { $_.ClaimRelPath })) {
@@ -639,20 +657,38 @@ function Invoke-PnEnsureClaimed {
         }
         if ($null -eq $identity) { $identity = Get-PnPipelineIdentity -Config $Config }
 
-        $probe = @($groupAlbums | ForEach-Object {
-            $slot = [string]$_.ClaimSlot
-            if (-not $slot) { $slot = 'a0000' }   # never allocated, so it can only read ORIGIN or NONE
-            [PSCustomObject]@{ Slot = $slot; RelPath = [string]$_.RelPath } })
+        # ONE PROBE KEY PER ALBUM. SlotStates answers BY SLOT, and every album with no slot once
+        # probed as 'a0000': they shared one answer, so each read the state of the LAST of them.
+        # 'u' never names a real slot, so a placeholder can only read ORIGIN or NONE.
+        $probeSlots = @(for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
+            $ps = [string]$groupAlbums[$pi].ClaimSlot
+            if (-not $ps) { $ps = ('u{0:D4}' -f ($pi + 1)) }
+            $ps })
+        $probe = @(for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
+            [PSCustomObject]@{ Slot = $probeSlots[$pi]; RelPath = [string]$groupAlbums[$pi].RelPath } })
         $states = $t.SlotStates($identity.Name, $Manifest.BatchId, $probe)
 
         $toClaim = New-Object System.Collections.ArrayList
-        foreach ($a in $groupAlbums) {
-            $slot = [string]$a.ClaimSlot
-            if (-not $slot) { $slot = 'a0000' }
-            $st = [string]$states[$slot]
+        for ($pi = 0; $pi -lt $groupAlbums.Count; $pi++) {
+            $a  = $groupAlbums[$pi]
+            $st = [string]$states[$probeSlots[$pi]]
             if ($a.ClaimSlot -and $st -eq 'SLOT') { continue }
             if ($a.ClaimSlot -and $st -eq 'TOMB') { Add-PnManifestProperty -Manifest $a -Name 'Committed' -Value $true; continue }
             if ($st -eq 'ORIGIN') { [void]$toClaim.Add($a); continue }
+            if ($st -eq 'NONE' -and -not $a.ClaimSlot) {
+                # A BATCH FROM BEFORE CLAIMS, ALREADY PULLED (spec 9: an in-flight legacy batch is
+                # adopted). The old Pull deleted the source as soon as a copy verified, so an album
+                # with a complete local copy and nothing on the stack is this pipeline's and its
+                # copy is the ONLY one. Ceding it discarded that copy and lost the album.
+                $legacyLocal = Get-PnSourceStagePath -InputDir $Config.PnInputDir -Source $src -RelPath $a.RelPath
+                if ((Test-Path -LiteralPath $legacyLocal) -and
+                    @(Get-ChildItem -LiteralPath $legacyLocal -File -ErrorAction SilentlyContinue).Count -ge [int]$a.TrackCount) {
+                    Add-PnManifestProperty -Manifest $a -Name 'Committed' -Value $true
+                    Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Album $a.RelPath -Message (
+                        "adopted: a run from before claims already pulled it and deleted it from '$src'; its local copy is kept")
+                    continue
+                }
+            }
             if ($st -eq 'NONE') {
                 Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Reason 'it is neither on its stack nor in this pipeline''s claim'
                 continue

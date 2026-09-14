@@ -332,6 +332,14 @@ $mutations = @(
     @{ F=$CF; N='refusal: the claim step keeps an unconfirmed stack'; From='if ($claimable) {'; To='if ($false) {'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: a maintenance fault leaves the stack gatherable'; From='if (-not $ctx.Capable.ContainsKey($name)) {'; To='if ($false) {'; Tests=$tRefusal }
     @{ F=$CF; N='refusal: an outage counts toward giving up';  From='$verdict = (-not $t.PSObject.Properties[''ClaimCapable'']) -or ($null -ne $t.ClaimCapable)'; To='$verdict = $true'; Tests=$tRefusal }
+
+    # ---------------------------------------------------- pre-merge review fixes
+    @{ F=$CF; N='review: an unanswered reconcile reads as capable'; From='if ($own.Status -ne ''ok'') {'; To='if ($false) {'; Tests=$tRefusal }
+    @{ F=$CF; N='review: an unanswered claim listing holds nothing'; From='if ($list.Status -ne ''ok'') { $ctx.Held[$name] = $true }'; To='if ($false) { $ctx.Held[$name] = $true }'; Tests=$tAssem }
+    @{ F=$CF; N='review: a source gone from the config fails its pull'; From='if (-not $inConfig) { continue }'; To='if ($false) { continue }'; Tests=$tPull }
+    @{ F=$CF; N='review: unslotted albums share one probe key'; From='if (-not $ps) { $ps = (''u{0:D4}'' -f ($pi + 1)) }'; To='if (-not $ps) { $ps = ''u0000'' }'; Tests=$tPull }
+    @{ F=$CF; N='review: a pre-claims pulled album is ceded'; From='if ($st -eq ''NONE'' -and -not $a.ClaimSlot) {'; To='if ($false) {'; Tests=$tPull }
+    @{ F=$P;  N='review: failed claims report idle'; From='        if ($claim.Lost -eq 0) {'; To='        if ($claim.Lost -eq 0 -and $claimCtx.Refused.Count -gt 0) {'; Tests=$tAssem }
 )
 
 if ($Only) {
