@@ -9,7 +9,9 @@
     with a dead watcher looks exactly like a healthy idle pipeline. This wraps both halves.
 
     start   Make sure a watcher is running (starting the scheduled task if not), then
-            enable. `enable` also clears any stale drain flag.
+            enable. `enable` also clears any stale drain flag. A SPENT batch budget is
+            cleared, so a plain start after "run N batches" runs without a limit; a budget
+            with batches left is kept. -Batches N sets a new budget instead.
 
     stop    Request a drain: the watcher finishes the current batch and the process exits.
             Returns immediately unless -Wait. Use -Now to kill it instead.
@@ -68,7 +70,7 @@
 
 .PARAMETER Clear
     budget only: remove the budget, so the watcher runs until stopped. The count of completed
-    batches is kept.
+    batches is kept. A plain `start` does this itself when the budget is spent.
 
 .EXAMPLE
     .\pn-control.ps1 start -Batches 1
@@ -353,7 +355,7 @@ function Show-PnState {
     Write-Host 'verdict:'
     $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
     if ($proc.Count -eq 0 -and $budgetSpent) {
-        Write-Host '  STOPPED - batch budget spent. Top up: .\pn-control.ps1 budget -Add N'
+        Write-Host '  STOPPED - batch budget spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N, or budget -Add N)'
     }
     elseif ($proc.Count -gt 0 -and $st.Enabled -and -not $st.BatchId -and $budgetSpent) {
         # Also exactly what a watchdog restart looks like in the second before it exits again.
@@ -526,10 +528,14 @@ switch ($Action) {
     'start' {
         if ($Now -or $Wait -or $NoWait) { Write-Warning '-Now, -Wait and -NoWait apply to stop only; ignored.' }
 
-        # THE BATCH BUDGET, before anything else is touched. -Batches sets it. Without it, a
-        # SPENT budget refuses to start: the watcher would log "budget spent" and exit cleanly
-        # within a second, and the clean-exit diagnosis below would blame the mutex or
-        # preflight. Refusing before `enable` leaves every flag exactly as it was.
+        # THE BATCH BUDGET, before anything else is touched. -Batches sets it.
+        #
+        # Without -Batches, a SPENT budget is CLEARED and start carries on: "run N batches,
+        # then stop" is finished, and a plain start means run again without a limit (operator,
+        # 2026-09-14). It used to refuse, which made continuing two commands. It must not be
+        # left in place either: the watcher would log "budget spent" and exit within a second,
+        # and the clean-exit diagnosis below would blame the mutex or preflight. A budget with
+        # batches LEFT is kept -- an interrupted `start -Batches 5` resumes its remainder.
         if ($bound.ContainsKey('Batches')) {
             if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
                 $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
@@ -539,10 +545,13 @@ switch ($Action) {
         else {
             $budgetNow = Get-PnBudgetNow
             if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {
-                Write-Warning ("the batch budget is spent ({0} of {1}); top it up with 'budget -Add N', or clear it with 'budget -Clear'. Not starting." -f `
-                    $budgetNow.Used, $budgetNow.Allotted)
-                [void](Show-PnState)
-                break
+                if ($PSCmdlet.ShouldProcess('batch budget', 'clear the spent budget')) {
+                    $null = & $script:pnModule { param($p) Clear-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
+                    # Parenthesised WHOLE: in command mode `Write-Host (a) + b` passes '+' and b
+                    # as extra arguments instead of joining them.
+                    Write-Host (("the batch budget was spent ({0} of {1}) and is now cleared: the watcher runs until stopped. " -f `
+                        $budgetNow.Used, $budgetNow.Allotted) + "Use 'start -Batches N' for another limited run.")
+                }
             }
         }
 
