@@ -9,7 +9,10 @@
     NEVER point -ScratchRoot at a live completed path. It is created and removed here.
 
     Run:
-      powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source stack1 -ScratchRoot /completed-claimtest
+      powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source stack1 -ScratchRoot /mnt/data/soularr_downloads/completed-claimtest
+
+    -ScratchRoot is a SIBLING of that source's CompletedPath: same filesystem, never inside it.
+    The script refuses either mistake before measuring anything.
 #>
 [CmdletBinding()]
 param(
@@ -55,11 +58,36 @@ $newTransfer = {
 }
 
 $t = & $newTransfer $m $ConfigPath $Source $ScratchRoot
+
+# The source's REAL CompletedPath, which the transfer above no longer carries. Rename
+# exclusivity is a property of a filesystem: a scratch root on another mount (the example
+# `/completed-claimtest` sits on / when the stack's path is /mnt/data/.../completed)
+# measures the wrong one and passes with false confidence. And a scratch root INSIDE the
+# live path would put 200 synthetic albums in the pipeline's inventory.
+$realCompleted = [string](& $m {
+    param($p, $s)
+    $c = Get-PnConfig -Path $p
+    if (-not [string]::IsNullOrWhiteSpace([string]$c['SeekrUrl'])) { $c['Sources'] = @((Get-PnFleet -Config $c).Sources) }
+    $spec = @(@($c.Sources) | Where-Object { [string]$_.Name -eq $s })
+    (Get-PnEndpointConfig -Config $c -Endpoint $spec[0]).CompletedPath
+} $ConfigPath $Source).TrimEnd('/')
+if ($ScratchRoot.TrimEnd('/') -eq $realCompleted -or $ScratchRoot.StartsWith($realCompleted + '/')) {
+    throw "ScratchRoot '$ScratchRoot' is, or is inside, the live CompletedPath '$realCompleted'. Use a sibling such as '$realCompleted-claimtest'."
+}
+
 $q = "'" + $ScratchRoot + "'"
 $sess = $t.OpenSession()
 try {
     Write-Host "building $Albums synthetic albums under $ScratchRoot"
     [void]$sess.ExecuteCommand("rm -rf -- $q; mkdir -p $q && cd $q && for i in `$(seq 1 $Albums); do mkdir -p A`$i/Album && head -c 1000 /dev/zero > A`$i/Album/01.mp3; done; echo PN_OK")
+
+    $rq = "'" + ($realCompleted -replace "'", "'\''") + "'"
+    $devs = ([string]$sess.ExecuteCommand("echo PN_DEV `$(stat -c %d $q 2>/dev/null) `$(stat -c %d $rq 2>/dev/null)").Output).Trim()
+    if ($devs -notmatch '^PN_DEV (\d+) (\d+)$' -or $Matches[1] -ne $Matches[2]) {
+        throw ("ScratchRoot '$ScratchRoot' is not on the same filesystem as CompletedPath '$realCompleted' " +
+               "(stat says: $devs), so nothing measured here would be about that filesystem. Use a sibling such as '$realCompleted-claimtest'.")
+    }
+    Write-Host "  ok    scratch root shares a filesystem with $realCompleted"
 
     Check 'the capability probe passes' { $t.SupportsClaims() }
 
@@ -155,7 +183,8 @@ try {
         "cd $q; bad=0; for s in $($slotsA -join ' '); do n=`$(expr `"`${s#a}`" + 0); rel=A`$n/Album; " +
         "c=0; r=0; [ -d .pn-claim/verifyA/VERIFY/.committed/`$s ] && c=1; [ -f `$rel/01.mp3 ] && r=1; " +
         "[ `$((c+r)) -eq 1 ] || bad=`$((bad+1)); done; echo BAD=`$bad").Output
-    Check 'every slot of the commit/reap race ended committed XOR released' { $bad -match 'BAD=0' }
+    # A race over zero slots passes trivially: claimer B winning all of them is possible.
+    Check "every slot of the commit/reap race ($($slotsA.Count) slots) ended committed XOR released" { $slotsA.Count -gt 0 -and $bad -match 'BAD=0' }
 }
 finally {
     try { [void]$sess.ExecuteCommand("rm -rf -- $q; echo PN_OK") } catch { }

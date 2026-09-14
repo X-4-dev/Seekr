@@ -1119,10 +1119,21 @@ Scripts and the README cite this runbook's step numbers, so this is an appendix,
    (config): set `PipelineName` to a value no other box uses. Two boxes sharing a name refuse
    to claim anything and alert "pipeline name collision" — that is the guard working.
 2. Before the new box's first batch, from either box, run
-   `powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source <stack> -ScratchRoot /completed-claimtest`
-   for each stack. Every check must pass. Never use a live completed path as the scratch root.
-3. Confirm the destination guard (Part B) is deployed and verified on both boxes before both
-   ship at once.
+   `powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source <stack> -ScratchRoot <that stack's CompletedPath>-claimtest`
+   for each stack (e.g. `-ScratchRoot /mnt/data/soularr_downloads/completed-claimtest`). Every check
+   must pass. The scratch root must be a SIBLING of the live completed path: on the same filesystem,
+   never inside it. The script refuses either mistake before measuring anything.
+3. Confirm the destination guard (Part B, 2.31.0) is deployed on both boxes and VERIFIED on the
+   destination before both ship at once. From either box, once:
+   `powershell.exe -NoProfile -File .\verify-ship-rename.ps1 -ConfigPath .\config.psd1 -ScratchRoot <MusicDownloadPath>-renametest -BeetsConfig <path to the importer's config.yaml>`
+   - Every rename check must pass (Q2: `mv -T` refuses a non-empty directory). The scratch root
+     must be a sibling of `MusicDownloadPath` (e.g. `/mnt/data/music_download-renametest`): same
+     filesystem, never inside the live inbox. The script refuses either mistake.
+   - Read its Q1 output yourself: the importer must ignore dot-directories, or it could import a
+     half-uploaded `.pn-ship+…` folder. beets' default `ignore` includes `.*`, but a config that
+     sets `ignore:` REPLACES the default, so `.*` must be in that list. If the script says it cannot
+     read the config (for example beets runs in a container and the path is inside it), check the
+     file by hand. Do not run two boxes until Q1 is answered.
 4. Start the new box with step 13. Watch the first Assemble on each box: a
    `claimed W of N album(s)` line per stack, and no `NOT gathered from` ERROR.
 5. In the first week, grep both logs for `were released while this pipeline was idle` and
