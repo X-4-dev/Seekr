@@ -512,7 +512,10 @@ surprises and both are easy to undo by accident.
 
 Two or more Windows boxes, each with its own Platinum Notes, can gather from the same
 download stacks. Give each a different `PipelineName` in its config (the default is the
-computer name). Nothing else is shared or coordinated: exclusion lives on the stacks.
+computer name), and a unique computer name: a box's claim identity is derived from its hostname,
+so deleting `StateDir` or redeploying keeps it, and two machines sharing both a hostname and a
+`PipelineName` would be treated as one box. Nothing else is shared or coordinated: exclusion lives
+on the stacks.
 
 - **Claim.** Assemble renames each album it takes into
   `<CompletedPath>/.pn-claim/<PipelineName>/<BatchId>/aNNNN`. Only one box's rename can

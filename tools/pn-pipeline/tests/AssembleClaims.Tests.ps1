@@ -110,6 +110,22 @@ Describe 'Assemble claims what it selects' {
         Test-Path -LiteralPath (Join-Path $script:stack '.pn-claim\pnB\B9\a0001') | Should -BeTrue
     }
 
+    It 'is not refused by its own claim directory after StateDir is deleted, as a redeploy does' {
+        # Production, 2026-09-14: one box, StateDir deleted at a redeploy, then refused on its own
+        # stack as "owned by .owner-<old token>" -- for ever, since no pipeline releases its own name.
+        $first = Invoke-ClaimAssemble -Config $script:cfg
+        $first.Outcome | Should -Be 'ok'
+
+        Remove-Item -LiteralPath $script:cfg.StateDir -Recurse -Force
+        New-Item -ItemType Directory -Path $script:cfg.StateDir -Force | Out-Null
+        # A new watcher run, as after the redeploy.
+        InModuleScope PnPipeline { $script:PnClaimRefusals = @{}; $script:PnClaimUnsafe = @{}; $script:PnLastClaimRefused = '' }
+
+        $second = Invoke-ClaimAssemble -Config $script:cfg
+        $second.Outcome | Should -Be 'ok'
+        (Get-ClaimLog -Config $script:cfg) | Should -Not -Match 'NOT gathered from'
+    }
+
     It 'refuses a source whose claim directory another token owns, loudly' {
         New-Item -ItemType Directory -Path (Join-Path $script:stack ('.pn-claim\pnA\.owner-' + ('f' * 32))) -Force | Out-Null
         $r = Invoke-ClaimAssemble -Config $script:cfg

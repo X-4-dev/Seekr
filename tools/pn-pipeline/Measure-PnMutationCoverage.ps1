@@ -107,6 +107,9 @@ $tBudget = @(Join-Path $mod 'tests\BatchBudget.Tests.ps1')
 # Claim refusals: excluded from selection, re-checked on a backoff (2026-09-14).
 $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
+# Pipeline identity derived from the hostname (2026-09-14).
+$tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
+               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 
 # EVERY test file the 2.29.0 work added to or changed. Covering only the two new files
 # would have left twelve tests unmeasured -- four of which had never been observed to
@@ -313,6 +316,10 @@ $mutations = @(
        To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
        Tests=$tBudget }
     @{ F=$CT; N='budget: start ignores a spent budget';         From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+
+    # ------------------------------------------------ pipeline identity (2026-09-14)
+    @{ F=$CL; N='identity: the token ignores the hostname';    From='("pn-pipeline-token:$machine")'; To='("pn-pipeline-token:")'; Tests=$tIdentity }
+    @{ F=$CL; N='identity: the hostname case splits one machine'; From='([string](Get-PnHostName)).Trim().ToUpperInvariant()'; To='([string](Get-PnHostName)).Trim()'; Tests=$tIdentity }
 
     # ------------------------------------------------ claim refusal backoff (2026-09-14)
     @{ F=$BT; N='refusal: selection still picks a refused stack'; From='if ($ClaimRefused -contains $name) { continue }'; To='$null = $name'; Tests=$tRefusal }

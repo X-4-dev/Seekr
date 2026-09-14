@@ -54,23 +54,57 @@ Describe 'Get-PnPipelineIdentity' {
         $id.Name | Should -Be $env:COMPUTERNAME
     }
 
-    It 'creates a 32-hex token once and returns the same one afterwards' {
-        $ids = InModuleScope PnPipeline -Parameters @{ s = $script:state } {
-            param($s)
+    It 'derives a 32-hex token from the computer name, the same whatever StateDir holds or wherever it is' {
+        # The token used to be a random GUID kept in StateDir\pipeline-token. Deleting StateDir on a
+        # redeploy gave the box a new identity, and its own claim directory then refused it for good:
+        # nothing releases a box's OWN name, and a single box has nobody else to (2026-09-14).
+        $other = Join-Path $TestDrive ('o' + [guid]::NewGuid().ToString('n'))
+        $ids = InModuleScope PnPipeline -Parameters @{ s = $script:state; o = $other } {
+            param($s, $o)
             @((Get-PnPipelineIdentity -Config @{ StateDir = $s; PipelineName = 'pnA' }),
-              (Get-PnPipelineIdentity -Config @{ StateDir = $s; PipelineName = 'pnA' }))
+              (Get-PnPipelineIdentity -Config @{ StateDir = $o; PipelineName = 'pnA' }),
+              (Get-PnPipelineIdentity -Config @{ PipelineName = 'pnA' }))
         }
         $ids[0].Token | Should -Match '^[0-9a-f]{32}$'
         $ids[1].Token | Should -Be $ids[0].Token
+        $ids[2].Token | Should -Be $ids[0].Token -Because 'identity no longer needs StateDir at all'
     }
 
-    It 'replaces a corrupt token file rather than composing garbage into a command' {
+    It 'ignores a token file left in StateDir by an older version' {
         New-Item -ItemType Directory -Path $script:state -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $script:state 'pipeline-token') -Value "'; rm -rf /" -NoNewline
-        $id = InModuleScope PnPipeline -Parameters @{ s = $script:state } {
-            param($s) Get-PnPipelineIdentity -Config @{ StateDir = $s; PipelineName = 'pnA' }
+        Set-Content -LiteralPath (Join-Path $script:state 'pipeline-token') -Value ('c' * 32) -NoNewline
+        $r = InModuleScope PnPipeline -Parameters @{ s = $script:state } {
+            param($s)
+            [PSCustomObject]@{
+                WithFile = (Get-PnPipelineIdentity -Config @{ StateDir = $s; PipelineName = 'pnA' }).Token
+                Without  = (Get-PnPipelineIdentity -Config @{ PipelineName = 'pnA' }).Token }
         }
-        $id.Token | Should -Match '^[0-9a-f]{32}$'
+        $r.WithFile | Should -Be $r.Without
+        $r.WithFile | Should -Not -Be ('c' * 32)
+    }
+
+    It 'gives two machines configured with the same PipelineName different tokens' {
+        # What the token is FOR: a second box given the same name is still refused, not merged.
+        $t = InModuleScope PnPipeline {
+            Mock Get-PnHostName { 'BOX-A' }
+            $a = (Get-PnPipelineIdentity -Config @{ PipelineName = 'pn' }).Token
+            Mock Get-PnHostName { 'BOX-B' }
+            $b = (Get-PnPipelineIdentity -Config @{ PipelineName = 'pn' }).Token
+            @($a, $b)
+        }
+        $t[0] | Should -Match '^[0-9a-f]{32}$'
+        $t[1] | Should -Not -Be $t[0]
+    }
+
+    It 'is one machine whatever case its name is reported in' {
+        $t = InModuleScope PnPipeline {
+            Mock Get-PnHostName { 'box-a' }
+            $a = (Get-PnPipelineIdentity -Config @{ PipelineName = 'pn' }).Token
+            Mock Get-PnHostName { 'BOX-A' }
+            $b = (Get-PnPipelineIdentity -Config @{ PipelineName = 'pn' }).Token
+            @($a, $b)
+        }
+        $t[1] | Should -Be $t[0]
     }
 
     It 'throws on an invalid configured name' {

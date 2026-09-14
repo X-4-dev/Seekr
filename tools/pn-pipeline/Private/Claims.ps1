@@ -37,15 +37,28 @@ function Get-PnPipelineNameProblem {
     return ''
 }
 
+function Get-PnHostName {
+    # The machine's name, which the claim token is derived from. A function of its own so a test
+    # can stand in for a second machine.
+    return [string]$env:COMPUTERNAME
+}
+
 function Get-PnPipelineIdentity {
     <#
-        This pipeline's name AND token. The token lives in StateDir and is written once:
-        two boxes left with one name each carry a different token, so each refuses the
-        other's claim directory instead of releasing its live claims (spec 5.2).
+        This pipeline's name AND token. Two boxes left with one name carry different tokens, so
+        each refuses the other's claim directory instead of releasing its live claims (spec 5.2).
 
-        A token file that does not hold 32 hex characters is REPLACED, not trusted -- it is
-        composed into shell commands. Replacing it changes this pipeline's identity, so its
-        old claims read as foreign; the reaper returns them within ClaimReleaseMinutes.
+        THE TOKEN IS DERIVED FROM THE HOSTNAME, NEVER STORED (2026-09-14). It was a random GUID
+        kept in StateDir\pipeline-token, and the operator deletes StateDir at redeploys: a single
+        production box then came back with a new token and was refused by its OWN old marker for
+        good -- no pipeline reaps or expires its own name, and a single box has no other to. A
+        derived token is the same after any redeploy, restart or wiped StateDir, and still differs
+        between two machines. Accepted blind spot: two machines sharing a hostname AND a
+        PipelineName read as one (a duplicate hostname is exposed elsewhere, e.g. on the Tailnet).
+        Any pipeline-token file an older build left behind is ignored.
+
+        Hex only, so it is safe to compose into shell commands, as the owner marker and the
+        .pn-ship+ temporaries do.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
@@ -55,19 +68,15 @@ function Get-PnPipelineIdentity {
     $problem = Get-PnPipelineNameProblem -Name $name
     if ($problem) { throw $problem }
 
-    $stateDir = [string]$Config['StateDir']
-    if ([string]::IsNullOrWhiteSpace($stateDir)) {
-        throw 'StateDir is not set, so this pipeline has nowhere to keep its claim token.'
+    # Upper-cased: Windows reports one machine's name in either case.
+    $machine = ([string](Get-PnHostName)).Trim().ToUpperInvariant()
+    if ([string]::IsNullOrWhiteSpace($machine)) {
+        throw 'The computer name is empty, so this pipeline has no identity to claim with.'
     }
-    $path  = [System.IO.Path]::Combine($stateDir, 'pipeline-token')
-    $token = ''
-    if (Test-Path -LiteralPath $path) {
-        $token = ([System.IO.File]::ReadAllText($path)).Trim()
-    }
-    if ($token -cnotmatch '^[0-9a-f]{32}$') {
-        $token = [guid]::NewGuid().ToString('N')
-        Write-PnFileAtomic -Path $path -Content $token
-    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("pn-pipeline-token:$machine")) }
+    finally { $sha.Dispose() }
+    $token = (-join @($digest | ForEach-Object { $_.ToString('x2') })).Substring(0, 32)
     return [PSCustomObject]@{ Name = $name; Token = $token }
 }
 

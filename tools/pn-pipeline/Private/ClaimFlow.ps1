@@ -185,8 +185,10 @@ function Invoke-PnClaimMaintenance {
         try {
             $own = $t.ReconcileOwn($id.Name, $id.Token, $cap)
             if ($own.Status -eq 'owner') {
-                $ctx.Refused[$name] = ("pipeline name collision: '$($id.Name)' on this stack is owned by $($own.Detail), " +
-                                       "not this box's token. Give each box its own PipelineName.")
+                $ctx.Refused[$name] = ("pipeline name collision: '$($id.Name)' on this stack is owned by another machine " +
+                                       "($($own.Detail)), not this one. Give each box its own PipelineName and computer name. " +
+                                       "A marker left by an older build of THIS box (random tokens, before 2026-09-14) never " +
+                                       "matches again: remove it with rmdir .pn-claim/$($id.Name)/.owner-* on this stack.")
                 $ctx.Held[$name] = $true
                 $null = Register-PnClaimRefusal -Context $ctx -Name $name -Reason $ctx.Refused[$name]
                 continue
@@ -375,7 +377,8 @@ function Invoke-PnAssembleClaims {
         $r = $t.ClaimAlbums($Context.Identity.Name, $Context.Identity.Token, $BatchId,
                             @($items | ForEach-Object { [PSCustomObject]@{ Slot = $_.Slot; RelPath = $_.RelPath } }))
         if ($r.Status -eq 'owner') {
-            $Context.Refused[$src] = "pipeline name collision: '$($Context.Identity.Name)' is owned by $($r.Detail) on this stack"
+            $Context.Refused[$src] = ("pipeline name collision: '$($Context.Identity.Name)' is owned by another machine " +
+                                      "($($r.Detail)) on this stack. Give each box its own PipelineName and computer name.")
             $null = Register-PnClaimRefusal -Context $Context -Name $src -Reason $Context.Refused[$src]
         }
         elseif ($r.Status -ne 'ok') {

@@ -1117,7 +1117,9 @@ Scripts and the README cite this runbook's step numbers, so this is an appendix,
 
 1. Deploy the new box with steps 1–12 exactly as for the first, with ONE difference in step 6
    (config): set `PipelineName` to a value no other box uses. Two boxes sharing a name refuse
-   to claim anything and alert "pipeline name collision" — that is the guard working.
+   to claim anything and alert "pipeline name collision" — that is the guard working. Give the box
+   a unique computer name too: its claim identity is derived from the hostname, which is also why
+   deleting `StateDir` or redeploying never locks a box out of its own claims.
 2. Before the new box's first batch, from either box, run
    `powershell.exe -NoProfile -File .\verify-claims.ps1 -ConfigPath .\config.psd1 -Source <stack> -ScratchRoot <that stack's CompletedPath>-claimtest`
    for each stack (e.g. `-ScratchRoot /mnt/data/soularr_downloads/completed-claimtest`). Every check
