@@ -596,3 +596,46 @@ function Initialize-PnDirectories {
         }
     }
 }
+
+function Get-PnLongPathsEnabled {
+    <#
+        The machine's LongPathsEnabled value, or $null when it is absent or unreadable.
+        Its own function so the preflight can be tested without touching HKLM.
+    #>
+    [CmdletBinding()]
+    param()
+    try {
+        return (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' `
+                                 -Name 'LongPathsEnabled' -ErrorAction Stop).LongPathsEnabled
+    }
+    catch { return $null }
+}
+
+function Get-PnLongPathProblem {
+    <#
+        Why the watcher must not start with this LongPathsEnabled value, or '' if it may.
+
+        THE PIPELINE'S OWN COPIES NEED IT, not Platinum Notes -- PN is not long-path aware
+        either way, which is why Stage's MAX_PATH guard stays. Measured on production
+        2026-09-14: Move-PnAlbumToFailed threw DirectoryNotFoundException on a 308-character
+        path under Root\failed\<batch>\_src_<source>\Artist\Album\input\, five times, and the
+        watcher stopped systemic. Setting the value to 1 cleared it.
+
+        The Stage guard cannot prevent that. It measures the OUTPUT path under PnOutputDir;
+        the quarantine path is always at least 21 characters longer, plus however much longer
+        Root is than PnOutputDir. So every album that guard condemns has a quarantine path
+        past 260, and without long paths the guard's own quarantine crashes the same way.
+
+        Absent reads as off, because that is what Windows does with it.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Value)
+
+    if ($null -ne $Value -and [string]$Value -eq '1') { return '' }
+    $shown = if ($null -eq $Value) { 'absent' } else { [string]$Value }
+    return ("Windows long paths are off (HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem " +
+            "LongPathsEnabled is $shown). Quarantine copies into failed\ run past 260 characters " +
+            "and fail, which stops the watcher mid-batch. From an elevated PowerShell: " +
+            "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name " +
+            "LongPathsEnabled -Value 1, then start the watcher again (reboot if it still refuses).")
+}

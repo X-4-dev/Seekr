@@ -724,7 +724,7 @@ switch ($Action) {
                         # A CLEAN exit. Start-PnPipeline returns 0 in exactly three cases.
                         Write-Warning 'It started and exited CLEANLY. That is one of three things:'
                         Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher,'
-                        Write-Warning '  - Platinum Notes failed preflight, which alerts and returns by design, or'
+                        Write-Warning '  - preflight failed (Windows long paths off, or Platinum Notes misconfigured), which alerts and returns by design, or'
                         Write-Warning '  - the batch budget is spent (start -Batches 0 does exactly that).'
                         Write-Warning 'Check the log for a `preflight` or `budget` line to tell them apart.'
                     }
