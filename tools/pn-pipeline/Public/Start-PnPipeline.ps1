@@ -263,6 +263,18 @@ function Start-PnPipeline {
         # can be wrong fails silently at runtime, a whole batch at a time. Only the
         # real worker cares -- the mock does not read PN's settings.
         if ($WorkerKind -eq 'Real') {
+            # Windows long paths first. Without them a quarantine copy into failed\ throws
+            # mid-batch and stops the watcher -- see Get-PnLongPathProblem. Refused here,
+            # where it names the registry value, rather than as a DirectoryNotFoundException
+            # three phases into a batch.
+            $longPath = Get-PnLongPathProblem -Value (Get-PnLongPathsEnabled)
+            if ($longPath) {
+                Write-PnLog -Config $Config -Level 'ERROR' -Event 'preflight' -Message $longPath
+                Add-PnPendingAlert -Config $Config -Message $longPath
+                Send-PnCoalescedAlerts -Config $Config
+                return
+            }
+
             $check = Test-PnApplicationConfig -Config $Config
             foreach ($issue in @($check.Issues)) {
                 $level = if ($check.Ok) { 'WARN' } else { 'ERROR' }

@@ -109,6 +109,8 @@ $tBudget = @(Join-Path $mod 'tests\BatchBudget.Tests.ps1')
 # Claim refusals: excluded from selection, re-checked on a backoff (2026-09-14).
 $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
+# The long-path preflight (2.33.0).
+$tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
 # Pipeline identity derived from the hostname (2026-09-14).
 $tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
                (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
@@ -356,6 +358,12 @@ $mutations = @(
     @{ F=$ST; N='counters: pull counters shared across stacks'; From='    return "pull|$Source|$RelPath"'; To='    return $RelPath'; Tests=$tPull }
     @{ F=$ST; N='counters: retry -Album leaves the per-stack counters'; From='            Remove-Item -LiteralPath $f.FullName -Force'; To='            $null = $null'; Tests=@(Join-Path $mod 'tests\Command.Tests.ps1') }
     @{ F=$P;  N='chunk: a thrown pull ends the phase'; From='                $chunkThrew[$srcName] = [string]$_.Exception.Message'; To='                return (New-PnPhaseResult -Success $false -Outcome ''transient'' -Message ''mutated'')'; Tests=$tPull }
+
+    # ------------------------------------------- long-path preflight (2026-09-15)
+    @{ F=$C;  N='longpath: 0 reads as enabled';            From='if ($null -ne $Value -and [string]$Value -eq ''1'') { return '''' }'; To='if ($null -ne $Value) { return '''' }'; Tests=$tLongPath }
+    @{ F=$C;  N='longpath: absent reads as enabled';       From='if ($null -ne $Value -and [string]$Value -eq ''1'') { return '''' }'; To='if ($null -eq $Value -or [string]$Value -eq ''1'') { return '''' }'; Tests=$tLongPath }
+    @{ F=$SP; N='longpath: the watcher never checks it';   From='            if ($longPath) {'; To='            if ($false) {'; Tests=$tLongPath }
+    @{ F=$SP; N='longpath: a refusal carries on anyway';   From="                Send-PnCoalescedAlerts -Config `$Config`n                return`n            }`n`n            `$check"; To="                Send-PnCoalescedAlerts -Config `$Config`n            }`n`n            `$check"; Tests=$tLongPath }
 )
 
 if ($Only) {

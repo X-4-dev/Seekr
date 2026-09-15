@@ -147,6 +147,20 @@ module targets 5.1.
 $PSVersionTable.PSVersion          # expect 5.1.x
 ```
 
+**Turn on Windows long paths.** The watcher refuses to start without them. A quarantined
+album is copied to `Root\failed\<batch>\_src_<source>\Artist\Album\input\`, and that path
+runs well past 260 characters for long track names. With long paths off, the copy fails and
+the watcher stops mid-batch (measured on production, 2026-09-14). From an elevated window:
+
+```powershell
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1
+(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem').LongPathsEnabled   # expect 1
+```
+
+New processes see the change. Reboot if the watcher still refuses. This does not help
+Platinum Notes, which cannot open long paths either way, so keep `PnInputDir` and
+`PnOutputDir` short (step 5).
+
 A stock Windows Server reaches the PowerShell Gallery over TLS 1.0, which the Gallery
 refuses, and the error is "Unable to resolve package source". Force TLS 1.2 for the
 session, then accept the NuGet provider prompt:
@@ -1081,7 +1095,9 @@ What changes:
 | `Config is missing required key: ...` | A required key is absent or blank | Step 6. With `SeekrUrl` set, `CompletedPath` must be at the top level |
 | Every connection fails host-key verification | `SshHostKeyFingerprint` pasted from `ssh-keygen` (256 vs 255 bits), or `Destination` inherited another host's fingerprint | Paste exactly what `scan-hostkey` printed; state the fingerprint inside `Destination` (step 7) |
 | `Checked: False` from the PN settings check | `user.config` has not been written yet | Change any Personalize setting and **close** Platinum Notes (step 4) |
-| The watcher starts and exits at once; the log has a `preflight` ERROR | Platinum Notes' settings do not match `PnOutputDir`, or mirroring is off | Fix them in PN (step 4), close PN, `pn-control.ps1 start` |
+| The watcher starts and exits at once; the log has a `preflight` ERROR naming `LongPathsEnabled` | Windows long paths are off | Set it to 1 (step 3), then `pn-control.ps1 start` |
+| The watcher starts and exits at once; the log has any other `preflight` ERROR | Platinum Notes' settings do not match `PnOutputDir`, or mirroring is off | Fix them in PN (step 4), close PN, `pn-control.ps1 start` |
+| Systemic stop: `unhandled fault in collect ... DirectoryNotFoundException ... failed\...` | A quarantine copy ran past 260 characters on a version without the long-path preflight | Set `LongPathsEnabled` to 1 (step 3), `pn-pipeline.ps1 retry -Batch <id>`, then `pn-control.ps1 start` |
 | "Another PnPipeline watcher is already running" | The global mutex is held | Another `powershell.exe` is running the watcher; `pn-control.ps1 status` shows it |
 | `Foreground is: no foreground window at all`, then `ADD FOLDER did not open the Browse For Folder dialog` | No rendering desktop: the RDP window was minimised or disconnected with the reconnect task missing, the session is locked, or the task is running in session 0 | Step 10. Re-run the desktop probe (10f). `Export-ScheduledTask -TaskName PnPipeline` must show `<LogonType>InteractiveToken` |
 | `Could not confirm Platinum Notes is in the foreground; clicking anyway.` | A warning. The window it names is in front | If that window is your terminal, click Platinum Notes or disconnect with the X |

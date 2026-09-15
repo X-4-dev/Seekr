@@ -65,6 +65,14 @@ recovers about 31 characters, which measured against that same log would have re
 **508 of the 882**. The remaining 289 are irreducible — `Artist\Album\Track` alone exceeds
 257 characters — and need shorter names or long-path support in Platinum Notes itself.
 
+**The pipeline's own paths are longer still, so Windows long paths must be on.** A
+quarantine is saved to `Root\failed\<batch>\_src_<source>\Artist\Album\input\`. That path
+is at least 21 characters longer than the output path the Stage check measures, plus however
+much longer `Root` is than `PnOutputDir`. So every album the check rejects has a quarantine
+path past 260. On 2026-09-14 one copy hit 308 characters, threw `DirectoryNotFoundException`,
+and stopped the watcher. The watcher's preflight now refuses to start unless
+`LongPathsEnabled` is 1 (DEPLOY.md step 3).
+
 Those two settings also decide **which volumes the disk-headroom check measures**, so a
 full batch needs room on whichever drive you put them on. Input is charged one copy and
 output **`OutputSizeRatio`** of one — that key defaults to `1.0`, which reserves a full
