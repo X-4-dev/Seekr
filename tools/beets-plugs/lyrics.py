@@ -677,6 +677,12 @@ class Genius(Backend):
     #: genius.com's public API and lyrics are scraped from genius.com pages,
     #: both unauthenticated and limited per IP, so rotating keys cannot help.
     API_HOST: ClassVar[str] = "api.genius.com"
+    #: When ``genius_proxy`` is set, how many times one ``fetch`` may retry a
+    #: blocked request on a fresh proxy connection before pausing Genius.
+    #: A rotating proxy pins each connection to one exit IP, so a new
+    #: connection usually means a new, unblocked IP -- but not always (the
+    #: balancer may hand back the same lane), hence a bound rather than a loop.
+    MAX_PROXY_ROTATIONS: ClassVar[int] = 3
 
     #: lyricsgenius raises ``AssertionError("Unexpected response status
     #: code: <code>. ... Response body ... headers ...")`` for non-200
@@ -712,6 +718,20 @@ class Genius(Backend):
     def warm(self) -> None:
         super().warm()
         _ = self.genius_available
+    @cached_property
+    def proxy_url(self) -> str | None:
+        """HTTP(S) proxy that every Genius request is routed through."""
+        return self.config["genius_proxy"].get() or None
+    @staticmethod
+    def _mask_proxy(url: str) -> str:
+        """Return the proxy URL with any credentials removed, for logging."""
+        parts = urlparse(url)
+        if parts.password is None and parts.username is None:
+            return url
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc = f"{netloc}:{parts.port}"
+        return parts._replace(netloc=f"***@{netloc}").geturl()
     def _make_client(self, api_key: str):
         """Create a lyricsgenius client with the given API key."""
         import lyricsgenius
@@ -721,6 +741,8 @@ class Genius(Backend):
             "skip_non_songs": True,
             "excluded_terms": ["(Remix)", "(Live)"],
         }
+        if self.proxy_url:
+            kwargs["proxy"] = {"http": self.proxy_url, "https": self.proxy_url}
         # lyricsgenius < 3.12 prints progress to stdout unless told not to;
         # 3.12 removed ``verbose`` in favour of (silent by default) logging.
         params = inspect.signature(lyricsgenius.Genius.__init__).parameters
@@ -764,6 +786,11 @@ class Genius(Backend):
             self.info(
                 "Initialized {} Genius client(s)", len(self._genius_clients)
             )
+            if self.proxy_url:
+                self.info(
+                    "Routing Genius requests through proxy {}",
+                    self._mask_proxy(self.proxy_url),
+                )
             return True
         except Exception as e:
             self.warn("Failed to initialize lyricsgenius: {}", e)
@@ -933,6 +960,7 @@ class Genius(Backend):
         # shrinks both sides and the other keys still get their turn.
         attempt = 0
         tries = 0
+        rotations = 0
         waited = False
         while tries < len(self._genius_clients):
             client, wait = self._next_genius()
@@ -958,7 +986,17 @@ class Genius(Backend):
                 # Serialise access to this client; lyricsgenius wraps a
                 # requests.Session that is not safe to share across threads.
                 with self._client_lock_for(client):
-                    return self._search(client, artist, title)
+                    try:
+                        return self._search(client, artist, title)
+                    except GeniusBlocked:
+                        if self.proxy_url:
+                            # Drop the pooled keep-alive connections, which
+                            # are pinned to the blocked exit IP, so the next
+                            # request opens a new one through the proxy.
+                            # Done under the client lock: no other thread
+                            # may be mid-request on this session.
+                            client._session.close()
+                        raise
             except Exception as e:
                 kind = self._classify_error(e)
                 if kind == "fatal":
@@ -974,7 +1012,18 @@ class Genius(Backend):
                 elif kind == "rate_limited":
                     self._cooldown_client(client, self._cooldown_seconds(e))
                 elif kind == "blocked":
-                    self._block_all(e, self._cooldown_seconds(e))
+                    if self.proxy_url and rotations < self.MAX_PROXY_ROTATIONS:
+                        # The block belongs to one exit IP of the proxy, and
+                        # the connection holding it was just dropped, so
+                        # retry at once instead of pausing every client.
+                        rotations += 1
+                        self.debug(
+                            "Genius blocked a proxy exit IP ({}), retrying on"
+                            " a new connection ({}/{})",
+                            e, rotations, self.MAX_PROXY_ROTATIONS,
+                        )
+                    else:
+                        self._block_all(e, self._cooldown_seconds(e))
                     # Not the key's fault: don't spend a try on it, so the
                     # item is retried once (bounded by ``waited``) after the
                     # pause even with a single key.
@@ -1369,6 +1418,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "google_engine_ID": "009217259823014548361:lndtuqkycfu",
                 "genius_api_key": None,
                 "genius_api_keys_file": None,
+                "genius_proxy": None,
                 "fallback": None,
                 "force": False,
                 "keep_synced": False,
@@ -1389,6 +1439,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self.config["google_API_key"].redact = True
         self.config["google_engine_ID"].redact = True
         self.config["genius_api_key"].redact = True
+        # May carry proxy credentials (http://user:pass@host:port).
+        self.config["genius_proxy"].redact = True
         if self.config["auto"]:
             self.import_stages = [self.imported]
     def commands(self):
