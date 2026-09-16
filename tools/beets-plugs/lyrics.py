@@ -1,0 +1,1898 @@
+# This file is part of beets.
+# Copyright 2016, Adrian Sampson.
+#
+# Permission is hereby granted, free of charge, to any person obtaining
+# a copy of this software and associated documentation files (the
+# "Software"), to deal in the Software without restriction, including
+# without limitation the rights to use, copy, modify, merge, publish,
+# distribute, sublicense, and/or sell copies of the Software, and to
+# permit persons to whom the Software is furnished to do so, subject to
+# the following conditions:
+#
+# The above copyright notice and this permission notice shall be
+# included in all copies or substantial portions of the Software.
+"""Fetches, embeds, and displays lyrics."""
+from __future__ import annotations
+import gc
+import inspect
+import itertools
+import json
+import math
+import os
+import re
+import sqlite3
+import textwrap
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from functools import cached_property, partial, total_ordering
+from html import unescape
+from itertools import filterfalse, groupby
+from pathlib import Path
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from urllib.parse import quote, quote_plus, urlencode, urlparse
+import requests
+from bs4 import BeautifulSoup
+from confuse import Optional
+from unidecode import unidecode
+from urllib3.util.retry import Retry
+from beets import plugins, ui
+from beets.autotag import string_dist
+from beets.dbcore import types
+from beets.dbcore.query import FalseQuery
+from beets.library import Item, parse_query_string
+from beets.util import displayable_path
+from beets.util.config import sanitize_choices
+from beets.util.lyrics import INSTRUMENTAL_LYRICS, Lyrics
+from ._utils.requests import (
+    HTTPNotFoundError,
+    RateLimitAdapter,
+    RequestHandler,
+    TimeoutAndRetrySession,
+)
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+    import confuse
+    from beets.importer import ImportTask
+    from beets.library import Library
+    from beets.logging import BeetsLogger as Logger
+    from ._typing import (
+        GeniusAPI,
+        GoogleCustomSearchAPI,
+        JSONDict,
+        LRCLibAPI,
+        TranslatorAPI,
+    )
+    HtmlTransformer = Callable[[str], str]
+class CaptchaError(requests.exceptions.HTTPError):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__("Captcha is required", *args, **kwargs)
+# Utilities.
+def search_pairs(item):
+    """Yield a pairs of artists and titles to search for.
+    The first item in the pair is the name of the artist, the second
+    item is a list of song names.
+    In addition to the artist and title obtained from the `item` the
+    method tries to strip extra information like paranthesized suffixes
+    and featured artists from the strings and add them as candidates.
+    The artist sort name is added as a fallback candidate to help in
+    cases where artist name includes special characters or is in a
+    non-latin script.
+    The method also tries to split multiple titles separated with `/`.
+    """
+    def generate_alternatives(string, patterns):
+        """Generate string alternatives by extracting first matching group for
+        each given pattern.
+        """
+        alternatives = [string]
+        for pattern in patterns:
+            match = re.search(pattern, string, re.IGNORECASE)
+            if match:
+                alternatives.append(match.group(1))
+        return alternatives
+    title, artist, artist_sort = (
+        item.title.strip(),
+        item.artist.strip(),
+        item.artist_sort.strip(),
+    )
+    if not title or not artist:
+        return ()
+    patterns = [
+        # Remove any featuring artists from the artists name
+        rf"(.*?) {plugins.feat_tokens()}"
+    ]
+    # Skip various artists
+    artists = []
+    lower_artist = artist.lower()
+    if "various" not in lower_artist:
+        artists.extend(generate_alternatives(artist, patterns))
+    # Use the artist_sort as fallback only if it differs from artist to avoid
+    # repeated remote requests with the same search terms
+    artist_sort_lower = artist_sort.lower()
+    if (
+        artist_sort
+        and lower_artist != artist_sort_lower
+        and "various" not in artist_sort_lower
+    ):
+        artists.append(artist_sort)
+    patterns = [
+        # Remove a parenthesized suffix from a title string. Common
+        # examples include (live), (remix), and (acoustic).
+        r"(.+?)\s+[(].*[)]$",
+        # Remove any featuring artists from the title
+        rf"(.*?) {plugins.feat_tokens(for_artist=False)}",
+        # Remove part of title after colon ':' for songs with subtitles
+        r"(.+?)\s*:.*",
+    ]
+    titles = generate_alternatives(title, patterns)
+    # Check for a dual song (e.g. Pink Floyd - Speak to Me / Breathe)
+    # and each of them.
+    multi_titles = []
+    for title in titles:
+        multi_titles.append([title])
+        if " / " in title:
+            multi_titles.append([x.strip() for x in title.split(" / ")])
+    return itertools.product(artists, multi_titles)
+def unique_search_candidates(
+    pairs: Iterable[tuple[str, list[str]]],
+) -> Iterator[tuple[str, str]]:
+    """Flatten ``search_pairs`` output into unique (artist, title) tuples.
+    The alternative-generating patterns often produce the same artist/title
+    combination more than once; each duplicate would cost a full round of
+    remote requests across all backends.
+    """
+    seen: set[tuple[str, str]] = set()
+    for artist, titles in pairs:
+        for title in titles:
+            key = (artist.lower(), title.lower())
+            if key not in seen:
+                seen.add(key)
+                yield artist, title
+def slug(text: str) -> str:
+    """Make a URL-safe, human-readable version of the given text
+    This will do the following:
+    1. decode unicode characters into ASCII
+    2. shift everything to lowercase
+    3. strip whitespace
+    4. replace other non-word characters with dashes
+    5. strip extra dashes
+    """
+    return re.sub(r"\W+", "-", unidecode(text).lower().strip()).strip("-")
+#: LRC timestamp at the start of a line, mirroring ``Lyrics.LINE_PARTS_PAT``.
+SYNCED_LINE_PAT = re.compile(r"^\[\d\d:\d\d\.\d\d\]", re.M)
+def has_synced_text(text: str | None) -> bool:
+    """Return whether the lyrics text contains LRC timestamps.
+    Equivalent to ``Lyrics.from_item(item).synced`` but without building a
+    ``Lyrics`` object, whose ``__post_init__`` runs (optional) language
+    detection over the whole text -- far too expensive for a per-item check.
+    """
+    return bool(text) and bool(SYNCED_LINE_PAT.search(text))
+class LyricsSession(TimeoutAndRetrySession):
+    """Lyrics-specific HTTP session.
+    ``TimeoutAndRetrySession`` is a per-class singleton shared by every beets
+    plugin. A subclass gets its own singleton instance, so the adapters that
+    :meth:`LyricsRequestHandler.create_session` mounts (with a different rate
+    limit and retry policy) do not silently replace the default throttling on
+    the session used by unrelated plugins.
+    """
+class LyricsRequestHandler(RequestHandler):
+    _log: Logger
+    #: Minimum seconds between requests on the shared HTTP session. All
+    #: scraping backends share a single session, so this throttle matters
+    #: mostly when fetching with multiple threads (``--threads``). Set to 0 to
+    #: disable throttling (the default); Genius uses its own session and is
+    #: unaffected either way.
+    HTTP_RATE_LIMIT: ClassVar[float] = 0.0
+    def create_session(self) -> TimeoutAndRetrySession:
+        """Mount a rate-limited adapter that also retries on HTTP 429.
+        The retry budget is kept small so that an unreachable source fails
+        within seconds rather than minutes; the plugin-level backend cooldown
+        takes over when a source keeps failing. Connection pools are sized
+        for multi-threaded runs so threads reuse keep-alive connections
+        instead of re-handshaking TLS (the urllib3 default is 10 per host).
+        """
+        session = LyricsSession()
+        retry = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            respect_retry_after_header=True,
+        )
+        adapter = RateLimitAdapter(
+            rate_limit=self.HTTP_RATE_LIMIT,
+            max_retries=retry,
+            pool_connections=16,
+            pool_maxsize=64,
+        )
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
+    def status_to_error(self, code: int) -> type[requests.HTTPError] | None:
+        if err := super().status_to_error(code):
+            return err
+        if 300 <= code < 400:
+            return CaptchaError
+        return None
+    def debug(self, message: str, *args) -> None:
+        """Log a debug message with the class name."""
+        self._log.debug(f"{self.__class__.__name__}: {message}", *args)
+    def info(self, message: str, *args) -> None:
+        """Log an info message with the class name."""
+        self._log.info(f"{self.__class__.__name__}: {message}", *args)
+    def warn(self, message: str, *args) -> None:
+        """Log warning with the class name."""
+        self._log.warning(f"{self.__class__.__name__}: {message}", *args)
+    @staticmethod
+    def format_url(url: str, params: JSONDict | None) -> str:
+        if not params:
+            return url
+        return f"{url}?{urlencode(params)}"
+    def get_text(
+        self, url: str, params: JSONDict | None = None, **kwargs
+    ) -> str:
+        """Return text / HTML data from the given URL.
+        Set the encoding to None to let requests handle it because some sites
+        set it incorrectly.
+        """
+        url = self.format_url(url, params)
+        self.debug("Fetching HTML from {}", url)
+        r = self.get(url, **kwargs)
+        r.encoding = None
+        text = r.text
+        r.close()
+        return text
+    def get_json(self, url: str, params: JSONDict | None = None, **kwargs):
+        """Return JSON data from the given URL."""
+        url = self.format_url(url, params)
+        self.debug("Fetching JSON from {}", url)
+        return super().get_json(url, **kwargs)
+    def post_json(self, url: str, params: JSONDict | None = None, **kwargs):
+        """Send POST request and return JSON response."""
+        url = self.format_url(url, params)
+        self.debug("Posting JSON to {}", url)
+        return self.request("post", url, **kwargs).json()
+    @contextmanager
+    def handle_request(self) -> Iterator[None]:
+        try:
+            yield
+        except requests.JSONDecodeError:
+            self.warn("Could not decode response JSON data")
+        except requests.RequestException as exc:
+            self.warn("Request error: {}", exc)
+class BackendClass(type):
+    @property
+    def name(cls) -> str:
+        """Return lowercase name of the backend class."""
+        return cls.__name__.lower()
+class Backend(LyricsRequestHandler, metaclass=BackendClass):
+    config: confuse.Subview
+    def __init__(self, config: confuse.Subview, log: Logger) -> None:
+        self._log = log
+        self.config = config
+    @cached_property
+    def dist_thresh(self) -> float:
+        """Maximum allowed artist/title distance, resolved once per run.
+        Cached because confuse lookups are comparatively slow and not
+        thread-safe; this is warmed on the main thread before workers start.
+        """
+        return self.config["dist_thresh"].get(float)
+    def warm(self) -> None:
+        """Resolve lazily-initialised shared state on the main thread.
+        Subclasses that read further config values (or build clients) during
+        ``fetch`` must override this and resolve them here, so that worker
+        threads never touch confuse or mount session adapters concurrently.
+        """
+        _ = self.dist_thresh
+        _ = self.session
+    def fetch(
+        self, artist: str, title: str, album: str, length: int
+    ) -> Lyrics | None:
+        """Return lyrics for a song, or ``None`` when no match is found."""
+        raise NotImplementedError
+@dataclass
+@total_ordering
+class LRCLyrics:
+    """Hold LRCLib candidate data and ranking helpers for matching."""
+    #: Percentage tolerance for max duration difference between lyrics and item.
+    DURATION_DIFF_TOLERANCE = 0.05
+    target_duration: float
+    id: int
+    duration: float
+    instrumental: bool
+    plain: str
+    synced: str | None
+    artist_name: str
+    track_name: str
+    def __lt__(self, other: LRCLyrics) -> bool:
+        """Compare two lyrics items by their score."""
+        return self.dist < other.dist
+    @classmethod
+    def verify_synced_lyrics(
+        cls, duration: float, lyrics: str | None
+    ) -> str | None:
+        """Accept synced lyrics only when the final timestamp fits duration."""
+        if lyrics and (
+            m := Lyrics.LINE_PARTS_PAT.match(lyrics.splitlines()[-1])
+        ):
+            ts, _ = m.groups()
+            if ts:
+                mm, ss = map(float, ts.strip("[]").split(":"))
+                if 60 * mm + ss <= duration:
+                    return lyrics
+        return None
+    @classmethod
+    def make(
+        cls, candidate: LRCLibAPI.Item, target_duration: float
+    ) -> LRCLyrics:
+        """Build a scored candidate from LRCLib payload data."""
+        duration = candidate["duration"] or 0.0
+        return cls(
+            target_duration,
+            candidate["id"],
+            duration,
+            candidate["instrumental"],
+            candidate["plainLyrics"],
+            cls.verify_synced_lyrics(
+                target_duration, candidate["syncedLyrics"]
+            ),
+            candidate.get("artistName", ""),
+            candidate.get("trackName", ""),
+        )
+    @cached_property
+    def duration_dist(self) -> float:
+        """Return the absolute difference between lyrics and target duration."""
+        return abs(self.duration - self.target_duration)
+    @cached_property
+    def is_valid(self) -> bool:
+        """Return whether the lyrics item is valid.
+        Lyrics duration must be within the tolerance defined by
+        :attr:`DURATION_DIFF_TOLERANCE`.
+        """
+        return (
+            self.duration_dist
+            <= self.target_duration * self.DURATION_DIFF_TOLERANCE
+        )
+    @cached_property
+    def dist(self) -> tuple[bool, float]:
+        """Distance/score of the given lyrics item.
+        Return a tuple with the following values:
+        1. Absolute difference between lyrics and target duration
+        2. Boolean telling whether synced lyrics are available.
+        Best lyrics match is the one that has the closest duration to
+        ``target_duration`` and has synced lyrics available.
+        """
+        return not self.synced, self.duration_dist
+    def get_text(self, want_synced: bool) -> str:
+        """Return the preferred text form for this candidate."""
+        if self.instrumental:
+            return INSTRUMENTAL_LYRICS
+        if want_synced and self.synced:
+            return "\n".join(map(str.strip, self.synced.splitlines()))
+        return self.plain
+class LRCLib(Backend):
+    """Fetch lyrics from the LRCLib API."""
+    BASE_URL = "https://lrclib.net/api"
+    GET_URL = f"{BASE_URL}/get"
+    SEARCH_URL = f"{BASE_URL}/search"
+    @cached_property
+    def want_synced(self) -> bool:
+        """Whether synced lyrics are preferred, resolved once per run.
+        Cached (and warmed) because it is read on worker threads.
+        """
+        return self.config["synced"].get(bool)
+    def warm(self) -> None:
+        super().warm()
+        _ = self.want_synced
+    def fetch_candidates(
+        self, artist: str, title: str, album: str, length: int
+    ) -> Iterator[list[LRCLibAPI.Item]]:
+        """Yield lyrics candidates for the given song data.
+        I found that the ``/get`` endpoint sometimes returns inaccurate or
+        unsynced lyrics, while ``search`` yields more suitable candidates.
+        Therefore, we prioritize the latter and rank the results using our own
+        algorithm. If the search does not give suitable lyrics, we fall back to
+        the ``/get`` endpoint.
+        Return an iterator over lists of candidates.
+        """
+        base_params = {"artist_name": artist, "track_name": title}
+        get_params = {**base_params, "duration": length}
+        if album:
+            get_params["album_name"] = album
+        yield self.get_json(self.SEARCH_URL, params=base_params)
+        with suppress(HTTPNotFoundError):
+            yield [self.get_json(self.GET_URL, params=get_params)]
+    @classmethod
+    def pick_best_match(cls, lyrics: Iterable[LRCLyrics]) -> LRCLyrics | None:
+        """Return best matching lyrics item from the given list."""
+        return min((li for li in lyrics if li.is_valid), default=None)
+    def fetch(
+        self, artist: str, title: str, album: str, length: int
+    ) -> Lyrics | None:
+        """Fetch lyrics text for the given song data."""
+        dist_thresh = self.dist_thresh
+        evaluate_item = partial(LRCLyrics.make, target_duration=length)
+        for group in self.fetch_candidates(artist, title, album, length):
+            candidates = [evaluate_item(item) for item in group]
+            # Filter out candidates that don't match artist/title
+            verified = [
+                c for c in candidates
+                if max(
+                    string_dist(artist, c.artist_name),
+                    string_dist(title, c.track_name),
+                ) <= dist_thresh
+            ]
+            if not verified:
+                # Log if we had duration-valid candidates but they
+                # all failed the name check
+                rejected = [c for c in candidates if c.is_valid]
+                for c in rejected:
+                    self.debug(
+                        "Rejected '{}' - '{}' (dist too high)",
+                        c.artist_name, c.track_name,
+                    )
+            if item := self.pick_best_match(verified):
+                # LRCLib entries occasionally have a null ``plainLyrics``;
+                # skip them so the ``/get`` fallback group is still tried
+                # instead of reporting an empty "match".
+                if lyrics := item.get_text(self.want_synced):
+                    return Lyrics(
+                        lyrics,
+                        self.__class__.name,
+                        f"{self.GET_URL}/{item.id}",
+                    )
+                self.debug(
+                    "Best match {} has no lyrics text, skipping", item.id
+                )
+        return None
+class MusiXmatch(Backend):
+    URL_TEMPLATE = "https://www.musixmatch.com/lyrics/{}/{}"
+    REPLACEMENTS: ClassVar[dict[str, str]] = {
+        r"\s+": "-",
+        "<": "Less_Than",
+        ">": "Greater_Than",
+        "#": "Number_",
+        r"[\[\{]": "(",
+        r"[\]\}]": ")",
+    }
+    @classmethod
+    def encode(cls, text: str) -> str:
+        for old, new in cls.REPLACEMENTS.items():
+            text = re.sub(old, new, text)
+        return quote(unidecode(text))
+    @classmethod
+    def build_url(cls, *args: str) -> str:
+        return cls.URL_TEMPLATE.format(*map(cls.encode, args))
+    def fetch(self, artist: str, title: str, *_) -> Lyrics | None:
+        url = self.build_url(artist, title)
+        html = self.get_text(url)
+        if "We detected that your IP is blocked" in html:
+            self.warn("Failed: Blocked IP address")
+            return None
+        m = re.search(
+            r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+            html, re.DOTALL
+        )
+        if not m:
+            self.warn("Could not find __NEXT_DATA__ script tag")
+            return None
+        try:
+            data = json.loads(m.group(1))
+            # Navigate to the track info
+            track_data = data['props']['pageProps']['data']['trackInfo']['data']
+            lyrics = track_data['lyrics']['body']
+            if lyrics and "Instant lyrics for all your music." not in lyrics:
+                # Verify the result matches what we asked for
+                dist_thresh = self.dist_thresh
+                result_artist = track_data.get("track", {}).get("artistName", "")
+                result_title = track_data.get("track", {}).get("name", "")
+                max_dist = max(
+                    string_dist(artist, result_artist),
+                    string_dist(title, result_title),
+                )
+                if max_dist > dist_thresh:
+                    self.info(
+                        "Rejected MusiXmatch result '{}' - '{}'"
+                        " (dist {} > {})",
+                        result_artist, result_title,
+                        round(max_dist, 2), round(dist_thresh, 2),
+                    )
+                    return None
+                return Lyrics(lyrics, self.__class__.name, url)
+        # TypeError covers a null node in the JSON (e.g. ``lyrics: null``
+        # for instrumentals), which would otherwise escape and count as a
+        # backend failure against the circuit breaker.
+        except (KeyError, TypeError, json.JSONDecodeError) as e:
+            self.warn("Failed to parse lyrics from JSON: {}", e)
+        return None
+def apply_transforms(html: str, methods: Iterable[HtmlTransformer]) -> str:
+    for method in methods:
+        html = method(html)
+    return html
+class Html:
+    collapse_space = partial(re.compile(r"(^| ) +", re.M).sub, r"\1")
+    expand_br = partial(re.compile(r"\s*<br[^>]*>\s*", re.I).sub, "\n")
+    #: two newlines between paragraphs on the same line (musica, letras.mus.br)
+    merge_blocks = partial(
+        re.compile(r"(?<!>)(</p><p[^>]*>)+", re.S).sub, "\n\n"
+    )
+    #: a single new line between paragraphs on separate lines
+    #: (paroles.net, sweetslyrics.com, lacoccinelle.net)
+    merge_lines = partial(re.compile(r"</p>\s+<p[^>]*>(?!___)").sub, "\n")
+    #: remove empty divs (lacoccinelle.net)
+    remove_empty_tags = partial(
+        re.compile(r"(<(div|span)[^>]*>\s*</\2>)").sub, ""
+    )
+    #: remove Google Ads tags (musica.com)
+    remove_aside = partial(re.compile("<aside .+?</aside>").sub, "")
+    #: remove inline script blocks that split lyrics paragraphs
+    remove_scripts = partial(
+        re.compile(r"<script\b[^>]*>.*?</script\b[^>]*>", re.I | re.S).sub, ""
+    )
+    #: remove comments that split lyrics paragraphs
+    remove_comments = partial(re.compile(r"<!--.*?-->", re.S).sub, "")
+    #: remove title-only paragraph from the musica.com lyrics block
+    remove_musica_title = partial(
+        re.compile(
+            r"(<div\s+id=['\"]letra['\"][^>]*>.*?)"
+            r"<p>\s*<strong>[^<]+</strong>\s*</p>",
+            re.I | re.S,
+        ).sub,
+        r"\1",
+    )
+    #: remove non-lyrics explanation blocks (musica.com)
+    remove_significado = partial(
+        re.compile(
+            r"<div\s+id=['\"]significado['\"][^>]*>.*", re.I | re.S
+        ).sub,
+        "",
+    )
+    #: remove adslot-Content_1 div from the lyrics text (paroles.net)
+    remove_adslot = partial(
+        re.compile(r"\n</div>[^\n]+-- Content_\d+ --.*?\n<div>", re.S).sub,
+        "\n",
+    )
+    #: remove text formatting (azlyrics.com, lacocinelle.net)
+    remove_formatting = partial(
+        re.compile(r" *</?(i|em|pre|strong)[^>]*>").sub, ""
+    )
+    @classmethod
+    def normalize_space(cls, text: str) -> str:
+        text = unescape(text).replace("\r", "").replace("\xa0", " ")
+        return apply_transforms(text, [cls.collapse_space, cls.expand_br])
+    @classmethod
+    def remove_ads(cls, text: str) -> str:
+        return apply_transforms(text, [cls.remove_aside, cls.remove_adslot])
+    @classmethod
+    def merge_paragraphs(cls, text: str) -> str:
+        return apply_transforms(
+            text, [cls.remove_empty_tags, cls.merge_lines, cls.merge_blocks]
+        )
+class SoupMixin:
+    @classmethod
+    def pre_process_html(cls, html: str) -> str:
+        """Pre-process the HTML content before scraping."""
+        return apply_transforms(
+            html,
+            [
+                Html.normalize_space,
+                Html.remove_significado,
+                Html.remove_scripts,
+                Html.remove_musica_title,
+            ],
+        )
+    @classmethod
+    def get_soup(cls, html: str) -> BeautifulSoup:
+        return BeautifulSoup(cls.pre_process_html(html), "html.parser")
+class SearchResult(NamedTuple):
+    artist: str
+    title: str
+    url: str
+    @property
+    def source(self) -> str:
+        return urlparse(self.url).netloc
+class SearchBackend(SoupMixin, Backend):
+    def check_match(
+        self, target_artist: str, target_title: str, result: SearchResult
+    ) -> bool:
+        """Check if the given search result is a 'good enough' match."""
+        max_dist = max(
+            string_dist(target_artist, result.artist),
+            string_dist(target_title, result.title),
+        )
+        if (max_dist := round(max_dist, 2)) <= self.dist_thresh:
+            return True
+        if math.isclose(max_dist, self.dist_thresh, abs_tol=0.4):
+            # log out the candidate that did not make it but was close.
+            # This may show a matching candidate with some noise in the name
+            self.debug(
+                "({0.artist}, {0.title}) does not match ({1}, {2}) but dist"
+                " was close: {3:.2f}",
+                result,
+                target_artist,
+                target_title,
+                max_dist,
+            )
+        return False
+    def search(self, artist: str, title: str) -> Iterable[SearchResult]:
+        """Search for the given query and yield search results."""
+        raise NotImplementedError
+    def get_results(self, artist: str, title: str) -> Iterable[SearchResult]:
+        check_match = partial(self.check_match, artist, title)
+        for candidate in self.search(artist, title):
+            if check_match(candidate):
+                yield candidate
+    def fetch(self, artist: str, title: str, *_) -> Lyrics | None:
+        """Fetch lyrics for the given artist and title."""
+        for result in self.get_results(artist, title):
+            if (html := self.get_text(result.url)) and (
+                lyrics := self.scrape(html)
+            ):
+                return Lyrics(lyrics, self.__class__.name, result.url)
+        return None
+    @classmethod
+    def scrape(cls, html: str) -> str | None:
+        """Scrape the lyrics from the given HTML."""
+        raise NotImplementedError
+class GeniusBlocked(Exception):
+    """A Genius host answered 403/429 (rate limit or Cloudflare block)."""
+
+    def __init__(self, status: int, host: str, retry_after: float | None):
+        super().__init__(f"HTTP {status} from {host}")
+        self.status = status
+        self.host = host
+        self.retry_after = retry_after
+
+    @classmethod
+    def check_response(cls, response: requests.Response, *args, **kwargs):
+        """``requests`` response hook raising on rate-limit responses.
+
+        lyricsgenius never checks the status of lyrics page scrapes (a
+        block page just yields no lyrics) and folds API errors into an
+        AssertionError without the URL, so the hook is the only place that
+        can tell which host refused the request.
+        """
+        if response.status_code not in (403, 429):
+            return
+        # Read the (small) body so the connection returns to the pool.
+        _ = response.content
+        retry_after = None
+        # Retry-After may be absent or an HTTP date; fall back to the default.
+        with suppress(TypeError, ValueError):
+            retry_after = max(float(response.headers.get("Retry-After")), 1.0)
+        host = urlparse(response.url).hostname or ""
+        raise cls(response.status_code, host, retry_after)
+class Genius(Backend):
+    """Fetch lyrics using the lyricsgenius package."""
+
+    #: Seconds a rate-limited key sits out before rotation may use it again,
+    #: when the response carries no usable ``Retry-After`` value.
+    KEY_COOLDOWN_SECONDS: ClassVar[float] = 60.0
+    #: Longest a single ``fetch`` call is willing to sleep when *every* key
+    #: is rate-limited. Beyond this the item is given up (other backends and
+    #: later items will retry Genius once the cooldown lapses).
+    MAX_RATE_LIMIT_WAIT: ClassVar[float] = 65.0
+    #: The only host lyricsgenius sends the API key to. Searches go through
+    #: genius.com's public API and lyrics are scraped from genius.com pages,
+    #: both unauthenticated and limited per IP, so rotating keys cannot help.
+    API_HOST: ClassVar[str] = "api.genius.com"
+
+    #: lyricsgenius raises ``AssertionError("Unexpected response status
+    #: code: <code>. ... Response body ... headers ...")`` for non-200
+    #: responses; extract the status from the front of the message rather
+    #: than matching bare numbers, which could appear in the echoed body or
+    #: headers (e.g. a Content-Length of 429).
+    _STATUS_RE = re.compile(r"unexpected response status code: (\d+)")
+    #: Message phrases that mean the key itself is invalid.
+    _FATAL_KEY_RE = re.compile(
+        r"unauthorized|invalid[ _]token|invalid api key"
+    )
+    #: Message phrases that mean the key is (temporarily) rate-limited.
+    _RATE_LIMIT_RE = re.compile(r"rate limit|too many requests")
+    #: Best-effort Retry-After extraction from the echoed response headers.
+    _RETRY_AFTER_RE = re.compile(r"retry-after'?\s*[:=]?\s*'?(\d+)")
+
+    def __init__(self, config: confuse.Subview, log: Logger) -> None:
+        super().__init__(config, log)
+        self._genius_clients: list | None = None
+        self._genius_counter = itertools.count()
+        self._lock = threading.Lock()
+        #: Per-client locks so a single lyricsgenius client is never used by
+        #: two threads at once -- its requests.Session is not thread-safe.
+        self._client_locks: dict[int, threading.Lock] = {}
+        #: Monotonic deadlines before which a rate-limited client must not
+        #: be used. Rate limits are temporary, so unlike an invalid key the
+        #: client is kept and rejoins the rotation once the deadline passes.
+        self._client_cooldown: dict[int, float] = {}
+        #: Monotonic deadline before which no client may be used, set when
+        #: genius.com blocks this IP (affects every key equally).
+        self._blocked_until = 0.0
+
+    def warm(self) -> None:
+        super().warm()
+        _ = self.genius_available
+    def _make_client(self, api_key: str):
+        """Create a lyricsgenius client with the given API key."""
+        import lyricsgenius
+        kwargs = {
+            "timeout": 15,
+            "remove_section_headers": True,
+            "skip_non_songs": True,
+            "excluded_terms": ["(Remix)", "(Live)"],
+        }
+        # lyricsgenius < 3.12 prints progress to stdout unless told not to;
+        # 3.12 removed ``verbose`` in favour of (silent by default) logging.
+        params = inspect.signature(lyricsgenius.Genius.__init__).parameters
+        if "verbose" in params:
+            kwargs["verbose"] = False
+        client = lyricsgenius.Genius(api_key, **kwargs)
+        client._session.hooks["response"].append(GeniusBlocked.check_response)
+        return client
+    @cached_property
+    def genius_available(self) -> bool:
+        """Initialize genius clients lazily, return True if available."""
+        try:
+            import lyricsgenius  # noqa: F401
+        except ImportError:
+            self.warn("lyricsgenius package not installed")
+            return False
+        keys = []
+        # Load keys from file if configured.
+        keys_file = self.config["genius_api_keys_file"].get()
+        if keys_file:
+            keys_path = Path(keys_file).expanduser()
+            if keys_path.exists():
+                with open(keys_path, encoding="utf-8") as f:
+                    keys = [
+                        line.strip() for line in f
+                        if line.strip() and not line.startswith("#")
+                    ]
+                self.info("Loaded {} Genius API keys from {}", len(keys), keys_path)
+            else:
+                self.warn("Genius API keys file not found: {}", keys_path)
+        # Fall back to single key from config.
+        if not keys:
+            single_key = self.config["genius_api_key"].get()
+            if single_key:
+                keys = [single_key]
+        if not keys:
+            self.warn("No Genius API keys configured")
+            return False
+        try:
+            self._genius_clients = [self._make_client(k) for k in keys]
+            self.info(
+                "Initialized {} Genius client(s)", len(self._genius_clients)
+            )
+            return True
+        except Exception as e:
+            self.warn("Failed to initialize lyricsgenius: {}", e)
+            return False
+    def _classify_error(self, exc: Exception) -> str | None:
+        """Classify an exception as ``"fatal"``, ``"rate_limited"``,
+        ``"blocked"`` or None.
+        ``"fatal"`` means the key itself is invalid and should be removed;
+        ``"rate_limited"`` means the key should cool down and be retried
+        later; ``"blocked"`` means genius.com refused this IP, so all keys
+        must pause; ``None`` means a transient error (network, parsing, 5xx).
+        """
+        if isinstance(exc, GeniusBlocked):
+            # 403 is usually a temporary block rather than a bad key, so
+            # neither status removes the key.
+            if exc.host == self.API_HOST:
+                return "rate_limited"
+            return "blocked"
+        msg = str(exc).lower()
+        status = None
+        response = getattr(exc, "response", None)
+        if response is not None:
+            status = getattr(response, "status_code", None)
+        if status is None:
+            # lyricsgenius raises ``HTTPError(status_code, message)`` (the
+            # code is args[0]) or an AssertionError with the status embedded
+            # in the message; it never attaches a response object.
+            args = getattr(exc, "args", ())
+            if args and isinstance(args[0], int):
+                status = args[0]
+            elif m := self._STATUS_RE.search(msg):
+                status = int(m[1])
+        if status == 401:
+            return "fatal"
+        if status in (403, 429):
+            # 403 is usually a temporary block (e.g. Cloudflare rating the
+            # scrape requests, which is per-IP, not per-key), so treat it
+            # like a rate limit rather than discarding the key: removing
+            # keys on an IP-level block would wipe out the whole rotation.
+            return "rate_limited"
+        if status is not None:
+            return None
+        if self._FATAL_KEY_RE.search(msg):
+            return "fatal"
+        if self._RATE_LIMIT_RE.search(msg):
+            return "rate_limited"
+        return None
+    def _cooldown_seconds(self, exc: Exception) -> float:
+        """Return how long to rest a rate-limited key, honouring Retry-After."""
+        if isinstance(exc, GeniusBlocked):
+            return exc.retry_after or self.KEY_COOLDOWN_SECONDS
+        if m := self._RETRY_AFTER_RE.search(str(exc).lower()):
+            with suppress(ValueError):
+                return max(float(m[1]), 1.0)
+        return self.KEY_COOLDOWN_SECONDS
+    @staticmethod
+    def _short_error(exc: Exception) -> str:
+        """One-line, truncated exception text for logging.
+        lyricsgenius embeds the full response body (which can be a whole
+        Cloudflare HTML page) and headers in its error messages.
+        """
+        text = " ".join(str(exc).split())
+        return text if len(text) <= 300 else f"{text[:300]}..."
+    def _remove_client(self, client) -> None:
+        """Remove a client with an invalid key from the rotation."""
+        with self._lock:
+            if client in self._genius_clients:
+                self._genius_clients.remove(client)
+                self._client_locks.pop(id(client), None)
+                self._client_cooldown.pop(id(client), None)
+                remaining = len(self._genius_clients)
+                self.warn(
+                    "Removed failed Genius API key, {} key(s) remaining",
+                    remaining,
+                )
+                if remaining == 0:
+                    self.warn("All Genius API keys exhausted")
+    def _cooldown_client(self, client, seconds: float) -> None:
+        """Put a rate-limited client on a timed cooldown."""
+        with self._lock:
+            self._client_cooldown[id(client)] = time.monotonic() + seconds
+        self.warn(
+            "Genius API key rate-limited, resting it for {:.0f}s", seconds
+        )
+    def _block_all(self, exc: GeniusBlocked, seconds: float) -> None:
+        """Pause every client after genius.com blocked this IP.
+
+        Warns only when a new block starts, so threads that hit the same
+        block concurrently do not each log it.
+        """
+        with self._lock:
+            now = time.monotonic()
+            starting = self._blocked_until <= now
+            self._blocked_until = max(self._blocked_until, now + seconds)
+        if starting:
+            self.warn(
+                "Genius is refusing requests from this IP ({}),"
+                " pausing Genius for {:.0f}s",
+                exc, seconds,
+            )
+    def _next_genius(self) -> tuple[object | None, float | None]:
+        """Return ``(client, None)`` for the next usable client.
+        Rate-limited clients are skipped. When every client is cooling down
+        (or genius.com is blocking this IP), return ``(None, wait)`` where
+        ``wait`` is the seconds until a client may be used again; when no
+        clients remain at all, return ``(None, None)``.
+        Thread-safe: uses a lock to handle concurrent access during
+        client removal.
+        """
+        with self._lock:
+            clients = self._genius_clients
+            if not clients:
+                return None, None
+            now = time.monotonic()
+            if self._blocked_until > now:
+                return None, self._blocked_until - now
+            soonest = math.inf
+            for _ in range(len(clients)):
+                idx = next(self._genius_counter) % len(clients)
+                client = clients[idx]
+                deadline = self._client_cooldown.get(id(client), 0.0)
+                if deadline <= now:
+                    return client, None
+                soonest = min(soonest, deadline)
+            return None, max(soonest - now, 0.0)
+    def _client_lock_for(self, client) -> threading.Lock:
+        """Return (creating if needed) the dedicated lock for a client."""
+        with self._lock:
+            return self._client_locks.setdefault(id(client), threading.Lock())
+    def _search(self, client, artist: str, title: str) -> Lyrics | None:
+        """Perform a search with a specific client. Returns lyrics or None."""
+        song = client.search_song(title, artist)
+        if not (song and song.lyrics):
+            return None
+        dist_thresh = self.dist_thresh
+        result_artist = getattr(song, "artist", "")
+        result_title = getattr(song, "title", "")
+        max_dist = max(
+            string_dist(artist, result_artist),
+            string_dist(title, result_title),
+        )
+        if max_dist > dist_thresh:
+            self.info(
+                "Rejected Genius result '{}' - '{}'"
+                " (dist {} > {})",
+                result_artist, result_title,
+                round(max_dist, 2), round(dist_thresh, 2),
+            )
+            return None
+        lyrics_text = self._clean_lyrics(song.lyrics)
+        if lyrics_text:
+            return Lyrics(lyrics_text, self.__class__.name, song.url)
+        return None
+    def fetch(self, artist: str, title: str, *args) -> Lyrics | None:
+        """Fetch lyrics using lyricsgenius.
+
+        Invalid API keys are removed from the rotation; rate-limited keys
+        are rested and retried later. When every key is rate-limited, wait
+        (once, bounded) for the soonest cooldown to lapse before giving up
+        on this item.
+        """
+        if not self.genius_available or not self._genius_clients:
+            return None
+        self.debug("Fetching from Genius: {} - {}", artist, title)
+        # Try each remaining client at most once. ``tries`` counts failures
+        # against clients still in the rotation, so removing an invalid key
+        # shrinks both sides and the other keys still get their turn.
+        attempt = 0
+        tries = 0
+        waited = False
+        while tries < len(self._genius_clients):
+            client, wait = self._next_genius()
+            if client is None:
+                if wait is None:
+                    self.warn("No Genius API keys available")
+                    return None
+                if waited or wait > self.MAX_RATE_LIMIT_WAIT:
+                    self.debug(
+                        "Genius rate-limited ({:.0f}s left), skipping item",
+                        wait,
+                    )
+                    return None
+                # Debug only: every worker thread passes through here, and
+                # the cooldown that caused the wait has already been logged.
+                self.debug("Genius rate-limited, waiting {:.0f}s", wait)
+                time.sleep(wait)
+                waited = True
+                continue
+            attempt += 1
+            tries += 1
+            try:
+                # Serialise access to this client; lyricsgenius wraps a
+                # requests.Session that is not safe to share across threads.
+                with self._client_lock_for(client):
+                    return self._search(client, artist, title)
+            except Exception as e:
+                kind = self._classify_error(e)
+                if kind == "fatal":
+                    self.warn(
+                        "Genius API key invalid (attempt {}): {}",
+                        attempt, self._short_error(e),
+                    )
+                    self._remove_client(client)
+                    if not self._genius_clients:
+                        return None
+                    # The key has left the rotation, so it no longer counts.
+                    tries -= 1
+                elif kind == "rate_limited":
+                    self._cooldown_client(client, self._cooldown_seconds(e))
+                elif kind == "blocked":
+                    self._block_all(e, self._cooldown_seconds(e))
+                    # Not the key's fault: don't spend a try on it, so the
+                    # item is retried once (bounded by ``waited``) after the
+                    # pause even with a single key.
+                    tries -= 1
+                else:
+                    # Transient error (network/parse/5xx): try the next key
+                    # rather than giving up on the whole item.
+                    self.warn(
+                        "Error fetching from Genius (attempt {}): {}",
+                        attempt, self._short_error(e),
+                    )
+        return None
+    @staticmethod
+    def _clean_lyrics(lyrics: str) -> str:
+        """Remove scraping artifacts that Genius pages may include."""
+        if not lyrics:
+            return ""
+        lines = lyrics.splitlines()
+        # Skip a "<Song Title> Lyrics" header line. Match the trailing word
+        # only, so a lyric line merely containing "Lyrics" is not dropped.
+        if len(lines) > 1 and lines[0].rstrip().endswith("Lyrics"):
+            lines = lines[1:]
+        # Remove "You might also like" and "Embed" artifacts.
+        cleaned = "\n".join(lines)
+        cleaned = re.sub(r'You might also like\n+', '', cleaned)
+        cleaned = re.sub(r'\n+Embed\s*\n+', '\n', cleaned)
+        # The final "Embed" marker has a leading count and no trailing
+        # newline, e.g. "...last line42Embed".
+        cleaned = re.sub(r'\d*Embed\s*$', '', cleaned)
+        # Strip extra whitespace
+        cleaned = '\n'.join(line.strip() for line in cleaned.splitlines())
+        return cleaned.strip()
+class Tekstowo(SearchBackend):
+    """Fetch lyrics from Tekstowo.pl."""
+    BASE_URL = "https://www.tekstowo.pl"
+    SEARCH_URL = f"{BASE_URL}/szukaj,{{}}.html"
+    def build_url(self, artist, title):
+        artistitle = f"{artist.title()} {title.title()}"
+        return self.SEARCH_URL.format(quote_plus(unidecode(artistitle)))
+    def search(self, artist: str, title: str) -> Iterable[SearchResult]:
+        if html := self.get_text(self.build_url(artist, title)):
+            soup = self.get_soup(html)
+            for tag in soup.select("div[class=flex-group] > a[title*=' - ']"):
+                artist, title = str(tag["title"]).split(" - ", 1)
+                yield SearchResult(
+                    artist, title, f"{self.BASE_URL}{tag['href']}"
+                )
+        return None
+    @classmethod
+    def scrape(cls, html: str) -> str | None:
+        soup = cls.get_soup(html)
+        if lyrics_div := soup.select_one("div.song-text > div.inner-text"):
+            return lyrics_div.get_text()
+        return None
+class Google(SearchBackend):
+    """Fetch lyrics from Google search results."""
+    SEARCH_URL = "https://www.googleapis.com/customsearch/v1"
+    #: Exclude some letras.mus.br pages which do not contain lyrics.
+    EXCLUDE_PAGES: ClassVar[list[str]] = [
+        "significado.html",
+        "traduccion.html",
+        "traducao.html",
+        "significados.html",
+    ]
+    #: Regular expression to match noise in the URL title.
+    URL_TITLE_NOISE_RE = re.compile(
+        r"""
+\b
+(
+      paroles(\ et\ traduction|\ de\ chanson)?
+    | letras?(\ de)?
+    | liedtexte
+    | dainų\ žodžiai
+    | original\ song\ full\ text\.
+    | official
+    | 20[12]\d\ version
+    | (absolute\ |az)?lyrics(\ complete)?
+    | www\S+
+    | \S+\.(com|net|mus\.br)
+)
+([^\w.]|$)
+""",
+        re.IGNORECASE | re.VERBOSE,
+    )
+    #: Split cleaned up URL title into artist and title parts.
+    URL_TITLE_PARTS_RE = re.compile(r" +(?:[ :|-]+|par|by) +|, ")
+    SOURCE_DIST_FACTOR: ClassVar[dict[str, float]] = {
+        "www.azlyrics.com": 0.5,
+        "www.songlyrics.com": 0.6,
+    }
+    ignored_domains: ClassVar[set[str]] = set()
+    @classmethod
+    def pre_process_html(cls, html: str) -> str:
+        """Pre-process the HTML content before scraping."""
+        return apply_transforms(
+            html,
+            [
+                super().pre_process_html,
+                Html.remove_ads,
+                Html.remove_comments,
+                Html.merge_paragraphs,
+                Html.remove_formatting,
+            ],
+        )
+    def get_text(self, *args, **kwargs) -> str:
+        """Handle an error so that we can continue with the next URL."""
+        kwargs.setdefault("allow_redirects", False)
+        with self.handle_request():
+            try:
+                return super().get_text(*args, **kwargs)
+            except CaptchaError:
+                self.ignored_domains.add(urlparse(args[0]).netloc)
+                raise
+    @staticmethod
+    def get_part_dist(artist: str, title: str, part: str) -> float:
+        """Return the distance between the given part and the artist and title.
+        A number between -1 and 1 is returned, where -1 means the part is
+        closer to the artist and 1 means it is closer to the title.
+        """
+        return string_dist(artist, part) - string_dist(title, part)
+    @classmethod
+    def make_search_result(
+        cls, artist: str, title: str, item: GoogleCustomSearchAPI.Item
+    ) -> SearchResult:
+        """Parse artist and title from the URL title and return a search result."""
+        url_title = (
+            # get full title from metatags if available
+            item.get("pagemap", {}).get("metatags", [{}])[0].get("og:title")
+            # default to the dispolay title
+            or item["title"]
+        )
+        clean_title = cls.URL_TITLE_NOISE_RE.sub("", url_title).strip(" .-|")
+        # split it into parts which may be part of the artist or the title
+        # `dict.fromkeys` removes duplicates keeping the order
+        parts = list(dict.fromkeys(cls.URL_TITLE_PARTS_RE.split(clean_title)))
+        if len(parts) == 1:
+            part = parts[0]
+            if m := re.search(rf"(?i)\W*({re.escape(title)})\W*", part):
+                # artist and title may not have a separator
+                result_title = m[1]
+                result_artist = part.replace(m[0], "")
+            else:
+                # assume that this is the title
+                result_artist, result_title = "", parts[0]
+        else:
+            # sort parts by their similarity to the artist
+            result_artist = min(parts, key=lambda p: string_dist(artist, p))
+            result_title = min(parts, key=lambda p: string_dist(title, p))
+        return SearchResult(result_artist, result_title, item["link"])
+    @cached_property
+    def api_key(self) -> str:
+        """Google API key, resolved once per run (read on worker threads)."""
+        return self.config["google_API_key"].as_str()
+    @cached_property
+    def engine_id(self) -> str:
+        """Search engine ID, resolved once per run (read on worker threads)."""
+        return self.config["google_engine_ID"].as_str()
+    def warm(self) -> None:
+        super().warm()
+        _ = self.api_key
+        _ = self.engine_id
+    def search(self, artist: str, title: str) -> Iterable[SearchResult]:
+        params = {
+            "key": self.api_key,
+            "cx": self.engine_id,
+            "q": f"{artist} {title}",
+            "siteSearch": "www.musixmatch.com",
+            "siteSearchFilter": "e",
+            "excludeTerms": ", ".join(self.EXCLUDE_PAGES),
+        }
+        data: GoogleCustomSearchAPI.Response = self.get_json(
+            self.SEARCH_URL, params=params
+        )
+        for item in data.get("items", []):
+            yield self.make_search_result(artist, title, item)
+    def get_results(self, *args) -> Iterable[SearchResult]:
+        """Try results from preferred sources first."""
+        for result in sorted(
+            super().get_results(*args),
+            key=lambda r: self.SOURCE_DIST_FACTOR.get(r.source, 1),
+        ):
+            if result.source not in self.ignored_domains:
+                yield result
+    @classmethod
+    def scrape(cls, html: str) -> str | None:
+        # Get the longest text element (if any).
+        strings = list(cls.get_soup(html).stripped_strings)
+        if strings:
+            return max(strings, key=len)
+        return None
+@dataclass
+class Translator(LyricsRequestHandler):
+    """Translate lyrics text while preserving existing structured metadata."""
+    TRANSLATE_URL = "https://api.cognitive.microsofttranslator.com/translate"
+    SEPARATOR = " | "
+    _log: Logger
+    api_key: str
+    to_language: str
+    from_languages: list[str]
+    @classmethod
+    def from_config(
+        cls,
+        log: Logger,
+        api_key: str,
+        to_language: str,
+        from_languages: list[str] | None = None,
+    ) -> Translator:
+        """Construct a translator with normalized language configuration."""
+        return cls(
+            log,
+            api_key,
+            to_language.upper(),
+            [x.upper() for x in from_languages or []],
+        )
+    def get_translations(self, texts: Iterable[str]) -> list[str]:
+        """Return translations for the given texts.
+        To reduce the translation 'cost', we translate unique texts, and then
+        map the translations back to the original texts.
+        """
+        unique_texts = list(dict.fromkeys(texts))
+        text = self.SEPARATOR.join(unique_texts)
+        data: list[TranslatorAPI.Response] = self.post_json(
+            self.TRANSLATE_URL,
+            headers={"Ocp-Apim-Subscription-Key": self.api_key},
+            json=[{"text": text}],
+            params={"api-version": "3.0", "to": self.to_language},
+        )
+        translated_text = data[0]["translations"][0]["text"]
+        translations = translated_text.split(self.SEPARATOR)
+        trans_by_text = dict(zip(unique_texts, translations))
+        return [trans_by_text.get(t, "") for t in texts]
+    def translate(self, lyrics: Lyrics, old_lyrics: Lyrics) -> Lyrics:
+        """Translate the given lyrics to the target language.
+        Check old lyrics for existing translations and return them if their
+        original text matches the new lyrics. This is to avoid translating
+        the same lyrics multiple times.
+        If the lyrics are already in the target language or not in any of
+        of the source languages (if configured), they are returned as is.
+        """
+        if (
+            lyrics.original_text
+        ) == old_lyrics.original_text and old_lyrics.translated:
+            self.info("🔵 Translations already exist")
+            return old_lyrics
+        if (lyrics_language := lyrics.language) == self.to_language:
+            self.info(
+                "🔵 Lyrics are already in the target language {.to_language}",
+                self,
+            )
+        elif (
+            from_lang_config := self.from_languages
+        ) and lyrics_language not in from_lang_config:
+            self.info(
+                "🔵 Configuration {} does not permit translating from {}",
+                from_lang_config,
+                lyrics_language,
+            )
+        else:
+            with self.handle_request():
+                lyrics.translations = self.get_translations(lyrics.text_lines)
+                lyrics.translation_language = self.to_language
+                self.info("🟢 Translated lyrics to {.to_language}", self)
+        return lyrics
+@dataclass
+class RestFiles:
+    # The content for the base index.rst generated in ReST mode.
+    REST_INDEX_TEMPLATE = textwrap.dedent("""
+        Lyrics
+        ======
+        * :ref:`Song index <genindex>`
+        * :ref:`search`
+        Artist index:
+        .. toctree::
+           :maxdepth: 1
+           :glob:
+           artists/*
+        """).strip()
+    # The content for the base conf.py generated.
+    REST_CONF_TEMPLATE = textwrap.dedent("""
+        master_doc = "index"
+        project = "Lyrics"
+        copyright = "none"
+        author = "Various Authors"
+        latex_documents = [
+            (master_doc, "Lyrics.tex", project, author, "manual"),
+        ]
+        epub_exclude_files = ["search.html"]
+        epub_tocdepth = 1
+        epub_tocdup = False
+        """).strip()
+    directory: Path
+    @cached_property
+    def artists_dir(self) -> Path:
+        dir = self.directory / "artists"
+        dir.mkdir(parents=True, exist_ok=True)
+        return dir
+    def write_indexes(self) -> None:
+        """Write conf.py and index.rst files necessary for Sphinx
+        We write minimal configurations that are necessary for Sphinx
+        to operate. We do not overwrite existing files so that
+        customizations are respected."""
+        index_file = self.directory / "index.rst"
+        if not index_file.exists():
+            index_file.write_text(self.REST_INDEX_TEMPLATE)
+        conf_file = self.directory / "conf.py"
+        if not conf_file.exists():
+            conf_file.write_text(self.REST_CONF_TEMPLATE)
+    def write_artist(self, artist: str, items: Iterable[Item]) -> None:
+        parts = [
+            f"{artist}\n{'=' * len(artist)}",
+            ".. contents::\n   :local:",
+        ]
+        for album, items in groupby(items, key=lambda i: i.album):
+            parts.append(f"{album}\n{'-' * len(album)}")
+            parts.extend(
+                part
+                for i in items
+                if (title := f":index:`{i.title.strip()}`")
+                for part in (
+                    f"{title}\n{'~' * len(title)}",
+                    textwrap.indent(i.lyrics, "| "),
+                )
+            )
+        file = self.artists_dir / f"{slug(artist)}.rst"
+        file.write_text("\n\n".join(parts).strip())
+    def write(self, items: list[Item]) -> None:
+        self.directory.mkdir(exist_ok=True, parents=True)
+        self.write_indexes()
+        items.sort(key=lambda i: i.albumartist)
+        for artist, artist_items in groupby(items, key=lambda i: i.albumartist):
+            self.write_artist(artist.strip(), artist_items)
+        d = self.directory
+        text = f"""
+        ReST files generated. to build, use one of:
+          sphinx-build -b html  {d} {d / "html"}
+          sphinx-build -b epub  {d} {d / "epub"}
+          sphinx-build -b latex {d} {d / "latex"} && make -C {d / "latex"} all-pdf
+        """
+        ui.print_(textwrap.dedent(text))
+BACKEND_BY_NAME = {
+    b.name: b for b in [LRCLib, Google, Genius, Tekstowo, MusiXmatch]
+}
+class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
+    #: Number of consecutive errors after which a backend is put on cooldown.
+    BACKEND_ERROR_THRESHOLD: ClassVar[int] = 5
+    #: How long (seconds) a failing backend is skipped before retrying it.
+    BACKEND_COOLDOWN_SECONDS: ClassVar[float] = 300.0
+    item_types: ClassVar[dict[str, types.Type]] = {
+        "lyrics_url": types.STRING,
+        "lyrics_backend": types.STRING,
+        "lyrics_language": types.STRING,
+        "lyrics_translation_language": types.STRING,
+    }
+    @cached_property
+    def backends(self) -> list[Backend]:
+        user_sources = self.config["sources"].as_str_seq()
+        chosen = sanitize_choices(user_sources, BACKEND_BY_NAME)
+        if "google" in chosen and not self.config["google_API_key"].get():
+            self.warn("Disabling Google source: no API key configured.")
+            chosen.remove("google")
+        if "genius" in chosen and (
+            not self.config["genius_api_key"].get()
+            and not self.config["genius_api_keys_file"].get()
+        ):
+            self.warn("Disabling Genius source: no API key configured.")
+            chosen.remove("genius")
+        return [BACKEND_BY_NAME[c](self.config, self._log) for c in chosen]
+    @cached_property
+    def translator(self) -> Translator | None:
+        config = self.config["translate"]
+        if config["api_key"].get() and config["to_language"].get():
+            return Translator.from_config(self._log, **config.flatten())
+        return None
+    def __init__(self):
+        super().__init__()
+        #: Circuit breaker state: consecutive error counts and cooldown
+        #: deadlines per backend name, guarded by a lock for threaded runs.
+        self._backend_errors: dict[str, int] = {}
+        self._backend_cooldown_until: dict[str, float] = {}
+        self._health_lock = threading.Lock()
+        self.config.add(
+            {
+                "auto": True,
+                "auto_ignore": None,
+                "translate": {
+                    "api_key": None,
+                    "from_languages": [],
+                    "to_language": None,
+                },
+                "dist_thresh": 0.11,
+                "google_API_key": None,
+                "google_engine_ID": "009217259823014548361:lndtuqkycfu",
+                "genius_api_key": None,
+                "genius_api_keys_file": None,
+                "fallback": None,
+                "force": False,
+                "keep_synced": False,
+                "local": False,
+                "print": False,
+                "rest_directory": None,
+                "synced": False,
+                # Musixmatch and Tekstowo are disabled by default as they
+                # currently block requests with the beets user agent.
+                "sources": [
+                    n
+                    for n in BACKEND_BY_NAME
+                    if n not in {"musixmatch", "tekstowo"}
+                ],
+            }
+        )
+        self.config["translate"]["api_key"].redact = True
+        self.config["google_API_key"].redact = True
+        self.config["google_engine_ID"].redact = True
+        self.config["genius_api_key"].redact = True
+        if self.config["auto"]:
+            self.import_stages = [self.imported]
+    def commands(self):
+        cmd = ui.Subcommand("lyrics", help="fetch song lyrics")
+        cmd.parser.add_option(
+            "-p",
+            "--print",
+            action="store_true",
+            default=self.config["print"].get(),
+            help="print lyrics to console",
+        )
+        cmd.parser.add_option(
+            "-r",
+            "--write-rest",
+            dest="rest_directory",
+            action="store",
+            default=self.config["rest_directory"].get(Optional(str)),
+            metavar="dir",
+            help="write lyrics to given directory as ReST files",
+        )
+        cmd.parser.add_option(
+            "-f",
+            "--force",
+            action="store_true",
+            default=self.config["force"].get(),
+            help="always re-download lyrics",
+        )
+        cmd.parser.add_option(
+            "--keep-synced",
+            action="store_true",
+            default=self.config["keep_synced"].get(),
+            help="re-download only unsynced lyrics",
+        )
+        cmd.parser.add_option(
+            "-l",
+            "--local",
+            action="store_true",
+            default=self.config["local"].get(),
+            help="do not fetch missing lyrics",
+        )
+        cmd.parser.add_option(
+            "-w",
+            "--write",
+            action="store_true",
+            default=False,
+            help="write lyrics to audio file tags",
+        )
+        cmd.parser.add_option(
+            "-s",
+            "--skip-file",
+            dest="skip_file",
+            action="store",
+            default=None,
+            metavar="path",
+            help="file to track items with no lyrics found; "
+                 "skips them on subsequent runs",
+        )
+        cmd.parser.add_option(
+            "--reset-skips",
+            dest="reset_skips",
+            action="store_true",
+            default=False,
+            help="clear the skip file and retry all items",
+        )
+        cmd.parser.add_option(
+            "-t",
+            "--threads",
+            dest="threads",
+            type="int",
+            action="store",
+            default=1,
+            metavar="N",
+            help="number of parallel fetch threads (default: 1)",
+        )
+        cmd.parser.add_option(
+            "-e",
+            "--error-log",
+            dest="error_log",
+            action="store",
+            default=None,
+            metavar="path",
+            help="log files that fail tag writing to this file",
+        )
+        def func(lib: Library, opts, args) -> None:
+            # The "write to files" option corresponds to the
+            # import_write config value.
+            self.config.set(vars(opts))
+            write = opts.write or ui.should_write()
+
+            if self.config["local"]:
+                # Do not fetch anything: only print/export lyrics that are
+                # already in the library.
+                local_items: list[Item] = []
+                for item in lib.items(args):
+                    if item.lyrics:
+                        if opts.print:
+                            ui.print_(item.lyrics)
+                        if opts.rest_directory:
+                            local_items.append(item)
+                if opts.rest_directory and local_items:
+                    RestFiles(
+                        Path(opts.rest_directory).expanduser()
+                    ).write(local_items)
+                return
+
+            # Load or reset the skip file.
+            skip_ids: set[int] = set()
+            skip_path = Path(opts.skip_file) if opts.skip_file else None
+            if opts.reset_skips and not skip_path:
+                self.warn("--reset-skips has no effect without --skip-file")
+            if skip_path:
+                if opts.reset_skips:
+                    skip_path.unlink(missing_ok=True)
+                    self.info("Cleared skip file: {}", skip_path)
+                elif skip_path.exists():
+                    with open(skip_path, encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line.isdigit():
+                                skip_ids.add(int(line))
+                    self.info(
+                        "Loaded {} skipped items from {}",
+                        len(skip_ids), skip_path,
+                    )
+
+            # Open skip file for appending new failures. Line-buffered so a
+            # crash loses at most the entry currently being written.
+            skip_fh = (
+                open(skip_path, "a", encoding="utf-8", buffering=1)
+                if skip_path
+                else None
+            )
+
+            # Set up error log for write failures.
+            error_log_path = (
+                Path(opts.error_log) if opts.error_log else None
+            )
+            if error_log_path:
+                self._write_error_fh = open(
+                    error_log_path, "a", encoding="utf-8"
+                )
+                self.info("Logging write errors to {}", error_log_path)
+            else:
+                self._write_error_fh = None
+
+            # Get item IDs without constructing full Item objects.
+            if args:
+                item_ids = [item.id for item in lib.items(args)]
+                gc.collect()
+            else:
+                conn = sqlite3.connect(os.fsdecode(lib.path))
+                try:
+                    if opts.force:
+                        sql = "SELECT id FROM items ORDER BY albumartist, album, disc, track"
+                    else:
+                        sql = (
+                            "SELECT id FROM items"
+                            " WHERE lyrics IS NULL OR lyrics = ''"
+                            " ORDER BY albumartist, album, disc, track"
+                        )
+                    item_ids = [r[0] for r in conn.execute(sql)]
+                finally:
+                    conn.close()
+
+            # Filter out previously skipped items.
+            if skip_ids:
+                before = len(item_ids)
+                item_ids = [i for i in item_ids if i not in skip_ids]
+                self.info(
+                    "Skipping {} previously failed items, {} remaining",
+                    before - len(item_ids), len(item_ids),
+                )
+
+            num_threads = max(1, opts.threads)
+            total_items = len(item_ids)
+            force = self.config["force"].get(bool)
+            keep_synced = self.config["keep_synced"].get(bool)
+            rest_items: list[Item] = []
+
+            def handle_result(
+                item: Item, new_lyrics: Lyrics | None, label
+            ) -> bool:
+                """Store a fetched result and emit skip/print/rest output."""
+                had_lyrics = self._apply_lyrics(item, new_lyrics, write, label)
+                if not had_lyrics and skip_fh:
+                    skip_fh.write(f"{item.id}\n")
+                if had_lyrics and opts.print:
+                    ui.print_(item.lyrics)
+                if opts.rest_directory and had_lyrics:
+                    rest_items.append(item)
+                return had_lyrics
+
+            try:
+                if num_threads == 1:
+                    # Sequential path.
+                    total_processed = 0
+                    total_found = 0
+                    for item_id in item_ids:
+                        total_processed += 1
+                        item = lib.get_item(item_id)
+                        if item is None:
+                            continue
+                        if not force and item.lyrics:
+                            self.info("🔵 Lyrics already present: {}", item)
+                            continue
+                        if keep_synced and has_synced_text(item.lyrics):
+                            self.info("🔵 Keeping synced lyrics: {}", item)
+                            continue
+                        new_lyrics = self.find_lyrics(item)
+                        if new_lyrics:
+                            total_found += 1
+                        handle_result(item, new_lyrics, item)
+                        if total_processed % 50 == 0:
+                            self.info(
+                                "Progress: {}/{} processed, {} found",
+                                total_processed, total_items, total_found,
+                            )
+                else:
+                    # Parallel path: fetch lyrics in worker threads, apply
+                    # results on the main thread. Search data is extracted
+                    # lazily and the pool is kept topped up so a slow item
+                    # never stalls the others.
+                    self._warm_backends()
+                    max_inflight = num_threads * 4
+                    self.info(
+                        "Using {} threads to process {} items",
+                        num_threads, total_items,
+                    )
+
+                    total_processed = 0
+                    total_found = 0
+
+                    def fetch_worker(work):
+                        """Fetch lyrics using pre-extracted search data."""
+                        item_id, candidates, album, length, item_str = work
+                        for artist, title in candidates:
+                            if lyrics := self.get_lyrics(
+                                artist, title, album, length
+                            ):
+                                return item_id, lyrics, item_str
+                        return item_id, None, item_str
+
+                    def iter_work():
+                        """Yield work tuples, skipping items already done."""
+                        nonlocal total_processed
+                        for item_id in item_ids:
+                            item = lib.get_item(item_id)
+                            if item is None:
+                                total_processed += 1
+                                continue
+                            if not force and item.lyrics:
+                                self.info(
+                                    "🔵 Lyrics already present: {}", item
+                                )
+                                total_processed += 1
+                                del item
+                                continue
+                            if keep_synced and has_synced_text(item.lyrics):
+                                self.info(
+                                    "🔵 Keeping synced lyrics: {}", item
+                                )
+                                total_processed += 1
+                                del item
+                                continue
+                            work = (
+                                item_id,
+                                list(
+                                    unique_search_candidates(
+                                        search_pairs(item)
+                                    )
+                                ),
+                                item.album,
+                                round(item.length),
+                                str(item),
+                            )
+                            del item
+                            yield work
+
+                    work_iter = iter_work()
+                    executor = ThreadPoolExecutor(max_workers=num_threads)
+                    try:
+                        inflight = {
+                            executor.submit(fetch_worker, w)
+                            for w in itertools.islice(
+                                work_iter, max_inflight
+                            )
+                        }
+                        while inflight:
+                            done, inflight = wait(
+                                inflight, return_when=FIRST_COMPLETED
+                            )
+                            for future in done:
+                                item_id, new_lyrics, item_str = (
+                                    future.result()
+                                )
+                                total_processed += 1
+                                if new_lyrics:
+                                    total_found += 1
+                                item = lib.get_item(item_id)
+                                if item is None:
+                                    self.warn(
+                                        "Item {} disappeared from library",
+                                        item_id,
+                                    )
+                                else:
+                                    handle_result(item, new_lyrics, item_str)
+
+                                # Keep the pool topped up.
+                                if (
+                                    nxt := next(work_iter, None)
+                                ) is not None:
+                                    inflight.add(
+                                        executor.submit(fetch_worker, nxt)
+                                    )
+
+                                if total_processed % 50 == 0:
+                                    self.info(
+                                        "Progress: {}/{} processed,"
+                                        " {} found",
+                                        total_processed, total_items,
+                                        total_found,
+                                    )
+                    finally:
+                        # cancel_futures so an interrupt (Ctrl-C) does not
+                        # wait for the whole queued backlog (up to
+                        # ``max_inflight`` items) to be fetched first.
+                        executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                if skip_fh:
+                    skip_fh.close()
+                if self._write_error_fh:
+                    self._write_error_fh.close()
+                    self._write_error_fh = None
+
+            if rest_items:
+                RestFiles(
+                    Path(opts.rest_directory).expanduser()
+                ).write(rest_items)
+        cmd.func = func
+        return [cmd]
+    def imported(self, _, task: ImportTask) -> None:
+        """Import hook for fetching lyrics automatically."""
+        if query_str := self.config["auto_ignore"].get():
+            query, _ = parse_query_string(query_str, Item)
+        else:
+            # matches nothing, so all items proceed normally
+            query = FalseQuery()
+        for item in filterfalse(query.match, task.imported_items()):
+            self.add_item_lyrics(item, False)
+    def find_lyrics(self, item: Item) -> Lyrics | None:
+        """Return the first lyrics match from the configured source search."""
+        album, length = item.album, round(item.length)
+        matches = (
+            self.get_lyrics(a, t, album, length)
+            for a, t in unique_search_candidates(search_pairs(item))
+        )
+        return next(filter(None, matches), None)
+    def _try_write_item(
+        self, item: Item, sylt_data: list[tuple[str, int]] | None = None
+    ) -> None:
+        """Write tags (including SYLT data, when synced) to the media file,
+        logging failures to the error log."""
+        try:
+            item.write(tags={"synced_lyrics": sylt_data})
+        except Exception as exc:
+            path = displayable_path(item.path)
+            self.warn("Failed to write tags for {}: {}", path, exc)
+            if getattr(self, "_write_error_fh", None):
+                self._write_error_fh.write(f"{path}\t{exc}\n")
+                self._write_error_fh.flush()
+    def _warm_backends(self) -> None:
+        """Initialise backends (and Genius clients) on the main thread.
+
+        Backends hold ``cached_property`` values that lazily build shared
+        state (confuse lookups, adapters mounted on the shared session,
+        Genius clients). Resolving them here, before any worker threads
+        start, avoids a race where several threads initialise them at once
+        (duplicate clients, repeated key-file reads, concurrent adapter
+        mounts).
+        """
+        for backend in self.backends:
+            backend.warm()
+
+    def _apply_lyrics(
+        self,
+        item: Item,
+        new_lyrics: Lyrics | None,
+        write: bool,
+        label: object,
+    ) -> bool:
+        """Store ``new_lyrics`` (or the configured fallback) on ``item``.
+
+        Applies translation and metadata, stores the item, and optionally
+        writes tags to the file. ``label`` is only used for logging. Returns
+        whether the item has lyrics afterwards.
+        """
+        if new_lyrics:
+            self.info("🟢 Found lyrics: {}", label)
+            if translator := self.translator:
+                new_lyrics = translator.translate(
+                    new_lyrics, Lyrics.from_item(item)
+                )
+            if (
+                self.config["synced"].get(bool)
+                and has_synced_text(item.lyrics)
+                and not new_lyrics.synced
+            ):
+                self.info(
+                    "🔴 Not updating synced lyrics with non-synced ones: {}",
+                    label,
+                )
+                return bool(item.lyrics)
+            for key in ("backend", "url", "language", "translation_language"):
+                item_key = f"lyrics_{key}"
+                if value := getattr(new_lyrics, key):
+                    item[item_key] = value
+                elif item_key in item:
+                    del item[item_key]
+            # Keep the canonical LRC text (with timestamps) in both the
+            # database and USLT so that Lyrics.from_item() can still detect
+            # synced lyrics on the next run and so that players that parse
+            # LRC timestamps in USLT continue to work. Pass SYLT data
+            # separately so that players with native SYLT support also work.
+            lyrics_text = new_lyrics.full_text
+            sylt_data = new_lyrics.sylt if new_lyrics.synced else None
+        else:
+            self.info("🔴 Lyrics not found: {}", label)
+            lyrics_text = self.config["fallback"].get()
+            sylt_data = None
+        if lyrics_text not in {None, item.lyrics}:
+            item.lyrics = lyrics_text
+            item.store()
+            if write:
+                self._try_write_item(item, sylt_data)
+        return bool(item.lyrics)
+
+    def add_item_lyrics(self, item: Item, write: bool) -> None:
+        """Fetch and store lyrics for a single item. If ``write``, then the
+        lyrics will also be written to the file itself.
+        """
+        if self.config["local"]:
+            return
+        if not self.config["force"] and item.lyrics:
+            self.info("🔵 Lyrics already present: {}", item)
+            return
+        if self.config["keep_synced"].get(bool) and has_synced_text(
+            item.lyrics
+        ):
+            self.info("🔵 Keeping synced lyrics: {}", item)
+            return
+        self._apply_lyrics(item, self.find_lyrics(item), write, item)
+    def _backend_on_cooldown(self, name: str) -> bool:
+        """Return whether the backend is currently paused by the breaker."""
+        with self._health_lock:
+            return (
+                self._backend_cooldown_until.get(name, 0.0) > time.monotonic()
+            )
+    def _record_backend_result(self, name: str, failed: bool) -> None:
+        """Track consecutive per-backend errors and trip the breaker.
+        After ``BACKEND_ERROR_THRESHOLD`` consecutive errors the backend is
+        skipped for ``BACKEND_COOLDOWN_SECONDS`` so a dead source (site down,
+        exhausted API quota) does not cost retries and timeouts on every
+        remaining item. Any success or clean no-result resets the count.
+        """
+        with self._health_lock:
+            if not failed:
+                self._backend_errors[name] = 0
+                return
+            errors = self._backend_errors.get(name, 0) + 1
+            if errors >= self.BACKEND_ERROR_THRESHOLD:
+                self._backend_cooldown_until[name] = (
+                    time.monotonic() + self.BACKEND_COOLDOWN_SECONDS
+                )
+                self._backend_errors[name] = 0
+                self.warn(
+                    "Pausing {} backend for {:.0f}s after {} consecutive"
+                    " errors",
+                    name,
+                    self.BACKEND_COOLDOWN_SECONDS,
+                    errors,
+                )
+            else:
+                self._backend_errors[name] = errors
+    def get_lyrics(self, artist: str, title: str, *args) -> Lyrics | None:
+        """Get first found lyrics, trying each source in turn.
+        A failure in one backend (network or unexpected response data) must
+        never abort the whole run, so any exception is logged, recorded
+        against the backend's health, and the next backend is tried.
+        """
+        self.info("Fetching lyrics for {} - {}", artist, title)
+        for backend in self.backends:
+            name = backend.__class__.name
+            if self._backend_on_cooldown(name):
+                self.debug("  – Skipping {} (cooling down)", name)
+                continue
+            try:
+                lyrics_info = backend.fetch(artist, title, *args)
+            except Exception as exc:
+                self._record_backend_result(name, failed=True)
+                self.warn("  ✗ {} failed: {}", name, exc)
+                continue
+            self._record_backend_result(name, failed=False)
+            if lyrics_info:
+                self.info("  ✓ Found via {}", name)
+                return lyrics_info
+            self.info("  ✗ No result from {}", name)
+        return None
