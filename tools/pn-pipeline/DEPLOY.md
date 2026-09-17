@@ -852,7 +852,11 @@ BatchTargetTracks = 1        # temporary: one packing unit
 
 A packing unit is a top-level entry in `CompletedPath`, normally one artist, and a unit is
 never split. So "one unit" can still be a whole discography. Assemble always takes at least
-one unit.
+one unit into an empty batch -- one for the whole batch, not one per stack.
+
+The watcher reads `config.psd1` once, when it starts. If it is already running, restart it
+(`.\pn-control.ps1 stop`, then `start`) or the new target does not apply. Each Assemble's
+`enumerating ... - target N track(s) / NGB` log line shows the values actually in use.
 
 **2. Start the watcher and leave.**
 
@@ -1119,6 +1123,7 @@ What changes:
 | `N album(s) cannot be staged on Windows and were skipped` | The names contain `: ? \| * < > "`, end in a dot or space, or are reserved device names | Rename them at the source. They are skipped, not lost |
 | `ERROR quarantine ... reaches N characters` | A mastered path hits MAX_PATH | Shorten `PnInputDir`/`PnOutputDir` (step 5). The album is deleted when the batch retires, so download it again under a shorter name |
 | `Disk headroom refuses even one unit` | The staging volumes cannot hold the smallest unit plus its output plus `DiskMarginGB` | Free space, or lower `DiskMarginGB` if it is oversized, or set `OutputSizeRatio` to your real blend (step 5) |
+| A batch far past a `BatchTargetTracks`/`BatchMaxGB` you just changed, or one box claims every album and another finds nothing | The watcher was started before the edit; the config is read once at start | Its `enumerating ... - target N track(s) / NGB` line shows what it is using. Restart it. `.\diagnose-selection.ps1` shows the batch by stack and unit, and each pipeline's claims |
 | Batches consistently stop well short of `BatchTargetTracks` and `BatchMaxGB` | The disk trim; look for the `disk headroom trimmed this batch` WARN | `.\diagnose-assemble-ceiling.ps1`. Free space, split the staging directories across volumes, or set `OutputSizeRatio` |
 | Systemic stop: `no outputs found under ...` | PN's output folder or mirroring setting changed | Fix PN's settings (step 4), then `pn-control.ps1 start` |
 | Systemic stop: `could not empty ...` | A file in a staging tree is locked | Close Platinum Notes, then `pn-control.ps1 start` |

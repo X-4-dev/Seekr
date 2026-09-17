@@ -9,7 +9,10 @@ function Select-PnBatchUnit {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Units,
         [Parameter(Mandatory)][int]$TargetTracks,
-        [Parameter(Mandatory)][long]$MaxBytes
+        [Parameter(Mandatory)][long]$MaxBytes,
+        # False when earlier sources already put something in this batch. Then the budget
+        # above is only what is LEFT, and a unit that does not fit it must not come in.
+        [bool]$TakeFirst = $true
     )
 
     if ($Units.Count -eq 0) { return @() }
@@ -20,8 +23,9 @@ function Select-PnBatchUnit {
 
     foreach ($u in $Units) {
         # An artist is never split. A unit that alone exceeds a limit becomes a solo
-        # batch, because an oversized batch is better than a broken artist.
-        if ($chosen.Count -eq 0) {
+        # batch, because an oversized batch is better than a broken artist -- but only
+        # when it is the FIRST thing in the batch, not merely the first from this source.
+        if ($chosen.Count -eq 0 -and $TakeFirst) {
             [void]$chosen.Add($u)
             $tracks = [int]$u.TrackCount
             $bytes  = [long]$u.Bytes
@@ -479,9 +483,13 @@ function Get-PnSourceSelection {
             # Files find actually saw, or -1 for a reply that did not say. The
             # corroboration for "empty": no filter of ours can hide a file from it.
             Files       = [int]$files
+            # TakeFirst only into an EMPTY batch. Per source, a later stack's first unit came
+            # in whole however little room was left: 90 + 4,000 tracks against a 100-track
+            # target, measured 2026-09-17.
             Units       = @(Select-PnBatchUnit -Units $units `
                                -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
-                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
+                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)) `
+                               -TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))
         }
     }
 
@@ -524,9 +532,9 @@ function Get-PnBoundedBatchUnit {
         enumerated in full before it can be accepted. Descending one top-level entry at
         a time satisfies that by construction.
 
-        Selection semantics match Select-PnBatchUnit exactly: always take at least one
-        unit even if it alone is oversized, and STOP at the first unit that does not fit
-        rather than skipping it for a smaller one.
+        Selection semantics match Select-PnBatchUnit exactly: take at least one unit even
+        if it alone is oversized -- when the batch is still EMPTY -- and STOP at the first
+        unit that does not fit rather than skipping it for a smaller one.
     #>
     [CmdletBinding()]
     param(
@@ -550,6 +558,9 @@ function Get-PnBoundedBatchUnit {
     $bytes  = [long]$BytesSoFar
 
     $scanned = 0
+
+    # Whether an oversized unit may come in whole. Only into an empty batch; see below.
+    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)
 
     # Asked once, not once per album. See Test-PnAnyAttemptRecorded.
     $anyAttempts = Test-PnAnyAttemptRecorded -Config $Config
@@ -608,15 +619,19 @@ function Get-PnBoundedBatchUnit {
         # so this is always exactly one unit.
         $unit = @(Group-PnPackingUnit -Albums $albums)[0]
 
-        if ($chosen.Count -eq 0) {
+        if ($chosen.Count -eq 0 -and $batchEmpty) {
             # ADDED to what earlier sources contributed, not assigned over it. Assigning
             # reset the running total at the first unit of every source, so on an N-stack
             # fleet each source measured its own fresh budget and the batch could reach N
             # times BatchTargetTracks -- past the disk-headroom sizing Assemble does on
             # the result, and past what one Platinum Notes run is meant to hold.
             #
-            # Take-at-least-one still holds: a source is only asked at all while the batch
-            # has room, so this cannot be the unit that overflows it by itself.
+            # Take-at-least-one is for an EMPTY BATCH only. This used to say a source is
+            # asked only while the batch has room, so its first unit "cannot be the unit
+            # that overflows it by itself". Having room left does not mean the unit fits
+            # in it: 90 tracks of room-left-over-100 took a 4,000-track unit (2026-09-17).
+            # A unit that does not fit a batch with something in it falls to the checks
+            # below and stops this source.
             [void]$chosen.Add($unit)
             $tracks = $TracksSoFar + [int]$unit.TrackCount
             $bytes  = $BytesSoFar  + [long]$unit.Bytes

@@ -111,6 +111,11 @@ $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 # The long-path preflight (2.33.0).
 $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
+# Take-at-least-one only into an empty batch (2.34.0).
+$tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
+                (Join-Path $mod 'tests\Batch.Tests.ps1'),
+                (Join-Path $mod 'tests\Bounded.Tests.ps1'),
+                (Join-Path $mod 'tests\Inventory.Tests.ps1'))
 # Pipeline identity derived from the hostname (2026-09-14).
 $tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
                (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
@@ -364,6 +369,13 @@ $mutations = @(
     @{ F=$C;  N='longpath: absent reads as enabled';       From='if ($null -ne $Value -and [string]$Value -eq ''1'') { return '''' }'; To='if ($null -eq $Value -or [string]$Value -eq ''1'') { return '''' }'; Tests=$tLongPath }
     @{ F=$SP; N='longpath: the watcher never checks it';   From='            if ($longPath) {'; To='            if ($false) {'; Tests=$tLongPath }
     @{ F=$SP; N='longpath: a refusal carries on anyway';   From="                Send-PnCoalescedAlerts -Config `$Config`n                return`n            }`n`n            `$check"; To="                Send-PnCoalescedAlerts -Config `$Config`n            }`n`n            `$check"; Tests=$tLongPath }
+
+    # ---------------------------- a later source cannot overshoot the batch (2.34.0)
+    @{ F=$BT; N='overshoot: inventory takes a later source''s first unit'; From='-TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))'; To='-TakeFirst $true)'; Tests=$tOvershoot }
+    @{ F=$BT; N='overshoot: inventory refuses an oversized unit into an empty batch'; From='-TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))'; To='-TakeFirst $false)'; Tests=$tOvershoot }
+    @{ F=$BT; N='overshoot: Select-PnBatchUnit ignores TakeFirst'; From='        if ($chosen.Count -eq 0 -and $TakeFirst) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
+    @{ F=$BT; N='overshoot: walk takes a later source''s first unit'; From='        if ($chosen.Count -eq 0 -and $batchEmpty) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
+    @{ F=$BT; N='overshoot: walk refuses an oversized unit into an empty batch'; From='    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)'; To='    $batchEmpty = $false'; Tests=$tOvershoot }
 )
 
 if ($Only) {
