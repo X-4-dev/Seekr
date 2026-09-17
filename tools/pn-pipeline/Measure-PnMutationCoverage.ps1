@@ -91,6 +91,8 @@ $ST = Join-Path $mod 'Private\State.ps1'
 $AS = Join-Path $mod 'Private\AssembleState.ps1'
 $PG = Join-Path $mod 'Private\Progress.ps1'
 $RL = Join-Path $mod 'Private\ConfigReload.ps1'
+$RC = Join-Path $mod 'Reconnect-PnConsole.ps1'
+$RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -124,6 +126,8 @@ $tIdle = @((Join-Path $mod 'tests\IdleReason.Tests.ps1'),
            (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
 # A running watcher reloads config.psd1; startup-built settings wait for a restart (2.39.0).
 $tReload = @(Join-Path $mod 'tests\ConfigReload.Tests.ps1')
+# The RDP reconnect task settles before moving a session (2.42.0).
+$tRdp = @(Join-Path $mod 'tests\ReconnectConsole.Tests.ps1')
 # status and watch read the last Assemble's recorded outcome (2.37.0).
 $tView = @((Join-Path $mod 'tests\AssembleState.Tests.ps1'),
            (Join-Path $mod 'tests\WatchView.Tests.ps1'),
@@ -143,7 +147,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -158,7 +162,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -407,6 +411,16 @@ $mutations = @(
     @{ F=$RL; N='reload: secrets reach the log'; From='if ($script:PnSecretConfigKeys -contains $Change.Key -or'; To='if ($false -or'; Tests=$tReload }
     @{ F=$RL; N='reload: the fleet source list reads as a change'; From='if ($registry -and $k -eq ''Sources'') { continue }'; To='$null = $registry'; Tests=$tReload }
     @{ F=$C;  N='reload: a file that does not parse is reported as a null reference'; From='Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop'; To='Import-PowerShellDataFile -LiteralPath $Path'; Tests=$tReload }
+
+    # --------------------------- the RDP reconnect task settles first (2.42.0)
+    @{ F=$RC; N='rdp: acts without re-checking after the wait'; From='$after = Get-DisconnectedSession'; To='$after = $before'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: never waits for a connection in progress'; From="        if (`$line -match '\s\d+\s+(ConnQ|Conn|Init)(\s|`$)') { return `$true }"; To='        $null = $line'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: acts after giving up on a stuck connection'; From="A later disconnect raises its own event.`")`n        return"; To="A later disconnect raises its own event.`")`n        break"; Tests=$tRdp }
+    @{ F=$RC; N='rdp: the Listen row counts as connecting'; From='(ConnQ|Conn|Init)(\s|$)'; To='(ConnQ|Conn|Init|Listen)(\s|$)'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: moves every account''s session'; From='        if ($want -and $Matches.user -ne $want) { continue }'; To='        $null = $want'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: moves a session that disconnected during the wait'; From='foreach ($id in @($before.Keys | Sort-Object)) {'; To='foreach ($id in @($after.Keys | Sort-Object)) { if (-not $before.ContainsKey($id)) { $before[$id] = $after[$id] }'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: waits even when nothing is disconnected'; From="if (`$before.Count -eq 0) {`n    Write-Verbose 'no disconnected session to move'`n    return`n}"; To=''; Tests=$tRdp }
+    @{ F=$RG; N='rdp: a disconnect during a wait is discarded'; From='    -MultipleInstances Queue `'; To='    -MultipleInstances IgnoreNew `'; Tests=$tRdp }
 
     # ------------------------------------------------ code review fixes (2.41.0)
     @{ F=$CF; N='review: the refill re-offers albums round one won'; From=' -ClaimRefused @($Context.Refused.Keys) -ExcludeAlbums $taken'; To=' -ClaimRefused @($Context.Refused.Keys)'; Tests=$tOvershoot }

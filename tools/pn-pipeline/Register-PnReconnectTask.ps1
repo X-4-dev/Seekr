@@ -59,9 +59,15 @@ $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccou
 
 # The battery flags matter on a VM with a virtual battery, or a box with a UPS exposed as an
 # HID battery: without them a power blip makes Task Scheduler refuse to start this task.
+#
+# QUEUE, not IgnoreNew. Each run now waits for the session to settle (see
+# Reconnect-PnConsole.ps1) -- 20s, up to 120s while a connection is being set up -- and
+# IgnoreNew DISCARDED any event 24 that arrived meanwhile. A real disconnect landing during
+# another run's wait would then leave the desktop unrendered until the next disconnect. The
+# 5-minute limit still covers the longest wait.
 $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
-    -MultipleInstances IgnoreNew `
+    -MultipleInstances Queue `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
@@ -79,7 +85,7 @@ Write-Host 'registered definition:'
 Check 'principal'      $x.Task.Principals.Principal.UserId              'S-1-5-18'
 Check 'RunLevel'       $x.Task.Principals.Principal.RunLevel            'HighestAvailable'
 Check 'ExecutionLimit' $x.Task.Settings.ExecutionTimeLimit              'PT5M'
-Check 'MultipleInst'   $x.Task.Settings.MultipleInstancesPolicy         'IgnoreNew'
+Check 'MultipleInst'   $x.Task.Settings.MultipleInstancesPolicy         'Queue'
 Check 'onBatteries'    $x.Task.Settings.DisallowStartIfOnBatteries      'false'
 Check 'stopOnBattery'  $x.Task.Settings.StopIfGoingOnBatteries          'false'
 Check 'arguments'      $x.Task.Actions.Exec.Arguments                   $argument
@@ -101,9 +107,12 @@ if ($fail -gt 0) { Write-Warning 'Do not rely on this task until the failures ab
 
 Write-Host 'Registered. To test:'
 Write-Host '  1. RDP in, then close the window with the X (NOT Sign out).'
-Write-Host '  2. From another machine, within ~10 seconds:'
+Write-Host '  2. From another machine, after ~30 seconds (it waits 20s for the session to settle):'
 Write-Host "       query session /server:$env:COMPUTERNAME"
 Write-Host "     -- '$user' should be back on console, State Active."
 Write-Host '  3. Confirm the trigger actually fired, not just that the session looks right:'
 Write-Host "       Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult"
 Write-Host '     -- LastTaskResult 0, LastRunTime just after your disconnect.'
+Write-Host '  4. RDP in again and STAY connected for a minute: you must not be disconnected.'
+Write-Host "     Every decision is logged in $([IO.Path]::Combine($dir, 'reconnect-console.log')):"
+Write-Host "     'reconnected during the wait; left alone' is the race that used to end the connection."

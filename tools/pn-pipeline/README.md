@@ -313,7 +313,9 @@ tscon <sessionid> /dest:console
 
 `tscon` drops your connection immediately — that is the success case. `Reconnect-PnConsole.ps1`
 does this automatically when registered as a SYSTEM task against session-disconnect event 24;
-`Register-PnReconnectTask.ps1` registers it; see `DEPLOY.md` step 10.
+`Register-PnReconnectTask.ps1` registers it; see `DEPLOY.md` step 10. It waits 20 seconds and
+acts only on a session still disconnected then: connecting over RDP briefly disconnects the
+console session as well, and acting at once ended the new connection.
 
 Disconnecting with the RDP window's X button keeps the session alive; **signing out ends it
 and kills the pipeline mid-batch**. The two are not the same thing.

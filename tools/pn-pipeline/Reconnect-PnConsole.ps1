@@ -20,10 +20,42 @@
     Doing nothing is the normal outcome: the event fires for every disconnect, including
     ones with no session left to move.
 
+    WAIT, THEN LOOK AGAIN -- THE RACE THIS USED TO LOSE (2026-09-17). Connecting over RDP to
+    the account that is on the console TAKES OVER that session. The console side disconnects,
+    which raises the same event 24, and for a moment the session is `Disc` before the RDP
+    connection attaches to it. Acting at once saw `Disc` and tscon'd the session straight back
+    to the console, ending the connection that had just been made: "another user connected to
+    the remote computer", every time the timing lined up. So:
+
+      1. Note which of the account's sessions are disconnected. None: done, no waiting.
+      2. Wait -SettleSeconds.
+      3. While any connection is still being set up (a session in Conn, ConnQ or Init), keep
+         waiting, up to -MaxWaitSeconds in all. Still connecting then: leave everything alone.
+         A connection that never completes never took the session over either.
+      4. Move only the sessions that were disconnected at step 1 AND still are. A real
+         disconnect stays `Disc`; a takeover is `Active` by now.
+
+    A session that becomes disconnected during the wait raised its own event 24, and the task
+    QUEUES that run (Register-PnReconnectTask.ps1), so it gets its own settle rather than being
+    dropped.
+
+    Every decision is appended to -LogPath, because this runs hidden as SYSTEM and was otherwise
+    impossible to tell apart from not running at all.
+
 .PARAMETER User
     Only act on this account's session. Bare name or DOMAIN\name; the domain part is
     ignored, since `query user` prints the bare name. Leave unset to take any disconnected
     session -- fine on a single-purpose box, wrong on one with other users.
+
+.PARAMETER SettleSeconds
+    How long to wait after the disconnect before judging it. An RDP takeover attaches within a
+    few seconds; this is how long the desktop may go unrendered after a real disconnect.
+
+.PARAMETER MaxWaitSeconds
+    The longest to wait in all while a connection is still being set up.
+
+.PARAMETER LogPath
+    Where decisions are appended. Default: reconnect-console.log beside this script.
 
 .EXAMPLE
     .\Reconnect-PnConsole.ps1 -User Administrator -WhatIf
@@ -32,47 +64,113 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$User
+    [string]$User,
+    [ValidateRange(0, 600)][int]$SettleSeconds = 20,
+    [ValidateRange(0, 3600)][int]$MaxWaitSeconds = 120,
+    [string]$LogPath,
+    # Seams for the tests. Each defaults to the real command.
+    [scriptblock]$QueryUser,
+    [scriptblock]$QuerySession,
+    [scriptblock]$MoveToConsole,
+    [scriptblock]$Sleep
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Defaults here, not in param(): $PSScriptRoot is empty while param() defaults are evaluated
+# under -File, which is exactly how the scheduled task runs this.
+if ([string]::IsNullOrWhiteSpace($LogPath)) { $LogPath = Join-Path $PSScriptRoot 'reconnect-console.log' }
+# MEASURED: `query user` / `query session` return exit code 1 even on a completely successful
+# listing, so their exit codes say nothing. Key off the parsed rows instead. With no sessions
+# they write to stderr, which is redirected away, leaving nothing on stdout.
+if (-not $QueryUser)     { $QueryUser     = { @(& query.exe user 2>$null) } }
+if (-not $QuerySession)  { $QuerySession  = { @(& query.exe session 2>$null) } }
+if (-not $MoveToConsole) { $MoveToConsole = { param($id) & tscon.exe $id /dest:console; $LASTEXITCODE } }
+if (-not $Sleep)         { $Sleep         = { param($s) Start-Sleep -Seconds $s } }
+
+function Write-ReconnectLog {
+    param([string]$Message)
+    # NEVER throws: a log that cannot be written must not stop the session being moved.
+    try {
+        if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt 256KB) {
+            Move-Item -LiteralPath $LogPath -Destination "$LogPath.old" -Force
+        }
+        Add-Content -LiteralPath $LogPath -Value ('{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8
+    }
+    catch { }
+    Write-Verbose $Message
+}
 
 $want = $null
 if (-not [string]::IsNullOrWhiteSpace($User)) {
     $want = $User.Split('\')[-1]      # query user prints the bare name, never the domain
 }
 
-# MEASURED: `query user` returns exit code 1 even on a completely successful listing, so
-# its exit code says nothing and gating on it makes this script a permanent silent no-op.
-# Key off the parsed rows instead. With no sessions it writes "No User exists for *" to
-# stderr, which is redirected away, leaving nothing on stdout.
-$raw = @(& query.exe user 2>$null)
-if ($raw.Count -lt 2) {
-    Write-Verbose 'no sessions to inspect'
-    return
+function Get-DisconnectedSession {
+    #  USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME
+    # >administrator         console             1  Active      none   ...
+    #  administrator                             2  Disc         1:23  ...
+    #
+    # SESSIONNAME is blank for a disconnected session, so it is an optional group -- anchored
+    # to start with a letter so the numeric ID can never be captured as the session name.
+    $pattern = '^\s*>?(?<user>\S+)\s+(?:(?<sess>[A-Za-z][-\w#]*)\s+)?(?<id>\d+)\s+(?<state>\w+)'
+    $out = @{}
+    foreach ($line in @(& $QueryUser | Select-Object -Skip 1)) {
+        if ($line -notmatch $pattern) { continue }
+        if ($Matches.state -ne 'Disc') { continue }
+        if ($want -and $Matches.user -ne $want) { continue }
+        $out[[int]$Matches.id] = [string]$Matches.user
+    }
+    return $out
 }
 
-#  USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME
-# >administrator         console             1  Active      none   ...
-#  administrator                             2  Disc         1:23  ...
-#
-# SESSIONNAME is blank for a disconnected session, so it is an optional group -- anchored
-# to start with a letter so the numeric ID can never be captured as the session name.
-$pattern = '^\s*>?(?<user>\S+)\s+(?:(?<sess>[A-Za-z][-\w#]*)\s+)?(?<id>\d+)\s+(?<state>\w+)'
+function Test-ConnectionInProgress {
+    # A connection being set up shows as its own session in Conn, ConnQ or Init. The rdp-tcp
+    # Listen row every RDP host has is not one; neither is any session already attached.
+    foreach ($line in @(& $QuerySession | Select-Object -Skip 1)) {
+        if ($line -match '\s\d+\s+(ConnQ|Conn|Init)(\s|$)') { return $true }
+    }
+    return $false
+}
 
+$before = Get-DisconnectedSession
+if ($before.Count -eq 0) {
+    Write-Verbose 'no disconnected session to move'
+    return
+}
+$ids = ((@($before.Keys) | Sort-Object) -join ', ')
+Write-ReconnectLog "disconnect seen: session(s) $ids; waiting ${SettleSeconds}s before judging"
+
+$waited = 0
+if ($SettleSeconds -gt 0) { & $Sleep $SettleSeconds; $waited = $SettleSeconds }
+while (Test-ConnectionInProgress) {
+    if ($waited -ge $MaxWaitSeconds) {
+        Write-ReconnectLog ("a connection is still being set up after ${waited}s; leaving session(s) $ids alone. " +
+                            "A later disconnect raises its own event.")
+        return
+    }
+    $step = [math]::Min(5, $MaxWaitSeconds - $waited)
+    & $Sleep $step
+    $waited += $step
+}
+
+$after = Get-DisconnectedSession
 $moved = 0
-foreach ($line in ($raw | Select-Object -Skip 1)) {
-    if ($line -notmatch $pattern) { continue }
-    if ($Matches.state -ne 'Disc') { continue }
-    if ($want -and $Matches.user -ne $want) { continue }
-
-    $id = $Matches.id
-    Write-Verbose "session $id ($($Matches.user)) is disconnected"
-    if ($PSCmdlet.ShouldProcess("session $id ($($Matches.user))", 'tscon /dest:console')) {
-        & tscon.exe $id /dest:console
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "tscon failed for session $id (exit $LASTEXITCODE). Are you running as SYSTEM?"
-        } else {
+foreach ($id in @($before.Keys | Sort-Object)) {
+    if (-not $after.ContainsKey($id)) {
+        # The takeover: the session was only disconnected on its way to an RDP client. Moving
+        # it now is what ended the operator's connection.
+        Write-ReconnectLog "session $id ($($before[$id])) was reconnected during the wait; left alone"
+        continue
+    }
+    if ($PSCmdlet.ShouldProcess("session $id ($($before[$id]))", 'tscon /dest:console')) {
+        $code = & $MoveToConsole $id
+        if ([int]$code -ne 0) {
+            Write-ReconnectLog "tscon failed for session $id (exit $code). Is this running as SYSTEM?"
+            Write-Warning "tscon failed for session $id (exit $code). Are you running as SYSTEM?"
+        }
+        else {
+            Write-ReconnectLog "moved session $id ($($before[$id])) to the console after ${waited}s disconnected"
             $moved++
         }
     }
