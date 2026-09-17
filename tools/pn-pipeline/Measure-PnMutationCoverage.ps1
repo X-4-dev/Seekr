@@ -417,7 +417,10 @@ $mutations = @(
     @{ F=$RC; N='rdp: never waits for a connection in progress'; From="        if (`$line -match '\s(?<id>\d+)\s+(ConnQ|Conn|Init)(\s|`$)') { `$out[[int]`$Matches.id] = `$true }"; To='        $null = $line'; Tests=$tRdp }
     @{ F=$RC; N='rdp: waits for a connection that was already there'; From='$new = @(@((Get-ConnectingSessionId).Keys) | Where-Object { -not $connectingBefore.ContainsKey($_) })'; To='$new = @(@((Get-ConnectingSessionId).Keys))'; Tests=$tRdp }
     @{ F=$RC; N='rdp: strands the session when the wait runs out'; From="judging session(s) `$ids on their own state instead of waiting longer`")`n        break"; To="judging session(s) `$ids on their own state instead of waiting longer`")`n        exit 0"; Tests=$tRdp }
-    @{ F=$RC; N='rdp: the Listen row counts as connecting'; From='(ConnQ|Conn|Init)(\s|$)'; To='(ConnQ|Conn|Init|Listen)(\s|$)'; Tests=$tRdp }
+    # NO MUTATION for the states the row match accepts, deliberately. Since 2.42.2 only a
+    # session id that appeared AFTER the disconnect delays anything, and the rdp-tcp Listen row
+    # is in both snapshots -- so widening the match to include it changes no outcome any test
+    # can see. The narrow match stays as documentation of intent; the snapshot is the guard.
     @{ F=$RC; N='rdp: moves every account''s session'; From='        if ($want -and $Matches.user -ne $want) { continue }'; To='        $null = $want'; Tests=$tRdp }
     @{ F=$RC; N='rdp: moves a session that disconnected during the wait'; From='foreach ($id in @($before.Keys | Sort-Object)) {'; To='foreach ($id in @($after.Keys | Sort-Object)) { if (-not $before.ContainsKey($id)) { $before[$id] = $after[$id] }'; Tests=$tRdp }
     @{ F=$RC; N='rdp: waits even when nothing is disconnected'; From='if ($before.Count -eq 0) {'; To='if ($false) {'; Tests=$tRdp }
