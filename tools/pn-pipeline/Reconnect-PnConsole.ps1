@@ -133,10 +133,15 @@ function Test-ConnectionInProgress {
     return $false
 }
 
+# EXIT 0 EXPLICITLY, on every path. `query user` exits 1 even on a perfectly good listing
+# (see above), so without this a successful run left $LASTEXITCODE 1 behind and the task
+# reported LastTaskResult 1 -- which is what DEPLOY step 10d tells an operator to check.
 $before = Get-DisconnectedSession
 if ($before.Count -eq 0) {
-    Write-Verbose 'no disconnected session to move'
-    return
+    # Logged, not merely verbose: this is how "the task fired and had nothing to do" is told
+    # apart from "the task never fired", which is the question the log exists to answer.
+    Write-ReconnectLog 'disconnect seen, but no disconnected session for this account; nothing to do'
+    exit 0
 }
 $ids = ((@($before.Keys) | Sort-Object) -join ', ')
 Write-ReconnectLog "disconnect seen: session(s) $ids; waiting ${SettleSeconds}s before judging"
@@ -147,7 +152,7 @@ while (Test-ConnectionInProgress) {
     if ($waited -ge $MaxWaitSeconds) {
         Write-ReconnectLog ("a connection is still being set up after ${waited}s; leaving session(s) $ids alone. " +
                             "A later disconnect raises its own event.")
-        return
+        exit 0
     }
     $step = [math]::Min(5, $MaxWaitSeconds - $waited)
     & $Sleep $step
@@ -155,7 +160,7 @@ while (Test-ConnectionInProgress) {
 }
 
 $after = Get-DisconnectedSession
-$moved = 0
+$moved = 0; $failed = 0
 foreach ($id in @($before.Keys | Sort-Object)) {
     if (-not $after.ContainsKey($id)) {
         # The takeover: the session was only disconnected on its way to an RDP client. Moving
@@ -166,6 +171,7 @@ foreach ($id in @($before.Keys | Sort-Object)) {
     if ($PSCmdlet.ShouldProcess("session $id ($($before[$id]))", 'tscon /dest:console')) {
         $code = & $MoveToConsole $id
         if ([int]$code -ne 0) {
+            $failed++
             Write-ReconnectLog "tscon failed for session $id (exit $code). Is this running as SYSTEM?"
             Write-Warning "tscon failed for session $id (exit $code). Are you running as SYSTEM?"
         }
@@ -177,3 +183,7 @@ foreach ($id in @($before.Keys | Sort-Object)) {
 }
 
 if ($moved -eq 0) { Write-Verbose 'nothing to move' }
+# A tscon that failed is the one outcome worth a non-zero LastTaskResult: the desktop is not
+# rendering and no later event is coming to fix it.
+if ($failed -gt 0) { exit 1 }
+exit 0

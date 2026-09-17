@@ -102,12 +102,25 @@ Describe 'Reconnect-PnConsole.ps1' {
         @($r.Moved) | Should -Be @(2)
     }
 
-    It 'does not wait at all when nothing is disconnected' {
+    It 'does not wait at all when nothing is disconnected, but still says it ran' {
+        # The log is how "the task fired and had nothing to do" is told apart from "the task
+        # never fired" -- the question that made this race so hard to confirm.
         $r = Invoke-Reconnect -Steps @(
             @{ Users = @((Get-UserLine 'administrator' 1 'Active' -Console)); Sessions = @() }
         )
         $r.Slept          | Should -Be 0
         @($r.Moved).Count | Should -Be 0
+        $r.Log            | Should -Match 'nothing to do'
+    }
+
+    It 'exits 0 when it had nothing to do, as the scheduled task runs it' {
+        # `query user` exits 1 even on a good listing, so a successful run used to leave
+        # LastTaskResult 1 -- which DEPLOY step 10d tells the operator to read as a failure.
+        # Runs the REAL query seams in a child process: no account named this is connected.
+        $log = Join-Path $TestDrive 'exitcode.log'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:Script `
+            -User 'PnNoSuchAccount' -LogPath $log -SettleSeconds 0 -MaxWaitSeconds 0 | Out-Null
+        $LASTEXITCODE | Should -Be 0
     }
 
     It 'only moves the named account''s session' {

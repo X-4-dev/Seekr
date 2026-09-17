@@ -415,11 +415,13 @@ $mutations = @(
     # --------------------------- the RDP reconnect task settles first (2.42.0)
     @{ F=$RC; N='rdp: acts without re-checking after the wait'; From='$after = Get-DisconnectedSession'; To='$after = $before'; Tests=$tRdp }
     @{ F=$RC; N='rdp: never waits for a connection in progress'; From="        if (`$line -match '\s\d+\s+(ConnQ|Conn|Init)(\s|`$)') { return `$true }"; To='        $null = $line'; Tests=$tRdp }
-    @{ F=$RC; N='rdp: acts after giving up on a stuck connection'; From="A later disconnect raises its own event.`")`n        return"; To="A later disconnect raises its own event.`")`n        break"; Tests=$tRdp }
+    @{ F=$RC; N='rdp: acts after giving up on a stuck connection'; From="A later disconnect raises its own event.`")`n        exit 0"; To="A later disconnect raises its own event.`")`n        break"; Tests=$tRdp }
     @{ F=$RC; N='rdp: the Listen row counts as connecting'; From='(ConnQ|Conn|Init)(\s|$)'; To='(ConnQ|Conn|Init|Listen)(\s|$)'; Tests=$tRdp }
     @{ F=$RC; N='rdp: moves every account''s session'; From='        if ($want -and $Matches.user -ne $want) { continue }'; To='        $null = $want'; Tests=$tRdp }
     @{ F=$RC; N='rdp: moves a session that disconnected during the wait'; From='foreach ($id in @($before.Keys | Sort-Object)) {'; To='foreach ($id in @($after.Keys | Sort-Object)) { if (-not $before.ContainsKey($id)) { $before[$id] = $after[$id] }'; Tests=$tRdp }
-    @{ F=$RC; N='rdp: waits even when nothing is disconnected'; From="if (`$before.Count -eq 0) {`n    Write-Verbose 'no disconnected session to move'`n    return`n}"; To=''; Tests=$tRdp }
+    @{ F=$RC; N='rdp: waits even when nothing is disconnected'; From='if ($before.Count -eq 0) {'; To='if ($false) {'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: a run with nothing to do is silent'; From="    Write-ReconnectLog 'disconnect seen, but no disconnected session for this account; nothing to do'"; To='    $null = $null'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: a successful run exits non-zero'; From="if (`$failed -gt 0) { exit 1 }`nexit 0"; To="if (`$failed -gt 0) { exit 1 }"; Tests=$tRdp }
     @{ F=$RG; N='rdp: a disconnect during a wait is discarded'; From='    -MultipleInstances Queue `'; To='    -MultipleInstances IgnoreNew `'; Tests=$tRdp }
 
     # ------------------------------------------------ code review fixes (2.41.0)
