@@ -32,8 +32,12 @@ BeforeAll {
     # Runs the real script against a timeline: each Sleep advances to the next step, and every
     # query returns the step it is on. Returns what was moved and what was logged.
     function Invoke-Reconnect {
-        param([object[]]$Steps, [string]$User = 'Administrator', [int]$Settle = 20, [int]$MaxWait = 60)
-        $state = @{ Step = 0; Moved = (New-Object System.Collections.ArrayList); Slept = 0 }
+        param([object[]]$Steps, [string]$User = 'Administrator', [int]$Settle = 20, [int]$MaxWait = 60,
+              [int]$MoveResult = 0)
+        $state = @{ Step = 0; Moved = (New-Object System.Collections.ArrayList); Slept = 0; MoveResult = $MoveResult }
+        # A value neither exit path uses, so a script that falls off the end without exiting
+        # is not mistaken for one that exited 0.
+        $global:LASTEXITCODE = 7
         $log = Join-Path $TestDrive ('reconnect-' + [guid]::NewGuid().ToString('n').Substring(0, 8) + '.log')
         # Locals, not $script: -- a GetNewClosure() block runs in a new dynamic module and sees
         # only the variables it captured.
@@ -42,10 +46,10 @@ BeforeAll {
         & $script:Script -User $User -SettleSeconds $Settle -MaxWaitSeconds $MaxWait -LogPath $log `
             -QueryUser    ({ @($uh) + @((& $at).Users) }.GetNewClosure()) `
             -QuerySession ({ @($sh) + @((& $at).Sessions) }.GetNewClosure()) `
-            -MoveToConsole ({ param($id) [void]$state.Moved.Add([int]$id); 0 }.GetNewClosure()) `
+            -MoveToConsole ({ param($id) [void]$state.Moved.Add([int]$id); $state.MoveResult }.GetNewClosure()) `
             -Sleep ({ param($s) $state.Slept += $s; $state.Step++ }.GetNewClosure())
         return [PSCustomObject]@{
-            Moved = @($state.Moved); Slept = $state.Slept
+            Moved = @($state.Moved); Slept = $state.Slept; Code = $LASTEXITCODE
             Log   = $(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' })
         }
     }
@@ -59,7 +63,8 @@ Describe 'Reconnect-PnConsole.ps1' {
             @{ Users = @((Get-UserLine 'administrator' 2 'Active')); Sessions = @() }
         )
         @($r.Moved).Count | Should -Be 0
-        $r.Log | Should -Match 'reconnected'
+        $r.Log  | Should -Match 'reconnected'
+        $r.Code | Should -Be 0
     }
 
     It 'moves a session that is still disconnected after it settles' {
@@ -70,6 +75,17 @@ Describe 'Reconnect-PnConsole.ps1' {
         @($r.Moved) | Should -Be @(2)
         $r.Slept    | Should -BeGreaterOrEqual 20
         $r.Log      | Should -Match 'moved session 2'
+        $r.Code     | Should -Be 0 -Because 'the task reports LastTaskResult, and a move is a success'
+    }
+
+    It 'reports a failed tscon as a failure, since no later event will fix the desktop' {
+        $r = Invoke-Reconnect -MoveResult 5 -Steps @(
+            @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @() }
+            @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @() }
+        )
+        @($r.Moved) | Should -Be @(2)
+        $r.Code     | Should -Be 1
+        $r.Log      | Should -Match 'tscon failed for session 2 \(exit 5\)'
     }
 
     It 'holds off while a connection is still being set up, then leaves the reconnected session alone' {

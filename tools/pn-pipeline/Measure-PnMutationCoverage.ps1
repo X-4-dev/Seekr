@@ -422,6 +422,7 @@ $mutations = @(
     @{ F=$RC; N='rdp: waits even when nothing is disconnected'; From='if ($before.Count -eq 0) {'; To='if ($false) {'; Tests=$tRdp }
     @{ F=$RC; N='rdp: a run with nothing to do is silent'; From="    Write-ReconnectLog 'disconnect seen, but no disconnected session for this account; nothing to do'"; To='    $null = $null'; Tests=$tRdp }
     @{ F=$RC; N='rdp: a successful run exits non-zero'; From="if (`$failed -gt 0) { exit 1 }`nexit 0"; To="if (`$failed -gt 0) { exit 1 }"; Tests=$tRdp }
+    @{ F=$RC; N='rdp: a failed tscon reports success'; From='if ($failed -gt 0) { exit 1 }'; To='$null = $failed'; Tests=$tRdp }
     @{ F=$RG; N='rdp: a disconnect during a wait is discarded'; From='    -MultipleInstances Queue `'; To='    -MultipleInstances IgnoreNew `'; Tests=$tRdp }
 
     # ------------------------------------------------ code review fixes (2.41.0)
