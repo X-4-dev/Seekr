@@ -413,6 +413,9 @@ function Start-PnPipeline {
 
                 $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet `
                                             -Fleet $fleet -Now (Get-Date)
+                # EVERY tick, logged or not: `status` and `watch` show the current figures
+                # from this, and the log says each reason only once.
+                Write-PnAssembleState -Config $Config -Result $a -Now (Get-Date)
                 if (-not $a.Success) {
                     # A failing Assemble used to write NOTHING to the log, so a watcher that
                     # could not reach the source looked exactly like one with no work to do,

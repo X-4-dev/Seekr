@@ -314,7 +314,15 @@ function Invoke-PnCommand {
             # The batch budget, read here so `status`, `watch` and pn-control see one answer.
             $budget = Get-PnBatchBudget -Config $Config
 
+            # The last Assemble's conclusion, for the same reason: both views say why a box
+            # with no batch is idle, and they must say the same thing.
+            $asm = Read-PnAssembleState -Config $Config
+
             return [PSCustomObject]@{
+                AssembleOutcome    = $(if ($asm) { [string]$asm.Outcome } else { '' })
+                AssembleKey        = $(if ($asm) { [string]$asm.Key } else { '' })
+                AssembleMessage    = $(if ($asm) { [string]$asm.Message } else { '' })
+                AssembleCheckedUtc = $(if ($asm) { [string]$asm.CheckedUtc } else { '' })
                 BudgetActive     = $budget.Active
                 BudgetGranted    = $budget.Granted
                 BudgetAllotted   = $budget.Allotted

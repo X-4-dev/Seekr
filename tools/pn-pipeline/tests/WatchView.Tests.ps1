@@ -25,6 +25,48 @@ Describe 'Format-PnWatchView' {
         ($lines -join "`n") | Should -Match 'no active batch'
     }
 
+    It 'with no batch, names the pipeline holding the claims instead of "waiting for work"' {
+        # 2026-09-17: X-4 showed "assembling, or waiting for work at the source" while another
+        # box held every album on its stacks, because this view only had the newest log line.
+        $now = (Get-Date).ToUniversalTime()
+        $lines = InModuleScope PnPipeline -Parameters @{ n = $now } {
+            param($n)
+            Format-PnWatchView -Now $n -Progress $null -LastLog '05:46:06  assemble  scanning: 0 entr(ies) checked' -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = $null; Phase = $null
+                AssembleOutcome = 'idle'; AssembleKey = 'claimed:WIN-21GIN19L4E0'
+                AssembleMessage = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds 170 album(s) on 'downloader2'"
+                AssembleCheckedUtc = $n.AddSeconds(-65).ToString('o') })
+        }
+        $text = $lines -join "`n"
+        $text | Should -Match 'idle - everything left is claimed by another pipeline \(checked 1m05s ago\)'
+        $text | Should -Match "'WIN-21GIN19L4E0' holds 170 album\(s\) on 'downloader2'"
+        $text | Should -Not -Match 'waiting for work'
+    }
+
+    It 'with no batch and empty stacks, says so and when it last looked' {
+        $now = (Get-Date).ToUniversalTime()
+        $lines = InModuleScope PnPipeline -Parameters @{ n = $now } {
+            param($n)
+            Format-PnWatchView -Now $n -Progress $null -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = $null; Phase = $null
+                AssembleOutcome = 'idle'; AssembleKey = 'empty'; AssembleMessage = 'nothing to assemble'
+                AssembleCheckedUtc = $n.AddSeconds(-40).ToString('o') })
+        }
+        ($lines -join "`n") | Should -Match 'idle - nothing to assemble at the source \(checked 40s ago\)'
+    }
+
+    It 'with no batch and a failing Assemble, shows the failure' {
+        $now = (Get-Date).ToUniversalTime()
+        $lines = InModuleScope PnPipeline -Parameters @{ n = $now } {
+            param($n)
+            Format-PnWatchView -Now $n -Progress $null -Status ([PSCustomObject]@{
+                Enabled = $true; BatchId = $null; Phase = $null
+                AssembleOutcome = 'transient'; AssembleKey = ''; AssembleMessage = 'no source could be listed: downloader2'
+                AssembleCheckedUtc = $n.ToString('o') })
+        }
+        ($lines -join "`n") | Should -Match 'assemble FAILING \(checked 0s ago\): no source could be listed: downloader2'
+    }
+
     It 'maps the stored phase to what is happening NOW, not what finished' {
         # 'staged' = staging done, Platinum Notes running. This is the line an operator
         # reads to know PN must be in front.

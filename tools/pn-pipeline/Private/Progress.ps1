@@ -294,7 +294,22 @@ function Format-PnWatchView {
         Add ('pipeline: {0}' -f $(if ($Status.Enabled) { 'enabled' } else { 'DISABLED' }))
         Add ''
         Add '  no active batch.'
-        if ($Status.Enabled) { Add '  assembling, or waiting for work at the source.' }
+        if ($Status.Enabled) {
+            # From the last Assemble's recorded outcome, not the newest log line, which is
+            # `enumerating` or `scanning:` on almost every refresh. See AssembleState.ps1.
+            $idle = Get-PnIdleView -Status $Status -Now $Now
+            if ($null -eq $idle) { Add '  assembling, or waiting for work at the source.' }
+            elseif ($idle.Kind -eq 'claimed') {
+                Add ('  idle - everything left is claimed by another pipeline (checked {0} ago):' -f $idle.Age)
+                Add ('    {0}' -f $idle.Holders)
+            }
+            elseif ($idle.Kind -eq 'empty') {
+                Add ('  idle - nothing to assemble at the source (checked {0} ago).' -f $idle.Age)
+            }
+            else {
+                Add ('  assemble FAILING (checked {0} ago): {1}' -f $idle.Age, $idle.Message)
+            }
+        }
         if ($LastLog) { Add ''; Add ("  last: {0}" -f $LastLog) }
         return @($out)
     }

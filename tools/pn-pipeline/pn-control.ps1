@@ -505,22 +505,36 @@ function Show-PnState {
     else {
         # Enabled, watcher up, no batch. Either idle-with-no-work, or not ticking.
         $grace = [int]$cfg.PollIntervalSeconds * 2
+        # WHY it is idle comes from the last Assemble's recorded outcome, not the newest log
+        # line -- which is `enumerating` on almost every look (see AssembleState.ps1). Unless
+        # a WARN/ERROR was logged AFTER that check: then something went wrong since, and the
+        # log line below says what.
+        $idle = & $script:pnModule { param($s, $n) Get-PnIdleView -Status $s -Now $n } $st (Get-Date)
+        $logNewer = ($null -ne $idle -and $null -ne $lastAge -and $null -ne $idle.AgeSeconds -and
+                     $lastAge.TotalSeconds -lt $idle.AgeSeconds -and
+                     ($script:lastLevel -eq 'WARN' -or $script:lastLevel -eq 'ERROR'))
         if ($null -ne $upFor -and $upFor.TotalSeconds -gt $grace -and
             ($null -eq $lastAge -or $lastAge.TotalSeconds -gt $grace)) {
             Write-Warning ("  NO ACTIVITY - watcher has been up {0} with no batch and no log line" -f ((Format-PnAge -Span $upFor) -replace ' ago', ''))
             Write-Warning ("  in over {0}s (two poll intervals). Either /completed is empty, or Assemble" -f $grace)
             Write-Warning '  is failing silently. Check the log above and the source path.'
+        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'claimed') {
+            # Not "nothing at the source": the stacks hold albums another box has claimed.
+            Write-Host ("  IDLE - everything left is claimed by another pipeline (checked {0} ago):" -f $idle.Age)
+            Write-Host ("         {0}" -f $idle.Holders)
+        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'empty') {
+            Write-Host ("  IDLE - nothing to assemble at the source (checked {0} ago). Waiting." -f $idle.Age)
+        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'failing') {
+            Write-Warning ("  FAILING - the last Assemble (checked {0} ago): {1}" -f $idle.Age, $idle.Message)
+            Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
         } elseif ($script:lastLevel -eq 'WARN' -or $script:lastLevel -eq 'ERROR') {
             # Recent log activity is not the same as progress. A watcher retrying a failing
             # Assemble every tick looks busy in the log and achieves nothing.
             Write-Warning ("  FAILING - newest log line is {0} ({1}): {2}" -f `
                 $script:lastLevel, $script:lastEvent, $script:lastMsg)
             Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
-        } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'another pipeline has not claimed: (.+)$') {
-            # Not "nothing at the source": the stacks hold albums another box has claimed.
-            Write-Host ("  IDLE - everything left is claimed by another pipeline as of {0}: {1}" -f `
-                $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }), $Matches[1])
         } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'nothing to assemble') {
+            # A watcher older than 2.37.0 records no Assemble outcome; the log is all there is.
             Write-Host ("  IDLE - nothing to assemble at the source as of {0}. Waiting." -f `
                 $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }))
         } else {

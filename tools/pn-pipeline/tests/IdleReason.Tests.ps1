@@ -91,8 +91,11 @@ Describe 'The watcher logs idle once per reason' {
                 }
                 Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks $r.Count
                 $dir = $c.LogDir
-                @(Get-ChildItem -LiteralPath $dir -Filter 'pipeline-*.log' | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
-                  ForEach-Object { ($_ -split "`t")[5] } | Where-Object { $_ -like 'nothing to assemble*' })
+                [PSCustomObject]@{
+                    Lines = @(Get-ChildItem -LiteralPath $dir -Filter 'pipeline-*.log' | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+                              ForEach-Object { ($_ -split "`t")[5] } | Where-Object { $_ -like 'nothing to assemble*' })
+                    State = (Read-PnAssembleState -Config $c)
+                }
             }
         }
     }
@@ -100,13 +103,26 @@ Describe 'The watcher logs idle once per reason' {
     It 'says it again when the reason changes, and not when only the counts do' {
         $cfg = New-IdleConfig
         $claimed = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds {0} album(s) on 'downloader2'"
-        $lines = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
+        $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
             [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 170) }
             [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 120) }
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
         )
-        $lines | Should -Be @('nothing to assemble', ($claimed -f 170), 'nothing to assemble')
+        $r.Lines | Should -Be @('nothing to assemble', ($claimed -f 170), 'nothing to assemble')
+    }
+
+    It 'records EVERY tick''s outcome for status and watch, including the ones it does not log' {
+        # The log says it once; the views need the current figures on every refresh.
+        $cfg = New-IdleConfig
+        $claimed = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds {0} album(s) on 'downloader2'"
+        $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
+            [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 170) }
+            [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 120) }
+        )
+        $r.Lines         | Should -Be @(($claimed -f 170))
+        $r.State.Outcome | Should -Be 'idle'
+        $r.State.Message | Should -Be ($claimed -f 120)
     }
 }

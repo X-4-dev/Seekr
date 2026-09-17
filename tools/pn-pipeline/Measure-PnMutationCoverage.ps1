@@ -88,6 +88,8 @@ $CT = Join-Path $mod 'pn-control.ps1'
 $BT = Join-Path $mod 'Private\Batch.ps1'
 $VF = Join-Path $mod 'Private\Verify.ps1'
 $ST = Join-Path $mod 'Private\State.ps1'
+$AS = Join-Path $mod 'Private\AssembleState.ps1'
+$PG = Join-Path $mod 'Private\Progress.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -119,6 +121,10 @@ $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
 # The idle line names other pipelines' claims, logged once per reason (2.36.0).
 $tIdle = @((Join-Path $mod 'tests\IdleReason.Tests.ps1'),
            (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
+# status and watch read the last Assemble's recorded outcome (2.37.0).
+$tView = @((Join-Path $mod 'tests\AssembleState.Tests.ps1'),
+           (Join-Path $mod 'tests\WatchView.Tests.ps1'),
+           (Join-Path $mod 'tests\IdleReason.Tests.ps1'))
 # Pipeline identity derived from the hostname (2026-09-14).
 $tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
                (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
@@ -134,7 +140,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -149,7 +155,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -384,6 +390,14 @@ $mutations = @(
     @{ F=$CF; N='idle: the key carries the counts'; From='Key  = ((@($rows | ForEach-Object { $_.Pipeline } | Sort-Object -Unique)) -join '','')'; To='Key  = (@($parts) -join ''; '')'; Tests=$tIdle }
     @{ F=$P;  N='idle: other pipelines'' claims are never named'; From='if (-not [string]::IsNullOrWhiteSpace($others.Text)) {'; To='if ($false) {'; Tests=$tIdle }
     @{ F=$CF; N='idle: one pipeline''s batches are not summed per stack'; From='Slots = [int](($_.Group | Measure-Object Slots -Sum).Sum)'; To='Slots = [int]$_.Group[0].Slots'; Tests=$tIdle }
+
+    # --------------- status and watch read the recorded Assemble outcome (2.37.0)
+    @{ F=$SP; N='view: the watcher never records the outcome'; From='                Write-PnAssembleState -Config $Config -Result $a -Now (Get-Date)'; To='                $null = $null'; Tests=$tView }
+    @{ F=$I;  N='view: status omits the recorded outcome'; From='$asm = Read-PnAssembleState -Config $Config'; To='$asm = $null'; Tests=$tView }
+    @{ F=$PG; N='view: watch ignores the recorded outcome'; From='$idle = Get-PnIdleView -Status $Status -Now $Now'; To='$idle = $null'; Tests=$tView }
+    @{ F=$AS; N='view: claimed reads as empty'; From='$kind = ''claimed''; $holders = $Matches[1]'; To='$kind = ''empty''; $holders = '''''; Tests=$tView }
+    @{ F=$AS; N='view: a failing Assemble reads as idle'; From='if ($outcome -ne ''idle'') { $kind = ''failing'' }'; To='if ($false) { $kind = ''failing'' }'; Tests=$tView }
+    @{ F=$AS; N='view: an active batch shows an old idle record'; From='if ($Status.BatchId) { return $null }'; To='if ($false) { return $null }'; Tests=$tView }
 
     @{ F=$BT; N='union: listing stops once a source has offered anything'; From="        `$before = `$candidates.Count"; To="        if (`$candidates.Count -gt 0) { break }`n        `$before = `$candidates.Count"; Tests=$tOvershoot }
 )
