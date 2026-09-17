@@ -126,6 +126,9 @@ $tIdle = @((Join-Path $mod 'tests\IdleReason.Tests.ps1'),
            (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
 # A running watcher reloads config.psd1; startup-built settings wait for a restart (2.39.0).
 $tReload = @(Join-Path $mod 'tests\ConfigReload.Tests.ps1')
+# The handover ladder: two clicks an attempt, an attempt a minute, for 15 minutes (2.43.0).
+$tLadder = @((Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'),
+             (Join-Path $mod 'tests\PnAppRestart.Tests.ps1'))
 # The RDP reconnect task settles before moving a session (2.42.0).
 $tRdp = @(Join-Path $mod 'tests\ReconnectConsole.Tests.ps1')
 # status and watch read the last Assemble's recorded outcome (2.37.0).
@@ -411,6 +414,13 @@ $mutations = @(
     @{ F=$RL; N='reload: secrets reach the log'; From='if ($script:PnSecretConfigKeys -contains $Change.Key -or'; To='if ($false -or'; Tests=$tReload }
     @{ F=$RL; N='reload: the fleet source list reads as a change'; From='if ($registry -and $k -eq ''Sources'') { continue }'; To='$null = $registry'; Tests=$tReload }
     @{ F=$C;  N='reload: a file that does not parse is reported as a null reference'; From='Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop'; To='Import-PowerShellDataFile -LiteralPath $Path'; Tests=$tReload }
+
+    # ------------------- the handover is re-driven every minute for 15 min (2.43.0)
+    @{ F=$P; N='handover: no ladder, one attempt per tick'; From='if ($handoverAttempts -ge $plan.MaxAttempts) { break }'; To='break'; Tests=$tLadder }
+    @{ F=$P; N='handover: the ladder never ends'; From='if (-not ($result.PSObject.Properties[''Started''] -and -not $result.Started)) { break }'; To='if ($false) { break }'; Tests=$tLadder }
+    @{ F=$P; N='handover: a spent ladder holds for another tick'; From='            SpendNow = $true'; To='            SpendNow = $false'; Tests=$tLadder }
+    @{ F=$P; N='handover: a drain waits out the ladder'; From='if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }'; To='$null = $Config'; Tests=$tLadder }
+    @{ F=$P; N='handover: minutes and seconds are not a count'; From='$max = [int][math]::Max(1, [math]::Floor(($minutes * 60) / $seconds))'; To='$max = 3'; Tests=$tLadder }
 
     # --------------------------- the RDP reconnect task settles first (2.42.0)
     @{ F=$RC; N='rdp: acts without re-checking after the wait'; From='$after = Get-DisconnectedSession'; To='$after = $before'; Tests=$tRdp }

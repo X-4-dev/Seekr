@@ -114,5 +114,14 @@ Write-Host '  3. Confirm the trigger actually fired, not just that the session l
 Write-Host "       Get-ScheduledTaskInfo -TaskName $taskName | Select-Object LastRunTime, LastTaskResult"
 Write-Host '     -- LastTaskResult 0, LastRunTime just after your disconnect.'
 Write-Host '  4. RDP in again and STAY connected for a minute: you must not be disconnected.'
-Write-Host "     Every decision is logged in $([IO.Path]::Combine($dir, 'reconnect-console.log')):"
+$logDir = $dir
+try {
+    $cfgFile = [IO.Path]::Combine($dir, 'config.psd1')
+    if ([IO.File]::Exists($cfgFile)) {
+        $cfgRoot = [string](Import-PowerShellDataFile -LiteralPath $cfgFile -ErrorAction Stop)['Root']
+        if (-not [string]::IsNullOrWhiteSpace($cfgRoot)) { $logDir = [IO.Path]::Combine($cfgRoot, 'logs') }
+    }
+}
+catch { }   # Reported by the watcher, not by this; the script itself falls back the same way.
+Write-Host "     Every decision is logged in $([IO.Path]::Combine($logDir, 'reconnect-console.log')):"
 Write-Host "     'reconnected during the wait; left alone' is the race that used to end the connection."

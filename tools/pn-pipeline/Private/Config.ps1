@@ -97,6 +97,14 @@ function Get-PnConfig {
         # to FLAC needs.
         OutputSizeRatio      = 1.0
         StallTimeoutSeconds  = 180
+        # RE-DRIVING PLATINUM NOTES when the handover fails: ADD FOLDER did not open, or
+        # START was never pressed. Nothing is enqueued when that happens, so a retry costs
+        # only the clicks -- and it used to wait for the watcher's next tick, 5 minutes,
+        # three times (2026-09-17: a 1006-track batch held 15 minutes while the desktop was
+        # already fine). Two clicks per attempt, an attempt a minute, for fifteen minutes.
+        # Either at 0 means one attempt and no waiting.
+        HandoverRetrySeconds = 60
+        HandoverRetryMinutes = 15
         DrainWaitMinutes     = 60
         PnBatchCeilingHours  = 12
         LogRetentionDays     = 30

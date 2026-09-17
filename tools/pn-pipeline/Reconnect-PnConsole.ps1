@@ -55,7 +55,13 @@
     The longest to wait in all while a connection is still being set up.
 
 .PARAMETER LogPath
-    Where decisions are appended. Default: reconnect-console.log beside this script.
+    Where decisions are appended. Default: reconnect-console.log in the pipeline's own log
+    directory (<Root>\logs, read from config.psd1 beside this script), so the two logs sit
+    together. If the config cannot be read -- this script is standalone and must still work
+    without it -- it falls back to beside this script.
+
+.PARAMETER ConfigPath
+    The config to read Root from. Default: config.psd1 beside this script.
 
 .EXAMPLE
     .\Reconnect-PnConsole.ps1 -User Administrator -WhatIf
@@ -68,6 +74,7 @@ param(
     [ValidateRange(0, 600)][int]$SettleSeconds = 20,
     [ValidateRange(0, 3600)][int]$MaxWaitSeconds = 120,
     [string]$LogPath,
+    [string]$ConfigPath,
     # Seams for the tests. Each defaults to the real command.
     [scriptblock]$QueryUser,
     [scriptblock]$QuerySession,
@@ -79,7 +86,24 @@ $ErrorActionPreference = 'Stop'
 
 # Defaults here, not in param(): $PSScriptRoot is empty while param() defaults are evaluated
 # under -File, which is exactly how the scheduled task runs this.
-if ([string]::IsNullOrWhiteSpace($LogPath)) { $LogPath = Join-Path $PSScriptRoot 'reconnect-console.log' }
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
+if ([string]::IsNullOrWhiteSpace($LogPath)) {
+    # WITH THE PIPELINE'S OWN LOG (<Root>\logs), so one directory holds the whole story of a
+    # batch: the watcher's log says the click failed, this one says whether the session was on
+    # the console at the time. Read straight from the psd1 -- this script is standalone, runs as
+    # SYSTEM, and must not depend on the module being importable -- and fall back to beside
+    # itself if the config cannot be read.
+    $LogPath = Join-Path $PSScriptRoot 'reconnect-console.log'
+    try {
+        if ([System.IO.File]::Exists($ConfigPath)) {
+            $root = [string](Import-PowerShellDataFile -LiteralPath $ConfigPath -ErrorAction Stop)['Root']
+            if (-not [string]::IsNullOrWhiteSpace($root)) {
+                $LogPath = [System.IO.Path]::Combine($root, 'logs', 'reconnect-console.log')
+            }
+        }
+    }
+    catch { }   # A config that will not load is the watcher's problem to report, not this one's.
+}
 # MEASURED: `query user` / `query session` return exit code 1 even on a completely successful
 # listing, so their exit codes say nothing. Key off the parsed rows instead. With no sessions
 # they write to stderr, which is redirected away, leaving nothing on stdout.
@@ -92,6 +116,10 @@ function Write-ReconnectLog {
     param([string]$Message)
     # NEVER throws: a log that cannot be written must not stop the session being moved.
     try {
+        $dir = [System.IO.Path]::GetDirectoryName($LogPath)
+        if ($dir -and -not [System.IO.Directory]::Exists($dir)) {
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        }
         if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt 256KB) {
             Move-Item -LiteralPath $LogPath -Destination "$LogPath.old" -Force
         }

@@ -177,6 +177,35 @@ Describe 'Reconnect-PnConsole.ps1' {
     }
 }
 
+Describe 'Where the reconnect log goes' {
+    <#
+        With the PIPELINE'S OWN LOG (<Root>\logs), so one directory holds both halves of a
+        click failure: the watcher's log says ADD FOLDER did not open, this one says whether
+        the session was on the console at the time (operator, 2026-09-17).
+    #>
+
+    It 'writes into the pipeline log directory named by config.psd1' {
+        $box  = Join-Path $TestDrive ('box' + [guid]::NewGuid().ToString('n').Substring(0, 6))
+        $root = Join-Path $box 'state-root'
+        New-Item -ItemType Directory -Path $box -Force | Out-Null
+        "@{ Root = '$root' }" | Set-Content -LiteralPath (Join-Path $box 'config.psd1') -Encoding UTF8
+        & $script:Script -User 'PnNoSuchAccount' -ConfigPath (Join-Path $box 'config.psd1') `
+            -SettleSeconds 0 -MaxWaitSeconds 0 | Out-Null
+        $expected = Join-Path $root 'logs\reconnect-console.log'
+        Test-Path -LiteralPath $expected | Should -BeTrue -Because 'it creates the directory if the watcher has not yet'
+        Get-Content -LiteralPath $expected -Raw | Should -Match 'nothing to do'
+    }
+
+    It 'falls back to beside the script when the config cannot be read' {
+        # Standalone by design: it runs as SYSTEM and must work with no config at all.
+        & $script:Script -User 'PnNoSuchAccount' -ConfigPath (Join-Path $TestDrive 'nope.psd1') `
+            -SettleSeconds 0 -MaxWaitSeconds 0 | Out-Null
+        $beside = Join-Path (Split-Path -Parent $script:Script) 'reconnect-console.log'
+        Test-Path -LiteralPath $beside | Should -BeTrue
+        Remove-Item -LiteralPath $beside -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Describe 'Register-PnReconnectTask.ps1' {
 
     It 'queues a second disconnect instead of discarding it' {

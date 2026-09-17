@@ -894,6 +894,36 @@ function Invoke-PnStagePhase {
     return (New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'staged' -Manifest $Manifest)
 }
 
+function Get-PnHandoverRetryPlan {
+    <#
+        How often to re-drive Platinum Notes, and how many times, when the handover fails.
+
+        A missed ADD FOLDER click is cheap to retry and costs nothing but the click: nothing
+        was enqueued, so there is no half-done work to undo. It used to be retried on the
+        watcher's own cadence -- once per PollIntervalSeconds, 5 minutes -- which left a
+        1006-track batch sitting for 15 minutes over three attempts while the desktop was
+        already fine (2026-09-17). The operator's cadence: two clicks per attempt, an attempt
+        a minute, for fifteen minutes.
+
+        MaxAttempts is derived, so the pair reads as "every N seconds for M minutes" and no
+        third setting can disagree with it. Either at 0 means a single attempt and no waiting,
+        which is what the tests use.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $seconds = [int]$Config['HandoverRetrySeconds']
+    $minutes = [double]$Config['HandoverRetryMinutes']
+    if ($seconds -lt 0) { $seconds = 0 }
+    if ($minutes -lt 0) { $minutes = 0 }
+
+    $max = 1
+    if ($seconds -gt 0 -and $minutes -gt 0) {
+        $max = [int][math]::Max(1, [math]::Floor(($minutes * 60) / $seconds))
+    }
+    return [PSCustomObject]@{ IntervalSeconds = $seconds; MaxAttempts = $max }
+}
+
 function Invoke-PnProcessPhase {
     [CmdletBinding()]
     param(
@@ -938,15 +968,49 @@ function Invoke-PnProcessPhase {
     Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
         -Message "starting: handing $($paths.Count) track(s) to Platinum Notes - it must stay in the foreground"
 
-    $started = Get-Date
-    try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths)) }
-    catch {
-        return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "PN worker failed: $($_.Exception.Message)")
+    # THE HANDOVER LADDER. A handover failure means NOTHING was enqueued -- ADD FOLDER never
+    # opened, or START was never pressed -- so re-driving costs only the clicks and there is
+    # no half-done work to undo. Retried here, on its own cadence, rather than by returning
+    # and waiting for the watcher's next tick: see Get-PnHandoverRetryPlan.
+    #
+    # ONLY the handover. A stall, an AppLost and a success all leave the loop at once: those
+    # mean Platinum Notes ran, and re-driving them is not a click away.
+    $plan = Get-PnHandoverRetryPlan -Config $Config
+    $handoverAttempts = 0
+    $drained = $false
+    while ($true) {
+        $handoverAttempts++
+        $started = Get-Date
+        try { $result = $Worker.ProcessBatch($Config.PnInputDir, $Config.PnOutputDir, [string[]]@($paths)) }
+        catch {
+            return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message "PN worker failed: $($_.Exception.Message)")
+        }
+
+        $elapsed = ((Get-Date) - $started).TotalMinutes
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
+            -Message "$($paths.Count) track(s) in $([math]::Round($elapsed,1)) min, reason=$($result.Reason)"
+
+        if (-not ($result.PSObject.Properties['Started'] -and -not $result.Started)) { break }
+        if ($handoverAttempts -ge $plan.MaxAttempts) { break }
+        # A drain must not have to wait out the ladder. The batch is held exactly as a
+        # failed attempt holds it, and the watcher stops at the next phase boundary.
+        if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }
+
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
+            -Message ("handover attempt $handoverAttempts of $($plan.MaxAttempts) failed " +
+                      "($($result.Reason)); re-driving in $($plan.IntervalSeconds)s")
+        # The watchdog judges a watcher with no beat HUNG, and this loop can hold the tick
+        # for the whole ladder.
+        Write-PnHeartbeat -Config $Config -Activity 'process' -Force
+        if ($plan.IntervalSeconds -gt 0) { Start-Sleep -Seconds $plan.IntervalSeconds }
     }
 
-    $elapsed = ((Get-Date) - $started).TotalMinutes
-    Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
-        -Message "$($paths.Count) track(s) in $([math]::Round($elapsed,1)) min, reason=$($result.Reason)"
+    if ($drained) {
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Batch $Manifest.BatchId `
+            -Message ("a drain was requested after $handoverAttempts handover attempt(s); the batch is " +
+                      "held at 'staged' and resumes there on the next start")
+        return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $result.Reason)
+    }
 
     # The worker separates "processing never began" from "processing began and did not
     # finish", and that distinction is load-bearing here.
@@ -975,6 +1039,10 @@ function Invoke-PnProcessPhase {
             Held    = "handover to Platinum Notes failed"
             Alert   = "Platinum Notes never started for batch $($Manifest.BatchId): $($result.Reason)"
             Spent   = "handover to Platinum Notes failed"
+            # SPENT ALREADY. The ladder above has just re-driven this for the whole of
+            # HandoverRetryMinutes, so there is nothing left to gain from holding the batch
+            # for the watcher's next tick and doing it again: decide now, on the evidence.
+            SpendNow = $true
         }
     }
     elseif ($result.PSObject.Properties['AppLost'] -and $result.AppLost) {
@@ -1006,7 +1074,13 @@ function Invoke-PnProcessPhase {
         $key = "$($Manifest.BatchId)|process"
         $n   = Add-PnAttempt -Config $Config -Key $key -Phase $retry.Counter -Kind 'fault'
 
-        if (-not (Test-PnAttemptExceeded -Config $Config -Key $key -Phase $retry.Counter -Kind 'fault')) {
+        $spendNow = ($retry.PSObject.Properties['SpendNow'] -and $retry.SpendNow)
+        # WHAT TO SAY IT TRIED. For a handover that is the ladder's attempts, which is what
+        # just happened; $n counts the LADDERS and would read as "failed 1 time" after
+        # fifteen re-drives. For applost it is $n, one per watcher tick, as before.
+        $spentCount = if ($spendNow) { $handoverAttempts } else { $n }
+        if (-not $spendNow -and
+            -not (Test-PnAttemptExceeded -Config $Config -Key $key -Phase $retry.Counter -Kind 'fault')) {
             Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
                 -Message "$($retry.Held) (attempt $n), batch held: $($result.Reason)"
             # Alert on the FIRST of a run only. The retries are in the log for whoever
@@ -1034,12 +1108,12 @@ function Invoke-PnProcessPhase {
             # only thing that ever made this case different is that the watcher did not
             # survive to see the stall.
             Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
-                -Message ("$($retry.Spent) $n time(s), but $already output(s) for this batch are " +
+                -Message ("$($retry.Spent) $spentCount time(s), but $already output(s) for this batch are " +
                           "already mastered, so Platinum Notes did run: advancing to collect, which " +
                           "ships what is complete and quarantines the rest")
             Add-PnPendingAlert -Config $Config `
                 -Message ("Batch $($Manifest.BatchId): Platinum Notes could not be re-driven after " +
-                          "$n attempt(s), but $already output(s) already exist -- collecting those " +
+                          "$spentCount attempt(s), but $already output(s) already exist -- collecting those " +
                           "rather than holding the batch.")
             Clear-PnAttempt -Config $Config -Key $key -Kind 'fault'
             Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'processed'
@@ -1055,11 +1129,11 @@ function Invoke-PnProcessPhase {
         # very likely fine once it is not. Abandoning would throw away a whole good batch
         # for an outage, which is the trade Invoke-PnBatchCycle's own comment refuses.
         Write-PnLog -Config $Config -Level 'ERROR' -Event 'process' -Batch $Manifest.BatchId `
-            -Message ("$($retry.Spent) $n time(s) and nothing has ever been mastered for this " +
+            -Message ("$($retry.Spent) $spentCount time(s) and nothing has ever been mastered for this " +
                       "batch; stopping. Fix Platinum Notes, then revive it with: " +
                       "pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
         Add-PnPendingAlert -Config $Config `
-            -Message ("Batch $($Manifest.BatchId) stopped after $n attempt(s) with no output " +
+            -Message ("Batch $($Manifest.BatchId) stopped after $spentCount attempt(s) with no output " +
                       "produced at all: $($result.Reason)")
         return (New-PnPhaseResult -Success $false -Outcome 'systemic' -Message $result.Reason)
     }

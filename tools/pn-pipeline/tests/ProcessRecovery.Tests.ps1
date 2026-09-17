@@ -108,6 +108,11 @@ Describe 'A failed handover is bounded and recovers' {
             PnOutputDir          = (Join-Path $script:root2 'processed')
             NtfyUrl              = 'https://ntfy.sh/x'
             MaxTransientAttempts = 3
+            # ONE attempt, no waiting: these tests are about what happens when the ladder is
+            # spent. The ladder itself is covered in its own Describe below. Without these,
+            # every test here would re-drive for the real 15 minutes.
+            HandoverRetrySeconds = 0
+            HandoverRetryMinutes = 0
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg2[$k] -Force | Out-Null
@@ -117,7 +122,7 @@ Describe 'A failed handover is bounded and recovers' {
         Set-Content -LiteralPath (Join-Path $d '01.flac') -Value 'a'
     }
 
-    It 'counts the first failure and still holds at staged' {
+    It 'counts the failure and holds the batch at staged' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg2 } {
             param($c)
             Mock Invoke-RestMethod { }
@@ -139,7 +144,10 @@ Describe 'A failed handover is bounded and recovers' {
                 Count   = (Get-PnAttempt -Config $c -Key 'B2|process' -Phase 'handover' -Kind 'fault')
             }
         }
-        $r.Outcome | Should -Be 'transient'
+        # Cold, and the ladder is one attempt here, so it is spent: the phase decides now
+        # rather than holding for the watcher's next tick. The batch still stays at 'staged'
+        # for `retry -Batch`, which is what matters.
+        $r.Outcome | Should -Be 'systemic'
         $r.Phase   | Should -Be 'staged'
         $r.Count   | Should -Be 1
     }
@@ -165,8 +173,7 @@ Describe 'A failed handover is bounded and recovers' {
                 })
             $m.Phase = 'staged'
             Save-PnManifest -Config $c -Manifest $m
-            $last = $null
-            foreach ($i in 1..3) { $last = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m }
+            $last = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
             [PSCustomObject]@{ Outcome = $last.Outcome; Phase = $m.Phase }
         }
         $r.Outcome | Should -Be 'systemic'
@@ -197,8 +204,7 @@ Describe 'A failed handover is bounded and recovers' {
                 })
             $m.Phase = 'staged'
             Save-PnManifest -Config $c -Manifest $m
-            $last = $null
-            foreach ($i in 1..3) { $last = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m }
+            $last = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
             [PSCustomObject]@{ Success = $last.Success; Outcome = $last.Outcome; Phase = $m.Phase }
         }
         $r.Success | Should -BeTrue
@@ -238,6 +244,131 @@ Describe 'A failed handover is bounded and recovers' {
             Get-PnAttempt -Config $c -Key 'B5|process' -Phase 'handover' -Kind 'fault'
         }
         $n | Should -Be 0
+    }
+}
+
+Describe 'The handover retry ladder' {
+    <#
+        Operator's cadence (2026-09-17): two clicks per attempt -- Invoke-PnAddFolder already
+        clicks twice -- an attempt a minute, for fifteen minutes. It used to retry on the
+        watcher's own cadence instead, once per PollIntervalSeconds, which left a 1006-track
+        batch waiting 15 minutes over three attempts with the desktop already fine.
+    #>
+
+    BeforeEach {
+        $script:lroot = Join-Path $TestDrive ('ladder' + [guid]::NewGuid().ToString('n').Substring(0, 6))
+        $script:lcfg = @{
+            Root = $script:lroot
+            BatchesDir = (Join-Path $script:lroot 'batches'); FailedDir = (Join-Path $script:lroot 'failed')
+            StateDir = (Join-Path $script:lroot 'state');     LogDir    = (Join-Path $script:lroot 'logs')
+            PnInputDir = (Join-Path $script:lroot '2process'); PnOutputDir = (Join-Path $script:lroot 'processed')
+            NtfyUrl = 'https://ntfy.sh/x'; MaxTransientAttempts = 3
+            HandoverRetrySeconds = 1; HandoverRetryMinutes = 0.05      # 3 attempts, 1s apart
+        }
+        foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
+            New-Item -ItemType Directory -Path $script:lcfg[$k] -Force | Out-Null
+        }
+        $d = Join-Path $script:lcfg.PnInputDir 'Artist\Album'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $d '01.flac') -Value 'a'
+    }
+
+    It 'reads "every 60s for 15 minutes" as fifteen attempts' {
+        $p = InModuleScope PnPipeline {
+            Get-PnHandoverRetryPlan -Config @{ HandoverRetrySeconds = 60; HandoverRetryMinutes = 15 }
+        }
+        $p.MaxAttempts     | Should -Be 15
+        $p.IntervalSeconds | Should -Be 60
+    }
+
+    It 'takes one attempt and no waiting when either setting is 0' {
+        $p = InModuleScope PnPipeline {
+            @((Get-PnHandoverRetryPlan -Config @{ HandoverRetrySeconds = 0;  HandoverRetryMinutes = 15 }).MaxAttempts,
+              (Get-PnHandoverRetryPlan -Config @{ HandoverRetrySeconds = 60; HandoverRetryMinutes = 0 }).MaxAttempts,
+              (Get-PnHandoverRetryPlan -Config @{ HandoverRetrySeconds = -5; HandoverRetryMinutes = -5 }).MaxAttempts)
+        }
+        $p | Should -Be @(1, 1, 1)
+    }
+
+    It 're-drives within the same phase instead of waiting for the next tick' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; fail = 2; id = 'L1' } {
+            param($c, $fail, $id)
+            Mock Invoke-RestMethod { }
+            # Fails its handover $fail times, then succeeds.
+            $w = [PSCustomObject]@{ Calls = 0; FailTimes = $fail }
+            $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                $this.Calls++
+                if ($this.Calls -le $this.FailTimes) {
+                    return [PSCustomObject]@{ Success = $false; Started = $false
+                        Reason = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.' }
+                }
+                return [PSCustomObject]@{ Success = $true; Started = $true; Reason = 'complete' }
+            }
+            $m = New-PnManifest -BatchId $id -Now (Get-Date) -Units @(
+                [PSCustomObject]@{ Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 }) })
+            $m.Phase = 'staged'
+            Save-PnManifest -Config $c -Manifest $m
+            $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome; Calls = $w.Calls; Phase = $m.Phase
+                               Log = (Get-Content -LiteralPath (Join-Path $c.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") -Raw) }
+        }
+        $r.Calls   | Should -Be 3 -Because 'it clicked again a second and a third time on its own'
+        $r.Outcome | Should -Be 'ok'
+        $r.Phase   | Should -Be 'processed'
+        $r.Log     | Should -Match 'handover attempt 1 of 3 failed .*re-driving in 1s'
+    }
+
+    It 'gives up when the ladder is spent, without holding for another tick' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L2' } {
+            param($c, $id)
+            Mock Invoke-RestMethod { }
+            $w = [PSCustomObject]@{ Calls = 0 }
+            $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                $this.Calls++
+                return [PSCustomObject]@{ Success = $false; Started = $false
+                    Reason = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.' }
+            }
+            $m = New-PnManifest -BatchId $id -Now (Get-Date) -Units @(
+                [PSCustomObject]@{ Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 }) })
+            $m.Phase = 'staged'
+            Save-PnManifest -Config $c -Manifest $m
+            $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome; Calls = $w.Calls; Phase = $m.Phase
+                               Log = (Get-Content -LiteralPath (Join-Path $c.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") -Raw) }
+        }
+        $r.Calls   | Should -Be 3
+        $r.Outcome | Should -Be 'systemic'
+        $r.Phase   | Should -Be 'staged'
+        $r.Log     | Should -Match 'handover to Platinum Notes failed 3 time\(s\)'
+    }
+
+    It 'stops the ladder when a drain is requested, and holds the batch' {
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L3' } {
+            param($c, $id)
+            Mock Invoke-RestMethod { }
+            $w = [PSCustomObject]@{ Calls = 0 }
+            $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                $this.Calls++
+                return [PSCustomObject]@{ Success = $false; Started = $false
+                    Reason = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.' }
+            }
+            $m = New-PnManifest -BatchId $id -Now (Get-Date) -Units @(
+                [PSCustomObject]@{ Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 }) })
+            $m.Phase = 'staged'
+            Save-PnManifest -Config $c -Manifest $m
+            Set-PnDrainRequested -Config $c -Requested $true
+            $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome; Calls = $w.Calls; Phase = $m.Phase }
+        }
+        $r.Calls   | Should -Be 1 -Because 'a stop must not wait out the ladder'
+        $r.Outcome | Should -Be 'transient'
+        $r.Phase   | Should -Be 'staged'
     }
 }
 

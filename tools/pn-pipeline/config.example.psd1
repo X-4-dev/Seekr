@@ -219,6 +219,21 @@
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
 
+    # RE-DRIVING PLATINUM NOTES after a failed handover -- 'ADD FOLDER did not open the Browse
+    # For Folder dialog', or START never pressed. Nothing is enqueued when that happens, so a
+    # retry costs only the clicks; each attempt clicks twice on its own.
+    #
+    # An attempt a minute for fifteen minutes. It used to be retried on the watcher's own
+    # cadence instead -- once per PollIntervalSeconds, three times -- which held a 1006-track
+    # batch for 15 minutes when the cause (an unrendered desktop) had already cleared.
+    #
+    # When the fifteen minutes are up: if Platinum Notes has produced ANY output for the batch
+    # it advances to Collect, which ships what is complete and quarantines the rest; if it has
+    # produced nothing, the watcher stops loudly and the batch waits for
+    # `pn-pipeline.ps1 retry -Batch <id>`. Either setting at 0 means one attempt, no waiting.
+    # HandoverRetrySeconds = 60
+    # HandoverRetryMinutes = 15
+
     # Last resort for Pull and Ship: how long the transfer pool may run before it gives up
     # on workers that have not returned, records their albums as failed and lets the phase
     # retry them. Nothing is expected to reach it -- every call in a worker is WinSCP and
