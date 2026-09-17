@@ -6,7 +6,11 @@ function Get-PnConfig {
         throw "Config file not found: $Path"
     }
 
-    $raw = Import-PowerShellDataFile -LiteralPath $Path
+    # -ErrorAction Stop on the CALL, not a preference: Import-PowerShellDataFile is a script
+    # function in another module, which does not see this one's preference. Without it a file
+    # that does not parse writes an error, returns nothing, and the reason reported is "You
+    # cannot call a method on a null-valued expression" from the line below.
+    $raw = Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop
 
     # Keys required whichever connection shape the file uses. CompletedPath and
     # MusicDownloadPath moved into Sources/Destination and are checked there, by

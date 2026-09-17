@@ -855,9 +855,12 @@ never split. So "one unit" can still be a whole discography. Assemble always tak
 one unit into an empty batch -- one for the whole batch, not one per stack. Units are taken
 oldest first across every stack.
 
-The watcher reads `config.psd1` once, when it starts. If it is already running, restart it
-(`.\pn-control.ps1 stop`, then `start`) or the new target does not apply. Each Assemble's
-`enumerating ... - target N track(s) / NGB` log line shows the values actually in use.
+A running watcher picks this up by itself: it checks `config.psd1` at the top of every tick
+and logs `config reloaded: BatchTargetTracks 500 -> 1`. Settings built at startup --
+connections, stacks, `Root`, `PnInputDir`/`PnOutputDir`, `PnExePath`, `PipelineName`,
+`SeekrUrl` -- are not reloaded: a change to one is logged as a WARN naming it, with an alert,
+and needs `.\pn-control.ps1 stop`, then `start`. Each Assemble's `enumerating ... - target N
+track(s) / NGB` line shows the values actually in use.
 
 **2. Start the watcher and leave.**
 
@@ -1125,7 +1128,9 @@ What changes:
 | `ERROR quarantine ... reaches N characters` | A mastered path hits MAX_PATH | Shorten `PnInputDir`/`PnOutputDir` (step 5). The album is deleted when the batch retires, so download it again under a shorter name |
 | `Disk headroom refuses even one unit` | The staging volumes cannot hold the smallest unit plus its output plus `DiskMarginGB` | Free space, or lower `DiskMarginGB` if it is oversized, or set `OutputSizeRatio` to your real blend (step 5) |
 | `nothing to assemble that another pipeline has not claimed: '<name>' holds N album(s) on '<stack>'` | Another box has claimed everything left on the stacks. Not a fault: it is working through them | Nothing, unless that box claimed far more than one batch -- then see the next row. The line is logged on every check, so it counts down as that box's Pull commits albums, and stays flat while that box is in Platinum Notes. `pn-control.ps1 status` and `watch` show the same figures and when they were checked |
-| A batch far past a `BatchTargetTracks`/`BatchMaxGB` you just changed, or one box claims every album and another finds nothing | The watcher was started before the edit; the config is read once at start | Its `enumerating ... - target N track(s) / NGB` line shows what it is using. Restart it. `.\diagnose-selection.ps1` shows the batch by stack and unit, and each pipeline's claims |
+| A batch far past a `BatchTargetTracks`/`BatchMaxGB` you just changed, or one box claims every album and another finds nothing | The batch was assembled before the edit reached the watcher: edits apply at the top of the next tick, and a batch already assembled keeps its albums. A watcher older than 2.39.0 reads the config only at start | Its `enumerating ... - target N track(s) / NGB` line shows what it is using, and `config reloaded:` when an edit landed. `.\diagnose-selection.ps1` shows the batch by stack and unit, and each pipeline's claims |
+| `config.psd1 was edited but does not load: ...` | The file has a syntax error or a missing key | Fix the file. The watcher keeps running on its previous settings and checks again every tick |
+| `config.psd1 changed settings that only take effect when the watcher restarts: ...` | A connection, stack, path, `Root`, `PipelineName` or `SeekrUrl` changed | `.\pn-control.ps1 stop`, then `start`. Until then the watcher uses the values it started with |
 | Batches consistently stop well short of `BatchTargetTracks` and `BatchMaxGB` | The disk trim; look for the `disk headroom trimmed this batch` WARN | `.\diagnose-assemble-ceiling.ps1`. Free space, split the staging directories across volumes, or set `OutputSizeRatio` |
 | Systemic stop: `no outputs found under ...` | PN's output folder or mirroring setting changed | Fix PN's settings (step 4), then `pn-control.ps1 start` |
 | Systemic stop: `could not empty ...` | A file in a staging tree is locked | Close Platinum Notes, then `pn-control.ps1 start` |

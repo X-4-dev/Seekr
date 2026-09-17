@@ -179,6 +179,8 @@ function Start-PnPipeline {
         [int]$MaxTicks = 0
     )
 
+    # Fingerprinted BEFORE the load, so an edit landing in between is a change on the first tick.
+    $reloadState = New-PnConfigReloadState -ConfigPath $ConfigPath
     $Config = Get-PnConfig -Path $ConfigPath
     Initialize-PnDirectories -Config $Config
 
@@ -323,8 +325,6 @@ function Start-PnPipeline {
         # by any tick that completes, so an intermittent fault never accumulates its way to
         # a stop; only an unbroken run of them does. See the catch at the bottom.
         $tickFaults = 0
-        $maxTickFaults = [int]$Config['MaxTransientAttempts']
-        if ($maxTickFaults -le 0) { $maxTickFaults = 5 }
 
         while ($true) {
             $ticks++
@@ -346,6 +346,12 @@ function Start-PnPipeline {
             # drain loop and Wait-PnOutput -- so a beat that stops means the watcher has
             # stopped, not that it is busy.
             Write-PnHeartbeat -Config $Config -Activity 'tick' -Force
+
+            # CONFIG EDITS GO LIVE HERE, at the top of the tick -- before the log prune, the
+            # enabled check and Assemble, so every one of them sees this tick's values. Startup-
+            # built settings are named and wait for a restart. See Private/ConfigReload.ps1.
+            $reload = Invoke-PnConfigReload -ConfigPath $ConfigPath -Config $Config -TransferSet $transferSet -State $reloadState
+            if ($reload.Rejected -or @($reload.NeedsRestart).Count -gt 0) { Send-PnCoalescedAlerts -Config $Config }
 
             Invoke-PnLogPrune -Config $Config
             Invoke-PnDailySummaryCheck -Config $Config -Now (Get-Date)
@@ -538,6 +544,9 @@ function Start-PnPipeline {
                 # writing an ERROR line every PollIntervalSeconds instead. An unbroken run
                 # of MaxTransientAttempts faults is not momentary; it stops, loudly.
                 $tickFaults++
+                # Read here, not once at startup: MaxTransientAttempts reloads with the config.
+                $maxTickFaults = [int]$Config['MaxTransientAttempts']
+                if ($maxTickFaults -le 0) { $maxTickFaults = 5 }
                 $where = ''
                 if ($_.InvocationInfo -and $_.InvocationInfo.ScriptName) {
                     $where = " at $([System.IO.Path]::GetFileName($_.InvocationInfo.ScriptName)):$($_.InvocationInfo.ScriptLineNumber)"

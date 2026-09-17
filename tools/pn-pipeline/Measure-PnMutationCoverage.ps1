@@ -90,6 +90,7 @@ $VF = Join-Path $mod 'Private\Verify.ps1'
 $ST = Join-Path $mod 'Private\State.ps1'
 $AS = Join-Path $mod 'Private\AssembleState.ps1'
 $PG = Join-Path $mod 'Private\Progress.ps1'
+$RL = Join-Path $mod 'Private\ConfigReload.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # original run time and the unkillable-tests report built from $tests are unchanged.
@@ -121,6 +122,8 @@ $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
 # The idle line names other pipelines' claims, logged once per reason (2.36.0).
 $tIdle = @((Join-Path $mod 'tests\IdleReason.Tests.ps1'),
            (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
+# A running watcher reloads config.psd1; startup-built settings wait for a restart (2.39.0).
+$tReload = @(Join-Path $mod 'tests\ConfigReload.Tests.ps1')
 # status and watch read the last Assemble's recorded outcome (2.37.0).
 $tView = @((Join-Path $mod 'tests\AssembleState.Tests.ps1'),
            (Join-Path $mod 'tests\WatchView.Tests.ps1'),
@@ -140,7 +143,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -155,7 +158,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -392,6 +395,16 @@ $mutations = @(
     @{ F=$CF; N='idle: the key carries the counts'; From='Key  = ((@($rows | ForEach-Object { $_.Pipeline } | Sort-Object -Unique)) -join '','')'; To='Key  = (@($parts) -join ''; '')'; Tests=$tIdle }
     @{ F=$P;  N='idle: other pipelines'' claims are never named'; From='if (-not [string]::IsNullOrWhiteSpace($others.Text)) {'; To='if ($false) {'; Tests=$tIdle }
     @{ F=$CF; N='idle: one pipeline''s batches are not summed per stack'; From='Slots = [int](($_.Group | Measure-Object Slots -Sum).Sum)'; To='Slots = [int]$_.Group[0].Slots'; Tests=$tIdle }
+
+    # ----------------------------- a running watcher reloads config.psd1 (2.39.0)
+    @{ F=$SP; N='reload: the watcher never checks'; From='$reload = Invoke-PnConfigReload -ConfigPath $ConfigPath -Config $Config -TransferSet $transferSet -State $reloadState'; To='$reload = [PSCustomObject]@{ Applied = @(); NeedsRestart = @(); Rejected = $false }'; Tests=$tReload }
+    @{ F=$RL; N='reload: live settings are not written'; From='            $Config[$c.Key] = $new[$c.Key]'; To='            $null = $null'; Tests=$tReload }
+    @{ F=$RL; N='reload: built transfers keep their old copy'; From='                        $t.Config[$c.Key] = $new[$c.Key]'; To='                        $null = $null'; Tests=$tReload }
+    @{ F=$RL; N='reload: restart-only settings go live'; From='Live = ($script:PnLiveConfigKeys -contains $k)'; To='Live = $true'; Tests=$tReload }
+    @{ F=$RL; N='reload: a broken file is reported every tick'; From='                $State.Fingerprint = $fp'; To='                $null = $null'; Tests=$tReload }
+    @{ F=$RL; N='reload: secrets reach the log'; From='if ($script:PnSecretConfigKeys -contains $Change.Key -or'; To='if ($false -or'; Tests=$tReload }
+    @{ F=$RL; N='reload: the fleet source list reads as a change'; From='if ($registry -and $k -eq ''Sources'') { continue }'; To='$null = $registry'; Tests=$tReload }
+    @{ F=$C;  N='reload: a file that does not parse is reported as a null reference'; From='Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop'; To='Import-PowerShellDataFile -LiteralPath $Path'; Tests=$tReload }
 
     # --------------- status and watch read the recorded Assemble outcome (2.37.0)
     @{ F=$SP; N='view: the watcher never records the outcome'; From='                Write-PnAssembleState -Config $Config -Result $a -Now (Get-Date)'; To='                $null = $null'; Tests=$tView }
