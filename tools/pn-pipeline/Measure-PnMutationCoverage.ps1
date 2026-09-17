@@ -420,6 +420,7 @@ $mutations = @(
     @{ F=$P; N='handover: the ladder never ends'; From='if (-not ($result.PSObject.Properties[''Started''] -and -not $result.Started)) { break }'; To='if ($false) { break }'; Tests=$tLadder }
     @{ F=$P; N='handover: a spent ladder holds for another tick'; From='            SpendNow = $true'; To='            SpendNow = $false'; Tests=$tLadder }
     @{ F=$P; N='handover: a drain waits out the ladder'; From='if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }'; To='$null = $Config'; Tests=$tLadder }
+    @{ F=$P; N='handover: a spent batch gets a full ladder again'; From='    if ($plan.MaxAttempts -gt 1 -and'; To='    if ($false -and'; Tests=$tLadder }
     @{ F=$P; N='handover: minutes and seconds are not a count'; From='$max = [int][math]::Max(1, [math]::Floor(($minutes * 60) / $seconds))'; To='$max = 3'; Tests=$tLadder }
 
     # --------------------------- the RDP reconnect task settles first (2.42.0)

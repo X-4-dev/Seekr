@@ -976,6 +976,22 @@ function Invoke-PnProcessPhase {
     # ONLY the handover. A stall, an AppLost and a success all leave the loop at once: those
     # mean Platinum Notes ran, and re-driving them is not a click away.
     $plan = Get-PnHandoverRetryPlan -Config $Config
+
+    # CAPPED ONCE THIS BATCH HAS SPENT ITS LADDERS. The ladder is for a cause that clears --
+    # a desktop that comes back, a window that was behind another. Once a batch has burned
+    # MaxTransientAttempts of them, Platinum Notes is broken rather than busy: the phase stops
+    # the watcher, the watchdog restarts it within its repeat interval, and a full ladder each
+    # time would spend a quarter of an hour re-clicking at a dead app for as long as nobody
+    # looks. The first ladders keep their full HandoverRetryMinutes.
+    if ($plan.MaxAttempts -gt 1 -and
+        (Test-PnAttemptExceeded -Config $Config -Key "$($Manifest.BatchId)|process" -Phase 'handover' -Kind 'fault')) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
+            -Message ("this batch has already spent $([int]$Config.MaxTransientAttempts) handover ladder(s), so " +
+                      "re-driving once instead of for $($plan.MaxAttempts) attempt(s): fix Platinum Notes, " +
+                      "then pn-pipeline.ps1 retry -Batch '$($Manifest.BatchId)'")
+        $plan = [PSCustomObject]@{ IntervalSeconds = $plan.IntervalSeconds; MaxAttempts = 1 }
+    }
+
     $handoverAttempts = 0
     $drained = $false
     while ($true) {

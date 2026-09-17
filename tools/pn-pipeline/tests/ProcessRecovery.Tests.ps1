@@ -378,6 +378,37 @@ Describe 'The handover retry ladder' {
         $r.Log     | Should -Match 'handover to Platinum Notes failed 3 time\(s\)'
     }
 
+    It 'runs the ladder once, not in full, after this batch has already spent its ladders' {
+        # The ladder is for a cause that clears -- a desktop that comes back. Once a batch has
+        # burned MaxTransientAttempts of them, Platinum Notes is broken rather than busy, and
+        # a watchdog restart every 5 minutes would otherwise spend a quarter of an hour each
+        # time clicking at it. The first ladders keep the operator's full 15 minutes.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L6' } {
+            param($c, $id)
+            Mock Invoke-RestMethod { }
+            $w = [PSCustomObject]@{ Calls = 0 }
+            $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                $this.Calls++
+                return [PSCustomObject]@{ Success = $false; Started = $false
+                    Reason = 'pn control failed: ADD FOLDER did not open the Browse For Folder dialog.' }
+            }
+            $m = New-PnManifest -BatchId $id -Now (Get-Date) -Units @(
+                [PSCustomObject]@{ Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                    Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 }) })
+            $m.Phase = 'staged'
+            Save-PnManifest -Config $c -Manifest $m
+            # Three ladders already spent on this batch (MaxTransientAttempts = 3).
+            foreach ($i in 1..3) { $null = Add-PnAttempt -Config $c -Key "$id|process" -Phase 'handover' -Kind 'fault' }
+            $res = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+            [PSCustomObject]@{ Outcome = $res.Outcome; Calls = $w.Calls
+                               Log = (Get-Content -LiteralPath (Join-Path $c.LogDir "pipeline-$(Get-Date -f yyyy-MM-dd).log") -Raw) }
+        }
+        $r.Calls   | Should -Be 1 -Because 'the ladder is capped once the batch has spent them'
+        $r.Outcome | Should -Be 'systemic'
+        $r.Log     | Should -Match 're-driving once'
+    }
+
     It 'stops the ladder when a drain is requested, and holds the batch' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L3' } {
             param($c, $id)
