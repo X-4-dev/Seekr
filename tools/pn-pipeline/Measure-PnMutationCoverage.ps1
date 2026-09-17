@@ -116,6 +116,9 @@ $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
                 (Join-Path $mod 'tests\Batch.Tests.ps1'),
                 (Join-Path $mod 'tests\Bounded.Tests.ps1'),
                 (Join-Path $mod 'tests\Inventory.Tests.ps1'))
+# The idle line names other pipelines' claims, logged once per reason (2.36.0).
+$tIdle = @((Join-Path $mod 'tests\IdleReason.Tests.ps1'),
+           (Join-Path $mod 'tests\TwoPipeline.Tests.ps1'))
 # Pipeline identity derived from the hostname (2026-09-14).
 $tIdentity = @((Join-Path $mod 'tests\PipelineIdentity.Tests.ps1'),
                (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
@@ -376,6 +379,12 @@ $mutations = @(
     @{ F=$BT; N='union: Select-PnBatchUnit ignores TakeFirst'; From='        if ($chosen.Count -eq 0 -and $TakeFirst) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
     @{ F=$BT; N='union: source order instead of age'; From='Sort-Object -Property OldestWrite, SourceIndex, Index))'; To='Sort-Object -Property SourceIndex, Index))'; Tests=$tOvershoot }
     @{ F=$BT; N='union: the retry source is sorted with the stacks'; From='Unit = $u; Retry = $isRetry;'; To='Unit = $u; Retry = $false;'; Tests=$tOvershoot }
+    # ------------------------------ idle says who holds the claims (2.36.0)
+    @{ F=$SP; N='idle: a new reason is not logged once already idle'; From='if ($lastAssemble -ne ''idle'' -or $idleKey -ne $lastIdleKey) {'; To='if ($lastAssemble -ne ''idle'') {'; Tests=$tIdle }
+    @{ F=$CF; N='idle: the key carries the counts'; From='Key  = ((@($rows | ForEach-Object { $_.Pipeline } | Sort-Object -Unique)) -join '','')'; To='Key  = (@($parts) -join ''; '')'; Tests=$tIdle }
+    @{ F=$P;  N='idle: other pipelines'' claims are never named'; From='if (-not [string]::IsNullOrWhiteSpace($others.Text)) {'; To='if ($false) {'; Tests=$tIdle }
+    @{ F=$CF; N='idle: one pipeline''s batches are not summed per stack'; From='Slots = [int](($_.Group | Measure-Object Slots -Sum).Sum)'; To='Slots = [int]$_.Group[0].Slots'; Tests=$tIdle }
+
     @{ F=$BT; N='union: listing stops once a source has offered anything'; From="        `$before = `$candidates.Count"; To="        if (`$candidates.Count -gt 0) { break }`n        `$before = `$candidates.Count"; Tests=$tOvershoot }
 )
 

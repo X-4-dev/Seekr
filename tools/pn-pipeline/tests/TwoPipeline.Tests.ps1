@@ -197,6 +197,38 @@ Describe 'Two pipelines, one fleet' {
         Assert-PairOutcome -World $script:W -Configs @($script:A, $script:B) -Expected 1
     }
 
+    It '(c2) a box with nothing unclaimed left names the pipeline holding the claims' {
+        # MEASURED 2026-09-17: one box claimed every album on both stacks and the other logged
+        # plain "nothing to assemble", word for word what empty stacks say.
+        $script:A.BatchTargetTracks = 500
+        (Invoke-PairAssemble -Config $script:A).Outcome | Should -Be 'ok'
+        $b = Invoke-PairAssemble -Config $script:B
+        $b.Outcome | Should -Be 'idle'
+        $b.Message | Should -Be "nothing to assemble that another pipeline has not claimed: 'pnA' holds 4 album(s) on 'stack1', 4 on 'stack2'"
+        $b.Key     | Should -Be 'claimed:pnA'
+    }
+
+    It '(c3) empty stacks still say plain "nothing to assemble"' {
+        foreach ($s in $script:W.Stacks) { Get-ChildItem -LiteralPath (Join-Path $script:W.Root $s) -Force | Remove-Item -Recurse -Force }
+        $b = Invoke-PairAssemble -Config $script:B
+        $b.Outcome | Should -Be 'idle'
+        $b.Message | Should -Be 'nothing to assemble'
+        $b.Key     | Should -Be 'empty'
+    }
+
+    It '(c4) claims released from a quiet pipeline are not reported as held' {
+        # The reap runs first, so what it returned to the stack is gathered, not named.
+        $script:A.BatchTargetTracks = 500
+        (Invoke-PairAssemble -Config $script:A).Outcome | Should -Be 'ok'
+        Set-PairClaimAge -World $script:W -Name 'pnA' -Minutes 120
+        $script:B.BatchTargetTracks = 500
+        $b = Invoke-PairAssemble -Config $script:B
+        $b.Outcome | Should -Be 'ok'
+        (Invoke-PairCycle -Config $script:B).Cycle.Outcome | Should -Be 'ok'
+        $again = Invoke-PairAssemble -Config $script:B
+        $again.Message | Should -Be 'nothing to assemble'
+    }
+
     It '(d) two releases sharing one Artist\Album on two stacks ship to Album and Album (2)' {
         foreach ($s in $script:W.Stacks) { Get-ChildItem -LiteralPath (Join-Path $script:W.Root $s) -Force | Remove-Item -Recurse -Force }
         Add-PairAlbum -World $script:W -Stack 'stack1' -RelPath 'Shared\Album' -Tracks @('s1a.mp3', 's1b.mp3')

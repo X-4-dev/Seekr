@@ -3,13 +3,17 @@ function New-PnPhaseResult {
         [Parameter(Mandatory)][bool]$Success,
         [Parameter(Mandatory)][ValidateSet('ok','idle','transient','terminal','systemic')][string]$Outcome,
         [Parameter(Mandatory)][string]$Message,
-        [object]$Manifest = $null
+        [object]$Manifest = $null,
+        # WHY, as a stable key the watcher compares between ticks. The Message can carry
+        # figures that change every poll; the Key must not, or a steady state logs forever.
+        [string]$Key = ''
     )
     return [PSCustomObject]@{
         Success  = $Success
         Outcome  = $Outcome
         Message  = $Message
         Manifest = $Manifest
+        Key      = $Key
     }
 }
 
@@ -298,7 +302,18 @@ function Invoke-PnAssemblePhase {
             return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message (
                 "no source could be listed: " + ((@($unanswered) -join ', '))))
         }
-        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble')
+        # NAME THE OTHER PIPELINE when it holds claims. Claimed albums are never listed, so a
+        # box whose stacks another box has claimed looks exactly like a box with empty stacks.
+        # MEASURED 2026-09-17: X-4 logged "nothing to assemble" while WIN-21GIN19L4E0 held all
+        # 412 albums on both stacks, and it took a diagnostic script to say why. Still 'idle':
+        # the other box is working, and nothing here is wrong. Starts with the same words so
+        # `pn-control.ps1 status` still reads it as idle.
+        $others = Get-PnOtherClaimSummary -Context $claimCtx
+        if (-not [string]::IsNullOrWhiteSpace($others.Text)) {
+            return (New-PnPhaseResult -Success $false -Outcome 'idle' -Key "claimed:$($others.Key)" -Message (
+                "nothing to assemble that another pipeline has not claimed: $($others.Text)"))
+        }
+        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Key 'empty' -Message 'nothing to assemble')
     }
 
     # What SELECTION produced, kept only to measure the trim against. The batch's own

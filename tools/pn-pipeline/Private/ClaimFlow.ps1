@@ -122,7 +122,10 @@ function Invoke-PnClaimMaintenance {
     # stack still backing off is refused silently.
     # RefusedClass: name -> 'outage' for a refusal whose REASON TEXT varies (a raw exception
     # message); the alert signature uses the class so a changing message is not a changed set.
-    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = $Now; RefusedClass = @{} }
+    # Others: source -> OTHER pipelines' live claims there, after the reap (Pipeline, Batch,
+    # Slots). Only for saying so: an idle box whose stacks are all claimed by another box
+    # otherwise logs "nothing to assemble", identical to empty stacks (2026-09-17).
+    $ctx = [PSCustomObject]@{ Identity = $null; Capable = @{}; Refused = @{}; Held = @{}; Checked = @{}; Now = $Now; RefusedClass = @{}; Others = @{} }
     $cap        = Get-PnClaimCap -Config $Config
     $releaseMin = [int]$Config['ClaimReleaseMinutes']
     $retention  = [int]$Config['StackFailedRetentionDays']
@@ -268,7 +271,14 @@ function Invoke-PnClaimMaintenance {
             if ($reaped) { $list = $t.ListClaims() }
             # A listing that did not answer is not an empty one: conservative, like the catch below.
             if ($list.Status -ne 'ok') { $ctx.Held[$name] = $true }
-            else { $ctx.Held[$name] = (@($list.Batches | Where-Object { $_.Slots -gt 0 -or $_.Committed }).Count -gt 0) }
+            else {
+                $ctx.Held[$name] = (@($list.Batches | Where-Object { $_.Slots -gt 0 -or $_.Committed }).Count -gt 0)
+                # SLOTS, not committed content: a slot is an album still waiting for that
+                # pipeline's Pull, which is what this box cannot have. Read after the reap, so
+                # a quiet pipeline's released claims are not reported as held.
+                $ctx.Others[$name] = @(@($list.Batches) | Where-Object { $_.Pipeline -ne $id.Name -and $_.Slots -gt 0 } |
+                    ForEach-Object { [PSCustomObject]@{ Pipeline = [string]$_.Pipeline; Batch = [string]$_.Batch; Slots = [int]$_.Slots } })
+            }
 
             if ($retention -gt 0) {
                 $e = $t.ExpireFailed($retention)
@@ -299,6 +309,41 @@ function Invoke-PnClaimMaintenance {
         }
     }
     return $ctx
+}
+
+function Get-PnOtherClaimSummary {
+    <#
+        Other pipelines' live claims, for the idle line: who holds how many albums, where.
+
+        Text: "'WIN-21GIN19L4E0' holds 170 album(s) on 'downloader2', 219 on 'downloader3'",
+        several pipelines joined with '; '. Key: the pipeline names only, sorted -- stable while
+        their Pull drains the counts, so the watcher logs this once, not every tick.
+        Both are '' when no other pipeline holds anything.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Context)
+
+    $empty = [PSCustomObject]@{ Text = ''; Key = '' }
+    if ($null -eq $Context -or -not $Context.PSObject.Properties['Others'] -or $null -eq $Context.Others) { return $empty }
+
+    $rows = @(foreach ($src in @($Context.Others.Keys | Sort-Object)) {
+        foreach ($b in @($Context.Others[$src])) {
+            [PSCustomObject]@{ Pipeline = [string]$b.Pipeline; Source = [string]$src; Slots = [int]$b.Slots }
+        }
+    })
+    if ($rows.Count -eq 0) { return $empty }
+
+    $parts = foreach ($p in @($rows | Group-Object Pipeline | Sort-Object Name)) {
+        $where = @($p.Group | Group-Object Source | Sort-Object Name | ForEach-Object {
+            [PSCustomObject]@{ Source = $_.Name; Slots = [int](($_.Group | Measure-Object Slots -Sum).Sum) } })
+        $first = $where[0]
+        $rest  = @($where | Select-Object -Skip 1 | ForEach-Object { "$($_.Slots) on '$($_.Source)'" })
+        "'$($p.Name)' holds $($first.Slots) album(s) on '$($first.Source)'" + $(if ($rest.Count) { ', ' + ($rest -join ', ') } else { '' })
+    }
+    return [PSCustomObject]@{
+        Text = (@($parts) -join '; ')
+        Key  = ((@($rows | ForEach-Object { $_.Pipeline } | Sort-Object -Unique)) -join ',')
+    }
 }
 
 function Get-PnClaimOrder {

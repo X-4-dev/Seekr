@@ -516,6 +516,10 @@ function Show-PnState {
             Write-Warning ("  FAILING - newest log line is {0} ({1}): {2}" -f `
                 $script:lastLevel, $script:lastEvent, $script:lastMsg)
             Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
+        } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'another pipeline has not claimed: (.+)$') {
+            # Not "nothing at the source": the stacks hold albums another box has claimed.
+            Write-Host ("  IDLE - everything left is claimed by another pipeline as of {0}: {1}" -f `
+                $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }), $Matches[1])
         } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'nothing to assemble') {
             Write-Host ("  IDLE - nothing to assemble at the source as of {0}. Waiting." -f `
                 $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }))

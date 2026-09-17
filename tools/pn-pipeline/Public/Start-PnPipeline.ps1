@@ -317,6 +317,7 @@ function Start-PnPipeline {
         $worker   = New-PnWorker   -Config $Config -Kind $WorkerKind
         $ticks    = 0
         $lastAssemble = ''
+        $lastIdleKey  = ''
 
         # Consecutive ticks that threw somewhere the per-phase catch does not reach. Reset
         # by any tick that completes, so an intermittent fault never accumulates its way to
@@ -423,10 +424,18 @@ function Start-PnPipeline {
                     # once instead of every PollIntervalSeconds forever. Anything else --
                     # a failed listing, insufficient disk -- is logged every tick, because
                     # repetition is exactly what tells you it is stuck rather than resting.
+                    #
+                    # "On transition" includes a change in WHY it is idle. Idle over empty
+                    # stacks and idle because another pipeline claimed everything are different
+                    # facts; logging only the first left X-4 saying "nothing to assemble" for
+                    # hours after WIN-21GIN19L4E0 claimed 412 albums (2026-09-17). Compared on
+                    # the result's Key, not its Message, whose claim counts change every tick.
                     if ($a.Outcome -eq 'idle') {
-                        if ($lastAssemble -ne 'idle') {
+                        $idleKey = [string]$a.Key
+                        if ($lastAssemble -ne 'idle' -or $idleKey -ne $lastIdleKey) {
                             Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message $a.Message
                         }
+                        $lastIdleKey = $idleKey
                     }
                     else {
                         Write-PnLog -Config $Config -Level 'WARN' -Event 'assemble' -Message $a.Message
