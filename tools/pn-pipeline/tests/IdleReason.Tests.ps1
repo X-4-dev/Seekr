@@ -100,29 +100,43 @@ Describe 'The watcher logs idle once per reason' {
         }
     }
 
-    It 'says it again when the reason changes, and not when only the counts do' {
+    It 'says empty once, and says it again when the reason changes' {
         $cfg = New-IdleConfig
         $claimed = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds {0} album(s) on 'downloader2'"
         $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
             [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 170) }
-            [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 120) }
+            [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
             [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
         )
         $r.Lines | Should -Be @('nothing to assemble', ($claimed -f 170), 'nothing to assemble')
     }
 
-    It 'records EVERY tick''s outcome for status and watch, including the ones it does not log' {
-        # The log says it once; the views need the current figures on every refresh.
+    It 'logs the claimed count on EVERY check, so the log counts the other pipeline down' {
+        # Operator's request 2026-09-17: the idle box's log is where the other box's progress
+        # is watched, so each check writes the current figures -- flat ones too, while that
+        # box is in Platinum Notes and commits nothing.
         $cfg = New-IdleConfig
         $claimed = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds {0} album(s) on 'downloader2'"
         $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
             [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 170) }
             [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 120) }
+            [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 120) }
+            [PSCustomObject]@{ Key = 'claimed:WIN-21GIN19L4E0'; Message = ($claimed -f 9) }
         )
-        $r.Lines         | Should -Be @(($claimed -f 170))
+        $r.Lines | Should -Be @(($claimed -f 170), ($claimed -f 120), ($claimed -f 120), ($claimed -f 9))
+    }
+
+    It 'records EVERY tick''s outcome for status and watch, including the ones it does not log' {
+        # Empty is logged once; the views still need the time of the latest check.
+        $cfg = New-IdleConfig
+        $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(
+            [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble' }
+            [PSCustomObject]@{ Key = 'empty'; Message = 'nothing to assemble (second)' }
+        )
+        $r.Lines         | Should -Be @('nothing to assemble')
         $r.State.Outcome | Should -Be 'idle'
-        $r.State.Message | Should -Be ($claimed -f 120)
+        $r.State.Message | Should -Be 'nothing to assemble (second)'
     }
 }

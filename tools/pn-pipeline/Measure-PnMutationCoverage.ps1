@@ -386,7 +386,9 @@ $mutations = @(
     @{ F=$BT; N='union: source order instead of age'; From='Sort-Object -Property OldestWrite, SourceIndex, Index))'; To='Sort-Object -Property SourceIndex, Index))'; Tests=$tOvershoot }
     @{ F=$BT; N='union: the retry source is sorted with the stacks'; From='Unit = $u; Retry = $isRetry;'; To='Unit = $u; Retry = $false;'; Tests=$tOvershoot }
     # ------------------------------ idle says who holds the claims (2.36.0)
-    @{ F=$SP; N='idle: a new reason is not logged once already idle'; From='if ($lastAssemble -ne ''idle'' -or $idleKey -ne $lastIdleKey) {'; To='if ($lastAssemble -ne ''idle'') {'; Tests=$tIdle }
+    @{ F=$SP; N='idle: a new reason is not logged once already idle'; From='if ($lastAssemble -ne ''idle'' -or $idleKey -ne $lastIdleKey -or'; To='if ($lastAssemble -ne ''idle'' -or'; Tests=$tIdle }
+    @{ F=$SP; N='idle: the claimed countdown is logged once, not every check'; From=' -or $idleKey.StartsWith(''claimed:'')) {'; To=') {'; Tests=$tIdle }
+    @{ F=$SP; N='idle: empty is logged every check'; From=' -or $idleKey.StartsWith(''claimed:'')) {'; To=' -or $true) {'; Tests=$tIdle }
     @{ F=$CF; N='idle: the key carries the counts'; From='Key  = ((@($rows | ForEach-Object { $_.Pipeline } | Sort-Object -Unique)) -join '','')'; To='Key  = (@($parts) -join ''; '')'; Tests=$tIdle }
     @{ F=$P;  N='idle: other pipelines'' claims are never named'; From='if (-not [string]::IsNullOrWhiteSpace($others.Text)) {'; To='if ($false) {'; Tests=$tIdle }
     @{ F=$CF; N='idle: one pipeline''s batches are not summed per stack'; From='Slots = [int](($_.Group | Measure-Object Slots -Sum).Sum)'; To='Slots = [int]$_.Group[0].Slots'; Tests=$tIdle }

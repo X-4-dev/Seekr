@@ -433,9 +433,15 @@ function Start-PnPipeline {
                     # facts; logging only the first left X-4 saying "nothing to assemble" for
                     # hours after WIN-21GIN19L4E0 claimed 412 albums (2026-09-17). Compared on
                     # the result's Key, not its Message, whose claim counts change every tick.
+                    #
+                    # EXCEPT CLAIMED, which is logged on EVERY check (operator's decision,
+                    # 2026-09-17): its figures are the other pipeline's outstanding albums, and
+                    # the idle box's log is where that countdown is watched. Flat figures are
+                    # logged too -- while the other box is in Platinum Notes nothing commits,
+                    # and a line per check is what says this box is still looking.
                     if ($a.Outcome -eq 'idle') {
                         $idleKey = [string]$a.Key
-                        if ($lastAssemble -ne 'idle' -or $idleKey -ne $lastIdleKey) {
+                        if ($lastAssemble -ne 'idle' -or $idleKey -ne $lastIdleKey -or $idleKey.StartsWith('claimed:')) {
                             Write-PnLog -Config $Config -Level 'INFO' -Event 'assemble' -Message $a.Message
                         }
                         $lastIdleKey = $idleKey
