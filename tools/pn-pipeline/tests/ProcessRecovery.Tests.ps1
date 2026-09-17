@@ -320,6 +320,38 @@ Describe 'The handover retry ladder' {
         $r.Log     | Should -Match 'handover attempt 1 of 3 failed .*re-driving in 1s'
     }
 
+    It 'stops the moment the handover works, or the batch would be enqueued twice' {
+        # Re-driving after a SUCCESS would hand Platinum Notes the same tracks again. A stall
+        # (Started, not Success) leaves at once too: Platinum Notes ran, so the click is not
+        # the problem and Collect is the adjudicator.
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg } {
+            param($c)
+            Mock Invoke-RestMethod { }
+            $calls = @{}
+            foreach ($case in @(
+                @{ Id = 'L4'; Result = [PSCustomObject]@{ Success = $true;  Started = $true; Reason = 'complete' } }
+                @{ Id = 'L5'; Result = [PSCustomObject]@{ Success = $false; Started = $true; Reason = 'stalled' } }
+            )) {
+                $w = [PSCustomObject]@{ Calls = 0; Answer = $case.Result }
+                $w | Add-Member -MemberType ScriptMethod -Name ProcessBatch -Value {
+                    param([string]$InputRoot, [string]$OutputRoot, [string[]]$AudioPaths)
+                    $this.Calls++
+                    return $this.Answer
+                }
+                $m = New-PnManifest -BatchId $case.Id -Now (Get-Date) -Units @(
+                    [PSCustomObject]@{ Name = 'Artist'; TrackCount = 1; Bytes = [long]1; OldestWrite = (Get-Date)
+                        Albums = @([PSCustomObject]@{ RelPath = 'Artist\Album'; TrackCount = 1; Bytes = [long]1 }) })
+                $m.Phase = 'staged'
+                Save-PnManifest -Config $c -Manifest $m
+                $null = Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $m
+                $calls[$case.Id] = $w.Calls
+            }
+            $calls
+        }
+        $r['L4'] | Should -Be 1 -Because 'a successful handover must never be re-driven'
+        $r['L5'] | Should -Be 1 -Because 'a stall means Platinum Notes ran; clicking again cannot help'
+    }
+
     It 'gives up when the ladder is spent, without holding for another tick' {
         $r = InModuleScope PnPipeline -Parameters @{ c = $script:lcfg; id = 'L2' } {
             param($c, $id)
