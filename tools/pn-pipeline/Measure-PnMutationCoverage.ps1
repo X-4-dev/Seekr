@@ -414,8 +414,9 @@ $mutations = @(
 
     # --------------------------- the RDP reconnect task settles first (2.42.0)
     @{ F=$RC; N='rdp: acts without re-checking after the wait'; From='$after = Get-DisconnectedSession'; To='$after = $before'; Tests=$tRdp }
-    @{ F=$RC; N='rdp: never waits for a connection in progress'; From="        if (`$line -match '\s\d+\s+(ConnQ|Conn|Init)(\s|`$)') { return `$true }"; To='        $null = $line'; Tests=$tRdp }
-    @{ F=$RC; N='rdp: acts after giving up on a stuck connection'; From="A later disconnect raises its own event.`")`n        exit 0"; To="A later disconnect raises its own event.`")`n        break"; Tests=$tRdp }
+    @{ F=$RC; N='rdp: never waits for a connection in progress'; From="        if (`$line -match '\s(?<id>\d+)\s+(ConnQ|Conn|Init)(\s|`$)') { `$out[[int]`$Matches.id] = `$true }"; To='        $null = $line'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: waits for a connection that was already there'; From='$new = @(@((Get-ConnectingSessionId).Keys) | Where-Object { -not $connectingBefore.ContainsKey($_) })'; To='$new = @(@((Get-ConnectingSessionId).Keys))'; Tests=$tRdp }
+    @{ F=$RC; N='rdp: strands the session when the wait runs out'; From="judging session(s) `$ids on their own state instead of waiting longer`")`n        break"; To="judging session(s) `$ids on their own state instead of waiting longer`")`n        exit 0"; Tests=$tRdp }
     @{ F=$RC; N='rdp: the Listen row counts as connecting'; From='(ConnQ|Conn|Init)(\s|$)'; To='(ConnQ|Conn|Init|Listen)(\s|$)'; Tests=$tRdp }
     @{ F=$RC; N='rdp: moves every account''s session'; From='        if ($want -and $Matches.user -ne $want) { continue }'; To='        $null = $want'; Tests=$tRdp }
     @{ F=$RC; N='rdp: moves a session that disconnected during the wait'; From='foreach ($id in @($before.Keys | Sort-Object)) {'; To='foreach ($id in @($after.Keys | Sort-Object)) { if (-not $before.ContainsKey($id)) { $before[$id] = $after[$id] }'; Tests=$tRdp }

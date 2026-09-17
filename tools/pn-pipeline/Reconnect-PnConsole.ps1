@@ -124,13 +124,22 @@ function Get-DisconnectedSession {
     return $out
 }
 
-function Test-ConnectionInProgress {
-    # A connection being set up shows as its own session in Conn, ConnQ or Init. The rdp-tcp
-    # Listen row every RDP host has is not one; neither is any session already attached.
+function Get-ConnectingSessionId {
+    # The ids of sessions being set up: Conn, ConnQ or Init. The rdp-tcp Listen row every RDP
+    # host has is not one, and neither is a session already attached.
+    #
+    # ONLY A NEW ONE MEANS ANYTHING, which is why this returns ids rather than a yes/no.
+    # MEASURED 2026-09-17 on WIN-21GIN19L4E0: a row sits in Conn permanently on a box whose
+    # session has been redirected to RDP -- so "is anything connecting?" was true on every
+    # run, every disconnect waited the full MaxWaitSeconds, and the session was never moved
+    # back. Eight runs, eight give-ups, and Platinum Notes had no rendering desktop to click
+    # on for hours. A connection that was already there when the disconnect arrived is not
+    # the connection that caused it.
+    $out = @{}
     foreach ($line in @(& $QuerySession | Select-Object -Skip 1)) {
-        if ($line -match '\s\d+\s+(ConnQ|Conn|Init)(\s|$)') { return $true }
+        if ($line -match '\s(?<id>\d+)\s+(ConnQ|Conn|Init)(\s|$)') { $out[[int]$Matches.id] = $true }
     }
-    return $false
+    return $out
 }
 
 # EXIT 0 EXPLICITLY, on every path. `query user` exits 1 even on a perfectly good listing
@@ -144,15 +153,24 @@ if ($before.Count -eq 0) {
     exit 0
 }
 $ids = ((@($before.Keys) | Sort-Object) -join ', ')
+# Taken BEFORE the wait: anything connecting now was already connecting when the disconnect
+# arrived, so it is not what this run has to wait for.
+$connectingBefore = Get-ConnectingSessionId
 Write-ReconnectLog "disconnect seen: session(s) $ids; waiting ${SettleSeconds}s before judging"
 
 $waited = 0
 if ($SettleSeconds -gt 0) { & $Sleep $SettleSeconds; $waited = $SettleSeconds }
-while (Test-ConnectionInProgress) {
+while ($true) {
+    $new = @(@((Get-ConnectingSessionId).Keys) | Where-Object { -not $connectingBefore.ContainsKey($_) })
+    if ($new.Count -eq 0) { break }
     if ($waited -ge $MaxWaitSeconds) {
-        Write-ReconnectLog ("a connection is still being set up after ${waited}s; leaving session(s) $ids alone. " +
-                            "A later disconnect raises its own event.")
-        exit 0
+        # NEVER STRAND THE DESKTOP. This used to return, leaving a disconnected session off
+        # the console for good -- the desktop stopped rendering and every Platinum Notes click
+        # landed nowhere. A session still disconnected after all this waiting was taken over
+        # by nobody, so moving it is right; the check below is still what decides.
+        Write-ReconnectLog ("session(s) $($new -join ', ') still being set up after ${waited}s; " +
+                            "judging session(s) $ids on their own state instead of waiting longer")
+        break
     }
     $step = [math]::Min(5, $MaxWaitSeconds - $waited)
     & $Sleep $step

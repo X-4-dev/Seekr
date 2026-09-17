@@ -88,7 +88,9 @@ Describe 'Reconnect-PnConsole.ps1' {
         $r.Log      | Should -Match 'tscon failed for session 2 \(exit 5\)'
     }
 
-    It 'holds off while a connection is still being set up, then leaves the reconnected session alone' {
+    It 'holds off while a NEW connection is being set up, then leaves the reconnected session alone' {
+        # A login slower than the settle: the connection appears after the disconnect, so this
+        # run waits for it, and the session it attaches to is left alone.
         $connecting = ' rdp-tcp#12                                  5  Conn    wdcon'
         $r = Invoke-Reconnect -Steps @(
             @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @() }
@@ -96,17 +98,35 @@ Describe 'Reconnect-PnConsole.ps1' {
             @{ Users = @((Get-UserLine 'administrator' 2 'Active')); Sessions = @() }
         )
         @($r.Moved).Count | Should -Be 0
+        $r.Slept          | Should -BeGreaterThan 20 -Because 'it waited past the settle for the new connection'
     }
 
-    It 'gives up rather than acting while a connection stays in progress past the limit' {
+    It 'a session already being set up when the disconnect arrives does not delay anything' {
+        # MEASURED on WIN-21GIN19L4E0, 2026-09-17: a row sits in Conn permanently on a box
+        # whose session has been redirected to RDP. Waiting for it meant every disconnect gave
+        # up after MaxWaitSeconds and the session was NEVER moved back -- eight runs, eight
+        # give-ups, and Platinum Notes clicked at a desktop that was not rendering.
+        $stuck = ' console                                      1  Conn'
+        $r = Invoke-Reconnect -Steps @(
+            @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @($stuck) }
+            @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @($stuck) }
+        )
+        @($r.Moved) | Should -Be @(2)
+        $r.Slept    | Should -Be 20 -Because 'the settle only, with no extra waiting'
+    }
+
+    It 'moves a still-disconnected session rather than stranding it when the wait runs out' {
+        # It used to return here, leaving the session off the console for good. Nobody took it
+        # over in all that time, so its own state decides.
         $connecting = ' rdp-tcp#12                                  5  ConnQ   wdcon'
         $r = Invoke-Reconnect -MaxWait 30 -Steps @(
             @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @() }
             @{ Users = @((Get-UserLine 'administrator' 2 'Disc')); Sessions = @($connecting) }
         )
-        @($r.Moved).Count | Should -Be 0
-        $r.Slept          | Should -BeLessOrEqual 30
-        $r.Log            | Should -Match 'still being set up'
+        @($r.Moved) | Should -Be @(2)
+        $r.Slept    | Should -BeLessOrEqual 30
+        $r.Log      | Should -Match 'still being set up after'
+        $r.Log      | Should -Match 'moved session 2'
     }
 
     It 'ignores the Listen row every RDP host has' {
