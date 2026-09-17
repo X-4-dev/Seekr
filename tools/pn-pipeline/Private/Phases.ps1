@@ -396,7 +396,7 @@ function Invoke-PnAssemblePhase {
             }
             return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message $why)
         }
-        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'every selected album was claimed by another pipeline')
+        return (New-PnPhaseResult -Success $false -Outcome 'idle' -Key 'lost' -Message 'every selected album was claimed by another pipeline')
     }
     $tracks = [int](($selected | Measure-Object -Property TrackCount -Sum).Sum)
     $bytes  = [long](($selected | Measure-Object -Property Bytes -Sum).Sum)

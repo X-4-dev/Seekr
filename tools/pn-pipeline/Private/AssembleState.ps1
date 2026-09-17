@@ -98,5 +98,10 @@ function Get-PnIdleView {
             $message -match 'another pipeline has not claimed: (.+)$') {
         $kind = 'claimed'; $holders = $Matches[1]
     }
+    # Selected, then lost every claim to a faster pipeline. Not "nothing at the source":
+    # the stacks had work and another box took it. No holder names, so the message stands in.
+    elseif ([string]$Status.AssembleKey -eq 'lost') {
+        $kind = 'claimed'; $holders = $message
+    }
     return [PSCustomObject]@{ Kind = $kind; Holders = $holders; Message = $message; Age = $age; AgeSeconds = $secs }
 }

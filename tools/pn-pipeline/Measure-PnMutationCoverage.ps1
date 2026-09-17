@@ -408,6 +408,12 @@ $mutations = @(
     @{ F=$RL; N='reload: the fleet source list reads as a change'; From='if ($registry -and $k -eq ''Sources'') { continue }'; To='$null = $registry'; Tests=$tReload }
     @{ F=$C;  N='reload: a file that does not parse is reported as a null reference'; From='Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop'; To='Import-PowerShellDataFile -LiteralPath $Path'; Tests=$tReload }
 
+    # ------------------------------------------------ code review fixes (2.41.0)
+    @{ F=$CF; N='review: the refill re-offers albums round one won'; From=' -ClaimRefused @($Context.Refused.Keys) -ExcludeAlbums $taken'; To=' -ClaimRefused @($Context.Refused.Keys)'; Tests=$tOvershoot }
+    @{ F=$BT; N='review: selection ignores ExcludeAlbums'; From='if ($ExcludeAlbums.Count -gt 0) {'; To='if ($false) {'; Tests=$tOvershoot }
+    @{ F=$P;  N='review: a lost claim race carries no reason key'; From='-Outcome ''idle'' -Key ''lost'' -Message'; To='-Outcome ''idle'' -Message'; Tests=@((Join-Path $mod 'tests\TwoPipeline.Tests.ps1')) }
+    @{ F=$AS; N='review: a lost claim race reads as empty stacks'; From='elseif ([string]$Status.AssembleKey -eq ''lost'') {'; To='elseif ($false) {'; Tests=$tView }
+
     # --------------- status and watch read the recorded Assemble outcome (2.37.0)
     @{ F=$SP; N='view: the watcher never records the outcome'; From='                Write-PnAssembleState -Config $Config -Result $a -Now (Get-Date)'; To='                $null = $null'; Tests=$tView }
     @{ F=$I;  N='view: status omits the recorded outcome'; From='$asm = Read-PnAssembleState -Config $Config'; To='$asm = $null'; Tests=$tView }

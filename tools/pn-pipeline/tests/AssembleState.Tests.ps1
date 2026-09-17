@@ -101,6 +101,15 @@ Describe 'Get-PnIdleView' {
         $v.Age     | Should -Be '3m05s'
     }
 
+    It 'reads a lost claim race as claimed by another pipeline, not as empty stacks' {
+        # Selected, then every claim went to a faster box: the stacks had work.
+        $v = Get-View -Now $script:Now -Fields @{
+            AssembleOutcome = 'idle'; AssembleKey = 'lost'; AssembleMessage = 'every selected album was claimed by another pipeline'
+            AssembleCheckedUtc = $script:Now.AddSeconds(-5).ToString('o') }
+        $v.Kind    | Should -Be 'claimed'
+        $v.Holders | Should -Be 'every selected album was claimed by another pipeline'
+    }
+
     It 'says plainly when the stacks are empty' {
         $v = Get-View -Now $script:Now -Fields @{
             AssembleOutcome = 'idle'; AssembleKey = 'empty'; AssembleMessage = 'nothing to assemble'

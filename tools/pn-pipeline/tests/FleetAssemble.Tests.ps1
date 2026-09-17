@@ -347,6 +347,44 @@ Describe 'Selection is oldest first across every source, and never overshoots' {
         }
         @($sel.Units).Count | Should -Be 0
     }
+
+    It 'a refill round does not count an album the first round already won a second time' {
+        # The retry source is not claimed, so a refill lists round one's retry album again.
+        # It sorts first and is already inside TracksSoFar: left in, 60 won + 60 re-listed
+        # does not fit 100, and the refill stopped there with room for the 30-track album.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            retry  = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Retried\Album' 60 1GB 0)))
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Fits\Album' 30 1GB 30)))
+        })
+        $sel = InModuleScope PnPipeline -Parameters @{ c = $script:Cap100; s = $set } {
+            param($c, $s)
+            $won = @{ (Get-PnAlbumIdentity -Source 'retry' -RelPath 'Retried\Album') = $true }
+            Get-PnBatchSelection -Config $c -TransferSet $s -TracksSoFar 60 -BytesSoFar ([long]1GB) -ExcludeAlbums $won
+        }
+        $t = Get-PnSelTotals $sel
+        $t.Paths | Should -Be @('Fits\Album')
+    }
+
+    It 'Invoke-PnAssembleRefill hands selection the albums round one won' {
+        # The wiring, not just the parameter: without -ExcludeAlbums the refill above stalls.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            retry  = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Retried\Album' 60 1GB 0)))
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Fits\Album' 30 1GB 30)))
+        })
+        $paths = InModuleScope PnPipeline -Parameters @{ c = $script:Cap100; s = $set } {
+            param($c, $s)
+            Mock Write-PnLog { }
+            Mock Test-PnDiskHeadroom { $true }
+            # Every candidate wins: this test is about what is OFFERED, not the claim race.
+            Mock Invoke-PnAssembleClaims { [PSCustomObject]@{ Units = @($Units); Lost = 0; Nested = 0; Refused = 0; NextSlot = $NextSlot } }
+            $wonAlbum = [PSCustomObject]@{ RelPath = 'Retried\Album'; TrackCount = 60; Bytes = [long]1GB; Source = 'retry' }
+            $won = @([PSCustomObject]@{ Name = 'Retried'; Albums = @($wonAlbum); TrackCount = 60; Bytes = [long]1GB; OldestWrite = (Get-Date) })
+            $ctx = [PSCustomObject]@{ Held = @{}; Refused = @{} }
+            $out = Invoke-PnAssembleRefill -Config $c -TransferSet $s -Won $won -BatchId 'B1' -Context $ctx -NextSlot 2 -FirstLost 1
+            @(@($out) | ForEach-Object { @($_.Albums) } | ForEach-Object { $_.RelPath })
+        }
+        $paths | Should -Be @('Retried\Album', 'Fits\Album')
+    }
 }
 
 Describe 'Attempt counters stay keyed on the path, not the source' {

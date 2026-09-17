@@ -178,7 +178,12 @@ function Get-PnBatchSelection {
         # host is NOT drained, whatever its listing says (claims spec 5.9).
         [hashtable]$ClaimHeld = @{},
         # Sources whose claims are refused for this box this Assemble. See the loop below.
-        [string[]]$ClaimRefused = @()
+        [string[]]$ClaimRefused = @(),
+        # Album identities (Get-PnAlbumIdentity) a first claim round already WON. The retry
+        # source and any source without claims list them again, and they are already counted
+        # in TracksSoFar/BytesSoFar: left in, they spend the refill's budget a second time and,
+        # sorted first, stop it at a unit that can never enter.
+        [hashtable]$ExcludeAlbums = @{}
     )
 
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
@@ -283,6 +288,12 @@ function Get-PnBatchSelection {
         }
         $at = 0
         foreach ($u in @($picked.Units)) {
+            if ($ExcludeAlbums.Count -gt 0) {
+                $keepAlbums = @(@($u.Albums) | Where-Object {
+                    -not $ExcludeAlbums.ContainsKey((Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)) })
+                if ($keepAlbums.Count -eq 0) { continue }
+                if ($keepAlbums.Count -lt @($u.Albums).Count) { $u = New-PnUnitFromAlbums -Unit $u -Albums $keepAlbums }
+            }
             $at++
             [void]$candidates.Add([PSCustomObject]@{
                 Unit = $u; Retry = $isRetry; SourceIndex = $sourceIndex; Index = $at

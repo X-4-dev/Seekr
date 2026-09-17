@@ -317,7 +317,8 @@ function Get-PnOtherClaimSummary {
 
         Text: "'WIN-21GIN19L4E0' holds 170 album(s) on 'downloader2', 219 on 'downloader3'",
         several pipelines joined with '; '. Key: the pipeline names only, sorted -- stable while
-        their Pull drains the counts, so the watcher logs this once, not every tick.
+        their Pull drains the counts, so a change of WHO holds them is a change of reason.
+        (The watcher still logs a claimed idle on every check; see Start-PnPipeline.)
         Both are '' when no other pipeline holds anything.
     #>
     [CmdletBinding()]
@@ -500,15 +501,17 @@ function Invoke-PnAssembleRefill {
         return @($Won)
     }
 
-    $again = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -RetiredSources $RetiredSources `
-                                  -ClaimHeld $Context.Held -TracksSoFar $wonTracks -BytesSoFar $wonBytes `
-                                  -ClaimRefused @($Context.Refused.Keys)
-
     # The retry source and unclaimed sources are listed again; never take one album twice.
+    # Excluded BEFORE selection too: TracksSoFar already counts them, and a re-listed retry
+    # unit sorts first, so leaving it in spends or blocks the whole refill budget.
     $taken = @{}
     foreach ($u in @($Won)) {
         foreach ($a in @($u.Albums)) { $taken[(Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $a) -RelPath $a.RelPath)] = $true }
     }
+
+    $again = Get-PnBatchSelection -Config $Config -TransferSet $TransferSet -RetiredSources $RetiredSources `
+                                  -ClaimHeld $Context.Held -TracksSoFar $wonTracks -BytesSoFar $wonBytes `
+                                  -ClaimRefused @($Context.Refused.Keys) -ExcludeAlbums $taken
     $more = New-Object System.Collections.ArrayList
     foreach ($u in @($again.Units)) {
         $fresh = @(@($u.Albums) | Where-Object { -not $taken.ContainsKey((Get-PnAlbumIdentity -Source (Get-PnAlbumSource -Album $_) -RelPath $_.RelPath)) })

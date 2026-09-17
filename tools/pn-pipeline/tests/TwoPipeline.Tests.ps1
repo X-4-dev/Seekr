@@ -192,6 +192,7 @@ Describe 'Two pipelines, one fleet' {
         }
         $r.Result.Outcome | Should -Be 'idle'
         $r.Result.Message | Should -Match 'claimed by another pipeline'
+        $r.Result.Key     | Should -Be 'lost' -Because 'status and watch must not read a lost race as empty stacks'
         $r.Calls | Should -Be 2
         (Invoke-PairCycle -Config $script:A).Cycle.Outcome | Should -Be 'ok'
         Assert-PairOutcome -World $script:W -Configs @($script:A, $script:B) -Expected 1
