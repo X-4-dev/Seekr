@@ -114,9 +114,9 @@ Describe 'The watcher logs idle once per reason' {
     }
 
     It 'logs the claimed count on EVERY check, so the log counts the other pipeline down' {
-        # Operator's request 2026-09-17: the idle box's log is where the other box's progress
-        # is watched, so each check writes the current figures -- flat ones too, while that
-        # box is in Platinum Notes and commits nothing.
+        # Operator's request 2026-09-17: the idle box's log is where the other box's Pull is
+        # watched, so each check writes the current figures -- flat ones too. The figures are
+        # claimed-and-unpulled albums: they reach zero when that box's Pull ends, not its batch.
         $cfg = New-IdleConfig
         $claimed = "nothing to assemble that another pipeline has not claimed: 'WIN-21GIN19L4E0' holds {0} album(s) on 'downloader2'"
         $r = Invoke-IdleWatcher -ConfigPath $cfg.Path -Results @(

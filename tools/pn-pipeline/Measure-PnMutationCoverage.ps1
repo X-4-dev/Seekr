@@ -398,6 +398,8 @@ $mutations = @(
 
     # ----------------------------- a running watcher reloads config.psd1 (2.39.0)
     @{ F=$SP; N='reload: the watcher never checks'; From='$reload = Invoke-PnConfigReload -ConfigPath $ConfigPath -Config $Config -TransferSet $transferSet -State $reloadState'; To='$reload = [PSCustomObject]@{ Applied = @(); NeedsRestart = @(); Rejected = $false }'; Tests=$tReload }
+    @{ F=$SP; N='reload: a batch never checks between phases'; From='$reload = Invoke-PnConfigReload -ConfigPath $ConfigPath -Config $Config -TransferSet $TransferSet -State $ReloadState'; To='$reload = [PSCustomObject]@{ Applied = @(); NeedsRestart = @(); Rejected = $false }'; Tests=$tReload }
+    @{ F=$SP; N='reload: the watcher does not hand the batch its reload state'; From='-ConfigPath $ConfigPath -ReloadState $reloadState'; To='-ConfigPath '''' -ReloadState $null'; Tests=$tReload }
     @{ F=$RL; N='reload: live settings are not written'; From='            $Config[$c.Key] = $new[$c.Key]'; To='            $null = $null'; Tests=$tReload }
     @{ F=$RL; N='reload: built transfers keep their old copy'; From='                        $t.Config[$c.Key] = $new[$c.Key]'; To='                        $null = $null'; Tests=$tReload }
     @{ F=$RL; N='reload: restart-only settings go live'; From='Live = ($script:PnLiveConfigKeys -contains $k)'; To='Live = $true'; Tests=$tReload }

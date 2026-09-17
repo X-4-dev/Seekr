@@ -33,11 +33,25 @@ function Invoke-PnBatchCycle {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][Alias('Transfer')][object]$TransferSet,
         [Parameter(Mandatory)][object]$Worker,
-        [Parameter(Mandatory)][object]$Manifest
+        [Parameter(Mandatory)][object]$Manifest,
+        # Both or neither: the watcher's config file and its reload state, so an edit reaches
+        # a batch at its next phase boundary. Callers without them (tests, one-off runs) get
+        # exactly the old behaviour.
+        [string]$ConfigPath = '',
+        [hashtable]$ReloadState = $null
     )
 
     # The manifest's phase names what COMPLETED, so each entry runs the phase after it.
     while ($Manifest.Phase -ne 'done') {
+        # CONFIG EDITS GO LIVE AT EVERY PHASE BOUNDARY, not only at the top of the watcher's
+        # tick: this function runs a whole batch in one call, so a tick-top check alone left an
+        # edit made during Pull waiting through Process -- hours -- for the batch to end.
+        # Before the drain check, so a reloaded setting is in force for whatever runs next.
+        if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -and $null -ne $ReloadState) {
+            $reload = Invoke-PnConfigReload -ConfigPath $ConfigPath -Config $Config -TransferSet $TransferSet -State $ReloadState
+            if ($reload.Rejected -or @($reload.NeedsRestart).Count -gt 0) { Send-PnCoalescedAlerts -Config $Config }
+        }
+
         # A PHASE BOUNDARY is where a drain gets to take effect, and this check is the
         # whole reason `stop` can stop at all.
         #
@@ -441,10 +455,12 @@ function Start-PnPipeline {
                     # the result's Key, not its Message, whose claim counts change every tick.
                     #
                     # EXCEPT CLAIMED, which is logged on EVERY check (operator's decision,
-                    # 2026-09-17): its figures are the other pipeline's outstanding albums, and
-                    # the idle box's log is where that countdown is watched. Flat figures are
-                    # logged too -- while the other box is in Platinum Notes nothing commits,
-                    # and a line per check is what says this box is still looking.
+                    # 2026-09-17): its figures are the albums another pipeline has claimed and not
+                    # yet pulled, and the idle box's log is where that countdown is watched. Flat
+                    # figures are logged too, between that box's Pull chunks. The count reaches
+                    # ZERO when its Pull ends -- a commit moves each slot out of the claim, and the
+                    # claim directory goes with the Pull's cleanup -- so while it processes and
+                    # ships, this box says plain "nothing to assemble". Claims-only, by choice.
                     if ($a.Outcome -eq 'idle') {
                         $idleKey = [string]$a.Key
                         if ($lastAssemble -ne 'idle' -or $idleKey -ne $lastIdleKey -or $idleKey.StartsWith('claimed:')) {
@@ -465,7 +481,8 @@ function Start-PnPipeline {
                 $manifest = $a.Manifest
             }
 
-            $r = Invoke-PnBatchCycle -Config $Config -TransferSet $transferSet -Worker $worker -Manifest $manifest
+            $r = Invoke-PnBatchCycle -Config $Config -TransferSet $transferSet -Worker $worker -Manifest $manifest `
+                                     -ConfigPath $ConfigPath -ReloadState $reloadState
 
             # COUNT a batch that reached 'done', and nothing else: terminal, systemic,
             # transient and drained all come back Success $false. Before the alert flush

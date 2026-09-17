@@ -125,7 +125,8 @@ function Format-PnConfigChange {
 
 function Invoke-PnConfigReload {
     <#
-        One check, at the top of a watcher tick. Mutates -Config in place and returns what it did:
+        One check: at the top of a watcher tick, and at each phase boundary inside
+        Invoke-PnBatchCycle. Mutates -Config in place and returns what it did:
         Applied (live keys now in force), NeedsRestart (changed, waiting for a restart), Rejected
         (this version of the file does not load and was reported).
 

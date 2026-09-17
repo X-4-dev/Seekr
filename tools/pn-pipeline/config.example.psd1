@@ -1,8 +1,9 @@
 @{
-    # A RUNNING WATCHER RELOADS THIS FILE at the top of every tick and logs what changed. Settings
-    # built at startup do NOT reload -- Root, PnExePath, PnInputDir, PnOutputDir, PipelineName,
-    # SeekrUrl, CompletedPath, MusicDownloadPath, Sources, Destination and every Ssh*/connection
-    # key -- and a change to one is logged as a WARN, with an alert, until the watcher restarts.
+    # A RUNNING WATCHER RELOADS THIS FILE at every tick and every phase boundary of a batch, and
+    # logs what changed. Settings built at startup do NOT reload -- Root, PnExePath, PnInputDir,
+    # PnOutputDir, PipelineName, SeekrUrl, CompletedPath, MusicDownloadPath, Sources, Destination
+    # and every Ssh*/connection key -- and a change to one is logged as a WARN, with an alert,
+    # until the watcher restarts.
     # An edit that does not load is reported once and the watcher keeps its previous settings.
 
     # Where the pipeline keeps its batch directories, state and logs.

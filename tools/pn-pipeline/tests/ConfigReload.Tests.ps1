@@ -205,4 +205,42 @@ Describe 'The watcher reloads at the top of every tick' {
         }
         $seen | Should -Be @(5000, 100)
     }
+
+    It 'uses an edit made mid-batch at the next PHASE boundary, not when the batch ends' {
+        # One tick runs a whole batch -- every phase in one Invoke-PnBatchCycle call -- so a
+        # check at the top of the tick alone left an edit made during Pull waiting hours,
+        # through Process, for the batch to finish.
+        $root = Join-Path $TestDrive ('p' + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        $f = New-ReloadConfigFile -Root $root -Extra "    StallTimeoutSeconds = 180`n    PollIntervalSeconds = 1"
+        $editText = Get-ReloadConfigText -Root $f.Root -Extra "    StallTimeoutSeconds = 900`n    PollIntervalSeconds = 1"
+        $seen = InModuleScope PnPipeline -Parameters @{ f = $f; editText = $editText } {
+            param($f, $editText)
+            Mock Invoke-RestMethod { }
+            $c = Get-PnConfig -Path $f.Path
+            Initialize-PnDirectories -Config $c
+            Set-PnEnabled -Config $c -Enabled $true
+            $script:phaseSeen = New-Object System.Collections.ArrayList
+            $script:phaseFile = $f; $script:phaseText = $editText; $script:phaseCfg = $c
+            Mock Invoke-PnAssemblePhase {
+                $m = New-PnManifest -BatchId 'B001' -Units @() -Now (Get-Date)
+                Save-PnManifest -Config $script:phaseCfg -Manifest $m
+                New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'ok' -Manifest $m
+            }
+            Mock Invoke-PnPullPhase {
+                [void]$script:phaseSeen.Add("pull:$($Config.StallTimeoutSeconds)")
+                # The operator's edit, landing while Pull runs.
+                Set-Content -LiteralPath $script:phaseFile.Path -Value $script:phaseText -Encoding UTF8
+                Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'pulled'
+                [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = 'pulled' }
+            }
+            Mock Invoke-PnStagePhase {
+                [void]$script:phaseSeen.Add("stage:$($Config.StallTimeoutSeconds)")
+                Set-PnManifestPhase -Config $Config -Manifest $Manifest -Phase 'done'
+                [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = 'done' }
+            }
+            Start-PnPipeline -ConfigPath $f.Path -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 1
+            @($script:phaseSeen)
+        }
+        $seen | Should -Be @('pull:180', 'stage:900')
+    }
 }
