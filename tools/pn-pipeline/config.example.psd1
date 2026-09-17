@@ -52,6 +52,10 @@
     #     SshHost = 'store.tailnet.example'
     #     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
     #     MusicDownloadPath = '/music_download'
+    #     # Any SSH setting above can be given here for the destination alone --
+    #     # SshUser, SshKeyPath, SshPort, SshPassword... Whatever is left out is
+    #     # inherited from the top level, which the stacks also inherit from.
+    #     # SshUser = 'CHANGE-ME'
     # }
     #
     # OPTIONAL, and normally absent. `Sources` is a per-stack OVERRIDE list, never a
@@ -124,6 +128,20 @@
     PnExePath            = 'C:\Users\you\AppData\Local\Programs\Mixed In Key\Platinum Notes 10\Platinum Notes.exe'
     PnInputDir           = 'C:\pn\in'
     PnOutputDir          = 'C:\pn\out'
+
+    # Stage quarantines an album up front when any track's MASTERED path (PnOutputDir,
+    # the _src_<source> scope and '<name>_pn.<ext>') would reach this many characters,
+    # instead of letting Platinum Notes skip those tracks without a word. That quarantine
+    # is PERMANENT -- never retried, and deleted when the batch retires -- because the
+    # path length cannot change between runs. 0 disables the check, which is what to set
+    # only if long-path support is ever enabled for PN itself.
+    # MaxOutputPathLength  = 260
+
+    # --- Mock run only (-TransferKind Local) ----------------------------------
+    # Local directories standing in for CompletedPath and MusicDownloadPath, for the
+    # first-run rehearsal in README.md. The WinSCP transfer never reads them.
+    # LocalCompletedRoot     = 'D:\pn-mock\completed'
+    # LocalMusicDownloadRoot = 'D:\pn-mock\music_download'
 
     # Alerts and the daily summary.
     NtfyUrl              = 'https://ntfy.sh/CHANGE-ME'
