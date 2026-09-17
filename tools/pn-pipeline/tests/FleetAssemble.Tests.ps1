@@ -55,9 +55,9 @@ BeforeAll {
     $script:SelCfg = @{ BatchTargetTracks = 500; BatchMaxGB = 60; StateDir = $env:TEMP }
 
     function New-PnAlbumRow {
-        param([string]$RelPath, [int]$Tracks = 5, [long]$Bytes = 10)
+        param([string]$RelPath, [int]$Tracks = 5, [long]$Bytes = 10, [int]$DaysOld = 0)
         return [PSCustomObject]@{ RelPath = $RelPath; TrackCount = $Tracks; Bytes = $Bytes
-                                  LastWriteTime = (Get-Date) }
+                                  LastWriteTime = (Get-Date).AddDays(-$DaysOld) }
     }
 }
 
@@ -180,8 +180,11 @@ Describe 'Assemble gathers from every source' {
         $tracks | Should -BeLessOrEqual 500
     }
 
-    It 'does not open a session to a source the batch has no room for' {
-        # The laziness that makes a dead stack cost nothing when the batch is full.
+    It 'lists every source even when the first could fill the batch on its own' {
+        # It used to stop listing once the batch looked full, so a dead stack after a full
+        # one cost nothing. Selection is oldest first across EVERY source now, and a later
+        # source's older unit can displace the first one's, so every source is asked -- and
+        # a dead one is still reported skipped rather than silently absent.
         $big = @(1..60 | ForEach-Object { New-PnAlbumRow -RelPath "A/$_" -Tracks 10 -Bytes 10 })
         $dead = New-PnFakeSource -Name 'stack2' -Unreachable
         $set = New-PnFakeSet -Sources ([ordered]@{
@@ -189,24 +192,24 @@ Describe 'Assemble gathers from every source' {
             stack2 = $dead
         })
         $sel = Invoke-PnSelect -Config $script:SelCfg -Set $set
-        # Never reached, so never reported as skipped either.
-        @($sel.SkippedSources).Count | Should -Be 0
+        @($sel.SkippedSources) | Should -Be @('stack2')
+        @(@($sel.Units).Albums).Count | Should -Be 60
     }
 }
 
-Describe 'A later source cannot push the batch past its limits' {
+Describe 'Selection is oldest first across every source, and never overshoots' {
     <#
-        "Always take at least one unit" exists so an artist bigger than the whole batch is
-        processed on its own rather than never. It is a rule about an EMPTY BATCH.
+        One batch is filled from EVERY source's candidates merged and sorted by age, with
+        the single-source rules applied once: an oversized unit only into an empty batch,
+        and stop at the first unit that does not fit.
 
-        It was applied PER SOURCE: every source's first unit was taken whole, however little
-        room the earlier sources had left. MEASURED 2026-09-17, reproduced here: with a
-        100-track target, one stack brought 90 tracks and the next stack's first unit came
-        in whole, for a 4,090-track, 100GB batch. The comment in Get-PnBoundedBatchUnit
-        claimed that unit "cannot be the unit that overflows it by itself". It could.
-
-        A single source has always stopped at the first unit that does not fit, which can
-        make a small batch. After the fix, several sources behave the same way.
+        Both source-by-source versions failed, MEASURED 2026-09-17:
+          - Each source's first unit taken whole: one stack brought 90 tracks and the next
+            stack's 4,000-track first unit came in anyway -- 4,090 tracks, 100GB, against
+            a 100-track target.
+          - Only the first source allowed to overflow: the registry sorts stacks by name,
+            so a trickle of fresh albums on the first stack kept a later stack's oversized
+            oldest unit, and everything queued behind it, out of batch after batch.
     #>
 
     BeforeAll {
@@ -238,40 +241,93 @@ Describe 'A later source cannot push the batch past its limits' {
         $script:Cap100 = @{ BatchTargetTracks = 100; BatchMaxGB = 140; StateDir = (Join-Path $env:TEMP 'pn-no-state-overflow') }
     }
 
-    It 'the inventory route leaves out a later source''s first unit when it does not fit (tracks)' {
+    It 'does not add a unit that does not fit on top of an older one (tracks, inventory route)' {
         $set = New-PnFakeSet -Sources ([ordered]@{
-            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Small\Album' 90 2GB 10)))
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Small\Album' 90 2GB 30)))
             stack2 = (New-PnFakeInventorySource -Albums @(
-                (New-PnAgedRow 'Huge\Album 1' 2000 50GB 30), (New-PnAgedRow 'Huge\Album 2' 2000 48GB 30)))
+                (New-PnAgedRow 'Huge\Album 1' 2000 50GB 10), (New-PnAgedRow 'Huge\Album 2' 2000 48GB 10)))
         })
         $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
         $t.Tracks | Should -BeLessOrEqual 100
         $t.Paths  | Should -Be @('Small\Album')
     }
 
-    It 'the walk route leaves out a later source''s first unit when it does not fit (tracks)' {
+    It 'does not add a unit that does not fit on top of an older one (tracks, walk route)' {
         $set = New-PnFakeSet -Sources ([ordered]@{
-            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'Small' = @((New-PnAlbumRow -RelPath 'Small/Album' -Tracks 90 -Bytes 2GB)) })
-            stack2 = (New-PnFakeSource -Name 'stack2' -Units @{ 'Huge' = @((New-PnAlbumRow -RelPath 'Huge/Album' -Tracks 4000 -Bytes 98GB)) })
+            stack1 = (New-PnFakeSource -Name 'stack1' -Units @{ 'Small' = @((New-PnAlbumRow -RelPath 'Small/Album' -Tracks 90 -Bytes 2GB -DaysOld 30)) })
+            stack2 = (New-PnFakeSource -Name 'stack2' -Units @{ 'Huge' = @((New-PnAlbumRow -RelPath 'Huge/Album' -Tracks 4000 -Bytes 98GB -DaysOld 10)) })
         })
         $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
         $t.Tracks | Should -BeLessOrEqual 100
         $t.Paths  | Should -Be @('Small/Album')
     }
 
-    It 'leaves out a later source''s first unit when it does not fit (GB)' {
+    It 'does not add a unit that does not fit on top of an older one (GB)' {
         $set = New-PnFakeSet -Sources ([ordered]@{
-            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Small\Album' 10 100GB 10)))
-            stack2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Heavy\Album' 10 60GB 30)))
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Small\Album' 10 100GB 30)))
+            stack2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Heavy\Album' 10 60GB 10)))
         })
         $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
         $t.Bytes | Should -BeLessOrEqual ([long]140GB)
         $t.Paths | Should -Be @('Small\Album')
     }
 
-    It 'still takes an oversized unit on its own when the batch is empty, whichever source it is on' {
-        # The rule the fix must keep: an artist bigger than the batch is still processed.
-        # stack1 has nothing, so stack2's unit is the first thing in the batch.
+    It 'takes the OLDEST unit first whichever source it is on, alone if it is oversized' {
+        # Source order used to win: stack1's newer 90 tracks went first and stack2's older
+        # 4,000-track unit waited -- or, per source, came in on top.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Small\Album' 90 2GB 10)))
+            stack2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Huge\Album' 4000 98GB 30)))
+        })
+        $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
+        $t.Paths | Should -Be @('Huge\Album')
+    }
+
+    It 'a trickle on the first stack cannot starve a later stack' {
+        # The simulation that sank the source-by-source fix: a fresh 12-track album on
+        # downloader2 every batch, and a 165-track oldest unit on downloader3 with small
+        # units behind it. Source by source, downloader3 contributed nothing, every time.
+        $d3 = @((New-PnAgedRow 'Ahmad Jamal\Box' 165 4GB 30),
+                (New-PnAgedRow 'Small A\Album' 10 1GB 20),
+                (New-PnAgedRow 'Small B\Album' 10 1GB 19))
+        $first = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set (New-PnFakeSet -Sources ([ordered]@{
+            downloader2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Fresh 1\Album' 12 1GB 0)))
+            downloader3 = (New-PnFakeInventorySource -Albums $d3)
+        })))
+        $first.Paths | Should -Be @('Ahmad Jamal\Box')
+
+        # Ahmad Jamal pulled; the next batch takes what is left, oldest first across both.
+        $second = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set (New-PnFakeSet -Sources ([ordered]@{
+            downloader2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Fresh 2\Album' 12 1GB 0)))
+            downloader3 = (New-PnFakeInventorySource -Albums @($d3[1], $d3[2]))
+        })))
+        $second.Paths | Should -Be @('Small A\Album', 'Small B\Album', 'Fresh 2\Album')
+    }
+
+    It 'interleaves sources by age rather than taking one source at a time' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1 = (New-PnFakeInventorySource -Albums @(
+                (New-PnAgedRow 'S1 new\Album' 30 1GB 10), (New-PnAgedRow 'S1 old\Album' 30 1GB 30)))
+            stack2 = (New-PnFakeInventorySource -Albums @(
+                (New-PnAgedRow 'S2 new\Album' 30 1GB 20), (New-PnAgedRow 'S2 old\Album' 30 1GB 40)))
+        })
+        $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
+        # 40, 30, 20 days old = 90 tracks; the 10-day-old unit would make 120.
+        $t.Paths | Should -Be @('S2 old\Album', 'S1 old\Album', 'S2 new\Album')
+    }
+
+    It 'keeps the retry source ahead of older stack units' {
+        # A quarantined album's retry must not wait behind a backlog. It stays first when
+        # everything else is sorted by age, as it was first in the source order before.
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            retry  = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Retried\Album' 10 1GB 0)))
+            stack1 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Old\Album' 95 2GB 30)))
+        })
+        $t = Get-PnSelTotals (Invoke-PnSelect -Config $script:Cap100 -Set $set)
+        $t.Paths | Should -Be @('Retried\Album')
+    }
+
+    It 'still takes an oversized unit on its own when the batch is empty' {
         $set = New-PnFakeSet -Sources ([ordered]@{
             stack1 = (New-PnFakeInventorySource -Albums @())
             stack2 = (New-PnFakeInventorySource -Albums @((New-PnAgedRow 'Huge\Album' 4000 98GB 30)))

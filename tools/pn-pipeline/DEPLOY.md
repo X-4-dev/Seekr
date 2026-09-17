@@ -852,7 +852,8 @@ BatchTargetTracks = 1        # temporary: one packing unit
 
 A packing unit is a top-level entry in `CompletedPath`, normally one artist, and a unit is
 never split. So "one unit" can still be a whole discography. Assemble always takes at least
-one unit into an empty batch -- one for the whole batch, not one per stack.
+one unit into an empty batch -- one for the whole batch, not one per stack. Units are taken
+oldest first across every stack.
 
 The watcher reads `config.psd1` once, when it starts. If it is already running, restart it
 (`.\pn-control.ps1 stop`, then `start`) or the new target does not apply. Each Assemble's

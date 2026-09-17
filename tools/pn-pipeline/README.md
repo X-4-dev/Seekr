@@ -108,7 +108,11 @@ opens one in a loop. A 180-album batch went from ~660 sessions to ~18. Three mec
   single command — `find` tags the audio and `awk` sums per directory, so one line comes back
   per *album*, not per file. It falls back to the walk when the server has no shell, and logs
   which route it took; a silent fall back is worth minutes a batch. Because the inventory is
-  the whole picture rather than a prefix of it, batches are selected **oldest first** again.
+  the whole picture rather than a prefix of it, batches are selected **oldest first** again —
+  across every stack at once, not stack by stack. Every stack is listed each Assemble, their
+  artist folders are merged by age, and the batch is filled from that one list: a folder
+  bigger than the target only as the first thing in the batch, and it stops at the first
+  folder that does not fit. Retries from `failed\` still go ahead of everything.
 - **Album names Windows cannot represent are skipped, not fatal.** `:`, `?` and `|` are
   ordinary on Linux and impossible in a Windows path, so there is nowhere to stage such an
   album; selection drops them and Assemble names them once. Remote keys join with

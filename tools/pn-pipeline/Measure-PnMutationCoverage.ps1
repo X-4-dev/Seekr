@@ -111,7 +111,7 @@ $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 # The long-path preflight (2.33.0).
 $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
-# Take-at-least-one only into an empty batch (2.34.0).
+# One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
 $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
                 (Join-Path $mod 'tests\Batch.Tests.ps1'),
                 (Join-Path $mod 'tests\Bounded.Tests.ps1'),
@@ -370,12 +370,13 @@ $mutations = @(
     @{ F=$SP; N='longpath: the watcher never checks it';   From='            if ($longPath) {'; To='            if ($false) {'; Tests=$tLongPath }
     @{ F=$SP; N='longpath: a refusal carries on anyway';   From="                Send-PnCoalescedAlerts -Config `$Config`n                return`n            }`n`n            `$check"; To="                Send-PnCoalescedAlerts -Config `$Config`n            }`n`n            `$check"; Tests=$tLongPath }
 
-    # ---------------------------- a later source cannot overshoot the batch (2.34.0)
-    @{ F=$BT; N='overshoot: inventory takes a later source''s first unit'; From='-TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))'; To='-TakeFirst $true)'; Tests=$tOvershoot }
-    @{ F=$BT; N='overshoot: inventory refuses an oversized unit into an empty batch'; From='-TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))'; To='-TakeFirst $false)'; Tests=$tOvershoot }
-    @{ F=$BT; N='overshoot: Select-PnBatchUnit ignores TakeFirst'; From='        if ($chosen.Count -eq 0 -and $TakeFirst) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
-    @{ F=$BT; N='overshoot: walk takes a later source''s first unit'; From='        if ($chosen.Count -eq 0 -and $batchEmpty) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
-    @{ F=$BT; N='overshoot: walk refuses an oversized unit into an empty batch'; From='    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)'; To='    $batchEmpty = $false'; Tests=$tOvershoot }
+    # ------------------- one selection, oldest first across every source (2.35.0)
+    @{ F=$BT; N='union: an oversized unit comes in on top of a non-empty batch'; From='                   -TakeFirst $batchEmpty)'; To='                   -TakeFirst $true)'; Tests=$tOvershoot }
+    @{ F=$BT; N='union: an empty batch refuses an oversized unit'; From='    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)'; To='    $batchEmpty = $false'; Tests=$tOvershoot }
+    @{ F=$BT; N='union: Select-PnBatchUnit ignores TakeFirst'; From='        if ($chosen.Count -eq 0 -and $TakeFirst) {'; To='        if ($chosen.Count -eq 0) {'; Tests=$tOvershoot }
+    @{ F=$BT; N='union: source order instead of age'; From='Sort-Object -Property OldestWrite, SourceIndex, Index))'; To='Sort-Object -Property SourceIndex, Index))'; Tests=$tOvershoot }
+    @{ F=$BT; N='union: the retry source is sorted with the stacks'; From='Unit = $u; Retry = $isRetry;'; To='Unit = $u; Retry = $false;'; Tests=$tOvershoot }
+    @{ F=$BT; N='union: listing stops once a source has offered anything'; From="        `$before = `$candidates.Count"; To="        if (`$candidates.Count -gt 0) { break }`n        `$before = `$candidates.Count"; Tests=$tOvershoot }
 )
 
 if ($Only) {

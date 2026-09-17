@@ -111,13 +111,28 @@ function Get-PnBatchSelection {
     <#
         One batch, gathered across EVERY source.
 
-        The rule is deliberately the simple one from the design's 8.5: merge the
-        sources' listings and apply the existing size/track targets to the UNION. The
-        targets bound one PN run, which processes a whole batch however many hosts it
-        came from -- applying them per source would make a two-stack fleet assemble
-        twice the batch it was configured for. Round-robin across sources is a
-        refinement, not a requirement: batches are minutes apart and no source starves
-        for long.
+        The rule is the design's 8.5: merge the sources' listings and apply the existing
+        size/track targets to the UNION. The targets bound one PN run, which processes a
+        whole batch however many hosts it came from -- applying them per source would make
+        a two-stack fleet assemble twice the batch it was configured for.
+
+        MERGED FIRST, SELECTED ONCE, OLDEST FIRST ACROSS EVERY SOURCE. Every source is
+        listed; each hands over the oldest units that could fit a whole batch; those are
+        merged, sorted by age, and the batch is filled from the merged list with the
+        single-source rules -- an oversized unit only into an empty batch, and stop at the
+        first unit that does not fit. Its share of an oldest-first batch is always an
+        oldest prefix of a source that fits the batch, so those candidates are enough.
+
+        It used to fill SOURCE BY SOURCE in registry order, which is sorted by name, and
+        both ways of doing that fail (2026-09-17):
+          - Each source's first unit taken whole: 90 tracks from one stack plus the next
+            stack's 4,000-track first unit, against a 100-track target.
+          - Only the first source may overflow: a trickle of fresh albums on the first
+            stack kept a later stack's oversized oldest unit -- and everything behind it
+            -- out of every batch, three 12-track batches running in the simulation.
+
+        THE RETRY SOURCE STILL GOES FIRST, ahead of the age order, as it did ahead of the
+        source order: a quarantined album's retry must not wait behind a backlog.
 
         AN UNREACHABLE SOURCE IS SKIPPED, NOT EMPTY (design 10.3). A listing that
         throws is reported in SkippedSources and the other sources still produce a
@@ -131,13 +146,13 @@ function Get-PnBatchSelection {
           SkippedSources / FaultedSources  did not answer          NOT empty
           EmptySources                     answered, and its       empty
                                            directory was bare
-          in none of the three             never visited -- the    NOTHING WAS LEARNED
-                                           loop broke once the
-                                           batch was full
+          in none of the three             never visited --        NOTHING WAS LEARNED
+                                           retired, or refused
+                                           claims this Assemble
 
-        That third row is not hypothetical: the loop below breaks as soon as the batch
-        is full, so on a busy tick a source at the end of the list is never reached at
-        all. A SUCCESSFUL, EMPTY ENUMERATION IS THE ONLY EVIDENCE OF DRAINED, and
+        Every other source is listed now, so a full batch no longer leaves one unvisited
+        -- but a caller must still not read absence as empty: AnsweredSources is the only
+        list of sources that were asked. A SUCCESSFUL, EMPTY ENUMERATION IS THE ONLY EVIDENCE OF DRAINED, and
         reading either of the other two as empty retires a stack with albums still on
         its disk -- the one irreversible outcome in this design.
 
@@ -169,7 +184,6 @@ function Get-PnBatchSelection {
     # A single transfer is a one-source fleet named 'default'. See ConvertTo-PnTransferSet.
     $TransferSet = ConvertTo-PnTransferSet -InputObject $TransferSet
 
-    $units       = New-Object System.Collections.ArrayList
     $unstageable = New-Object System.Collections.ArrayList
     $skipped     = New-Object System.Collections.ArrayList
     # A source that FAULTED, as opposed to one that would not answer. Kept apart
@@ -193,13 +207,15 @@ function Get-PnBatchSelection {
     # had no room for: it looks exactly like 'empty' and means the opposite.
     $suspect     = New-Object System.Collections.ArrayList
 
-    $tracks   = $TracksSoFar
-    $bytes    = [long]$BytesSoFar
     $answered = 0
     $target   = [int]$Config.BatchTargetTracks
     $maxB     = [long]$Config.BatchMaxGB * 1GB
+    # Every source's candidates, with what the merge sorts on.
+    $candidates  = New-Object System.Collections.ArrayList
+    $sourceIndex = 0
 
     foreach ($name in @($TransferSet.SourceNames())) {
+        $sourceIndex++
         # TWO LEGITIMATE EXCLUSIONS, and neither is -OnlySources wearing a hat. -RetiredSources
         # excludes a stack that announced it was leaving and PN then FINISHED with -- drained
         # it, or twice failed to reach it. Nothing else may be filtered here: `enabled`, an
@@ -213,17 +229,17 @@ function Get-PnBatchSelection {
         # hidden; and a source never visited here is never concluded empty, so never drained.
         if ($ClaimRefused -contains $name) { continue }
 
-        # Room left, measured across the union so far. Nothing to gain from opening a
-        # session to the next source once the batch is already full.
-        if ($units.Count -gt 0 -and ($tracks -ge $target -or $bytes -ge $maxB)) { break }
-
-        $before = $units.Count
+        # NO EARLY STOP once the batch looks full, and the SAME budget for every source:
+        # what earlier sources offered is only a candidate, and an older unit on this one
+        # can still displace it. Assemble's claim maintenance has already opened a session
+        # to every stack this tick, so listing each costs one more command, not a session.
+        $before = $candidates.Count
         $picked = $null
         try {
             $t = $TransferSet.Source($name)
             $picked = Get-PnSourceSelection -Config $Config -Transfer $t -Source $name `
                                             -OnProgress $OnProgress `
-                                            -TracksSoFar $tracks -BytesSoFar $bytes
+                                            -TracksSoFar $TracksSoFar -BytesSoFar $BytesSoFar
         }
         catch {
             # A DEFECT IS NOT A DEAD HOST, and reporting one as the other sends
@@ -265,10 +281,12 @@ function Get-PnBatchSelection {
             [void]$answeredNames.Add([string]$name)
             [void]$routes.Add([string]$picked.Source)
         }
+        $at = 0
         foreach ($u in @($picked.Units)) {
-            [void]$units.Add($u)
-            $tracks += [int]$u.TrackCount
-            $bytes  += [long]$u.Bytes
+            $at++
+            [void]$candidates.Add([PSCustomObject]@{
+                Unit = $u; Retry = $isRetry; SourceIndex = $sourceIndex; Index = $at
+                OldestWrite = $u.OldestWrite })
         }
         foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
 
@@ -324,7 +342,7 @@ function Get-PnBatchSelection {
         if ($isRetry) { continue }
 
         $heldHere = ($ClaimHeld.ContainsKey([string]$name) -and [bool]$ClaimHeld[[string]$name])
-        if ($units.Count -eq $before -and $null -ne $listed -and $listed -eq 0 -and -not $heldHere) {
+        if ($candidates.Count -eq $before -and $null -ne $listed -and $listed -eq 0 -and -not $heldHere) {
             if ($unparsed -gt 0 -or $files -gt 0) {
                 [void]$suspect.Add([string]$name)
                 $reasons[[string]$name] = (
@@ -336,6 +354,21 @@ function Get-PnBatchSelection {
             }
         }
     }
+
+    # THE MERGE. Retry candidates first, in their own order; then every stack's, oldest
+    # first. Sort-Object is not stable in Windows PowerShell 5.1, so source and position
+    # break ties explicitly and a tie can never reorder between two Assembles.
+    $ordered = @(@($candidates | Where-Object { $_.Retry }) +
+                 @($candidates | Where-Object { -not $_.Retry } |
+                   Sort-Object -Property OldestWrite, SourceIndex, Index))
+
+    # An oversized unit comes in only as the FIRST thing in the batch. A refill round
+    # (claims spec 5.4 step 7) starts from what the first round won, so it never can.
+    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)
+    $units = @(Select-PnBatchUnit -Units @($ordered | ForEach-Object { $_.Unit }) `
+                   -TargetTracks ([math]::Max($target - $TracksSoFar, 0)) `
+                   -MaxBytes ([math]::Max($maxB - $BytesSoFar, [long]0)) `
+                   -TakeFirst $batchEmpty)
 
     return [PSCustomObject]@{
         # The ROUTE, for the log line that says whether the one-command listing was
@@ -357,8 +390,8 @@ function Get-PnBatchSelection {
         # and talking). Assemble reports these; the fleet concludes nothing from them.
         SuspectSources = @($suspect)
         # WHICH sources answered, by name. A departed source that is in neither this
-        # list nor the skipped/faulted ones was NEVER VISITED -- the batch filled and
-        # the loop broke -- and nothing may be concluded about it, in either direction.
+        # list nor the skipped/faulted ones was NEVER VISITED -- retired, or its claims
+        # refused -- and nothing may be concluded about it, in either direction.
         AnsweredSources = @($answeredNames)
         # How many sources actually ANSWERED. Assemble needs it to tell "the fleet is
         # down" from "the fleet has nothing to do": both produce an empty unit list, and
@@ -483,13 +516,11 @@ function Get-PnSourceSelection {
             # Files find actually saw, or -1 for a reply that did not say. The
             # corroboration for "empty": no filter of ours can hide a file from it.
             Files       = [int]$files
-            # TakeFirst only into an EMPTY batch. Per source, a later stack's first unit came
-            # in whole however little room was left: 90 + 4,000 tracks against a 100-track
-            # target, measured 2026-09-17.
+            # CANDIDATES, not the batch: the oldest prefix of this source that could fit.
+            # Get-PnBatchSelection merges every source's candidates and selects once.
             Units       = @(Select-PnBatchUnit -Units $units `
                                -TargetTracks ([math]::Max([int]$Config.BatchTargetTracks - $TracksSoFar, 0)) `
-                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)) `
-                               -TakeFirst ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0))
+                               -MaxBytes ([math]::Max([long]$Config.BatchMaxGB * 1GB - $BytesSoFar, [long]0)))
         }
     }
 
@@ -532,9 +563,10 @@ function Get-PnBoundedBatchUnit {
         enumerated in full before it can be accepted. Descending one top-level entry at
         a time satisfies that by construction.
 
-        Selection semantics match Select-PnBatchUnit exactly: take at least one unit even
-        if it alone is oversized -- when the batch is still EMPTY -- and STOP at the first
-        unit that does not fit rather than skipping it for a smaller one.
+        Selection semantics match Select-PnBatchUnit exactly: always take at least one
+        unit even if it alone is oversized, and STOP at the first unit that does not fit
+        rather than skipping it for a smaller one. What it returns are CANDIDATES:
+        Get-PnBatchSelection decides the batch over every source's candidates at once.
     #>
     [CmdletBinding()]
     param(
@@ -558,9 +590,6 @@ function Get-PnBoundedBatchUnit {
     $bytes  = [long]$BytesSoFar
 
     $scanned = 0
-
-    # Whether an oversized unit may come in whole. Only into an empty batch; see below.
-    $batchEmpty = ($TracksSoFar -eq 0 -and $BytesSoFar -eq 0)
 
     # Asked once, not once per album. See Test-PnAnyAttemptRecorded.
     $anyAttempts = Test-PnAnyAttemptRecorded -Config $Config
@@ -619,19 +648,16 @@ function Get-PnBoundedBatchUnit {
         # so this is always exactly one unit.
         $unit = @(Group-PnPackingUnit -Albums $albums)[0]
 
-        if ($chosen.Count -eq 0 -and $batchEmpty) {
-            # ADDED to what earlier sources contributed, not assigned over it. Assigning
-            # reset the running total at the first unit of every source, so on an N-stack
-            # fleet each source measured its own fresh budget and the batch could reach N
-            # times BatchTargetTracks -- past the disk-headroom sizing Assemble does on
-            # the result, and past what one Platinum Notes run is meant to hold.
+        if ($chosen.Count -eq 0) {
+            # ADDED to what a first claim round already won, not assigned over it.
+            # Assigning reset the running total at the first unit, so the candidates were
+            # measured against a fresh budget rather than what is left of the batch.
             #
-            # Take-at-least-one is for an EMPTY BATCH only. This used to say a source is
-            # asked only while the batch has room, so its first unit "cannot be the unit
-            # that overflows it by itself". Having room left does not mean the unit fits
-            # in it: 90 tracks of room-left-over-100 took a 4,000-track unit (2026-09-17).
-            # A unit that does not fit a batch with something in it falls to the checks
-            # below and stops this source.
+            # Taken even when it does not fit, because this is a CANDIDATE: whether an
+            # oversized unit enters the batch is decided once, over every source, by
+            # Get-PnBatchSelection -- and only into an empty batch. Deciding it here, per
+            # source, took a later stack's 4,000-track first unit into a batch that
+            # already held 90 of its 100 tracks (2026-09-17).
             [void]$chosen.Add($unit)
             $tracks = $TracksSoFar + [int]$unit.TrackCount
             $bytes  = $BytesSoFar  + [long]$unit.Bytes
