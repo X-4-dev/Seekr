@@ -267,6 +267,9 @@ def setup_file_paths(args):
     # Seekr integration Phase 2: the daemon control command file (pause/resume/run),
     # written by the API server and read by the daemon loop + windowed monitor.
     soularr.control_file_path = os.path.join(args.var_dir, "control.json")
+    # The disk-headroom gate's pause, persisted for the same reason control.json
+    # is: a pause must survive a restart. See diskguard._persist_latch.
+    soularr.disk_pause_file_path = os.path.join(args.var_dir, "disk_pause.json")
     # Durable record of the last COMPLETED force import, so a persisted "import"
     # command is not re-applied on every daemon restart (run_daemon deliberately
     # resets _last_control_nonce so a level-held pause survives).

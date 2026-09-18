@@ -181,6 +181,136 @@ class TestDiskGate:
 
 
 # --------------------------------------------------------------------------- #
+# a disk pause survives a restart
+# --------------------------------------------------------------------------- #
+class TestPauseSurvivesRestart:
+    """
+    The pause is a latch: inside the hysteresis band the measurement alone does
+    not say which side the gate is on — only the history does. That history used
+    to live in disk_pause_event alone, so a restart in the band (where a paused
+    disk sits for most of its pause: in-flight albums have pushed it past the
+    floor and imports are clawing it back) came up unpaused and claimed a full
+    window into a disk that was still out of room. The operator pause never had
+    this problem because control.json is re-read on start.
+    """
+
+    @staticmethod
+    def _restart(s):
+        # What a new process starts with: no event, no cached measurement.
+        s.disk_pause_event.clear()
+        s.diskguard.reset()
+
+    def test_a_restart_inside_the_band_stays_paused(self, s, free_space):
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        assert s.check_disk_gate() is True
+        free_space["free"] = 15 * GB
+        self._restart(s)
+        assert s.check_disk_gate() is True
+        assert s.disk_pause_event.is_set()
+
+    def test_a_restart_that_was_not_paused_stays_unpaused_in_the_band(
+            self, s, free_space):
+        # The latch works both ways: a stack that was admitting in the band
+        # (it has not yet fallen to the floor) keeps admitting after a restart.
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 15 * GB
+        assert s.check_disk_gate() is False
+        self._restart(s)
+        assert s.check_disk_gate() is False
+
+    def test_a_resume_is_persisted_too(self, s, free_space):
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        free_space["free"] = 25 * GB
+        assert s.check_disk_gate() is False
+        free_space["free"] = 15 * GB
+        self._restart(s)
+        assert s.check_disk_gate() is False
+
+    def test_a_restart_above_the_resume_threshold_resumes(self, s, free_space, caplog):
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        free_space["free"] = 25 * GB
+        self._restart(s)
+        with caplog.at_level("INFO", logger="soularr"):
+            assert s.check_disk_gate() is False
+        assert any("resuming admission" in r.message for r in caplog.records)
+
+    def test_the_restored_pause_is_announced(self, s, free_space, caplog):
+        # No "pausing admission" transition fires for a restored pause, so without
+        # its own line a restarted stack would sit paused with no log saying why.
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        free_space["free"] = 15 * GB
+        self._restart(s)
+        with caplog.at_level("INFO", logger="soularr"):
+            s.check_disk_gate()
+        assert any("before the restart" in r.message for r in caplog.records)
+
+    def test_disabling_the_gate_forgets_the_pause(self, s, free_space):
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        s.disk_headroom_gb = 0
+        s.check_disk_gate()
+        s.disk_headroom_gb = 10
+        free_space["free"] = 15 * GB
+        self._restart(s)
+        assert s.check_disk_gate() is False
+
+    def test_a_volume_not_yet_mounted_at_boot_keeps_the_pause(self, s, free_space):
+        # The fail-open release must not spend the persisted pause: once the
+        # volume is measurable, a disk still in the band is still paused.
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        self._restart(s)
+        free_space["error"] = OSError("not mounted yet")
+        assert s.check_disk_gate() is False
+        free_space["error"] = None
+        free_space["free"] = 15 * GB
+        assert s.check_disk_gate() is True
+
+    def test_a_gate_off_at_boot_drops_a_stale_pause(self, s, free_space):
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 8 * GB
+        s.check_disk_gate()
+        self._restart(s)
+        s.disk_headroom_gb = 0
+        s.check_disk_gate()
+        s.disk_headroom_gb = 10         # re-enabled by a live config reload
+        free_space["free"] = 15 * GB
+        assert s.check_disk_gate() is False
+
+    def test_a_corrupt_state_file_is_ignored(self, s, free_space):
+        with open(s.disk_pause_file_path, "w") as f:
+            f.write("{not json")
+        s.disk_headroom_gb = 10
+        s.disk_resume_gb = 20
+        free_space["free"] = 15 * GB
+        assert s.check_disk_gate() is False
+
+    def test_an_unwritable_state_file_does_not_break_the_gate(
+            self, s, free_space, tmp_path):
+        s.disk_pause_file_path = str(tmp_path / "missing-dir" / "disk_pause.json")
+        s.disk_headroom_gb = 10
+        free_space["free"] = 8 * GB
+        assert s.check_disk_gate() is True
+
+
+# --------------------------------------------------------------------------- #
 # an enabled gate that cannot measure must SAY so
 # --------------------------------------------------------------------------- #
 class TestUnmeasurableIsLoud:

@@ -43,6 +43,8 @@ bad path silently wedging the whole pipeline for good is the worse failure. It
 fails open LOUDLY though — see the ``_unmeasurable_warned`` latch — because a
 gate that quietly protects nothing is indistinguishable from one that works.
 """
+import json
+import os
 import shutil
 import logging
 
@@ -68,12 +70,86 @@ _last_free_bytes = None
 # each time it goes.
 _unmeasurable_warned = False
 
+# Whether this process has read the persisted pause back yet (see _restore_latch).
+# Once per process, on the first evaluation, which is before the first claim.
+_latch_restored = False
+
 
 def reset():
-    """Drop the cached measurement + warning latch (test hook; see conftest.py)."""
-    global _last_free_bytes, _unmeasurable_warned
+    """Drop the cached measurement + latches, as a new process has (test hook)."""
+    global _last_free_bytes, _unmeasurable_warned, _latch_restored
     _last_free_bytes = None
     _unmeasurable_warned = False
+    _latch_restored = False
+
+
+def _persist_latch(paused):
+    """
+    Record which side of the hysteresis band the gate is on, for the next process.
+
+    The gate is a latch: between ``disk_headroom_gb`` and ``disk_resume_gb`` the
+    measurement alone cannot say whether admission is paused — only the history
+    can. Holding that history in ``disk_pause_event`` alone meant a restart in the
+    band (where a paused disk spends most of its pause) came back UNPAUSED and
+    claimed a full window into a disk still out of room. The operator's pause
+    never had that problem: control.json is re-read on start.
+
+    Best effort: a write that fails costs only that behaviour across a restart,
+    never the gate itself.
+    """
+    path = soularr.disk_pause_file_path
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"paused": bool(paused)}, f)
+        os.replace(tmp, path)
+    except OSError:
+        logger.warning("Could not record the disk pause in %s; a restart inside "
+                       "the resume band will not remember it.", path, exc_info=True)
+
+
+def _forget_latch():
+    """
+    A disabled gate has no history to carry: drop a pause persisted before it was
+    turned off, so turning it back on later does not resurrect it. Once per
+    process — this branch runs every poll on installs that never enabled the gate.
+    """
+    global _latch_restored
+    if _latch_restored:
+        return
+    _latch_restored = True
+    path = soularr.disk_pause_file_path
+    if path and os.path.exists(path):
+        _persist_latch(False)
+
+
+def _restore_latch():
+    """Re-assert a disk pause the previous process left standing (once per process)."""
+    global _latch_restored
+    if _latch_restored:
+        return
+    _latch_restored = True
+    path = soularr.disk_pause_file_path
+    if not path:
+        return
+    try:
+        with open(path) as f:
+            paused = json.load(f).get("paused") is True
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, AttributeError):
+        logger.warning("Ignoring unreadable disk pause state in %s.", path,
+                       exc_info=True)
+        return
+    if paused and not soularr.disk_pause_event.is_set():
+        # Set before the thresholds are compared, so the band keeps it and the
+        # resume threshold is what clears it — exactly as if never restarted.
+        soularr.disk_pause_event.set()
+        logger.info("Admission was disk-paused before the restart; restoring the "
+                    "pause until free space on %s reaches the resume threshold.",
+                    soularr.slskd_download_dir)
 
 
 def disk_free_bytes(path):
@@ -97,6 +173,7 @@ def _release(reason):
     global _last_free_bytes
     if soularr.disk_pause_event.is_set():
         soularr.disk_pause_event.clear()
+        _persist_latch(False)
         logger.info("Disk headroom gate released (%s); resuming admission.", reason)
     _last_free_bytes = None
 
@@ -118,6 +195,7 @@ def check_disk_gate():
         # config.ini mid-life (maybe_reload_config), so an operator turning the
         # feature off must not be left with a pause nothing can clear.
         _release("disabled")
+        _forget_latch()
         return False
 
     free = disk_free_bytes(soularr.slskd_download_dir)
@@ -138,6 +216,9 @@ def check_disk_gate():
         return False
     _unmeasurable_warned = False
     _last_free_bytes = free
+    # Only once a measurement exists: a volume not yet mounted at boot must not
+    # spend the persisted pause on the fail-open release above.
+    _restore_latch()
 
     # A resume threshold below the pause threshold would resume into a disk still
     # under its floor and re-pause on the very next poll, forever. Clamped, so the
@@ -146,6 +227,7 @@ def check_disk_gate():
     if not soularr.disk_pause_event.is_set():
         if free <= headroom_gb * _GB:
             soularr.disk_pause_event.set()
+            _persist_latch(True)
             logger.warning(
                 "Only %.1fGB free on %s (headroom is %.1fGB) — pausing admission of "
                 "new albums. In-flight downloads continue; admission resumes at "
@@ -154,6 +236,7 @@ def check_disk_gate():
             )
     elif free >= resume_gb * _GB:
         soularr.disk_pause_event.clear()
+        _persist_latch(False)
         logger.info(
             "%.1fGB free on %s (resume threshold is %.1fGB) — resuming admission "
             "of new albums.", free / _GB, soularr.slskd_download_dir, resume_gb,

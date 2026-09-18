@@ -996,6 +996,8 @@ In Docker this is the recommended mode. Set `DAEMON_MODE=true` in the container 
 
 Set `disk_resume_gb` **higher** than `disk_headroom_gb` — the gap is a hysteresis band, and it is why there are two settings rather than one. With a single threshold a disk sitting at the floor flaps admission on and off every poll, each newly admitted album pushing it back under and each completed import lifting it back over. A `disk_resume_gb` below `disk_headroom_gb` is clamped up to it.
 
+A disk pause survives a restart: it is recorded in `disk_pause.json`, so a daemon restarted while free space is still between the two thresholds comes back paused and waits for `disk_resume_gb`, as it would have without the restart.
+
 **In a fleet, a paused stack stops claiming and gives back what it has not started.** While either pause is in effect this stack asks Seekr for no new albums, and it returns the ones it is sitting on: everything still queued in its backlog, plus any album admitted to slskd that has not transferred a byte (whose slskd transfers are cancelled as it goes). What stays is what is actually moving — an album being searched or enqueued, one downloading or stalled, and one importing. Nothing returned is failed, un-wanted, denylisted or counted against a retry: only that this stack stopped working, which says nothing about the album. When admission resumes, the wanted-list refresher is woken to re-claim immediately rather than idling until its next interval.
 
 The gate is independent of the operator's pause: freeing space never resumes a downloader you paused deliberately, and pressing **Resume** never admits into a disk still below its floor. While it is engaged, `status.json` reports `pause_reason` (`disk`, or `operator+disk` if you also paused it) and `disk_free_gb`, and Seekr's downloader panel says so in place of the plain "Paused". A volume that cannot be measured at all — a path that does not exist in the container, an unmounted volume — fails **open**: the gate logs and keeps admitting rather than silently wedging the pipeline.
@@ -1128,6 +1130,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
 | `queue.json` | Live per-album download state, rewritten every poll cycle. Written only in daemon mode; read by the API server via `/api/queue`. Kept separate from `status.json` so the frequent health poll stays cheap while this list grows with the admitted window. |
 | `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
+| `disk_pause.json` | Whether the disk-headroom gate has admission paused, so the pause survives a restart inside the resume band. Written by the gate on each pause/resume. |
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
