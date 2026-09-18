@@ -24,6 +24,23 @@ logger = logging.getLogger("soularr")
 # At the 2s poll interval below, ~30s.
 ENQUEUE_STALL_POLLS = 15
 
+# How long a transfer slskd ended by SHUTTING DOWN is held as unreadable before
+# it is handled as a failure. slskd ends its transfers on the way down and
+# re-enqueues each under a new id once it is back -- measured ~20-25s after it
+# answers -- so for a while the old record reads ended and there is no copy to
+# adopt. Measured shutdown markers: "Completed, Errored" with exception
+# "Application shut down", and "Completed, Cancelled" (whose "A task was
+# canceled." is ALSO what a manual cancel says -- so a manual cancel waits this
+# long before it is handled, which is the whole cost).
+REENQUEUE_GRACE_SECONDS = 90
+SHUTDOWN_EXCEPTION = "Application shut down"
+
+
+def _ended_by_shutdown(record):
+    """True when `record` may have been ended by slskd restarting (see above)."""
+    return (record.get("state") == "Completed, Cancelled"
+            or SHUTDOWN_EXCEPTION in (record.get("exception") or ""))
+
 
 def local_download_path(file):
     """The local directory slskd downloads `file` into (its remote folder basename)."""
@@ -548,21 +565,65 @@ def _download_is_missing(file, exc):
     return status == 404
 
 
+class DownloadsIndex(dict):
+    """
+    {(username, file id): transfer}, plus ``by_name``: {(username, remote
+    filename): [every transfer slskd holds for it]}.
+
+    The id is what every caller looks up by, but it is not stable: slskd
+    re-enqueues its queued downloads under NEW ids when it restarts (see
+    _reenqueued_copy). The filename is, so by_name is how a journaled file finds
+    its transfer again. A dict subclass so every existing reader is unaffected.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.by_name = {}
+
+
 def index_all_downloads(payload):
     """
-    Index a transfers.get_all_downloads payload by (username, file id). The
-    payload is a list of per-user objects: [{username, directories: [{directory,
-    files: [{id, state, ...}]}]}], where each file object is the same transfer
-    shape the per-file GET returns. Tolerates missing keys (returns what it can).
-    Shared by reconcile_in_flight and the monitor's per-poll bulk status read.
+    Index a transfers.get_all_downloads payload by (username, file id), with the
+    by-filename view alongside (DownloadsIndex). The payload is a list of per-user
+    objects: [{username, directories: [{directory, files: [{id, state, ...}]}]}],
+    where each file object is the same transfer shape the per-file GET returns.
+    Tolerates missing keys (returns what it can). Shared by reconcile_in_flight
+    and the monitor's per-poll bulk status read.
     """
-    index = {}
+    index = DownloadsIndex()
     for user in payload or []:
         uname = user.get("username")
         for directory in user.get("directories", []) or []:
             for file in directory.get("files", []) or []:
                 index[(uname, file.get("id"))] = file
+                index.by_name.setdefault((uname, file.get("filename")), []).append(file)
     return index
+
+
+def adopt_reenqueued(file, index):
+    """
+    If slskd re-enqueued `file` under a new id, point the journal at that copy and
+    return its transfer; otherwise return the record under the journaled id (or
+    None). An index without a by_name view (a hand-built dict) never adopts.
+
+    Adopting also drops a pending retry: the requeue it is waiting to perform
+    would enqueue a THIRD copy while the adopted one downloads. Attempts already
+    spent stay counted.
+    """
+    current = index.get((file.get("username"), file.get("id")))
+    by_name = getattr(index, "by_name", None)
+    if by_name is None:
+        return current
+    copy = _reenqueued_copy(
+        by_name.get((file.get("username"), file.get("filename"))), current)
+    if copy is None:
+        return current
+    logger.info(
+        f"slskd re-enqueued {file.get('filename')} under a new id "
+        f"({file.get('id')} -> {copy.get('id')}); adopting it.")
+    file["id"] = copy.get("id")
+    file.pop("retry_after", None)
+    return copy
 
 
 def fetch_downloads_index():
@@ -630,7 +691,26 @@ def slskd_download_status(downloads, index=None):
     ok = True
     for file in downloads:
         if index is not None:
-            entry = index.get((file["username"], file["id"]))
+            entry = adopt_reenqueued(file, index)
+            if entry is not None and _ended_by_shutdown(entry):
+                # Probably slskd restarting, with the re-enqueued copy not there
+                # yet: hold it as unreadable (the monitor defers the album, fails
+                # nothing) until the copy is adopted or the grace runs out.
+                first = file.get("cancelled_seen_at")
+                if first is None:
+                    first = file["cancelled_seen_at"] = time.time()
+                    logger.info(
+                        f"{file['filename']} was ended by slskd "
+                        f"({entry.get('state')}: {entry.get('exception')}); waiting "
+                        f"up to {REENQUEUE_GRACE_SECONDS}s for slskd to re-enqueue "
+                        f"it before treating it as failed.")
+                if time.time() - first < REENQUEUE_GRACE_SECONDS:
+                    file["status"] = None
+                    file.pop("status_missing", None)
+                    ok = False
+                    continue
+            elif entry is not None:
+                file.pop("cancelled_seen_at", None)
             if entry is not None:
                 file["status"] = entry
                 file.pop("status_missing", None)
@@ -727,14 +807,6 @@ def reconcile_in_flight(loaded):
     # Index every live transfer by (username, file_id) — shared helper with the
     # monitor's per-poll bulk status read.
     index = index_all_downloads(live)
-    # Second index by (username, remote filename): the only identity that
-    # survives slskd re-enqueueing a transfer under a new id. See _reenqueued_copy.
-    by_name = {}
-    for user in live or []:
-        for directory in user.get("directories", []) or []:
-            for rec in directory.get("files", []) or []:
-                by_name.setdefault(
-                    (user.get("username"), rec.get("filename")), []).append(rec)
     reconciled = {}
     dropped = 0
     for album_id, entry in loaded.items():
@@ -751,17 +823,8 @@ def reconcile_in_flight(loaded):
         absent_done = []
         missing_unfinished = False
         for file in files:
-            key = (file.get("username"), file.get("id"))
-            copy = _reenqueued_copy(
-                by_name.get((file.get("username"), file.get("filename"))),
-                index.get(key))
-            if copy is not None:
-                logger.info(
-                    f"Resume: slskd re-enqueued {file.get('filename')} under a new "
-                    f"id ({file.get('id')} -> {copy.get('id')}); adopting it.")
-                file["id"] = copy.get("id")
-                present.append(file)
-            elif key in index:
+            # Adopts a copy slskd re-enqueued under a new id; see adopt_reenqueued.
+            if adopt_reenqueued(file, index) is not None:
                 present.append(file)
             else:
                 # Absent from slskd. Only a problem if it wasn't already a success —

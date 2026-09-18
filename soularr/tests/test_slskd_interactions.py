@@ -969,6 +969,170 @@ class TestSlskdDoEnqueue:
 # --------------------------------------------------------------------------- #
 # reconcile_in_flight — slskd re-enqueues queued downloads under NEW ids
 # --------------------------------------------------------------------------- #
+class TestPollAdoptsReenqueuedIds:
+    """The same slskd re-enqueue, but under a RUNNING Soularr: the per-poll
+    status read looked files up by id too, so after vanished_transfer_polls the
+    album was failed with its peer BLOCKED, and the cancels went to the stale
+    ids -- orphaning the copies that were downloading perfectly well."""
+
+    @staticmethod
+    def _index(*records, username="u"):
+        return __import__("soularr").index_all_downloads([{
+            "username": username,
+            "directories": [{"directory": "d", "files": list(records)}]}])
+
+    @staticmethod
+    def _rec(file_id, state="Queued, Remotely", requested="2026-09-18T19:14:54"):
+        return {"id": file_id, "filename": "d\a.flac", "state": state,
+                "requestedAt": requested}
+
+    @staticmethod
+    def _file(file_id="old-a", **extra):
+        return {"username": "u", "id": file_id, "filename": "d\a.flac",
+                "file_dir": "d", **extra}
+
+    def test_the_index_carries_a_by_name_view(self, s):
+        index = self._index(self._rec("new-a"))
+        assert index[("u", "new-a")]["id"] == "new-a"
+        assert [r["id"] for r in index.by_name[("u", "d\a.flac")]] == ["new-a"]
+
+    def test_the_polls_bulk_read_carries_it(self, s, mock_slskd):
+        # The monitor's index comes from here; without by_name it never adopts.
+        mock_slskd.transfers.get_all_downloads.return_value = [{
+            "username": "u", "directories": [{"directory": "d",
+                                              "files": [self._rec("new-a")]}]}]
+        index = s.fetch_downloads_index()
+        assert ("u", "d\a.flac") in index.by_name
+
+    def test_a_vanished_id_adopts_the_reenqueued_copy(self, s, mock_slskd):
+        f = self._file()
+        assert s.slskd_download_status([f], index=self._index(self._rec("new-a"))) is True
+        assert f["id"] == "new-a"
+        assert f["status"]["state"] == "Queued, Remotely"
+        assert "status_missing" not in f
+        mock_slskd.transfers.get_download.assert_not_called()
+
+    def test_a_cancelled_old_id_gives_way_to_a_live_copy(self, s, mock_slskd):
+        # Keeping the cancelled record sends handle_failed_file to requeue a
+        # THIRD copy while the live one downloads untracked.
+        f = self._file()
+        index = self._index(self._rec("old-a", state="Completed, Cancelled",
+                                      requested="2026-09-18T18:00:00"),
+                            self._rec("new-a"))
+        s.slskd_download_status([f], index=index)
+        assert f["id"] == "new-a"
+
+    def test_a_pending_retry_is_dropped_on_adoption(self, s, mock_slskd):
+        # The requeue it was waiting to perform is exactly the duplicate.
+        f = self._file(retry_after=9e18, retry=2)
+        s.slskd_download_status([f], index=self._index(self._rec("new-a")))
+        assert "retry_after" not in f
+        assert f["retry"] == 2          # attempts already spent stay spent
+
+    def test_a_healthy_id_is_never_swapped(self, s, mock_slskd):
+        f = self._file()
+        index = self._index(self._rec("old-a", state="InProgress",
+                                      requested="2026-09-18T18:00:00"),
+                            self._rec("new-a"))
+        s.slskd_download_status([f], index=index)
+        assert f["id"] == "old-a"
+
+    def test_a_plain_dict_index_behaves_as_before(self, s, mock_slskd):
+        # Callers that build their own {(user, id): rec} map (and older tests)
+        # have no by_name view; the absent id falls through to the per-file GET.
+        mock_slskd.transfers.get_download.return_value = {"state": "InProgress"}
+        f = self._file()
+        s.slskd_download_status([f], index={("u", "other"): self._rec("other")})
+        assert f["id"] == "old-a"
+        mock_slskd.transfers.get_download.assert_called_once()
+
+    def test_no_copy_still_reads_as_missing(self, s, mock_slskd):
+        # The control: a transfer genuinely gone keeps the 404 classification.
+        import requests
+        resp = requests.Response()
+        resp.status_code = 404
+        mock_slskd.transfers.get_download.side_effect = requests.HTTPError(response=resp)
+        f = self._file()
+        s.slskd_download_status([f], index=self._index(self._rec("x"), username="v"))
+        assert f.get("status_missing") is True
+
+
+class TestCancelledAwaitsReenqueue:
+    """Measured live: slskd shuts down by ending its transfers -- one restart
+    moved every queued download to "Completed, Cancelled" (18 of 18), another
+    ended queued AND in-progress ones "Completed, Errored" with the exception
+    "Application shut down" (5 of 5 + 1 of 1) -- then re-enqueues each under a
+    new id ~25s after it is back. Between the two the copy does not exist yet,
+    so there is nothing to adopt, and an album whose files had ALL ended was
+    failed on the spot, its peer blocklisted, one second before slskd
+    re-enqueued the lot with nothing left to track them. Such records are held
+    as unreadable for a grace period first."""
+
+    @staticmethod
+    def _index(*records):
+        return __import__("soularr").index_all_downloads([{
+            "username": "u", "directories": [{"directory": "d", "files": list(records)}]}])
+
+    @staticmethod
+    def _rec(file_id, state):
+        return {"id": file_id, "filename": "d\a.flac", "state": state,
+                "requestedAt": "2026-09-18T19:52:48"}
+
+    @staticmethod
+    def _file():
+        return {"username": "u", "id": "old-a", "filename": "d\a.flac", "file_dir": "d"}
+
+    @pytest.fixture
+    def clock(self, s, monkeypatch):
+        now = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: now["t"])
+        return now
+
+    def test_a_fresh_cancel_is_held_as_unreadable(self, s, mock_slskd, clock):
+        f = self._file()
+        index = self._index(self._rec("old-a", "Completed, Cancelled"))
+        assert s.slskd_download_status([f], index=index) is False
+        assert f["status"] is None
+        assert "status_missing" not in f      # transient: defer, never fail
+
+    def test_the_copy_is_adopted_when_it_appears(self, s, mock_slskd, clock):
+        f = self._file()
+        s.slskd_download_status([f], index=self._index(
+            self._rec("old-a", "Completed, Cancelled")))
+        clock["t"] += 20
+        assert s.slskd_download_status([f], index=self._index(
+            self._rec("old-a", "Completed, Cancelled"),
+            self._rec("new-a", "Queued, Remotely"))) is True
+        assert f["id"] == "new-a"
+        assert "cancelled_seen_at" not in f
+
+    def test_after_the_grace_it_is_handled_as_a_failure(self, s, mock_slskd, clock):
+        f = self._file()
+        index = self._index(self._rec("old-a", "Completed, Cancelled"))
+        s.slskd_download_status([f], index=index)
+        clock["t"] += s.REENQUEUE_GRACE_SECONDS
+        assert s.slskd_download_status([f], index=index) is True
+        assert f["status"]["state"] == "Completed, Cancelled"
+
+    def test_a_shutdown_error_is_held_too(self, s, mock_slskd, clock):
+        f = self._file()
+        rec = dict(self._rec("old-a", "Completed, Errored"),
+                   exception="Application shut down")
+        assert s.slskd_download_status([f], index=self._index(rec)) is False
+        assert f["status"] is None
+
+    @pytest.mark.parametrize("exception", [
+        "Download reported as failed by remote client",
+        "Transfer failed: Read error: Remote connection closed",
+        None])
+    def test_a_peer_error_gets_no_grace(self, s, mock_slskd, clock, exception):
+        # The control: real peer failures, verbatim from slskd, are handled now.
+        f = self._file()
+        rec = dict(self._rec("old-a", "Completed, Errored"), exception=exception)
+        assert s.slskd_download_status([f], index=self._index(rec)) is True
+        assert f["status"]["state"] == "Completed, Errored"
+
+
 class TestReconcileAdoptsReenqueuedIds:
     """Measured on test-environment 2026-09-18: when slskd restarts it re-enqueues
     its queued downloads, and each comes back under a NEW transfer id ("Successfully
