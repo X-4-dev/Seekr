@@ -660,6 +660,32 @@ def slskd_download_status(downloads, index=None):
     return ok
 
 
+def _reenqueued_copy(records, current):
+    """
+    The live transfer to adopt for a journaled file from `records`, every transfer
+    slskd holds for the same (username, filename), or None.
+
+    slskd re-enqueues its queued downloads when it restarts, and each comes back
+    under a NEW id; the journal's id then names nothing, or a record slskd itself
+    marked "Completed, Cancelled" in the process. Adopted in order of preference:
+    a transfer still moving, then one that already succeeded -- newest first
+    within each -- never a failed one (that is what the id we hold already says).
+    `current` is the record under the journaled id, if any: a live or succeeded
+    one needs no replacing.
+    """
+    def usable(rec):
+        state = rec.get("state") or ""
+        return not state.startswith("Completed") or state == "Completed, Succeeded"
+
+    if current is not None and usable(current):
+        return None
+    candidates = [r for r in records or [] if usable(r) and r is not current]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda r: (
+        not (r.get("state") or "").startswith("Completed"), r.get("requestedAt") or ""))
+
+
 def reconcile_in_flight(loaded):
     """
     Validate a persisted grab list (grab_list.json) against what slskd actually
@@ -701,6 +727,14 @@ def reconcile_in_flight(loaded):
     # Index every live transfer by (username, file_id) — shared helper with the
     # monitor's per-poll bulk status read.
     index = index_all_downloads(live)
+    # Second index by (username, remote filename): the only identity that
+    # survives slskd re-enqueueing a transfer under a new id. See _reenqueued_copy.
+    by_name = {}
+    for user in live or []:
+        for directory in user.get("directories", []) or []:
+            for rec in directory.get("files", []) or []:
+                by_name.setdefault(
+                    (user.get("username"), rec.get("filename")), []).append(rec)
     reconciled = {}
     dropped = 0
     for album_id, entry in loaded.items():
@@ -718,7 +752,16 @@ def reconcile_in_flight(loaded):
         missing_unfinished = False
         for file in files:
             key = (file.get("username"), file.get("id"))
-            if key in index:
+            copy = _reenqueued_copy(
+                by_name.get((file.get("username"), file.get("filename"))),
+                index.get(key))
+            if copy is not None:
+                logger.info(
+                    f"Resume: slskd re-enqueued {file.get('filename')} under a new "
+                    f"id ({file.get('id')} -> {copy.get('id')}); adopting it.")
+                file["id"] = copy.get("id")
+                present.append(file)
+            elif key in index:
                 present.append(file)
             else:
                 # Absent from slskd. Only a problem if it wasn't already a success —

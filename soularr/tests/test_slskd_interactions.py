@@ -967,6 +967,86 @@ class TestSlskdDoEnqueue:
 
 
 # --------------------------------------------------------------------------- #
+# reconcile_in_flight — slskd re-enqueues queued downloads under NEW ids
+# --------------------------------------------------------------------------- #
+class TestReconcileAdoptsReenqueuedIds:
+    """Measured on test-environment 2026-09-18: when slskd restarts it re-enqueues
+    its queued downloads, and each comes back under a NEW transfer id ("Successfully
+    locally enqueued ... (id: <new>)"). Matching the journal by (username, id)
+    alone read every such file as vanished, so the album was dropped -- and since
+    only id-matched survivors are cancelled, the re-enqueued copies kept
+    downloading with nothing tracking them, and the album was searched and
+    downloaded all over again."""
+
+    @staticmethod
+    def _rec(file_id, name, state="Queued, Remotely", requested="2026-09-18T19:14:54"):
+        return {"id": file_id, "filename": f"d\{name}.flac", "state": state,
+                "requestedAt": requested}
+
+    @staticmethod
+    def _live(username, *records):
+        return [{"username": username,
+                 "directories": [{"directory": "d", "files": list(records)}]}]
+
+    @staticmethod
+    def _album(*specs):
+        return {"title": "T", "artist": "A", "files": [
+            {"username": "u", "id": file_id, "file_dir": "d",
+             "filename": f"d\{name}.flac", "status": {"state": "Queued, Remotely"}}
+            for file_id, name in specs]}
+
+    def test_a_reenqueued_file_is_adopted_not_dropped(self, s, mock_slskd, monkeypatch):
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files, **k: cancelled.append(files))
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(
+            "u", self._rec("new-a", "a"), self._rec("b", "b"))
+        loaded = {1: self._album(("old-a", "a"), ("b", "b"))}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+        assert [f["id"] for f in result[1]["files"]] == ["new-a", "b"]
+        assert cancelled == []
+
+    def test_a_live_copy_beats_a_cancelled_record_under_the_old_id(
+            self, s, mock_slskd, monkeypatch):
+        # Keeping the cancelled old id would send the monitor to retry it --
+        # enqueueing a THIRD copy while the live one downloads untracked.
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files, **k: None)
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(
+            "u", self._rec("old-a", "a", state="Completed, Cancelled",
+                           requested="2026-09-18T18:12:23"),
+            self._rec("new-a", "a"))
+        result = s.reconcile_in_flight({1: self._album(("old-a", "a"))})
+        assert result[1]["files"][0]["id"] == "new-a"
+
+    def test_the_newest_live_copy_wins(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files, **k: None)
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(
+            "u", self._rec("mid-a", "a", requested="2026-09-18T19:00:00"),
+            self._rec("new-a", "a", requested="2026-09-18T19:14:54"))
+        result = s.reconcile_in_flight({1: self._album(("old-a", "a"))})
+        assert result[1]["files"][0]["id"] == "new-a"
+
+    def test_a_dropped_album_cancels_its_reenqueued_copies_too(
+            self, s, mock_slskd, monkeypatch):
+        # "b" is truly gone, so the album cannot complete; its re-enqueued "a"
+        # must still be cancelled, or it downloads for nobody.
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files, **k: cancelled.append(files))
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(
+            "u", self._rec("new-a", "a"))
+        result = s.reconcile_in_flight({1: self._album(("old-a", "a"), ("b", "b"))})
+        assert 1 not in result
+        assert [f["id"] for f in cancelled[0]] == ["new-a"]
+
+    def test_another_users_file_of_the_same_name_is_not_adopted(
+            self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files, **k: None)
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(
+            "someone-else", self._rec("x", "a"))
+        assert s.reconcile_in_flight({1: self._album(("old-a", "a"))}) == {}
+
+
+# --------------------------------------------------------------------------- #
 # reconcile_in_flight — Phase 2 slskd-reconciled resume
 # --------------------------------------------------------------------------- #
 class TestReconcileInFlight:
