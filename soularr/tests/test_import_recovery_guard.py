@@ -43,6 +43,17 @@ def _parked(s):
 # The failure ceiling
 # --------------------------------------------------------------------------- #
 class TestRecoveryFailureCeiling:
+    @pytest.fixture(autouse=True)
+    def _each_pass_is_a_fresh_start(self, s, monkeypatch):
+        """recover_pending_imports runs once per process start, so every call here
+        stands for a restart: a new process token, and therefore a failure that
+        counts. The no-progress gate itself is pinned in
+        test_orphaned_import_redrive.TestOutageIsNotCounted."""
+        import itertools
+        starts = itertools.count()
+        monkeypatch.setattr(s, "import_health_mark",
+                            lambda: [f"process-{next(starts)}", 0])
+
     def _always_fails(self, s, monkeypatch, exc=None):
         def boom(entry, failed, recovering=False):
             raise exc or OSError(36, "File name too long")

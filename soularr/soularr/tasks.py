@@ -18,6 +18,7 @@ raise into the download pipeline.
 """
 import os
 import time
+import copy
 import json
 import logging
 import threading
@@ -253,12 +254,24 @@ def run_journal_half(grab_list):
     """
     Re-drive every album journaled import_state="importing".
 
-    This is importer.recover_pending_imports' job, done on demand instead of only
-    at daemon start — the reason a long-lived continuous daemon can sit on a
-    stranded import for weeks. It is NOT a call to that function, for two
-    reasons: it must skip albums a live import thread owns (recover_pending_
-    imports assumes a fresh process where none exist), and it counts outcomes
-    into the status payload.
+    The windowed driver's orphan pass (monitor._redrive_orphaned_imports) already
+    retries these on its own every ORPHAN_IMPORT_RETRY_SECONDS; this is the
+    operator's "now", and the only way back for a PARKED album. It is NOT a call to
+    importer.recover_pending_imports, for two reasons: it must skip albums an
+    import thread owns (recover_pending_imports assumes a fresh process where none
+    exist), and it counts outcomes into the status payload.
+
+    Runs on the force-import worker thread while the poll loop keeps running, so
+    it follows the same two rules as the driver's import threads:
+
+      * it OWNS each album in _import_owned while importing it, claimed under
+        grab_list_lock in the same step that checks nobody else has -- so the
+        orphan pass and this pass can never import one album twice;
+      * it imports a COPY of the journal entry. process_completed_album writes to
+        the entry and its file dicts without a lock, and the poll loop's
+        save_grab_list_locked deep-copies the journal under grab_list_lock --
+        a live entry changing size mid-copy is the "dictionary changed size
+        during iteration" crash that killed the continuous daemon once already.
 
     process_completed_album is idempotent under recovering=True — an
     already-staged file reads as moved, and a file missing from both source and
@@ -314,34 +327,43 @@ def run_journal_half(grab_list):
         return
     logger.info("Force import: re-driving %d journaled import(s).", len(pending))
     for album_id in pending:
-        entry = grab_list.get(album_id)
-        if entry is None:
-            continue
-        # album_id is needed by process_completed_album (delete_from_wanted/stats).
-        entry["album_id"] = album_id
-        try:
-            soularr.process_completed_album(entry, [], recovering=True)
-        except soularr.claims.ClaimUnavailable as ex:
-            # Seekr unreachable: nothing learned, so no attempt is counted and no
-            # album is parked. Every remaining one would pay the same connect
-            # timeout for the same non-answer, so stop the pass.
-            logger.warning(
-                "Force import: Seekr is unreachable (%s); stopping after album "
-                "%s with the rest left journaled.",
-                ex, soularr.album_label(entry, album_id),
-            )
-            _bump("failed")
-            return
-        except Exception as ex:                      # noqa: BLE001
-            if soularr.count_failed_import_attempt(
-                    entry, album_id, "force import", ex):
-                with soularr.grab_list_lock:
-                    grab_list.pop(album_id, None)
-            _bump("failed")
-            continue
         with soularr.grab_list_lock:
-            grab_list.pop(album_id, None)
-        _bump("journal_done")
+            entry = grab_list.get(album_id)
+            if (not isinstance(entry, dict)
+                    or entry.get("import_state") != "importing"
+                    or album_id in soularr._import_owned):
+                # Finished, or picked up by the orphan pass, since `pending`
+                # was read.
+                continue
+            soularr._import_owned.add(album_id)
+            working = copy.deepcopy(entry)
+        try:
+            # album_id is needed by process_completed_album (delete_from_wanted/stats).
+            working["album_id"] = album_id
+            try:
+                soularr.process_completed_album(working, [], recovering=True)
+            except soularr.claims.ClaimUnavailable as ex:
+                # Seekr unreachable: nothing learned, so no attempt is counted and
+                # no album is parked. Every remaining one would pay the same
+                # connect timeout for the same non-answer, so stop the pass.
+                logger.warning(
+                    "Force import: Seekr is unreachable (%s); stopping after album "
+                    "%s with the rest left journaled.",
+                    ex, soularr.album_label(working, album_id),
+                )
+                _bump("failed")
+                return
+            except Exception as ex:                      # noqa: BLE001
+                soularr._count_redrive_failure(
+                    grab_list, album_id, ex, where="force import")
+                _bump("failed")
+                continue
+            with soularr.grab_list_lock:
+                grab_list.pop(album_id, None)
+            _bump("journal_done")
+        finally:
+            with soularr.grab_list_lock:
+                soularr._import_owned.discard(album_id)
     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
 
 

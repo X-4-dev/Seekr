@@ -384,12 +384,12 @@ class TestMonitorDownloadsWindowed:
         assert admitted == 0
 
     def test_orphaned_importing_residuals_do_not_engage_the_valve(self, s, monkeypatch):
-        # The valve meters imports actually in progress. An album left journaled
-        # "importing" by a failed startup recovery is owned by no thread and only
-        # clears on the next restart — counting it would let a few stale residuals
-        # silently stop admission for good. They are told apart by import_started_at:
-        # this run's launches stamp a time after the run began, residuals carry an
-        # older one (or none at all).
+        # The valve meters imports actually in progress. An album a prior run left
+        # journaled "importing", not yet re-driven by the orphan pass, is owned by
+        # no thread — counting it would let a few stale residuals stop admission
+        # until they cleared (a re-drive restamps it, and from then on it counts).
+        # They are told apart by import_started_at: this run's launches stamp a
+        # time after the run began, residuals carry an older one (or none at all).
         s.max_active_albums = 2
         albums = self._albums(2)
         admit_batches = []

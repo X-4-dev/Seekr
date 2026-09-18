@@ -1081,11 +1081,14 @@ class TestPausedSlskdSweep:
 
     def test_an_orphaned_importing_residual_does_not_block_the_sweep(
             self, s, monkeypatch, free_space, mock_slskd):
-        # An album journaled "importing" with no live worker is a residual a prior
-        # run left behind: no thread will ever finish it THIS run. Its transfers
-        # are all terminal (it downloaded fully before the import started), so
-        # there is no succeeded-partial for the sweep to wipe, and letting it
-        # block would mean a stack carrying one residual never sweeps again.
+        # An album journaled "importing" with no live worker: a residual waiting
+        # for the driver's next orphan re-drive (a failed attempt waits
+        # ORPHAN_IMPORT_RETRY_SECONDS, and a park-bound one never finishes). Its
+        # transfers are all terminal (it downloaded fully before the import
+        # started), so there is no succeeded-partial for the sweep to wipe, and
+        # letting it block would mean a stack carrying one residual never sweeps
+        # while it waits. The re-drive is stubbed to pin that between-attempts
+        # state; a LIVE re-drive worker blocks the sweep like any import.
         #
         # This is also what tasks.drained() -- the codebase's existing answer to
         # "has the download side finished" -- has always meant by drained, and the
@@ -1095,6 +1098,8 @@ class TestPausedSlskdSweep:
         s.pause_event.set()
         self._stub(s, monkeypatch)
         grab_list = {7: {"album": {"id": 7}, "files": [], "import_state": "importing"}}
+        monkeypatch.setattr(s.monitor, "_redrive_orphaned_imports",
+                            lambda *a, **k: [])
         polls = []
 
         def fake_poll(g, fg, it, lock):

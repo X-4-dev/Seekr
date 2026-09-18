@@ -1044,6 +1044,32 @@ class TestDaemonExitCode:
                             lambda w, f, continuous=False: 0)
         assert s.run_daemon() is True
 
+    def test_continuous_start_hands_residual_imports_to_the_driver(
+            self, s, monkeypatch):
+        # recover_pending_imports re-drove residuals one at a time BEFORE the
+        # stream started -- no polling, no batching, ~10 minutes for 20 staged
+        # albums. A continuous stream hands them to the windowed driver, whose
+        # first orphan pass re-drives them on import threads.
+        self._deps(s, monkeypatch)
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: True)
+        monkeypatch.setattr(s, "_continuous_mode_enabled", lambda: True)
+        monkeypatch.setattr(s, "apply_control", lambda: None)
+        residual = {"9": {"import_state": "importing", "files": []}}
+        monkeypatch.setattr(s, "reconcile_in_flight", lambda loaded: dict(residual))
+        monkeypatch.setattr(
+            s, "recover_pending_imports",
+            lambda f: pytest.fail("continuous start re-drove imports serially"))
+        reported = []
+        monkeypatch.setattr(s, "report_parked_imports",
+                            lambda: reported.append(1) or 0)
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        handed = []
+        monkeypatch.setattr(s, "run_grab_cycle",
+                            lambda w, f, continuous=False: handed.append(f) or 0)
+        assert s.run_daemon() is True
+        assert handed == [residual]
+        assert reported == [1], "parked albums are still named on every start"
+
     def test_main_exits_nonzero_when_the_daemon_could_not_run(self, s, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", ["soularr.py", "--daemon"])
         monkeypatch.delenv("DAEMON_MODE", raising=False)

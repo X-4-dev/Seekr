@@ -234,6 +234,7 @@ def reset_state(monkeypatch, tmp_path):
     # above, so an abandoned thread's id would otherwise leak into every later
     # test and make the force import skip that album forever.
     monkeypatch.setattr(soularr, "_import_owned", set())
+    monkeypatch.setattr(soularr, "_import_success_count", 0)
     # Phase 4.3 live status payload — fresh per test so accumulated fields can't leak.
     monkeypatch.setattr(soularr, "_status", {})
 

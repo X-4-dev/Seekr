@@ -120,6 +120,13 @@ _STUCK_WINDOW_POLLS = 120
 # the ones that need several polls used to reach for stdlib time.sleep instead.
 POLL_INTERVAL_SECONDS = 5
 
+# Seconds between the windowed driver's passes over albums journaled "importing"
+# that no thread owns (see _redrive_orphaned_imports). Long enough that a
+# transient cause (a full disk, an unmounted review dir) gets time to clear before
+# the next attempt is spent against MAX_IMPORT_RECOVERY_ATTEMPTS; short enough
+# that staged audio doesn't sit out of every pipeline's reach for hours.
+ORPHAN_IMPORT_RETRY_SECONDS = 600
+
 # How long the driver's published window numbers stay usable.
 #
 # _claim_limit reads them to answer "how many albums can I START right now" with
@@ -268,7 +275,138 @@ def _release_album_load(album_entry):
             soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
 
 
-def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock):
+def _count_redrive_failure(grab_list, album_id, exc, where="re-drive"):
+    """Charge one failed re-drive to the journaled entry; park it at the ceiling.
+
+    The count lands on the LIVE journal entry, so it is written under
+    grab_list_lock -- save_grab_list_locked deep-copies that entry under the same
+    lock, and inserting a key while it iterates is the "dictionary changed size"
+    crash _poll_cycle's copy-to-the-worker exists to prevent. The ceiling check
+    itself (which writes the parked store) runs on a copy, outside the lock.
+    """
+    with soularr.grab_list_lock:
+        journaled = grab_list.get(album_id)
+        working = dict(journaled) if journaled is not None else None
+    if working is None:
+        return
+    parked = soularr.count_failed_import_attempt(working, album_id, where, exc)
+    with soularr.grab_list_lock:
+        if parked:
+            entry = grab_list.pop(album_id, None)
+        else:
+            entry = None
+            if album_id in grab_list:
+                # Both fields the ceiling reads back on the next failure.
+                for key in ("import_attempts", "import_failure_mark"):
+                    if key in working:
+                        grab_list[album_id][key] = working[key]
+    if entry is not None:
+        soularr._release_album_load(entry)
+    soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+
+
+def _launch_import(album_data, grab_list, failed_grab, import_threads,
+                   failed_grab_lock, recovering=False, owned=False):
+    """Start an import worker for `album_data`, owning the album BEFORE it runs.
+
+    Ownership used to be taken by the worker itself, once scheduled. The album is
+    already journaled "importing" by then, so in that gap a re-drive pass or a
+    force import saw an "importing" album nobody owned and imported it again.
+
+    Ownership is check-and-take in ONE locked step, the same rule
+    tasks.run_journal_half follows: the album is journaled "importing" before this
+    runs, so a force import can claim it in between, and an unconditional add
+    would then import it twice. Returns False (nothing launched) when another
+    importer already owns it. `owned=True` means the caller already took
+    ownership under the lock (the orphan pass does, in its snapshot).
+    """
+    album_id = album_data.get("album_id")
+    if not owned:
+        with soularr.grab_list_lock:
+            if album_id in soularr._import_owned:
+                logger.info(
+                    f"Import of album {soularr.album_label(album_data, album_id)} "
+                    f"not launched: another importer already owns it."
+                )
+                return False
+            soularr._import_owned.add(album_id)
+    t = threading.Thread(
+        target=soularr._run_threaded_import,
+        args=(copy.deepcopy(album_data), grab_list, failed_grab, failed_grab_lock,
+              recovering),
+        daemon=True,
+    )
+    try:
+        t.start()
+    except BaseException:
+        with soularr.grab_list_lock:
+            soularr._import_owned.discard(album_id)
+        raise
+    import_threads.append(t)
+    return True
+
+
+def _redrive_orphaned_imports(grab_list, failed_grab, import_threads, failed_grab_lock):
+    """Re-drive every album journaled "importing" that no import thread owns.
+
+    Such an album's import thread raised, a prior run left it, or recovery stopped
+    short on an unreachable Seekr -- leaving its audio staged under
+    .staging/<album_id>/. _poll_cycle skips "importing" entries and
+    recover_pending_imports runs only at stream start, so in continuous mode
+    nothing retried it until the process restarted: the staged bytes sat out of
+    every pipeline's reach, and counted against the disk gate's resume threshold,
+    for the life of the daemon.
+
+    Re-driven in recovery mode, exactly as a restart would: process_completed_album
+    is idempotent under recovering=True. A continuous stream also relies on this
+    for the residuals a PRIOR run left, instead of re-driving them one at a time
+    before the driver starts (see daemon._run_continuous). Each failure counts
+    against MAX_IMPORT_RECOVERY_ATTEMPTS and parks the album at the ceiling.
+    Returns the ids launched.
+    """
+    now = soularr.time.time()
+    with soularr.grab_list_lock:
+        orphans = [
+            (aid, copy.deepcopy(entry)) for aid, entry in grab_list.items()
+            if isinstance(entry, dict)
+            and entry.get("import_state") == "importing"
+            and aid not in soularr._import_owned
+        ]
+        # Put to work now, so the backpressure valve meters it as live
+        # (_importing_counts): a prior run's residual carries an old stamp.
+        for aid, _ in orphans:
+            grab_list[aid]["import_started_at"] = now
+        # Owned in the SAME locked step that saw them unowned. Taking ownership
+        # later, per launch, left a window in which a force import
+        # (tasks.run_journal_half) could claim one of these too, and both would
+        # import it.
+        for aid, _ in orphans:
+            soularr._import_owned.add(aid)
+    if not orphans:
+        return []
+    logger.info(
+        f"Re-driving {len(orphans)} import(s) left journaled with no import "
+        f"thread: {', '.join(soularr.album_label(e, aid) for aid, e in orphans)}"
+    )
+    launched = 0
+    try:
+        for aid, entry in orphans:
+            entry["album_id"] = aid
+            _launch_import(entry, grab_list, failed_grab, import_threads,
+                           failed_grab_lock, recovering=True, owned=True)
+            launched += 1
+    finally:
+        # The launch that raised, and every one never reached, has no thread: none
+        # may stay owned by nobody, or every later pass would skip it.
+        if launched < len(orphans):
+            with soularr.grab_list_lock:
+                for aid, _ in orphans[launched:]:
+                    soularr._import_owned.discard(aid)
+    return [aid for aid, _ in orphans]
+
+
+def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock,
+                         recovering=False):
     """
     Import one completed album, then retire it from grab_list and slskd.
 
@@ -283,14 +421,18 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock):
     instead of lost. On a normal return (import success OR a clean rolled-back
     failure) we remove it here, under grab_list_lock (the contract changed from
     Phase 1, where the import thread never touched grab_list — this is why 4.8
-    needs 4.4's lock). An unexpected crash leaves it marked "importing" for
-    recover_pending_imports.
+    needs 4.4's lock). An unexpected crash leaves it marked "importing", and the
+    windowed driver's next orphan pass re-drives it (_redrive_orphaned_imports).
 
     The album id is published in soularr._import_owned for the whole run, so a
     force import (tasks.run_journal_half) can tell an album whose import is
     genuinely in flight from one merely wearing the "importing" label after a
     crash. Released in a finally: an id left owned by a dead thread would be
     skipped by every later pass.
+
+    `recovering` marks a re-drive (_redrive_orphaned_imports): the files are
+    already staged, and a failure is counted toward the park ceiling. A crash on
+    the normal path is not counted -- the re-drives that follow it are.
     """
     album_id = album_data.get("album_id")
     with soularr.grab_list_lock:
@@ -298,13 +440,29 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock):
     try:
         thread_failed = []
         try:
-            soularr.process_completed_album(album_data, thread_failed)
-        except Exception:
-            logger.exception(
-                f"Import crashed for album "
-                f"{soularr.album_label(album_data, album_id)}; "
-                f"left marked importing for recovery next start."
-            )
+            if recovering:
+                soularr.process_completed_album(
+                    album_data, thread_failed, recovering=True)
+            else:
+                soularr.process_completed_album(album_data, thread_failed)
+        except Exception as ex:                      # noqa: BLE001
+            if isinstance(ex, soularr.claims.ClaimUnavailable):
+                # Seekr unreachable: nothing learned about the album, so it is
+                # never charged against the park ceiling.
+                logger.warning(
+                    f"Import of album {soularr.album_label(album_data, album_id)} "
+                    f"deferred: {ex}. It stays marked importing and is re-driven "
+                    f"automatically."
+                )
+            elif recovering:
+                # count_failed_import_attempt logs the traceback itself.
+                _count_redrive_failure(grab_list, album_id, ex)
+            else:
+                logger.exception(
+                    f"Import crashed for album "
+                    f"{soularr.album_label(album_data, album_id)}; left marked "
+                    f"importing and re-driven automatically."
+                )
             if thread_failed:
                 with failed_grab_lock:
                     failed_grab.extend(thread_failed)
@@ -354,10 +512,6 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         mutates the stall counter and must run exactly once per
                         album per cycle).
     """
-    def threaded_import(album_data):
-        soularr._run_threaded_import(
-            album_data, grab_list, failed_grab, failed_grab_lock)
-
     def block_failing_peers(usernames):
         """
         Temporarily block the given peer(s) for the current album so they aren't
@@ -790,9 +944,10 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # launching the import thread; the album is removed from grab_list
                 # only when the import finishes (in threaded_import). So a crash or a
                 # shutdown-drain timeout mid-move leaves the album in the persisted
-                # grab_list marked "importing" — reconcile keeps it and
-                # recover_pending_imports re-drives the idempotent import next start,
-                # instead of the album being silently lost (the orphan-album race).
+                # grab_list marked "importing" — reconcile keeps it and the next
+                # re-drive (the driver's orphan pass, or a discrete run's startup
+                # recovery) repeats the idempotent import, instead of the album being
+                # silently lost (the orphan-album race).
                 album_data["import_state"] = "importing"
                 album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
@@ -821,13 +976,8 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # import the processed_dir ROOT) from reaching the journal, where a
                 # crash in that window would have pointed the next recovery pass's
                 # staging folder at an already-relocated album.
-                t = threading.Thread(
-                    target=threaded_import,
-                    args=(copy.deepcopy(album_data),),
-                    daemon=True
-                )
-                t.start()
-                import_threads.append(t)
+                soularr._launch_import(album_data, grab_list, failed_grab,
+                                       import_threads, failed_grab_lock)
                 # Marked importing this cycle and skipped from here on; it doesn't
                 # count as "downloading".
                 continue
@@ -1209,13 +1359,14 @@ def _importing_counts(grab_list, since):
     it is what still occupies an slskd slot, which is what the admit ceiling meters.
 
     `active_importing` is the subset that is genuinely in progress, and is what the
-    backpressure valve meters. It excludes entries a PRIOR run left journaled: those
-    are owned by no thread and only clear on the next restart, so metering them would
-    let a handful of stale residuals stop admission for good. _poll_cycle stamps
-    import_started_at at launch and startup recovery re-drives prior-run entries
-    before this driver starts, so "stamped at or after this run began" is exactly the
-    live set. An entry orphaned by a crash WITHIN this run still counts, deliberately:
-    something is going wrong and backpressure is the right response.
+    backpressure valve meters. It excludes entries a PRIOR run left journaled and
+    nothing has re-driven yet: they are owned by no thread, so metering them would
+    let a handful of stale residuals stop admission until they cleared. Every launch
+    stamps import_started_at -- _poll_cycle's, and each re-drive by
+    _redrive_orphaned_imports -- so "stamped at or after this run began" is exactly
+    the set this run has put to work. An entry orphaned by a crash WITHIN this run
+    still counts, deliberately: something is going wrong and backpressure is the
+    right response, and the orphan pass retries it until it resolves or parks.
 
     Callers must re-read this whenever they need it rather than reusing an earlier
     result — an import batch resolves all of its albums at once, so these counts can
@@ -1456,6 +1607,10 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # (see the valve below). Read before the first poll so every launch this run
     # stamps a later import_started_at.
     run_started_at = time.time()
+    # A continuous stream skips startup recovery and hands prior-run residuals to
+    # this driver instead, so its first orphan pass runs on the first poll. Every
+    # other caller has just run recover_pending_imports, so it waits an interval.
+    last_orphan_redrive = None if continuous else run_started_at
     try:
         while True:
             shutting_down = event.is_set()
@@ -1496,6 +1651,19 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                     "re-claim work."
                 )
             was_paused = paused
+            # Albums journaled "importing" with no thread behind them: a crashed
+            # import, a residual a prior run left, or startup recovery cut short by
+            # an unreachable Seekr. Without this they were retried only at the next
+            # process start. Paused or not: a disk pause is exactly when their
+            # staged audio most needs to reach the pipelines. Before the top-up, so
+            # the re-drive's fresh stamps reach the backpressure valve this poll.
+            now = time.time()
+            if not shutting_down and (
+                    last_orphan_redrive is None
+                    or now - last_orphan_redrive >= ORPHAN_IMPORT_RETRY_SECONDS):
+                last_orphan_redrive = now
+                _redrive_orphaned_imports(
+                    grab_list, failed_grab, import_threads, failed_grab_lock)
             # Phase 4.1: split the window into a transferring target + an admit
             # ceiling (a lone max_active_albums maps to ceiling == target,
             # reproducing Phase 1). Re-resolved every poll so a daemon config reload

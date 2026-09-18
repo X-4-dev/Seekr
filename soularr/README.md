@@ -598,6 +598,17 @@ metadata question, so two guards keep them out of the queue:
   wants, so slskd would rename the real downloads and staging would pick up the old
   short copies again.
 
+**Albums whose import keeps failing** also end up in `needs_review_dir`. An import
+that raises (beets crashing, a move failing, a full disk) is retried automatically
+every 10 minutes; after 5 failed attempts the staged album is moved to
+`needs_review_dir` and taken off the wanted list, with an error in the log naming
+it and the last error. A failure only counts toward those 5 if some other album
+has imported since this one last failed: when *everything* is failing (a full
+disk, beets or the MusicBrainz mirror down) the problem is the stack's, not the
+album's, so the retries carry on without using up its attempts. Import it by hand or delete it. If there is no staged audio
+to move, or the move itself fails, the album is parked in place instead and stays
+wanted; a force import retries parked albums.
+
 So an album parked for review staged **complete**, and the log line says so. A
 "missing tracks" verdict there means beets disagrees with our tracklist — a different
 pressing, or no confident release match — which is a judgement call for you.
@@ -710,14 +721,15 @@ without being accounted back to the wanted list.
 ### Storage reaper
 
 A force import is something you ask for. The **reaper** is the same idea on a
-timer, and it deletes rather than files: it exists because four directories fill
-up on their own and are otherwise only ever emptied by hand.
+timer, and it deletes rather than files: it exists because five places fill up
+on their own and are otherwise only ever emptied by hand.
 
 | What | Where | What the reaper does |
 |---|---|---|
 | Albums the library already holds | `duplicates_dir` | Deletes them. With `delete_duplicates` on (the default) nothing new arrives here at all — this clears what the old behaviour left. |
 | Surplus audio pulled out of staged albums | `dupe_quarantine_dir` | Deletes it. Quarantine is what makes a wrong call recoverable; `reap_min_age` is how long that lasts. |
 | Entries holding no audio at all | the slskd download dir | Deletes them, after offering every *real* album folder to beets first. |
+| Import leftovers holding no audio | `.staging/<album_id>/` in the download dir | Deletes them. A successful import already deletes its own leftovers (cover art, `.nfo`, `.cue`, `.log` beets did not claim); this clears anything that clean-up missed. Never a folder with audio in it, and never one an in-flight import owns. |
 | Empty directories slskd left behind | the slskd **incomplete** dir | Deletes them, with `rmdir` so a directory that is not actually empty cannot go. Off unless `[Slskd] incomplete_dir` is set — see [The incomplete dir](#the-incomplete-dir). |
 
 The download dir is handled in two phases, and the split is the point.

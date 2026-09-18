@@ -236,8 +236,15 @@ def _run_continuous():
         # The continuous stream is one long stats run; open it before recovery so
         # the recovered outcomes recorded via stats_record_grab aren't dropped.
         soularr.stats_start_run()
-        # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
-        in_flight = soularr.recover_pending_imports(in_flight)
+        # Phase 4.8: imports a prior run left journaled "importing" are NOT
+        # re-driven here. They stay in in_flight, and the windowed driver's first
+        # orphan pass (monitor._redrive_orphaned_imports) re-drives them on its
+        # first poll -- on import threads, so beets batches them, and with the
+        # driver already polling downloads and renewing claims. recover_pending_
+        # imports did them one at a time before the stream started: a restart
+        # with 20 staged albums spent ~10 minutes importing serially with nothing
+        # else running. Parked albums are still named on every start.
+        soularr.report_parked_imports()
         wanted = soularr.collect_wanted_records()
         try:
             failed = soularr.run_grab_cycle(wanted, in_flight, continuous=True)

@@ -1,7 +1,7 @@
 """
 Periodic reclamation of the storage the import pipeline leaves behind.
 
-Four things accumulate for ever without an operator emptying them by hand:
+Five things accumulate for ever without an operator emptying them by hand:
 
   1. `duplicates_dir` — whole albums beets refused because the library ALREADY
      holds the release. Nothing reviews these, and nothing ever deletes them.
@@ -17,6 +17,9 @@ Four things accumulate for ever without an operator emptying them by hand:
      behind for ever — one pair per album this stack has ever downloaded. Swept
      only where the operator has mounted that volume in and set
      `[Slskd] incomplete_dir`; it is not visible to Soularr by default.
+  5. Audio-free `.staging/<album_id>/` dirs nothing claims — the cover/nfo/cue/log
+     an import left when its own clean-up did not run. Never a dir with audio in
+     it: a staged album is an import's business, or the review queue's.
 
 This module is the ONLY code in Soularr that deletes audio without an operator
 asking, so it is built to refuse rather than to guess:
@@ -578,6 +581,104 @@ def reap_untracked_downloads(grab_list, cutoff):
     return report
 
 
+def _staging_claims(grab_list):
+    """Album ids (as the str .staging names them by) the journal or a live import
+    thread still holds. Everything under .staging/<id>/ for these is in use."""
+    ids = {str(aid) for aid in (grab_list or {})}
+    with soularr.grab_list_lock:
+        ids |= {str(aid) for aid in soularr._import_owned}
+    return ids
+
+
+def reap_staging_residue(grab_list, cutoff):
+    """
+    Delete .staging/<album_id>/ dirs that hold no audio and nothing claims.
+
+    What a finished import leaves behind when its own clean-up
+    (importer._discard_import_leftovers) could not run or did not finish: the
+    cover art, .nfo, .cue and .log beets did not claim, and the empty scope dir
+    around them. Litter from before that clean-up existed lands here too.
+    `discover_residue` skips .staging, and nothing else looks inside it.
+
+    A scope dir is removed only when ALL of these hold, and each is a refusal
+    rather than a guess:
+
+      - no journal entry and no live import thread names its album id -- an
+        import that has made its staging folder but not yet moved a track looks
+        exactly like residue;
+      - it provably holds no audio (`_holds_audio` is False, not None). A staged
+        album with audio is an import's business, or the review queue's;
+      - its newest mtime predates `cutoff`;
+      - the journal, RE-READ immediately before deleting, still does not name it.
+        A pass runs for minutes after discovery while the stack keeps importing.
+
+    Returns {"removed", "bytes", "errors"}.
+    """
+    report = {"removed": 0, "bytes": 0, "errors": 0}
+    if not soularr.slskd_download_dir:
+        return report
+    root = os.path.join(soularr.slskd_download_dir, soularr.importer.STAGING_SUBDIR)
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return report
+    except OSError:
+        logger.exception("Reaper: could not list the staging dir %s.", root)
+        report["errors"] += 1
+        return report
+    protected = soularr.protected_dirs()
+    claimed = _staging_claims(grab_list)
+    found = []
+    for name in names:
+        path = os.path.join(root, name)
+        if name in claimed or soularr._path_key(path) in protected:
+            continue
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        audio = _holds_audio(path)
+        if audio is None:
+            logger.warning(
+                "Reaper: could not read %s, so whether it still holds audio is "
+                "unknown; keeping it.", path)
+            report["errors"] += 1
+            continue
+        if audio:
+            continue
+        newest = _newest_mtime(path)
+        if newest is None:
+            logger.warning("Reaper: could not read the age of %s; keeping it.", path)
+            report["errors"] += 1
+            continue
+        if newest > cutoff:
+            continue
+        found.append(path)
+    if not found:
+        return report
+    try:
+        # Raises on a corrupt journal rather than returning {} -- see run_pass.
+        claimed = _staging_claims(
+            soularr.load_grab_list(soularr.grab_list_file_path))
+    except Exception:
+        logger.exception(
+            "Reaper: the grab list could not be re-read, so none of the %d "
+            "leftover staging dir(s) were removed this pass.", len(found))
+        report["errors"] += 1
+        return report
+    for path in found:
+        if os.path.basename(path) in claimed:
+            logger.info(
+                "Reaper: %s was claimed by an import during this pass; leaving it.",
+                path)
+            continue
+        size = _remove(path, "staging")
+        if size is None:
+            report["errors"] += 1
+            continue
+        report["removed"] += 1
+        report["bytes"] += size
+    return report
+
+
 def run_pass(grab_list=None, now=None):
     """
     One full sweep: duplicates, then quarantine, then the download dir.
@@ -605,6 +706,7 @@ def run_pass(grab_list=None, now=None):
         "downloads_imported": 0, "downloads_parked": 0,
         "downloads_duplicate": 0, "downloads_failed": 0,
         "downloads_removed": 0, "downloads_bytes": 0,
+        "staging_removed": 0, "staging_bytes": 0,
         "errors": 0, "interrupted": False, "skipped": None,
         "finished_at": now,
     }
@@ -650,6 +752,17 @@ def run_pass(grab_list=None, now=None):
             report["skipped"] = "grab list unreadable"
 
     if grab_list is not None:
+        # Before the download-dir sweep: this one is cheap, and that one can last
+        # hours and be interrupted by shutdown.
+        try:
+            part = soularr.reaper.reap_staging_residue(grab_list, cutoff)
+        except Exception:
+            logger.exception("Reaper: the staging sweep failed.")
+            report["errors"] += 1
+        else:
+            report["staging_removed"] = part["removed"]
+            report["staging_bytes"] = part["bytes"]
+            report["errors"] += part["errors"]
         try:
             part = soularr.reaper.reap_untracked_downloads(grab_list, cutoff)
         except Exception:
@@ -664,13 +777,15 @@ def run_pass(grab_list=None, now=None):
             report["skipped"] = part["skipped"]
 
     reclaimed = (report["duplicates_bytes"] + report["quarantine_bytes"]
-                 + report["downloads_bytes"])
+                 + report["downloads_bytes"] + report["staging_bytes"])
     logger.info(
         "Reaper finished: %d duplicate album(s), %d quarantined file(s), %d "
-        "untracked download(s), %d empty incomplete dir(s) removed; %d salvaged "
-        "into the library, %d parked for review. %.2f GB reclaimed, %d error(s).",
+        "untracked download(s), %d staging leftover(s), %d empty incomplete "
+        "dir(s) removed; %d salvaged into the library, %d parked for review. "
+        "%.2f GB reclaimed, %d error(s).",
         report["duplicates_removed"], report["quarantine_removed"],
-        report["downloads_removed"], report["incomplete_removed"],
+        report["downloads_removed"], report["staging_removed"],
+        report["incomplete_removed"],
         report["downloads_imported"], report["downloads_parked"],
         reclaimed / 1_000_000_000, report["errors"],
     )

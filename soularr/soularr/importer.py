@@ -604,6 +604,90 @@ def write_audio_tags(album_data):
             logger.exception(f"Error writing tags for: {file['import_path']}")
 
 
+def staging_folder_for(album_data):
+    """Where process_completed_album stages `album_data`:
+    <download_dir>/.staging/<album_id>/<Artist - Title (Year) [Type]>.
+
+    Derived from the album record alone, so a path that was never journaled (the
+    import worker's copy carries import_folder; the journal does not) can still be
+    found by anything that only has the journal entry -- the attempt ceiling in
+    count_failed_import_attempt is one.
+    """
+    release_type = album_data.get("release_type", "Album")
+    folder_name = album_data["artist"] + " - " + album_data["title"]
+    # Year may be blank when the source record had no releaseDate — skip the
+    # empty "()" segment in that case.
+    if album_data.get("year"):
+        folder_name += " (" + album_data["year"] + ")"
+    if release_type and release_type != "Album":
+        folder_name += f" [{release_type}]"
+    import_folder_name = soularr.sanitize_folder_name(folder_name)
+    # Scoped by album id, because distinct Seekr albums can produce identical
+    # "Artist - Title (Year)" strings (duplicate release rows; titles that sanitize
+    # together). Sharing one staging folder mixes their tracks -- each album's own
+    # completeness check still passes, so both reach beets holding the union, and
+    # whichever parks first relocates the folder out from under the other.
+    #
+    # It is a PARENT directory rather than a suffix so the folder's basename is
+    # unchanged: beets logs that basename, soularr.review resolves against it, and the
+    # parked/processed folder inherits it.
+    album_scope = str(album_data.get("album_id") or "_")
+    return os.path.join(
+        soularr.slskd_download_dir, STAGING_SUBDIR, album_scope, import_folder_name)
+
+
+def _remove_scope_dir(import_folder_fullpath):
+    """Drop the per-album .staging/<album_id>/ dir once its album folder has gone.
+
+    Best-effort and non-recursive, so it is a no-op if anything was left behind,
+    and only ever a directory that sits directly under .staging.
+    """
+    scope_dir = os.path.dirname(import_folder_fullpath)
+    if os.path.basename(os.path.dirname(scope_dir)) == STAGING_SUBDIR:
+        try:
+            os.rmdir(scope_dir)
+        except OSError:
+            pass
+
+
+def _discard_import_leftovers(import_folder_fullpath):
+    """Delete what a successful import left in its staging folder.
+
+    beets moves the tracks and leaves whatever it did not claim -- cover art,
+    .nfo, .cue, .log, scans -- and the staging dir is hidden from every pipeline
+    and skipped by the reaper's download-dir sweep, so nothing else would ever
+    remove it. The album is in the library; these are litter.
+
+    Refuses rather than guesses, like every automated deletion here: audio still
+    present, or a tree whose contents could not be read (reaper._holds_audio's
+    None -- unknown is never "no audio"), keeps the folder, and _safe_to_delete
+    has the last word. Whatever this leaves, the reaper's staging sweep retries.
+    """
+    if not os.path.isdir(import_folder_fullpath):
+        return
+    audio = soularr.reaper._holds_audio(import_folder_fullpath)
+    if audio is None:
+        logger.warning(
+            "Could not read %s, so whether it still holds audio is unknown; "
+            "leaving its leftovers for the reaper.", import_folder_fullpath)
+        return
+    if audio:
+        logger.warning(
+            "Audio is still in %s after beets reported it imported; leaving it "
+            "in place rather than deleting it.", import_folder_fullpath)
+        return
+    if not soularr._safe_to_delete(import_folder_fullpath):
+        return
+    try:
+        shutil.rmtree(import_folder_fullpath)
+    except OSError:
+        logger.warning(
+            "Could not remove the import leftovers in %s; the reaper retries.",
+            import_folder_fullpath, exc_info=True)
+        return
+    logger.debug("Removed the import leftovers in %s", import_folder_fullpath)
+
+
 def process_completed_album(album_data, failed_grab, recovering=False):
     # THE MID-FLIGHT FENCE. The claim on this album could not be renewed, so
     # Seekr may already have handed it to another stack. Importing is the
@@ -645,26 +729,7 @@ def process_completed_album(album_data, failed_grab, recovering=False):
         )
         return
     release_type = album_data.get("release_type", "Album")
-    folder_name = album_data["artist"] + " - " + album_data["title"]
-    # Year may be blank when the source record had no releaseDate — skip the
-    # empty "()" segment in that case.
-    if album_data["year"]:
-        folder_name += " (" + album_data["year"] + ")"
-    if release_type and release_type != "Album":
-        folder_name += f" [{release_type}]"
-    import_folder_name = soularr.sanitize_folder_name(folder_name)
-    # Scoped by album id, because distinct Seekr albums can produce identical
-    # "Artist - Title (Year)" strings (duplicate release rows; titles that sanitize
-    # together). Sharing one staging folder mixes their tracks -- each album's own
-    # completeness check still passes, so both reach beets holding the union, and
-    # whichever parks first relocates the folder out from under the other.
-    #
-    # It is a PARENT directory rather than a suffix so the folder's basename is
-    # unchanged: beets logs that basename, soularr.review resolves against it, and the
-    # parked/processed folder inherits it.
-    album_scope = str(album_data.get("album_id") or "_")
-    import_folder_fullpath = os.path.join(
-        soularr.slskd_download_dir, STAGING_SUBDIR, album_scope, import_folder_name)
+    import_folder_fullpath = staging_folder_for(album_data)
     # An import interrupted before this change staged into the old location
     # (download_dir/<name>). Its path is journaled in grab_list.json, so honour it on
     # a recovery pass rather than staging into an empty new folder and concluding a
@@ -705,13 +770,7 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     else:
         soularr._import_with_music_tag(album_data, import_folder_fullpath, release_type)
     # The per-album scope dir is empty once the tail relocated the album folder out.
-    # Best-effort and non-recursive, so it is a no-op if anything was left behind.
-    scope_dir = os.path.dirname(import_folder_fullpath)
-    if os.path.basename(os.path.dirname(scope_dir)) == STAGING_SUBDIR:
-        try:
-            os.rmdir(scope_dir)
-        except OSError:
-            pass
+    _remove_scope_dir(import_folder_fullpath)
 
 
 def _drop_from_wanted(album_data, disposition):
@@ -799,6 +858,7 @@ def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     # clear it here because the album leaves grab_list before the end-of-cycle
     # denylist reconciliation ever sees it.
     soularr.clear_search_denylist_entry(album_data["album_id"])
+    record_import_success()
     _drop_from_wanted(album_data, "imported")
 
 
@@ -886,6 +946,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         )
         soularr.stats_record_grab(album_data, "duplicate")
         soularr.clear_search_denylist_entry(album_data["album_id"])
+        record_import_success()
         _drop_from_wanted(album_data, "already in the beets library")
         return
     if outcome == "needs_review":
@@ -950,22 +1011,22 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         # The download itself succeeded (only the autotag is pending), so the
         # search-failure tally is stale — same clearing as a full import.
         soularr.clear_search_denylist_entry(album_data["album_id"])
+        record_import_success()
         _drop_from_wanted(album_data, "parked for review")
         return
     # outcome == "imported": beets moved+tagged the album into processed_dir. Only
     # non-audio leftovers (nfo/artwork beets didn't claim) may remain in the staging
-    # folder; drop it if empty, otherwise leave the leftovers rather than fail.
+    # folder, and they are deleted. A leftover that cannot be removed never fails
+    # the import -- the reaper's staging sweep retries it.
     album_data["import_folder"] = soularr.processed_dir or import_folder_fullpath
-    try:
-        os.rmdir(import_folder_fullpath)
-    except OSError:
-        pass
+    _discard_import_leftovers(import_folder_fullpath)
     logger.info(
         f"Imported with beets: {album_data['artist']} - {album_data['title']} "
         f"({release_type}) -> {soularr.processed_dir}"
     )
     soularr.stats_record_grab(album_data, "imported")
     soularr.clear_search_denylist_entry(album_data["album_id"])
+    record_import_success()
     _drop_from_wanted(album_data, "imported")
 
 
@@ -979,23 +1040,69 @@ def has_pending_imports(loaded):
                for entry in (loaded or {}).values())
 
 
+def record_import_success():
+    """Note that an album got all the way through the import machinery.
+
+    Called by every import tail that reaches a terminal outcome by importing --
+    into the library, into beets' review queue, or found already in the library.
+    NOT by the attempt ceiling's own move to review, which is a failure.
+    """
+    with soularr.grab_list_lock:
+        soularr._import_success_count += 1
+
+
+def import_health_mark():
+    """[process token, successful imports so far] -- see _import_success_count.
+
+    A list, not a tuple, so it round-trips through the JSON journal unchanged.
+    """
+    with soularr.grab_list_lock:
+        return [soularr._import_process_token, soularr._import_success_count]
+
+
 def count_failed_import_attempt(entry, album_id, where, exc):
     """Count one failed re-drive; park the album once retrying is pointless.
 
-    Returns True if the album was parked, in which case the caller must leave the
-    entry in the journal (parked, not pending) rather than dropping it.
+    Returns True once retrying is over, in which case the caller must drop the
+    entry from the live journal: the album is either in review or in the parked
+    store, and left journaled it would be re-driven on every pass.
 
-    Deliberately does NOT touch the wanted list, the failure list, the denylist or
-    the download blocklist, and does not delete a single byte. An import that
-    keeps raising says nothing about whether the album is obtainable -- the same
-    reasoning that makes claim abandonment not a failure. The bytes stay for the
-    operator (or the orphan sweep), and the album stays wanted.
+    At the ceiling, an album whose audio is STAGED goes to needs_review_dir and
+    off the wanted list (_send_staged_album_for_review) -- a human finishes it,
+    like any album beets could not match. Otherwise it is parked in place, as it
+    always was.
+
+    Neither touches the failure list, the denylist or the download blocklist, and
+    neither deletes a single byte. An import that keeps raising says nothing about
+    whether the album is obtainable -- the same reasoning that makes claim
+    abandonment not a failure. A park in place leaves the bytes for the operator
+    (or the orphan sweep) and the album wanted.
 
     The local claim is dropped WITHOUT a network call: a parked album is not being
     imported, so renewing its lease for the rest of the daemon's life would hold
     work away from the rest of the fleet. Seekr's reaper expires it, leaving the
     album wanted, which is exactly the intended end state.
     """
+    # Only a failure the stack could have avoided counts. If no album has got
+    # through the import machinery since this one last failed IN THIS PROCESS,
+    # everything is failing -- a full disk, beets or the MusicBrainz mirror down --
+    # and the fault is not the album's. Counting it would, once the outage had
+    # lasted MAX_IMPORT_RECOVERY_ATTEMPTS retry intervals, send every staged album
+    # to review and off the wanted list: a permanent verdict on a transient
+    # cause. The first failure after a (re)start always counts, which is exactly
+    # the once-per-start counting this ceiling had before the driver retried.
+    mark = soularr.import_health_mark()
+    previous = entry.get("import_failure_mark")
+    entry["import_failure_mark"] = mark
+    if previous == mark:
+        logger.warning(
+            f"Import of album {soularr.album_label(entry, album_id)} failed again "
+            f"({exc!r}), but no album has imported since its last failure, so "
+            f"this looks like a stack-wide problem rather than this album's; not "
+            f"counted toward the {MAX_IMPORT_RECOVERY_ATTEMPTS}-attempt limit "
+            f"(still {entry.get('import_attempts', 0)}). Retrying next {where}."
+        )
+        return False
     attempts = entry.get("import_attempts", 0) + 1
     entry["import_attempts"] = attempts
     if attempts < MAX_IMPORT_RECOVERY_ATTEMPTS:
@@ -1006,6 +1113,8 @@ def count_failed_import_attempt(entry, album_id, where, exc):
             f"marked importing to retry next {where}."
         )
         return False
+    if _send_staged_album_for_review(entry, album_id, attempts, exc):
+        return True
     # Built as a copy and committed to the store BEFORE the journal entry is
     # disowned. The caller removes a parked album from the live journal, so if the
     # store could not be written and this still reported success, the album would
@@ -1034,6 +1143,48 @@ def count_failed_import_attempt(entry, album_id, where, exc):
         f"force import to un-park it."
     )
     soularr.claims.untrack([album_id])
+    return True
+
+
+def _send_staged_album_for_review(entry, album_id, attempts, exc):
+    """At the attempt ceiling, hand a STAGED album to a human in needs_review_dir.
+
+    Parking in place left the audio in .staging/<album_id>/, which no pipeline and
+    no person looks at, holding disk the gate's resume threshold counts. Retrying
+    is exhausted, so the album goes where a human finishes albums Soularr could
+    not: the review queue, beside beets' unmatched ones. And it leaves the wanted
+    list, exactly as a beets needs-review park does -- kept wanted, it would be
+    downloaded again while the first copy waits in review.
+
+    Returns True when the album is in review and out of Soularr's hands (the
+    caller drops it from the journal, and it is NOT written to the parked store:
+    there is nothing left to un-park). False means "park it in place as before":
+    no review dir configured, nothing staged (the failure came before staging, so
+    the files are still in the download dir), no audio in the staged folder, or
+    the move failed. An album must never end up in neither place.
+    """
+    if not soularr.needs_review_dir:
+        return False
+    album = dict(entry, album_id=album_id)
+    try:
+        folder = staging_folder_for(album)
+    except (KeyError, TypeError):
+        return False
+    if not os.path.isdir(folder) or soularr.reaper._holds_audio(folder) is not True:
+        return False
+    parked = soularr.park_album_for_review(album, folder)
+    if parked is None:
+        # _relocate_album_folder has logged why; the folder is untouched.
+        return False
+    _remove_scope_dir(folder)
+    logger.error(
+        f"MOVED album {soularr.album_label(entry, album_id)} to review at "
+        f"{parked} after {attempts} failed import attempts (last error: "
+        f"{exc!r}). It is out of Soularr's hands and off the wanted list: import "
+        f"it by hand with `beet import`, or delete it."
+    )
+    soularr.stats_record_grab(album, "needs_review")
+    _drop_from_wanted(album, "parked for review")
     return True
 
 
@@ -1079,7 +1230,9 @@ def recover_pending_imports(loaded):
     removed from `loaded` so it isn't also resumed as an in-flight download. Only an
     unexpected crash leaves it marked "importing" for the next start to retry.
 
-    Called right beside reconcile_in_flight on every start (run-once and daemon).
+    Called right beside reconcile_in_flight on every run-once start and every
+    discrete daemon cycle. NOT by the continuous stream, which hands these albums
+    to the windowed driver's orphan pass instead (daemon._run_continuous).
     Mutates and returns `loaded`.
     """
     # BEFORE the empty-journal early return, not after. A stack with one parked

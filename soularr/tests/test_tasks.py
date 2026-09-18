@@ -217,6 +217,71 @@ class TestJournalHalf:
         s.tasks.run_journal_half(grab_list)
         assert driven == [2]
 
+    def test_owns_each_album_while_importing_it(self, s, monkeypatch):
+        """The pass runs on its own thread beside the driver's orphan re-drive.
+        Unowned, the orphan pass would see the same "importing" album mid-import
+        and import it a second time."""
+        seen = {}
+
+        def fake_process(ad, failed, recovering=False):
+            seen[ad["album_id"]] = set(s._import_owned)
+
+        monkeypatch.setattr(s, "process_completed_album", fake_process)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        s.tasks.run_journal_half({1: self._entry(), 2: self._entry()})
+        assert seen == {1: {1}, 2: {2}}
+        assert s._import_owned == set()
+
+    def test_releases_ownership_when_the_import_raises(self, s, monkeypatch, tmp_path):
+        s.parked_imports_file_path = str(tmp_path / "parked.json")
+
+        def boom(ad, failed, recovering=False):
+            raise RuntimeError("beets exploded")
+
+        monkeypatch.setattr(s, "process_completed_album", boom)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry()}
+        s.tasks.run_journal_half(grab_list)
+        assert s._import_owned == set()
+        assert grab_list[1]["import_attempts"] == 1
+
+    def test_skips_an_album_claimed_after_the_pass_began(self, s, monkeypatch):
+        """`pending` is read once; an album the orphan pass claims while an earlier
+        album is importing must still be skipped when its turn comes."""
+        driven = []
+
+        def fake_process(ad, failed, recovering=False):
+            driven.append(ad["album_id"])
+            if ad["album_id"] == 1:
+                s._import_owned.add(2)       # the orphan pass takes album 2
+
+        monkeypatch.setattr(s, "process_completed_album", fake_process)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        s.tasks.run_journal_half({1: self._entry(), 2: self._entry()})
+        assert driven == [1]
+
+    def test_imports_a_copy_never_the_live_entry(self, s, monkeypatch, tmp_path):
+        """process_completed_album writes to the entry and its file dicts with no
+        lock, while the poll loop deep-copies the journal under grab_list_lock.
+        On the live entry that is "dictionary changed size during iteration"."""
+        s.parked_imports_file_path = str(tmp_path / "parked.json")
+        live = {}
+
+        def fake_process(ad, failed, recovering=False):
+            live["same"] = ad is grab_list[1]
+            live["files_same"] = ad["files"][0] is grab_list[1]["files"][0]
+            ad["import_folder"] = "/x"
+            ad["files"][0]["import_path"] = "/x/a.flac"
+            raise RuntimeError("still broken")
+
+        monkeypatch.setattr(s, "process_completed_album", fake_process)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry(files=[{"filename": "a.flac"}])}
+        s.tasks.run_journal_half(grab_list)
+        assert live == {"same": False, "files_same": False}
+        assert "import_folder" not in grab_list[1]
+        assert grab_list[1]["files"] == [{"filename": "a.flac"}]
+
     def test_terminal_entries_are_removed_from_the_grab_list(self, s, monkeypatch):
         monkeypatch.setattr(s, "process_completed_album",
                             lambda ad, failed, recovering=False: None)

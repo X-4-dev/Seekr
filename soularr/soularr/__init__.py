@@ -15,6 +15,7 @@ which reads/patches `soularr.<name>` — working unchanged after the split.
 that other modules call as `soularr._name`).
 """
 import logging
+import os
 import threading
 
 # Shared third-party/stdlib modules are exposed as attributes of this package so
@@ -450,6 +451,15 @@ grab_list_lock = threading.Lock()
 # already importing — the drain normally empties this set first, so it matters
 # only on the drain-timeout path where stragglers may still be running.
 _import_owned = set()
+# Import health, for the attempt ceiling (importer.count_failed_import_attempt):
+# how many albums this process has got through the import machinery, and a token
+# naming the process. A retry failure counts toward the ceiling only if the count
+# has moved since that album's previous failure -- when EVERY import is failing
+# (full disk, beets or the MB mirror down) the fault is the stack's, not the
+# album's, and counting it would send every staged album to review. Guarded by
+# grab_list_lock.
+_import_success_count = 0
+_import_process_token = os.urandom(8).hex()
 # Guards the immediate search-failure handling (denylist read/increment/save,
 # failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
@@ -569,8 +579,12 @@ from soularr.search import (  # noqa: E402,F401
 from soularr.monitor import (  # noqa: E402,F401
     _STUCK_WINDOW_POLLS,
     POLL_INTERVAL_SECONDS,
+    ORPHAN_IMPORT_RETRY_SECONDS,
     _poll_cycle,
     _run_threaded_import,
+    _launch_import,
+    _redrive_orphaned_imports,
+    _count_redrive_failure,
     _release_album_load,
     _apply_not_started_grace,
     _mark_queue_wedged,
