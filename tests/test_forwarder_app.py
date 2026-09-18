@@ -142,6 +142,16 @@ class ForwarderTest(unittest.TestCase):
         self.assertEqual(len(self.mirror.calls), 1)
         self.assertIn("unknown", self.metrics.render())
 
+    def test_unknown_shape_logs_its_query_string(self):
+        with self.assertLogs("forwarder", "INFO") as logs:
+            _call(self.app, "/ws/2/release", "artist=Portishead&fmt=json")
+        self.assertIn("qs=artist=Portishead&fmt=json", logs.output[-1])
+
+    def test_known_shapes_do_not_log_their_query_string(self):
+        with self.assertLogs("forwarder", "INFO") as logs:
+            _call(self.app, f"/ws/2/release/{MBID}", "inc=recordings")
+        self.assertNotIn("qs=", logs.output[-1])
+
     def test_mirror_status_is_passed_through(self):
         self.mirror.status = 404
         status, _ = _call(self.app, f"/ws/2/release/{MBID}", "")

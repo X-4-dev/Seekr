@@ -121,7 +121,10 @@ answering 503 and each attempt costs the caller a full backoff. Worst case is no
 
 ## Deploying
 
-On the mirror box, from a checkout of this repo:
+On the mirror box the deployed copy is **plain files in `/opt/mb-forwarder`, not a git
+checkout** (only `forwarder/` and `sources/{__init__,_lanes}.py`). Copy changed files
+there, strip CRLF, and keep the server's own `DEFAULT_USER_AGENT` line in
+`forwarder/config.py`. Then, from that directory:
 
 ```bash
 docker compose -f forwarder/docker-compose.yml up -d --build
@@ -154,9 +157,30 @@ The three worth watching:
 - **`mbf_rate_limit_hits`** — 429s, the only signal that the upstream rate is too high,
   because beets retries 429s six times silently and "no errors in the log" proves nothing.
 
-`mbf_upstream_busy` counts musicbrainz.org's 503 "server busy". Expect it near zero;
-sustained values say something about upstream's health, not about your rate, and it must
-never be treated as a rate-limit signal.
+`mbf_upstream_busy` counts musicbrainz.org's 503 "server busy". It is **their load
+shedding, not our rate**: the response carries `x-ratelimit-zone: search` or `global`
+and `retry-after: 0`, and paced single probes get it too. It is **not rare**: 12–25% of
+searches on 2026-09-18. `mbf_upstream_shed{zone=…}` splits it by zone. It must never be
+treated as a rate-limit signal.
+
+`mbf_upstream_retry{status=…}` counts the attempts urllib3 retried inside a fetch, which a
+final 200 would otherwise hide. A status is a number, or an error name such as
+`ReadTimeoutError`.
+
+## Reading the log
+
+Every upstream fetch logs one line that attributes its time:
+
+```
+upstream route=lane status=200 attempts=2 retried=ReadTimeoutError zone=- wait_ms=0 fetch_ms=6940 bytes=6154 error=-
+```
+
+`wait_ms` is our own queueing and pacing. `fetch_ms` is the proxy plus musicbrainz.org,
+retries included. Requests of `unknown` shape also log their query string (`qs=`), since
+nothing else identifies them.
+
+Logs rotate at 50 MB × 5 (`logging:` in the compose file). The daemon default had no
+rotation. The search cache prunes expired rows at startup and hourly.
 
 ## Tests
 

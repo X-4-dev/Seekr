@@ -2,8 +2,9 @@
 
 Two limiters, doing different jobs:
 
-  * per-lane (sources._lanes.RateLimiter) protects MusicBrainz's PER-IP budget;
-    each lane pins to one exit IP behind the connection-bound proxy.
+  * per-lane (a GlobalLimiter at 1 req/s, one per lane) protects MusicBrainz's
+    PER-IP budget; each lane pins to one exit IP behind the connection-bound
+    proxy.
   * GlobalLimiter protects the AGGREGATE, across every client. It is not
     redundant: the proxy pool is shared with Seekr's Discogs and Deezer clients,
     which this process cannot see.
@@ -15,6 +16,8 @@ OUTSIDE the global ceiling on purpose -- it is a different source IP with its ow
 
 from __future__ import annotations
 
+import logging
+import math
 import threading
 import time
 from typing import Callable, Optional, Tuple
@@ -23,7 +26,9 @@ import requests
 
 from forwarder.config import Config
 from forwarder.metrics import Metrics
-from sources._lanes import Lane, LanePool, RateLimiter, bounded_retry, build_session
+from sources._lanes import Lane, LanePool, bounded_retry, build_session
+
+log = logging.getLogger(__name__)
 
 # Timeouts are config (MBF_CONNECT_TIMEOUT / MBF_READ_TIMEOUT, and
 # MBF_REQUEST_TIMEOUT for the whole body). They are bounded by the CLIENT's
@@ -34,17 +39,43 @@ from sources._lanes import Lane, LanePool, RateLimiter, bounded_retry, build_ses
 # escape lock, the body read -- used to be able to block forever, and a thread
 # blocked here leaves its client waiting on a silent socket.
 
-# Mirrors sources/musicbrainz.py:_RATE_PROFILE_PER_LANE exactly. MB's floor is
-# 1 req/s per source IP and each lane pins to one IP, so pacing the lane paces
-# the IP. headroom=0 because MB sends no remaining-calls hint. RateLimiter takes
-# keyword arguments only.
-_PER_LANE_RATE = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
+# MB's floor is 1 req/s per source IP and each lane pins to one IP, so pacing
+# the lane paces the IP.
+#
+# NOT Seekr's RateLimiter, deliberately. That one sleeps min_sleep on EVERY
+# acquire, idle or not -- fine for a background sync, but here it put a full
+# second in front of every search a client was waiting on (measured on the
+# mirror box, 2026-09-18). GlobalLimiter spaces grants by the same interval
+# and lets the first one on an idle lane go at once.
+_PER_LANE_RATE_PER_S = 1.0
 
 # Answered when THIS service refuses (no lane or escape slot came free in time),
 # as distinct from musicbrainz.org's own 503. Deliberately not counted as
 # upstream_busy: nothing was sent upstream.
 _BUSY_BODY = b'{"error":"forwarder busy, retry"}'
 _TIMEOUT_BODY = b'{"error":"upstream timed out"}'
+
+
+def _retry_history(resp) -> list:
+    """What urllib3 retried before this response: statuses, or error names.
+
+    requests exposes it on resp.raw.retries. Absent on test fakes; empty when
+    the first attempt was the answer.
+    """
+    retries = getattr(getattr(resp, "raw", None), "retries", None)
+    out = []
+    for h in getattr(retries, "history", None) or ():
+        if h.status is not None:
+            out.append(str(h.status))
+        else:
+            out.append(type(h.error).__name__ if h.error else "error")
+    return out
+
+
+def _describe(exc: BaseException) -> str:
+    """The innermost cause: ReadTimeoutError, say, rather than ConnectionError."""
+    inner = exc.args[0] if exc.args else None
+    return type(getattr(inner, "reason", None) or exc).__name__
 
 
 class GlobalLimiter:
@@ -66,7 +97,7 @@ class GlobalLimiter:
         self._lock = threading.Lock()
         self._next_at = 0.0
 
-    def acquire(self, max_wait: float) -> bool:
+    def acquire(self, max_wait: float = math.inf) -> bool:
         with self._lock:
             now = self._now()
             slot = max(now, self._next_at)
@@ -85,7 +116,7 @@ class Upstream:
         cfg: Config,
         metrics: Metrics,
         session_factory: Optional[Callable[[Optional[str]], requests.Session]] = None,
-        rate_limiter_factory: Optional[Callable[[], RateLimiter]] = None,
+        rate_limiter_factory: Optional[Callable[[], object]] = None,
     ) -> None:
         self._cfg = cfg
         self._metrics = metrics
@@ -94,7 +125,10 @@ class Upstream:
         # Same shape as BaseClient's rate_limiter_factory: one FRESH limiter per
         # lane, never a shared one, because a lane's pacing must track its own
         # exit IP. Injectable so tests need not sleep a real second per request.
-        make_limiter = rate_limiter_factory or (lambda: RateLimiter(**_PER_LANE_RATE))
+        # Anything with a no-argument acquire() will do.
+        make_limiter = rate_limiter_factory or (
+            lambda: GlobalLimiter(_PER_LANE_RATE_PER_S)
+        )
         lanes = [
             Lane(session=make(cfg.proxy_url), limiter=make_limiter())
             for _ in range(max(1, cfg.lane_count))
@@ -142,7 +176,8 @@ class Upstream:
             try:
                 with self._pool.borrow(timeout=self._cfg.queue_max_wait) as lane:
                     lane.limiter.acquire()
-                    status, body = self._fetch(
+                    queued = time.monotonic() - started
+                    status, body, info = self._fetch(
                         lane.session, url, query_string, deadline
                     )
             except TimeoutError:
@@ -163,32 +198,54 @@ class Upstream:
                 return 503, _BUSY_BODY
             try:
                 self._direct_limiter.acquire()
-                status, body = self._fetch(self._direct, url, query_string, deadline)
+                queued = time.monotonic() - started
+                status, body, info = self._fetch(
+                    self._direct, url, query_string, deadline
+                )
             finally:
                 self._direct_lock.release()
             route = "direct"
 
         self._metrics.incr("upstream", route=route, status=str(status))
+        for retried in info["retried"]:
+            self._metrics.incr("upstream_retry", status=retried)
         if status == 429:
             # ONLY 429 counts toward the collapse threshold.
             self._metrics.incr("rate_limit_hits")
         elif status == 503:
-            # musicbrainz.org's "server busy". RARE in normal operation -- expect
-            # this counter near zero -- but when upstream wobbles it hits every
-            # exit IP equally, so it is their load and not our per-IP rate. The
-            # session's status_forcelist has already retried it by the time a 503
+            # musicbrainz.org's "server busy" -- their LOAD SHEDDING, not our
+            # rate. It carries `x-ratelimit-zone: search` or `global` with
+            # `retry-after: 0`, and hits paced single probes too. NOT rare:
+            # ~12-25% of searches on 2026-09-18. The session's
+            # status_forcelist has already retried it by the time a 503
             # reaches here. It must NOT feed the 429-collapse: cutting lanes
-            # would reduce retries in flight for a problem that is not ours.
+            # would do nothing for a problem that is not ours.
             self._metrics.incr("upstream_busy")
+            if info["zone"]:
+                self._metrics.incr("upstream_shed", zone=info["zone"])
+        # One line per upstream fetch, so a slow search can be attributed:
+        # wait_ms is our own queueing and pacing, fetch_ms is musicbrainz.org
+        # plus the proxy, and retried= lists the attempts urllib3 made, which
+        # a final 200 would otherwise hide.
+        log.info(
+            "upstream route=%s status=%s attempts=%d retried=%s zone=%s "
+            "wait_ms=%d fetch_ms=%d bytes=%d error=%s",
+            route, status, 1 + len(info["retried"]),
+            ",".join(info["retried"]) or "-", info["zone"] or "-",
+            int(queued * 1000), int(info["fetch_s"] * 1000), len(body),
+            info["error"] or "-",
+        )
         return status, body
 
     def _fetch(
         self, session: requests.Session, url: str, query_string: str,
         deadline: float,
-    ) -> Tuple[int, bytes]:
+    ) -> Tuple[int, bytes, dict]:
+        info = {"retried": [], "zone": None, "fetch_s": 0.0, "error": None}
         self._metrics.enter_flight()
+        started = time.monotonic()
         try:
-            remaining = max(0.1, deadline - time.monotonic())
+            remaining = max(0.1, deadline - started)
             resp = session.get(
                 url,
                 params=query_string,
@@ -202,21 +259,28 @@ class Upstream:
                 # long as the peer liked.
                 stream=True,
             )
+            info["retried"] = _retry_history(resp)
+            info["zone"] = (getattr(resp, "headers", None) or {}).get(
+                "x-ratelimit-zone"
+            )
             try:
                 chunks = []
                 for chunk in resp.iter_content(64 * 1024):
                     chunks.append(chunk)
                     if time.monotonic() > deadline:
                         self._metrics.incr("upstream_deadline")
-                        return 504, _TIMEOUT_BODY
-                return resp.status_code, b"".join(chunks)
+                        info["error"] = "deadline"
+                        return 504, _TIMEOUT_BODY, info
+                return resp.status_code, b"".join(chunks), info
             finally:
                 # Returns a fully-read connection to the pool; drops a
                 # half-read one, which must never be reused.
                 resp.close()
-        except (requests.RequestException, OSError):
-            return 502, b'{"error":"upstream unreachable"}'
+        except (requests.RequestException, OSError) as exc:
+            info["error"] = _describe(exc)
+            return 502, b'{"error":"upstream unreachable"}', info
         finally:
+            info["fetch_s"] = time.monotonic() - started
             self._metrics.exit_flight()
 
     def close(self) -> None:

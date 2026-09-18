@@ -10,6 +10,13 @@ services:
       dockerfile: forwarder/Dockerfile
     container_name: mb-forwarder
     restart: unless-stopped
+    # The daemon default is json-file with NO rotation, and this service logs a
+    # line per request (~30k/day). Bounded to 250 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     # Tailnet address ONLY. Never 0.0.0.0 -- Docker's DNAT is evaluated before
     # ufw's INPUT chain, so a container published on all interfaces is
     # internet-reachable even though ufw defaults to deny.

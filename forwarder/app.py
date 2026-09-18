@@ -108,9 +108,11 @@ class Forwarder:
 
         self._metrics.incr("requests", shape=shape.value, route=route)
         log.info(
-            "client=%s shape=%s route=%s status=%s ms=%d path=%s",
+            "client=%s shape=%s route=%s status=%s ms=%d path=%s%s",
             client, shape.value, route, status,
             int((time.monotonic() - started) * 1000), path,
+            # An unrecognised shape is only diagnosable with its parameters.
+            f" qs={query_string[:200]}" if shape is Shape.UNKNOWN else "",
         )
         return self._respond(start_response, status, body, "application/json")
 
@@ -222,10 +224,44 @@ def build_server(cfg: Config, app) -> _ThreadingWSGIServer:
         # server thread forever.
         timeout = cfg.client_socket_timeout
 
+        def log_message(self, *args):
+            # Forwarder.__call__ already logs every request, with shape, route
+            # and timing. This line duplicated each one: ~900k extra lines per
+            # fortnight on the mirror box.
+            pass
+
     return make_server(
         cfg.listen_host, cfg.listen_port, app,
         server_class=_ThreadingWSGIServer, handler_class=_Handler,
     )
+
+
+PRUNE_INTERVAL = 3600
+
+
+def start_pruner(cache, interval: float = PRUNE_INTERVAL, stop=None) -> threading.Thread:
+    """Prune the search cache now, then every `interval` seconds.
+
+    SearchCache.prune() existed but nothing called it: on the mirror box on
+    2026-09-18 the cache held 27,853 rows / 393 MB, 44% of them expired and
+    never removed. Freed pages are reused by later inserts, so the file stops
+    growing without needing a VACUUM.
+    """
+    stop = stop or threading.Event()
+
+    def loop():
+        while True:
+            try:
+                removed = cache.prune()
+                log.info("cache prune removed=%d", removed)
+            except Exception:
+                log.exception("cache prune failed")
+            if stop.wait(interval):
+                return
+
+    t = threading.Thread(target=loop, name="mbf-prune", daemon=True)
+    t.start()
+    return t
 
 
 def main() -> None:
@@ -237,6 +273,7 @@ def main() -> None:
     cache = SearchCache(cfg.cache_path, cfg.cache_ttl_positive, cfg.cache_ttl_negative)
     upstream = Upstream(cfg, metrics)
     app = Forwarder(cfg, cache, upstream, metrics)
+    start_pruner(cache)
     log.info(
         "forwarder listening on %s:%s mirror=%s lanes=%d rate=%.2f/s "
         "request_timeout=%.1fs",
