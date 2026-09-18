@@ -1,6 +1,11 @@
 """beettiming: record where a `beet import` spends its wall-clock time.
 
-Diagnostics only. It changes no matching, tagging or file behaviour. It writes one
+Diagnostics, plus one guard: every `requests` call that has no timeout (or a None
+part, as python3-discogs-client's `(None, None)`) gets `http_timeout`, default
+(10, 30) seconds. Without that, a TLS handshake that stalls blocks the metadata
+lookup and so the whole import, forever (docs/handoff-beets-hang.md). A timed-out
+source returns no candidates for that album; the import goes on. Otherwise it
+changes no matching, tagging or file behaviour. It writes one
 JSON line per timed span to `beettiming.path` (default
 `<beets config dir>/beettiming.jsonl`); `beettiming_report.py`, beside this file,
 reads that back.
@@ -72,6 +77,7 @@ _state = {
     "meta_written": False,
     "installed": False,
     "disabled": False,    # set on the first write failure
+    "http_timeout": None,  # (connect, read) for requests calls that set none
 }
 # The album currently in the lookup stage. That stage is ONE pipeline thread, so
 # there is at most one. beets fans each lookup out to metadata sources on a fresh
@@ -489,6 +495,46 @@ def _source_wrapper(plugin_name, method, orig):
     return _mark(wrapper)
 
 
+def _with_default_timeout(timeout, default):
+    """`timeout` with every missing part filled from `default` (connect, read).
+
+    A None part means "block forever": python3-discogs-client sends
+    `(None, None)` unless told otherwise, and one TLS handshake to
+    api.discogs.com that never finished hung a whole import for hours
+    (docs/handoff-beets-hang.md). `(None, None)` is truthy, so each part is
+    checked. The connect part is the one that bounds the handshake: urllib3
+    sets it on the socket before wrapping it in TLS. Explicit values are kept,
+    and so is anything that isn't None or a 2-tuple (a urllib3 Timeout, say).
+    """
+    if default is None:
+        return timeout
+    if timeout is None:
+        return default
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        connect, read = timeout
+        return (default[0] if connect is None else connect,
+                default[1] if read is None else read)
+    return timeout
+
+
+def _parse_http_timeout(value):
+    """The `http_timeout` setting as (connect, read) seconds, or None for off.
+    Accepts `[connect, read]` or one number for both. Raises ValueError."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, (list, tuple)):
+        if len(value) != 2:
+            raise ValueError("http_timeout wants [connect, read], got %r" % (value,))
+        parsed = (float(value[0]), float(value[1]))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        parsed = (float(value), float(value))
+    else:
+        raise ValueError("http_timeout wants [connect, read] or a number, got %r" % (value,))
+    if min(parsed) <= 0:
+        raise ValueError("http_timeout must be positive, got %r" % (value,))
+    return parsed
+
+
 def _install_http():
     try:
         import requests
@@ -500,6 +546,11 @@ def _install_http():
     if not _wrapped(orig_send):
         @functools.wraps(orig_send)
         def send(self, request, **kwargs):
+            # Before anything else, redirects included: this is what keeps a
+            # stalled peer from hanging the import. It must not depend on the
+            # timing output working.
+            kwargs["timeout"] = _with_default_timeout(kwargs.get("timeout"),
+                                                      _state["http_timeout"])
             # Redirects re-enter Session.send; time the outermost call only.
             if getattr(_local, "in_http", False):
                 return orig_send(self, request, **kwargs)
@@ -674,12 +725,22 @@ class BeetTimingPlugin(BeetsPlugin):
             "path": "",
             # Checked once at start-up. One older generation is kept as <path>.1.
             "max_bytes": 200 * 1024 * 1024,
+            # (connect, read) seconds for any requests call made with no timeout
+            # or a None part. null turns it off. Raise read, not connect, if
+            # slow-but-working servers start timing out.
+            "http_timeout": [10, 30],
         })
         path = self.config["path"].as_str() or os.path.join(
             beets.config.config_dir(), "beettiming.jsonl"
         )
         _state["path"] = os.path.expanduser(path)
         _state["max_bytes"] = self.config["max_bytes"].get(int)
+        try:
+            _state["http_timeout"] = _parse_http_timeout(self.config["http_timeout"].get())
+        except (TypeError, ValueError) as exc:
+            # A typo must not switch the hang protection off.
+            _state["http_timeout"] = (10.0, 30.0)
+            self._log.warning("beettiming: {}; using [10, 30]", exc)
         # Installed once every plugin has loaded, so their listeners, import stages
         # and metadata sources all exist to be wrapped.
         self.register_listener("pluginload", self._install)

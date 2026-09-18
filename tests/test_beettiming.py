@@ -413,3 +413,144 @@ def test_image_work_is_recorded(imported):
         assert image["err"] == "RuntimeError"
     else:
         assert "err" not in image
+
+
+# ------------------------------------------------ http_timeout (docs/handoff-beets-hang.md)
+
+# A TLS server that accepts the TCP connection and then never answers the
+# ClientHello: the state api.discogs.com left a production import in for 2h13m.
+# Runs in a subprocess so the requests patch never leaks into this process.
+STALLED_HANDSHAKE = r'''
+import json, socket, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import discogs_client
+import beettiming
+
+held = []
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(8)
+def accept():
+    while True:
+        conn, _ = listener.accept()
+        held.append(conn)  # never read, never written, never closed
+threading.Thread(target=accept, daemon=True).start()
+
+def lookup(out):
+    client = discogs_client.Client("beettiming-test/1")
+    client._base_url = "https://127.0.0.1:%d" % listener.getsockname()[1]
+    t0 = time.monotonic()
+    try:
+        client.release(5332317).title
+        out["result"] = "returned"
+    except BaseException as exc:
+        out["exc"] = exc
+    out["secs"] = time.monotonic() - t0
+
+report = {}
+# Unpatched: the lookup is still stuck in the handshake after 3s.
+before = {}
+t = threading.Thread(target=lookup, args=(before,), daemon=True)
+t.start()
+t.join(3)
+report["unpatched_stuck"] = t.is_alive()
+
+# Read 30s: if the handshake ends in ~1s, the CONNECT part is what bounds it.
+beettiming._state["http_timeout"] = (1.0, 30.0)
+beettiming._install_http()
+after = {}
+t = threading.Thread(target=lookup, args=(after,), daemon=True)
+t.start()
+t.join(15)
+report["patched_stuck"] = t.is_alive()
+exc = after.get("exc")
+report["exc"] = type(exc).__name__ if exc is not None else after.get("result")
+report["secs"] = after.get("secs")
+# What beets' discogs plugin catches and turns into "no match" for the album.
+from beetsplug.discogs import CONNECTION_ERRORS
+report["beets_catches"] = isinstance(exc, CONNECTION_ERRORS)
+import requests
+report["is_timeout"] = isinstance(exc, requests.exceptions.Timeout)
+print(json.dumps(report))
+'''
+
+
+def test_a_stalled_tls_handshake_times_out_instead_of_hanging(tmp_path):
+    pytest.importorskip("discogs_client")
+    script = tmp_path / "stall.py"
+    script.write_text(STALLED_HANDSHAKE, encoding="utf-8")
+    out = subprocess.run([sys.executable, str(script), str(PLUGS)],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report["unpatched_stuck"], report  # the test reproduces the hang
+    assert not report["patched_stuck"], report
+    # urllib3 2.x reports a handshake timeout as a ReadTimeout, but the elapsed
+    # time shows the connect value (1s, not 30s) is the one that applied.
+    assert report["is_timeout"], report
+    assert report["secs"] < 10, report
+    assert report["beets_catches"], report
+
+
+def _beettiming():
+    sys.path.insert(0, str(PLUGS))
+    try:
+        import beettiming
+    finally:
+        sys.path.remove(str(PLUGS))
+    return beettiming
+
+
+@pytest.mark.parametrize("given, expected", [
+    (None, (10, 30)),
+    ((None, None), (10, 30)),         # truthy, and exactly what discogs_client sends
+    ((5, None), (5, 30)),
+    ((None, 60), (10, 60)),
+    ((3, 4), (3, 4)),
+    (7, 7),
+])
+def test_missing_timeout_parts_are_filled_and_explicit_ones_kept(given, expected):
+    assert _beettiming()._with_default_timeout(given, (10, 30)) == expected
+
+
+def test_timeout_default_off_leaves_timeout_alone():
+    assert _beettiming()._with_default_timeout((None, None), None) == (None, None)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ([10, 30], (10.0, 30.0)),
+    (20, (20.0, 20.0)),
+    (None, None),
+    (False, None),
+])
+def test_http_timeout_setting_parses(value, expected):
+    assert _beettiming()._parse_http_timeout(value) == expected
+
+
+@pytest.mark.parametrize("value", [[1, 2, 3], "ten", [0, 30], -1, True])
+def test_bad_http_timeout_setting_is_rejected(value):
+    with pytest.raises((ValueError, TypeError)):
+        _beettiming()._parse_http_timeout(value)
+
+
+def test_plugin_reads_http_timeout_and_a_typo_keeps_the_guard_on(tmp_path):
+    script = tmp_path / "cfg.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import beets, beettiming\n"
+        "out = []\n"
+        "for v in ([5, 45], None, 'oops'):\n"
+        "    beets.config['beettiming']['http_timeout'] = v\n"
+        "    beettiming.BeetTimingPlugin()\n"
+        "    out.append(beettiming._state['http_timeout'])\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    env = {**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"}
+    out = subprocess.run([sys.executable, str(script), str(PLUGS)], env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == [[5, 45], None, [10, 30]]
