@@ -1,0 +1,96 @@
+directory: /mnt/data/music
+library: /home/debian/beets/library.db
+
+plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics
+
+import:
+    move: yes
+    copy: no
+    write: yes
+    from_scratch: no
+    incremental: no
+    incremental_skip_later: no
+    resume: yes
+    default_action: skip
+    incomplete: no
+    languages: en
+
+duplicates:
+    merge: yes
+    delete: yes
+
+musicbrainz:
+    host: 100.64.10.3:5001
+    https: no
+    ratelimit: 4
+    ratelimit_interval: 1
+    extra_tags: []
+    genres: no
+    genres_tag: genre
+    languages: en
+    external_ids:
+        discogs: yes
+        bandcamp: yes
+        spotify: yes
+        deezer: yes
+        beatport: yes
+        tidal: yes
+    data_source_mismatch_penalty: 0
+    search_limit: 5
+
+deezer:
+    search_query_ascii: no
+    data_source_mismatch_penalty: 1
+    search_limit: 5
+
+discogs:
+    user_token: XXXXXXXXXXXXX
+    index_tracks: no
+    featured_string: Feat.
+    data_source_mismatch_penalty: 0.5
+    search_limit: 5
+
+per_disc_numbering: yes
+
+threaded: yes
+
+match:
+    strong_rec_thresh: 0.2
+    distance_weights:
+        data_source: 0.2
+        artist: 0.8
+        tracks: 1.0
+        missing_tracks: 99.0
+        unmatched_tracks: 99.0
+        album: 1.0
+        year: 0.7
+        album_id: 2.0
+        track_id: 2.0
+        medium: 0.2
+
+lyrics:
+    auto: yes
+    fallback: ''
+    dist_thresh: 0.20
+    sources: [irclib] #, genius]
+    synced: no
+    # genius_api_keys_file: ~/beets/genius_keys.txt
+
+
+fetchart:
+    midwidth: 400
+    enforce_ratio: 10px
+    sources:
+      - itunes
+      - lastfm
+      - spotify
+      - amazon
+      - coverart
+    lastfm_key: XXXXXXXXXXXXX
+
+embedart:
+    auto: yes
+    ifempty: yes
+
+paths:
+    default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title
