@@ -33,7 +33,7 @@
     <label class="field field-narrow"
            title="Skip album folders whose audio is unchanged since the last successful scan. Reacts to filesystem changes only — a folder that matched nothing is always retried.">
       <span>Incremental</span>
-      <input type="checkbox" name="incremental">
+      <input type="checkbox" name="incremental" checked>
     </label>
     <label class="field field-narrow"
            title="Resolve and add artists the library does not hold yet. Turn this off to reconcile only what is already here. Much faster — but not free: a folder whose files carry artist ids still resolves them, so it can bind to a row the library already holds.">
@@ -65,7 +65,7 @@
     <label class="field field-narrow"
            title="How many artist folders to process at once. The scan resolves artists through the same rate-limited sources the sync uses, so this bounds how hard one operation leans on a shared pool — it is not a machine-capacity number.">
       <span>Workers</span>
-      <input type="number" name="workers" value="1" min="1" max="{{ max_workers }}">
+      <input type="number" name="workers" value="8" min="1" max="{{ max_workers }}">
     </label>
     <label class="field field-narrow"
            title="Record every album that matched no row, so the report can list them. Costs a little memory on a large collection.">
