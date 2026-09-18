@@ -1,0 +1,535 @@
+"""beettiming: record where a `beet import` spends its wall-clock time.
+
+Diagnostics only. It changes no matching, tagging or file behaviour. It writes one
+JSON line per timed span to `beettiming.path` (default
+`<beets config dir>/beettiming.jsonl`); `beettiming_report.py`, beside this file,
+reads that back.
+
+Drop this file into any install's `pluginpath` and add `beettiming` to `plugins:`.
+It is written for beets 2.12.0 (the version every install here pins). A future
+beets that renames a hook loses that one kind of span; it must never fail an import.
+
+What is timed, and why it has to be read with the pipeline in mind:
+
+  kind "task"      one importer stage for one album: `lookup` (candidate search),
+                   `choose` (includes time a human spends at an interactive
+                   prompt), `duplicate_check`, `library_add`, `files` (move + write
+                   + the `import_task_files` listeners, e.g. scrub) and `finalize`.
+  kind "stage"     a plugin's own import stage (lyrics, fetchart, lastgenre...).
+  kind "listener"  one plugin's handler for one event (scrub on import_task_files...).
+  kind "source"    one metadata source's `candidates` etc. for one album. beets 2.12
+                   runs the sources CONCURRENTLY, so an album's lookup takes as long
+                   as its slowest source, not the sum of them.
+  kind "item"      `move` / `write` of one file (parent says who asked: the
+                   importer's `files` stage or a listener such as scrub).
+  kind "http"      one requests call, outermost only: `ms` includes any client-side
+                   rate-limit sleep; `wire_ms` is time inside the transport adapter
+                   (urllib3's own retries included). A Discogs 429 backoff shows as
+                   repeated 429 lines with sleeps between them.
+  kind "session"   the whole `beet import` run.
+
+With `threaded: yes` (the default) the importer is a pipeline: each stage has its
+own thread, so album N+1's lookup overlaps album N's file work. Stage times do not
+add up to wall time. The stage whose busy time is closest to the wall time is the
+bottleneck; that is what the report computes.
+
+Every record carries `self_ms` (its time minus its children's on the same thread)
+and `parent`, so nested spans are never counted twice.
+"""
+
+import functools
+import itertools
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+
+import beets
+from beets.plugins import BeetsPlugin
+
+_local = threading.local()
+_seq = itertools.count(1)
+_emit_lock = threading.Lock()
+_state = {
+    "writer": None,       # opened lazily, so `beet ls` never creates the file
+    "path": None,
+    "max_bytes": 0,
+    "run": uuid.uuid4().hex[:8],
+    "meta_written": False,
+    "installed": False,
+}
+# The album currently in the lookup stage. That stage is ONE pipeline thread, so
+# there is at most one. beets fans each lookup out to metadata sources on a fresh
+# ThreadPoolExecutor, whose threads cannot see the lookup thread's locals; source
+# spans fall back to this.
+_lookup_task = [None]
+
+_ITEM_ATTRS = ("move", "try_write")
+_SOURCE_METHODS = (
+    "candidates", "item_candidates", "album_for_id", "track_for_id",
+    "albums_for_ids", "tracks_for_ids",
+)
+# (method, span name). Wrapped on every task class that defines the method itself.
+_TASK_METHODS = (
+    ("lookup_candidates", "lookup"),
+    ("choose_match", "choose"),
+    ("add", "library_add"),
+    ("manipulate_files", "files"),
+    ("finalize", "finalize"),
+)
+
+
+# --------------------------------------------------------------------------- output
+
+
+class _Writer:
+    def __init__(self, path, max_bytes):
+        # Rotate only at start-up, never mid-run: one run's records stay in one file.
+        if max_bytes and os.path.exists(path):
+            try:
+                if os.path.getsize(path) >= max_bytes:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._fh = open(path, "a", encoding="utf-8")
+
+    def write(self, line):
+        self._fh.write(line + "\n")
+        self._fh.flush()
+
+
+def _meta():
+    try:
+        plugin_names = [p.name for p in beets.plugins.find_plugins()]
+    except Exception:
+        plugin_names = None
+    return {
+        "kind": "meta",
+        "run": _state["run"],
+        "t": round(time.time(), 3),
+        "pid": os.getpid(),
+        "argv": sys.argv[1:],
+        "beets": getattr(beets, "__version__", None),
+        "plugins": plugin_names,
+        "threaded": _cfg_bool("threaded"),
+        "import": {
+            k: _cfg_bool("import", k)
+            for k in ("move", "copy", "write", "quiet", "autotag")
+        },
+    }
+
+
+def _cfg_bool(*keys):
+    try:
+        view = beets.config
+        for k in keys:
+            view = view[k]
+        return view.get(bool)
+    except Exception:
+        return None
+
+
+def _emit(record):
+    """Write one record. Never raises: telemetry must not fail an import."""
+    try:
+        with _emit_lock:
+            if _state["writer"] is None:
+                if not _state["path"]:
+                    return
+                _state["writer"] = _Writer(_state["path"], _state["max_bytes"])
+            if not _state["meta_written"]:
+                _state["meta_written"] = True
+                _state["writer"].write(json.dumps(_meta(), default=str))
+            _state["writer"].write(json.dumps(record, ensure_ascii=False, default=str))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------- spans
+
+
+def _stack():
+    stack = getattr(_local, "stack", None)
+    if stack is None:
+        stack = _local.stack = []
+    return stack
+
+
+def _task_ref(task):
+    """(seq, path) for an import task, stable for the task's lifetime."""
+    if task is None:
+        return None
+    try:
+        seq = getattr(task, "_bt_seq", None)
+        if seq is None:
+            seq = next(_seq)
+            task._bt_seq = seq
+        paths = getattr(task, "paths", None) or []
+        if paths:
+            raw = paths[0]
+        else:
+            item = getattr(task, "item", None)
+            raw = getattr(item, "path", None) or getattr(task, "toppath", None) or b""
+        path = os.fsdecode(raw) if isinstance(raw, bytes) else str(raw)
+        return (seq, path)
+    except Exception:
+        return None
+
+
+@contextmanager
+def _span(kind, name, plugin=None, task=None, **extra):
+    """Time the body. Exceptions from the body propagate unchanged."""
+    stack = _stack()
+    parent = stack[-1] if stack else None
+    ref = _task_ref(task) if task is not None else None
+    if ref is None and parent is not None:
+        ref = parent["task"]
+    if ref is None and kind == "source":
+        ref = _lookup_task[0]
+    frame = {"name": name if kind != "listener" else f"{plugin}:{name}",
+             "task": ref, "child_ms": 0.0, "extra": dict(extra)}
+    stack.append(frame)
+    t0 = time.time()
+    p0 = time.perf_counter()
+    err = None
+    try:
+        yield frame
+    except BaseException as exc:
+        err = type(exc).__name__
+        raise
+    finally:
+        ms = (time.perf_counter() - p0) * 1000.0
+        stack.pop()
+        try:
+            if parent is not None:
+                parent["child_ms"] += ms
+            rec = {
+                "kind": kind,
+                "name": name,
+                "run": _state["run"],
+                "t": round(t0, 3),
+                "ms": round(ms, 2),
+                "self_ms": round(max(ms - frame["child_ms"], 0.0), 2),
+                "thread": threading.current_thread().name,
+            }
+            if plugin:
+                rec["plugin"] = plugin
+            if parent is not None:
+                rec["parent"] = parent["name"]
+            if ref is not None:
+                rec["task"], rec["album"] = ref
+            if err:
+                rec["err"] = err
+            rec.update(frame["extra"])
+            _emit(rec)
+        except Exception:
+            pass
+
+
+def _mark(fn):
+    fn._bt_wrapped = True
+    return fn
+
+
+def _wrapped(fn):
+    return getattr(fn, "_bt_wrapped", False)
+
+
+# ----------------------------------------------------------------------- installers
+
+
+def _install_task_methods():
+    from beets.importer import tasks as tasks_mod
+
+    for klass in vars(tasks_mod).values():
+        if not (isinstance(klass, type) and issubclass(klass, tasks_mod.BaseImportTask)):
+            continue
+        for attr, span_name in _TASK_METHODS:
+            orig = klass.__dict__.get(attr)
+            if orig is None or _wrapped(orig):
+                continue
+            setattr(klass, attr, _task_wrapper(orig, span_name))
+
+
+def _task_wrapper(orig, span_name):
+    @functools.wraps(orig)
+    def wrapper(self, *args, **kwargs):
+        with _span("task", span_name, task=self) as frame:
+            if span_name == "lookup":
+                _lookup_task[0] = frame["task"]
+            try:
+                result = orig(self, *args, **kwargs)
+            finally:
+                if span_name == "lookup":
+                    _lookup_task[0] = None
+            if span_name == "lookup":
+                _describe_lookup(self, frame)
+            elif span_name == "choose":
+                frame["extra"]["action"] = _enum_name(getattr(self, "choice_flag", None))
+            elif span_name == "files":
+                frame["extra"]["n_items"] = len(getattr(self, "old_paths", None) or [])
+            return result
+    return _mark(wrapper)
+
+
+def _describe_lookup(task, frame):
+    try:
+        candidates = list(getattr(task, "candidates", None) or [])
+        frame["extra"]["n_candidates"] = len(candidates)
+        frame["extra"]["n_items"] = len(getattr(task, "items", None) or [])
+        frame["extra"]["rec"] = _enum_name(getattr(task, "rec", None))
+        if candidates:
+            info = getattr(candidates[0], "info", None)
+            frame["extra"]["best_source"] = getattr(info, "data_source", None)
+    except Exception:
+        pass
+
+
+def _enum_name(value):
+    return getattr(value, "name", None) or (str(value) if value is not None else None)
+
+
+def _install_duplicate_check():
+    from beets.importer import stages
+
+    orig = getattr(stages, "_resolve_duplicates", None)
+    if orig is None or _wrapped(orig):
+        return
+
+    @functools.wraps(orig)
+    def wrapper(session, task):
+        with _span("task", "duplicate_check", task=task):
+            return orig(session, task)
+
+    # stages.user_query looks the name up in module globals at call time.
+    stages._resolve_duplicates = _mark(wrapper)
+
+
+def _install_items():
+    from beets.library import Item
+
+    for attr in _ITEM_ATTRS:
+        orig = getattr(Item, attr, None)
+        if orig is None or _wrapped(orig):
+            continue
+        setattr(Item, attr, _item_wrapper(orig, "write" if attr == "try_write" else attr))
+
+
+def _item_wrapper(orig, span_name):
+    @functools.wraps(orig)
+    def wrapper(self, *args, **kwargs):
+        with _span("item", span_name):
+            return orig(self, *args, **kwargs)
+    return _mark(wrapper)
+
+
+def _install_session():
+    from beets.importer import ImportSession
+
+    orig = ImportSession.__dict__.get("run")
+    if orig is None or _wrapped(orig):
+        return
+
+    @functools.wraps(orig)
+    def wrapper(self, *args, **kwargs):
+        with _span("session", "import"):
+            return orig(self, *args, **kwargs)
+
+    ImportSession.run = _mark(wrapper)
+
+
+def _install_listeners(own_plugin):
+    listeners = BeetsPlugin.listeners
+    for event, handlers in list(listeners.items()):
+        if event == "pluginload":
+            continue
+        for i, handler in enumerate(handlers):
+            handlers[i] = _listener_wrapper(event, handler, own_plugin)
+
+    # A plugin that registers a listener after load (some do, lazily).
+    orig_register = BeetsPlugin.register_listener
+    if _wrapped(orig_register):
+        return
+
+    @functools.wraps(orig_register)
+    def register_listener(self, event, func):
+        orig_register(self, event, func)
+        if event == "pluginload":
+            return
+        handlers = BeetsPlugin.listeners[event]
+        if handlers:
+            handlers[-1] = _listener_wrapper(event, handlers[-1], own_plugin)
+
+    BeetsPlugin.register_listener = _mark(register_listener)
+
+
+def _listener_wrapper(event, handler, own_plugin):
+    if _wrapped(handler):
+        return handler
+    raw = getattr(handler, "__wrapped__", handler)
+    owner = getattr(raw, "__self__", None)
+    if owner is own_plugin:
+        return handler
+    plugin_name = getattr(owner, "name", None) or getattr(raw, "__module__", "?")
+    func_name = getattr(raw, "__name__", "?")
+
+    def wrapper(**kwargs):
+        with _span("listener", event, plugin=plugin_name, task=kwargs.get("task"),
+                   func=func_name):
+            return handler(**kwargs)
+
+    wrapper.__name__ = func_name
+    return _mark(wrapper)
+
+
+def _install_plugin_stages(own_plugin):
+    for plugin in beets.plugins.find_plugins():
+        if plugin is own_plugin:
+            continue
+        for attr in ("early_import_stages", "import_stages"):
+            stages = getattr(plugin, attr, None)
+            if not stages:
+                continue
+            setattr(plugin, attr, [_stage_wrapper(plugin.name, f) for f in stages])
+
+
+def _stage_wrapper(plugin_name, func):
+    if _wrapped(func):
+        return func
+    func_name = getattr(func, "__name__", "?")
+
+    # Plain (session, task) signature, and deliberately no functools.wraps: beets
+    # inspects a stage's argspec to decide which arguments it may pass.
+    def wrapper(session, task):
+        with _span("stage", func_name, plugin=plugin_name, task=task):
+            return func(session, task)
+
+    wrapper.__name__ = func_name
+    return _mark(wrapper)
+
+
+def _install_sources():
+    try:
+        from beets.metadata_plugins import find_metadata_source_plugins
+        sources = find_metadata_source_plugins()
+    except Exception:
+        return
+    for plugin in sources:
+        for method in _SOURCE_METHODS:
+            orig = getattr(plugin, method, None)
+            if orig is None or _wrapped(orig):
+                continue
+            setattr(plugin, method, _source_wrapper(plugin.name, method, orig))
+
+
+def _source_wrapper(plugin_name, method, orig):
+    @functools.wraps(orig)
+    def wrapper(*args, **kwargs):
+        with _span("source", method, plugin=plugin_name) as frame:
+            result = orig(*args, **kwargs)
+            # Generators do their work while iterated: drain inside the span, or
+            # it would time only the call that created the generator.
+            if result is not None and not isinstance(result, (list, tuple, dict)) \
+                    and hasattr(result, "__iter__") and not hasattr(result, "items"):
+                result = list(result)
+            if isinstance(result, list):
+                frame["extra"]["n"] = len(result)
+            return result
+    return _mark(wrapper)
+
+
+def _install_http():
+    try:
+        import requests
+        from requests.adapters import HTTPAdapter
+    except Exception:
+        return
+
+    orig_send = requests.Session.send
+    if not _wrapped(orig_send):
+        @functools.wraps(orig_send)
+        def send(self, request, **kwargs):
+            # Redirects re-enter Session.send; time the outermost call only.
+            if getattr(_local, "in_http", False):
+                return orig_send(self, request, **kwargs)
+            _local.in_http = True
+            _local.wire = [0.0, 0]
+            try:
+                parts = urlsplit(request.url)
+                # Path only: query strings can carry tokens (Discogs does).
+                with _span("http", parts.hostname or "?", method=request.method,
+                           path=(parts.path or "")[:160]) as frame:
+                    try:
+                        response = orig_send(self, request, **kwargs)
+                        frame["extra"]["status"] = response.status_code
+                        return response
+                    finally:
+                        frame["extra"]["wire_ms"] = round(_local.wire[0], 2)
+                        frame["extra"]["attempts"] = _local.wire[1]
+            finally:
+                _local.in_http = False
+                _local.wire = None
+
+        requests.Session.send = _mark(send)
+
+    orig_adapter_send = HTTPAdapter.send
+    if not _wrapped(orig_adapter_send):
+        @functools.wraps(orig_adapter_send)
+        def adapter_send(self, request, *args, **kwargs):
+            p0 = time.perf_counter()
+            try:
+                return orig_adapter_send(self, request, *args, **kwargs)
+            finally:
+                wire = getattr(_local, "wire", None)
+                if wire is not None:
+                    wire[0] += (time.perf_counter() - p0) * 1000.0
+                    wire[1] += 1
+
+        HTTPAdapter.send = _mark(adapter_send)
+
+
+# --------------------------------------------------------------------------- plugin
+
+
+class BeetTimingPlugin(BeetsPlugin):
+    def __init__(self):
+        super().__init__()
+        self.config.add({
+            "path": "",
+            # Checked once at start-up. One older generation is kept as <path>.1.
+            "max_bytes": 200 * 1024 * 1024,
+        })
+        path = self.config["path"].as_str() or os.path.join(
+            beets.config.config_dir(), "beettiming.jsonl"
+        )
+        _state["path"] = os.path.expanduser(path)
+        _state["max_bytes"] = self.config["max_bytes"].get(int)
+        # Installed once every plugin has loaded, so their listeners, import stages
+        # and metadata sources all exist to be wrapped.
+        self.register_listener("pluginload", self._install)
+
+    def _install(self, **_kwargs):
+        if _state["installed"]:
+            return
+        _state["installed"] = True
+        for install in (
+            _install_task_methods,
+            _install_duplicate_check,
+            _install_items,
+            _install_session,
+            lambda: _install_listeners(self),
+            lambda: _install_plugin_stages(self),
+            _install_sources,
+            _install_http,
+        ):
+            try:
+                install()
+            except Exception as exc:  # one broken hook must not cost the others
+                self._log.warning("beettiming: could not install a hook: {}", exc)
