@@ -24,8 +24,18 @@ What is timed, and why it has to be read with the pipeline in mind:
                    importer's `files` stage or a listener such as scrub).
   kind "http"      one requests call, outermost only: `ms` includes any client-side
                    rate-limit sleep; `wire_ms` is time inside the transport adapter
-                   (urllib3's own retries included). A Discogs 429 backoff shows as
-                   repeated 429 lines with sleeps between them.
+                   (urllib3's own retries included). `rl` holds the response's
+                   rate-limit headers (Discogs' remaining budget, MusicBrainz's
+                   x-ratelimit-*, Retry-After).
+  kind "http_body" a STREAMED response body read after the call returned (fetchart
+                   downloads cover images this way): bytes and read time. Emitted
+                   when the body is exhausted or dropped. Its time is also inside
+                   the caller's span.
+  kind "sleep"     a deliberate time.sleep: Discogs' 429 backoff
+                   (`discogs_client.backoff`) and beets' own rate limiter among
+                   them. `requested_ms` is what the caller asked for.
+  kind "image"     one ArtResizer call (get_size, resize, reformat, compare...), with
+                   the backend (PIL or ImageMagick, which runs a subprocess per call).
   kind "session"   the whole `beet import` run.
 
 With `threaded: yes` (the default) the importer is a pipeline: each stage has its
@@ -72,6 +82,14 @@ _lookup_task = [None]
 # `write`, not `try_write`: try_write calls write, and some callers (the patched
 # lyrics plugin) call write directly.
 _ITEM_ATTRS = ("move", "write")
+_IMAGE_METHODS = (
+    "resize", "deinterlace", "get_size", "get_format", "reformat", "compare",
+    "write_metadata",
+)
+# Response headers worth keeping, matched case-insensitively by prefix.
+_RATELIMIT_HEADERS = ("x-discogs-ratelimit", "x-ratelimit", "retry-after", "ratelimit")
+# Modules whose own `from time import sleep` copy is swapped for the timed one.
+_SLEEP_MODULE_PREFIXES = ("beets", "beetsplug", "discogs_client")
 _SOURCE_METHODS = (
     "candidates", "item_candidates", "album_for_id", "track_for_id",
     "albums_for_ids", "tracks_for_ids",
@@ -224,27 +242,33 @@ def _span(kind, name, plugin=None, task=None, **extra):
         try:
             if parent is not None:
                 parent["child_ms"] += ms
-            rec = {
-                "kind": kind,
-                "name": name,
-                "run": _state["run"],
-                "t": round(t0, 3),
-                "ms": round(ms, 2),
-                "self_ms": round(max(ms - frame["child_ms"], 0.0), 2),
-                "thread": threading.current_thread().name,
-            }
-            if plugin:
-                rec["plugin"] = plugin
-            if parent is not None:
-                rec["parent"] = parent["name"]
-            if ref is not None:
-                rec["task"], rec["album"] = ref
-            if err:
-                rec["err"] = err
-            rec.update(frame["extra"])
-            _emit(rec)
+            _emit(_record(kind, name, t0, ms, ms - frame["child_ms"], plugin,
+                          parent["name"] if parent is not None else None, ref, err,
+                          frame["extra"]))
         except Exception:
             pass
+
+
+def _record(kind, name, t0, ms, self_ms, plugin, parent_name, ref, err, extra):
+    rec = {
+        "kind": kind,
+        "name": name,
+        "run": _state["run"],
+        "t": round(t0, 3),
+        "ms": round(ms, 2),
+        "self_ms": round(max(self_ms, 0.0), 2),
+        "thread": threading.current_thread().name,
+    }
+    if plugin:
+        rec["plugin"] = plugin
+    if parent_name is not None:
+        rec["parent"] = parent_name
+    if ref is not None:
+        rec["task"], rec["album"] = ref
+    if err:
+        rec["err"] = err
+    rec.update(extra)
+    return rec
 
 
 def _mark(fn):
@@ -489,6 +513,9 @@ def _install_http():
                     try:
                         response = orig_send(self, request, **kwargs)
                         frame["extra"]["status"] = response.status_code
+                        limits = _ratelimit_headers(response)
+                        if limits:
+                            frame["extra"]["rl"] = limits
                         return response
                     finally:
                         frame["extra"]["wire_ms"] = round(_local.wire[0], 2)
@@ -513,6 +540,128 @@ def _install_http():
                     wire[1] += 1
 
         HTTPAdapter.send = _mark(adapter_send)
+
+    orig_iter_content = requests.Response.iter_content
+    if not _wrapped(orig_iter_content):
+        @functools.wraps(orig_iter_content)
+        def iter_content(self, *args, **kwargs):
+            chunks = orig_iter_content(self, *args, **kwargs)
+            # Inside Session.send is a non-streamed body (requests reads it
+            # there); the http span already covers it.
+            if getattr(_local, "in_http", False):
+                return chunks
+            return _timed_body(self, chunks)
+
+        requests.Response.iter_content = _mark(iter_content)
+
+
+def _ratelimit_headers(response):
+    try:
+        return {k.lower(): v for k, v in response.headers.items()
+                if k.lower().startswith(_RATELIMIT_HEADERS)}
+    except Exception:
+        return None
+
+
+def _timed_body(response, chunks):
+    """Yield `chunks` unchanged, timing only the reads (not the consumer's work
+    between them), and emit one http_body record when the body is exhausted or
+    the generator is dropped (as fetchart does after reading a header)."""
+    stack = _stack()
+    parent = stack[-1] if stack else None
+    ref = parent["task"] if parent is not None else None
+    parent_name = parent["name"] if parent is not None else None
+    try:
+        host = urlsplit(response.url).hostname or "?"
+    except Exception:
+        host = "?"
+    t0 = time.time()
+    ms = 0.0
+    size = 0
+    err = None
+    try:
+        while True:
+            p0 = time.perf_counter()
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                ms += (time.perf_counter() - p0) * 1000.0
+                return
+            except BaseException as exc:
+                ms += (time.perf_counter() - p0) * 1000.0
+                err = type(exc).__name__
+                raise
+            ms += (time.perf_counter() - p0) * 1000.0
+            size += len(chunk) if chunk else 0
+            yield chunk
+    finally:
+        try:
+            _emit(_record("http_body", host, t0, ms, ms, None, parent_name, ref, err,
+                          {"bytes": size, "status": getattr(response, "status_code", None)}))
+        except Exception:
+            pass
+
+
+def _install_sleeps():
+    orig = time.sleep
+    if _wrapped(orig):
+        return
+    timed = _mark(_sleep_wrapper(orig))
+    time.sleep = timed
+    # `from time import sleep` copies taken before this ran (discogs_client.utils'
+    # backoff is one) still point at the original.
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith(_SLEEP_MODULE_PREFIXES):
+            continue
+        try:
+            if getattr(module, "sleep", None) is orig:
+                module.sleep = timed
+        except Exception:
+            pass
+
+
+def _sleep_wrapper(orig):
+    def sleep(seconds):
+        try:
+            requested = float(seconds)
+        except Exception:
+            requested = 0.0
+        if requested <= 0:
+            return orig(seconds)
+        try:
+            caller = sys._getframe(1)
+            module = caller.f_globals.get("__name__", "?")
+            name = ("discogs_client.backoff" if module == "discogs_client.utils"
+                    else f"{module}.{caller.f_code.co_name}")
+        except Exception:
+            name = "?"
+        with _span("sleep", name, requested_ms=round(requested * 1000.0, 2)):
+            return orig(seconds)
+    sleep.__name__ = "sleep"
+    return sleep
+
+
+def _install_images():
+    from beets.util.artresizer import ArtResizer
+
+    for method in _IMAGE_METHODS:
+        orig = ArtResizer.__dict__.get(method)
+        if orig is None or not callable(orig) or _wrapped(orig):
+            continue
+        setattr(ArtResizer, method, _image_wrapper(method, orig))
+
+
+def _image_wrapper(method, orig):
+    @functools.wraps(orig)
+    def wrapper(self, *args, **kwargs):
+        try:
+            backend = getattr(self, "method", None)
+            backend = str(backend() if callable(backend) else backend)
+        except Exception:
+            backend = None
+        with _span("image", method, backend=backend):
+            return orig(self, *args, **kwargs)
+    return _mark(wrapper)
 
 
 # --------------------------------------------------------------------------- plugin
@@ -548,6 +697,8 @@ class BeetTimingPlugin(BeetsPlugin):
             lambda: _install_plugin_stages(self),
             _install_sources,
             _install_http,
+            _install_sleeps,
+            _install_images,
         ):
             try:
                 install()

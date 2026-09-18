@@ -27,7 +27,9 @@ PLUGS = REPO / "tools" / "beets-plugs"
 
 FAKESRC = '''
 import os, time
+from time import sleep  # a pre-patch copy, as discogs_client.utils has
 import requests
+from beets.util.artresizer import ArtResizer
 from beets.autotag.hooks import AlbumInfo, TrackInfo
 from beets.metadata_plugins import MetadataSourcePlugin
 
@@ -61,7 +63,7 @@ class FakeSrc(MetadataSourcePlugin):
         return []
 
     def album_for_id(self, album_id):
-        time.sleep(0.05)
+        sleep(0.05)
         return None
 
     def track_for_id(self, track_id):
@@ -69,6 +71,21 @@ class FakeSrc(MetadataSourcePlugin):
 
     def slow_stage(self, session, task):
         time.sleep(0.1)
+        # As fetchart downloads art: streamed, a 32-byte header first, the rest after.
+        resp = requests.get(os.environ["FAKESRC_URL"] + "/image", stream=True, timeout=5)
+        data = resp.iter_content(chunk_size=1024)
+        header = b""
+        for chunk in data:
+            header += chunk
+            if len(header) >= 32:
+                break
+        rest = b"".join(data)
+        resp.close()
+        assert len(header) + len(rest) == 5000
+        try:
+            ArtResizer.shared.get_size(os.environ["FAKESRC_PNG"].encode())
+        except RuntimeError:
+            pass  # no Pillow or ImageMagick: beets raises; the span is still recorded
 
     def rewrite_tags(self, session, task):
         for item in task.imported_items():
@@ -110,7 +127,8 @@ def _write_track(path, n):
 
 
 class _Server:
-    """Answers 429 to the first request, 200 after."""
+    """/search: 429 to the first request, 200 after, with rate-limit headers.
+    /image: a 5000-byte body."""
 
     def __init__(self):
         self.hits = 0
@@ -118,8 +136,18 @@ class _Server:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith("/image"):
+                    body = b"x" * 5000
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 outer.hits += 1
                 self.send_response(429 if outer.hits == 1 else 200)
+                self.send_header("X-Discogs-Ratelimit-Remaining", "7")
+                if outer.hits == 1:
+                    self.send_header("Retry-After", "1")
                 self.send_header("Content-Length", "2")
                 self.end_headers()
                 self.wfile.write(b"{}")
@@ -133,6 +161,13 @@ class _Server:
 
     def close(self):
         self.httpd.shutdown()
+
+
+# A valid 1x1 PNG, so ArtResizer.get_size has something to measure.
+_PNG_1PX = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+    "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082"
+)
 
 
 def _posix(p):
@@ -156,10 +191,12 @@ def imported(tmp_path):
     for n in (1, 2):
         _write_track(album / f"{n:02d}.wav", n)
 
+    png = tmp_path / "cover.png"
+    png.write_bytes(_PNG_1PX)
     server = _Server()
     try:
         env = {**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1",
-               "FAKESRC_URL": server.url}
+               "FAKESRC_URL": server.url, "FAKESRC_PNG": str(png)}
         result = subprocess.run(
             [sys.executable, "-m", "beets", "import", "-q", str(album)],
             env=env, capture_output=True, text=True, timeout=180,
@@ -212,13 +249,16 @@ def test_source_spans_carry_the_album_across_the_executor_thread(imported):
     # The source's generator is drained inside the span, so its HTTP (a 429, a
     # 0.2s sleep, then a 200) is inside the source's time, not after it.
     assert source["ms"] >= 200
-    assert source["self_ms"] >= 200 - 50
+    # ...but the 0.2s backoff sleep is a child span now, not the source's own time.
+    assert source["self_ms"] < source["ms"] - 150
 
 
 def test_http_records_each_call_without_the_query_string(imported):
     _result, records, _timing, _tmp = imported
-    calls = _one(records, kind="http", name="127.0.0.1")
+    calls = _one(records, kind="http", name="127.0.0.1", path="/search")
     assert [c["status"] for c in calls] == [429, 200]
+    assert calls[0]["rl"] == {"x-discogs-ratelimit-remaining": "7", "retry-after": "1"}
+    assert calls[1]["rl"] == {"x-discogs-ratelimit-remaining": "7"}
     for c in calls:
         assert c["parent"] == "candidates"
         assert c["path"] == "/search"
@@ -249,6 +289,11 @@ def test_report_runs_on_the_output(imported):
                     "4. Plugin listeners", "5. Slowest"):
         assert heading in out.stdout, out.stdout
     assert "429:1" in out.stdout and "fakesrc" in out.stdout
+    assert "deliberate sleeps" in out.stdout and "beetsplug.fakesrc._get" in out.stdout
+    assert "streamed bodies" in out.stdout
+    assert ("x-discogs-ratelimit-remaining min 7, at 0 on 0; Retry-After on 1"
+            in out.stdout), out.stdout
+    assert "image get_size [" in out.stdout
     # beets' end-of-directory sentinel task is not counted as a second album.
     assert ", 1 albums," in out.stdout, out.stdout
     assert "Slowest 1 albums" in out.stdout, out.stdout
@@ -335,3 +380,36 @@ def test_unwritable_output_disables_itself_once_and_the_import_still_works(tmp_p
     assert result.returncode == 0, result.stderr
     assert len(list((tmp_path / "processed").rglob("*.wav"))) == 2
     assert result.stderr.count("beettiming: disabled") == 1, result.stderr
+
+
+def test_sleeps_are_spans_including_pre_patch_module_copies(imported):
+    _result, records, _timing, _tmp = imported
+    backoff = _one(records, kind="sleep", name="beetsplug.fakesrc._get")[0]
+    assert backoff["parent"] == "candidates" and backoff["requested_ms"] == 200.0
+    assert backoff["ms"] >= 190
+    # album_for_id sleeps through `from time import sleep`, taken at plugin import,
+    # before beettiming installed: the path discogs_client's backoff takes.
+    copied = _one(records, kind="sleep", name="beetsplug.fakesrc.album_for_id")[0]
+    assert copied["parent"] == "album_for_id"
+
+
+def test_streamed_body_is_timed_after_the_call_returns(imported):
+    _result, records, _timing, _tmp = imported
+    call = _one(records, kind="http", path="/image")[0]
+    assert call["status"] == 200 and call["parent"] == "slow_stage"
+    body = _one(records, kind="http_body", name="127.0.0.1")
+    # One record for the whole body, across fetchart's break-then-resume.
+    assert len(body) == 1 and body[0]["bytes"] == 5000
+    assert body[0]["parent"] == "slow_stage" and body[0]["album"].endswith("album")
+
+
+def test_image_work_is_recorded(imported):
+    _result, records, _timing, _tmp = imported
+    image = _one(records, kind="image", name="get_size")[0]
+    assert image["parent"] == "slow_stage" and image["backend"]
+    # With no backend installed (system py -3.14 has no Pillow) beets raises;
+    # the span records that rather than going missing.
+    if image["backend"] == "WEBPROXY":
+        assert image["err"] == "RuntimeError"
+    else:
+        assert "err" not in image

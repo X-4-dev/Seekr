@@ -68,6 +68,42 @@ def source_times(spans):
     return rows, per_lookup
 
 
+_IMAGE_METHODS = frozenset((
+    "resize", "deinterlace", "get_size", "get_format", "reformat", "compare",
+    "write_metadata",
+))
+
+
+def ratelimit_summary(spans):
+    """[(host, text)]: per host, the lowest 'remaining' budget any response
+    reported and how many responses asked the client to back off."""
+    per_host = defaultdict(lambda: {"remaining": defaultdict(list), "retry_after": 0,
+                                    "responses": 0})
+    for s in spans:
+        if s["kind"] != "http" or not s.get("rl"):
+            continue
+        entry = per_host[s["name"]]
+        entry["responses"] += 1
+        for header, value in s["rl"].items():
+            if header == "retry-after":
+                entry["retry_after"] += 1
+            elif header.endswith("remaining"):
+                try:
+                    entry["remaining"][header].append(float(value))
+                except (TypeError, ValueError):
+                    pass
+    out = []
+    for host, entry in sorted(per_host.items()):
+        parts = [f"{entry['responses']} responses"]
+        for header, values in sorted(entry["remaining"].items()):
+            parts.append(f"{header} min {min(values):g}, "
+                         f"at 0 on {sum(1 for v in values if v <= 0)}")
+        if entry["retry_after"]:
+            parts.append(f"Retry-After on {entry['retry_after']}")
+        out.append((host, "; ".join(parts)))
+    return out
+
+
 def load(paths, run=None):
     meta, spans = {}, []
     for path in paths:
@@ -224,7 +260,36 @@ def run_report(run_id, meta, spans, top):
         for name, ms in sorted(http_by_parent.items(), key=lambda kv: -kv[1])[:top]:
             out.append(f"     {name:<40} {fmt_s(ms):>8}")
 
-    # 4. Listeners, and per-file work.
+        bodies = defaultdict(list)
+        for s in spans:
+            if s["kind"] == "http_body":
+                bodies[s["name"]].append(s)
+        if bodies:
+            out.append("   streamed bodies, read after the call returned "
+                       "(fetchart's image downloads):")
+            for host, reads in sorted(bodies.items(), key=lambda kv: -sum(r["ms"] for r in kv[1])):
+                total_bytes = sum(r.get("bytes", 0) for r in reads)
+                out.append(f"     {host:<32} {len(reads):>6} bodies "
+                           f"{total_bytes / 1_048_576:>8.1f} MB {fmt_s(sum(r['ms'] for r in reads)):>8}")
+
+        limits = ratelimit_summary(spans)
+        if limits:
+            out.append("   rate-limit headers seen:")
+            for host, summary in limits:
+                out.append(f"     {host:<32} {summary}")
+
+    sleeps = defaultdict(list)
+    for s in spans:
+        if s["kind"] == "sleep":
+            sleeps[s["name"]].append(s["ms"])
+    if sleeps:
+        out.append("")
+        out.append("   deliberate sleeps (backoff and rate limiting), by caller:")
+        out.append(HEADER)
+        for name, values in sorted(sleeps.items(), key=lambda kv: -sum(kv[1])):
+            out.append(stats_row(name, values, wall_ms))
+
+    # 4. Listeners, per-file work and image work.
     listeners = defaultdict(list)
     for s in spans:
         if s["kind"] == "listener":
@@ -233,13 +298,22 @@ def run_report(run_id, meta, spans, top):
     for s in spans:
         if s["kind"] == "item":
             items[f"{s['name']} (from {s.get('parent') or '?'})"].append(s["ms"])
-    if listeners or items:
+    images = defaultdict(list)
+    for s in spans:
+        if s["kind"] == "image":
+            label = f"image {s['name']} [{s.get('backend')}]"
+            if s.get("parent") in _IMAGE_METHODS:
+                label += f" (inside {s['parent']})"
+            images[label].append(s["ms"])
+    if listeners or items or images:
         out.append("")
-        out.append("4. Plugin listeners and per-file work")
+        out.append("4. Plugin listeners, per-file work and image work")
         out.append(HEADER)
         for key, values in sorted(listeners.items(), key=lambda kv: -sum(kv[1]))[:top]:
             out.append(stats_row(key, values, wall_ms))
         for key, values in sorted(items.items(), key=lambda kv: -sum(kv[1])):
+            out.append(stats_row(key, values, wall_ms))
+        for key, values in sorted(images.items(), key=lambda kv: -sum(kv[1])):
             out.append(stats_row(key, values, wall_ms))
 
     # 5. The slowest albums, end to end.
