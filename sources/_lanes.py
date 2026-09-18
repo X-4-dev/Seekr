@@ -164,8 +164,19 @@ class LanePool:
         return list(self._lanes)
 
     @contextmanager
-    def borrow(self) -> Iterator[Lane]:
-        lane = self._free.get()
+    def borrow(self, timeout: Optional[float] = None) -> Iterator[Lane]:
+        """Check out a lane. With `timeout`, raise TimeoutError rather than
+        wait longer than that for one to come free.
+
+        The default (block forever) is right for Seekr's background sync. A
+        service with a client waiting on the socket must pass a timeout: if
+        every lane is held by a stalled request, an unbounded wait here hangs
+        the client with it.
+        """
+        try:
+            lane = self._free.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"no lane free within {timeout}s") from None
         try:
             yield lane
         finally:

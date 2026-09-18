@@ -8,15 +8,21 @@ Routes by request SHAPE (see forwarder/router.py):
 
 Control endpoints (/metrics, /health) live outside /ws/2/ so they can never
 collide with a proxied request.
+
+Every search is answered within MBF_REQUEST_TIMEOUT, with a 504 if the upstream
+work behind it has not finished. beets waits on the socket for as long as the
+forwarder keeps it open, so a stall there used to stall the whole import.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 import time
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
-from wsgiref.simple_server import WSGIServer, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -40,6 +46,7 @@ _REASON = {
     429: "Too Many Requests",
     502: "Bad Gateway",
     503: "Service Unavailable",
+    504: "Gateway Timeout",
 }
 
 
@@ -88,7 +95,16 @@ class Forwarder:
 
         params = parse_qs(query_string, keep_blank_values=True)
         shape = classify(path, params)
-        status, body, route = self._dispatch(shape, path, query_string, params)
+        if shape is Shape.SEARCH:
+            status, body, route = self._dispatch_by_deadline(
+                shape, path, query_string, params
+            )
+        else:
+            # NOT deadlined. Mirror requests are a local hop, already bounded
+            # by MIRROR_*_TIMEOUT, and Seekr's sync sends paginated browses
+            # here that can legitimately take longer than beets' 10s. Their
+            # upstream fallback is bounded inside Upstream.
+            status, body, route = self._dispatch(shape, path, query_string, params)
 
         self._metrics.incr("requests", shape=shape.value, route=route)
         log.info(
@@ -97,6 +113,34 @@ class Forwarder:
             int((time.monotonic() - started) * 1000), path,
         )
         return self._respond(start_response, status, body, "application/json")
+
+    def _dispatch_by_deadline(self, shape, path, query_string, params):
+        """_dispatch, but the caller gets an answer by the deadline no matter what.
+
+        The work runs on its own thread, and this thread stops waiting for it at
+        the deadline. The waits inside are bounded too (see forwarder/upstream.py)
+        so an abandoned worker does finish. But the client's reply does not
+        depend on every one of them being right.
+
+        An abandoned search that later succeeds is still cached, so beets'
+        retry of it is served locally.
+        """
+        result = {}
+
+        def work():
+            try:
+                result["r"] = self._dispatch(shape, path, query_string, params)
+            except Exception:
+                log.exception("dispatch failed shape=%s path=%s", shape.value, path)
+                result["r"] = (502, b'{"error":"forwarder error"}', "error")
+
+        worker = threading.Thread(target=work, name="mbf-dispatch", daemon=True)
+        worker.start()
+        worker.join(self._cfg.request_timeout)
+        if worker.is_alive():
+            self._metrics.incr("request_timeout", shape=shape.value)
+            return 504, b'{"error":"upstream timed out"}', "timeout"
+        return result["r"]
 
     def _dispatch(self, shape, path, query_string, params):
         if shape is Shape.SEARCH:
@@ -162,6 +206,27 @@ class Forwarder:
 class _ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        # A client that went quiet past client_socket_timeout is routine, not
+        # a traceback.
+        if isinstance(sys.exc_info()[1], TimeoutError):
+            log.info("client=%s idle past socket timeout; closed", client_address[0])
+            return
+        super().handle_error(request, client_address)
+
+
+def build_server(cfg: Config, app) -> _ThreadingWSGIServer:
+    class _Handler(WSGIRequestHandler):
+        # StreamRequestHandler applies this to the accepted socket, so a client
+        # that connects and then says nothing, or stops reading, cannot hold a
+        # server thread forever.
+        timeout = cfg.client_socket_timeout
+
+    return make_server(
+        cfg.listen_host, cfg.listen_port, app,
+        server_class=_ThreadingWSGIServer, handler_class=_Handler,
+    )
+
 
 def main() -> None:
     logging.basicConfig(
@@ -173,13 +238,12 @@ def main() -> None:
     upstream = Upstream(cfg, metrics)
     app = Forwarder(cfg, cache, upstream, metrics)
     log.info(
-        "forwarder listening on %s:%s mirror=%s lanes=%d rate=%.2f/s",
+        "forwarder listening on %s:%s mirror=%s lanes=%d rate=%.2f/s "
+        "request_timeout=%.1fs",
         cfg.listen_host, cfg.listen_port, cfg.mirror_url,
-        cfg.lane_count, cfg.global_rate,
+        cfg.lane_count, cfg.global_rate, cfg.request_timeout,
     )
-    with make_server(
-        cfg.listen_host, cfg.listen_port, app, server_class=_ThreadingWSGIServer
-    ) as httpd:
+    with build_server(cfg, app) as httpd:
         httpd.serve_forever()
 
 

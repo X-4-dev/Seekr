@@ -61,9 +61,17 @@ class GlobalLimiterTest(unittest.TestCase):
 
 
 class _Resp:
+    """A streamed requests.Response: the forwarder reads iter_content, then closes."""
+
     def __init__(self, status, content):
         self.status_code = status
         self.content = content
+
+    def iter_content(self, chunk_size=None):
+        yield self.content
+
+    def close(self):
+        pass
 
 
 class _Sess:
@@ -346,11 +354,7 @@ class ClientTimeoutBudgetTest(unittest.TestCase):
             def get(self, *a, **k):
                 seen["timeout"] = k.get("timeout")
 
-                class _R:
-                    status_code = 200
-                    content = b'{"count":1}'
-
-                return _R()
+                return _Resp(200, b'{"count":1}')
 
             def close(self):
                 pass

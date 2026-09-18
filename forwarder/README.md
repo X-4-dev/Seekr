@@ -53,7 +53,9 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
 | `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
 | `MBF_CONNECT_TIMEOUT` | `2.0` | upstream connect timeout |
-| `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout |
+| `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout — the gap *between* bytes, not the whole body |
+| `MBF_REQUEST_TIMEOUT` | `9.0` | whole-request deadline for **searches**: the client gets a **504** by then, whatever is still running |
+| `MBF_CLIENT_SOCKET_TIMEOUT` | `30.0` | idle limit on the client's own socket |
 | `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
 | `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
 | `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
@@ -77,6 +79,31 @@ listening. A slow exit is now a fast failure rather than wasted work.
 
 `tests/test_forwarder_upstream.py::ClientTimeoutBudgetTest` pins this, so the numbers
 cannot drift back without turning red.
+
+### Every request is answered
+
+Per-operation timeouts were not enough on their own. beets waits on the socket for as
+long as the forwarder holds it open, and three waits here had **no bound at all**: lane
+checkout (`queue.get()` once every lane was held by a stalled request), the direct escape
+(one pooled connection, `pool_block=True`, and no pool timeout from requests), and a body
+trickling in faster than `MBF_READ_TIMEOUT` but never finishing. Any one of them hung
+beets, and the import behind it, indefinitely.
+
+Each of those is now bounded. A lane or escape slot that does not come free within
+`MBF_QUEUE_MAX_WAIT` returns **503**, and a body still arriving at the deadline returns
+**504**. Over the top of that, the app answers every **search** within
+`MBF_REQUEST_TIMEOUT` with a **504**, whatever the work behind it is doing. beets retries
+both 503 and 504. An abandoned search that later succeeds is still cached, so the retry is
+served locally.
+
+Lookups and browses are **not** held to that deadline. They go to the mirror, a local hop
+already bounded by its own timeouts (5 s connect, 30 s read). Seekr's sync also pages
+discographies through here, and a big artist's page can legitimately take longer than
+beets' 10 s.
+
+Watch `mbf_request_timeout`, `mbf_lane_wait_exceeded`, `mbf_direct_wait_exceeded` and
+`mbf_upstream_deadline`. Each should sit near zero. `tests/test_forwarder_deadline.py`
+pins every bound, and each was checked by removing it and confirming a test fails.
 
 ### Why the retry budget is bounded
 

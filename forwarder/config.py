@@ -46,6 +46,8 @@ class Config:
     retry_backoff: float
     connect_timeout: float
     read_timeout: float
+    request_timeout: float
+    client_socket_timeout: float
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -92,4 +94,14 @@ class Config:
             # 10s. A slow exit is now a fast failure rather than wasted work.
             connect_timeout=_float(e, "MBF_CONNECT_TIMEOUT", 2.0),
             read_timeout=_float(e, "MBF_READ_TIMEOUT", 5.0),
+            # The WHOLE-REQUEST deadline: the client gets an answer (504 if
+            # nothing better) within this, whatever the work behind it is doing.
+            # connect/read above are per socket operation. A body trickling in a
+            # few bytes at a time, or a wait with no timeout, never trips them,
+            # and beets then sits on a silent socket. Under beets' 10s, so the
+            # client sees a 504 it will retry rather than a hang.
+            request_timeout=_float(e, "MBF_REQUEST_TIMEOUT", 9.0),
+            # Idle limit on the CLIENT's socket, so a client that connects and
+            # then goes quiet (or stops reading) cannot pin a server thread.
+            client_socket_timeout=_float(e, "MBF_CLIENT_SOCKET_TIMEOUT", 30.0),
         )

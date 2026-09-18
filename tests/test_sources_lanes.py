@@ -85,6 +85,18 @@ class LanePoolTest(unittest.TestCase):
         with pool.borrow():
             pass
 
+    def test_borrow_with_timeout_raises_when_all_lanes_stay_busy(self):
+        pool = LanePool([_fake_lane()])
+        with pool.borrow():
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                with pool.borrow(timeout=0.1):
+                    pass
+            self.assertLess(time.monotonic() - started, 1.0)
+        # The timed-out borrow must not have leaked or swallowed the lane.
+        with pool.borrow(timeout=0.1):
+            pass
+
     def test_borrow_blocks_when_all_lanes_busy(self):
         pool = LanePool([_fake_lane()])  # capacity 1
         held = threading.Event()

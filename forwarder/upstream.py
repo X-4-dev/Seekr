@@ -25,15 +25,26 @@ from forwarder.config import Config
 from forwarder.metrics import Metrics
 from sources._lanes import Lane, LanePool, RateLimiter, bounded_retry, build_session
 
-# Timeouts are config (MBF_CONNECT_TIMEOUT / MBF_READ_TIMEOUT). They are bounded
-# by the CLIENT's patience, not by what the proxy can manage: beets abandons a
-# request after 10s, so a response that arrives later is work nobody wanted.
+# Timeouts are config (MBF_CONNECT_TIMEOUT / MBF_READ_TIMEOUT, and
+# MBF_REQUEST_TIMEOUT for the whole body). They are bounded by the CLIENT's
+# patience, not by what the proxy can manage: beets abandons a request after
+# 10s, so a response that arrives later is work nobody wanted.
+#
+# NO WAIT IN THIS MODULE MAY BE UNBOUNDED. Each one here -- lane checkout, the
+# escape lock, the body read -- used to be able to block forever, and a thread
+# blocked here leaves its client waiting on a silent socket.
 
 # Mirrors sources/musicbrainz.py:_RATE_PROFILE_PER_LANE exactly. MB's floor is
 # 1 req/s per source IP and each lane pins to one IP, so pacing the lane paces
 # the IP. headroom=0 because MB sends no remaining-calls hint. RateLimiter takes
 # keyword arguments only.
 _PER_LANE_RATE = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
+
+# Answered when THIS service refuses (no lane or escape slot came free in time),
+# as distinct from musicbrainz.org's own 503. Deliberately not counted as
+# upstream_busy: nothing was sent upstream.
+_BUSY_BODY = b'{"error":"forwarder busy, retry"}'
+_TIMEOUT_BODY = b'{"error":"upstream timed out"}'
 
 
 class GlobalLimiter:
@@ -93,6 +104,7 @@ class Upstream:
         # lane pool never touches.
         self._direct = make(None)
         self._direct_limiter = make_limiter()
+        self._direct_lock = threading.Lock()
 
     def _session(self, proxy_url: Optional[str]) -> requests.Session:
         # Reuse Seekr's session builder verbatim. It carries the retry budget
@@ -122,17 +134,38 @@ class Upstream:
     def search(self, path: str, query_string: str) -> Tuple[int, bytes]:
         url = f"{self._cfg.upstream_url}{path}"
         started = time.monotonic()
+        deadline = started + self._cfg.request_timeout
         if self._limiter.acquire(self._cfg.queue_max_wait):
             self._metrics.observe_wait(time.monotonic() - started)
-            with self._pool.borrow() as lane:
-                lane.limiter.acquire()
-                status, body = self._fetch(lane.session, url, query_string)
-                route = "lane"
+            # The only TimeoutError here is borrow()'s: _fetch catches OSError,
+            # of which TimeoutError is a subclass.
+            try:
+                with self._pool.borrow(timeout=self._cfg.queue_max_wait) as lane:
+                    lane.limiter.acquire()
+                    status, body = self._fetch(
+                        lane.session, url, query_string, deadline
+                    )
+            except TimeoutError:
+                # Every lane is held -- most likely by requests stalled on a
+                # silent peer. Waiting for one is how the client hung before.
+                # Answer now: beets retries a 503 with backoff.
+                self._metrics.incr("lane_wait_exceeded")
+                return 503, _BUSY_BODY
+            route = "lane"
         else:
             # Queue wait exceeded -- take the escape valve rather than hang.
             self._metrics.incr("queue_overflow")
-            self._direct_limiter.acquire()
-            status, body = self._fetch(self._direct, url, query_string)
+            # The direct session holds ONE pooled connection with pool_block=True
+            # and requests passes urllib3 no pool timeout, so a second concurrent
+            # escape would wait on it forever. This lock is that wait, bounded.
+            if not self._direct_lock.acquire(timeout=self._cfg.queue_max_wait):
+                self._metrics.incr("direct_wait_exceeded")
+                return 503, _BUSY_BODY
+            try:
+                self._direct_limiter.acquire()
+                status, body = self._fetch(self._direct, url, query_string, deadline)
+            finally:
+                self._direct_lock.release()
             route = "direct"
 
         self._metrics.incr("upstream", route=route, status=str(status))
@@ -150,17 +183,38 @@ class Upstream:
         return status, body
 
     def _fetch(
-        self, session: requests.Session, url: str, query_string: str
+        self, session: requests.Session, url: str, query_string: str,
+        deadline: float,
     ) -> Tuple[int, bytes]:
         self._metrics.enter_flight()
         try:
+            remaining = max(0.1, deadline - time.monotonic())
             resp = session.get(
                 url,
                 params=query_string,
-                timeout=(self._cfg.connect_timeout, self._cfg.read_timeout),
+                timeout=(
+                    min(self._cfg.connect_timeout, remaining),
+                    min(self._cfg.read_timeout, remaining),
+                ),
+                # Streamed so the body can be read against the DEADLINE. The
+                # read timeout covers only the gap between bytes, so a body
+                # trickling in never trips it and would hold the lane for as
+                # long as the peer liked.
+                stream=True,
             )
-            return resp.status_code, resp.content
-        except requests.RequestException:
+            try:
+                chunks = []
+                for chunk in resp.iter_content(64 * 1024):
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        self._metrics.incr("upstream_deadline")
+                        return 504, _TIMEOUT_BODY
+                return resp.status_code, b"".join(chunks)
+            finally:
+                # Returns a fully-read connection to the pool; drops a
+                # half-read one, which must never be reused.
+                resp.close()
+        except (requests.RequestException, OSError):
             return 502, b'{"error":"upstream unreachable"}'
         finally:
             self._metrics.exit_flight()
