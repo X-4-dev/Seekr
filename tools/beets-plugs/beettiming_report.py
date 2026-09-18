@@ -35,6 +35,39 @@ _PIPELINE_STAGE = {
 }
 
 
+# Metadata-source methods beettiming wraps. They call each other: beets'
+# SearchApiMetadataSourcePlugin.candidates -> albums_for_ids -> album_for_id per
+# result, so a nested span's time is already inside its parent's.
+_SOURCE_METHODS = frozenset((
+    "candidates", "item_candidates", "album_for_id", "track_for_id",
+    "albums_for_ids", "tracks_for_ids",
+))
+
+
+def source_times(spans):
+    """Per-method source rows, and per album each source's OUTERMOST time.
+
+    Returns ({row label: [ms, ...]}, {task: {plugin: ms}}). Nested calls get their
+    own rows, labelled with the method they ran inside, but only outermost calls
+    count towards an album's per-source time. Summing every level would count the
+    same seconds two or three times.
+    """
+    rows = defaultdict(list)
+    per_lookup = defaultdict(dict)
+    for s in spans:
+        if s["kind"] != "source":
+            continue
+        nested = s.get("parent") in _SOURCE_METHODS
+        label = f"{s.get('plugin')}.{s['name']}"
+        if nested:
+            label += f" (inside {s['parent']})"
+        rows[label].append(s["ms"])
+        if not nested and "task" in s:
+            plugin = s.get("plugin")
+            per_lookup[s["task"]][plugin] = per_lookup[s["task"]].get(plugin, 0.0) + s["ms"]
+    return rows, per_lookup
+
+
 def load(paths, run=None):
     meta, spans = {}, []
     for path in paths:
@@ -134,15 +167,7 @@ def run_report(run_id, meta, spans, top):
         out.append("   NOTE: not a quiet run; `choose` includes time at the prompt.")
 
     # 2. Metadata sources, and which one each lookup waited on.
-    sources = defaultdict(list)
-    per_lookup = defaultdict(dict)
-    for s in spans:
-        if s["kind"] == "source":
-            key = f"{s.get('plugin')}.{s['name']}"
-            sources[key].append(s["ms"])
-            if "task" in s:
-                prev = per_lookup[s["task"]].get(s.get("plugin"), 0.0)
-                per_lookup[s["task"]][s.get("plugin")] = prev + s["ms"]
+    sources, per_lookup = source_times(spans)
     if sources:
         out.append("")
         out.append("2. Metadata sources (run concurrently within one lookup)")

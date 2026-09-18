@@ -61,6 +61,7 @@ _state = {
     "run": uuid.uuid4().hex[:8],
     "meta_written": False,
     "installed": False,
+    "disabled": False,    # set on the first write failure
 }
 # The album currently in the lookup stage. That stage is ONE pipeline thread, so
 # there is at most one. beets fans each lookup out to metadata sources on a fresh
@@ -68,7 +69,9 @@ _state = {
 # spans fall back to this.
 _lookup_task = [None]
 
-_ITEM_ATTRS = ("move", "try_write")
+# `write`, not `try_write`: try_write calls write, and some callers (the patched
+# lyrics plugin) call write directly.
+_ITEM_ATTRS = ("move", "write")
 _SOURCE_METHODS = (
     "candidates", "item_candidates", "album_for_id", "track_for_id",
     "albums_for_ids", "tracks_for_ids",
@@ -138,8 +141,10 @@ def _cfg_bool(*keys):
 
 def _emit(record):
     """Write one record. Never raises: telemetry must not fail an import."""
-    try:
-        with _emit_lock:
+    with _emit_lock:
+        if _state["disabled"]:
+            return
+        try:
             if _state["writer"] is None:
                 if not _state["path"]:
                     return
@@ -148,8 +153,17 @@ def _emit(record):
                 _state["meta_written"] = True
                 _state["writer"].write(json.dumps(_meta(), default=str))
             _state["writer"].write(json.dumps(record, ensure_ascii=False, default=str))
-    except Exception:
-        pass
+        except OSError as exc:
+            # Unwritable path or full disk: say so once and stop, rather than
+            # retrying the open on every one of thousands of records.
+            _state["disabled"] = True
+            try:
+                sys.stderr.write(f"beettiming: disabled, cannot write "
+                                 f"{_state['path']}: {exc}\n")
+            except Exception:
+                pass
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------- spans
@@ -263,12 +277,16 @@ def _task_wrapper(orig, span_name):
     def wrapper(self, *args, **kwargs):
         with _span("task", span_name, task=self) as frame:
             if span_name == "lookup":
+                # Restore, don't clear: beets can run a lookup inline on the
+                # user_query thread (duplicate merge, as-tracks) while the lookup
+                # stage is mid-album.
+                previous = _lookup_task[0]
                 _lookup_task[0] = frame["task"]
             try:
                 result = orig(self, *args, **kwargs)
             finally:
                 if span_name == "lookup":
-                    _lookup_task[0] = None
+                    _lookup_task[0] = previous
             if span_name == "lookup":
                 _describe_lookup(self, frame)
             elif span_name == "choose":
@@ -283,7 +301,9 @@ def _describe_lookup(task, frame):
     try:
         candidates = list(getattr(task, "candidates", None) or [])
         frame["extra"]["n_candidates"] = len(candidates)
-        frame["extra"]["n_items"] = len(getattr(task, "items", None) or [])
+        items = getattr(task, "items", None)
+        frame["extra"]["n_items"] = (len(items) if items is not None
+                                     else int(getattr(task, "item", None) is not None))
         frame["extra"]["rec"] = _enum_name(getattr(task, "rec", None))
         if candidates:
             info = getattr(candidates[0], "info", None)
@@ -319,7 +339,7 @@ def _install_items():
         orig = getattr(Item, attr, None)
         if orig is None or _wrapped(orig):
             continue
-        setattr(Item, attr, _item_wrapper(orig, "write" if attr == "try_write" else attr))
+        setattr(Item, attr, _item_wrapper(orig, attr))
 
 
 def _item_wrapper(orig, span_name):

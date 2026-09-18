@@ -48,6 +48,9 @@ class FakeSrc(MetadataSourcePlugin):
 
     def candidates(self, items, artist, album, va_likely):
         self._get()
+        # As beets' SearchApiMetadataSourcePlugin does: candidates() calls
+        # album_for_id() per result, so the spans nest.
+        self.album_for_id("nested-1")
         tracks = [TrackInfo(title=i.title, track_id=f"t{n}", index=n, length=i.length)
                   for n, i in enumerate(items, 1)]
         yield AlbumInfo(tracks=tracks, album=album, album_id="fake-1",
@@ -58,6 +61,7 @@ class FakeSrc(MetadataSourcePlugin):
         return []
 
     def album_for_id(self, album_id):
+        time.sleep(0.05)
         return None
 
     def track_for_id(self, track_id):
@@ -265,3 +269,69 @@ def test_plain_commands_do_not_create_the_file(tmp_path):
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert not timing.exists()
+
+
+def test_nested_source_calls_are_recorded_under_their_caller(imported):
+    _result, records, _timing, _tmp = imported
+    nested = _one(records, kind="source", plugin="fakesrc", name="album_for_id")[0]
+    assert nested["parent"] == "candidates"
+    outer = _one(records, kind="source", plugin="fakesrc", name="candidates")[0]
+    assert outer["self_ms"] <= outer["ms"] - nested["ms"] + 0.01
+
+
+def _report_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "beettiming_report", PLUGS / "beettiming_report.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_report_counts_only_outermost_source_time():
+    # candidates (1000ms) contains albums_for_ids (900ms), which contains two
+    # album_for_id calls (400ms each). The album waited 1000ms on "mb", not 2700.
+    spans = [
+        {"kind": "source", "plugin": "mb", "name": "candidates", "ms": 1000.0,
+         "task": 1, "parent": "lookup"},
+        {"kind": "source", "plugin": "mb", "name": "albums_for_ids", "ms": 900.0,
+         "task": 1, "parent": "candidates"},
+        {"kind": "source", "plugin": "mb", "name": "album_for_id", "ms": 400.0,
+         "task": 1, "parent": "albums_for_ids"},
+        {"kind": "source", "plugin": "mb", "name": "album_for_id", "ms": 400.0,
+         "task": 1, "parent": "albums_for_ids"},
+        {"kind": "source", "plugin": "discogs", "name": "candidates", "ms": 1500.0,
+         "task": 1},
+    ]
+    rows, per_lookup = _report_module().source_times(spans)
+    assert per_lookup == {1: {"mb": 1000.0, "discogs": 1500.0}}
+    assert rows["mb.album_for_id (inside albums_for_ids)"] == [400.0, 400.0]
+    assert rows["mb.candidates"] == [1000.0]
+
+
+def test_unwritable_output_disables_itself_once_and_the_import_still_works(tmp_path):
+    beetsdir = tmp_path / "beetsdir"
+    beetsdir.mkdir()
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()  # a directory where the .jsonl file should be
+    (beetsdir / "config.yaml").write_text(
+        f"directory: {_posix(tmp_path / 'processed')}\n"
+        f"library: {_posix(tmp_path / 'lib.db')}\n"
+        f"pluginpath: [{_posix(PLUGS)}]\nplugins: beettiming\n"
+        f"beettiming:\n  path: {_posix(blocked)}\n"
+        "import: {move: yes, quiet: yes, resume: no, incremental: no}\n",
+        encoding="utf-8",
+    )
+    album = tmp_path / "stage" / "album"
+    album.mkdir(parents=True)
+    for n in (1, 2):
+        _write_track(album / f"{n:02d}.wav", n)
+    env = {**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"}
+    result = subprocess.run(
+        [sys.executable, "-m", "beets", "import", "-q", "-A", str(album)],
+        env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(list((tmp_path / "processed").rglob("*.wav"))) == 2
+    assert result.stderr.count("beettiming: disabled") == 1, result.stderr
