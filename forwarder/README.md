@@ -60,6 +60,8 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_PATIENT_CLIENTS` | `whatlastgenre` | User-Agent prefixes of clients that wait indefinitely |
 | `MBF_PATIENT_TIMEOUT` | `25.0` | their search deadline, in place of `MBF_REQUEST_TIMEOUT` |
 | `MBF_PATIENT_READ_TIMEOUT` | `10.0` | their read timeout, in place of `MBF_READ_TIMEOUT` |
+| `MBF_LOOKUP_CACHE_MB` | `64` | in-memory cache of mirror lookups/browses (~1,200 full releases); `0` disables |
+| `MBF_LOOKUP_CACHE_TTL` | `3600` | seconds a cached lookup is served; the mirror only replicates daily |
 | `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
 | `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
 | `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
@@ -107,6 +109,12 @@ musicbrainz.org under load takes 4–8s to first byte on a large share of reques
 9s cut-off was throwing away 11% of WhatLastGenre's searches. Add a client to
 `MBF_PATIENT_CLIENTS` only after checking that it really waits longer. Its budget stays
 bounded, because a client that never gives up is the one a stall would hang forever.
+
+Lookups and browses are cached in memory (`route="lookup_cache"`). Under a heavy beets run,
+16% of lookups repeated a release already fetched: most within about 22s, while beets
+re-fetches an album's candidates, and the rest about 50 minutes later. Only 200s are
+stored. The cache is bounded by bytes, and a single body larger than a quarter of the
+capacity is never stored. Unknown request shapes are not cached.
 
 Lookups and browses are **not** held to that deadline. They go to the mirror, a local hop
 already bounded by its own timeouts (5 s connect, 30 s read). Seekr's sync also pages

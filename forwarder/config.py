@@ -52,6 +52,8 @@ class Config:
     patient_clients: tuple
     patient_timeout: float
     patient_read_timeout: float
+    lookup_cache_mb: int
+    lookup_cache_ttl: int
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -135,4 +137,9 @@ class Config:
             # under load on 2026-09-18. 5s cuts those off; a patient client
             # can afford to wait them out.
             patient_read_timeout=_float(e, "MBF_PATIENT_READ_TIMEOUT", 10.0),
+            # In-memory cache of mirror lookups/browses (forwarder/lookup_cache.py).
+            # 64MB holds ~1,200 full releases -- enough for the repeats measured
+            # ~50 min apart as well as the ~22s ones. 0 disables it.
+            lookup_cache_mb=_int(e, "MBF_LOOKUP_CACHE_MB", 64),
+            lookup_cache_ttl=_int(e, "MBF_LOOKUP_CACHE_TTL", 3600),
         )

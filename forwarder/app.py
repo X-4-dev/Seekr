@@ -30,6 +30,7 @@ from urllib3.util.retry import Retry
 
 from forwarder.cache import SearchCache, count_hits
 from forwarder.config import Config
+from forwarder.lookup_cache import LookupCache, lookup_key
 from forwarder.metrics import Metrics
 from forwarder.router import Shape, cache_key, classify
 from forwarder.upstream import Upstream
@@ -57,6 +58,7 @@ class Forwarder:
         self._upstream = upstream
         self._metrics = metrics
         self._mirror = mirror_session or self._build_mirror_session()
+        self._lookups = LookupCache(cfg.lookup_cache_mb * 2 ** 20, cfg.lookup_cache_ttl)
 
     def _build_mirror_session(self) -> requests.Session:
         # Local hop, so a bigger pool and a SMALL retry budget -- not the lane
@@ -165,7 +167,17 @@ class Forwarder:
         # LOOKUP, BROWSE and UNKNOWN all go to the mirror. Sending an
         # unrecognised shape there makes a wrong guess visible as an error
         # rather than silently generating upstream traffic.
-        return self._mirror_get(path, query_string)
+        if shape is Shape.UNKNOWN:
+            return self._mirror_get(path, query_string)
+        # Lookups and browses are cached in memory; see forwarder/lookup_cache.py.
+        key = lookup_key(path, query_string)
+        body = self._lookups.get(key)
+        if body is not None:
+            return 200, body, "lookup_cache"
+        status, body, route = self._mirror_get(path, query_string)
+        if status == 200:
+            self._lookups.put(key, body)
+        return status, body, route
 
     def _search(self, path, query_string, params, budget):
         key = cache_key(path, params)
