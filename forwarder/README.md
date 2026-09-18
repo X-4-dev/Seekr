@@ -53,7 +53,7 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_CACHE_TTL_NEGATIVE` | `86400` (24 h) | empty results are retried sooner |
 | `MBF_USER_AGENT` | `seekr-mb-forwarder/1.0 ( … )` | MusicBrainz requires a real contact |
 | `MBF_CONNECT_TIMEOUT` | `2.0` | upstream connect timeout |
-| `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout — the gap *between* bytes, not the whole body |
+| `MBF_READ_TIMEOUT` | `3.0` | upstream read timeout — the gap *between* bytes, not the whole body. Stalls are random per request, so 3 attempts × 3s beat 5s + a truncated retry |
 | `MBF_REQUEST_TIMEOUT` | `9.0` | whole-request deadline for **searches**: the client gets a **504** by then, whatever is still running |
 | `MBF_CLIENT_SOCKET_TIMEOUT` | `30.0` | idle limit on the client's own socket |
 | `MBF_SHED_RETRIES` | `2` | paced retries of a 503 that musicbrainz.org marks as load shedding |
@@ -72,7 +72,7 @@ point is work nobody is waiting for: the client has already re-asked, so a slow 
 spends upstream budget twice and turns one search into as many as seven.
 
 Every timeout here is therefore sized against **10 s**, not against what the proxy can
-manage. A single attempt is `queue 2 + connect 2 + read 5 = 9 s`, inside the budget. The
+manage. A single attempt is `queue 2 + connect 2 + read 3 = 7 s`, inside the budget. The
 retry path may exceed it deliberately — by then upstream is unhealthy, and letting beets
 retry is correct, because the client is where the timeout budget lives.
 

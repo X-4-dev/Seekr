@@ -185,6 +185,16 @@ class RealExceptionShapesTest(unittest.TestCase):
         self.fail("expected a connect timeout")
 
 
+class DefaultBudgetTest(unittest.TestCase):
+    def test_three_read_attempts_fit_the_default_deadline(self):
+        # Stalls are random per request (a retry usually answers in <1s), so
+        # the default must leave room for the first try plus both retries;
+        # at 5s + 5s the second attempt was always truncated.
+        cfg = Config.from_env({})
+        self.assertLessEqual(cfg.read_timeout * (1 + cfg.retry_total),
+                             cfg.request_timeout)
+
+
 class ShedCapTest(unittest.TestCase):
     def test_the_default_allows_more_than_two_paced_shed_retries(self):
         # Two retries spent ~2s and handed a patient client a 503 with 23s left.

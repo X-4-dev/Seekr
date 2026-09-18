@@ -97,7 +97,13 @@ class Config:
             # PROXY -- but that reasoning ignored the client, which gave up at
             # 10s. A slow exit is now a fast failure rather than wasted work.
             connect_timeout=_float(e, "MBF_CONNECT_TIMEOUT", 2.0),
-            read_timeout=_float(e, "MBF_READ_TIMEOUT", 5.0),
+            # 3s, measured under a heavy beets run (2026-09-18, 270 searches):
+            # a stall is RANDOM per request -- 19 of 23 retries after a read
+            # timeout answered in under 1s -- and 169 of 199 first attempts
+            # finished within 1s, only 9 took over 3s. At 5s every one of the 14
+            # deadline failures was two stalls in a row (5s + the ~4s left). At
+            # 3s a stall is abandoned sooner and a third attempt fits the 9s.
+            read_timeout=_float(e, "MBF_READ_TIMEOUT", 3.0),
             # The WHOLE-REQUEST deadline: the client gets an answer (504 if
             # nothing better) within this, whatever the work behind it is doing.
             # connect/read above are per socket operation. A body trickling in a
