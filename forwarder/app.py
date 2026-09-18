@@ -247,19 +247,36 @@ def start_pruner(cache, interval: float = PRUNE_INTERVAL, stop=None) -> threadin
     never removed. Freed pages are reused by later inserts, so the file stops
     growing without needing a VACUUM.
     """
+    def prune():
+        log.info("cache prune removed=%d", cache.prune())
+
+    return _every(interval, prune, "mbf-prune", stop)
+
+
+STUCK_CHECK_INTERVAL = 15
+
+
+def start_stuck_watch(upstream, interval: float = STUCK_CHECK_INTERVAL,
+                      stop=None) -> threading.Thread:
+    """Log the stack of any upstream fetch stuck in flight (Upstream.check_stuck)."""
+    return _every(interval, upstream.check_stuck, "mbf-stuck-watch", stop)
+
+
+def _every(interval, fn, name, stop=None) -> threading.Thread:
+    """Run fn now, then every `interval` seconds, on a daemon thread. A failure
+    is logged and the loop carries on."""
     stop = stop or threading.Event()
 
     def loop():
         while True:
             try:
-                removed = cache.prune()
-                log.info("cache prune removed=%d", removed)
+                fn()
             except Exception:
-                log.exception("cache prune failed")
+                log.exception("%s failed", name)
             if stop.wait(interval):
                 return
 
-    t = threading.Thread(target=loop, name="mbf-prune", daemon=True)
+    t = threading.Thread(target=loop, name=name, daemon=True)
     t.start()
     return t
 
@@ -274,6 +291,7 @@ def main() -> None:
     upstream = Upstream(cfg, metrics)
     app = Forwarder(cfg, cache, upstream, metrics)
     start_pruner(cache)
+    start_stuck_watch(upstream)
     log.info(
         "forwarder listening on %s:%s mirror=%s lanes=%d rate=%.2f/s "
         "request_timeout=%.1fs",

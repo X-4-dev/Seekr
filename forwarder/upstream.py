@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import logging
 import math
+import socket
+import sys
 import threading
 import time
+import traceback
 from typing import Callable, Optional, Tuple
 
 import requests
+from urllib3.connection import HTTPConnection
 
 from forwarder.config import Config
 from forwarder.metrics import Metrics
@@ -53,6 +57,30 @@ _PER_LANE_RATE_PER_S = 1.0
 # as distinct from musicbrainz.org's own 503. Deliberately not counted as
 # upstream_busy: nothing was sent upstream.
 _BUSY_BODY = b'{"error":"forwarder busy, retry"}'
+
+# Kernel-level dead-peer detection on every upstream socket. On 2026-09-18 a
+# lane-shaped request through the proxy blocked 15+ minutes despite
+# timeout=(3, 15), with no reset ever arriving. Keepalive probes a quiet
+# connection after 30s (10s apart, 3 misses), and TCP_USER_TIMEOUT drops one
+# whose sent data goes unacknowledged for 30s. Either way the kernel errors
+# the socket and the blocked call returns. Linux constants are guarded so the
+# suite still runs elsewhere.
+UPSTREAM_SOCKET_OPTIONS = list(HTTPConnection.default_socket_options) + [
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+] + [
+    (socket.IPPROTO_TCP, getattr(socket, name), value)
+    for name, value in (
+        ("TCP_KEEPIDLE", 30),
+        ("TCP_KEEPINTVL", 10),
+        ("TCP_KEEPCNT", 3),
+        ("TCP_USER_TIMEOUT", 30_000),
+    )
+    if hasattr(socket, name)
+]
+
+# A fetch still running this long after it started is stuck: the deadline is
+# 9s and the kernel options above should end any dead path within ~60s.
+STUCK_FETCH_AFTER = 30.0
 
 # A shed retry costs the lane's ~1s spacing plus a fetch (~0.1-0.5s typical),
 # so it is only worth starting with this much of the deadline left.
@@ -143,6 +171,9 @@ class Upstream:
         self._direct = make(None)
         self._direct_limiter = make_limiter()
         self._direct_lock = threading.Lock()
+        # Fetches in flight, by thread, for check_stuck().
+        self._flight_lock = threading.Lock()
+        self._in_flight: dict = {}
 
     def _session(self, proxy_url: Optional[str]) -> requests.Session:
         # Reuse Seekr's session builder verbatim. It carries the retry budget
@@ -167,7 +198,32 @@ class Upstream:
                 status=self._cfg.retry_status,
                 backoff_factor=self._cfg.retry_backoff,
             ),
+            socket_options=UPSTREAM_SOCKET_OPTIONS,
         )
+
+    def check_stuck(self, older_than: float = STUCK_FETCH_AFTER) -> int:
+        """Log, once each, every fetch in flight longer than `older_than`.
+
+        Logs the stuck thread's full stack, because that is the one thing a
+        hang this rare leaves no other trace of. Returns how many it reported.
+        """
+        now = time.monotonic()
+        with self._flight_lock:
+            stuck = [
+                (ident, rec) for ident, rec in self._in_flight.items()
+                if not rec["reported"] and now - rec["started"] > older_than
+            ]
+            for _, rec in stuck:
+                rec["reported"] = True
+        frames = sys._current_frames()
+        for ident, rec in stuck:
+            self._metrics.incr("stuck_fetch")
+            stack = "".join(traceback.format_stack(frames[ident])) if ident in frames else "?"
+            log.warning(
+                "stuck fetch: %.0fs in flight url=%s thread=%s\n%s",
+                now - rec["started"], rec["url"], ident, stack,
+            )
+        return len(stuck)
 
     def search(self, path: str, query_string: str) -> Tuple[int, bytes]:
         url = f"{self._cfg.upstream_url}{path}"
@@ -281,6 +337,9 @@ class Upstream:
         info = {"retried": [], "zone": None, "fetch_s": 0.0, "error": None}
         self._metrics.enter_flight()
         started = time.monotonic()
+        ident = threading.get_ident()
+        with self._flight_lock:
+            self._in_flight[ident] = {"started": started, "url": url, "reported": False}
         try:
             remaining = max(0.1, deadline - started)
             resp = session.get(
@@ -318,6 +377,8 @@ class Upstream:
             return 502, b'{"error":"upstream unreachable"}', info
         finally:
             info["fetch_s"] = time.monotonic() - started
+            with self._flight_lock:
+                self._in_flight.pop(ident, None)
             self._metrics.exit_flight()
 
     def close(self) -> None:

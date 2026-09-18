@@ -249,6 +249,27 @@ def bounded_retry(
     )
 
 
+class _SocketOptionsAdapter(HTTPAdapter):
+    """HTTPAdapter that applies socket options to direct AND proxied pools.
+
+    requests has no public knob for this. The proxied path builds its own
+    manager in proxy_manager_for(), so both hooks must carry the options.
+    """
+
+    def __init__(self, socket_options: list, **kwargs):
+        # Set before super().__init__, which calls init_poolmanager().
+        self._socket_options = socket_options
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["socket_options"] = self._socket_options
+        super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs["socket_options"] = self._socket_options
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
 def build_session(
     *,
     user_agent: str,
@@ -256,6 +277,7 @@ def build_session(
     disable_keepalive: bool,
     default_headers: Optional[dict],
     retry: Optional[Retry] = None,
+    socket_options: Optional[list] = None,
 ) -> requests.Session:
     """Build one lane's session, with the retry budget and pooling guards.
 
@@ -274,11 +296,19 @@ def build_session(
     # LanePool checkout already guarantees one-at-a-time use, so this is a
     # belt-and-suspenders guard. Each source talks to a single API host, so
     # one cached pool (pool_connections=1) is sufficient.
-    adapter = HTTPAdapter(
+    #
+    # socket_options (default None: unchanged) is for callers that need the
+    # kernel to detect a silently-dead path, e.g. TCP keepalive.
+    pool_kwargs = dict(
         max_retries=retry,
         pool_connections=1,
         pool_maxsize=1,
         pool_block=True,
+    )
+    adapter = (
+        _SocketOptionsAdapter(socket_options, **pool_kwargs)
+        if socket_options is not None
+        else HTTPAdapter(**pool_kwargs)
     )
     session.mount("http://", adapter)
     session.mount("https://", adapter)

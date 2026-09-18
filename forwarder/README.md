@@ -179,6 +179,14 @@ upstream route=lane status=200 attempts=2 retried=ReadTimeoutError zone=- wait_m
 retries included. Requests of `unknown` shape also log their query string (`qs=`), since
 nothing else identifies them.
 
+A fetch still in flight 30s after it started logs `stuck fetch` with its thread's full
+stack, once, and counts `mbf_stuck_fetch`. It should never fire. On 2026-09-18 a
+lane-shaped request through the proxy blocked for 15+ minutes despite `timeout=(3, 15)`
+and could not be reproduced on demand, so if it ever happens here, that stack is the
+diagnosis. Every upstream socket also runs TCP keepalive (30s idle, 10s × 3 probes) and
+`TCP_USER_TIMEOUT` (30s), so the kernel tears down a silently dead path and unblocks the
+call. `ss -tno` inside the container shows `timer:(keepalive,…)` on the lane connections.
+
 Logs rotate at 50 MB × 5 (`logging:` in the compose file). The daemon default had no
 rotation. The search cache prunes expired rows at startup and hourly.
 
