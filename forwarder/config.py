@@ -49,6 +49,9 @@ class Config:
     request_timeout: float
     client_socket_timeout: float
     shed_retries: int
+    patient_clients: tuple
+    patient_timeout: float
+    patient_read_timeout: float
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -109,4 +112,19 @@ class Config:
             # shedding (x-ratelimit-zone). ~1 in 3 searches was shed on
             # 2026-09-18, and a client that does not retry loses the data.
             shed_retries=_int(e, "MBF_SHED_RETRIES", 2),
+            # Clients that wait indefinitely (User-Agent prefixes, lower-cased).
+            # WhatLastGenre sets NO request timeout and treats a 503/504 as a
+            # lost lookup, so cutting it off at 9s -- beets' budget -- throws
+            # away answers it would have waited for. Still bounded: a client
+            # that never gives up is the one a stall would hang forever.
+            patient_clients=tuple(
+                p.strip().lower()
+                for p in (e.get("MBF_PATIENT_CLIENTS") or "whatlastgenre").split(",")
+                if p.strip()
+            ),
+            patient_timeout=_float(e, "MBF_PATIENT_TIMEOUT", 25.0),
+            # musicbrainz.org took 4-8s to first byte on ~half of requests
+            # under load on 2026-09-18. 5s cuts those off; a patient client
+            # can afford to wait them out.
+            patient_read_timeout=_float(e, "MBF_PATIENT_READ_TIMEOUT", 10.0),
         )

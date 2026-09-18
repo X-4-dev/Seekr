@@ -56,6 +56,10 @@ Every value is an environment variable with a default; nothing is compiled in.
 | `MBF_READ_TIMEOUT` | `5.0` | upstream read timeout — the gap *between* bytes, not the whole body |
 | `MBF_REQUEST_TIMEOUT` | `9.0` | whole-request deadline for **searches**: the client gets a **504** by then, whatever is still running |
 | `MBF_CLIENT_SOCKET_TIMEOUT` | `30.0` | idle limit on the client's own socket |
+| `MBF_SHED_RETRIES` | `2` | paced retries of a 503 that musicbrainz.org marks as load shedding |
+| `MBF_PATIENT_CLIENTS` | `whatlastgenre` | User-Agent prefixes of clients that wait indefinitely |
+| `MBF_PATIENT_TIMEOUT` | `25.0` | their search deadline, in place of `MBF_REQUEST_TIMEOUT` |
+| `MBF_PATIENT_READ_TIMEOUT` | `10.0` | their read timeout, in place of `MBF_READ_TIMEOUT` |
 | `MBF_RETRY_TOTAL` | `2` | upstream retry budget, all types combined |
 | `MBF_RETRY_STATUS` | `1` | retries on 5xx specifically — capped below total on purpose |
 | `MBF_RETRY_BACKOFF` | `0.5` | backoff factor; single sleeps are clamped at 8 s |
@@ -95,6 +99,14 @@ Each of those is now bounded. A lane or escape slot that does not come free with
 `MBF_REQUEST_TIMEOUT` with a **504**, whatever the work behind it is doing. beets retries
 both 503 and 504. An abandoned search that later succeeds is still cached, so the retry is
 served locally.
+
+**The deadline is per client.** beets gives up at 10s, so 9s is right for it and is the
+default for any client not listed. WhatLastGenre sets **no** timeout and turns a 503/504
+into a lost lookup, so it gets `MBF_PATIENT_TIMEOUT` (25s) and a 10s read timeout.
+musicbrainz.org under load takes 4–8s to first byte on a large share of requests, and a
+9s cut-off was throwing away 11% of WhatLastGenre's searches. Add a client to
+`MBF_PATIENT_CLIENTS` only after checking that it really waits longer. Its budget stays
+bounded, because a client that never gives up is the one a stall would hang forever.
 
 Lookups and browses are **not** held to that deadline. They go to the mirror, a local hop
 already bounded by its own timeouts (5 s connect, 30 s read). Seekr's sync also pages

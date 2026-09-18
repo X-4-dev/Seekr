@@ -225,10 +225,16 @@ class Upstream:
             )
         return len(stuck)
 
-    def search(self, path: str, query_string: str) -> Tuple[int, bytes]:
+    def search(
+        self, path: str, query_string: str,
+        timeout: Optional[float] = None, read_timeout: Optional[float] = None,
+    ) -> Tuple[int, bytes]:
+        """`timeout`/`read_timeout` override the configured budget for one
+        request -- the app passes a longer one for clients that wait longer."""
         url = f"{self._cfg.upstream_url}{path}"
         started = time.monotonic()
-        deadline = started + self._cfg.request_timeout
+        deadline = started + (timeout or self._cfg.request_timeout)
+        read = read_timeout or self._cfg.read_timeout
         if self._limiter.acquire(self._cfg.queue_max_wait):
             self._metrics.observe_wait(time.monotonic() - started)
             # The only TimeoutError here is borrow()'s: _fetch catches OSError,
@@ -238,10 +244,10 @@ class Upstream:
                     lane.limiter.acquire()
                     queued = time.monotonic() - started
                     status, body, info = self._fetch(
-                        lane.session, url, query_string, deadline
+                        lane.session, url, query_string, deadline, read
                     )
                     status, body, info = self._retry_shed(
-                        lane, url, query_string, deadline, status, body, info
+                        lane, url, query_string, deadline, read, status, body, info
                     )
             except TimeoutError:
                 # Every lane is held -- most likely by requests stalled on a
@@ -263,7 +269,7 @@ class Upstream:
                 self._direct_limiter.acquire()
                 queued = time.monotonic() - started
                 status, body, info = self._fetch(
-                    self._direct, url, query_string, deadline
+                    self._direct, url, query_string, deadline, read
                 )
             finally:
                 self._direct_lock.release()
@@ -301,7 +307,7 @@ class Upstream:
         )
         return status, body
 
-    def _retry_shed(self, lane, url, query_string, deadline, status, body, info):
+    def _retry_shed(self, lane, url, query_string, deadline, read, status, body, info):
         """Retry a 503 that musicbrainz.org marks as load shedding.
 
         Paced exactly like a first attempt: the global limiter (refused, not
@@ -324,7 +330,7 @@ class Upstream:
             self._metrics.incr("upstream_shed", zone=info["zone"])
             before, spent = info["retried"] + ["503"], info["fetch_s"]
             status, body, info = self._fetch(
-                lane.session, url, query_string, deadline
+                lane.session, url, query_string, deadline, read
             )
             info["retried"] = before + info["retried"]
             info["fetch_s"] += spent
@@ -332,7 +338,7 @@ class Upstream:
 
     def _fetch(
         self, session: requests.Session, url: str, query_string: str,
-        deadline: float,
+        deadline: float, read_timeout: float,
     ) -> Tuple[int, bytes, dict]:
         info = {"retried": [], "zone": None, "fetch_s": 0.0, "error": None}
         self._metrics.enter_flight()
@@ -347,7 +353,7 @@ class Upstream:
                 params=query_string,
                 timeout=(
                     min(self._cfg.connect_timeout, remaining),
-                    min(self._cfg.read_timeout, remaining),
+                    min(read_timeout, remaining),
                 ),
                 # Streamed so the body can be read against the DEADLINE. The
                 # read timeout covers only the gap between bytes, so a body

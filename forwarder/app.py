@@ -97,7 +97,8 @@ class Forwarder:
         shape = classify(path, params)
         if shape is Shape.SEARCH:
             status, body, route = self._dispatch_by_deadline(
-                shape, path, query_string, params
+                shape, path, query_string, params,
+                self._budget_for(environ.get("HTTP_USER_AGENT", "")),
             )
         else:
             # NOT deadlined. Mirror requests are a local hop, already bounded
@@ -116,7 +117,21 @@ class Forwarder:
         )
         return self._respond(start_response, status, body, "application/json")
 
-    def _dispatch_by_deadline(self, shape, path, query_string, params):
+    def _budget_for(self, user_agent: str) -> dict:
+        """The upstream budget for this client, as kwargs for Upstream.search.
+
+        Empty (the configured default) unless the client is known to wait
+        indefinitely -- see Config.patient_clients.
+        """
+        ua = user_agent.lower()
+        if any(ua.startswith(p) for p in self._cfg.patient_clients):
+            return {
+                "timeout": self._cfg.patient_timeout,
+                "read_timeout": self._cfg.patient_read_timeout,
+            }
+        return {}
+
+    def _dispatch_by_deadline(self, shape, path, query_string, params, budget):
         """_dispatch, but the caller gets an answer by the deadline no matter what.
 
         The work runs on its own thread, and this thread stops waiting for it at
@@ -131,28 +146,28 @@ class Forwarder:
 
         def work():
             try:
-                result["r"] = self._dispatch(shape, path, query_string, params)
+                result["r"] = self._dispatch(shape, path, query_string, params, budget)
             except Exception:
                 log.exception("dispatch failed shape=%s path=%s", shape.value, path)
                 result["r"] = (502, b'{"error":"forwarder error"}', "error")
 
         worker = threading.Thread(target=work, name="mbf-dispatch", daemon=True)
         worker.start()
-        worker.join(self._cfg.request_timeout)
+        worker.join(budget.get("timeout", self._cfg.request_timeout))
         if worker.is_alive():
             self._metrics.incr("request_timeout", shape=shape.value)
             return 504, b'{"error":"upstream timed out"}', "timeout"
         return result["r"]
 
-    def _dispatch(self, shape, path, query_string, params):
+    def _dispatch(self, shape, path, query_string, params, budget=None):
         if shape is Shape.SEARCH:
-            return self._search(path, query_string, params)
+            return self._search(path, query_string, params, budget or {})
         # LOOKUP, BROWSE and UNKNOWN all go to the mirror. Sending an
         # unrecognised shape there makes a wrong guess visible as an error
         # rather than silently generating upstream traffic.
         return self._mirror_get(path, query_string)
 
-    def _search(self, path, query_string, params):
+    def _search(self, path, query_string, params, budget):
         key = cache_key(path, params)
         try:
             cached = self._cache.get(key)
@@ -162,7 +177,7 @@ class Forwarder:
         if cached is not None:
             return 200, cached, "cache"
 
-        status, body = self._upstream.search(path, query_string)
+        status, body = self._upstream.search(path, query_string, **budget)
         # ONLY 200s are cached. musicbrainz.org's "server busy" body is valid
         # JSON with no `count` field, so count_hits scores it 1 and it would be
         # stored as a POSITIVE entry for seven days if this check were relaxed.
