@@ -48,6 +48,7 @@ class Config:
     read_timeout: float
     request_timeout: float
     client_socket_timeout: float
+    shed_retries: int
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
@@ -104,4 +105,8 @@ class Config:
             # Idle limit on the CLIENT's socket, so a client that connects and
             # then goes quiet (or stops reading) cannot pin a server thread.
             client_socket_timeout=_float(e, "MBF_CLIENT_SOCKET_TIMEOUT", 30.0),
+            # Extra, PACED attempts for a 503 that musicbrainz.org marks as load
+            # shedding (x-ratelimit-zone). ~1 in 3 searches was shed on
+            # 2026-09-18, and a client that does not retry loses the data.
+            shed_retries=_int(e, "MBF_SHED_RETRIES", 2),
         )

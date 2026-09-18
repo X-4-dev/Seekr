@@ -53,6 +53,10 @@ _PER_LANE_RATE_PER_S = 1.0
 # as distinct from musicbrainz.org's own 503. Deliberately not counted as
 # upstream_busy: nothing was sent upstream.
 _BUSY_BODY = b'{"error":"forwarder busy, retry"}'
+
+# A shed retry costs the lane's ~1s spacing plus a fetch (~0.1-0.5s typical),
+# so it is only worth starting with this much of the deadline left.
+_SHED_RETRY_MIN_REMAINING = 3.0
 _TIMEOUT_BODY = b'{"error":"upstream timed out"}'
 
 
@@ -180,6 +184,9 @@ class Upstream:
                     status, body, info = self._fetch(
                         lane.session, url, query_string, deadline
                     )
+                    status, body, info = self._retry_shed(
+                        lane, url, query_string, deadline, status, body, info
+                    )
             except TimeoutError:
                 # Every lane is held -- most likely by requests stalled on a
                 # silent peer. Waiting for one is how the client hung before.
@@ -229,13 +236,43 @@ class Upstream:
         # a final 200 would otherwise hide.
         log.info(
             "upstream route=%s status=%s attempts=%d retried=%s zone=%s "
-            "wait_ms=%d fetch_ms=%d bytes=%d error=%s",
+            "wait_ms=%d fetch_ms=%d total_ms=%d bytes=%d error=%s",
             route, status, 1 + len(info["retried"]),
             ",".join(info["retried"]) or "-", info["zone"] or "-",
-            int(queued * 1000), int(info["fetch_s"] * 1000), len(body),
+            int(queued * 1000), int(info["fetch_s"] * 1000),
+            int((time.monotonic() - started) * 1000), len(body),
             info["error"] or "-",
         )
         return status, body
+
+    def _retry_shed(self, lane, url, query_string, deadline, status, body, info):
+        """Retry a 503 that musicbrainz.org marks as load shedding.
+
+        Paced exactly like a first attempt: the global limiter (refused, not
+        queued, if it has no slot within the queue wait) and then the lane's
+        per-IP spacing. Only while enough of the deadline is left for the
+        pacing plus a fetch; the client gets the 503 otherwise, as before.
+        """
+        tries = 0
+        while (
+            status == 503
+            and info["zone"]
+            and tries < self._cfg.shed_retries
+            and deadline - time.monotonic() >= _SHED_RETRY_MIN_REMAINING
+        ):
+            if not self._limiter.acquire(self._cfg.queue_max_wait):
+                break
+            lane.limiter.acquire()
+            tries += 1
+            self._metrics.incr("shed_retry")
+            self._metrics.incr("upstream_shed", zone=info["zone"])
+            before, spent = info["retried"] + ["503"], info["fetch_s"]
+            status, body, info = self._fetch(
+                lane.session, url, query_string, deadline
+            )
+            info["retried"] = before + info["retried"]
+            info["fetch_s"] += spent
+        return status, body, info
 
     def _fetch(
         self, session: requests.Session, url: str, query_string: str,

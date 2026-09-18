@@ -98,7 +98,7 @@ class HiddenRetryTest(unittest.TestCase):
         up, metrics = _up(_Resp(
             status=503, body=b'{"error":"busy"}',
             headers={"x-ratelimit-zone": "search"},
-        ))
+        ), MBF_SHED_RETRIES="0")
         up.search("/ws/2/release", "query=a")
         self.assertIn('mbf_upstream_shed{zone="search"} 1', metrics.render())
 
