@@ -221,8 +221,13 @@ def bounded_retry(
     status: int,
     backoff_factor: float = 0.5,
     backoff_max: float = 8.0,
+    read: Optional[int] = None,
 ) -> Retry:
     """A retry policy bounded in WALL TIME, for a service with a client waiting.
+
+    `read` defaults to `total`. Pass 0 when the caller retries read timeouts
+    itself: urllib3 reuses the timeout fixed at call time, so its read retries
+    cannot fit a shrinking deadline.
 
     Same shape as default_retry(), but `status` caps retries on 5xx separately
     from connect/read. That distinction is the point: a dropped connection is
@@ -238,7 +243,7 @@ def bounded_retry(
     return Retry(
         total=total,
         connect=total,
-        read=total,
+        read=total if read is None else read,
         status=status,
         backoff_factor=backoff_factor,
         backoff_max=backoff_max,

@@ -26,6 +26,7 @@ import traceback
 from typing import Callable, Optional, Tuple
 
 import requests
+from urllib3 import exceptions as urllib3_exceptions
 from urllib3.connection import HTTPConnection
 
 from forwarder.config import Config
@@ -85,6 +86,10 @@ STUCK_FETCH_AFTER = 30.0
 # A shed retry costs the lane's ~1s spacing plus a fetch (~0.1-0.5s typical),
 # so it is only worth starting with this much of the deadline left.
 _SHED_RETRY_MIN_REMAINING = 3.0
+
+# A read-timeout retry is a slow request's second chance; below this much
+# deadline it would only be cut off again.
+_READ_RETRY_MIN_REMAINING = 2.0
 _TIMEOUT_BODY = b'{"error":"upstream timed out"}'
 
 
@@ -108,6 +113,30 @@ def _describe(exc: BaseException) -> str:
     """The innermost cause: ReadTimeoutError, say, rather than ConnectionError."""
     inner = exc.args[0] if exc.args else None
     return type(getattr(inner, "reason", None) or exc).__name__
+
+
+def _is_read_timeout(exc: BaseException) -> bool:
+    """True if a read timeout is anywhere in the exception's chain.
+
+    requests wraps it differently by phase: ReadTimeout from the response
+    headers, ConnectionError(ReadTimeoutError) from a streamed body, or
+    ConnectionError(MaxRetryError(reason=ReadTimeoutError)). A connect
+    timeout's chain holds only a bare socket timeout, which is deliberately
+    not matched (tests/test_forwarder_read_retry.py checks all three shapes
+    over real sockets).
+    """
+    seen, stack = set(), [exc]
+    while stack:
+        e = stack.pop()
+        if e is None or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, (requests.exceptions.ReadTimeout,
+                          urllib3_exceptions.ReadTimeoutError)):
+            return True
+        stack.extend([getattr(e, "reason", None), e.__cause__, e.__context__])
+        stack.extend(a for a in getattr(e, "args", ()) if isinstance(a, BaseException))
+    return False
 
 
 class GlobalLimiter:
@@ -197,6 +226,9 @@ class Upstream:
                 total=self._cfg.retry_total,
                 status=self._cfg.retry_status,
                 backoff_factor=self._cfg.retry_backoff,
+                # Read timeouts are retried by _retry_transient instead, where
+                # each attempt gets what is left of the deadline.
+                read=0,
             ),
             socket_options=UPSTREAM_SOCKET_OPTIONS,
         )
@@ -246,7 +278,7 @@ class Upstream:
                     status, body, info = self._fetch(
                         lane.session, url, query_string, deadline, read
                     )
-                    status, body, info = self._retry_shed(
+                    status, body, info = self._retry_transient(
                         lane, url, query_string, deadline, read, status, body, info
                     )
             except TimeoutError:
@@ -307,28 +339,41 @@ class Upstream:
         )
         return status, body
 
-    def _retry_shed(self, lane, url, query_string, deadline, read, status, body, info):
-        """Retry a 503 that musicbrainz.org marks as load shedding.
+    def _retry_transient(self, lane, url, query_string, deadline, read,
+                         status, body, info):
+        """Retry what is worth retrying, inside the deadline.
 
-        Paced exactly like a first attempt: the global limiter (refused, not
-        queued, if it has no slot within the queue wait) and then the lane's
-        per-IP spacing. Only while enough of the deadline is left for the
-        pacing plus a fetch; the client gets the 503 otherwise, as before.
+        Two cases: a 503 that musicbrainz.org marks as load shedding (up to
+        MBF_SHED_RETRIES), and a read timeout (up to MBF_RETRY_TOTAL -- urllib3
+        no longer retries these, because it would reuse the timeout fixed at
+        call time and overrun the deadline). Each retry is paced exactly like a
+        first attempt: the global limiter (refused, not queued, if it has no
+        slot within the queue wait) and then the lane's per-IP spacing. Each
+        fetch gets min(read timeout, time left). The client gets the last
+        answer otherwise, as before.
         """
-        tries = 0
-        while (
-            status == 503
-            and info["zone"]
-            and tries < self._cfg.shed_retries
-            and deadline - time.monotonic() >= _SHED_RETRY_MIN_REMAINING
-        ):
+        shed_tries = read_tries = 0
+        while True:
+            left = deadline - time.monotonic()
+            if (status == 503 and info["zone"]
+                    and shed_tries < self._cfg.shed_retries
+                    and left >= _SHED_RETRY_MIN_REMAINING):
+                shed_tries += 1
+                kind, label = "shed_retry", "503"
+            elif (info["read_timeout"]
+                    and read_tries < self._cfg.retry_total
+                    and left >= _READ_RETRY_MIN_REMAINING):
+                read_tries += 1
+                kind, label = "read_timeout_retry", "ReadTimeoutError"
+            else:
+                break
             if not self._limiter.acquire(self._cfg.queue_max_wait):
                 break
             lane.limiter.acquire()
-            tries += 1
-            self._metrics.incr("shed_retry")
-            self._metrics.incr("upstream_shed", zone=info["zone"])
-            before, spent = info["retried"] + ["503"], info["fetch_s"]
+            self._metrics.incr(kind)
+            if kind == "shed_retry":
+                self._metrics.incr("upstream_shed", zone=info["zone"])
+            before, spent = info["retried"] + [label], info["fetch_s"]
             status, body, info = self._fetch(
                 lane.session, url, query_string, deadline, read
             )
@@ -340,7 +385,8 @@ class Upstream:
         self, session: requests.Session, url: str, query_string: str,
         deadline: float, read_timeout: float,
     ) -> Tuple[int, bytes, dict]:
-        info = {"retried": [], "zone": None, "fetch_s": 0.0, "error": None}
+        info = {"retried": [], "zone": None, "fetch_s": 0.0, "error": None,
+                "read_timeout": False}
         self._metrics.enter_flight()
         started = time.monotonic()
         ident = threading.get_ident()
@@ -380,6 +426,7 @@ class Upstream:
                 resp.close()
         except (requests.RequestException, OSError) as exc:
             info["error"] = _describe(exc)
+            info["read_timeout"] = _is_read_timeout(exc)
             return 502, b'{"error":"upstream unreachable"}', info
         finally:
             info["fetch_s"] = time.monotonic() - started

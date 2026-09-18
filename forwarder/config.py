@@ -111,7 +111,9 @@ class Config:
             # Extra, PACED attempts for a 503 that musicbrainz.org marks as load
             # shedding (x-ratelimit-zone). ~1 in 3 searches was shed on
             # 2026-09-18, and a client that does not retry loses the data.
-            shed_retries=_int(e, "MBF_SHED_RETRIES", 2),
+            # 4, still bounded by the deadline: 2 spent ~2s and handed a
+            # patient client a 503 with 23s left.
+            shed_retries=_int(e, "MBF_SHED_RETRIES", 4),
             # Clients that wait indefinitely (User-Agent prefixes, lower-cased).
             # WhatLastGenre sets NO request timeout and treats a 503/504 as a
             # lost lookup, so cutting it off at 9s -- beets' budget -- throws
