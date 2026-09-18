@@ -89,22 +89,6 @@ def reset():
         _result_holder.clear()
 
 
-def note_operator_pause():
-    """
-    An operator paused (or stopped) the daemon while a force import may be in
-    flight: make that pass leave the pause in place when it finishes.
-
-    request_force_import records whether a pause was ALREADY set, and _finish
-    clears the pause unless one was. A pause that arrives during the pass was never
-    recorded, so the pass cleared it and admission resumed under an operator who
-    had just asked it to stop. A no-op while no pass is queued or running.
-    """
-    global _pause_was_set
-    with _lock:
-        if _state != IDLE:
-            _pause_was_set = True
-
-
 def snapshot():
     """The force-import block published in status.json. Always a complete dict."""
     with _lock:
@@ -679,7 +663,12 @@ def _finish(result):
         pause_was_set = _pause_was_set
         nonce = _nonce
     if not pause_was_set:
+        # Intended: this resumes over a pause or stop sent DURING the pass too;
+        # only the pause found at request time is restored. A resume clears an
+        # owed stop pass as well, as control's "resume" does -- left set, it
+        # would cancel every album the resumed stack admits.
         soularr.pause_event.clear()
+        soularr.stop_event.clear()
         logger.info("Force import complete; admission of new albums resumed.")
     else:
         # control.json holds ONE command, so the "import" we acted on

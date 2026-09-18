@@ -82,26 +82,37 @@ class TestStopCommand:
 
 
 # --------------------------------------------------------------------------- #
-# a pause or stop during a force import outlives the pass
+# a force import resumes when it finishes, even over a pause sent during it
 # --------------------------------------------------------------------------- #
-class TestOperatorPauseOutlivesForceImport:
-    """The force import clears the pause it imposed when it finishes, having
-    recorded whether one was already set when it was requested. A pause or stop
-    that arrives DURING the pass was not recorded, so the pass used to clear it."""
+class TestForceImportResumesOnFinish:
+    """INTENDED: a force import restores only the pause it FOUND when it was
+    requested. A pause or stop sent while the pass runs is absorbed by it, and
+    the pass resumes admission when it finishes. (Briefly "fixed" as a bug in
+    b352247 and reverted at the operator's direction.)"""
 
     @pytest.mark.parametrize("command", ["pause", "stop"])
-    def test_a_command_during_the_pass_stays_paused(self, s, command):
+    def test_a_command_during_the_pass_is_resumed_over(self, s, command):
         assert s.tasks.request_force_import(nonce=1)
         s.write_control(s.control_file_path, command)
         s.apply_control(s.control_file_path)
         s.tasks._finish({"interrupted": False})
-        assert s.pause_event.is_set()
+        assert not s.pause_event.is_set()
 
-    def test_a_pass_with_no_operator_pause_still_resumes(self, s):
-        # The control: the pause the pass imposed is still its to clear.
+    def test_resuming_over_a_stop_also_drops_the_owed_pass(self, s):
+        # A resume is a resume: left set, the stop pass would go on cancelling
+        # every album the resumed stack admits until it happened to drain.
+        assert s.tasks.request_force_import(nonce=1)
+        s.write_control(s.control_file_path, "stop")
+        s.apply_control(s.control_file_path)
+        s.tasks._finish({"interrupted": False})
+        assert not s.stop_event.is_set()
+
+    def test_a_pause_found_at_request_is_kept(self, s):
+        s.write_control(s.control_file_path, "pause")
+        s.apply_control(s.control_file_path)
         assert s.tasks.request_force_import(nonce=1)
         s.tasks._finish({"interrupted": False})
-        assert not s.pause_event.is_set()
+        assert s.pause_event.is_set()
 
 
 # --------------------------------------------------------------------------- #

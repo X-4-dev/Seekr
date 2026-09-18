@@ -140,12 +140,10 @@ def apply_control(path=None):
         return None
     if command == "pause":
         soularr.pause_event.set()
-        soularr.tasks.note_operator_pause()
         logger.info("Control command: pause — admission of new albums suspended.")
     elif command == "stop":
         soularr.pause_event.set()
         soularr.stop_event.set()
-        soularr.tasks.note_operator_pause()
         logger.info("Control command: stop — admission suspended; cancelling "
                     "in-progress downloads and releasing their claims.")
     elif command == "resume":
