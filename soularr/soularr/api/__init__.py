@@ -465,6 +465,14 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         # the next cycle top / windowed poll (no wake signal needed).
         return _dispatch_control("pause")
 
+    @app.route("/api/stop", methods=["POST"])
+    def stop():
+        # A pause that first cancels what is in flight: in-progress downloads are
+        # cancelled in slskd with their partial files, and their claims released.
+        # Imports beets has already started finish. Picked up within one windowed
+        # poll, like pause.
+        return _dispatch_control("stop")
+
     @app.route("/api/resume", methods=["POST"])
     def resume():
         return _dispatch_control("resume")

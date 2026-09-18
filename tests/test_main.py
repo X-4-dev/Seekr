@@ -1414,7 +1414,8 @@ class DownloaderRouteTest(_MainFixture):
             main.downloader_pause()
             main.downloader_resume()
             main.downloader_import()
-        self.assertEqual(seen, ["run", "pause", "resume", "import"])
+            main.downloader_stop()
+        self.assertEqual(seen, ["run", "pause", "resume", "import", "stop"])
 
     def test_command_not_configured_returns_400(self):
         with patch.dict(os.environ,

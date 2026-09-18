@@ -1691,6 +1691,18 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # Account for any pooled admit tasks that finished since last cycle before
             # computing free slots, so a completed miss frees its window slot promptly.
             _drain_admit_futures()
+            # --- STOP: cancel what is in flight, then it is an ordinary pause ---
+            # Before the poll, so an album cannot finish downloading and be handed
+            # to beets in the same poll the stop arrived in. Repeated each poll
+            # rather than once on the edge: an admit in flight when the stop landed
+            # cannot be interrupted, and inserts into grab_list later.
+            if soularr.stop_event.is_set() and not shutting_down:
+                soularr.stop_all(backlog, grab_list)
+                if soularr.stop_is_drained(backlog, grab_list, pending_enqueues,
+                                           admit_futures):
+                    soularr.stop_event.clear()
+                    logger.info("Stop complete: nothing left in progress but "
+                                "imports beets had already started. Paused.")
             if shutting_down or paused or slskd_down:
                 # Admission is deliberately off, and each of these already reports
                 # itself. Clear the window-gate tracking so the stall it causes is

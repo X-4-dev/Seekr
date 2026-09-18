@@ -4959,7 +4959,7 @@ def sync_start(
 # rendered as "Down" overriding whatever `state` says.
 # ---------------------------------------------------------------------------
 
-_DOWNLOADER_ACTIONS = ("run", "pause", "resume", "import")
+_DOWNLOADER_ACTIONS = ("run", "pause", "resume", "import", "stop")
 # State strings (lowercased) that read as a healthy, settled daemon — shown
 # green. Transitional states (starting/draining) get the gold "working" badge;
 # paused and anything unknown fall through to the neutral badge.
@@ -5270,7 +5270,7 @@ def partial_downloader_status(request: Request, worker: Optional[str] = None):
 @router.post("/ui/downloader/{action}", include_in_schema=False)
 def downloader_control(request: Request, action: str,
                       worker: Optional[str] = None):
-    """Forward run/pause/resume/import to Soularr and re-render the panel with
+    """Forward run/pause/resume/import/stop to Soularr and re-render the panel with
     the outcome. CSRF-checked like every other mutating UI form."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -5290,6 +5290,9 @@ def downloader_control(request: Request, action: str,
         message = {"run": "Run requested.", "pause": "Pausing — admission of "
                    "new albums suspended; in-flight downloads finish.",
                    "resume": "Resumed admitting albums.",
+                   "stop": "Stopping — in-progress downloads are cancelled "
+                           "and their claims released; imports already "
+                           "running finish. Resume to start again.",
                    "import": "Force import queued — admission stops, in-flight "
                              "downloads finish, then everything downloaded but "
                              "not imported is handed to beets."}[action]

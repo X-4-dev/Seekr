@@ -680,6 +680,88 @@ def release_unstarted(backlog, grab_list, state_by_id):
     return len(returned_ids)
 
 
+# How many slskd cancels a stop issues at once. Bounded so a large window does not
+# open hundreds of connections to a slskd that is already busy.
+STOP_CANCEL_WORKERS = 8
+
+
+def stop_all(backlog, grab_list):
+    """
+    The operator's STOP: give back everything this stack is working except what
+    beets is already importing. Returns how many albums went back.
+
+    release_unstarted draws its line at slskd and keeps anything moving bytes; a
+    stop draws it at beets. So on top of the pending backlog, EVERY admitted album
+    without an import_state goes -- not started, downloading, stalled, or finished
+    downloading but not yet handed to beets -- whatever the poll made of it. Its
+    slskd transfers are cancelled and its partial files deleted (cancel_and_delete),
+    then its claim released so another stack can take it now.
+
+    Kept: an album with any import_state. "importing" is mid-beets with complete
+    files, and releasing its claim would make claims.may_import refuse to publish
+    what this stack finished, stranding them; a parked one is already out of the
+    download path. Also kept, by necessity: an album checked out of the backlog
+    mid-admission. That cannot be interrupted, so the driver repeats this pass
+    until stop_is_drained and catches it once it lands in grab_list.
+
+    Same accounting as release_unstarted, i.e. none: an operator stopping the
+    stack says nothing about the albums, so nothing is failed, retried,
+    blocklisted or un-wanted. Same ordering too, and for the same reasons.
+    """
+    returned_ids = [album["id"] for album in backlog.drain_pending()
+                    if album.get("id") is not None]
+    pending_count = len(returned_ids)
+
+    with soularr.grab_list_lock:
+        album_ids = list(grab_list.keys())
+    stopping = {}
+    for album_id in album_ids:
+        entry = grab_list.get(album_id)
+        if entry is not None and not entry.get("import_state"):
+            stopping[album_id] = entry
+    # ONE concurrent cancel across every album, not one serial call per album:
+    # slskd's cancel blocks per file, and serially a 4-album stop held the driver
+    # for 2m23s. All of it finishes before a single claim is released below.
+    if stopping:
+        soularr.cancel_and_delete(
+            [f for entry in stopping.values() for f in (entry.get("files") or [])],
+            workers=STOP_CANCEL_WORKERS)
+    for album_id, entry in stopping.items():
+        soularr._release_album_load(entry)
+        grab_list.pop(album_id, None)
+        returned_ids.append(album_id)
+    dropped = len(stopping)
+    if dropped:
+        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+
+    if not returned_ids:
+        return 0
+    held = claims.held()
+    to_release = [album_id for album_id in returned_ids if album_id in held]
+    if to_release:
+        claims.release(to_release)
+    logger.info(
+        f"Stopped: cancelled {dropped} album(s) in progress and returned "
+        f"{pending_count} queued, {len(returned_ids)} in all, so another stack can "
+        f"work them. Nothing was failed or un-wanted."
+    )
+    return len(returned_ids)
+
+
+def stop_is_drained(backlog, grab_list, pending_enqueues, admit_futures):
+    """
+    True once a stop has nothing left to cancel: no album mid-admission (checked
+    out, being enqueued, or an admit future not yet accounted) and nothing in
+    grab_list but albums beets already has. Until then the driver repeats
+    stop_all, because an admit in flight when the stop landed inserts later.
+    """
+    if backlog.checked_out_count() or pending_enqueues[0] or admit_futures:
+        return False
+    with soularr.grab_list_lock:
+        entries = list(grab_list.values())
+    return all(entry.get("import_state") for entry in entries)
+
+
 def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, interval):
     """
     Background thread (daemon continuous mode only): every `interval` seconds,

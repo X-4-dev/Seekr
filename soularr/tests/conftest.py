@@ -269,6 +269,7 @@ def reset_state(monkeypatch, tmp_path):
     # silently suspends admission (and reports a stale disk_free_gb) in every test
     # that runs after it.
     soularr.disk_pause_event.clear()
+    soularr.stop_event.clear()
     soularr.diskguard.reset()
     # The refresher's "paused, not reading the wanted list" notice is latched per
     # pause, so a test that pauses would otherwise leave it armed and silence the

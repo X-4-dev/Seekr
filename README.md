@@ -1750,6 +1750,7 @@ The control wiring is additive and removable without touching the data path:
 
 - **Run now** collapses Soularr's idle sleep and starts a cycle promptly.
 - **Pause** suspends admission of *new* albums; in-flight downloads finish and import normally (so after a pause you'll see `admitted`/`transferring` drain). **Resume** re-enables admission. A paused stack also stops claiming and hands back the albums it has not started, so the rest of the fleet can work them.
+- **Stop** is a pause that does not wait: it cancels every download in progress (removing its slskd transfers and partial files) and releases its claim straight away, so the rest of the fleet can pick those albums up. Imports beets has already started still finish. It asks for confirmation, and **Resume** starts the stack again. Needs a Soularr with `/api/stop`; an older one reports the command as refused.
 - **Force import** pauses admission, waits for in-flight transfers to reach a terminal state, runs the import over everything staged, and then restores whatever pause state it found.
 
 ### More than one download stack

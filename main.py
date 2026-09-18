@@ -2705,6 +2705,14 @@ def downloader_pause(worker: Optional[str] = Query(None)):
     return _downloader_command("pause", worker)
 
 
+@app.post("/downloader/stop")
+def downloader_stop(worker: Optional[str] = Query(None)):
+    """Ask the fleet (or one stack) to stop: pause, and first cancel the
+    downloads in progress (deleting their partial files) and release their
+    claims. Imports beets has already started finish."""
+    return _downloader_command("stop", worker)
+
+
 @app.post("/downloader/resume")
 def downloader_resume(worker: Optional[str] = Query(None)):
     """Ask the fleet (or one stack) to resume admitting new albums."""

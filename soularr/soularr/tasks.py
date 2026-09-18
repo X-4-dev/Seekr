@@ -89,6 +89,22 @@ def reset():
         _result_holder.clear()
 
 
+def note_operator_pause():
+    """
+    An operator paused (or stopped) the daemon while a force import may be in
+    flight: make that pass leave the pause in place when it finishes.
+
+    request_force_import records whether a pause was ALREADY set, and _finish
+    clears the pause unless one was. A pause that arrives during the pass was never
+    recorded, so the pass cleared it and admission resumed under an operator who
+    had just asked it to stop. A no-op while no pass is queued or running.
+    """
+    global _pause_was_set
+    with _lock:
+        if _state != IDLE:
+            _pause_was_set = True
+
+
 def snapshot():
     """The force-import block published in status.json. Always a complete dict."""
     with _lock:

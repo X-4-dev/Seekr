@@ -1109,7 +1109,8 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
     """
     Admit a SINGLE album: search → match → enqueue, inserting it into grab_list on
     success. Returns (outcome, album) where outcome is one of "queued",
-    "failed_search", "no_match", "download_fail", "failed_grab" (worker crash). The
+    "failed_search", "no_match", "download_fail", "stopped" (the operator stopped
+    the stack mid-admission), "failed_grab" (worker crash). The
     outcome→accounting mapping is deliberately NOT done here — it is applied once,
     single-threaded, by _record_admit_outcome — so this body is identical whether it
     runs inline (_refill) or on the Phase 4.4 background admit pool.
@@ -1133,6 +1134,13 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
                 f"Not admitting abandoned album (claim could not be renewed): "
                 f"{album['artistName']} - {album['title']} (ID: {album['id']})")
             return "abandoned", album
+        # The operator's stop, asked at the same two moments: before spending a
+        # search, and again before enqueueing the one that just finished (a
+        # search runs for tens of seconds, and a stop landing during it would
+        # otherwise enqueue downloads the stop pass then has to cancel). A plain
+        # pause does not stop an admit already under way; a stop does.
+        if soularr.stop_event.is_set():
+            return "stopped", album
         if not soularr.search_for_album(album):
             soularr.handle_search_failure(album)
             return "failed_search", album
@@ -1140,6 +1148,8 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
         if plan is None:
             return "no_match", album
         plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
+        if soularr.stop_event.is_set():
+            return "stopped", album
         ok = soularr.enqueue_plan(plan, grab_list, failed_grab)
         return ("queued" if ok else "download_fail"), album
     except Exception:
@@ -1168,6 +1178,8 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         only mark it a no_match here.
       - abandoned: the claim could not be renewed, so the album was never
         admitted. Recorded as NOTHING -- see below.
+      - stopped: the operator stopped the stack mid-admission. Also NOTHING,
+        for the same reason; the release below hands the album straight back.
       - failed_grab (worker crash): record + account as a miss.
     """
     if outcome == "queued":
@@ -1188,7 +1200,7 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     # "abandoned" is harmless to include: _abandon has already dropped the local
     # hold, so release_if_held finds nothing and makes no call.
     soularr.claims.release_if_held([album["id"]])
-    if outcome == "abandoned":
+    if outcome in ("abandoned", "stopped"):
         # Deliberately accounted as nothing at all: no failed_grab, no
         # no_match_ids, no account_failed_album. Nothing was learned about
         # whether the album is obtainable, only that this stack lost contact

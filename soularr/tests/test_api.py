@@ -157,6 +157,16 @@ class TestControlApi:
         assert resp.status_code == 200
         assert self._control(data_dir)["command"] == "resume"
 
+    def test_stop_with_key_writes_control(self, keyed_client, data_dir):
+        resp = keyed_client.post("/api/stop", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+        assert resp.get_json()["command"] == "stop"
+        assert self._control(data_dir)["command"] == "stop"
+
+    def test_stop_without_key_is_rejected(self, keyed_client, data_dir):
+        assert keyed_client.post("/api/stop").status_code == 401
+        assert not (data_dir / "control.json").exists()
+
     def test_run_with_key_writes_control(self, keyed_client, data_dir):
         # No daemon/lock file in the test, so the SIGUSR1 wake is a no-op; the
         # command file is still written (the authoritative trigger).

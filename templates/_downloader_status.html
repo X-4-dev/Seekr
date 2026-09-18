@@ -163,6 +163,8 @@
       {% else %}
       <button hx-post="/ui/downloader/pause{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Pause</button>
       {% endif %}
+      <button class="ghost" hx-post="/ui/downloader/stop{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML"
+              hx-confirm="Stop: cancel every download in progress, delete its partial files and release its claim? Imports already running finish. Resume starts again.">Stop</button>
       <button class="ghost" hx-post="/ui/downloader/run{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Run now</button>
       {# The panel re-polls every 5s, so a disabled button labelled with the
          live state tracks the pass's progress with no extra wiring. #}
@@ -175,7 +177,7 @@
       <button class="ghost" hx-post="/ui/downloader/import{{ scope }}" hx-target="#downloader-status" hx-swap="outerHTML">Force import</button>
       {% endif %}
     {% else %}
-      <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / resume / force import.</p>
+      <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / stop / resume / force import.</p>
     {% endif %}
   </div>
   {% endif %}

@@ -8,6 +8,7 @@ import time
 import threading
 import logging
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import requests
@@ -60,13 +61,33 @@ def remove_local_file_and_orphans(folder, local_name):
     return removed
 
 
-def cancel_and_delete(files):
+def _cancel_one(file):
+    try:
+        soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
+    except Exception:
+        logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
+
+
+def cancel_and_delete(files, workers=1):
+    """
+    Cancel each file's slskd transfer, then delete what it left on disk.
+
+    slskd's cancel blocks until the transfer winds down -- measured at 3-10s per
+    file under search load -- so `workers` > 1 issues the cancels concurrently
+    (the slskd client is per-thread). Every cancel completes before any delete,
+    so a file is never removed while slskd may still write it. The default stays
+    serial: one album, with nobody waiting on it, is every other caller.
+    """
+    files = list(files)
+    if workers > 1 and len(files) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(files)),
+                                thread_name_prefix="cancel") as pool:
+            list(pool.map(_cancel_one, files))
+    else:
+        for file in files:
+            _cancel_one(file)
     affected_dirs = set()
     for file in files:
-        try:
-            soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
-        except Exception:
-            logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
         delete_path = soularr.local_download_path(file)
         affected_dirs.add(delete_path)
         soularr.remove_local_file_and_orphans(

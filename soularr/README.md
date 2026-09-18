@@ -1033,6 +1033,7 @@ python -m soularr.api --config-dir /data --var-dir /data
 | `GET` | `/stream` | key¹ | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
+| `POST` | `/api/stop` | key | Pause, and first cancel everything in progress: in-flight downloads are cancelled in slskd with their partial files deleted, and their claims released. Imports beets has already started finish. Nothing is failed or un-wanted. `/api/resume` resumes |
 | `POST` | `/api/resume` | key | Resume admission |
 
 ¹ **key when one is configured, open when one is not.** These read endpoints

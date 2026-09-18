@@ -1284,6 +1284,29 @@ class DownloaderUiTest(_RouteFixture):
                           "action": "run"})
         self.assertIn("Run requested", r.text)
 
+    def test_stop_forwards_and_flashes(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        called = {}
+
+        def fake_command(base_url, api_key, action, **kw):
+            called.update(action=action)
+            return 200, {"ok": True, "command": action}
+
+        with self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.post("/ui/downloader/stop", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(called, {"action": "stop"})
+        self.assertIn("Stopping", r.text)
+
+    def test_stop_button_asks_for_confirmation(self):
+        # Stop deletes partial downloads; one misclick must not do that.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        i = r.text.index('hx-post="/ui/downloader/stop"')
+        button = r.text[r.text.rindex("<button", 0, i):r.text.index("</button>", i)]
+        self.assertIn("hx-confirm=", button)
+
     def test_command_error_flashes_message(self):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         unreachable = {"configured": True, "reachable": False, "error": "timed out"}

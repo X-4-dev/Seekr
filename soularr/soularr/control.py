@@ -16,7 +16,10 @@ Commands carry a ``nonce`` and are *edge-triggered* on it: ``apply_control`` act
 only when it sees a nonce it has not applied before. Without this a "run" command
 left in the file would re-collapse the idle sleep on every poll. ``pause`` /
 ``resume`` set / clear the level-held ``pause_event`` so their effect persists
-after the nonce is consumed.
+after the nonce is consumed. ``stop`` is a pause that also sets ``stop_event``,
+owing a cancel pass over everything in flight (see backlog.stop_all); left in the
+file, it is replayed on restart like a pause, and the pass then finds nothing but
+imports to keep.
 """
 import os
 import json
@@ -36,7 +39,7 @@ _tmp_seq = itertools.count()
 
 # The only commands the daemon acts on. Anything else is consumed (its nonce is
 # recorded so it isn't re-evaluated) but otherwise ignored.
-_VALID_COMMANDS = ("run", "pause", "resume", "import")
+_VALID_COMMANDS = ("run", "pause", "resume", "import", "stop")
 
 
 def write_control(path, command, nonce=None):
@@ -114,7 +117,9 @@ def apply_control(path=None):
       run    -> wake_event.set()    (collapse the idle sleep / start a cycle now)
       import -> tasks.request_force_import()  (queue a force import, wake now)
       pause  -> pause_event.set()   (suspend admission of new albums)
-      resume -> pause_event.clear() (re-enable admission)
+      stop   -> pause_event.set() + stop_event.set()  (pause, and cancel what is
+                in flight: in-progress downloads and their claims)
+      resume -> pause_event.clear() + stop_event.clear() (re-enable admission)
     """
     if path is None:
         path = soularr.control_file_path
@@ -135,9 +140,19 @@ def apply_control(path=None):
         return None
     if command == "pause":
         soularr.pause_event.set()
+        soularr.tasks.note_operator_pause()
         logger.info("Control command: pause — admission of new albums suspended.")
+    elif command == "stop":
+        soularr.pause_event.set()
+        soularr.stop_event.set()
+        soularr.tasks.note_operator_pause()
+        logger.info("Control command: stop — admission suspended; cancelling "
+                    "in-progress downloads and releasing their claims.")
     elif command == "resume":
         soularr.pause_event.clear()
+        # A stop still catching late admits is abandoned: resuming means the
+        # operator wants this stack working again.
+        soularr.stop_event.clear()
         logger.info("Control command: resume — admission of new albums re-enabled.")
     elif command == "run":
         soularr.wake_event.set()

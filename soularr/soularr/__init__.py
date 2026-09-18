@@ -352,6 +352,12 @@ wake_event = threading.Event()
 # tasks.py's force-import _pause_was_set bookkeeping restoring exactly the pause it
 # found. Set/cleared only by diskguard.check_disk_gate. See soularr/diskguard.py.
 disk_pause_event = threading.Event()
+# The operator's STOP: set alongside pause_event by the "stop" control command, and
+# means "a cancel pass is still owed". While set, the windowed driver cancels every
+# album that is not already importing (backlog.stop_all) each poll -- repeated, so an
+# admit in flight when the stop landed is caught once it lands in grab_list -- and
+# clears it once only imports remain, leaving an ordinary pause. Cleared by resume.
+stop_event = threading.Event()
 # Where disk_pause_event is persisted (<var_dir>/disk_pause.json), so a restart
 # inside the hysteresis band comes back on the same side of it. None = don't
 # persist. See diskguard._restore_latch.
