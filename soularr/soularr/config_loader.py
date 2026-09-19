@@ -599,6 +599,15 @@ def load_settings(cfg):
     # slot forever. Floored at 1. Default 60 (~5min), matching
     # not_started_grace_polls -- the same question asked of one track.
     soularr.queued_grace_polls = max(1, cfg.getint("Download Settings", "queued_grace_polls", fallback=60))
+    # Seconds to wait for slskd to actually put a finished album's bytes in the
+    # download dir after it reports every transfer "Completed, Succeeded". Its
+    # incomplete and downloads dirs are separate mounts, so the final step is a
+    # cross-device copy; the state flips when that copy starts. Measured lag on a
+    # real slskd was 0.6-1.8s, so 120 is deliberately generous -- the wait costs
+    # nothing (the poll loop just re-checks next cycle) while importing early
+    # costs the whole album, which rolls back and is downloaded a second time.
+    # 0 disables the wait and restores the pre-fix behaviour.
+    soularr.files_settle_grace = max(0, cfg.getint("Download Settings", "files_settle_grace", fallback=120))
     # Phase 4.1: split the single Phase 1 window into a transferring target + an
     # admit ceiling. max_transferring_albums is the number of albums we want
     # actively moving bytes (refill pauses once reached); max_admitted_albums is the

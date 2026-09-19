@@ -127,6 +127,53 @@ def find_renamed_source(src_folder, filename, expected_size):
     return matches[0]
 
 
+def _block_rollback_peers(album_data):
+    """
+    Charge each peer that supplied this album ONE download failure for it, after a
+    staging rollback failed the album for re-search.
+
+    A rollback leaves the downloaded files where slskd put them, and the album goes
+    straight back to the wanted list. Nothing in the failed entry records which peer
+    it came from (_failed_entry_from_album_data carries id/title/artistName only), so
+    the re-search was free to pick the same peer and download the whole album a second
+    time into a folder that still held the first copy. slskd never overwrites, so
+    every file of the second copy landed as "<stem>_<ticks><ext>" -- the all-suffixed
+    folders the nl3 residue survey found. See
+    docs/handoff-2026-09-19-soularr-double-downloads.md §2 and §7.1 B.
+
+    ONE failure each, not the threshold. Unlike a coverage failure -- a deterministic
+    fact about a specific folder, which _coverage_ok charges in full -- a rollback is
+    usually OUR fault, not the peer's, so it is recorded as an ordinary per-peer
+    download failure: enough to steer the immediate retry elsewhere, not enough to
+    exclude a good peer from an album it can actually serve. A peer that really does
+    fail every time still accumulates its way to a block.
+
+    Containment, not a cure: the cure is not staging before the bytes land
+    (monitor._album_bytes_landed), which removes the cause of all 114 rollbacks
+    observed in the test environment. Best-effort; never raises.
+    """
+    if not soularr.enable_download_blocklist:
+        return
+    peers = sorted({f["username"] for f in album_data["files"] if f.get("username")})
+    if not peers:
+        return
+    try:
+        for username in peers:
+            soularr.block_album_user(
+                soularr.download_blocklist, album_data.get("album_id"), username,
+                soularr.max_peer_download_failures,
+            )
+        soularr.save_download_blocklist(
+            soularr.download_blocklist_path, soularr.download_blocklist)
+    except Exception:
+        logger.warning(
+            "Could not record a download failure against %s after rolling back "
+            "%s - %s; the re-search may return to the same peer.",
+            ", ".join(peers), album_data.get("artist"), album_data.get("title"),
+            exc_info=True,
+        )
+
+
 def _failed_entry_from_album_data(album_data):
     """Build a minimal failed_grab-shaped dict (id/title/artistName) from in-flight album_data."""
     return {
@@ -174,10 +221,15 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     # tracks" with no error logged anywhere.
     claimed_dsts = {}
 
-    def _rollback():
+    def _rollback(block_peers=True):
         # Undo every move performed so far, drop the (now-empty) staging folder,
         # and record the album as failed. Shared by all failure exits below so a
         # partially-staged album never lingers half-moved.
+        #
+        # block_peers steers the re-search away from the folder the rolled-back
+        # files are sitting in (_block_rollback_peers). The coverage exit passes
+        # False: _coverage_ok has already charged those peers itself, with the
+        # attribution logic that case needs, and it deletes the files anyway.
         for src, dst in reversed(moved_files_history):
             try:
                 shutil.move(dst, src)
@@ -187,6 +239,8 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
             os.rmdir(import_folder_fullpath)
         except OSError:
             logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
+        if block_peers:
+            soularr._block_rollback_peers(album_data)
         failed_grab.append(soularr._failed_entry_from_album_data(album_data))
 
     for file in album_data["files"]:
@@ -315,7 +369,7 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     # interrupted beets import already consumed (still tracked, exempt above) don't
     # read as a short grab -- those are legitimately absent and handled downstream.
     if not soularr._coverage_ok(album_data):
-        _rollback()
+        _rollback(block_peers=False)
         soularr._discard_downloaded_sources(album_data)
         return rm_dirs, False
     return rm_dirs, True

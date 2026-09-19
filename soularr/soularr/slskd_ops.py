@@ -818,6 +818,15 @@ def reconcile_in_flight(loaded):
         if isinstance(entry, dict) and entry.get("import_state") == "importing":
             reconciled[album_id] = entry
             continue
+        # Start the wait-for-the-bytes clock fresh (monitor._album_bytes_landed).
+        # It is a wall-clock stamp that gets persisted with the entry, so a resumed
+        # album would otherwise arrive with a clock set before the restart --
+        # already past files_settle_grace for any downtime longer than it, which
+        # is most of them. That would skip the wait entirely and import straight
+        # back into the race this exists to close, on exactly the albums a restart
+        # makes riskiest. A fresh grace costs nothing when the bytes are already
+        # there: the first poll finds every file whole and never waits at all.
+        entry.pop("all_succeeded_at", None)
         files = entry.get("files", []) or []
         present = []
         absent_done = []
@@ -895,3 +904,123 @@ def downloads_all_done(downloads):
     if not len(error_list) > 0:
         error_list = None
     return all_done, error_list
+
+
+def find_in_incomplete(files):
+    """
+    Locate tracked files still sitting in slskd's incomplete dir.
+    Returns {local basename: (full path, size in bytes)}; empty when none are
+    there, when the dir is unset, or when anything at all goes wrong.
+
+    Purely diagnostic, and it answers the question the log could not. On nl3,
+    2026-09-19, an import reported "Source file missing at import" for
+    `0106 - The Truth.flac`; two hours later the reaper removed that exact file
+    from `slskd_incomplete/jrcjrc90/Musica/Terri Walker/Terri Walker - Album -
+    2006 - I Am/` at 33.1 MB. slskd had reported the transfer succeeded and then
+    never moved the bytes across, so the album was permanently a track short --
+    a completely different fault from the settle race, wearing the same log line.
+    Saying so at the moment it happens is the difference between a diagnosis and
+    an afternoon of archaeology.
+
+    Matched on the remote FOLDER LEAF, never on the peer, exactly as
+    reaper.reap_incomplete_files matches: "the peer dir on disk need not spell
+    the username the API reports". slskd nests the whole remote path under a peer
+    directory, so the leaf is the only component we can rely on -- and requiring
+    it (rather than the basename alone) is what stops a co-located album's
+    identically-named track being reported as ours.
+
+    `slskd_incomplete_dir` is unset by default: it is slskd's own volume and is
+    not mounted into Soularr unless the operator adds it, so this returns {} on
+    most installs and the caller simply omits the clause.
+    """
+    root = soularr.slskd_incomplete_dir
+    if not root:
+        return {}
+    wanted = {}
+    for file in files:
+        leaf = file["file_dir"].split("\\")[-1]
+        if leaf:
+            wanted[(os.path.normcase(leaf), file["filename"].split("\\")[-1])] = None
+    if not wanted:
+        return {}
+    found = {}
+    try:
+        if not os.path.isdir(root):
+            return {}
+        for dirpath, _dirs, names in os.walk(root, followlinks=False):
+            leaf = os.path.normcase(os.path.basename(dirpath))
+            for name in names:
+                if (leaf, name) not in wanted:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    found[name] = (path, os.path.getsize(path))
+                except OSError:
+                    continue
+            if len(found) == len(wanted):
+                break
+    except Exception:
+        # Never let a diagnostic break the import path.
+        logger.debug("Could not search the incomplete dir %s", root, exc_info=True)
+        return {}
+    return found
+
+
+def _expected_local_size(file):
+    """
+    slskd's own byte count for a tracked file, live transfer record first.
+
+    NOT the search result's size: that is the peer's claim about the file and can
+    differ from what slskd actually received. The live record is also the only
+    correct source for a file adopted from a re-enqueued copy after an slskd
+    restart, whose journaled size predates the adoption.
+    """
+    status = file.get("status")
+    if isinstance(status, dict) and status.get("size"):
+        return status["size"]
+    return file.get("size")
+
+
+def unlanded_files(files):
+    """
+    The tracked files that are not yet whole in the slskd download dir, by local
+    basename. Empty means the album's bytes are all on disk.
+
+    "Completed, Succeeded" does not mean the file is in the downloads directory.
+    slskd downloads into its `incomplete` dir and moves the finished file across
+    to `downloads`; those are separate mounts in the shipped compose, so the move
+    is a cross-device COPY that takes time. Measured against a real slskd, the
+    downloads-dir file was still absent 1.2-1.8s after the state flipped in two of
+    three runs, and present at 1.18 MB of 27 MB in the third.
+
+    Soularr addresses files by their exact local path, so staging in that window
+    either raises FileNotFoundError or moves a half-written file -- both roll the
+    album back, return it to the wanted list, and leave the (by then complete)
+    copy in the download folder for the re-search to collide with. That collision
+    is what fills a folder with "<stem>_<ticks><ext>" files.
+
+    The lookup mirrors move_files_to_import_folder exactly, including its order:
+    the clean remote basename first, and only when that is ABSENT the slskd
+    write-conflict rename. A partial file under the clean name is what shutil.move
+    would take, so it counts as not-landed no matter how whole a ticks variant
+    beside it looks. An unknown expected size falls back to mere existence --
+    there is nothing to compare against and inventing a reason to hold the album
+    would be worse than the race.
+    """
+    pending = []
+    for file in files:
+        folder = local_download_path(file)
+        basename = file["filename"].split("\\")[-1]
+        expected = _expected_local_size(file)
+        path = os.path.join(folder, basename)
+        try:
+            if os.path.isfile(path):
+                landed = not expected or os.path.getsize(path) == expected
+            else:
+                landed = expected and soularr.find_renamed_source(
+                    folder, basename, expected) is not None
+        except OSError:
+            landed = False
+        if not landed:
+            pending.append(basename)
+    return pending
