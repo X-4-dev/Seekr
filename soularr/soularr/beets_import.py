@@ -269,7 +269,7 @@ def verdict_preflight(config_dir):
         "`python -m soularr.review --summary` will have no data. Add these two "
         "lines to it:\n"
         "    pluginpath: [/app/beets/pluginpath]\n"
-        "    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict",
+        "    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics",
         config_dir,
     )
 

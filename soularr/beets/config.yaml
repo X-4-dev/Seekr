@@ -35,13 +35,16 @@ library: /data/musiclibrary.db
 
 # Directory holding Soularr's own beets plugin(s). beets prepends every
 # pluginpath entry to `beetsplug.__path__`, so a bare module in here loads by
-# name. /app/beets is this repo's beets/ dir, copied in by the Dockerfile.
+# name -- and wins over a bundled plugin of the same name, which is how
+# pluginpath/lyrics.py replaces beets' own lyrics plugin. /app/beets is this
+# repo's beets/ dir, copied in by the Dockerfile.
 pluginpath: [/app/beets/pluginpath]
 
 # soularr_verdict is diagnostics only: it records what beets decided about each
 # album (see beets/pluginpath/soularr_verdict.py) and changes no matching
 # behaviour. `python -m soularr.review --summary` reads its output back.
-plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict
+# lyrics is the fork in beets/pluginpath/lyrics.py; see `lyrics:` below.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
@@ -117,6 +120,22 @@ deezer:
     search_query_ascii: no
     data_source_mismatch_penalty: 1
     search_limit: 5
+
+# Lyrics are fetched here, one album at a time as each import lands, rather than
+# by the music server's beets in one long burst when a batch arrives there. The
+# import stage stores them before beets writes the files, so they travel IN the
+# tags, and the music server's lyrics plugin then sees them as already present.
+# Only imported albums get lyrics; a parked album is fetched when it is imported.
+# An instrumental is stored as the text [Instrumental] (the fork's choice, not
+# upstream's), so it reads as processed and is never fetched again.
+lyrics:
+    auto: yes
+    fallback: ''
+    dist_thresh: 0.20
+    # lrcmux aggregates several sources; lrclib is asked only when it has none.
+    # Genius and Google need keys and are off unless configured.
+    sources: [lrcmux, lrclib]
+    synced: no
 
 paths:
   default: $albumartist/$album%aunique{}/$track $title

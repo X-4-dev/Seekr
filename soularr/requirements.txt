@@ -29,3 +29,7 @@ beets[discogs]==2.14.1
 # failed to start here without it. beets 2.12 and 2.14.1 both list it as a
 # dependency, so the pin now only keeps the image reproducible.
 typing_extensions==4.12.2
+# The lyrics beets plugin (beets/pluginpath/lyrics.py, enabled in
+# beets/config.yaml) imports bs4 at load time. Without it beets logs an error,
+# skips the plugin and imports go on with no lyrics -- silently.
+beautifulsoup4==4.15.0

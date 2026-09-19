@@ -3,11 +3,14 @@
 Plugins for the music server's own beets install (not Soularr's). Deploy them by
 copying into the install's `pluginpath` directory and listing them in `plugins:`.
 
-- `lyrics.py`: fork of beets' lyrics plugin (upstream 2.14.1). Adds threaded
+- The lyrics fork now lives in **`soularr/beets/pluginpath/lyrics.py`** (one copy,
+  shipped in Soularr's image, which fetches lyrics as each album imports so they
+  arrive in the tags). For the music server, copy that same file into its
+  `pluginpath`. Fork of beets' lyrics plugin (upstream 2.14.1): adds threaded
   `beet lyrics -t N`, a skip file (`-s`), a write-error log (`-e`), a per-backend
-  circuit breaker, multi-key Genius, and the `proxy` option. It shadows the
-  bundled plugin, so it must be in `pluginpath`. Tests: `tests/test_beets_lyrics.py`
-  (run with the repo `.venv`).
+  circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
+  as `[Instrumental]`. It shadows the bundled plugin, so it must be in
+  `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
 - `beettiming.py` / `beettiming_report.py`: import profiler, and the request
   timeout guard for Discogs. Tests: `tests/test_beettiming.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).

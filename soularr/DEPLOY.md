@@ -245,6 +245,13 @@ line — which reads exactly like a config with no metadata source.
 **The plugins line must contain `musicbrainz`.** Since beets 2.12 that *is* the metadata
 source; without it every album parks in needs-review at a 0% import rate.
 
+**It should also contain `lyrics`, with a `lyrics:` block** (copy both from the image's
+`beets/config.yaml`). Lyrics are fetched as each album imports, so they arrive in the tags.
+A config seeded before that plugin existed lacks both; Soularr's startup drift check then
+warns `plugins the image loads but this config does not: lyrics`. Without the block the
+plugin still loads, but on upstream's default sources (LRCLib first) rather than
+`[lrcmux, lrclib]`.
+
 ### Verification
 
 ```bash

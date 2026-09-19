@@ -1,6 +1,7 @@
-"""The lyrics fork (tools/beets-plugs/lyrics.py) against real beets.
+"""The lyrics fork (soularr/beets/pluginpath/lyrics.py) against real beets.
 
-The fork replaces beets' own lyrics plugin on the music server, so each test
+The fork replaces beets' own lyrics plugin -- in Soularr's image, which fetches
+lyrics as each album imports, and on the music server -- so each test
 loads it AS `beetsplug.lyrics` -- the relative `._utils` import then resolves
 against the installed beets, exactly as a pluginpath deployment does -- and
 drives `beet lyrics` through its real command function on an on-disk library.
@@ -51,7 +52,8 @@ from beets.util.lyrics import Lyrics  # noqa: E402
 if "instrumental" not in getattr(Lyrics, "__dataclass_fields__", {}):
     pytest.skip("instrumental tracking needs beets >= 2.13", allow_module_level=True)
 
-FORK = Path(__file__).resolve().parent.parent / "tools" / "beets-plugs" / "lyrics.py"
+FORK = (Path(__file__).resolve().parent.parent
+        / "soularr" / "beets" / "pluginpath" / "lyrics.py")
 DURATION = 950
 
 
