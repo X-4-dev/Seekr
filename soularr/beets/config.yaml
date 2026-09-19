@@ -136,6 +136,11 @@ lyrics:
     # Genius and Google need keys and are off unless configured.
     sources: [lrcmux, lrclib]
     synced: no
+    # A track gives up on lyrics after this long across ALL sources and search
+    # candidates (0 disables), so a source that accepts connections and then
+    # says nothing cannot eat the import timeout. A source that fails three
+    # times in a row is then skipped for five minutes anyway.
+    per_item_timeout: 30
 
 paths:
   default: $albumartist/$album%aunique{}/$track $title

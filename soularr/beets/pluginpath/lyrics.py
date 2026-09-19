@@ -192,7 +192,26 @@ class LyricsSession(TimeoutAndRetrySession):
     #: HTTP(S) proxy for every request on this session (the ``proxy``
     #: option), set by :class:`LyricsPlugin` before any session is created.
     proxy_url: ClassVar[str | None] = None
-class RotatingRetry(Retry):
+class CappedRetry(Retry):
+    """Retry that never sleeps out a whole ``Retry-After``.
+
+    urllib3 sleeps the header's value in full -- ``backoff_max`` caps only the
+    computed backoff, not this -- so one 429 carrying ``Retry-After: 3600``
+    parks the thread for an hour inside a single request, up to ``total``
+    times. Lyrics run inside a beets import that Soularr kills at 900s, and
+    no lyrics source is worth waiting on that long: cap the wait and let the
+    backend cooldown handle a source that keeps refusing.
+    """
+
+    #: Longest a single retry may wait on a Retry-After header.
+    RETRY_AFTER_CAP: ClassVar[float] = 30.0
+
+    def get_retry_after(self, response: requests.Response) -> float | None:
+        wait = super().get_retry_after(response)
+        return None if wait is None else min(wait, self.RETRY_AFTER_CAP)
+
+
+class RotatingRetry(CappedRetry):
     """Retry that drops the connection a retried response arrived on.
     A rotating proxy pins each connection to one exit IP. urllib3 normally
     returns the connection to the pool, so the retry (or another thread)
@@ -230,7 +249,7 @@ class LyricsRequestHandler(RequestHandler):
         proxy = LyricsSession.proxy_url
         # Set on every call: the session is a process-wide singleton.
         session.proxies = {"http": proxy, "https": proxy} if proxy else {}
-        retry = (RotatingRetry if proxy else Retry)(
+        retry = (RotatingRetry if proxy else CappedRetry)(
             total=3,
             backoff_factor=0.5,
             status_forcelist=(
@@ -1790,7 +1809,10 @@ BACKEND_BY_NAME = {
 }
 class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     #: Number of consecutive errors after which a backend is put on cooldown.
-    BACKEND_ERROR_THRESHOLD: ClassVar[int] = 5
+    #: 3, not 5: a source that accepts connections and never answers costs
+    #: ~44s per request, so five items' worth of that is minutes of an import
+    #: Soularr kills at 900s. Three strikes parks it in about a minute.
+    BACKEND_ERROR_THRESHOLD: ClassVar[int] = 3
     #: How long (seconds) a failing backend is skipped before retrying it.
     BACKEND_COOLDOWN_SECONDS: ClassVar[float] = 300.0
     item_types: ClassVar[dict[str, types.Type]] = {
@@ -1800,6 +1822,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         "lyrics_language": types.STRING,
         "lyrics_translation_language": types.STRING,
     }
+    @cached_property
+    def per_item_timeout(self) -> float:
+        """``per_item_timeout``: seconds one track may spend on lyrics."""
+        return max(self.config["per_item_timeout"].as_number(), 0.0)
+
     @cached_property
     def backends(self) -> list[Backend]:
         user_sources = self.config["sources"].as_str_seq()
@@ -1827,6 +1854,8 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self._backend_errors: dict[str, int] = {}
         self._backend_cooldown_until: dict[str, float] = {}
         self._health_lock = threading.Lock()
+        #: Per-thread deadline for the item being fetched (see item_budget).
+        self._item = threading.local()
         self.config.add(
             {
                 "auto": True,
@@ -1845,6 +1874,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 # See Genius.MAX_PROXY_ROTATIONS / MIN_REQUEST_INTERVAL.
                 "genius_rotations": Genius.MAX_PROXY_ROTATIONS,
                 "genius_min_interval": Genius.MIN_REQUEST_INTERVAL,
+                # Seconds one track may spend fetching lyrics across every
+                # source and search candidate (0 disables). See item_budget.
+                "per_item_timeout": 30.0,
                 "proxy": None,
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
@@ -2119,11 +2151,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     def fetch_worker(work):
                         """Fetch lyrics using pre-extracted search data."""
                         item_id, candidates, album, length, item_str = work
-                        for artist, title in candidates:
-                            if lyrics := self.get_lyrics(
-                                artist, title, album, length
-                            ):
-                                return item_id, lyrics, item_str
+                        with self.item_budget():
+                            for artist, title in candidates:
+                                if lyrics := self.get_lyrics(
+                                    artist, title, album, length
+                                ):
+                                    return item_id, lyrics, item_str
                         return item_id, None, item_str
 
                     def iter_work():
@@ -2236,11 +2269,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     def find_lyrics(self, item: Item) -> Lyrics | None:
         """Return the first lyrics match from the configured source search."""
         album, length = item.album, round(item.length)
-        matches = (
-            self.get_lyrics(a, t, album, length)
-            for a, t in unique_search_candidates(search_pairs(item))
-        )
-        return next(filter(None, matches), None)
+        with self.item_budget():
+            matches = (
+                self.get_lyrics(a, t, album, length)
+                for a, t in unique_search_candidates(search_pairs(item))
+            )
+            return next(filter(None, matches), None)
     def _try_write_item(
         self, item: Item, sylt_data: list[tuple[str, int]] | None = None
     ) -> None:
@@ -2264,6 +2298,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         (duplicate clients, repeated key-file reads, concurrent adapter
         mounts).
         """
+        _ = self.per_item_timeout
         for backend in self.backends:
             backend.warm()
 
@@ -2380,6 +2415,35 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 )
             else:
                 self._backend_errors[name] = errors
+    @contextmanager
+    def item_budget(self) -> Iterator[None]:
+        """Bound the time one ITEM may spend fetching lyrics.
+
+        Each request is already bounded (timeout + retries), but an item can
+        cost several of them: every search candidate is tried against every
+        source. A source that accepts connections and then says nothing burns
+        ~44s per request, and one that trickles bytes resets the read timeout
+        indefinitely. Lyrics run inside a beets import Soularr kills at 900s,
+        so the item gives up instead, leaving the rest of the album its time.
+        The backend cooldown then keeps later items away from that source.
+
+        Per thread, so the threaded path bounds each worker's current item.
+        """
+        budget = self.per_item_timeout
+        previous = getattr(self._item, "deadline", None)
+        self._item.deadline = (
+            time.monotonic() + budget if budget > 0 else None
+        )
+        try:
+            yield
+        finally:
+            self._item.deadline = previous
+
+    def _budget_spent(self) -> bool:
+        """Whether this item's lyrics budget is used up."""
+        deadline = getattr(self._item, "deadline", None)
+        return deadline is not None and time.monotonic() >= deadline
+
     def get_lyrics(self, artist: str, title: str, *args) -> Lyrics | None:
         """Get first found lyrics, trying each source in turn.
         A failure in one backend (network or unexpected response data) must
@@ -2389,6 +2453,12 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self.info("Fetching lyrics for {} - {}", artist, title)
         for backend in self.backends:
             name = backend.__class__.name
+            if self._budget_spent():
+                self.info(
+                    "  ✗ Out of time for this track ({:.0f}s), skipping the"
+                    " remaining source(s)", self.per_item_timeout,
+                )
+                return None
             if self._backend_on_cooldown(name):
                 self.debug("  – Skipping {} (cooling down)", name)
                 continue

@@ -466,7 +466,7 @@ def test_no_proxy_means_direct_and_retry_after_honoured(lib, lyrics):
     session = lyrics.LRCLib(plugin.config, plugin._log).session
     assert session.proxies == {}
     retry = session.get_adapter("https://x").max_retries
-    assert type(retry) is lyrics.Retry
+    assert type(retry) is lyrics.CappedRetry
     assert retry.respect_retry_after_header
     # Direct, a 403 is final: retrying from the same IP cannot help.
     assert 403 not in retry.status_forcelist
@@ -777,3 +777,98 @@ def test_each_client_connection_is_paced(lib, lyrics):
     adapter = client._session.get_adapter("https://genius.com/")
     assert isinstance(adapter, lyrics.RateLimitAdapter)
     assert adapter.rate_limit == 0.5
+
+
+# ---------------------------------------------------------------------------
+# Bounding the time a track can cost
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+def test_a_retry_after_is_capped(lib, lyrics, proxied):
+    # urllib3 sleeps Retry-After in full, so an hour-long one would park the
+    # thread inside one request -- inside an import Soularr kills at 900s.
+    if proxied:
+        config["lyrics"]["proxy"] = "http://rotator:3128"
+    plugin = lyrics.LyricsPlugin()
+    retry = lyrics.LRCLib(plugin.config, plugin._log).session.get_adapter(
+        "https://x").max_retries
+    response = genius_response(429, "https://lrclib.net/x", {"Retry-After": "3600"})
+    assert retry.get_retry_after(response) == lyrics.CappedRetry.RETRY_AFTER_CAP
+    short = genius_response(429, "https://lrclib.net/x", {"Retry-After": "5"})
+    assert retry.get_retry_after(short) == 5
+    assert retry.get_retry_after(genius_response(429, "https://lrclib.net/x")) is None
+
+
+class SlowBackend:
+    """A source that takes `delay` seconds and finds nothing."""
+
+    name = "slow"
+
+    def __init__(self, delay, log=None):
+        self.delay = delay
+        self.calls = 0
+
+    def fetch(self, artist, title, *args):
+        self.calls += 1
+        time.sleep(self.delay)
+        return None
+
+    def warm(self):
+        pass
+
+
+def plugin_with(lyrics, backends, **cfg):
+    for key, value in cfg.items():
+        config["lyrics"][key] = value
+    plugin = lyrics.LyricsPlugin()
+    plugin.__dict__["backends"] = list(backends)
+    for b in backends:
+        type(b).name = b.name  # backends are looked up by class attribute
+    return plugin
+
+
+def test_a_track_stops_at_its_budget(lib, lyrics):
+    first, second = SlowBackend(0.15), SlowBackend(0.15)
+    plugin = plugin_with(lyrics, [first, second], per_item_timeout=0.05)
+    with plugin.item_budget():
+        assert plugin.get_lyrics("artist", "title", "album", 100) is None
+    assert (first.calls, second.calls) == (1, 0)  # no time left for the second
+
+
+def test_the_budget_also_stops_further_search_candidates(lib, lyrics):
+    backend = SlowBackend(0.15)
+    plugin = plugin_with(lyrics, [backend], per_item_timeout=0.05)
+    item = Item(artist="A feat. B", title="T (Live) [Explicit]", album="al", length=100)
+    assert len(list(lyrics.unique_search_candidates(lyrics.search_pairs(item)))) > 1
+    assert plugin.find_lyrics(item) is None
+    assert backend.calls == 1  # not once per candidate
+
+
+def test_zero_disables_the_budget(lib, lyrics):
+    first, second = SlowBackend(0.05), SlowBackend(0.05)
+    plugin = plugin_with(lyrics, [first, second], per_item_timeout=0)
+    with plugin.item_budget():
+        plugin.get_lyrics("artist", "title", "album", 100)
+    assert (first.calls, second.calls) == (1, 1)
+
+
+def test_the_budget_is_per_thread(lib, lyrics):
+    backend = SlowBackend(0.0)
+    plugin = plugin_with(lyrics, [backend], per_item_timeout=30)
+    with plugin.item_budget():
+        inner = []
+        t = threading.Thread(target=lambda: inner.append(plugin._budget_spent()))
+        t.start()
+        t.join()
+    assert inner == [False]  # another worker's deadline is not this thread's
+
+
+def test_a_dead_source_is_parked_after_three_tracks(lib, lyrics):
+    plugin = lyrics.LyricsPlugin()
+    assert plugin.BACKEND_ERROR_THRESHOLD == 3
+    for _ in range(plugin.BACKEND_ERROR_THRESHOLD):
+        assert not plugin._backend_on_cooldown("lrclib")
+        plugin._record_backend_result("lrclib", failed=True)
+    assert plugin._backend_on_cooldown("lrclib")
+
