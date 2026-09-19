@@ -83,6 +83,11 @@ _DEFAULT_GLOBALS = {
     "max_active_albums": 0,
     "not_started_grace_polls": 60,
     "queued_grace_polls": 60,
+    # Wait-for-the-bytes gate (monitor._album_bytes_landed). 0 = off, so the tests
+    # that drive a poll cycle to completion with no real files on disk keep working
+    # unchanged; the gate's own tests (test_download_settle.py) set it explicitly
+    # and put real files under a tmp_path download dir.
+    "files_settle_grace": 0,
     "max_admit_retries": 2,
     # Disk-headroom admission gate. 0 = off, so the existing suite never measures
     # a disk and never sees a disk pause; the gate's own tests set them explicitly.

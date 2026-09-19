@@ -412,6 +412,16 @@ not_started_grace_polls = 60
 max_admit_retries = 2
 enqueue_workers = 1
 
+# files_settle_grace: seconds to wait for slskd to actually put a finished
+# album's files in the download dir after it reports every transfer
+# "Completed, Succeeded". slskd's incomplete and downloads dirs are separate
+# volumes, so its last step is a cross-device copy and the state flips when
+# that copy STARTS — importing in that window stages a missing or half-written
+# file, rolls the whole album back and downloads it a second time. Waiting
+# costs nothing (the next poll re-checks); the bound only covers a file slskd
+# never delivers. 0 = no wait. Default 120.
+files_settle_grace = 120
+
 # Disk-headroom gate: pause admission when free space on the download volume
 # falls to disk_headroom_gb, resume when it is back up to disk_resume_gb.
 # Both in GB, both 0 (off) by default. See "Disk headroom" below.

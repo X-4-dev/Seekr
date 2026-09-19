@@ -214,6 +214,75 @@ def window_snapshot():
     return snapshot
 
 
+def _album_bytes_landed(album_id, album_entry):
+    """
+    True when every tracked file of an album whose transfers all report
+    "Completed, Succeeded" is actually whole in the slskd download dir -- or when
+    it has waited files_settle_grace for that and must now proceed regardless.
+
+    slskd flips a transfer to "Completed, Succeeded" when it STARTS moving the
+    finished file from its incomplete dir to the downloads dir, not when that move
+    lands; on the separate mounts the shipped compose uses, the move is a
+    cross-device copy taking a second or two. Importing inside that window is what
+    produced all 114 staging rollbacks in the test environment -- "Source file
+    missing at import" when the file was not there yet, "Completeness check
+    failed" when it was there but partial -- each of which handed the album back
+    to the wanted list while the now-complete bytes stayed in the download folder,
+    waiting for the re-search to collide with them. See
+    docs/handoff-2026-09-19-soularr-double-downloads.md §7.
+
+    Waiting is strictly better than that: the poll loop simply re-checks the album
+    next cycle, with no sleeping and no change to the import path.
+
+    Bounded, though, because "slskd says done but the bytes never appear" is also
+    the shape of a genuinely lost file. Past the grace the album goes to the
+    importer exactly as it does today, so it ends in the existing, visible failure
+    rather than holding a window slot forever. The grace (default 120s) is
+    generous against the 0.6-1.8s actually measured; its only cost when it fires
+    is the delay before a failure that was going to happen anyway.
+
+    The wait clock lives on the grab-list entry so it survives a restart's
+    reconcile, and is cleared both here and by the caller the moment the album is
+    no longer all-succeeded -- an adopted re-enqueued copy can put a file back to
+    InProgress, and an album that is legitimately transferring again must not be
+    burning its settle grace.
+    """
+    if not soularr.files_settle_grace:
+        # Wait switched off in config: pre-fix behaviour, byte-for-byte.
+        album_entry.pop("all_succeeded_at", None)
+        return True
+    pending = soularr.unlanded_files(album_entry["files"])
+    started = album_entry.get("all_succeeded_at")
+    if not pending:
+        if started is not None:
+            album_entry.pop("all_succeeded_at", None)
+            logger.debug(
+                f"Waited {time.time() - started:.1f}s for slskd to finish writing "
+                f"{soularr.album_label(album_entry, album_id)} to the download dir."
+            )
+        return True
+    if started is None:
+        album_entry["all_succeeded_at"] = time.time()
+        logger.debug(
+            f"All transfers succeeded for {soularr.album_label(album_entry, album_id)} "
+            f"but {len(pending)} file(s) are not yet whole on disk "
+            f"({', '.join(pending[:3])}); waiting up to {soularr.files_settle_grace}s "
+            f"for slskd to finish writing them."
+        )
+        return False
+    waited = time.time() - started
+    if waited < soularr.files_settle_grace:
+        return False
+    album_entry.pop("all_succeeded_at", None)
+    logger.warning(
+        f"{len(pending)} file(s) of {soularr.album_label(album_entry, album_id)} were "
+        f"still not whole in the download dir {waited:.0f}s after slskd reported every "
+        f"transfer succeeded ({', '.join(pending[:3])}); importing anyway, which will "
+        f"fail the album for re-search if they really are gone."
+    )
+    return True
+
+
 def _mark_queue_wedged(album_entry):
     """
     Per-file counter for tracks sitting in a peer's upload queue without ever
@@ -901,6 +970,11 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # All statuses read cleanly — clear any pending vanished-transfer grace.
         grab_list[album_id].pop("vanished_polls", None)
         album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
+        if not album_done:
+            # Drop any settle clock: whatever it was waiting for, this album is
+            # transferring again (an adopted re-enqueued copy puts a succeeded file
+            # back to InProgress) and must get a full grace when it next completes.
+            grab_list[album_id].pop("all_succeeded_at", None)
         state = soularr.classify_album_state(grab_list[album_id])
         state_by_id[album_id] = state
         if state == "not_started":
@@ -937,6 +1011,13 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                             break
         else:
             if album_done:
+                if not soularr._album_bytes_landed(album_id, grab_list[album_id]):
+                    # slskd is still copying the last file(s) out of its incomplete
+                    # dir. Leave the album tracked and keep the driver awake so this
+                    # cycle re-checks it, instead of staging bytes that aren't there
+                    # yet and rolling the whole album back.
+                    any_downloading = True
+                    continue
                 album_data = grab_list[album_id]
                 album_data["album_id"] = album_id
                 logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")

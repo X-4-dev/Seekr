@@ -895,3 +895,63 @@ def downloads_all_done(downloads):
     if not len(error_list) > 0:
         error_list = None
     return all_done, error_list
+
+
+def _expected_local_size(file):
+    """
+    slskd's own byte count for a tracked file, live transfer record first.
+
+    NOT the search result's size: that is the peer's claim about the file and can
+    differ from what slskd actually received. The live record is also the only
+    correct source for a file adopted from a re-enqueued copy after an slskd
+    restart, whose journaled size predates the adoption.
+    """
+    status = file.get("status")
+    if isinstance(status, dict) and status.get("size"):
+        return status["size"]
+    return file.get("size")
+
+
+def unlanded_files(files):
+    """
+    The tracked files that are not yet whole in the slskd download dir, by local
+    basename. Empty means the album's bytes are all on disk.
+
+    "Completed, Succeeded" does not mean the file is in the downloads directory.
+    slskd downloads into its `incomplete` dir and moves the finished file across
+    to `downloads`; those are separate mounts in the shipped compose, so the move
+    is a cross-device COPY that takes time. Measured against a real slskd, the
+    downloads-dir file was still absent 1.2-1.8s after the state flipped in two of
+    three runs, and present at 1.18 MB of 27 MB in the third.
+
+    Soularr addresses files by their exact local path, so staging in that window
+    either raises FileNotFoundError or moves a half-written file -- both roll the
+    album back, return it to the wanted list, and leave the (by then complete)
+    copy in the download folder for the re-search to collide with. That collision
+    is what fills a folder with "<stem>_<ticks><ext>" files.
+
+    The lookup mirrors move_files_to_import_folder exactly, including its order:
+    the clean remote basename first, and only when that is ABSENT the slskd
+    write-conflict rename. A partial file under the clean name is what shutil.move
+    would take, so it counts as not-landed no matter how whole a ticks variant
+    beside it looks. An unknown expected size falls back to mere existence --
+    there is nothing to compare against and inventing a reason to hold the album
+    would be worse than the race.
+    """
+    pending = []
+    for file in files:
+        folder = local_download_path(file)
+        basename = file["filename"].split("\\")[-1]
+        expected = _expected_local_size(file)
+        path = os.path.join(folder, basename)
+        try:
+            if os.path.isfile(path):
+                landed = not expected or os.path.getsize(path) == expected
+            else:
+                landed = expected and soularr.find_renamed_source(
+                    folder, basename, expected) is not None
+        except OSError:
+            landed = False
+        if not landed:
+            pending.append(basename)
+    return pending
