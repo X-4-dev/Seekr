@@ -214,6 +214,34 @@ class TestPollCycleWaitsForBytes:
 
 
 # --------------------------------------------------------------------------- #
+# The wait clock across a restart
+# --------------------------------------------------------------------------- #
+class TestSettleClockOnResume:
+    def test_reconcile_clears_a_persisted_wait_clock(self, s, tmp_path, monkeypatch, mock_slskd):
+        # all_succeeded_at is wall-clock and is persisted with the grab entry. A
+        # resumed album carrying a stamp from before the restart is already past
+        # files_settle_grace for any downtime longer than it, so it would skip the
+        # wait and import straight back into the race -- on exactly the albums a
+        # restart makes riskiest. Resume must hand out a fresh grace.
+        f = _file(tmp_path)
+        mock_slskd.transfers.get_all_downloads.return_value = []
+        loaded = {1: {"title": "T", "artist": "A", "files": [f],
+                      "all_succeeded_at": 1000.0}}
+        reconciled = s.reconcile_in_flight(loaded)
+        assert 1 in reconciled, "a succeeded-but-cleaned-up album must survive resume"
+        assert "all_succeeded_at" not in reconciled[1]
+
+    def test_importing_albums_are_untouched_by_the_clear(self, s, tmp_path, mock_slskd):
+        # An interrupted import already passed the gate and is re-driven, not
+        # re-polled; reconcile keeps it whole without walking its files.
+        entry = {"title": "T", "artist": "A", "files": [_file(tmp_path)],
+                 "import_state": "importing"}
+        mock_slskd.transfers.get_all_downloads.return_value = []
+        reconciled = s.reconcile_in_flight({1: entry})
+        assert reconciled[1]["import_state"] == "importing"
+
+
+# --------------------------------------------------------------------------- #
 # Rollback containment (§7.1 B): steer the re-search off the rolled-back folder
 # --------------------------------------------------------------------------- #
 class TestRollbackBlocksPeers:

@@ -241,11 +241,18 @@ def _album_bytes_landed(album_id, album_entry):
     generous against the 0.6-1.8s actually measured; its only cost when it fires
     is the delay before a failure that was going to happen anyway.
 
-    The wait clock lives on the grab-list entry so it survives a restart's
-    reconcile, and is cleared both here and by the caller the moment the album is
-    no longer all-succeeded -- an adopted re-enqueued copy can put a file back to
-    InProgress, and an album that is legitimately transferring again must not be
-    burning its settle grace.
+    The wait clock lives on the grab-list entry, and is cleared in three places,
+    all of them necessary:
+
+      - here, once the bytes land;
+      - by the caller, the moment the album stops being all-succeeded -- an
+        adopted re-enqueued copy can put a file back to InProgress, and an album
+        that is legitimately transferring again must not burn its settle grace;
+      - by reconcile_in_flight on resume. The stamp is wall-clock and is
+        persisted with the entry, so a resumed album would otherwise carry a
+        clock from before the restart -- already expired for any downtime longer
+        than the grace -- and skip the wait on exactly the albums a restart makes
+        riskiest.
     """
     if not soularr.files_settle_grace:
         # Wait switched off in config: pre-fix behaviour, byte-for-byte.

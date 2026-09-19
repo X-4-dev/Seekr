@@ -818,6 +818,15 @@ def reconcile_in_flight(loaded):
         if isinstance(entry, dict) and entry.get("import_state") == "importing":
             reconciled[album_id] = entry
             continue
+        # Start the wait-for-the-bytes clock fresh (monitor._album_bytes_landed).
+        # It is a wall-clock stamp that gets persisted with the entry, so a resumed
+        # album would otherwise arrive with a clock set before the restart --
+        # already past files_settle_grace for any downtime longer than it, which
+        # is most of them. That would skip the wait entirely and import straight
+        # back into the race this exists to close, on exactly the albums a restart
+        # makes riskiest. A fresh grace costs nothing when the bytes are already
+        # there: the first poll finds every file whole and never waits at all.
+        entry.pop("all_succeeded_at", None)
         files = entry.get("files", []) or []
         present = []
         absent_done = []
