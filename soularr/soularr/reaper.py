@@ -539,6 +539,23 @@ def reap_untracked_downloads(grab_list, cutoff):
             if soularr.shutdown_event.is_set():
                 report["interrupted"] = True
                 return report
+            # Re-confirm immediately before beets touches it. Discovery was a
+            # snapshot, each import before this one can take minutes, and a
+            # continuous stream keeps claiming the whole time -- a new album can
+            # download into a folder of the same name. Force import never needed
+            # this because it waits for a drained window; the reaper does not.
+            still = _still_disposable([folder])
+            if still is None:
+                logger.warning(
+                    "Reaper: could not confirm %s is still untracked; no more "
+                    "folders are offered to beets this pass.", folder)
+                report["errors"] += 1
+                break
+            if folder not in still:
+                logger.info(
+                    "Reaper: %s was claimed or written to since discovery; "
+                    "leaving it.", folder)
+                continue
             try:
                 outcome = soularr.tasks.import_untracked_folder(folder)
             except Exception:

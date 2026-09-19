@@ -556,6 +556,60 @@ class TestReapUntrackedDownloads:
         assert report["failed"] == 1
         assert report["removed"] == 0
 
+    def test_a_folder_claimed_after_discovery_is_not_offered(
+            self, s, tmp_path, monkeypatch):
+        # A continuous stream keeps claiming while the salvage runs, and slskd
+        # downloads into <download_dir>/<remote folder basename> -- so a new
+        # album can land in a folder discovery called untracked. Re-confirm
+        # right before handing it to beets.
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        folder = _album(tmp_path, "A - One")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {
+            7: {"files": [{"file_dir": r"@@x\music\A - One"}]}})
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(folder)])
+        offered = []
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: offered.append(f) or "imported")
+        s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert offered == []
+        assert folder.exists()
+
+    def test_a_folder_with_a_live_transfer_is_not_offered(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        folder = _album(tmp_path, "A - One")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {
+            ("peer", "id1"): {"filename": r"@@x\music\A - One\02.flac",
+                              "state": "InProgress"}})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(folder)])
+        offered = []
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: offered.append(f) or "imported")
+        s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert offered == []
+
+    def test_an_unreadable_index_at_offer_time_offers_nothing(
+            self, s, tmp_path, monkeypatch):
+        s.use_beets = True
+        s.slskd_download_dir = str(tmp_path)
+        folder = _album(tmp_path, "A - One")
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: None)
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [str(folder)])
+        offered = []
+        monkeypatch.setattr(s.tasks, "import_untracked_folder",
+                            lambda f: offered.append(f) or "imported")
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert offered == []
+        assert report["errors"] >= 1
+
     def test_a_parked_album_is_counted_not_deleted(self, s, tmp_path, monkeypatch):
         # Parking MOVED it to needs_review_dir, the operator's queue, which the
         # reaper never touches.
@@ -1103,3 +1157,54 @@ class TestService:
         s.reaper.service({}, now=1000.0)
         s.reaper.join(5)
         assert published["reaper"]["duplicates_removed"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# the continuous stream services the reaper
+# --------------------------------------------------------------------------- #
+class TestContinuousStreamServicesTheReaper:
+    """
+    run_daemon returns straight out of _run_continuous, so the discrete loop's
+    reaper.service() call is never reached in continuous mode: production stacks
+    ran for weeks with no reaper pass at all. The windowed driver is the only
+    loop a continuous stream runs, so it has to service the reaper itself.
+    """
+
+    def _drive(self, s, monkeypatch, status_enabled=True):
+        from collections import deque
+        calls = []
+        polls = {"n": 0}
+
+        def fake_resolve():
+            polls["n"] += 1
+            if polls["n"] >= 2:
+                s.shutdown_event.set()
+            return (2, 2)
+
+        monkeypatch.setattr(s.reaper, "service",
+                            lambda *a, **k: calls.append((a, k)) or False)
+        monkeypatch.setattr(s, "_status_enabled", status_enabled)
+        monkeypatch.setattr(s, "apply_control", lambda *a, **k: None)
+        monkeypatch.setattr(s.tasks, "service", lambda *a, **k: None)
+        monkeypatch.setattr(s, "_resolve_window", fake_resolve)
+        monkeypatch.setattr(s, "_poll_cycle",
+                            lambda g, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        s.monitor_downloads_windowed({}, deque(), [], [], set(), {},
+                                     continuous=True)
+        return calls
+
+    def test_the_windowed_driver_services_the_reaper(self, s, monkeypatch):
+        assert self._drive(s, monkeypatch)
+
+    def test_it_hands_over_no_grab_list(self, s, monkeypatch):
+        # The pass must read the journal itself when it starts (see run_pass);
+        # the driver's live dict would be read on another thread unlocked.
+        for args, kwargs in self._drive(s, monkeypatch):
+            assert args == () and kwargs.get("grab_list") is None
+
+    def test_a_run_once_invocation_does_not_reap(self, s, monkeypatch):
+        # Outside daemon mode nothing ever ran the reaper; keep it that way.
+        assert self._drive(s, monkeypatch, status_enabled=False) == []

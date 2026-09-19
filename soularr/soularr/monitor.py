@@ -1631,6 +1631,16 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                     grab_list, import_threads=import_threads,
                     pending_enqueues=pending_enqueues,
                 )
+                # Periodic storage reclamation. run_daemon's discrete loop calls
+                # this too, but a continuous stream never returns to that loop,
+                # so without this call the reaper never ran on a continuous stack
+                # at all. Interval-gated and non-blocking (the pass runs on the
+                # reaper's own thread), so a second caller costs nothing. No
+                # grab_list on purpose: the pass reads the journal when it starts.
+                try:
+                    soularr.reaper.service()
+                except Exception:
+                    logger.exception("Reaper service failed; the stream is unaffected.")
             # Disk-headroom gate: re-evaluated every poll like the slskd probe
             # below, so a disk that fills mid-stream stops admission within one poll
             # and one that frees up starts it again without a restart. ORed with the
