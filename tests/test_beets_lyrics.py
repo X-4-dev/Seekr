@@ -8,8 +8,9 @@ An on-disk library matters: the fork's fast path reads item ids straight from
 the SQLite file, which an in-memory library does not have.
 
 Covers what the fork adds on top of upstream and the upstream features merged
-into it (ba1e02e, e8f92b9): instrumental tracking and the fast path's skip of
-known instrumentals, --keep-synced/--no-keep-synced, 3-digit LRC timestamps,
+into it (ba1e02e, e8f92b9): instrumentals stored as the [Instrumental] marker
+(which beets >= 2.13 would otherwise leave empty, so they are refetched every
+run), --keep-synced/--no-keep-synced, 3-digit LRC timestamps,
 LRCLib entries without text, the lrcmux backend, the threaded path, and the
 `proxy` option with its fresh-exit-IP retry.
 
@@ -204,7 +205,7 @@ def test_musixmatch_slug_replaces_apostrophes(lyrics):
 
 @pytest.mark.parametrize("threads", ["1", "3"])
 class TestInstrumental:
-    def test_stored_and_not_refetched(self, lib, lyrics, lrclib, threads):
+    def test_marker_stored_and_not_refetched(self, lib, lyrics, lrclib, threads):
         config["lyrics"]["sources"] = ["lrclib"]
         lrclib(lrclib_entry(instrumental=True, plainLyrics=None,
                             syncedLyrics=None))
@@ -212,23 +213,24 @@ class TestInstrumental:
 
         run_lyrics(lyrics, lib, "-t", threads)
         item.load()
-        assert item.lyrics == ""
+        assert item.lyrics == "[Instrumental]"
         assert item.get("lyrics_instrumental") is True
         assert len(lrclib.searches()) == 1
 
-        # Known instrumentals are neither selected by the SQL fast path nor
-        # fetched on the per-item check...
+        # The marker is lyrics text, so the next run skips the track...
         run_lyrics(lyrics, lib, "-t", threads)
         assert len(lrclib.searches()) == 1
         # ...unless forced.
         run_lyrics(lyrics, lib, "-t", threads, "-f")
         assert len(lrclib.searches()) == 2
+        item.load()
+        assert item.lyrics == "[Instrumental]"
 
     def test_found_lyrics_clear_the_flag(self, lib, lyrics, lrclib, threads):
         config["lyrics"]["sources"] = ["lrclib"]
         config["lyrics"]["synced"] = True
         lrclib(lrclib_entry())
-        item = add_item(lib)
+        item = add_item(lib, lyrics="[Instrumental]")
         item["lyrics_instrumental"] = True
         item.store()
 
@@ -306,6 +308,7 @@ def test_rest_files_are_written(lib, lyrics, lrclib, tmp_path):
 EXIT_IDS = itertools.count(1)
 PORT_TO_EXIT: dict[int, int] = {}
 BLOCKED: set[int] = set()
+BLOCK_STATUS = [429]  # what the origin answers a blocked exit with
 LOG: list[tuple[int, str]] = []  # (exit id, path) per request at the origin
 CONNECTS: list[int] = []
 
@@ -320,7 +323,7 @@ class _Origin(http.server.BaseHTTPRequestHandler):
         exit_id = PORT_TO_EXIT.get(self.client_address[1], 0)
         LOG.append((exit_id, self.path))
         if exit_id in BLOCKED:
-            body, status = b"slow down", 429
+            body, status = b"slow down", BLOCK_STATUS[0]
         else:
             body, status = json.dumps({"exit": exit_id}).encode(), 200
         self.send_response(status)
@@ -386,6 +389,7 @@ def rotator(tmp_path_factory):
 class TestProxy:
     @pytest.fixture(autouse=True)
     def _reset(self):
+        BLOCK_STATUS[:] = [429]
         BLOCKED.clear()
         LOG.clear()
         CONNECTS.clear()
@@ -408,8 +412,12 @@ class TestProxy:
         assert len(CONNECTS) == 1
         assert [e for e, _ in LOG] == [CONNECTS[0]] * 3
 
-    def test_a_429_retries_at_once_on_a_fresh_exit(self, lib, lyrics, rotator):
+    @pytest.mark.parametrize("status", [429, 403])
+    def test_a_block_retries_at_once_on_a_fresh_exit(
+        self, lib, lyrics, rotator, status
+    ):
         origin, proxy, ca = rotator
+        BLOCK_STATUS[:] = [status]
         backend = self.backend(lyrics, proxy, ca)
         backend.get_json(f"{origin}/warm")
         BLOCKED.add(CONNECTS[-1])
@@ -458,6 +466,8 @@ def test_no_proxy_means_direct_and_retry_after_honoured(lib, lyrics):
     retry = session.get_adapter("https://x").max_retries
     assert type(retry) is lyrics.Retry
     assert retry.respect_retry_after_header
+    # Direct, a 403 is final: retrying from the same IP cannot help.
+    assert 403 not in retry.status_forcelist
 
 
 def test_genius_falls_back_to_the_plugin_proxy(lib, lyrics):

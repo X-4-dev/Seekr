@@ -195,8 +195,9 @@ class RotatingRetry(Retry):
     """Retry that drops the connection a retried response arrived on.
     A rotating proxy pins each connection to one exit IP. urllib3 normally
     returns the connection to the pool, so the retry (or another thread)
-    would reuse it and hit the same rate-limited IP again. Closing it makes
-    the pool reconnect through the proxy, which draws a fresh exit IP.
+    would reuse it and hit the same rate-limited or blocked IP again.
+    Closing it makes the pool reconnect through the proxy, which draws a
+    fresh exit IP.
     """
     def increment(self, method=None, url=None, response=None, *args, **kwargs):
         if response is not None and (
@@ -220,7 +221,9 @@ class LyricsRequestHandler(RequestHandler):
         for multi-threaded runs so threads reuse keep-alive connections
         instead of re-handshaking TLS (the urllib3 default is 10 per host).
         When proxied, a retry runs on a fresh connection (a fresh exit IP)
-        without waiting out ``Retry-After``, which applied to the old IP.
+        without waiting out ``Retry-After``, which applied to the old IP, and
+        a 403 is retried too: sites block a whole exit IP with it, and another
+        exit may well get through.
         """
         session = LyricsSession()
         proxy = LyricsSession.proxy_url
@@ -229,7 +232,11 @@ class LyricsRequestHandler(RequestHandler):
         retry = (RotatingRetry if proxy else Retry)(
             total=3,
             backoff_factor=0.5,
-            status_forcelist=[429, 500, 502, 503, 504],
+            status_forcelist=(
+                [403, 429, 500, 502, 503, 504]
+                if proxy
+                else [429, 500, 502, 503, 504]
+            ),
             respect_retry_after_header=not proxy,
         )
         adapter = RateLimitAdapter(
@@ -1731,11 +1738,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     else:
                         sql = (
                             "SELECT id FROM items"
-                            " WHERE (lyrics IS NULL OR lyrics = '')"
-                            " AND id NOT IN ("
-                            "SELECT entity_id FROM item_attributes"
-                            " WHERE key = 'lyrics_instrumental'"
-                            " AND value IN ('1', 'True'))"
+                            " WHERE lyrics IS NULL OR lyrics = ''"
                             " ORDER BY albumartist, album, disc, track"
                         )
                     item_ids = [r[0] for r in conn.execute(sql)]
@@ -1780,9 +1783,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                         item = lib.get_item(item_id)
                         if item is None:
                             continue
-                        if not force and (
-                            item.lyrics or item.get("lyrics_instrumental")
-                        ):
+                        if not force and item.lyrics:
                             self.info("🔵 Lyrics already present: {}", item)
                             continue
                         if keep_synced and has_synced_text(item.lyrics):
@@ -1830,10 +1831,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             if item is None:
                                 total_processed += 1
                                 continue
-                            if not force and (
-                                item.lyrics
-                                or item.get("lyrics_instrumental")
-                            ):
+                            if not force and item.lyrics:
                                 self.info(
                                     "🔵 Lyrics already present: {}", item
                                 )
@@ -2015,6 +2013,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             # LRC timestamps in USLT continue to work. Pass SYLT data
             # separately so that players with native SYLT support also work.
             lyrics_text = new_lyrics.full_text
+            if getattr(new_lyrics, "instrumental", False):
+                # beets >= 2.13 empties an instrumental's text and flags it
+                # instead. Store the marker: it shows the track was processed,
+                # and a non-empty text keeps it out of every later run.
+                lyrics_text = INSTRUMENTAL_LYRICS
             sylt_data = new_lyrics.sylt if new_lyrics.synced else None
         else:
             self.info("🔴 Lyrics not found: {}", label)
@@ -2025,11 +2028,6 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             item.store()
             if write:
                 self._try_write_item(item, sylt_data)
-        elif item._dirty:
-            # Only the lyrics_* metadata changed: an instrumental match leaves
-            # the text empty, so without this ``lyrics_instrumental`` would
-            # never reach the database.
-            item.store()
         return bool(item.lyrics)
 
     def add_item_lyrics(self, item: Item, write: bool) -> None:
