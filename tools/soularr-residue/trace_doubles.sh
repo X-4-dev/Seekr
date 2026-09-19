@@ -37,3 +37,17 @@ docker exec soularr sh -c "$LOGS" | grep -iE "heart break|gil evans & ten|mama f
 
 echo; echo "=== 7. staging rollbacks (files go BACK to the download dir, album re-searched) ==="
 docker exec soularr sh -c "$LOGS" | grep -E "Rolling back|Completeness check failed|Two tracked files stage to the same path" | cut -c1-260 | tail -40
+
+echo; echo "=== 8. cancels that did not take (H3) ==="
+# slskd_ops._cancel_one swallows every exception from cancel_download and
+# cancel_and_delete then deletes the local files anyway -- so a cancel that failed
+# leaves slskd still transferring, and it re-creates the deleted file under its
+# CLEAN name with nothing tracking it (copy A). The re-search's copy B then
+# collides with it and is the one left suffixed. This is the only log signature
+# H3 has, and nothing else in this script looks for it: ANY hit here means an
+# album was abandoned while its transfer was still live.
+docker exec soularr sh -c "$LOGS" | grep -E "Failed to cancel download" | cut -c1-260 | tail -40
+echo "--- count: $(docker exec soularr sh -c "$LOGS" | grep -c 'Failed to cancel download')"
+# The cancel paths themselves, for correlating a hit above with what triggered it
+# (stall / not-started reclaim / operator stop / resume drop).
+docker exec soularr sh -c "$LOGS" | grep -E "Stalled \(no transfer progress\)|not started|Stopping|Resume: dropping album" | cut -c1-260 | tail -30
