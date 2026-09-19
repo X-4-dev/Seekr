@@ -159,6 +159,39 @@ class TestAlbumBytesLanded:
         assert s._album_bytes_landed(1, entry) is True
         assert "all_succeeded_at" not in entry
 
+    def test_giving_up_names_the_file_stranded_in_the_incomplete_dir(
+            self, s, tmp_path, monkeypatch, caplog):
+        # The Terri Walker case: slskd reported the transfer succeeded and left
+        # the bytes in its incomplete dir. Without this the operator sees only
+        # "Source file missing at import" and has no idea the file exists.
+        stranded = tmp_path / "incomplete" / "jrcjrc90" / "dir" / "song.flac"
+        stranded.parent.mkdir(parents=True)
+        stranded.write_bytes(b"x" * 3)
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: clock["t"])
+        entry = self._entry(tmp_path)
+        s._album_bytes_landed(1, entry)
+        clock["t"] = 1121.0
+        with caplog.at_level("WARNING"):
+            assert s._album_bytes_landed(1, entry) is True
+        assert "incomplete dir" in caplog.text
+        assert str(stranded) in caplog.text
+
+    def test_giving_up_without_the_incomplete_dir_still_warns(
+            self, s, tmp_path, monkeypatch, caplog):
+        # incomplete_dir is unset on a stack that was never given the mount.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", None)
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: clock["t"])
+        entry = self._entry(tmp_path)
+        s._album_bytes_landed(1, entry)
+        clock["t"] = 1121.0
+        with caplog.at_level("WARNING"):
+            assert s._album_bytes_landed(1, entry) is True
+        assert "song.flac" in caplog.text
+        assert "incomplete dir" not in caplog.text
+
 
 # --------------------------------------------------------------------------- #
 # _poll_cycle — the gate in place
@@ -211,6 +244,74 @@ class TestPollCycleWaitsForBytes:
         clock["t"] = 1005.0
         s._poll_cycle(grab, [], s.ImportThreads(), threading.Lock())
         assert "all_succeeded_at" not in grab[1]
+
+
+# --------------------------------------------------------------------------- #
+# find_in_incomplete — say WHERE a file slskd never delivered actually is
+# --------------------------------------------------------------------------- #
+class TestFindInIncomplete:
+    """
+    nl3, 2026-09-19: the import said "Source file missing at import" for
+    `0106 - The Truth.flac`, and two hours later the reaper removed that exact
+    file from `slskd_incomplete/jrcjrc90/Musica/Terri Walker/Terri Walker -
+    Album - 2006 - I Am/` at 33.1 MB. slskd had reported the transfer succeeded
+    and then never moved the bytes across. Naming that on the spot is the
+    difference between a diagnosis and a mystery.
+    """
+    def _incomplete(self, s, tmp_path, monkeypatch, *parts):
+        """Create <incomplete>/<parts...> and point Soularr at the root."""
+        root = tmp_path / "incomplete"
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(root))
+        path = root.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 7)
+        return root, path
+
+    def test_unset_incomplete_dir_finds_nothing(self, s, tmp_path, monkeypatch):
+        # Not mounted is the shipped default; the check must degrade silently.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", None)
+        assert s.find_in_incomplete([_file(tmp_path)]) == {}
+
+    def test_configured_but_absent_dir_finds_nothing(self, s, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "nope"))
+        assert s.find_in_incomplete([_file(tmp_path)]) == {}
+
+    def test_finds_the_file_nested_under_peer_and_path(self, s, tmp_path, monkeypatch):
+        # The real shape: <incomplete>/<peer>/<remote path...>/<folder leaf>/<name>
+        _root, path = self._incomplete(
+            s, tmp_path, monkeypatch, "jrcjrc90", "Musica", "dir", "song.flac")
+        found = s.find_in_incomplete([_file(tmp_path)])
+        assert set(found) == {"song.flac"}
+        assert found["song.flac"] == (str(path), 7)
+
+    def test_matches_the_folder_leaf_not_the_peer_name(self, s, tmp_path, monkeypatch):
+        # reap_incomplete_files matches "on the folder alone, never the peer,
+        # because the peer dir on disk need not spell the username the API
+        # reports". Mirror that: the peer dir here is nothing like "peer".
+        self._incomplete(s, tmp_path, monkeypatch,
+                         "some-other-spelling", "dir", "song.flac")
+        assert set(s.find_in_incomplete([_file(tmp_path)])) == {"song.flac"}
+
+    def test_same_basename_in_a_different_folder_is_not_claimed(self, s, tmp_path, monkeypatch):
+        # Only the album's own remote folder leaf counts, or a co-located
+        # album's identically-named track would be reported as ours.
+        self._incomplete(s, tmp_path, monkeypatch, "peer", "OtherAlbum", "song.flac")
+        assert s.find_in_incomplete([_file(tmp_path)]) == {}
+
+    def test_absent_file_is_not_reported(self, s, tmp_path, monkeypatch):
+        self._incomplete(s, tmp_path, monkeypatch, "peer", "dir", "other.flac")
+        assert s.find_in_incomplete([_file(tmp_path)]) == {}
+
+    def test_only_the_files_asked_about(self, s, tmp_path, monkeypatch):
+        self._incomplete(s, tmp_path, monkeypatch, "peer", "dir", "a.flac")
+        self._incomplete(s, tmp_path, monkeypatch, "peer", "dir", "b.flac")
+        assert set(s.find_in_incomplete([_file(tmp_path, "a.flac")])) == {"a.flac"}
+
+    def test_never_raises(self, s, tmp_path, monkeypatch):
+        # Diagnostics must never be able to break the import path.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path))
+        monkeypatch.setattr(s.os, "walk", lambda *a, **k: 1 / 0)
+        assert s.find_in_incomplete([_file(tmp_path)]) == {}
 
 
 # --------------------------------------------------------------------------- #

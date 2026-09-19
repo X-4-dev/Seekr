@@ -906,6 +906,66 @@ def downloads_all_done(downloads):
     return all_done, error_list
 
 
+def find_in_incomplete(files):
+    """
+    Locate tracked files still sitting in slskd's incomplete dir.
+    Returns {local basename: (full path, size in bytes)}; empty when none are
+    there, when the dir is unset, or when anything at all goes wrong.
+
+    Purely diagnostic, and it answers the question the log could not. On nl3,
+    2026-09-19, an import reported "Source file missing at import" for
+    `0106 - The Truth.flac`; two hours later the reaper removed that exact file
+    from `slskd_incomplete/jrcjrc90/Musica/Terri Walker/Terri Walker - Album -
+    2006 - I Am/` at 33.1 MB. slskd had reported the transfer succeeded and then
+    never moved the bytes across, so the album was permanently a track short --
+    a completely different fault from the settle race, wearing the same log line.
+    Saying so at the moment it happens is the difference between a diagnosis and
+    an afternoon of archaeology.
+
+    Matched on the remote FOLDER LEAF, never on the peer, exactly as
+    reaper.reap_incomplete_files matches: "the peer dir on disk need not spell
+    the username the API reports". slskd nests the whole remote path under a peer
+    directory, so the leaf is the only component we can rely on -- and requiring
+    it (rather than the basename alone) is what stops a co-located album's
+    identically-named track being reported as ours.
+
+    `slskd_incomplete_dir` is unset by default: it is slskd's own volume and is
+    not mounted into Soularr unless the operator adds it, so this returns {} on
+    most installs and the caller simply omits the clause.
+    """
+    root = soularr.slskd_incomplete_dir
+    if not root:
+        return {}
+    wanted = {}
+    for file in files:
+        leaf = file["file_dir"].split("\\")[-1]
+        if leaf:
+            wanted[(os.path.normcase(leaf), file["filename"].split("\\")[-1])] = None
+    if not wanted:
+        return {}
+    found = {}
+    try:
+        if not os.path.isdir(root):
+            return {}
+        for dirpath, _dirs, names in os.walk(root, followlinks=False):
+            leaf = os.path.normcase(os.path.basename(dirpath))
+            for name in names:
+                if (leaf, name) not in wanted:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    found[name] = (path, os.path.getsize(path))
+                except OSError:
+                    continue
+            if len(found) == len(wanted):
+                break
+    except Exception:
+        # Never let a diagnostic break the import path.
+        logger.debug("Could not search the incomplete dir %s", root, exc_info=True)
+        return {}
+    return found
+
+
 def _expected_local_size(file):
     """
     slskd's own byte count for a tracked file, live transfer record first.

@@ -281,11 +281,28 @@ def _album_bytes_landed(album_id, album_entry):
     if waited < soularr.files_settle_grace:
         return False
     album_entry.pop("all_succeeded_at", None)
+    # Where did the bytes actually go? slskd reporting a transfer it never
+    # delivered leaves them in its incomplete dir, and naming that here is the
+    # whole difference between a diagnosis and "Source file missing at import".
+    # Unset incomplete_dir (the default) yields nothing and the clause is omitted.
+    stranded = soularr.find_in_incomplete(
+        [f for f in album_entry["files"]
+         if f["filename"].split("\\")[-1] in set(pending)])
+    if stranded:
+        name, (path, size) = sorted(stranded.items())[0]
+        detail = (
+            f" {len(stranded)} of them are still in slskd's incomplete dir "
+            f"(e.g. {path}, {size / 1048576:.1f} MB): slskd reported a transfer it "
+            f"never finished moving, so this album is short and the peer should be "
+            f"avoided for it, not retried."
+        )
+    else:
+        detail = ""
     logger.warning(
         f"{len(pending)} file(s) of {soularr.album_label(album_entry, album_id)} were "
         f"still not whole in the download dir {waited:.0f}s after slskd reported every "
         f"transfer succeeded ({', '.join(pending[:3])}); importing anyway, which will "
-        f"fail the album for re-search if they really are gone."
+        f"fail the album for re-search if they really are gone.{detail}"
     )
     return True
 

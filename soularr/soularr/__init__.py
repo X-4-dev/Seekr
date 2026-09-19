@@ -565,6 +565,7 @@ from soularr.backlog import _release_orphaned_claims  # noqa: E402,F401
 from soularr.cli import _claim_limit  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
+from soularr.slskd_ops import _expected_local_size  # noqa: E402,F401
 from soularr.importer import (  # noqa: E402,F401
     _failed_entry_from_album_data,
     _block_rollback_peers,
