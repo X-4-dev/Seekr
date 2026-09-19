@@ -11,8 +11,9 @@ JSON line per timed span to `beettiming.path` (default
 reads that back.
 
 Drop this file into any install's `pluginpath` and add `beettiming` to `plugins:`.
-It is written for beets 2.12.0 (the version every install here pins). A future
-beets that renames a hook loses that one kind of span; it must never fail an import.
+It is written for beets 2.12.0 and verified on 2.14.1 (tests/test_beettiming.py
+drives a real import on whichever is installed). A future beets that renames a
+hook loses that one kind of span; it must never fail an import.
 
 What is timed, and why it has to be read with the pipeline in mind:
 
@@ -22,8 +23,8 @@ What is timed, and why it has to be read with the pipeline in mind:
                    + the `import_task_files` listeners, e.g. scrub) and `finalize`.
   kind "stage"     a plugin's own import stage (lyrics, fetchart, lastgenre...).
   kind "listener"  one plugin's handler for one event (scrub on import_task_files...).
-  kind "source"    one metadata source's `candidates` etc. for one album. beets 2.12
-                   runs the sources CONCURRENTLY, so an album's lookup takes as long
+  kind "source"    one metadata source's `candidates` etc. for one album. beets (2.12,
+                   2.14) runs the sources CONCURRENTLY, so an album's lookup takes as long
                    as its slowest source, not the sum of them.
   kind "item"      `move` / `write` of one file (parent says who asked: the
                    importer's `files` stage or a listener such as scrub).

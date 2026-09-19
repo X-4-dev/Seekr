@@ -16,7 +16,7 @@
 #      the image's copy carries `directory: /processed` — a path this stack does
 #      not mount. Two failure modes follow:
 #        - a config left over from before 2026-07-11 has `plugins: []`, and
-#          under beets 2.12 MusicBrainz IS a plugin, so beets has no metadata
+#          since beets 2.12 MusicBrainz IS a plugin, so beets has no metadata
 #          source at all: every album scores zero candidates and parks in
 #          needs-review. 0% import rate, reported per album as "no confident
 #          MusicBrainz match".
@@ -146,7 +146,7 @@ for entry in $STACKS; do
         *musicbrainz*) ;;
         *)
             echo "" >&2
-            echo "ERROR: $BEETS_CFG loads no musicbrainz plugin. Under beets 2.12" >&2
+            echo "ERROR: $BEETS_CFG loads no musicbrainz plugin. Since beets 2.12" >&2
             echo "that IS the metadata source, so every album on this stack would" >&2
             echo "park in needs-review with a 0% import rate. Re-run with --force." >&2
             exit 1

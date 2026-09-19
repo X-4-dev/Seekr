@@ -53,8 +53,10 @@ def _match(distance=0.02, penalties=(), missing=0, unmatched=0,
 def _task(paths=(b"/downloads/.staging/8412/Artist - Album (2020)",),
           action="APPLY", rec="strong", cur_artist="Artist",
           cur_album="Album", items=3, candidates=None):
+    """A beets < 2.14 album task: the read tags are cur_artist/cur_album."""
     return SimpleNamespace(
         paths=list(paths),
+        is_album=True,
         choice_flag=SimpleNamespace(name=action),
         rec=SimpleNamespace(name=rec),
         cur_artist=cur_artist,
@@ -62,6 +64,15 @@ def _task(paths=(b"/downloads/.staging/8412/Artist - Album (2020)",),
         items=[object()] * items,
         candidates=list(candidates or []),
     )
+
+
+def _task_214(artist="Artist", album="Album", **kw):
+    """A beets >= 2.14 album task: cur_artist/cur_album are gone and the read
+    tags live on `task.source` (Source.artist / Source.name)."""
+    task = _task(**kw)
+    del task.cur_artist, task.cur_album
+    task.source = SimpleNamespace(type="album", artist=artist, name=album)
+    return task
 
 
 class TestSplitStagingPath:
@@ -86,12 +97,16 @@ class TestSplitStagingPath:
 class TestIsAlbumTask:
     def test_album_task_is_recognised(self):
         assert soularr_verdict._is_album_task(_task()) is True
+        assert soularr_verdict._is_album_task(_task_214()) is True
 
     def test_singleton_and_sentinel_tasks_are_rejected(self):
-        # SingletonImportTask carries `item`, not `items`/`cur_album`;
-        # SentinelImportTask carries neither. Neither describes an album.
-        singleton = SimpleNamespace(paths=[b"/x/y.flac"], item=object())
-        sentinel = SimpleNamespace(paths=[])
+        # Shaped as beets builds them: every task has `items` (BaseImportTask), and
+        # before 2.14 every task also had a class-level `cur_album`, so neither
+        # attribute tells them apart. A SingletonImportTask sets is_album False; a
+        # SentinelImportTask leaves it True but has no items.
+        singleton = SimpleNamespace(paths=[b"/x/y.flac"], item=object(),
+                                    items=[object()], cur_album=None, is_album=False)
+        sentinel = SimpleNamespace(paths=[], items=[], cur_album=None, is_album=True)
         assert soularr_verdict._is_album_task(singleton) is False
         assert soularr_verdict._is_album_task(sentinel) is False
 
@@ -138,6 +153,26 @@ class TestBuildRecord:
             _task(cur_artist="", cur_album=None, candidates=[]))
         assert rec["read_artist"] == ""
         assert rec["read_album"] == ""
+
+    def test_read_tags_come_from_task_source_on_beets_214(self):
+        rec = soularr_verdict.build_record(_task_214(artist="Seefeel", album="Quique"))
+        assert (rec["read_artist"], rec["read_album"]) == ("Seefeel", "Quique")
+
+    def test_read_tags_survive_a_source_that_cannot_build(self):
+        # task.source is a cached_property over the items; if it raises, the
+        # record must still be written (with empty read tags).
+        class Task:
+            paths = [b"/downloads/.staging/1/A - B"]
+            items = [object()]
+            is_album = True
+
+            @property
+            def source(self):
+                raise ValueError("no items to read")
+
+        rec = soularr_verdict.build_record(Task())
+        assert (rec["read_artist"], rec["read_album"]) == ("", "")
+        assert rec["folder"] == "A - B"
 
     def test_candidates_are_truncated_in_order(self):
         cands = [_match(album_id=f"mb-{i}", distance=i / 100) for i in range(5)]
@@ -245,14 +280,18 @@ class TestPlugin:
         plugin = self._plugin(tmp_path)
 
         class Exploding:
+            # An album task, so it gets past _is_album_task and actually
+            # reaches build_record, where it blows up.
             paths = [b"/downloads/A - B (2020)"]
-            items = []
+            items = [object()]
+            is_album = True
 
             @property
-            def cur_album(self):
+            def candidates(self):
                 raise RuntimeError("boom")
 
         plugin.record_choice(session=None, task=Exploding())  # must not raise
+        assert not os.path.exists(tmp_path / "verdicts.jsonl")
 
     def test_registers_on_import_task_choice(self, tmp_path):
         # Check `_raw_listeners`, not `listeners`: register_listener stores the

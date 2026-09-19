@@ -67,11 +67,28 @@ def _split_staging_path(path):
 def _is_album_task(task):
     """True only for album import tasks.
 
-    `import_task_choice` also fires for singleton tasks (which carry `item`, not
-    `items`) and can be reached by sentinel tasks (which carry neither). Neither
-    describes an album, and neither has the fields this record is made of.
+    `import_task_choice` also fires for singleton tasks and can be reached by
+    sentinel tasks; neither describes an album. beets (2.12 and 2.14 alike) sets
+    `is_album` False on a SingletonImportTask, and a SentinelImportTask leaves it
+    True but carries no items. Attribute probing is not enough: every task has
+    `items`, and until 2.14 every task also had a class-level `cur_album`.
     """
-    return hasattr(task, "items") and hasattr(task, "cur_album")
+    return bool(getattr(task, "is_album", False)) and bool(getattr(task, "items", None))
+
+
+def _read_tags(task):
+    """(artist, album) as beets read them from the files' own tags.
+
+    beets >= 2.14 keeps them on `task.source` (a Source: `.artist`, `.name`);
+    earlier versions set `task.cur_artist` / `task.cur_album`, which 2.14 removed.
+    """
+    try:
+        source = getattr(task, "source", None)
+    except Exception:
+        source = None  # a cached_property that cannot build must not lose the record
+    if source is not None:
+        return getattr(source, "artist", None) or "", getattr(source, "name", None) or ""
+    return getattr(task, "cur_artist", None) or "", getattr(task, "cur_album", None) or ""
 
 
 def _enum_name(value):
@@ -117,6 +134,7 @@ def build_record(task, max_candidates=3, now=None):
     path = _fsdecode(paths[0]) if paths else ""
     album_id, folder = _split_staging_path(path)
     candidates = list(getattr(task, "candidates", None) or [])
+    read_artist, read_album = _read_tags(task)
     return {
         "ts": (now or datetime.now()).strftime("%Y-%m-%dT%H:%M:%S"),
         "path": path,
@@ -127,8 +145,8 @@ def build_record(task, max_candidates=3, now=None):
         # What beets READ from the files' own tags — Soularr writes none on the
         # beets path, so empties here mean the search query was built from
         # whatever the Soulseek peer wrote.
-        "read_artist": getattr(task, "cur_artist", None) or "",
-        "read_album": getattr(task, "cur_album", None) or "",
+        "read_artist": read_artist,
+        "read_album": read_album,
         # The audio files beets grouped into this album: what missing_tracks and
         # unmatched_tracks below are counted against.
         "n_items": len(getattr(task, "items", None) or []),

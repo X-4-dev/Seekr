@@ -14,11 +14,18 @@ waitress==3.0.2
 # fact. The %aunique{} album-id fallback that tests/test_beets_path_collision.py
 # characterises is 2.x behaviour; older beets returned '' in the same place.
 #
-# To bump it: change the version, run `py -3.14 -m pytest
-# tests/test_beets_path_collision.py`, and read any failure as "beets changed
-# how it files albums" -- then decide whether that is the collision class
-# closing upstream or a new surprise. Those tests are the acceptance criteria.
-beets[musicbrainz,deezer,discogs]==2.12.0
-# beets -> confuse imports typing_extensions unconditionally, but it isn't pulled
-# in transitively on Python 3.14, so `beet` fails to start without it pinned here.
+# To bump it: change the version, run `py -3.14 -m pytest -o addopts=
+# tests/test_beets_path_collision.py tests/test_beets_verdict_real_import.py`
+# (in soularr/), and read any failure as "beets changed" -- how it files albums,
+# or the task fields the soularr_verdict plugin reads -- then decide whether it
+# is good news or a new surprise. Those tests are the acceptance criteria. The
+# second exists because 2.14 removed ImportTask.cur_album/cur_artist, which the
+# plugin read with getattr() defaults: telemetry would have gone silently blind.
+#
+# Only `discogs` is a real extra; musicbrainz and deezer need nothing beyond
+# beets' own dependencies (listing them as extras only made pip warn).
+beets[discogs]==2.14.1
+# beets -> confuse imports typing_extensions unconditionally, and `beet` once
+# failed to start here without it. beets 2.12 and 2.14.1 both list it as a
+# dependency, so the pin now only keeps the image reproducible.
 typing_extensions==4.12.2

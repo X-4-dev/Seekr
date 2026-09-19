@@ -343,7 +343,7 @@ appears to work.
    when it is absent** and never reconciles it afterwards, and the image's copy
    carries `directory: /processed` — a path this stack does not mount. So:
 
-   - A config left from before 2026-07-11 has `plugins: []`. Under beets 2.12
+   - A config left from before 2026-07-11 has `plugins: []`. Since beets 2.12
      **MusicBrainz is a plugin**, so beets ends up with no metadata source at
      all: every album scores zero candidates and parks in needs-review. A **0%
      import rate**, reported per album as *"no confident MusicBrainz match"* —

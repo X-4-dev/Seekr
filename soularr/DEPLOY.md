@@ -242,7 +242,7 @@ docker run --rm -v "$PWD/soularr:/data:ro" -e BEETSDIR=/data/beets \
 exist yet beets exits with `database file ... cannot not be opened` and prints no plugins
 line — which reads exactly like a config with no metadata source.
 
-**The plugins line must contain `musicbrainz`.** Under beets 2.12 that *is* the metadata
+**The plugins line must contain `musicbrainz`.** Since beets 2.12 that *is* the metadata
 source; without it every album parks in needs-review at a 0% import rate.
 
 ### Verification
