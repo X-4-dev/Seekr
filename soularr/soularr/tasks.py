@@ -539,6 +539,15 @@ def import_untracked_folder(folder):
             # A sweep failure is not a reason to skip the album — beets may
             # still match it. Log and carry on.
             logger.exception("Force import: redundant-file sweep failed for %s", folder)
+    # With the surplus copies gone, whatever still carries slskd's suffix is the
+    # only copy of its track: give it back the name the peer shared.
+    try:
+        stripped = orphans.strip_ticks_suffixes(folder)
+        if stripped:
+            logger.info("Force import: stripped slskd's ticks suffix from %d "
+                        "file(s) in %s.", stripped, folder)
+    except Exception:
+        logger.exception("Force import: ticks-suffix strip failed for %s", folder)
     try:
         outcome = soularr.beets_import_album(folder)
     except Exception:

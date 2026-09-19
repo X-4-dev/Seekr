@@ -1,7 +1,7 @@
 """
 Periodic reclamation of the storage the import pipeline leaves behind.
 
-Five things accumulate for ever without an operator emptying them by hand:
+Six things accumulate for ever without an operator emptying them by hand:
 
   1. `duplicates_dir` — whole albums beets refused because the library ALREADY
      holds the release. Nothing reviews these, and nothing ever deletes them.
@@ -12,14 +12,14 @@ Five things accumulate for ever without an operator emptying them by hand:
      the journal write, slskd's "_<Ticks>" write-conflict rename, leftovers from
      an abandoned run. `tasks.discover_untracked_folders` finds them, but only
      when an operator asks for a force import.
-  4. Empty `<peer>/<remote folder>` directories in slskd's INCOMPLETE dir. slskd
-     moves the finished file out to the download dir and leaves both directories
-     behind for ever — one pair per album this stack has ever downloaded. Swept
-     only where the operator has mounted that volume in and set
+  4. slskd's INCOMPLETE dir: partial files no live transfer is writing, and the
+     empty `<peer>/<remote folder>` directories slskd leaves behind for ever.
+     Swept only where the operator has mounted that volume in and set
      `[Slskd] incomplete_dir`; it is not visible to Soularr by default.
   5. Audio-free `.staging/<album_id>/` dirs nothing claims — the cover/nfo/cue/log
-     an import left when its own clean-up did not run. Never a dir with audio in
-     it: a staged album is an import's business, or the review queue's.
+     an import left when its own clean-up did not run.
+  6. `.staging/<album_id>/` dirs that still hold AUDIO but that nothing owns.
+     Salvaged through beets like an untracked download, never deleted outright.
 
 This module is the ONLY code in Soularr that deletes audio without an operator
 asking, so it is built to refuse rather than to guess:
@@ -696,6 +696,195 @@ def reap_staging_residue(grab_list, cutoff):
     return report
 
 
+def salvage_staged_orphans(grab_list, cutoff):
+    """
+    Offer to beets every `.staging/<album_id>/` album that still holds audio but
+    that no journal entry or live import owns.
+
+    Nothing else ever looks at these: the untracked-download salvage skips
+    .staging, and reap_staging_residue only takes dirs with NO audio. They are
+    albums whose journal entry went away while their audio was staged -- 0.88 GB
+    of them sat 14 days on one stack. Each inner album folder goes through
+    `tasks.import_untracked_folder`, the force-import path, so it is deduplicated,
+    suffix-stripped, and then imported, deleted as a duplicate, or parked in
+    needs_review under its "Artist - Title" name. As with the download dir,
+    nothing is deleted on a "failed" -- that is the could-not-try case.
+
+    Before each album, the journal is RE-READ and the album id is taken into
+    `_import_owned` for the length of the import, so a re-claimed album that
+    reaches its own import meanwhile cannot race this one on the same folder.
+
+    Returns {"imported", "parked", "duplicate", "failed", "errors"}.
+    """
+    report = {"imported": 0, "parked": 0, "duplicate": 0, "failed": 0, "errors": 0}
+    if not soularr.use_beets or not soularr.slskd_download_dir:
+        return report
+    if soularr.tasks.snapshot()["state"] != soularr.tasks.IDLE:
+        return report
+    root = os.path.join(soularr.slskd_download_dir, soularr.importer.STAGING_SUBDIR)
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return report
+    except OSError:
+        logger.exception("Reaper: could not list the staging dir %s.", root)
+        report["errors"] += 1
+        return report
+    protected = soularr.protected_dirs()
+    claimed = _staging_claims(grab_list)
+    found = []
+    for name in names:
+        path = os.path.join(root, name)
+        if name in claimed or soularr._path_key(path) in protected:
+            continue
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        if _holds_audio(path) is not True:
+            # False is reap_staging_residue's; None is kept, and that sweep
+            # already counts the error for it.
+            continue
+        newest = _newest_mtime(path)
+        if newest is None or newest > cutoff:
+            continue
+        found.append(name)
+
+    for name in found:
+        if soularr.shutdown_event.is_set():
+            break
+        try:
+            journaled = {str(aid) for aid in
+                         soularr.load_grab_list(soularr.grab_list_file_path)}
+        except Exception:
+            logger.exception(
+                "Reaper: the grab list could not be re-read, so no more staged "
+                "albums are offered to beets this pass.")
+            report["errors"] += 1
+            break
+        if name in journaled:
+            continue
+        # Live imports: check-and-take under the lock, the same atomic step
+        # monitor._launch_import uses, so exactly one of us imports this album.
+        owner = int(name) if name.isdigit() else name
+        with soularr.grab_list_lock:
+            if owner in soularr._import_owned:
+                continue
+            soularr._import_owned.add(owner)
+        try:
+            scope = os.path.join(root, name)
+            # Normally one "Artist - Title" folder; audio sitting directly in the
+            # scope dir is offered as the scope dir itself.
+            folders = [os.path.join(scope, n) for n in sorted(os.listdir(scope))
+                       if os.path.isdir(os.path.join(scope, n))
+                       and _holds_audio(os.path.join(scope, n))]
+            if not folders or any(soularr.beets_import._is_audio(n)
+                                  for n in os.listdir(scope)):
+                folders = [scope]
+            logger.info("Reaper: offering the unowned staged album %s to beets.",
+                        scope)
+            for folder in folders:
+                outcome = soularr.tasks.import_untracked_folder(folder)
+                report[outcome if outcome in report else "failed"] += 1
+        except Exception:
+            logger.exception(
+                "Reaper: salvaging the staged album %s raised; leaving it to "
+                "retry.", name)
+            report["errors"] += 1
+        finally:
+            with soularr.grab_list_lock:
+                soularr._import_owned.discard(owner)
+    return report
+
+
+def reap_incomplete_files(root, cutoff):
+    """
+    Delete the partial files in slskd's incomplete dir that no live transfer is
+    writing and that are older than `cutoff`. Returns {"removed", "bytes",
+    "errors"}.
+
+    A partial can never be imported, and slskd writes a fresh one if the
+    transfer is ever retried, so an abandoned one is pure waste: 0.84 GB of them
+    on one stack, untouched for over a day. reap_empty_dirs clears the emptied
+    `<peer>/<folder>` shells a window later (removing a file bumps its dir's
+    mtime), and it alone ever removes a directory here.
+
+    A file is kept when slskd holds any NON-completed transfer for a folder of
+    the same name -- matched on the folder alone, never the peer, because the
+    peer dir on disk need not spell the username the API reports, and matching
+    less only ever keeps more. "Queued, Remotely" is non-completed, so a
+    transfer waiting on a peer keeps its partial however old it is. Checked
+    twice: at discovery, and again immediately before the deletions. Without
+    slskd's index nothing is deleted at all.
+    """
+    report = {"removed": 0, "bytes": 0, "errors": 0}
+    if not root or not os.path.isdir(root):
+        # Unset, or set-but-absent (reap_empty_dirs already warns about that).
+        return report
+    live = _live_transfer_folders()
+    if live is None:
+        logger.warning("Reaper: slskd's transfer list could not be read, so no "
+                       "partial files were removed from %s this pass.", root)
+        report["errors"] += 1
+        return report
+    found = []
+    protected = soularr.protected_dirs()
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        if dirpath != root and soularr._path_key(dirpath) in protected:
+            dirs[:] = []
+            continue
+        # A cheap filter only: the re-confirm below is what guarantees it.
+        folder = os.path.normcase(os.path.basename(dirpath))
+        if folder in live:
+            continue
+        for name in files:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                report["errors"] += 1
+                continue
+            if mtime <= cutoff:
+                found.append(path)
+    if not found:
+        return report
+    live = _live_transfer_folders()
+    if live is None:
+        logger.warning("Reaper: could not re-confirm slskd's transfers, so none "
+                       "of %d partial file(s) were removed.", len(found))
+        report["errors"] += 1
+        return report
+    for path in found:
+        if os.path.normcase(os.path.basename(os.path.dirname(path))) in live:
+            continue
+        size = _remove(path, "incomplete")
+        if size is None:
+            report["errors"] += 1
+            continue
+        report["removed"] += 1
+        report["bytes"] += size
+    return report
+
+
+def _live_transfer_folders():
+    """normcase'd remote-folder names slskd holds a non-completed transfer for,
+    or None when the transfer list cannot be read."""
+    index = soularr.fetch_downloads_index()
+    if index is None:
+        return None
+    # Same state rule and folder derivation as tasks._busy_folders, without its
+    # join onto the download dir.
+    live = set()
+    for transfer in index.values():
+        if "Completed" in ((transfer or {}).get("state") or ""):
+            continue
+        remote = str((transfer or {}).get("filename") or "").replace("/", "\\")
+        parts = [p for p in remote.split("\\") if p]
+        if len(parts) >= 2:
+            live.add(os.path.normcase(parts[-2]))
+    return live
+
+
 def run_pass(grab_list=None, now=None):
     """
     One full sweep: duplicates, then quarantine, then the download dir.
@@ -720,6 +909,9 @@ def run_pass(grab_list=None, now=None):
         # No _bytes twin: this one reclaims empty directories, and a byte count
         # that is always zero reads as a sweep that never works.
         "incomplete_removed": 0,
+        "incomplete_files_removed": 0, "incomplete_files_bytes": 0,
+        "staged_imported": 0, "staged_parked": 0,
+        "staged_duplicate": 0, "staged_failed": 0,
         "downloads_imported": 0, "downloads_parked": 0,
         "downloads_duplicate": 0, "downloads_failed": 0,
         "downloads_removed": 0, "downloads_bytes": 0,
@@ -740,9 +932,19 @@ def run_pass(grab_list=None, now=None):
         report[f"{key}_bytes"] = part["bytes"]
         report["errors"] += part["errors"]
 
-    # slskd's incomplete dir. Its own step rather than a third entry in the loop
-    # above: it deletes directories rather than entries, so it neither takes a
-    # purpose nor reports bytes. Unset (no mount) makes it a silent no-op.
+    # slskd's incomplete dir: abandoned partial files first, then empty dirs.
+    # The files step leaves every directory in place; the dirs step is the only
+    # thing that removes one, with its rmdir-only guarantee intact.
+    try:
+        part = soularr.reaper.reap_incomplete_files(
+            soularr.slskd_incomplete_dir, cutoff)
+    except Exception:
+        logger.exception("Reaper: the incomplete-files sweep failed.")
+        report["errors"] += 1
+    else:
+        report["incomplete_files_removed"] = part["removed"]
+        report["incomplete_files_bytes"] = part["bytes"]
+        report["errors"] += part["errors"]
     try:
         part = soularr.reaper.reap_empty_dirs(soularr.slskd_incomplete_dir, cutoff)
     except Exception:
@@ -781,6 +983,15 @@ def run_pass(grab_list=None, now=None):
             report["staging_bytes"] = part["bytes"]
             report["errors"] += part["errors"]
         try:
+            part = soularr.reaper.salvage_staged_orphans(grab_list, cutoff)
+        except Exception:
+            logger.exception("Reaper: the staged-album salvage failed.")
+            report["errors"] += 1
+        else:
+            for name in ("imported", "parked", "duplicate", "failed"):
+                report[f"staged_{name}"] = part[name]
+            report["errors"] += part["errors"]
+        try:
             part = soularr.reaper.reap_untracked_downloads(grab_list, cutoff)
         except Exception:
             logger.exception("Reaper: the download-dir sweep failed.")
@@ -794,16 +1005,20 @@ def run_pass(grab_list=None, now=None):
             report["skipped"] = part["skipped"]
 
     reclaimed = (report["duplicates_bytes"] + report["quarantine_bytes"]
-                 + report["downloads_bytes"] + report["staging_bytes"])
+                 + report["downloads_bytes"] + report["staging_bytes"]
+                 + report["incomplete_files_bytes"])
     logger.info(
         "Reaper finished: %d duplicate album(s), %d quarantined file(s), %d "
-        "untracked download(s), %d staging leftover(s), %d empty incomplete "
-        "dir(s) removed; %d salvaged into the library, %d parked for review. "
-        "%.2f GB reclaimed, %d error(s).",
+        "untracked download(s), %d staging leftover(s), %d partial file(s), %d "
+        "empty incomplete dir(s) removed; %d salvaged into the library, %d "
+        "parked for review, %d already owned and deleted. %.2f GB reclaimed "
+        "(not counting duplicates beets deleted), %d error(s).",
         report["duplicates_removed"], report["quarantine_removed"],
         report["downloads_removed"], report["staging_removed"],
-        report["incomplete_removed"],
-        report["downloads_imported"], report["downloads_parked"],
+        report["incomplete_files_removed"], report["incomplete_removed"],
+        report["downloads_imported"] + report["staged_imported"],
+        report["downloads_parked"] + report["staged_parked"],
+        report["downloads_duplicate"] + report["staged_duplicate"],
         reclaimed / 1_000_000_000, report["errors"],
     )
     report["bytes_reclaimed"] = reclaimed

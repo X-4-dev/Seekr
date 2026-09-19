@@ -43,7 +43,7 @@ import logging
 import argparse
 
 import soularr
-from soularr.staging_guard import _normalise, _is_audio, _digest
+from soularr.staging_guard import _normalise, _is_audio, _digest, _TICKS_SUFFIX_RE
 
 logger = logging.getLogger("soularr")
 
@@ -160,6 +160,44 @@ def _quarantine(path, folder, quarantine_dir):
     except OSError:
         logger.exception("Could not quarantine %s", path)
         return False
+
+
+def strip_ticks_suffixes(folder):
+    """
+    Rename every "<stem>_<Ticks><ext>" under `folder` back to "<stem><ext>".
+    Returns how many files were renamed.
+
+    Run AFTER the redundant copies have been quarantined: what is left carrying
+    the suffix is then the only copy of its track, and the name the peer shared
+    is what beets and the review queue should see. A clean name that is already
+    taken is never overwritten -- that file stays suffixed, and it is the
+    redundancy sweep's business, not this one's. Only the ticks suffix is
+    stripped: a " (N)" copy suffix can be part of a real title.
+    """
+    renamed = 0
+    for root, _dirs, files in os.walk(folder):
+        for name in sorted(files):
+            stem, dot, ext = name.rpartition(".")
+            if not dot:
+                stem, ext = name, ""
+            clean_stem = _TICKS_SUFFIX_RE.sub("", stem)
+            if clean_stem == stem or not clean_stem:
+                continue
+            clean = clean_stem + ("." + ext if ext else "")
+            src, dst = os.path.join(root, name), os.path.join(root, clean)
+            if os.path.lexists(dst):
+                continue
+            try:
+                # os.rename, not os.replace: on POSIX both overwrite, so the
+                # lexists check above is the guard; rename at least refuses on
+                # Windows if something lands in the gap.
+                os.rename(src, dst)
+            except OSError:
+                logger.warning("Could not strip the ticks suffix from %s", src,
+                               exc_info=True)
+                continue
+            renamed += 1
+    return renamed
 
 
 def sweep_folders(roots, quarantine_dir, apply=False):
