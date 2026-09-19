@@ -484,3 +484,296 @@ def test_proxy_credentials_are_redacted(lib, lyrics):
     config["lyrics"]["proxy"] = "http://u:p@rot:3128"
     plugin = lyrics.LyricsPlugin()
     assert "u:p" not in str(plugin.config.flatten(redact=True))
+
+
+# ---------------------------------------------------------------------------
+# Genius: telling the three limits apart, and what the fetch loop does
+# ---------------------------------------------------------------------------
+#
+# Measured against genius.com and the rotator on 2026-09-19 (see
+# docs/handoff-2026-09-16-genius-cloudflare-challenge.md §5): a Cloudflare
+# challenge per exit IP, a Cloudflare 1015 per-IP ban, and a per-KEY daily
+# quota. The responses below reproduce the headers and bodies seen there.
+
+
+def genius_response(status, url, headers=None, body=b""):
+    r = requests.Response()
+    r.status_code = status
+    r.url = url
+    r.headers.update(headers or {})
+    r._content = body
+    return r
+
+
+QUOTA_BODY = (
+    b'{"meta":{"status":429,"message":"API rate limit exceeded. You have'
+    b" made 26814 requests (limit: 10000) in the last 1 day. Try again in"
+    b" 2099-09-20 17:23:51 UTC or contact api@genius.com for higher"
+    b' limits."}}'
+)
+
+
+class TestGeniusClassification:
+    def test_cloudflare_challenge(self, lyrics):
+        exc = lyrics.GeniusBlocked.from_response(genius_response(
+            403, "https://genius.com/api/search/multi?q=x",
+            {"cf-mitigated": "challenge", "content-type": "text/html"}))
+        assert (exc.kind, exc.host, exc.retry_after) == ("challenge", "genius.com", None)
+
+    @pytest.mark.parametrize("host", ["genius.com", "api.genius.com"])
+    def test_cloudflare_1015_ban_on_either_host(self, lyrics, host):
+        exc = lyrics.GeniusBlocked.from_response(genius_response(
+            429, f"https://{host}/x",
+            {"server": "cloudflare", "content-type": "text/html; charset=UTF-8",
+             "Retry-After": "3600"},
+            b"<!doctype html>... Error 1015 ... You are being rate limited"))
+        assert (exc.kind, exc.retry_after) == ("ip_ban", 3600.0)
+
+    def test_key_quota_uses_the_reset_header(self, lyrics):
+        exc = lyrics.GeniusBlocked.from_response(genius_response(
+            429, "https://api.genius.com/songs/1",
+            {"server": "cloudflare", "content-type": "application/json; charset=utf-8",
+             "X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": "76747"},
+            QUOTA_BODY))
+        assert (exc.kind, exc.retry_after) == ("key_quota", 76747.0)
+
+    def test_key_quota_falls_back_to_the_message(self, lyrics):
+        exc = lyrics.GeniusBlocked.from_response(genius_response(
+            429, "https://api.genius.com/songs/1",
+            {"content-type": "application/json"}, QUOTA_BODY))
+        assert exc.kind == "key_quota"
+        assert exc.retry_after > 24 * 3600  # 2099: far in the future, but parsed
+
+    def test_the_backend_never_rests_a_key_for_an_ip_ban(self, lib, lyrics):
+        # The defect this replaces: an api.genius.com 429 was always a KEY
+        # rate limit, so a 1015 rested every key it touched for an hour.
+        g = make_genius(lyrics)
+        ban = lyrics.GeniusBlocked(429, "api.genius.com", 3600.0, "ip_ban")
+        quota = lyrics.GeniusBlocked(429, "api.genius.com", 60.0, "key_quota")
+        assert g._classify_error(ban) == "ip_ban"
+        assert g._classify_error(quota) == "rate_limited"
+
+
+class FakeSession:
+    def __init__(self):
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeSong:
+    artist = "artist"
+    title = "title"
+    url = "https://genius.com/x"
+    lyrics = "la la la"
+
+
+SONG = FakeSong()
+
+
+class FakeGeniusClient:
+    """Stands in for a lyricsgenius client: ``search_song`` pops the next
+    scripted outcome (an exception to raise, or a song to return)."""
+
+    def __init__(self, name, outcomes=()):
+        self.name = name
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self._session = FakeSession()
+
+    def search_song(self, title, artist):
+        self.calls += 1
+        outcome = self.outcomes.pop(0) if self.outcomes else SONG
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def make_genius(lyrics, clients=(), proxied=True, **cfg):
+    config["lyrics"]["genius_proxy"] = "http://rotator:3128" if proxied else None
+    for key, value in cfg.items():
+        config["lyrics"][key] = value
+    plugin = lyrics.LyricsPlugin()
+    g = lyrics.Genius(plugin.config, plugin._log)
+    g.__dict__["genius_available"] = True  # no lyricsgenius, no network
+    g._genius_clients = list(clients)
+    return g
+
+
+def in_thread(fn, *args):
+    """Run ``fn`` on a fresh thread (a new thread id) and return its result."""
+    out = []
+    t = threading.Thread(target=lambda: out.append(fn(*args)))
+    t.start()
+    t.join()
+    return out[0]
+
+
+def challenge(lyrics):
+    return lyrics.GeniusBlocked(403, "genius.com", None, "challenge")
+
+
+class TestGeniusFetch:
+    def test_challenge_rotates_the_connection_on_the_same_key(self, lib, lyrics):
+        c = FakeGeniusClient("a", [challenge(lyrics)] * 3)
+        other = FakeGeniusClient("b")
+        g = make_genius(lyrics, [c, other])
+
+        assert g.fetch("artist", "title").text == "la la la"
+        assert (c.calls, c._session.closed) == (4, 3)  # 3 new connections
+        assert other.calls == 0  # the key was never the problem
+        assert g._client_cooldown == {}
+
+    def test_rotation_budget_then_skip_only_this_item(self, lib, lyrics):
+        c = FakeGeniusClient("a", [challenge(lyrics)] * 50)
+        g = make_genius(lyrics, [c], genius_rotations=4)
+
+        assert g.fetch("artist", "title") is None
+        assert c.calls == 5  # 1 + 4 rotations
+        assert g._blocked_until == 0.0  # no Genius-wide pause for one item
+
+    def test_a_run_of_skipped_items_pauses_genius(self, lib, lyrics):
+        # One item per thread, so no single thread reaches its own give-up:
+        # this is "every exit refuses", not "the good exits are taken".
+        c = FakeGeniusClient("a", [challenge(lyrics)] * 500)
+        g = make_genius(lyrics, [c], genius_rotations=1)
+        for _ in range(g.EXHAUSTED_STREAK - 1):
+            assert in_thread(g.fetch, "artist", "title") is None
+        assert g._blocked_until == 0.0
+        assert in_thread(g.fetch, "artist", "title") is None
+        assert g._blocked_until > time.monotonic() + g.STREAK_PAUSE_SECONDS - 5
+
+    def test_a_success_resets_the_streak(self, lib, lyrics):
+        blocked_item = [challenge(lyrics)] * 2  # 1 + 1 rotation
+        c = FakeGeniusClient("a", blocked_item * 4 + [SONG] + blocked_item * 4)
+        g = make_genius(lyrics, [c], genius_rotations=1)
+        for _ in range(4):
+            assert in_thread(g.fetch, "artist", "title") is None
+        assert in_thread(g.fetch, "artist", "title").text == "la la la"
+        for _ in range(4):
+            assert in_thread(g.fetch, "artist", "title") is None
+        assert g._blocked_until == 0.0  # 4 + 4, never 5 in a row
+
+    def test_a_thread_that_keeps_failing_takes_itself_off_genius(
+        self, lib, lyrics
+    ):
+        # The measured failure: the exits that pass are held by other threads,
+        # so this thread's rotations only ever reach challenged exits.
+        c = FakeGeniusClient("a", [challenge(lyrics)] * 500)
+        g = make_genius(lyrics, [c], genius_rotations=2)
+        assert g.fetch("artist", "title") is None
+        assert c.calls == 3
+        assert g.fetch("artist", "title") is None  # 2nd in a row: gives up
+        assert c.calls == 6
+        assert g.fetch("artist", "title") is None
+        assert c.calls == 6  # skipped: no requests spent
+        paused = g._thread_paused_until[threading.get_ident()] - time.monotonic()
+        assert g.THREAD_PAUSE_SECONDS - 5 < paused <= g.THREAD_PAUSE_SECONDS
+        assert g._blocked_until == 0.0  # Genius as a whole carries on
+
+    def test_other_threads_carry_on(self, lib, lyrics):
+        bad = FakeGeniusClient("bad", [challenge(lyrics)] * 500)
+        good = FakeGeniusClient("good")
+        g = make_genius(lyrics, [bad, good], genius_rotations=1)
+        g._genius_counter = itertools.count(0)  # this thread takes "bad"
+        for _ in range(g.THREAD_GIVE_UP_STREAK):
+            g.fetch("artist", "title")
+        assert in_thread(g.fetch, "artist", "title").text == "la la la"
+
+    def test_one_success_resets_the_thread_streak(self, lib, lyrics):
+        blocked_item = [challenge(lyrics)] * 2  # 1 + 1 rotation
+        c = FakeGeniusClient("a", blocked_item + [SONG] + blocked_item)
+        g = make_genius(lyrics, [c], genius_rotations=1)
+        assert g.fetch("artist", "title") is None
+        assert g.fetch("artist", "title").text == "la la la"
+        assert g.fetch("artist", "title") is None  # 1 in a row again, not 2
+        assert g._thread_paused_until == {}
+
+    def test_ip_ban_rotates_and_never_rests_the_key(self, lib, lyrics):
+        ban = lyrics.GeniusBlocked(429, "api.genius.com", 3600.0, "ip_ban")
+        c = FakeGeniusClient("a", [ban])
+        g = make_genius(lyrics, [c])
+        assert g.fetch("artist", "title").text == "la la la"
+        assert (c.calls, c._session.closed) == (2, 1)
+        assert g._client_cooldown == {}
+
+    def test_key_quota_rests_that_key_until_reset_and_moves_on(self, lib, lyrics):
+        quota = lyrics.GeniusBlocked(429, "api.genius.com", 76747.0, "key_quota")
+        a = FakeGeniusClient("a", [quota])
+        b = FakeGeniusClient("b")
+        g = make_genius(lyrics, [a, b])
+
+        assert g.fetch("artist", "title").text == "la la la"
+        assert a._session.closed == 0  # the connection was fine
+        rest = g._client_cooldown[id(a)] - time.monotonic()
+        assert 76700 < rest <= 76747
+        assert b.calls == 1
+
+    def test_a_thread_keeps_its_key(self, lib, lyrics):
+        clients = [FakeGeniusClient(n) for n in "abcd"]
+        g = make_genius(lyrics, clients)
+        for _ in range(5):
+            g.fetch("artist", "title")
+        assert sorted(c.calls for c in clients) == [0, 0, 0, 5]
+
+    def test_a_thread_does_not_take_another_threads_key(self, lib, lyrics):
+        clients = [FakeGeniusClient(n) for n in "ab"]
+        g = make_genius(lyrics, clients)
+        picked = {}
+
+        def pick(name):
+            # Point round-robin at clients[0] every time, so only ownership
+            # can steer the second thread away from the first one's key.
+            g._genius_counter = itertools.count(0)
+            picked[name] = g._next_genius()[0].name
+
+        for name in ("t1", "t2"):
+            t = threading.Thread(target=pick, args=(name,))
+            t.start()
+            t.join()
+        assert picked == {"t1": "a", "t2": "b"}
+
+    def test_unproxied_challenge_pauses_genius(self, lib, lyrics):
+        c = FakeGeniusClient("a", [challenge(lyrics)])
+        g = make_genius(lyrics, [c], proxied=False)
+        assert g.fetch("artist", "title") is None
+        assert c.calls == 1 and c._session.closed == 0
+        assert g._blocked_until > time.monotonic() + g.CHALLENGE_PAUSE_SECONDS - 5
+
+    def test_unproxied_ban_pauses_for_its_retry_after(self, lib, lyrics):
+        ban = lyrics.GeniusBlocked(429, "genius.com", 3600.0, "ip_ban")
+        g = make_genius(lyrics, [FakeGeniusClient("a", [ban])], proxied=False)
+        assert g.fetch("artist", "title") is None
+        assert g._blocked_until > time.monotonic() + 3590
+
+
+def test_a_key_is_retired_when_the_api_says_none_left(lib, lyrics):
+    c = FakeGeniusClient("a")
+    g = make_genius(lyrics, [c])
+    g._on_response(c, genius_response(
+        200, "https://api.genius.com/songs/1",
+        {"X-Ratelimit-Remaining": "12", "X-Ratelimit-Reset": "5000"}))
+    assert g._client_cooldown == {}
+    g._on_response(c, genius_response(
+        200, "https://api.genius.com/songs/1",
+        {"X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": "5000"}))
+    assert 4990 < g._client_cooldown[id(c)] - time.monotonic() <= 5000
+
+
+def test_the_hook_raises_classified_blocks(lib, lyrics):
+    c = FakeGeniusClient("a")
+    g = make_genius(lyrics, [c])
+    with pytest.raises(lyrics.GeniusBlocked) as info:
+        g._on_response(c, genius_response(
+            403, "https://genius.com/x", {"cf-mitigated": "challenge"}))
+    assert info.value.kind == "challenge"
+
+
+def test_each_client_connection_is_paced(lib, lyrics):
+    pytest.importorskip("lyricsgenius")
+    g = make_genius(lyrics, genius_min_interval=0.5)
+    client = g._make_client("k" * 64)
+    adapter = client._session.get_adapter("https://genius.com/")
+    assert isinstance(adapter, lyrics.RateLimitAdapter)
+    assert adapter.rate_limit == 0.5

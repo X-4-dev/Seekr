@@ -27,6 +27,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cached_property, partial, total_ordering
 from html import unescape
 from itertools import filterfalse, groupby
@@ -714,33 +715,110 @@ class SearchBackend(SoupMixin, Backend):
         """Scrape the lyrics from the given HTML."""
         raise NotImplementedError
 class GeniusBlocked(Exception):
-    """A Genius host answered 403/429 (rate limit or Cloudflare block)."""
+    """A Genius host answered 403/429. ``kind`` says which limit it was,
+    and that decides the response (see :meth:`Genius.fetch`).
 
-    def __init__(self, status: int, host: str, retry_after: float | None):
-        super().__init__(f"HTTP {status} from {host}")
+    Three limits exist, and they need opposite handling (measured
+    2026-09-19, docs/handoff-2026-09-16-genius-cloudflare-challenge.md §5):
+
+    ``challenge``  403 with ``cf-mitigated: challenge``, on genius.com (its
+                   search and lyrics pages). Cloudflare is judging this exit
+                   IP's reputation; another exit may well pass.
+    ``ip_ban``     Cloudflare error 1015: an HTML 429 with ``Retry-After``
+                   (measured 3600s), on either host. This IP is banned for
+                   that long. The key has nothing to do with it.
+    ``key_quota``  api.genius.com's JSON 429 "API rate limit exceeded": this
+                   KEY used its 10,000 calls for the day, from any IP.
+                   ``X-Ratelimit-Reset`` says when they come back.
+    ``blocked``    any other 403/429.
+    """
+
+    CHALLENGE = "challenge"
+    IP_BAN = "ip_ban"
+    KEY_QUOTA = "key_quota"
+    OTHER = "blocked"
+
+    def __init__(
+        self,
+        status: int,
+        host: str,
+        retry_after: float | None,
+        kind: str = OTHER,
+    ):
+        super().__init__(f"HTTP {status} from {host}, {kind}")
         self.status = status
         self.host = host
+        #: Seconds until the limit lifts, when the response said: Retry-After
+        #: for a ban, X-Ratelimit-Reset for a key quota.
         self.retry_after = retry_after
+        self.kind = kind
+
+    @staticmethod
+    def seconds(value) -> float | None:
+        """A header's seconds value, or None (absent, or an HTTP date)."""
+        with suppress(TypeError, ValueError):
+            return max(float(value), 1.0)
+        return None
+
+    #: "... Try again in 2026-09-20 17:23:51 UTC or contact ..."
+    _RESET_AT_RE = re.compile(
+        r"try again in (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?) UTC", re.I
+    )
+
+    @classmethod
+    def _reset_from_message(cls, text: str) -> float | None:
+        """Seconds until the reset time named in the quota 429's message."""
+        m = cls._RESET_AT_RE.search(text or "")
+        if not m:
+            return None
+        stamp = m[1] if m[1].count(":") == 2 else f"{m[1]}:00"
+        with suppress(ValueError):
+            at = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc
+            )
+            return max((at - datetime.now(timezone.utc)).total_seconds(), 1.0)
+        return None
+
+    @classmethod
+    def from_response(cls, response: requests.Response) -> GeniusBlocked:
+        """Classify a 403/429 response."""
+        headers = response.headers
+        host = urlparse(response.url).hostname or ""
+        ctype = headers.get("content-type", "").lower()
+        status = response.status_code
+        if status == 403 and headers.get("cf-mitigated") == "challenge":
+            return cls(status, host, None, cls.CHALLENGE)
+        if status == 429:
+            # Both come back with ``server: cloudflare``; the body type is
+            # what tells them apart: the quota is the API's own JSON error,
+            # the ban is Cloudflare's HTML error page.
+            if "json" in ctype or headers.get("X-Ratelimit-Remaining") == "0":
+                reset = cls.seconds(headers.get("X-Ratelimit-Reset"))
+                if reset is None:
+                    reset = cls._reset_from_message(response.text)
+                return cls(status, host, reset, cls.KEY_QUOTA)
+            if "html" in ctype:
+                return cls(
+                    status, host,
+                    cls.seconds(headers.get("Retry-After")),
+                    cls.IP_BAN,
+                )
+        return cls(status, host, cls.seconds(headers.get("Retry-After")))
 
     @classmethod
     def check_response(cls, response: requests.Response, *args, **kwargs):
-        """``requests`` response hook raising on rate-limit responses.
+        """``requests`` response hook raising on 403/429 responses.
 
         lyricsgenius never checks the status of lyrics page scrapes (a
         block page just yields no lyrics) and folds API errors into an
         AssertionError without the URL, so the hook is the only place that
-        can tell which host refused the request.
+        can tell which host refused the request, and why.
         """
         if response.status_code not in (403, 429):
             return
         # Read the (small) body so the connection returns to the pool.
         _ = response.content
-        retry_after = None
-        # Retry-After may be absent or an HTTP date; fall back to the default.
-        with suppress(TypeError, ValueError):
-            retry_after = max(float(response.headers.get("Retry-After")), 1.0)
-        host = urlparse(response.url).hostname or ""
-        raise cls(response.status_code, host, retry_after)
+        raise cls.from_response(response)
 class Genius(Backend):
     """Fetch lyrics using the lyricsgenius package."""
 
@@ -755,12 +833,38 @@ class Genius(Backend):
     #: genius.com's public API and lyrics are scraped from genius.com pages,
     #: both unauthenticated and limited per IP, so rotating keys cannot help.
     API_HOST: ClassVar[str] = "api.genius.com"
-    #: When ``genius_proxy`` is set, how many times one ``fetch`` may retry a
-    #: blocked request on a fresh proxy connection before pausing Genius.
-    #: A rotating proxy pins each connection to one exit IP, so a new
-    #: connection usually means a new, unblocked IP -- but not always (the
-    #: balancer may hand back the same lane), hence a bound rather than a loop.
-    MAX_PROXY_ROTATIONS: ClassVar[int] = 3
+    #: Default for ``genius_rotations``: when proxied, how many fresh
+    #: connections (so fresh exit IPs) one ``fetch`` may try after a
+    #: Cloudflare challenge or ban before giving up on THAT item. Measured:
+    #: roughly 1 exit in 3-5 passes the challenge, so 8 succeeds ~85-95% of
+    #: the time, at ~0.5-1s per try. A bound, not a loop, because the
+    #: balancer may hand back the same lane.
+    MAX_PROXY_ROTATIONS: ClassVar[int] = 8
+    #: Items in a row that must use up their rotations before Genius pauses:
+    #: at that point every exit tried is refusing, so each further item
+    #: would only spend 1 + rotations requests for nothing.
+    EXHAUSTED_STREAK: ClassVar[int] = 5
+    #: How long that pause lasts.
+    STREAK_PAUSE_SECONDS: ClassVar[float] = 600.0
+    #: Items in a row that must use up their rotations ON ONE THREAD before
+    #: that thread alone stops using Genius. Measured: HAProxy's leastconn
+    #: never hands a new connection an exit another thread holds open, so
+    #: once the few exits that pass Cloudflare are all held (about 3 of 13),
+    #: a further thread's retries cycle only through challenged exits. Its
+    #: rotations are then wasted however many it gets, while the other
+    #: threads' successes keep resetting the Genius-wide streak above.
+    THREAD_GIVE_UP_STREAK: ClassVar[int] = 2
+    #: How long such a thread stays off Genius before trying again.
+    THREAD_PAUSE_SECONDS: ClassVar[float] = 600.0
+    #: Unproxied, a challenge means THE IP is challenged; nothing changes by
+    #: retrying soon, so pause Genius this long (a challenge has no
+    #: Retry-After). An unproxied 1015 ban honours its Retry-After instead.
+    CHALLENGE_PAUSE_SECONDS: ClassVar[float] = 600.0
+    #: Default for ``genius_min_interval``: minimum seconds between requests
+    #: on one client's connection (one exit IP). Cloudflare banned an IP for
+    #: an hour at ~500 requests in ~50s (peak ~20/s); one thread through the
+    #: rotator runs at ~1/s, so 0.5s only stops a fast path creeping up.
+    MIN_REQUEST_INTERVAL: ClassVar[float] = 0.5
 
     #: lyricsgenius raises ``AssertionError("Unexpected response status
     #: code: <code>. ... Response body ... headers ...")`` for non-200
@@ -792,10 +896,31 @@ class Genius(Backend):
         #: Monotonic deadline before which no client may be used, set when
         #: genius.com blocks this IP (affects every key equally).
         self._blocked_until = 0.0
+        #: Which thread each client (by id) belongs to. A thread keeps its
+        #: client, and so its kept-alive connection and whatever exit IP that
+        #: connection landed on: the challenge is about the IP, not the key,
+        #: so switching keys per song only throws a working exit away.
+        self._client_owner: dict[int, int] = {}
+        #: Items in a row that gave up after using all their rotations.
+        self._exhausted_streak = 0
+        #: The same per thread (by thread id), and until when a thread that
+        #: kept giving up stays off Genius.
+        self._thread_streak: dict[int, int] = {}
+        self._thread_paused_until: dict[int, float] = {}
 
     def warm(self) -> None:
         super().warm()
-        _ = self.genius_available
+        _ = self.genius_available, self.max_rotations, self.min_interval
+
+    @cached_property
+    def max_rotations(self) -> int:
+        """``genius_rotations``: fresh connections one item may try."""
+        return max(self.config["genius_rotations"].get(int), 0)
+
+    @cached_property
+    def min_interval(self) -> float:
+        """``genius_min_interval``: seconds between requests per client."""
+        return max(self.config["genius_min_interval"].as_number(), 0.0)
     @cached_property
     def proxy_url(self) -> str | None:
         """HTTP(S) proxy that every Genius request is routed through:
@@ -832,8 +957,38 @@ class Genius(Backend):
         if "verbose" in params:
             kwargs["verbose"] = False
         client = lyricsgenius.Genius(api_key, **kwargs)
-        client._session.hooks["response"].append(GeniusBlocked.check_response)
+        if self.min_interval > 0:
+            # One client = one connection = one exit IP, so pacing the client
+            # paces that IP. The adapter survives ``_session.close()``.
+            adapter = RateLimitAdapter(rate_limit=self.min_interval)
+            client._session.mount("https://", adapter)
+            client._session.mount("http://", adapter)
+        client._session.hooks["response"].append(
+            partial(self._on_response, client)
+        )
         return client
+
+    def _on_response(self, client, response: requests.Response, *args, **kwargs):
+        """Response hook: raise :class:`GeniusBlocked` on 403/429, and retire
+        a key the moment the API says it has no calls left.
+
+        Every successful API response carries ``X-Ratelimit-Remaining`` and
+        ``-Reset``, so a key is rested at ``Remaining: 0`` rather than after
+        spending one more (charged) call on a 429.
+        """
+        GeniusBlocked.check_response(response)
+        if (
+            response.status_code == 200
+            and urlparse(response.url).hostname == self.API_HOST
+            and response.headers.get("X-Ratelimit-Remaining") == "0"
+        ):
+            reset = GeniusBlocked.seconds(
+                response.headers.get("X-Ratelimit-Reset")
+            )
+            self._cooldown_client(
+                client, reset or self.KEY_COOLDOWN_SECONDS,
+                "has used its daily quota",
+            )
     @cached_property
     def genius_available(self) -> bool:
         """Initialize genius clients lazily, return True if available."""
@@ -879,16 +1034,23 @@ class Genius(Backend):
             self.warn("Failed to initialize lyricsgenius: {}", e)
             return False
     def _classify_error(self, exc: Exception) -> str | None:
-        """Classify an exception as ``"fatal"``, ``"rate_limited"``,
-        ``"blocked"`` or None.
+        """Classify an exception as ``"fatal"``, ``"rate_limited"``, an IP
+        limit (``"challenge"``, ``"ip_ban"``, ``"blocked"``) or None.
         ``"fatal"`` means the key itself is invalid and should be removed;
-        ``"rate_limited"`` means the key should cool down and be retried
-        later; ``"blocked"`` means genius.com refused this IP, so all keys
-        must pause; ``None`` means a transient error (network, parsing, 5xx).
+        ``"rate_limited"`` means THE KEY should cool down (its daily quota,
+        or another key-level limit); the IP kinds mean an exit IP was
+        refused, which no key change can fix; ``None`` means a transient
+        error (network, parsing, 5xx).
         """
         if isinstance(exc, GeniusBlocked):
-            # 403 is usually a temporary block rather than a bad key, so
-            # neither status removes the key.
+            if exc.kind == GeniusBlocked.KEY_QUOTA:
+                return "rate_limited"
+            if exc.kind in (GeniusBlocked.CHALLENGE, GeniusBlocked.IP_BAN):
+                # A 1015 ban on api.genius.com used to land in the branch
+                # below and rest the KEY for the ban's hour.
+                return exc.kind
+            # Unrecognised 403/429: the API authenticates by key, the web
+            # host does not, so attribute it accordingly.
             if exc.host == self.API_HOST:
                 return "rate_limited"
             return "blocked"
@@ -944,6 +1106,7 @@ class Genius(Backend):
                 self._genius_clients.remove(client)
                 self._client_locks.pop(id(client), None)
                 self._client_cooldown.pop(id(client), None)
+                self._client_owner.pop(id(client), None)
                 remaining = len(self._genius_clients)
                 self.warn(
                     "Removed failed Genius API key, {} key(s) remaining",
@@ -951,15 +1114,34 @@ class Genius(Backend):
                 )
                 if remaining == 0:
                     self.warn("All Genius API keys exhausted")
-    def _cooldown_client(self, client, seconds: float) -> None:
-        """Put a rate-limited client on a timed cooldown."""
+    @staticmethod
+    def _duration(seconds: float) -> str:
+        """``45s`` / ``12m`` / ``21.3h``, for log lines."""
+        if seconds < 120:
+            return f"{seconds:.0f}s"
+        if seconds < 7200:
+            return f"{seconds / 60:.0f}m"
+        return f"{seconds / 3600:.1f}h"
+
+    def _cooldown_client(
+        self, client, seconds: float, why: str = "is rate-limited"
+    ) -> None:
+        """Put a key's client on a timed cooldown (logged once per rest)."""
         with self._lock:
-            self._client_cooldown[id(client)] = time.monotonic() + seconds
-        self.warn(
-            "Genius API key rate-limited, resting it for {:.0f}s", seconds
-        )
-    def _block_all(self, exc: GeniusBlocked, seconds: float) -> None:
-        """Pause every client after genius.com blocked this IP.
+            now = time.monotonic()
+            already = self._client_cooldown.get(id(client), 0.0) > now
+            self._client_cooldown[id(client)] = now + seconds
+        if not already:
+            self.warn(
+                "Genius API key {}, resting it for {}", why,
+                self._duration(seconds),
+            )
+
+    def _block_all(
+        self, exc: GeniusBlocked, seconds: float,
+        why: str = "Genius is refusing requests from this IP",
+    ) -> None:
+        """Pause every client, for a limit that no key or exit change fixes.
 
         Warns only when a new block starts, so threads that hit the same
         block concurrently do not each log it.
@@ -970,9 +1152,47 @@ class Genius(Backend):
             self._blocked_until = max(self._blocked_until, now + seconds)
         if starting:
             self.warn(
-                "Genius is refusing requests from this IP ({}),"
-                " pausing Genius for {:.0f}s",
-                exc, seconds,
+                "{} ({}), pausing Genius for {}",
+                why, exc, self._duration(seconds),
+            )
+
+    def _item_done(self, exc: GeniusBlocked | None = None) -> None:
+        """Record how an item ended for the give-up streak.
+
+        ``exc`` set means the item used every rotation and gave up. After
+        ``EXHAUSTED_STREAK`` such items in a row, every exit tried is
+        refusing, so Genius pauses instead of spending 1 + rotations
+        requests per item for nothing. Anything else ends the streak.
+        """
+        me = threading.get_ident()
+        with self._lock:
+            if exc is None:
+                self._exhausted_streak = 0
+                self._thread_streak[me] = 0
+                return
+            self._exhausted_streak += 1
+            tripped = self._exhausted_streak >= self.EXHAUSTED_STREAK
+            if tripped:
+                self._exhausted_streak = 0
+            mine = self._thread_streak.get(me, 0) + 1
+            thread_tripped = not tripped and mine >= self.THREAD_GIVE_UP_STREAK
+            self._thread_streak[me] = 0 if thread_tripped else mine
+            if thread_tripped:
+                self._thread_paused_until[me] = (
+                    time.monotonic() + self.THREAD_PAUSE_SECONDS
+                )
+        if thread_tripped:
+            self.info(
+                "{} items in a row on this thread found no exit IP that"
+                " Genius would serve; this thread skips Genius for {}"
+                " (the exits that pass are likely held by other threads)",
+                mine, self._duration(self.THREAD_PAUSE_SECONDS),
+            )
+        if tripped:
+            self._block_all(
+                exc, self.STREAK_PAUSE_SECONDS,
+                f"{self.EXHAUSTED_STREAK} items in a row found no exit IP"
+                " that Genius would serve",
             )
     def _next_genius(self) -> tuple[object | None, float | None]:
         """Return ``(client, None)`` for the next usable client.
@@ -990,15 +1210,44 @@ class Genius(Backend):
             now = time.monotonic()
             if self._blocked_until > now:
                 return None, self._blocked_until - now
+            me = threading.get_ident()
+
+            def usable(c) -> bool:
+                return self._client_cooldown.get(id(c), 0.0) <= now
+
+            # Keep this thread's client while it is usable: its connection
+            # holds an exit IP that has been working.
+            for client in clients:
+                if self._client_owner.get(id(client)) == me and usable(client):
+                    return client, None
+            # Otherwise take a usable client no other thread owns (so two
+            # threads never queue on one client lock), else any usable one.
             soonest = math.inf
+            fallback = None
             for _ in range(len(clients)):
                 idx = next(self._genius_counter) % len(clients)
                 client = clients[idx]
-                deadline = self._client_cooldown.get(id(client), 0.0)
-                if deadline <= now:
+                if not usable(client):
+                    soonest = min(
+                        soonest, self._client_cooldown.get(id(client), 0.0)
+                    )
+                    continue
+                owner = self._client_owner.get(id(client))
+                if owner is None or owner == me:
+                    self._claim(client, me)
                     return client, None
-                soonest = min(soonest, deadline)
+                fallback = fallback or client
+            if fallback is not None:
+                self._claim(fallback, me)
+                return fallback, None
             return None, max(soonest - now, 0.0)
+
+    def _claim(self, client, thread_id: int) -> None:
+        """Make ``client`` this thread's own (caller holds ``_lock``)."""
+        for cid, owner in list(self._client_owner.items()):
+            if owner == thread_id:
+                del self._client_owner[cid]
+        self._client_owner[id(client)] = thread_id
     def _client_lock_for(self, client) -> threading.Lock:
         """Return (creating if needed) the dedicated lock for a client."""
         with self._lock:
@@ -1030,12 +1279,36 @@ class Genius(Backend):
     def fetch(self, artist: str, title: str, *args) -> Lyrics | None:
         """Fetch lyrics using lyricsgenius.
 
-        Invalid API keys are removed from the rotation; rate-limited keys
-        are rested and retried later. When every key is rate-limited, wait
-        (once, bounded) for the soonest cooldown to lapse before giving up
-        on this item.
+        Each thread keeps one key, and so one kept-alive connection and one
+        exit IP, for as long as it works. What happens on a refusal depends
+        on which limit it was (see :class:`GeniusBlocked`):
+
+        * key quota / key rate limit: rest THAT key (until the reset the API
+          reports) and move this thread to another key.
+        * Cloudflare challenge or ban, proxied: drop the connection and retry
+          at once on a new exit, up to ``genius_rotations`` times; then skip
+          this item only. ``THREAD_GIVE_UP_STREAK`` skipped items in a row on
+          one thread take that thread off Genius for ``THREAD_PAUSE_SECONDS``
+          (the passing exits are held by other threads); ``EXHAUSTED_STREAK``
+          in a row across all threads pause Genius for ``STREAK_PAUSE_SECONDS``.
+        * the same, unproxied: it is this machine's IP, so pause Genius.
+        * invalid key: remove it.
+
+        When every key is resting, wait (once, bounded) for the soonest to
+        come back before giving up on this item.
         """
         if not self.genius_available or not self._genius_clients:
+            return None
+        with self._lock:
+            paused = (
+                self._thread_paused_until.get(threading.get_ident(), 0.0)
+                - time.monotonic()
+            )
+        if paused > 0:
+            self.debug(
+                "Skipping Genius on this thread for another {}",
+                self._duration(paused),
+            )
             return None
         self.debug("Fetching from Genius: {} - {}", artist, title)
         # Try each remaining client at most once. ``tries`` counts failures
@@ -1070,16 +1343,18 @@ class Genius(Backend):
                 # requests.Session that is not safe to share across threads.
                 with self._client_lock_for(client):
                     try:
-                        return self._search(client, artist, title)
-                    except GeniusBlocked:
-                        if self.proxy_url:
+                        result = self._search(client, artist, title)
+                    except GeniusBlocked as blocked:
+                        if self.proxy_url and blocked.kind != blocked.KEY_QUOTA:
                             # Drop the pooled keep-alive connections, which
-                            # are pinned to the blocked exit IP, so the next
+                            # are pinned to the refused exit IP, so the next
                             # request opens a new one through the proxy.
                             # Done under the client lock: no other thread
                             # may be mid-request on this session.
                             client._session.close()
                         raise
+                self._item_done()
+                return result
             except Exception as e:
                 kind = self._classify_error(e)
                 if kind == "fatal":
@@ -1093,24 +1368,49 @@ class Genius(Backend):
                     # The key has left the rotation, so it no longer counts.
                     tries -= 1
                 elif kind == "rate_limited":
-                    self._cooldown_client(client, self._cooldown_seconds(e))
-                elif kind == "blocked":
-                    if self.proxy_url and rotations < self.MAX_PROXY_ROTATIONS:
-                        # The block belongs to one exit IP of the proxy, and
-                        # the connection holding it was just dropped, so
-                        # retry at once instead of pausing every client.
-                        rotations += 1
-                        self.debug(
-                            "Genius blocked a proxy exit IP ({}), retrying on"
-                            " a new connection ({}/{})",
-                            e, rotations, self.MAX_PROXY_ROTATIONS,
-                        )
-                    else:
-                        self._block_all(e, self._cooldown_seconds(e))
-                    # Not the key's fault: don't spend a try on it, so the
-                    # item is retried once (bounded by ``waited``) after the
-                    # pause even with a single key.
+                    # This key only; the next pick moves this thread to
+                    # another key (and so another connection).
+                    why = (
+                        "has used its daily quota"
+                        if getattr(e, "kind", None) == GeniusBlocked.KEY_QUOTA
+                        else "is rate-limited"
+                    )
+                    self._cooldown_client(client, self._cooldown_seconds(e), why)
+                elif kind in ("challenge", "ip_ban", "blocked"):
+                    # An exit IP was refused. No key is at fault, so don't
+                    # spend a try on it, and never rest a key for it.
                     tries -= 1
+                    label = {
+                        "challenge": "Cloudflare challenge",
+                        "ip_ban": "Cloudflare rate-limit ban (1015)",
+                    }.get(kind, "block")
+                    if self.proxy_url:
+                        if rotations < self.max_rotations:
+                            # That connection was just dropped; retry at once
+                            # on a new one, i.e. a new exit IP.
+                            rotations += 1
+                            self.debug(
+                                "{} on this exit ({}), trying another"
+                                " ({}/{})",
+                                label, e, rotations, self.max_rotations,
+                            )
+                            continue
+                        # Rotations used up: give up on THIS item only. A
+                        # challenge or ban belongs to exits, not to Genius as
+                        # a whole, so the other threads carry on.
+                        self.info(
+                            "{} on {} exits in a row, skipping this"
+                            " item", label, rotations + 1,
+                        )
+                        self._item_done(e)
+                        return None
+                    # Unproxied, it is THE IP: pause Genius. A ban says how
+                    # long; a challenge does not, and will not clear soon.
+                    if kind == "challenge":
+                        pause = self.CHALLENGE_PAUSE_SECONDS
+                    else:
+                        pause = self._cooldown_seconds(e)
+                    self._block_all(e, pause, f"{label} on this IP")
                 else:
                     # Transient error (network/parse/5xx): try the next key
                     # rather than giving up on the whole item.
@@ -1542,6 +1842,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "genius_api_key": None,
                 "genius_api_keys_file": None,
                 "genius_proxy": None,
+                # See Genius.MAX_PROXY_ROTATIONS / MIN_REQUEST_INTERVAL.
+                "genius_rotations": Genius.MAX_PROXY_ROTATIONS,
+                "genius_min_interval": Genius.MIN_REQUEST_INTERVAL,
                 "proxy": None,
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,

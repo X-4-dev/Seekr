@@ -94,3 +94,7 @@ media2/beets_staging/
 # Somewhere to park a stale download rather than delete it while working out
 # whether it is a real one (see the mtime trap in the fleet notes). Audio.
 media/_orphans/
+
+# Genius API keys (one per line) for testing the lyrics plugin's Genius backend.
+# Real credentials: never commit. Pass as lyrics.genius_api_keys_file.
+genius-keys.txt
