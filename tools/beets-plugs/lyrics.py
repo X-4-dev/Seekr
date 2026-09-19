@@ -188,6 +188,22 @@ class LyricsSession(TimeoutAndRetrySession):
     limit and retry policy) do not silently replace the default throttling on
     the session used by unrelated plugins.
     """
+    #: HTTP(S) proxy for every request on this session (the ``proxy``
+    #: option), set by :class:`LyricsPlugin` before any session is created.
+    proxy_url: ClassVar[str | None] = None
+class RotatingRetry(Retry):
+    """Retry that drops the connection a retried response arrived on.
+    A rotating proxy pins each connection to one exit IP. urllib3 normally
+    returns the connection to the pool, so the retry (or another thread)
+    would reuse it and hit the same rate-limited IP again. Closing it makes
+    the pool reconnect through the proxy, which draws a fresh exit IP.
+    """
+    def increment(self, method=None, url=None, response=None, *args, **kwargs):
+        if response is not None and (
+            conn := getattr(response, "_connection", None)
+        ) is not None:
+            conn.close()
+        return super().increment(method, url, response, *args, **kwargs)
 class LyricsRequestHandler(RequestHandler):
     _log: Logger
     #: Minimum seconds between requests on the shared HTTP session. All
@@ -203,13 +219,18 @@ class LyricsRequestHandler(RequestHandler):
         takes over when a source keeps failing. Connection pools are sized
         for multi-threaded runs so threads reuse keep-alive connections
         instead of re-handshaking TLS (the urllib3 default is 10 per host).
+        When proxied, a retry runs on a fresh connection (a fresh exit IP)
+        without waiting out ``Retry-After``, which applied to the old IP.
         """
         session = LyricsSession()
-        retry = Retry(
+        proxy = LyricsSession.proxy_url
+        # Set on every call: the session is a process-wide singleton.
+        session.proxies = {"http": proxy, "https": proxy} if proxy else {}
+        retry = (RotatingRetry if proxy else Retry)(
             total=3,
             backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504],
-            respect_retry_after_header=True,
+            respect_retry_after_header=not proxy,
         )
         adapter = RateLimitAdapter(
             rate_limit=self.HTTP_RATE_LIMIT,
@@ -770,8 +791,13 @@ class Genius(Backend):
         _ = self.genius_available
     @cached_property
     def proxy_url(self) -> str | None:
-        """HTTP(S) proxy that every Genius request is routed through."""
-        return self.config["genius_proxy"].get() or None
+        """HTTP(S) proxy that every Genius request is routed through:
+        ``genius_proxy``, falling back to the plugin-wide ``proxy``."""
+        return (
+            self.config["genius_proxy"].get()
+            or self.config["proxy"].get()
+            or None
+        )
     @staticmethod
     def _mask_proxy(url: str) -> str:
         """Return the proxy URL with any credentials removed, for logging."""
@@ -1509,6 +1535,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "genius_api_key": None,
                 "genius_api_keys_file": None,
                 "genius_proxy": None,
+                "proxy": None,
                 "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
                 "force": False,
@@ -1532,6 +1559,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self.config["genius_api_key"].redact = True
         # May carry proxy credentials (http://user:pass@host:port).
         self.config["genius_proxy"].redact = True
+        self.config["proxy"].redact = True
+        # Read before any backend builds its session (see create_session).
+        LyricsSession.proxy_url = self.config["proxy"].get() or None
+        if LyricsSession.proxy_url:
+            self.info(
+                "Routing lyrics requests through proxy {}",
+                Genius._mask_proxy(LyricsSession.proxy_url),
+            )
         if self.config["auto"]:
             self.import_stages = [self.imported]
     def commands(self) -> list[ui.Subcommand]:
