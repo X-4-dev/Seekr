@@ -31,7 +31,7 @@ from functools import cached_property, partial, total_ordering
 from html import unescape
 from itertools import filterfalse, groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol
 from urllib.parse import quote, quote_plus, urlencode, urlparse
 import requests
 from bs4 import BeautifulSoup
@@ -66,11 +66,20 @@ if TYPE_CHECKING:
         TranslatorAPI,
     )
     HtmlTransformer = Callable[[str], str]
+class LyricsCLIOpts(Protocol):
+    print: bool
+    rest_directory: str | None
+    write: bool
+    force: bool
+    skip_file: str | None
+    reset_skips: bool
+    threads: int
+    error_log: str | None
 class CaptchaError(requests.exceptions.HTTPError):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__("Captcha is required", *args, **kwargs)
 # Utilities.
-def search_pairs(item):
+def search_pairs(item: Item) -> Iterable[tuple[str, list[str]]]:
     """Yield a pairs of artists and titles to search for.
     The first item in the pair is the name of the artist, the second
     item is a list of song names.
@@ -82,7 +91,9 @@ def search_pairs(item):
     non-latin script.
     The method also tries to split multiple titles separated with `/`.
     """
-    def generate_alternatives(string, patterns):
+    def generate_alternatives(
+        string: str, patterns: Iterable[str]
+    ) -> list[str]:
         """Generate string alternatives by extracting first matching group for
         each given pattern.
         """
@@ -161,7 +172,7 @@ def slug(text: str) -> str:
     """
     return re.sub(r"\W+", "-", unidecode(text).lower().strip()).strip("-")
 #: LRC timestamp at the start of a line, mirroring ``Lyrics.LINE_PARTS_PAT``.
-SYNCED_LINE_PAT = re.compile(r"^\[\d\d:\d\d\.\d\d\]", re.M)
+SYNCED_LINE_PAT = re.compile(r"^\[\d\d:\d\d\.\d{2,3}\]", re.M)
 def has_synced_text(text: str | None) -> bool:
     """Return whether the lyrics text contains LRC timestamps.
     Equivalent to ``Lyrics.from_item(item).synced`` but without building a
@@ -243,12 +254,16 @@ class LyricsRequestHandler(RequestHandler):
         text = r.text
         r.close()
         return text
-    def get_json(self, url: str, params: JSONDict | None = None, **kwargs):
+    def get_json(
+        self, url: str, params: JSONDict | None = None, **kwargs
+    ) -> Any:
         """Return JSON data from the given URL."""
         url = self.format_url(url, params)
         self.debug("Fetching JSON from {}", url)
         return super().get_json(url, **kwargs)
-    def post_json(self, url: str, params: JSONDict | None = None, **kwargs):
+    def post_json(
+        self, url: str, params: JSONDict | None = None, **kwargs
+    ) -> Any:
         """Send POST request and return JSON response."""
         url = self.format_url(url, params)
         self.debug("Posting JSON to {}", url)
@@ -301,7 +316,7 @@ class LRCLyrics:
     id: int
     duration: float
     instrumental: bool
-    plain: str
+    plain: str | None
     synced: str | None
     artist_name: str
     track_name: str
@@ -345,13 +360,26 @@ class LRCLyrics:
         """Return the absolute difference between lyrics and target duration."""
         return abs(self.duration - self.target_duration)
     @cached_property
+    def has_text(self) -> bool:
+        """Return whether this candidate can supply any lyrics.
+        LRCLib entries carry track metadata independently of the lyrics
+        themselves, so a record may have neither ``plainLyrics`` nor
+        ``syncedLyrics`` while ``instrumental`` is still False: the lyrics
+        simply have not been contributed. Such a candidate has nothing to
+        offer, in contrast to an instrumental track, for which "no lyrics" is
+        itself the answer.
+        """
+        return bool(self.instrumental or self.plain or self.synced)
+    @cached_property
     def is_valid(self) -> bool:
         """Return whether the lyrics item is valid.
         Lyrics duration must be within the tolerance defined by
-        :attr:`DURATION_DIFF_TOLERANCE`.
+        :attr:`DURATION_DIFF_TOLERANCE`, and the item must be able to supply
+        lyrics at all.
         """
         return (
-            self.duration_dist
+            self.has_text
+            and self.duration_dist
             <= self.target_duration * self.DURATION_DIFF_TOLERANCE
         )
     @cached_property
@@ -364,13 +392,34 @@ class LRCLyrics:
         ``target_duration`` and has synced lyrics available.
         """
         return not self.synced, self.duration_dist
+    @staticmethod
+    def _format_synced(synced: str) -> str:
+        """Return synced lyrics with surrounding whitespace trimmed."""
+        return "\n".join(map(str.strip, synced.splitlines()))
+    @staticmethod
+    def _synced_as_plain(synced: str) -> str:
+        """Return synced lyrics as plain text, without the LRC timestamps."""
+        return "\n".join(
+            m[2]
+            for line in synced.splitlines()
+            if (m := Lyrics.LINE_PARTS_PAT.match(line))
+        )
     def get_text(self, want_synced: bool) -> str:
         """Return the preferred text form for this candidate."""
         if self.instrumental:
             return INSTRUMENTAL_LYRICS
         if want_synced and self.synced:
-            return "\n".join(map(str.strip, self.synced.splitlines()))
-        return self.plain
+            return self._format_synced(self.synced)
+        if self.plain:
+            return self.plain
+        # 'plainLyrics' may be null while synced lyrics are available. Use the
+        # latter as the plain text, dropping the timestamps.
+        if self.synced:
+            return self._synced_as_plain(self.synced)
+        # Unreachable for a candidate that passed :attr:`is_valid`, which
+        # requires some lyrics to be available. Kept so that this method always
+        # returns a string.
+        return ""
 class LRCLib(Backend):
     """Fetch lyrics from the LRCLib API."""
     BASE_URL = "https://lrclib.net/api"
@@ -449,6 +498,7 @@ class LRCLib(Backend):
 class MusiXmatch(Backend):
     URL_TEMPLATE = "https://www.musixmatch.com/lyrics/{}/{}"
     REPLACEMENTS: ClassVar[dict[str, str]] = {
+        "['‘’]": "-",
         r"\s+": "-",
         "<": "Less_Than",
         ">": "Greater_Than",
@@ -1060,7 +1110,7 @@ class Tekstowo(SearchBackend):
     """Fetch lyrics from Tekstowo.pl."""
     BASE_URL = "https://www.tekstowo.pl"
     SEARCH_URL = f"{BASE_URL}/szukaj,{{}}.html"
-    def build_url(self, artist, title):
+    def build_url(self, artist: str, title: str) -> str:
         artistitle = f"{artist.title()} {title.title()}"
         return self.SEARCH_URL.format(quote_plus(unidecode(artistitle)))
     def search(self, artist: str, title: str) -> Iterable[SearchResult]:
@@ -1287,6 +1337,45 @@ class Translator(LyricsRequestHandler):
                 lyrics.translation_language = self.to_language
                 self.info("🟢 Translated lyrics to {.to_language}", self)
         return lyrics
+class LRCMux(Backend):
+    """Fetch lyrics from the lrcmux API."""
+    DEFAULT_URL = "https://api.lrcmux.dev"
+    @cached_property
+    def url(self) -> str:
+        base = self.config["lrcmux"]["url"].get(str)
+        return f"{base.rstrip('/')}/get"
+    @cached_property
+    def want_synced(self) -> bool:
+        """Whether synced lyrics are preferred, resolved once per run."""
+        return self.config["synced"].get(bool)
+    @cached_property
+    def sources(self) -> list[str]:
+        """Upstream sources lrcmux should query, resolved once per run."""
+        return self.config["lrcmux"]["sources"].as_str_seq()
+    def warm(self) -> None:
+        super().warm()
+        _ = self.url, self.want_synced, self.sources
+    def fetch(
+        self, artist: str, title: str, album: str, length: int
+    ) -> Lyrics | None:
+        synced = self.want_synced
+        sources = self.sources
+        params: JSONDict = {
+            "artist": artist,
+            "title": title,
+            "duration": int(length),
+            "format": "lrc" if synced else "txt",
+            "level": "line" if synced else "none",
+        }
+        if album:
+            params["album"] = album
+        if sources:
+            params["sources"] = ",".join(sources)
+        full_url = self.format_url(self.url, params)
+        with suppress(HTTPNotFoundError):
+            if text := self.get_text(self.url, params=params).strip():
+                return Lyrics(text, self.__class__.name, full_url)
+        return None
 @dataclass
 class RestFiles:
     # The content for the base index.rst generated in ReST mode.
@@ -1364,7 +1453,7 @@ class RestFiles:
         """
         ui.print_(textwrap.dedent(text))
 BACKEND_BY_NAME = {
-    b.name: b for b in [LRCLib, Google, Genius, Tekstowo, MusiXmatch]
+    b.name: b for b in [LRCLib, Google, Genius, Tekstowo, MusiXmatch, LRCMux]
 }
 class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     #: Number of consecutive errors after which a backend is put on cooldown.
@@ -1373,6 +1462,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
     BACKEND_COOLDOWN_SECONDS: ClassVar[float] = 300.0
     item_types: ClassVar[dict[str, types.Type]] = {
         "lyrics_url": types.STRING,
+        "lyrics_instrumental": types.BOOLEAN,
         "lyrics_backend": types.STRING,
         "lyrics_language": types.STRING,
         "lyrics_translation_language": types.STRING,
@@ -1397,7 +1487,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         if config["api_key"].get() and config["to_language"].get():
             return Translator.from_config(self._log, **config.flatten())
         return None
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         #: Circuit breaker state: consecutive error counts and cooldown
         #: deadlines per backend name, guarded by a lock for threaded runs.
@@ -1419,6 +1509,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                 "genius_api_key": None,
                 "genius_api_keys_file": None,
                 "genius_proxy": None,
+                "lrcmux": {"url": LRCMux.DEFAULT_URL, "sources": []},
                 "fallback": None,
                 "force": False,
                 "keep_synced": False,
@@ -1443,7 +1534,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
         self.config["genius_proxy"].redact = True
         if self.config["auto"]:
             self.import_stages = [self.imported]
-    def commands(self):
+    def commands(self) -> list[ui.Subcommand]:
         cmd = ui.Subcommand("lyrics", help="fetch song lyrics")
         cmd.parser.add_option(
             "-p",
@@ -1472,7 +1563,14 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             "--keep-synced",
             action="store_true",
             default=self.config["keep_synced"].get(),
-            help="re-download only unsynced lyrics",
+            help="skip items that already have synced lyrics",
+        )
+        cmd.parser.add_option(
+            "--no-keep-synced",
+            action="store_false",
+            dest="keep_synced",
+            default=self.config["keep_synced"].get(),
+            help="do not skip items that already have synced lyrics",
         )
         cmd.parser.add_option(
             "-l",
@@ -1524,7 +1622,7 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             metavar="path",
             help="log files that fail tag writing to this file",
         )
-        def func(lib: Library, opts, args) -> None:
+        def func(lib: Library, opts: LyricsCLIOpts, args: list[str]) -> None:
             # The "write to files" option corresponds to the
             # import_write config value.
             self.config.set(vars(opts))
@@ -1598,7 +1696,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     else:
                         sql = (
                             "SELECT id FROM items"
-                            " WHERE lyrics IS NULL OR lyrics = ''"
+                            " WHERE (lyrics IS NULL OR lyrics = '')"
+                            " AND id NOT IN ("
+                            "SELECT entity_id FROM item_attributes"
+                            " WHERE key = 'lyrics_instrumental'"
+                            " AND value IN ('1', 'True'))"
                             " ORDER BY albumartist, album, disc, track"
                         )
                     item_ids = [r[0] for r in conn.execute(sql)]
@@ -1643,7 +1745,9 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                         item = lib.get_item(item_id)
                         if item is None:
                             continue
-                        if not force and item.lyrics:
+                        if not force and (
+                            item.lyrics or item.get("lyrics_instrumental")
+                        ):
                             self.info("🔵 Lyrics already present: {}", item)
                             continue
                         if keep_synced and has_synced_text(item.lyrics):
@@ -1691,7 +1795,10 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                             if item is None:
                                 total_processed += 1
                                 continue
-                            if not force and item.lyrics:
+                            if not force and (
+                                item.lyrics
+                                or item.get("lyrics_instrumental")
+                            ):
                                 self.info(
                                     "🔵 Lyrics already present: {}", item
                                 )
@@ -1853,9 +1960,17 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
                     label,
                 )
                 return bool(item.lyrics)
-            for key in ("backend", "url", "language", "translation_language"):
+            for key in (
+                "backend",
+                "url",
+                "instrumental",
+                "language",
+                "translation_language",
+            ):
                 item_key = f"lyrics_{key}"
-                if value := getattr(new_lyrics, key):
+                # ``instrumental`` only exists on beets >= 2.13's Lyrics; on
+                # older cores it reads as None and the flag is simply cleared.
+                if (value := getattr(new_lyrics, key, None)) is not None:
                     item[item_key] = value
                 elif item_key in item:
                     del item[item_key]
@@ -1875,6 +1990,11 @@ class LyricsPlugin(LyricsRequestHandler, plugins.BeetsPlugin):
             item.store()
             if write:
                 self._try_write_item(item, sylt_data)
+        elif item._dirty:
+            # Only the lyrics_* metadata changed: an instrumental match leaves
+            # the text empty, so without this ``lyrics_instrumental`` would
+            # never reach the database.
+            item.store()
         return bool(item.lyrics)
 
     def add_item_lyrics(self, item: Item, write: bool) -> None:
