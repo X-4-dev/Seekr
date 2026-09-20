@@ -1753,3 +1753,49 @@ class TestDiscardPreflight:
         with caplog.at_level("WARNING"):
             s.discard_preflight("/data/beets")
         assert caplog.text == ""
+
+
+class TestDiscardRemovesTheWholeFolder:
+    """The real plugin MOVES the staging folder away, so the path stops
+    existing -- `empties=True` above only deletes the audio and leaves the
+    directory, which is what a beets import does. Verified against real beets
+    in test_discard_weak_real_import.py; pinned here because this is the shape
+    beets_import_album's tail actually sees in production."""
+
+    def test_a_vanished_folder_with_a_log_line_is_discarded(
+            self, s, tmp_path, monkeypatch):
+        import shutil
+        staging = tmp_path / "staging" / "8412" / "Artist - Album"
+        staging.mkdir(parents=True)
+        (staging / "01.flac").write_text("audio", encoding="utf-8")
+        s.beets_config_dir = str(tmp_path / "beets")
+        inner = _fake_run(discard_tags={"Artist - Album": "distance"})
+
+        def run(cmd, **kwargs):
+            result = inner(cmd, **kwargs)
+            for folder in _cmd_folders(cmd):
+                shutil.rmtree(folder, ignore_errors=True)   # the plugin's move
+            return result
+
+        run.calls = inner.calls
+        monkeypatch.setattr(s.subprocess, "run", run)
+        assert s.beets_import_album(str(staging)) == "discarded"
+
+    def test_a_vanished_folder_with_no_log_line_is_still_imported(
+            self, s, tmp_path, monkeypatch):
+        import shutil
+        staging = tmp_path / "staging" / "8412" / "Artist - Album"
+        staging.mkdir(parents=True)
+        (staging / "01.flac").write_text("audio", encoding="utf-8")
+        s.beets_config_dir = str(tmp_path / "beets")
+        inner = _fake_run()
+
+        def run(cmd, **kwargs):
+            result = inner(cmd, **kwargs)
+            for folder in _cmd_folders(cmd):
+                shutil.rmtree(folder, ignore_errors=True)
+            return result
+
+        run.calls = inner.calls
+        monkeypatch.setattr(s.subprocess, "run", run)
+        assert s.beets_import_album(str(staging)) == "imported"

@@ -1686,3 +1686,12 @@ class TestNoDiscardSentinel:
 
     def test_write_reports_failure_rather_than_raising(self, s, tmp_path):
         assert s.write_no_discard_sentinel(str(tmp_path / "no-such-dir")) is False
+
+    def test_a_vanished_staging_folder_is_not_an_error(self, s, tmp_path, caplog):
+        """Recovery re-drives an album whose tracks a previous run consumed, so
+        there is nothing staged to protect. The scary "this album is PARTIAL
+        and would be discarded" warning must not fire for that."""
+        import logging as _logging
+        with caplog.at_level(_logging.WARNING):
+            assert s.write_no_discard_sentinel(str(tmp_path / "gone")) is False
+        assert caplog.text == ""

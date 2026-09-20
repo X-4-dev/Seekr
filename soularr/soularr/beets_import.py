@@ -258,7 +258,16 @@ def write_no_discard_sentinel(folder):
     would therefore be deleted outright under `discard_track_count` -- which
     would destroy the only remaining copy of the half of the album that is not
     in the library. The plugin cannot know that history; Soularr can.
+
+    A folder that does not exist is not a failure: recovery re-drives an album
+    whose tracks a previous run already consumed, and there is then nothing
+    staged to protect. Saying so at error level would be both alarming and
+    untrue -- the warning below is about a folder we CAN see and cannot write.
     """
+    if not os.path.isdir(folder):
+        logger.debug(
+            "beets: no staging folder at %s; no discard exemption needed.", folder)
+        return False
     try:
         with open(os.path.join(folder, NO_DISCARD_SENTINEL), "w",
                   encoding="utf-8") as fh:

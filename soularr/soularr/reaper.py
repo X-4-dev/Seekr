@@ -5,27 +5,27 @@ Seven things accumulate for ever without an operator emptying them by hand:
 
   1. `duplicates_dir` — whole albums beets refused because the library ALREADY
      holds the release. Nothing reviews these, and nothing ever deletes them.
-  1b. `discard_dir` — whole albums the `discard_weak` beets plugin judged not
+  2. `discard_dir` — whole albums the `discard_weak` beets plugin judged not
      worth a human's review and filed here instead of deleting outright. Swept
      on its OWN, longer window ([Import] discard_retention_days, default 14
      days), not the shared reap_min_age: that window is the only thing standing
      between a wrong discard threshold and permanently lost albums, and a day
      is not a safety net. Unlike `needs_review_dir` below this IS in scope —
      one is a human work queue, the other is a bin with a retention window.
-  2. `dupe_quarantine_dir` — surplus audio the staging guard and orphans.py pull
+  3. `dupe_quarantine_dir` — surplus audio the staging guard and orphans.py pull
      out of an album before importing it. Moved rather than deleted so a wrong
      call is recoverable; recoverable for ever is a leak.
-  3. Album folders sitting untracked in the slskd download dir — a crash before
+  4. Album folders sitting untracked in the slskd download dir — a crash before
      the journal write, slskd's "_<Ticks>" write-conflict rename, leftovers from
      an abandoned run. `tasks.discover_untracked_folders` finds them, but only
      when an operator asks for a force import.
-  4. slskd's INCOMPLETE dir: partial files no live transfer is writing, and the
+  5. slskd's INCOMPLETE dir: partial files no live transfer is writing, and the
      empty `<peer>/<remote folder>` directories slskd leaves behind for ever.
      Swept only where the operator has mounted that volume in and set
      `[Slskd] incomplete_dir`; it is not visible to Soularr by default.
-  5. Audio-free `.staging/<album_id>/` dirs nothing claims — the cover/nfo/cue/log
+  6. Audio-free `.staging/<album_id>/` dirs nothing claims — the cover/nfo/cue/log
      an import left when its own clean-up did not run.
-  6. `.staging/<album_id>/` dirs that still hold AUDIO but that nothing owns.
+  7. `.staging/<album_id>/` dirs that still hold AUDIO but that nothing owns.
      Salvaged through beets like an untracked download, never deleted outright.
 
 This module is the ONLY code in Soularr that deletes audio without an operator
