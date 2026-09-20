@@ -424,6 +424,16 @@ Describe 'pn-control.ps1 stop through powershell.exe -File' {
         Get-Mode | Should -Be 'phase'
     }
 
+    It 'says in the status verdict that a stop is pending, and which' {
+        # The verdict is the line an operator acts on, and it already calls out a spent
+        # budget for the same reason: a watcher that is running but on its way out looks
+        # exactly like one that is not, and the difference is hours of work.
+        $null = Invoke-Control -Arguments @('stop', '-NoWait', '-ConfigPath', $script:spath)
+        $r = Invoke-Control -Arguments @('status', '-ConfigPath', $script:spath)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'STOPPING - a batch stop is pending'
+    }
+
     It 'waits the batch ceiling for a batch stop and the drain wait for a phase stop' {
         # DrainWaitMinutes (60) is sized for one phase returning. A whole batch routinely
         # outlasts it -- Process alone runs for hours -- so a batch stop that waited it out

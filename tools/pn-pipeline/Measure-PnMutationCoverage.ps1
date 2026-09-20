@@ -434,6 +434,7 @@ $mutations = @(
     @{ F=$I;  N='stop: the drain command ignores the mode it was given'; From='Set-PnDrainRequested -Config $Config -Requested $true -Mode $DrainMode'; To="Set-PnDrainRequested -Config `$Config -Requested `$true -Mode 'phase'"; Tests=$tDrainMode }
     @{ F=$I;  N='stop: an unqualified drain command means a phase stop'; From="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'batch',"; To="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'phase',"; Tests=$tDrainMode }
     @{ F=$CT; N='stop: -Phase is ignored and every stop is a batch stop'; From="`$drainMode = if (`$Phase) { 'phase' } else { 'batch' }"; To="`$drainMode = 'batch'"; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: status never says a stop is pending'; From='if ($proc.Count -gt 0 -and $st.Draining) {'; To='if ($false) {'; Tests=$tDrainMode }
     @{ F=$CT; N='stop: a batch stop waits only the phase wait'; From="                    `$waitMin = [int]([double]`$cfgForWait.PnBatchCeilingHours * 60)`n                    `$waitSrc = 'PnBatchCeilingHours'"; To="                    `$waitMin = [int]`$cfgForWait.DrainWaitMinutes`n                    `$waitSrc = 'DrainWaitMinutes'"; Tests=$tDrainMode }
     @{ F=$P; N='handover: a spent batch gets a full ladder again'; From='    if ($plan.MaxAttempts -gt 1 -and'; To='    if ($false -and'; Tests=$tLadder }
     @{ F=$P; N='handover: minutes and seconds are not a count'; From='$max = [int][math]::Max(1, [math]::Floor(($minutes * 60) / $seconds))'; To='$max = 3'; Tests=$tLadder }

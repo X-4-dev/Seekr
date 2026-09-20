@@ -514,6 +514,17 @@ function Show-PnState {
 
     # ---- verdict: one line an operator can act on ----
     Write-Host 'verdict:'
+
+    # A STOP ALREADY ASKED FOR, said before anything else, because a watcher on its way out
+    # looks exactly like one that is not: same pid, same phase, same progress. Which stop it
+    # is decides how long the rest of the line stays true -- a phase stop lands at the end of
+    # the phase named below, a batch stop after the ship. An extra line rather than a branch,
+    # so the WORKING/IDLE verdict underneath still says what it is doing meanwhile.
+    if ($proc.Count -gt 0 -and $st.Draining) {
+        $when = if ($st.DrainMode -eq 'phase') { 'when the current phase returns' } else { 'at the end of the batch in flight' }
+        Write-Host ("  STOPPING - a {0} stop is pending; the watcher exits {1}. Cancel it with: .\pn-control.ps1 start" -f $st.DrainMode, $when)
+    }
+
     $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
     if ($proc.Count -eq 0 -and $budgetSpent) {
         Write-Host '  STOPPED - batch budget spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N, or budget -Add N)'
