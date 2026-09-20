@@ -712,6 +712,15 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
     # physical files would be enqueued twice and staged as "Disk 1 - x.flac" AND
     # "Disk 2 - x.flac", surplus that parks the whole album in needs-review.
     claimed_sources = set()
+    # ...and the local download FOLDERS already assigned, which is a different
+    # question. claimed_sources keys on (peer, file_dir); slskd downloads into
+    # <download_dir>/<leaf>, so disc 1 from peer A at '...\CD1' and disc 2 from
+    # peer B at '...\CD1' are two distinct keys but ONE directory. Two discs of a
+    # release routinely both start at '01 ...', so the overlapping names are
+    # renamed by slskd and park the album. Same bug as the cross-album guard
+    # (folder_claims), which cannot see this because it deliberately lets an
+    # album reclaim its own folders.
+    claimed_leaves = set()
     for disk in split_release:
         disk_candidates = soularr._collect_candidates(album, disk["tracks"], results, allowed_filetype, prefilter_dirs)
         if not disk_candidates:
@@ -755,10 +764,12 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             # sharing a (peer, folder); it says nothing about other albums.
             pick = next((c for c in disk_candidates
                          if (c[0], c[2]) not in claimed_sources
+                         and _folder_leaf(c[2]) not in claimed_leaves
                          and folder_available(c[2], album["id"])), None)
             if pick is not None:
                 username, directory, file_dir, ratio = pick
                 claimed_sources.add((username, file_dir))
+                claimed_leaves.add(_folder_leaf(file_dir))
                 claim_folder(file_dir, album["id"])
                 soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
                 reserved_users.append(username)
@@ -1077,6 +1088,15 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
     # See try_multi_enqueue: two disks resolving to the same (peer, folder) would
     # enqueue the same physical files twice and stage them as surplus tracks.
     claimed_sources = set()
+    # ...and the local download FOLDERS already assigned, which is a different
+    # question. claimed_sources keys on (peer, file_dir); slskd downloads into
+    # <download_dir>/<leaf>, so disc 1 from peer A at '...\CD1' and disc 2 from
+    # peer B at '...\CD1' are two distinct keys but ONE directory. Two discs of a
+    # release routinely both start at '01 ...', so the overlapping names are
+    # renamed by slskd and park the album. Same bug as the cross-album guard
+    # (folder_claims), which cannot see this because it deliberately lets an
+    # album reclaim its own folders.
+    claimed_leaves = set()
     for disk in disks:
         disk_candidates = list(disk["candidates"])
         if not disk_candidates:
@@ -1099,10 +1119,12 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
             # sharing a (peer, folder); it says nothing about other albums.
             pick = next((c for c in disk_candidates
                          if (c[0], c[2]) not in claimed_sources
+                         and _folder_leaf(c[2]) not in claimed_leaves
                          and folder_available(c[2], album["id"])), None)
             if pick is not None:
                 username, directory, file_dir, ratio, _speed, _free = pick
                 claimed_sources.add((username, file_dir))
+                claimed_leaves.add(_folder_leaf(file_dir))
                 claim_folder(file_dir, album["id"])
                 soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
                 reserved_users.append(username)
