@@ -127,3 +127,85 @@ def should_discard(task, policy):
     if distance is None:
         return False
     return distance > policy["max_distance"]
+
+
+# A folder carrying this file is never disposed of, whatever the verdict.
+#
+# Soularr writes it for an album whose tracks an interrupted earlier run already
+# partly imported: the remainder reaches beets SHORT and parks on missing
+# tracks, and under `track_count: discard` that would delete the surviving half
+# of a half-imported album. The plugin cannot see that history; Soularr can. A
+# sentinel file keeps the veto here without this module knowing what Soularr is.
+SENTINEL = ".no-discard"
+
+
+def _resolved(path):
+    """`path` expanded, absolute and symlink-resolved, or None.
+
+    None means "unknown", and every caller treats unknown as ineligible.
+
+    expanduser FIRST, and it is load-bearing, not tidiness. beets stores config
+    paths as written: `beets.config["directory"].as_str()` on a stock config
+    returns the literal "~/Music". os.path.realpath does NOT expand "~" — it
+    returns "<cwd>/~/Music", a path that exists nowhere and is inside nothing.
+    Without this, rail 1 would compare every candidate against a nonsense path,
+    match none of them, and silently pass paths that are in the library.
+    VERIFIED 2026-09-20 against beets 2.14.1.
+    """
+    if not path:
+        return None
+    try:
+        return os.path.realpath(os.path.expanduser(path))
+    except OSError:
+        return None
+
+
+def _is_within(child, parent):
+    """True when `child` is `parent` or sits underneath it.
+
+    os.path.commonpath, not a string prefix: "/x/staging-old" starts with
+    "/x/staging" as text but is not inside it. commonpath raises ValueError for
+    paths on different drives or mixing absolute and relative, which is a "no".
+    """
+    if not child or not parent:
+        return False
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except (ValueError, OSError):
+        return False
+
+
+def path_is_eligible(path, library_dir, sources):
+    """True when `path` may be disposed of. Both rails, both failing closed.
+
+    Rail 1: never inside beets' `directory`. A re-import, an mbsync fixup or a
+    library rebuild hands beets paths that are already in the library, and
+    those can still park on track count — without this rail the `track_count:
+    discard` policy would delete the library itself.
+
+    Rail 2: only inside one of `sources`. An empty list makes nothing eligible,
+    so the plugin is inert until deliberately pointed at something.
+    """
+    real = _resolved(path)
+    if real is None:
+        return False
+    if library_dir:
+        library = _resolved(library_dir)
+        if library is None or _is_within(real, library):
+            return False
+    for source in sources or ():
+        resolved_source = _resolved(source)
+        if resolved_source and _is_within(real, resolved_source):
+            return True
+    return False
+
+
+def has_sentinel(folder):
+    """True when `folder` carries the do-not-discard sentinel.
+
+    An OSError answers True: a folder we cannot inspect is never one we delete.
+    """
+    try:
+        return os.path.exists(os.path.join(folder, SENTINEL))
+    except OSError:
+        return True

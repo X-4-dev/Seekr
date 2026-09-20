@@ -139,3 +139,94 @@ class TestIsAlbumTask:
     def test_sentinel_task_carries_no_items(self):
         task = _task(items=0)
         assert discard_weak._is_album_task(task) is False
+
+
+class TestRails:
+    def test_path_inside_a_source_is_eligible(self, tmp_path):
+        src = tmp_path / "staging"
+        album = src / "8412" / "Artist - Album"
+        album.mkdir(parents=True)
+        lib = tmp_path / "library"
+        lib.mkdir()
+        assert discard_weak.path_is_eligible(str(album), str(lib), [str(src)]) is True
+
+    def test_path_inside_the_library_is_refused(self, tmp_path):
+        # Rail 1. This is what stops a re-import of an already-tagged library
+        # deleting the library.
+        lib = tmp_path / "library"
+        album = lib / "Artist" / "Album"
+        album.mkdir(parents=True)
+        assert discard_weak.path_is_eligible(
+            str(album), str(lib), [str(lib)]) is False
+
+    def test_path_outside_every_source_is_refused(self, tmp_path):
+        src = tmp_path / "staging"
+        src.mkdir()
+        other = tmp_path / "elsewhere"
+        other.mkdir()
+        lib = tmp_path / "library"
+        lib.mkdir()
+        assert discard_weak.path_is_eligible(
+            str(other), str(lib), [str(src)]) is False
+
+    def test_empty_sources_makes_nothing_eligible(self, tmp_path):
+        album = tmp_path / "album"
+        album.mkdir()
+        assert discard_weak.path_is_eligible(str(album), "", []) is False
+
+    def test_symlink_out_of_a_source_is_refused(self, tmp_path):
+        # The rails claim realpath semantics; prove it. A symlink sitting in an
+        # allowed source but pointing into the library must not be eligible.
+        lib = tmp_path / "library"
+        real = lib / "Artist" / "Album"
+        real.mkdir(parents=True)
+        src = tmp_path / "staging"
+        src.mkdir()
+        link = src / "Artist - Album"
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            import pytest
+            pytest.skip("symlinks unavailable (Windows without privilege)")
+        assert discard_weak.path_is_eligible(
+            str(link), str(lib), [str(src)]) is False
+
+    def test_tilde_library_dir_still_blocks(self, tmp_path, monkeypatch):
+        """Rail 1 against a config that writes `directory: ~/Music`.
+
+        beets stores the literal "~/Music", and os.path.realpath does not expand
+        it — so a rail that forgot expanduser would compare against
+        "<cwd>/~/Music", match nothing, and pass a path that IS in the library.
+        """
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))   # Windows
+        album = tmp_path / "Music" / "Artist" / "Album"
+        album.mkdir(parents=True)
+        assert discard_weak.path_is_eligible(
+            str(album), "~/Music", [str(tmp_path)]) is False
+
+    def test_tilde_source_still_matches(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        album = tmp_path / "dl" / ".staging" / "8412" / "A"
+        album.mkdir(parents=True)
+        assert discard_weak.path_is_eligible(
+            str(album), str(tmp_path / "library"), ["~/dl"]) is True
+
+    def test_sibling_prefix_is_not_containment(self, tmp_path):
+        # "/x/staging-old" must not count as inside "/x/staging". A string
+        # prefix check would get this wrong.
+        src = tmp_path / "staging"
+        src.mkdir()
+        sibling = tmp_path / "staging-old"
+        sibling.mkdir()
+        assert discard_weak.path_is_eligible(str(sibling), "", [str(src)]) is False
+
+
+class TestSentinel:
+    def test_folder_without_sentinel(self, tmp_path):
+        assert discard_weak.has_sentinel(str(tmp_path)) is False
+
+    def test_folder_with_sentinel(self, tmp_path):
+        (tmp_path / discard_weak.SENTINEL).write_text("x", encoding="utf-8")
+        assert discard_weak.has_sentinel(str(tmp_path)) is True
