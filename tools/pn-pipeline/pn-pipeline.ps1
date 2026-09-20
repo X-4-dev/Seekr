@@ -41,7 +41,16 @@ param(
     #     .\pn-pipeline.ps1 release-claims -Pipeline pn2 -Force     # now; also frees the name for a rebuilt box
     [string]$Pipeline,
     [string]$Source,
-    [switch]$Force
+    [switch]$Force,
+
+    # drain: stop when the CURRENT PHASE returns, holding the batch where it is, instead of
+    # the default -- finishing the batch in flight and stopping before another is assembled.
+    # -Stage is the same switch under the name an operator is likelier to reach for.
+    #
+    #     .\pn-pipeline.ps1 drain            # finish this batch, then stop
+    #     .\pn-pipeline.ps1 drain -Phase     # stop at the next phase boundary
+    [Alias('Stage')]
+    [switch]$Phase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -125,7 +134,8 @@ try {
     }
 
     Invoke-PnCommand -ConfigPath $ConfigPath -Command $Command -Album $Album -Batch $Batch `
-                     -SshHost $SshHost -Pipeline $Pipeline -Source $Source -Force:$Force | Format-List
+                     -SshHost $SshHost -Pipeline $Pipeline -Source $Source -Force:$Force `
+                     -DrainMode $(if ($Phase) { 'phase' } else { 'batch' }) | Format-List
 }
 catch {
     if (-not $crashDirs) { $crashDirs = @($PSScriptRoot) }

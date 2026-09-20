@@ -107,7 +107,10 @@ public class PnHandoverSession {
                       Where-Object { $_.CommandLine -like '*pn-pipeline.ps1*' })
         Verdict ($watchers.Count -eq 0) 'no pipeline watcher is running'
         if ($watchers.Count -gt 0) {
-            Say "  A watcher (pid $($watchers[0].ProcessId)) could stage or click at the same time. Run .\pn-control.ps1 stop first."
+            # -Phase, not a plain stop: this test wants the box to itself NOW, and a plain
+            # stop lets the batch in flight run all the way out first -- hours, if Platinum
+            # Notes has just started mastering it.
+            Say "  A watcher (pid $($watchers[0].ProcessId)) could stage or click at the same time. Run .\pn-control.ps1 stop -Phase first."
             return
         }
 

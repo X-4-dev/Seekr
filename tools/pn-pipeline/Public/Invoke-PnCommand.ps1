@@ -16,6 +16,11 @@ function Invoke-PnCommand {
         [string]$Pipeline,
         [string]$Source,
         [switch]$Force,
+        # drain only: which stop to ask for. 'batch' finishes the batch in flight and stops
+        # before assembling another; 'phase' stops when the current phase returns, holding
+        # the batch. The default is 'batch' so both front doors -- this and
+        # pn-control.ps1 stop -- mean the same thing by an unqualified stop.
+        [ValidateSet('batch', 'phase')][string]$DrainMode = 'batch',
         # The tests drive these commands through the Local seam; production is WinScp.
         [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp'
     )
@@ -36,10 +41,15 @@ function Invoke-PnCommand {
             return
         }
         'drain' {
-            Set-PnDrainRequested -Config $Config -Requested $true
-            # Since 2.15.0 this lands on the next PHASE boundary, not the end of the batch:
-            # a batch that cannot finish used to make a drain impossible.
-            Write-Host 'Drain requested; the watcher stops when the current phase returns, and resumes there.'
+            Set-PnDrainRequested -Config $Config -Requested $true -Mode $DrainMode
+            if ($DrainMode -eq 'phase') {
+                # Since 2.15.0 this lands on the next PHASE boundary, not the end of the
+                # batch: a batch that cannot finish used to make a drain impossible.
+                Write-Host 'Drain requested; the watcher stops when the current phase returns, and resumes there.'
+            }
+            else {
+                Write-Host 'Drain requested; the watcher finishes the batch in flight and stops before assembling another.'
+            }
             return
         }
         'scan-hostkey' {
@@ -330,6 +340,7 @@ function Invoke-PnCommand {
                 BatchesCompleted = $budget.Spent
                 Enabled     = (Get-PnEnabled -Config $Config)
                 Draining    = (Get-PnDrainRequested -Config $Config)
+                DrainMode   = (Get-PnDrainMode -Config $Config)
                 BatchId     = $batchId
                 Phase       = $phase
                 Albums      = $albums

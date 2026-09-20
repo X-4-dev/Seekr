@@ -9,18 +9,59 @@ function Get-PnDrainRequested {
     return (Test-Path -LiteralPath (Get-PnDrainPath -Config $Config))
 }
 
+function Get-PnDrainMode {
+    <#
+        .SYNOPSIS
+            Which stop is pending: 'none', 'batch' or 'phase'.
+
+        .DESCRIPTION
+            'phase' stops the watcher when the CURRENT PHASE returns, holding the batch
+            where it is. 'batch' runs every remaining phase of the batch in flight and
+            stops before assembling another. Both exit at the between-batches check in
+            Start-PnPipeline; only 'phase' also exits at a phase boundary.
+
+            A file with no mode line is a drain written before 2.44.0 -- by the version
+            being upgraded from, most likely mid-drain. It reads as 'phase', the meaning it
+            was asked for. Resolving ignorance the other way would let a batch run on for
+            hours after an operator asked for the stop that existed at the time.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $path = Get-PnDrainPath -Config $Config
+    if (-not (Test-Path -LiteralPath $path)) { return 'none' }
+
+    # Unreadable is not "no drain": the flag EXISTS, so a stop is pending whatever the
+    # content says, and the older meaning is the safe reading of a file we cannot parse.
+    $first = ''
+    try {
+        $lines = @(Get-Content -LiteralPath $path -ErrorAction Stop)
+        if ($lines.Count -gt 0) { $first = ([string]$lines[0]).Trim().ToLowerInvariant() }
+    }
+    catch { return 'phase' }
+
+    if ($first -eq 'batch' -or $first -eq 'phase') { return $first }
+    return 'phase'
+}
+
 function Set-PnDrainRequested {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][bool]$Requested
+        [Parameter(Mandatory)][bool]$Requested,
+        # The stop that existed before modes did, so every caller written against the old
+        # signature -- and every test written against them -- keeps asking for exactly what
+        # it asked for then. Both front doors name the mode explicitly.
+        [ValidateSet('batch', 'phase')][string]$Mode = 'phase'
     )
     $path = Get-PnDrainPath -Config $Config
     if ($Requested) {
         if (-not (Test-Path -LiteralPath $Config.StateDir)) {
             New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
         }
-        Set-Content -LiteralPath $path -Value (Get-Date).ToString('o') -Encoding UTF8
+        # Mode FIRST, timestamp second: the reader takes line one, so a file truncated
+        # mid-write still answers the question that decides behaviour.
+        Set-Content -LiteralPath $path -Value @($Mode, (Get-Date).ToString('o')) -Encoding UTF8
     }
     else {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
@@ -67,7 +108,12 @@ function Invoke-PnBatchCycle {
         # the last phase completed, so the watcher exits on a boundary the manifest can
         # resume from exactly. It is also the finest granularity that exists: nothing can
         # interrupt Platinum Notes mid-batch, which is what `stop -Now` is for.
-        if (Get-PnDrainRequested -Config $Config) {
+        #
+        # ONLY A PHASE STOP STOPS HERE (2.44.0). A batch stop asked for the opposite: the
+        # batch in flight runs out and the watcher stops before assembling another, at the
+        # between-batches check in Start-PnPipeline. Both stops end at that check; this one
+        # is what makes `stop -Phase` land sooner.
+        if ((Get-PnDrainMode -Config $Config) -eq 'phase') {
             return [PSCustomObject]@{
                 Success = $false; Outcome = 'drained'
                 Message = "drained at '$($Manifest.Phase)' in batch $($Manifest.BatchId)"
@@ -413,8 +459,13 @@ function Start-PnPipeline {
             $manifest = Get-PnActiveManifest -Config $Config
 
             if ($null -eq $manifest) {
+                # EITHER STOP ENDS HERE. A phase stop has usually exited already, inside
+                # Invoke-PnBatchCycle; a batch stop has none of those exits and this is its
+                # only one. It is also where the watchdog's five-minute restart lands, which
+                # is why a stopped pipeline stays stopped until `start` clears the flag.
                 if (Get-PnDrainRequested -Config $Config) {
-                    Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' -Message 'drained, stopping'
+                    Write-PnLog -Config $Config -Level 'INFO' -Event 'drain' `
+                        -Message "drained, stopping (a $(Get-PnDrainMode -Config $Config) stop; no batch is in flight)"
                     break
                 }
 

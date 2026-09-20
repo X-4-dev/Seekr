@@ -1008,9 +1008,13 @@ function Invoke-PnProcessPhase {
 
         if (-not ($result.PSObject.Properties['Started'] -and -not $result.Started)) { break }
         if ($handoverAttempts -ge $plan.MaxAttempts) { break }
-        # A drain must not have to wait out the ladder. The batch is held exactly as a
+        # A PHASE stop must not have to wait out the ladder. The batch is held exactly as a
         # failed attempt holds it, and the watcher stops at the next phase boundary.
-        if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }
+        #
+        # A BATCH stop waits it out (2.44.0), because re-driving the handover is how this
+        # batch finishes, and finishing it is what was asked for. If the ladder is spent the
+        # phase returns a verdict of its own and the batch ends there anyway.
+        if ((Get-PnDrainMode -Config $Config) -eq 'phase') { $drained = $true; break }
 
         Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Batch $Manifest.BatchId `
             -Message ("handover attempt $handoverAttempts of $($plan.MaxAttempts) failed " +

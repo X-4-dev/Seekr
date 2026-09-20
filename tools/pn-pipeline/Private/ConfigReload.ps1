@@ -197,7 +197,8 @@ function Invoke-PnConfigReload {
             $names = (@($restart | ForEach-Object { $_.Key })) -join ', '
             Write-PnLog -Config $Config -Level 'WARN' -Event 'config' -Message (
                 "config.psd1 changed settings that only take effect when the watcher restarts: $names. " +
-                "The watcher goes on using the values it started with. Restart it: pn-control.ps1 stop, then start.")
+                "The watcher goes on using the values it started with. Restart it: pn-control.ps1 stop " +
+                "(or stop -Phase, to come back sooner), then start.")
             Add-PnPendingAlert -Config $Config -Message (
                 "config.psd1 changed settings that need a watcher restart to take effect: $names")
         }

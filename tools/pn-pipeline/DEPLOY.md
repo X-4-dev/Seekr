@@ -888,13 +888,14 @@ production uses, so this run proves the task, the desktop and the pipeline toget
 **3. Come back after 15–30 minutes.** Reconnect, and first stop it taking more work:
 
 ```powershell
-.\pn-control.ps1 stop -NoWait
+.\pn-control.ps1 stop -Phase -NoWait
 ```
 
-A drain takes effect at the next **phase boundary**. A batch in progress stops cleanly
-between phases and resumes from there on the next `start`. Nothing interrupts Platinum
-Notes mid-batch. Requesting the drain *before* you look around keeps the next batch from
-reaching Process, and its clicks, while your windows are in front.
+`-Phase` takes effect at the next **phase boundary**, which is what you want here: a batch
+in progress stops cleanly between phases and resumes from there on the next `start`. A plain
+`stop` would instead run this batch all the way out, Process and its clicks included, which
+is exactly what you are trying to keep away from your windows. Nothing interrupts Platinum
+Notes mid-batch either way.
 
 > **Log lines that stop it early:** a `preflight` ERROR (Platinum Notes' settings do not
 > match; the watcher alerts and exits by design; see step 4), or a `drain` line. Anything
@@ -983,8 +984,9 @@ Use **`pn-control.ps1`**. It manages the watcher process and the flags together:
 
 ```powershell
 .\pn-control.ps1 start          # enable, then make sure a watcher is running
-.\pn-control.ps1 stop           # drain at the next phase boundary, and WAIT for the watcher to exit
-.\pn-control.ps1 stop -NoWait   # request the drain and return
+.\pn-control.ps1 stop           # finish the BATCH in flight, then stop -- and WAIT for the exit
+.\pn-control.ps1 stop -Phase    # stop when the current PHASE returns, holding the batch there
+.\pn-control.ps1 stop -NoWait   # request the stop and return
 .\pn-control.ps1 stop -Now      # disable and kill immediately
 .\pn-control.ps1 status         # flags, active batch, whether a watcher is alive, heartbeat, log tail
 .\pn-control.ps1 watch          # live view: phase, progress, rate, ETA (Ctrl+C stops watching only)
@@ -995,12 +997,17 @@ The raw `pn-pipeline.ps1 enable` / `disable` only write a flag file. They neithe
 stop the process, and `pn-pipeline.ps1 status` does not say whether a watcher is alive.
 Specifically:
 
-- **`disable` together with `drain` never exits.** A disabled watcher never reaches the
-  drain check. `pn-control.ps1 stop` refuses to request a drain on a disabled pipeline for
+- **There are three stops, and they differ only in how much work they let finish.** `stop`
+  finishes the batch in flight — mastering included, so hours — and stops before assembling
+  another. `stop -Phase` (alias `-Stage`) stops when the current phase returns and holds the
+  batch there; that is what a plain `stop` did before 2.44.0. `stop -Now` kills the watcher.
+  `status` names whichever is pending: `Draining  True (batch stop pending)`.
+- **`disable` together with a pending stop never exits.** A disabled watcher never reaches
+  the drain check. `pn-control.ps1 stop` refuses to request one on a disabled pipeline for
   this reason.
 - **`stop -Now`** loses nothing permanently, because the manifest resumes at its last
   phase. But it can leave Platinum Notes mid-batch, and the next Stage then quarantines
-  those outputs as orphaned. Prefer `stop`.
+  those outputs as orphaned. Prefer `stop` or `stop -Phase`.
 - **Weeks with no downloads:** `.\pn-pipeline.ps1 disable`. The loop sleeps and makes no SSH
   connections.
 
@@ -1050,8 +1057,10 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
 - **Replace the folder; never merge into it.** `PnPipeline.psm1` dot-sources every `.ps1`
   under `Private\` and `Public\`, so a stale file left behind still loads.
 - **Every newly copied file needs `Unblock-File` again.** The Mark of the Web is set per file.
-- **Stopping mid-batch is fine.** A drain stops at a phase boundary and the batch resumes on
-  the new code, provided the manifest format has not changed between versions. Read the
+- **Stopping mid-batch is fine.** `stop -Phase` stops at a phase boundary and the batch
+  resumes on the new code, provided the manifest format has not changed between versions.
+  (A drain flag left in `StateDir` by a pre-2.44.0 version reads as a `-Phase` stop, which
+  is what it was asked for.) Read the
   release notes (`README.md` and the git log for `tools/pn-pipeline`) for behaviour changes
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
