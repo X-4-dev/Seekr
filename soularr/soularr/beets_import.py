@@ -340,6 +340,50 @@ def verdict_preflight(config_dir):
     )
 
 
+_discard_preflight_done = False
+
+
+def discard_preflight(config_dir):
+    """Warn once if discarding is configured but the plugin is not loaded.
+
+    Same failure shape verdict_preflight exists for, with a worse consequence
+    reversed: /data/beets/config.yaml is seeded once and never reconciled, so an
+    install that predates discard_weak has no `discard_weak` on its plugins
+    line. The overlay then carries a policy nothing reads, and every album parks
+    as before -- silently. That is the benign direction, but an operator who
+    believes discarding is on and finds their review queue still full deserves
+    to be told why.
+
+    Advisory only: it never disables anything and never raises.
+    """
+    global _discard_preflight_done
+    if _discard_preflight_done or not soularr.discard_weak_matches:
+        return
+    _discard_preflight_done = True
+    try:
+        result = soularr.subprocess.run(
+            ["beet", "config", "-d"],
+            env={**os.environ, "BEETSDIR": config_dir},
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception:
+        logger.debug(
+            "beets: could not run `beet config -d` for the discard preflight",
+            exc_info=True)
+        return
+    for line in (result.stdout or "").splitlines():
+        if line.startswith("discard_weak:"):
+            return
+    logger.warning(
+        "beets: [Import] discard_weak_matches is ON, but %s/config.yaml does "
+        "not load the `discard_weak` plugin — so nothing is being discarded "
+        "and every album still parks for review. Add it to the plugins line:\n"
+        "    plugins: scrub deezer musicbrainz discogs duplicates "
+        "soularr_verdict lyrics discard_weak",
+        config_dir,
+    )
+
+
 # Settings the IMAGE is the authority on. The live config is deliberately
 # operator-editable, so a difference is not a fault by itself — these are the
 # ones where a difference breaks something without saying so:
@@ -1463,6 +1507,7 @@ def beets_import_album(staging_folder, search_ids=None):
     config_dir = soularr.beets_config_dir or "/data/beets"
     soularr._ensure_beets_config(config_dir)
     soularr.verdict_preflight(config_dir)
+    soularr.discard_preflight(config_dir)
     soularr.config_drift_preflight(config_dir)
 
     entry = _PendingImport(staging_folder, search_ids=search_ids)

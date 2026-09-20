@@ -46,10 +46,14 @@ Have all five before starting. Four of them cannot be improvised halfway through
    permits one live session per username, so two stacks on one account do not run
    slowly, they disconnect each other in a loop.
 3. **A media tree on that host** for `/media/completed`, `/media/slskd_downloads`,
-   `/media/to_review`, `/media/duplicates`, `/media/beets_staging` — all under **one**
-   parent mount, so moves between them are renames rather than cross-mount copies.
-   `beets_staging_dir` in particular *requires* one mount point: two separate bind mounts
-   of sibling host directories report the same `st_dev` and still fail with `EXDEV`.
+   `/media/to_review`, `/media/duplicates`, `/media/beets_staging` — and
+   `/media/discarded` if you turn on `[Import] discard_weak_matches` — all under
+   **one** parent mount, so moves between them are renames rather than cross-mount
+   copies. `beets_staging_dir` in particular *requires* one mount point: two separate
+   bind mounts of sibling host directories report the same `st_dev` and still fail
+   with `EXDEV`. The discard path moves whole albums too, so a cross-device
+   `discard_dir` turns every disposal into a copy — and a failed move leaves the
+   album parked, which is safe but means the feature quietly does nothing.
 4. **PN's route to that host's `/completed`**: an SSH key it can use, plus the host key
    fingerprint (step 1 collects it). PN needs to read and delete under that path.
 5. **The Seekr `SEEKR_API_KEY`**, and an **API key for this stack's own `/api`** — Seekr

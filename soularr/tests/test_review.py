@@ -1200,3 +1200,82 @@ class TestExecdToolsAdoptTheDaemonsDirs:
         assert force_import.main([]) == 0
         assert (var / "control.json").exists()
         assert not (tmp_path / "control.json").exists()
+
+
+class TestCountDiscards:
+    def test_counts_by_class(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text(
+            "distance /s/A\ntrack_count /s/B\ndistance /s/C\n", encoding="utf-8")
+        out = review.count_discards(str(log))
+        assert out["discarded"] == 3
+        assert out["by_class"] == {"distance": 2, "track_count": 1}
+
+    def test_dry_run_lines_counted_separately(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text(
+            "distance /s/A\nwould-distance /s/B\n", encoding="utf-8")
+        out = review.count_discards(str(log))
+        assert out["discarded"] == 1
+        assert out["would_discard"] == 1
+
+    def test_rotated_generation_is_included(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /s/A\n", encoding="utf-8")
+        (tmp_path / "discarded.log.1").write_text(
+            "track_count /s/B\n", encoding="utf-8")
+        assert review.count_discards(str(log))["discarded"] == 2
+
+    def test_missing_log_is_zero(self, tmp_path):
+        out = review.count_discards(str(tmp_path / "nope.log"))
+        assert out == {"discarded": 0, "would_discard": 0, "by_class": {}}
+
+    def test_malformed_lines_are_skipped(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("\n\ndistance\ngarbage\ndistance /s/A\n", encoding="utf-8")
+        assert review.count_discards(str(log))["discarded"] == 1
+
+    def test_the_same_folder_twice_is_two_disposals(self, tmp_path):
+        # Unlike load_verdicts, which keeps the last record per folder: each
+        # line here is one disposal event, not one album.
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /s/A\ndistance /s/A\n", encoding="utf-8")
+        assert review.count_discards(str(log))["discarded"] == 2
+
+
+class TestSummaryReportsDiscards:
+    def _verdicts(self, tmp_path):
+        v = tmp_path / "verdicts.jsonl"
+        v.write_text(json.dumps({
+            "folder": "A - One", "action": "skip", "n_candidates": 1,
+            "candidates": [{"distance": 0.9, "data_source": "MusicBrainz"}],
+        }) + "\n", encoding="utf-8")
+        return v
+
+    def test_discards_are_printed(self, tmp_path, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /s/A - One\n", encoding="utf-8")
+        discarded = tmp_path / "discarded.log"
+        discarded.write_text("distance /s/B - Two\n", encoding="utf-8")
+        review.run_summary(str(self._verdicts(tmp_path)), str(log),
+                           discard_log_path=str(discarded))
+        out = capsys.readouterr().out
+        assert "Discarded" in out and "distance 1" in out
+
+    def test_dry_run_counts_are_labelled_as_such(self, tmp_path, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /s/A - One\n", encoding="utf-8")
+        discarded = tmp_path / "discarded.log"
+        discarded.write_text("would-distance /s/B - Two\n", encoding="utf-8")
+        review.run_summary(str(self._verdicts(tmp_path)), str(log),
+                           discard_log_path=str(discarded))
+        out = capsys.readouterr().out
+        assert "Would discard" in out
+        assert "dry_run" in out
+
+    def test_no_discard_log_prints_nothing_extra(self, tmp_path, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /s/A - One\n", encoding="utf-8")
+        review.run_summary(str(self._verdicts(tmp_path)), str(log),
+                           discard_log_path=str(tmp_path / "nope.log"))
+        assert "Discarded" not in capsys.readouterr().out

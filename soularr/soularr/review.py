@@ -199,6 +199,39 @@ def load_verdicts(path):
     return verdicts
 
 
+def count_discards(path):
+    """{"discarded": n, "would_discard": n, "by_class": {...}} from the
+    discard plugin's log, over `path` and its rotated `.1` generation.
+
+    Unlike load_verdicts this counts every line rather than keeping the last
+    per folder: each line is one disposal event, and two lines for the same
+    folder name are two albums that happened to sanitize alike, not one album
+    recorded twice.
+
+    A `would-` tag is a dry run — the plugin decided but disposed of nothing —
+    so it is counted separately and never as a disposal.
+    """
+    report = {"discarded": 0, "would_discard": 0, "by_class": {}}
+    for candidate in (path + ".1", path):
+        try:
+            with open(candidate, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            tag, _, rest = line.strip().partition(" ")
+            if not rest.strip():
+                continue
+            if tag.startswith("would-"):
+                report["would_discard"] += 1
+                continue
+            if tag not in ("track_count", "distance"):
+                continue
+            report["discarded"] += 1
+            report["by_class"][tag] = report["by_class"].get(tag, 0) + 1
+    return report
+
+
 def read_log_tags(log_path):
     """{folder basename -> beets tag} from the needs-review log, LAST occurrence wins.
 
@@ -310,7 +343,35 @@ def summarize_verdicts(verdicts, tags):
     }
 
 
-def run_summary(verdicts_path, log_path):
+def _print_discards(discard_log_path):
+    """Report what the `discard_weak` plugin disposed of, if anything.
+
+    Printed even when nothing parked, and deliberately not folded into the
+    per-class counts above: a discarded album leaves NO folder behind, so
+    without this line there is no way to tell a review queue that is genuinely
+    small from one being emptied too aggressively. It is also the readback the
+    dry-run rollout step depends on.
+    """
+    if not discard_log_path:
+        return
+    discards = count_discards(discard_log_path)
+    if not discards["discarded"] and not discards["would_discard"]:
+        return
+    if discards["discarded"]:
+        by_class = ", ".join(
+            f"{name} {n}" for name, n in sorted(discards["by_class"].items()))
+        print(f"\n  Discarded (disposed of, NOT in the review queue): "
+              f"{discards['discarded']} — {by_class}")
+        print(f"    These are counted in the parked figures above (beets logged "
+              f"the skip), but their folders are gone. From {discard_log_path}.")
+    if discards["would_discard"]:
+        print(f"\n  Would discard (discard_dry_run is ON, nothing was disposed "
+              f"of): {discards['would_discard']}")
+        print("    Read these against the queue below before turning the dry "
+              "run off — this is the step that validates discard_max_distance.")
+
+
+def run_summary(verdicts_path, log_path, discard_log_path=None):
     """Print the verdict summary. Returns a process exit code (always 0: an empty
     or absent verdicts file is a valid answer, not an error).
 
@@ -346,6 +407,7 @@ def run_summary(verdicts_path, log_path):
     parked = summary["total"] - summary["applied"]
     if not parked:
         print("  Nothing parked.")
+        _print_discards(discard_log_path)
         return 0
 
     print(f"\n  Parked ({parked}), by cause:")
@@ -362,6 +424,8 @@ def run_summary(verdicts_path, log_path):
     if dupes:
         print(f"\n  {parked - dupes} album(s) needing metadata review "
               f"({dupes} of the {parked} parked are already in the library)")
+
+    _print_discards(discard_log_path)
 
     if summary["sources"]:
         tally = ", ".join(f"{src} {n}" for src, n in summary["sources"].items())
@@ -840,6 +904,7 @@ def main():
         return run_summary(
             verdicts_path=soularr.verdicts_log_path(),
             log_path=soularr.needs_review_log_path(),
+            discard_log_path=soularr.discarded_log_path(),
         )
     if getattr(args, "divert_duplicates", False):
         return run_divert_duplicates(

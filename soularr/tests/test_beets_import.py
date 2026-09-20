@@ -99,11 +99,12 @@ def _raises(exc):
 
 @pytest.fixture(autouse=True)
 def _skip_verdict_preflight(monkeypatch):
-    """The preflight is memoized per process, so its one subprocess would land in
-    whichever test ran first. Disable it by default; TestVerdictPreflight
-    re-enables it explicitly."""
+    """The preflights are memoized per process, so their one subprocess each
+    would land in whichever test ran first. Disable them by default;
+    TestVerdictPreflight and TestDiscardPreflight re-enable explicitly."""
     import soularr
     monkeypatch.setattr(soularr.beets_import, "_verdict_preflight_done", True)
+    monkeypatch.setattr(soularr.beets_import, "_discard_preflight_done", True)
 
 
 class TestBeetsImportAlbum:
@@ -1701,3 +1702,54 @@ class TestAssignDiscards:
         s.beets_import._assign_discards([a, b], str(log), offset)
         assert a.discarded is None
         assert b.discarded == "track_count"
+
+
+class TestDiscardPreflight:
+    """Same functional check as TestVerdictPreflight, against the same failure
+    shape: /data/beets/config.yaml is seeded once and never reconciled, so an
+    install predating the plugin has no `discard_weak` on its plugins line and
+    the overlay carries a policy nothing reads."""
+
+    def _reset(self, s, monkeypatch, enabled=True):
+        monkeypatch.setattr(s.beets_import, "_discard_preflight_done", False)
+        s.discard_weak_matches = enabled
+
+    def test_warns_when_enabled_but_plugin_absent(self, s, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(
+            s.subprocess, "run",
+            _fake_run(stdout="plugins:\n- musicbrainz\nlibrary: /data/x.db\n"),
+        )
+        with caplog.at_level("WARNING"):
+            s.discard_preflight("/data/beets")
+        assert "discard_weak" in caplog.text
+
+    def test_silent_when_plugin_present(self, s, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(
+            s.subprocess, "run",
+            _fake_run(stdout="discard_weak:\n  enabled: yes\nlibrary: /d.db\n"),
+        )
+        with caplog.at_level("WARNING"):
+            s.discard_preflight("/data/beets")
+        assert "discard_weak" not in caplog.text
+
+    def test_silent_when_the_feature_is_off(self, s, monkeypatch, caplog):
+        """The whole point of default-off: an install that never asked for
+        discarding must not be told about a plugin it does not need."""
+        self._reset(s, monkeypatch, enabled=False)
+        ran = []
+        monkeypatch.setattr(s.subprocess, "run",
+                            lambda *a, **kw: ran.append(a) or None)
+        with caplog.at_level("WARNING"):
+            s.discard_preflight("/data/beets")
+        assert caplog.text == ""
+        assert ran == []     # not even a subprocess
+
+    def test_a_failure_to_run_beet_is_quiet(self, s, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(s.subprocess, "run",
+                            _fake_run(raises=FileNotFoundError("beet")))
+        with caplog.at_level("WARNING"):
+            s.discard_preflight("/data/beets")
+        assert caplog.text == ""

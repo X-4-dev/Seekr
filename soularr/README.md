@@ -211,6 +211,30 @@ duplicates_dir = /duplicates
 # The copy is surplus by definition, so keeping it only moves the storage cost
 # somewhere nobody reads. False restores the divert. Default true.
 delete_duplicates = true
+# Dispose of albums whose only beets candidates are unrelated releases, instead of
+# parking them for a review that can only end in deletion. Off by default; it
+# deletes downloaded audio. See "Discarding albums that are not worth reviewing"
+# for the rollout order — turn discard_dry_run on FIRST.
+discard_weak_matches = false
+# Where discards are filed, so a badly-chosen threshold is recoverable rather than
+# permanent. Required unless delete_discards is true. Docker: add a volume mount.
+discard_dir = /discarded
+# Delete outright instead of filing in discard_dir. Default false.
+delete_discards = false
+# Discard when the best candidate is WORSE than this beets distance (0.0 is a
+# perfect match), i.e. similarity below 15%. Do NOT set it near
+# match.strong_rec_thresh (0.18) — that discards the entire review queue.
+discard_max_distance = 0.85
+# Discard albums beets rejected on track count. Default true.
+discard_track_count = true
+# Discard albums beets found NO candidate for. Default false, and leave it there:
+# a MusicBrainz outage produces this verdict for every album in a cycle.
+discard_no_candidates = false
+# Decide and log to discarded.log, but dispose of nothing. Use this first.
+discard_dry_run = false
+# How long a discard survives in discard_dir before the reaper clears it (days).
+# Deliberately separate from [Maintenance] reap_min_age.
+discard_retention_days = 14
 # Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
 # db; seeded from the image on first boot and persisted on /data.
 beets_config_dir = /data/beets
@@ -580,9 +604,74 @@ renames the album into `processed_dir` itself.
   the collection folder to the artist. The download is pure waste. Check with
   `seekr-diag albums` / `diagnose_resolution.py` on the artists that keep appearing.
 
+- **Judges it not worth reviewing** (only when you turn this on — see
+  [Discarding albums that are not worth reviewing](#discarding-albums-that-are-not-worth-reviewing))
+  → the `discard_weak` beets plugin disposes of the album during the run and
+  Soularr records it `discarded` instead of parking it. Like every other outcome
+  it leaves the wanted list. **Off by default.**
+
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
+
+#### Discarding albums that are not worth reviewing
+
+Some albums are on no source Soularr can reach. They still download — from a peer
+holding something else — and beets then offers only candidates from entirely
+unrelated artists at very low match percentages. The only thing you can do with one
+of those is delete it, so `[Import] discard_weak_matches` does it for you and keeps
+the review queue to albums where reviewing can change the outcome.
+
+**This deletes downloaded audio. It is off by default, and the rollout order
+matters:**
+
+1. Land it off. Nothing changes.
+2. Set `discard_weak_matches = True` **and `discard_dry_run = True`**. The plugin
+   decides and logs to `<beets_config_dir>/discarded.log` with a `would-` prefix
+   but disposes of nothing. Run `python -m soularr.review --summary` and read those
+   lines against your actual review queue. **This is the step that validates
+   `discard_max_distance`** — 0.85 was chosen conservatively, not measured.
+3. Turn the dry run off. `discard_dir` plus `discard_retention_days` is the safety
+   net: a badly-chosen threshold is recoverable for that window, not permanent.
+
+| Key | Default | What it does |
+|---|---|---|
+| `discard_weak_matches` | `False` | Master switch. |
+| `discard_dir` | `/discarded` | Where discards are filed. **Required** unless `delete_discards` is on — with neither set, discarding is refused at startup rather than silently deleting. Needs a volume mount, on the same mount as the others. |
+| `delete_discards` | `False` | Delete outright instead of filing. Off by default, unlike `delete_duplicates`: a duplicate is surplus by definition, a discard is a judgement call. |
+| `discard_max_distance` | `0.85` | Discard when the best candidate is *worse* than this beets distance (0.0 is perfect), i.e. similarity below 15%. |
+| `discard_track_count` | `True` | Discard albums beets rejected on track count. |
+| `discard_no_candidates` | `False` | Discard albums beets found **no** candidate for. |
+| `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
+| `discard_retention_days` | `14` | How long a discard survives in `discard_dir` before the reaper clears it. |
+
+**Do not set `discard_max_distance` anywhere near `match.strong_rec_thresh`**
+(0.18 in `beets/config.yaml`). `import.quiet` applies a match only on a strong
+recommendation, so *every* album that parks already scores about 0.18 or worse — a
+threshold near it discards the entire review queue.
+
+**Leave `discard_no_candidates` off.** A MusicBrainz outage, or a mirror shedding
+load, makes beets find no candidate for **every** album in a cycle. Turning this on
+lets an upstream outage delete a whole cycle's downloads. That is why it is a
+separate key with its own default rather than riding along with the others, and why
+the loader logs a warning when you enable it.
+
+**Safety, and what it refuses to do.** The plugin never touches a path inside beets'
+own `directory` (which is what stops a library re-import deleting the library) and
+only ever touches paths inside the download dir. Every failure mode parks: an
+unreadable log, an unknown offset, a failed move, a killed `beet`, a plugin that
+isn't loaded. An album an interrupted earlier run had already partly imported
+reaches beets short and would otherwise be discarded on track count — Soularr marks
+those with a `.no-discard` sentinel and the plugin refuses them.
+
+**Discarded albums can come back.** Nothing re-wants them each cycle, but `owned`
+stays 0, so adding the artist again or a fresh-releases import re-asserts them; they
+are then re-downloaded and re-discarded. This is what parked albums already do, so
+it is not a regression — it is an accepted trade-off.
+
+**Where to see them.** A discard leaves no folder behind, so the count is the only
+record: `python -m soularr.review --summary` reports them, and they appear as
+`discarded` in the run statistics.
 
 **A failed relocation is a failure, not a quiet success.** Each outcome above ends in
 the album folder leaving staging — into `processed_dir`, into `needs_review_dir`, or
@@ -741,12 +830,13 @@ without being accounted back to the wanted list.
 ### Storage reaper
 
 A force import is something you ask for. The **reaper** is the same idea on a
-timer, and it deletes rather than files: it exists because five places fill up
+timer, and it deletes rather than files: it exists because six places fill up
 on their own and are otherwise only ever emptied by hand.
 
 | What | Where | What the reaper does |
 |---|---|---|
 | Albums the library already holds | `duplicates_dir` | Deletes them. With `delete_duplicates` on (the default) nothing new arrives here at all — this clears what the old behaviour left. |
+| Albums discarded as not worth reviewing | `discard_dir` | Deletes them, on **its own** window (`[Import] discard_retention_days`, default 14 days) rather than `reap_min_age`: that window is the only thing standing between a wrong `discard_max_distance` and lost albums, and a day is not a safety net. `0` disables this sweep entirely. |
 | Surplus audio pulled out of staged albums | `dupe_quarantine_dir` | Deletes it. Quarantine is what makes a wrong call recoverable; `reap_min_age` is how long that lasts. |
 | Entries holding no audio at all | the slskd download dir | Deletes them, after offering every *real* album folder to beets first. |
 | Import leftovers holding no audio | `.staging/<album_id>/` in the download dir | Deletes them. A successful import already deletes its own leftovers (cover art, `.nfo`, `.cue`, `.log` beets did not claim); this clears anything that clean-up missed. Never a folder with audio in it, and never one an in-flight import owns. |
