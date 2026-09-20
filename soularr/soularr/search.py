@@ -2,6 +2,7 @@
 Search & enqueue: running Soulseek searches (per-album and broad per-artist),
 indexing responses, selecting least-loaded peers, and enqueueing downloads.
 """
+import os
 import re
 import time
 import random
@@ -442,6 +443,82 @@ def search_for_artist(artist_name):
     return indexed
 
 
+def _folder_leaf(file_dir):
+    """
+    The local download folder a remote file_dir resolves to, normalised for
+    comparison. slskd downloads into <download_dir>/<last segment>, so the leaf
+    alone decides whether two albums land on top of each other. Case-folded
+    because the download dir is one filesystem path and a case-insensitive mount
+    makes 'cd01' and 'CD01' the same directory.
+
+    Mirrors importer.move_files_to_import_folder and tasks._claimed_folders.
+    """
+    return os.path.normcase(((file_dir or "").split("\\")[-1]).strip())
+
+
+def folder_available(file_dir, album_id):
+    """
+    True when no OTHER album has claimed this album's local download folder.
+
+    Caller must hold enqueue_lock when acting on the answer; see claim_folder.
+    """
+    leaf = _folder_leaf(file_dir)
+    if not leaf:
+        return True
+    owner = soularr.folder_claims.get(leaf)
+    return owner is None or owner == album_id
+
+
+def claim_folder(file_dir, album_id):
+    """
+    Record that album_id owns the local download folder file_dir resolves to.
+
+    CALLER MUST HOLD enqueue_lock. The claim is taken during candidate selection,
+    beside the user_load reservation and for the same reason: an album is not in
+    grab_list until AFTER admission, so a guard reading only grab_list would let
+    two albums admitted concurrently both take the same folder — and this fleet
+    admits several at once through admit_pool.
+    """
+    leaf = _folder_leaf(file_dir)
+    if leaf:
+        soularr.folder_claims[leaf] = album_id
+
+
+def release_folder_claims(album_id):
+    """
+    Drop every folder claim held by album_id.
+
+    Called both when an enqueue fails (the claim must not outlive an admission
+    that never happened, or one failure locks that folder out for the life of the
+    process) and when the album leaves grab_list.
+    """
+    with soularr.enqueue_lock:
+        for leaf in [leaf for leaf, owner in soularr.folder_claims.items()
+                     if owner == album_id]:
+            del soularr.folder_claims[leaf]
+
+
+def rebuild_folder_claims(grab_list):
+    """
+    Rebuild the whole claim table from a grab_list.
+
+    folder_claims is in-memory; grab_list is persisted. After a restart the albums
+    still in flight own their folders, and a newly admitted album must not be
+    handed one of them — so this runs on resume, from reconcile_in_flight's
+    caller. Replaces the table outright: anything not in the grab_list is, by
+    definition, no longer in flight.
+    """
+    claims = {}
+    for album_id, entry in (grab_list or {}).items():
+        for file in (entry.get("files") or []):
+            leaf = _folder_leaf(file.get("file_dir"))
+            if leaf:
+                claims[leaf] = album_id
+    with soularr.enqueue_lock:
+        soularr.folder_claims.clear()
+        soularr.folder_claims.update(claims)
+
+
 def _release_reservations(usernames):
     """
     Release user_load slots that were reserved during candidate selection but
@@ -543,7 +620,20 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
                 c[0],
             ))
             username, directory, file_dir, ratio = remaining.pop(0)
+            # H4: slskd downloads into <download_dir>/<leaf>, so a candidate whose
+            # leaf another in-flight album already owns would land on top of it and
+            # slskd would rename the overlapping tracks rather than overwrite them.
+            # Taken under the same lock as the load reservation because the album is
+            # not in grab_list until after admission. Skipping costs a re-route, not
+            # a stall: the next candidate is a different peer and so a different
+            # folder.
+            if not folder_available(file_dir, album["id"]):
+                logger.info(
+                    f"Skipping candidate {username}: another in-flight album already "
+                    f"owns the download folder {_folder_leaf(file_dir)!r}")
+                continue
             soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+            claim_folder(file_dir, album["id"])
         logger.info(
             f"Selecting least-loaded candidate: {username} (load now {soularr.user_load[username]}, "
             f"speed {results[username].get('uploadSpeed', 0)}, "
@@ -570,12 +660,14 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
                 return True, downloads
             else:
                 soularr._release_reservations([username])
+                soularr.release_folder_claims(album["id"])
                 logger.info(
                     f"Failed to enqueue download to slskd for "
                     f"{artist_name} - {album_title} from {username}, trying next candidate..."
                 )
         except Exception as e:
             soularr._release_reservations([username])
+            soularr.release_folder_claims(album["id"])
             logger.warning(f"Exception enqueueing tracks: {e}")
             logger.info(
                 f"Exception enqueueing download to slskd for "
@@ -658,11 +750,16 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             ))
             # Skip sources an earlier disk already claimed; fall through to this
             # disk's next-best candidate instead.
+            # H4: also refuse a disc whose local folder leaf another in-flight
+            # album owns. claimed_sources only stops two discs of THIS release
+            # sharing a (peer, folder); it says nothing about other albums.
             pick = next((c for c in disk_candidates
-                         if (c[0], c[2]) not in claimed_sources), None)
+                         if (c[0], c[2]) not in claimed_sources
+                         and folder_available(c[2], album["id"])), None)
             if pick is not None:
                 username, directory, file_dir, ratio = pick
                 claimed_sources.add((username, file_dir))
+                claim_folder(file_dir, album["id"])
                 soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
                 reserved_users.append(username)
                 if ratio is not None:
@@ -926,7 +1023,15 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
                 c[0],
             ))
             username, directory, file_dir, ratio, _speed, _free = remaining.pop(0)
+            # H4, as in try_enqueue: never take a local folder another in-flight
+            # album owns.
+            if not folder_available(file_dir, album["id"]):
+                logger.info(
+                    f"Skipping candidate {username}: another in-flight album already "
+                    f"owns the download folder {_folder_leaf(file_dir)!r}")
+                continue
             soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+            claim_folder(file_dir, album["id"])
         filtered = soularr.download_filter(allowed_filetype, directory)
         # Build full remote paths on copies — the file dicts are shared with
         # folder_cache and must not be mutated.
@@ -941,12 +1046,14 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
                     match_info["ratio"] = ratio
                 return True, downloads, [username]
             soularr._release_reservations([username])
+            soularr.release_folder_claims(album["id"])
             logger.info(
                 f"Failed to enqueue {artist_name} - {album_title} from {username}, "
                 f"trying next candidate..."
             )
         except Exception as e:
             soularr._release_reservations([username])
+            soularr.release_folder_claims(album["id"])
             logger.warning(f"Exception enqueueing tracks: {e}")
             logger.info(
                 f"Exception enqueueing {artist_name} - {album_title} from {username}, "
@@ -987,11 +1094,16 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
                 -c[4],
                 c[0],
             ))
+            # H4: also refuse a disc whose local folder leaf another in-flight
+            # album owns. claimed_sources only stops two discs of THIS release
+            # sharing a (peer, folder); it says nothing about other albums.
             pick = next((c for c in disk_candidates
-                         if (c[0], c[2]) not in claimed_sources), None)
+                         if (c[0], c[2]) not in claimed_sources
+                         and folder_available(c[2], album["id"])), None)
             if pick is not None:
                 username, directory, file_dir, ratio, _speed, _free = pick
                 claimed_sources.add((username, file_dir))
+                claim_folder(file_dir, album["id"])
                 soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
                 reserved_users.append(username)
                 if ratio is not None:

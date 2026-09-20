@@ -939,7 +939,12 @@ class TestWindowedPipelineEndToEnd:
         monkeypatch.setattr(s, "search_for_album", fake_search)
         monkeypatch.setattr(
             s, "_collect_candidates",
-            lambda album, tracks, results, ft, pf: [("u", {"files": [{"filename": "song.flac"}]}, "dir", 0.9)],
+            # A folder PER ALBUM. With every album stubbed to the same "dir" the
+            # cross-album folder guard (H4) correctly refused to admit two albums
+            # into one download folder — which this test is not about: it is about
+            # window mechanics, and five real albums would not share a folder.
+            lambda album, tracks, results, ft, pf: [
+                ("u", {"files": [{"filename": "song.flac"}]}, f"dir{album['id']}", 0.9)],
         )
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         counter = {"n": 0}

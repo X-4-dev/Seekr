@@ -192,6 +192,11 @@ queued_grace_polls = None
 # copy behind for the re-download to collide with (monitor._album_bytes_landed).
 files_settle_grace = None
 cancel_settle_grace = None
+
+# Local download folders currently spoken for: {normalised leaf: album_id}.
+# Guards H4 -- two different albums whose remote folders share a basename land in
+# the same <download_dir>/<leaf> and overwrite-rename each other's tracks.
+folder_claims = {}
 # === Phase 4.1: transferring-target + admit ceiling ===
 # Target number of albums actively transferring bytes; the windowed driver pauses
 # refill once this many are "downloading". 0 = unset.

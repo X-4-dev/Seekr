@@ -1049,6 +1049,11 @@ def reconcile_in_flight(loaded):
             f"Resume reconcile: kept {len(reconciled)} in-flight album(s), "
             f"dropped {dropped} whose transfers are gone from slskd."
         )
+    # H4: folder_claims is in-memory, the grab list is persisted. The albums
+    # that survive reconciliation still own their download folders, so rebuild
+    # the claim table before anything new is admitted -- otherwise the first
+    # admission after a restart could be handed a folder already in use.
+    soularr.rebuild_folder_claims(reconciled)
     return reconciled
 
 

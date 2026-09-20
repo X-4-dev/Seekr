@@ -233,6 +233,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "broken_user", [])
     monkeypatch.setattr(soularr, "user_fetch_failures", {})
     monkeypatch.setattr(soularr, "user_load", {})
+    monkeypatch.setattr(soularr, "folder_claims", {})
     monkeypatch.setattr(soularr, "user_rejections", {})
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)

@@ -183,7 +183,7 @@ class TestStopAll:
 
     def test_it_frees_the_peer_load(self, s, released, cancelled, monkeypatch):
         freed = []
-        monkeypatch.setattr(s, "_release_album_load", lambda e: freed.append(e["title"]))
+        monkeypatch.setattr(s, "_release_album_load", lambda e, album_id=None: freed.append(e["title"]))
         s.stop_all(s.Backlog([]), {7: _entry(7)})
         assert freed == ["T"]
 

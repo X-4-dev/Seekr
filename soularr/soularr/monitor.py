@@ -351,7 +351,7 @@ def _mark_queue_wedged(album_entry):
     return wedged
 
 
-def _release_album_load(album_entry):
+def _release_album_load(album_entry, album_id=None):
     """
     Decrement user_load for each username this album reserved at enqueue time
     (stored as reserved_users by enqueue_plan and find_download), exactly once
@@ -359,7 +359,15 @@ def _release_album_load(album_entry):
     windowed/daemon stream doesn't see user_load grow monotonically and skew
     least-loaded peer selection. An entry without reserved_users (a resumed
     album persisted by an older version) is a no-op.
+
+    Also drops the album's download-folder claims (H4). Both reservations are
+    taken together at candidate selection, so they are given back together --
+    keeping them in one function is what stops a new exit path releasing one and
+    leaking the other. album_id is optional only for callers that predate the
+    folder claim; without it the folders stay claimed until a resume rebuilds.
     """
+    if album_id is not None:
+        soularr.release_folder_claims(album_id)
     reserved = album_entry.get("reserved_users")
     if not reserved:
         return
@@ -394,7 +402,7 @@ def _count_redrive_failure(grab_list, album_id, exc, where="re-drive"):
                     if key in working:
                         grab_list[album_id][key] = working[key]
     if entry is not None:
-        soularr._release_album_load(entry)
+        soularr._release_album_load(entry, album_id)
     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
 
 
@@ -569,7 +577,7 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock,
         # (it takes enqueue_lock). A resumed/recovered album carries no reservation,
         # so this is a no-op there.
         if entry is not None:
-            soularr._release_album_load(entry)
+            soularr._release_album_load(entry, album_id)
         soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
         # Clear this album's now-finished transfers from slskd, scoped to its own
         # files so still-in-flight albums keep their succeeded tracks (a global
@@ -642,7 +650,7 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
             "artistName": grab_list[album_id]["artist"],
         })
         soularr.stats_record_grab(grab_list[album_id], "download_failed", album_id=album_id)
-        soularr._release_album_load(grab_list[album_id])
+        soularr._release_album_load(grab_list[album_id], album_id)
         # GIVE THE LEASE BACK. This album stays WANTED -- the whole point of the
         # per-peer blocklist is that it is "retried from another peer next run"
         # -- and that sentence is only true if some stack can claim it. The
@@ -1421,7 +1429,7 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             continue
         # Grace exceeded: reclaim the slot.
         soularr.cancel_and_delete(entry["files"])
-        soularr._release_album_load(entry)
+        soularr._release_album_load(entry, album_id)
         retries = entry.get("admit_retries", 0)
         # albums_by_id is the canonical Seekr record; in-flight-resumed albums
         # aren't in it, so fall back to the record enqueue_plan stored on the entry.
