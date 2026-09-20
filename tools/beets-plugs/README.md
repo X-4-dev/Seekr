@@ -19,7 +19,9 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   `soularr/tests/test_discard_weak.py` and
   `soularr/tests/test_discard_weak_real_import.py`.
 - `beettiming.py` / `beettiming_report.py`: import profiler, and the request
-  timeout guard for Discogs. Tests: `tests/test_beettiming.py`.
+  timeout guard that stops a stalled TLS handshake hanging an import forever. See
+  [Deploying and reading `beettiming`](#deploying-and-reading-beettiming) below.
+  Tests: `tests/test_beettiming.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).
 
 ## Upgrading the server to beets 2.14.1
@@ -172,3 +174,108 @@ has **no `pluginpath:` key at all** — you would be adding one. Then write the
 Soularr), keep `dry_run: yes` until `discarded.log` reads the way you expect, and
 set `dest:` to a real directory — an empty `dest` means delete outright, and the
 server has no reaper to sweep it.
+
+## Deploying and reading `beettiming`
+
+Answers "where did that import actually spend its time?" for a `beet import` that
+takes hours. Two files: `beettiming.py` is the plugin that records, and
+`beettiming_report.py` is a standard-library-only script that reads the recording
+back — it runs anywhere you can copy the file to, including here rather than on
+the server.
+
+**It is diagnostics, plus exactly one behaviour change.** Every `requests` call
+made with no timeout — or a `None` part, which is what python3-discogs-client
+passes — gets `http_timeout`, default `(10, 30)` seconds. Without it a stalled TLS
+handshake blocks the metadata lookup and therefore the whole import, forever
+(`docs/handoff-beets-hang.md`). A timed-out source just returns no candidates for
+that album and the import goes on. Nothing else about matching, tagging or file
+handling changes, and a typo in `http_timeout` falls back to `[10, 30]` with a
+warning rather than switching the protection off.
+
+### Deploying
+
+1. Copy `beettiming.py` into the install's `pluginpath` directory. On the music
+   server that is `/home/debian/beets/plugins` — the same directory the patched
+   `lyrics.py` moved into, so a beets reinstall cannot wipe either. A `pluginpath`
+   copy takes precedence over the venv copy.
+2. Add it to the config:
+
+   ```yaml
+   pluginpath: [/home/debian/beets/plugins]
+   plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics beettiming
+   beettiming:
+     path: /home/debian/beets/beettiming.jsonl
+   ```
+
+3. Check it loaded: `beet version` lists `beettiming`. Then run `beet ls` — it must
+   **not** create the `.jsonl`. The writer opens lazily precisely so a read-only
+   command leaves no file behind; one appearing there means something is recording
+   that you did not intend to profile.
+4. Run the import normally. Copy the `.jsonl` (and `.jsonl.1` if it rotated) back
+   here and run the report.
+
+Listing order in `plugins:` does not matter — it installs on `pluginload`, after
+every other plugin exists to be wrapped, and each hook is installed inside its own
+`try`, so one that a future beets renames costs that span kind and nothing else.
+It is written for beets 2.12.0 and verified on 2.14.1.
+
+To profile a **Soularr** stack instead, put `beettiming.py` in
+`soularr/beets/pluginpath/` (the Dockerfile copies `beets/` whole, so no COPY-list
+change is needed) and add `beettiming` to each stack's **persisted**
+`/data/beets/config.yaml` — not the image copy, which is seeded once and never
+reconciled. It then writes `/data/beets/beettiming.jsonl`. Not done on any stack
+yet.
+
+| `beettiming:` key | Default | What it does |
+|---|---|---|
+| `path` | `<beets config dir>/beettiming.jsonl` | Where spans are written, one JSON object per line. |
+| `max_bytes` | `200MB` | Rotation ceiling, checked at **start-up only**, keeping one older generation as `<path>.1`. Start-up only so a single run always lands in a single file. Budget about 25KB per album. |
+| `http_timeout` | `[10, 30]` | `(connect, read)` seconds for requests calls that set none. `null` disables the guard. Raise the *read* half, not connect, if slow-but-working servers start timing out. |
+
+### Reading the report
+
+```sh
+python beettiming_report.py beettiming.jsonl [more.jsonl ...] [--run ID] [--top N]
+```
+
+**Every** beet command writes to the file, not just `import`, and each process gets
+its own `run` id — so a stray `beet fetchart` appears as its own section. The
+report prints one section per run; use `--run` to pin one.
+
+Read the sections in order, because each one tells you where to look next:
+
+1. **Pipeline stages.** With `threaded: yes` the importer is a pipeline — each
+   stage has its own thread and album N+1's lookup overlaps album N's file work.
+   **Stage times do not add up to wall time, so never sum them.** The stage whose
+   busy time is nearest 100% of wall is the bottleneck; speeding up any other one
+   buys nothing.
+2. **Metadata sources**, if `lookup` is the bottleneck. beets runs the sources
+   *concurrently*, so an album's lookup costs its slowest source, not their sum —
+   which is why the report prints "slowest source per album" and what dropping
+   that one source alone would save. It also prints which source actually supplied
+   the winning candidate, which is the other half of that decision.
+3. **HTTP by host.** `ms` includes client-side rate-limit sleeps; `wire` is time
+   inside the transport. A large gap between them is throttling, not a slow
+   server — and the rate-limit headers the sources returned (Discogs' remaining
+   budget, MusicBrainz's `x-ratelimit-*`, `Retry-After`) are summarised below it.
+   Streamed response bodies (fetchart's cover downloads) are counted separately
+   because they are read *after* the call returns.
+4. **Listeners, per-file work and image work** — if `files` is the bottleneck, this
+   is where move vs. tag write vs. embedart/scrub separate out. ImageMagick runs a
+   subprocess per call, so `image` rows on that backend are worth a look.
+5. **The slowest albums end to end**, then any spans that raised.
+
+Two traps worth knowing before you draw a conclusion:
+
+- **`choose` in an interactive run includes the time you spent at the prompt.**
+  The report says so when the run was not `-q`, but it is still the easiest number
+  in the output to misread as beets being slow.
+- **Anything outside every span is invisible** — start-up, `read_tasks` file
+  reading, pure-Python CPU inside a plugin. Its only signature is every pipeline
+  stage sitting well below 100% of wall time. That is the point to reach for
+  py-spy instead.
+
+Each record carries `self_ms` (its own time minus its children's on the same
+thread) and `parent`, so nested spans are never double-counted; the full record
+schema, the known gaps in coverage, and the throughput questions this was built to
+answer are in `docs/handoff-2026-09-18-beets-side-throughput.md`.
