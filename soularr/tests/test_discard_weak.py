@@ -230,3 +230,129 @@ class TestSentinel:
     def test_folder_with_sentinel(self, tmp_path):
         (tmp_path / discard_weak.SENTINEL).write_text("x", encoding="utf-8")
         assert discard_weak.has_sentinel(str(tmp_path)) is True
+
+
+class TestDispose:
+    def test_move_to_dest(self, tmp_path):
+        album = tmp_path / "src" / "Artist - Album"
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        dest = tmp_path / "discarded"
+        landed = discard_weak.dispose(str(album), str(dest))
+        assert landed == str(dest / "Artist - Album")
+        assert (dest / "Artist - Album" / "01.flac").exists()
+        assert not album.exists()
+
+    def test_move_creates_dest(self, tmp_path):
+        album = tmp_path / "src" / "A"
+        album.mkdir(parents=True)
+        dest = tmp_path / "not" / "there" / "yet"
+        assert discard_weak.dispose(str(album), str(dest)) is not None
+        assert (dest / "A").is_dir()
+
+    def test_name_collision_does_not_overwrite(self, tmp_path):
+        dest = tmp_path / "discarded"
+        (dest / "Artist - Album").mkdir(parents=True)
+        (dest / "Artist - Album" / "first.flac").write_text("1", encoding="utf-8")
+        album = tmp_path / "src" / "Artist - Album"
+        album.mkdir(parents=True)
+        (album / "second.flac").write_text("2", encoding="utf-8")
+        landed = discard_weak.dispose(str(album), str(dest))
+        assert landed != str(dest / "Artist - Album")
+        assert (dest / "Artist - Album" / "first.flac").exists()
+        assert os.path.exists(os.path.join(landed, "second.flac"))
+
+    def test_empty_dest_deletes(self, tmp_path):
+        album = tmp_path / "src" / "Artist - Album"
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        assert discard_weak.dispose(str(album), "") == ""
+        assert not album.exists()
+
+    def test_failure_returns_none(self, tmp_path):
+        assert discard_weak.dispose(str(tmp_path / "gone"), "") is None
+
+
+class TestAppendLog:
+    def test_writes_tag_and_path(self, tmp_path):
+        log = tmp_path / "logs" / "discarded.log"
+        discard_weak.append_log(str(log), "distance", "/staging/8412/A")
+        assert log.read_text(encoding="utf-8") == "distance /staging/8412/A\n"
+
+    def test_appends(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        discard_weak.append_log(str(log), "distance", "/a")
+        discard_weak.append_log(str(log), "track_count", "/b")
+        assert log.read_text(encoding="utf-8").splitlines() == [
+            "distance /a", "track_count /b",
+        ]
+
+
+class TestDisposePending:
+    """The cli_exit half, driven directly. A plugin instance is not constructed
+    (that needs a beets config); `_Plug` supplies the three config values
+    dispose_pending reads and the logger it writes through."""
+
+    class _Plug:
+        """Everything dispose_pending touches on `self`, and nothing else.
+
+        `_cfg` lives here rather than being monkeypatched onto the real class:
+        the method is looked up on the stand-in, which is not a subclass of
+        DiscardWeakPlugin, so patching the class would never take effect. That
+        is also the point of factoring the three config reads into `_cfg` — the
+        disposal loop is drivable without a beets config.
+        """
+
+        def __init__(self, tmp_path, dest, dry_run=False):
+            self._pending = []
+            self._log = SimpleNamespace(
+                info=lambda *a, **kw: None,
+                warning=lambda *a, **kw: None,
+                debug=lambda *a, **kw: None,
+            )
+            self.log_path = str(tmp_path / "discarded.log")
+            self.dest = dest
+            self.dry_run = dry_run
+
+        def _cfg(self):
+            return (self.log_path, self.dest, self.dry_run)
+
+    def _run(self, plug):
+        # Bind the real, unmodified method to the stand-in.
+        discard_weak.DiscardWeakPlugin.dispose_pending.__get__(plug)()
+
+    def test_dry_run_logs_and_disposes_nothing(self, tmp_path):
+        album = tmp_path / "src" / "A"
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        plug = self._Plug(tmp_path, dest="", dry_run=True)
+        plug._pending = [("distance", str(album))]
+        self._run(plug)
+        assert album.exists()                       # nothing disposed
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8") == "would-distance %s\n" % album
+
+    def test_failed_disposal_writes_no_log_line(self, tmp_path):
+        """A log line means the album is GONE. Writing one for a failed move
+        would drop a still-staged album out of Soularr's accounting."""
+        plug = self._Plug(tmp_path, dest="", dry_run=False)
+        plug._pending = [("distance", str(tmp_path / "does-not-exist"))]
+        self._run(plug)
+        assert not (tmp_path / "discarded.log").exists()
+
+    def test_disposal_writes_the_log_line(self, tmp_path):
+        album = tmp_path / "src" / "A"
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        plug = self._Plug(tmp_path, dest="", dry_run=False)
+        plug._pending = [("track_count", str(album))]
+        self._run(plug)
+        assert not album.exists()
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8") == "track_count %s\n" % album
+
+    def test_pending_is_cleared(self, tmp_path):
+        plug = self._Plug(tmp_path, dest="", dry_run=True)
+        plug._pending = [("distance", str(tmp_path / "x"))]
+        self._run(plug)
+        assert plug._pending == []

@@ -41,6 +41,10 @@ it would cascade an upstream outage into data loss. Setting it to `discard` is
 choosing to accept that.
 """
 import os
+import shutil
+
+import beets
+from beets.plugins import BeetsPlugin
 
 # Classes an unimported album falls into. Deliberately the same partition
 # `soularr.review.classify_verdict` uses, so the telemetry an operator reads and
@@ -209,3 +213,161 @@ def has_sentinel(folder):
         return os.path.exists(os.path.join(folder, SENTINEL))
     except OSError:
         return True
+
+
+def _unique(target):
+    """`target`, or the first " (N)" variant that does not exist.
+
+    Two albums from different runs can sanitize to the same folder name, and a
+    discard dir that silently merged them would destroy the evidence the
+    retention window exists to preserve.
+    """
+    if not os.path.exists(target):
+        return target
+    for n in range(2, 1000):
+        candidate = "%s (%d)" % (target, n)
+        if not os.path.exists(candidate):
+            return candidate
+    return "%s (%d)" % (target, os.getpid())
+
+
+def dispose(path, dest):
+    """Move `path` into `dest`, or delete it when `dest` is empty.
+
+    Returns where it landed ("" for a deletion), or None when the disposal
+    failed — in which case the album is left exactly where it was, which is the
+    parked state.
+    """
+    try:
+        if not dest:
+            shutil.rmtree(path)
+            return ""
+        os.makedirs(dest, exist_ok=True)
+        target = _unique(os.path.join(dest, os.path.basename(os.path.normpath(path))))
+        shutil.move(path, target)
+        return target
+    except (OSError, shutil.Error):
+        return None
+
+
+def append_log(log_path, tag, path):
+    """Append one `<tag> <path>` line.
+
+    Deliberately the shape beets itself writes into its `-l` import log, so
+    Soularr's existing offset-scoped reader applies to this file unchanged.
+    """
+    parent = os.path.dirname(log_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("%s %s\n" % (tag, path))
+
+
+def default_log_path():
+    """<beets config dir>/discarded.log — beside needs_review.log and the beets
+    library, so it lands on the same persistent mount."""
+    return os.path.join(beets.config.config_dir(), "discarded.log")
+
+
+def _fsdecode(path):
+    """beets carries paths as bytes; normalise without assuming an encoding."""
+    if isinstance(path, bytes):
+        return os.fsdecode(path)
+    return path or ""
+
+
+class DiscardWeakPlugin(BeetsPlugin):
+    def __init__(self):
+        super().__init__()
+        self.config.add({
+            "enabled": False,
+            "max_distance": 0.85,
+            "no_candidates": "park",
+            "track_count": "discard",
+            "dest": "",
+            "log": "",
+            "sources": [],
+            "dry_run": False,
+        })
+        self._pending = []
+        self.register_listener("import_task_choice", self.consider)
+        self.register_listener("cli_exit", self.dispose_pending)
+
+    def _policy(self):
+        return {
+            NO_CANDIDATES: self.config["no_candidates"].as_str(),
+            TRACK_COUNT: self.config["track_count"].as_str(),
+            "max_distance": self.config["max_distance"].get(float),
+        }
+
+    def consider(self, session=None, task=None):
+        """Queue one album for disposal, if every gate agrees.
+
+        Never raises: beets calls this from inside the import pipeline, and a
+        filter must never be the reason an album fails to import. Every early
+        return leaves the album parked.
+        """
+        try:
+            if not self.config["enabled"].get(bool):
+                return
+            if task is None or not _is_album_task(task) or not is_skipped(task):
+                return
+            paths = [_fsdecode(p) for p in (getattr(task, "paths", None) or [])]
+            if len(paths) != 1:
+                # A task covering several paths is not one album folder we can
+                # dispose of as a unit. Leave it alone.
+                return
+            path = paths[0]
+            if has_sentinel(path):
+                self._log.debug("discard_weak: %s carries %s; parking", path, SENTINEL)
+                return
+            if not path_is_eligible(
+                    # as_filename(), not as_str(): confuse expands "~" and makes
+                    # the value absolute. as_str() hands back the literal
+                    # "~/Music" from a stock config, which resolves to nothing
+                    # and would leave rail 1 inert. _resolved() expands again as
+                    # a belt-and-braces measure for the `sources` entries, which
+                    # have no as_filename equivalent.
+                    path,
+                    beets.config["directory"].as_filename(),
+                    list(self.config["sources"].as_str_seq())):
+                self._log.debug("discard_weak: %s failed the path rails; parking", path)
+                return
+            if not should_discard(task, self._policy()):
+                return
+            self._pending.append((classify(task), path))
+        except Exception:
+            self._log.debug("discard_weak: decision failed", exc_info=True)
+
+    def _cfg(self):
+        """(log path, dest, dry_run). Its own method so the disposal loop can be
+        driven in tests without constructing a beets config."""
+        return (
+            self.config["log"].as_str() or default_log_path(),
+            self.config["dest"].as_str(),
+            self.config["dry_run"].get(bool),
+        )
+
+    def dispose_pending(self, lib=None, **kwargs):
+        """Act on everything `consider` queued. Runs once, after beets has
+        finished with every file in the run."""
+        pending, self._pending = self._pending, []
+        log_path, dest, dry_run = self._cfg()
+        for klass, path in pending:
+            try:
+                if dry_run:
+                    append_log(log_path, "would-" + klass, path)
+                    self._log.info("discard_weak: would discard %s (%s)", path, klass)
+                    continue
+                landed = dispose(path, dest)
+                if landed is None:
+                    self._log.warning(
+                        "discard_weak: could not dispose of %s; it stays where it "
+                        "is and will be parked as usual.", path)
+                    continue
+                append_log(log_path, klass, path)
+                self._log.info(
+                    "discard_weak: discarded %s (%s) -> %s", path, klass,
+                    landed or "deleted")
+            except Exception:
+                self._log.debug("discard_weak: disposal failed", exc_info=True)

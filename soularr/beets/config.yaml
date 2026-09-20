@@ -44,7 +44,11 @@ pluginpath: [/app/beets/pluginpath]
 # album (see beets/pluginpath/soularr_verdict.py) and changes no matching
 # behaviour. `python -m soularr.review --summary` reads its output back.
 # lyrics is the fork in beets/pluginpath/lyrics.py; see `lyrics:` below.
-plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics
+# discard_weak disposes of albums not worth a human's review (see
+# beets/pluginpath/discard_weak.py). It is INERT unless `discard_weak.enabled`
+# is set, which Soularr does from [Import] discard_weak_matches via the run-time
+# overlay — there is no `discard_weak:` block here on purpose.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
