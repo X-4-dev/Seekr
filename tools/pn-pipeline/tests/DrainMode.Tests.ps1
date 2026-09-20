@@ -73,6 +73,27 @@ Describe 'The drain flag carries a mode' {
         }
     }
 
+    It 'replaces the flag without leaving a temp file beside it' {
+        # The flag used to say only WHETHER a stop was pending; its contents now decide
+        # WHICH stop, so it is written through Write-PnFileAtomic like every other state
+        # file in this module, rather than Set-Content's truncate-then-write.
+        #
+        # HONEST LIMIT: this does not prove atomicity. The tear window is microseconds and
+        # a test hammering it passed against the unfixed writer, so there is no test here
+        # that can fail for the right reason. What it does hold is the observable part --
+        # the replace round-trips and cleans up after itself -- and the atomicity rests on
+        # reusing the audited helper rather than on this test.
+        InModuleScope PnPipeline -Parameters @{ c = $script:mcfg } {
+            param($c)
+            Set-PnDrainRequested -Config $c -Requested $true -Mode 'batch'
+            Set-PnDrainRequested -Config $c -Requested $true -Mode 'phase'
+
+            Get-PnDrainMode -Config $c | Should -Be 'phase'
+            @(Get-ChildItem -LiteralPath $c.StateDir -Filter '*.tmp' -Force).Count |
+                Should -Be 0 -Because 'an atomic replace removes its own temp'
+        }
+    }
+
     It 'has no mode once it is cleared' {
         InModuleScope PnPipeline -Parameters @{ c = $script:mcfg } {
             param($c)
@@ -432,6 +453,42 @@ Describe 'pn-control.ps1 stop through powershell.exe -File' {
         $r = Invoke-Control -Arguments @('status', '-ConfigPath', $script:spath)
         $r.ExitCode | Should -Be 0 -Because $r.Text
         $r.Text | Should -Match 'STOPPING - a batch stop is pending'
+    }
+
+    It 'says a pending stop cannot complete while the pipeline is disabled' {
+        # DISABLED + a pending stop NEVER exits: the loop tests the enabled flag at the top
+        # of the tick and never reaches the stop check -- the interaction this script's own
+        # header calls the most important one in it. Saying STOPPING here was a confident
+        # falsehood, and it contradicted the IDLE line printed underneath it.
+        #
+        # Re-enabling is NOT a way out, and must not be offered as one: `enable` clears the
+        # flag, so it ends the stop rather than letting it complete.
+        $null = Invoke-Control -Arguments @('stop', '-NoWait', '-ConfigPath', $script:spath)
+        Invoke-PnCommand -ConfigPath $script:spath -Command 'disable' | Out-Null
+
+        $r = Invoke-Control -Arguments @('status', '-ConfigPath', $script:spath)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'STUCK - a batch stop is pending'
+        $r.Text | Should -Not -Match 'STOPPING'
+        $r.Text | Should -Match 'stop -Now'
+    }
+
+    It 'says how to land a pending batch stop sooner, not only how to cancel it' {
+        # After a plain `stop` turns out to mean four more hours, the likelier question is
+        # "can I have it sooner" rather than "can I take it back".
+        $null = Invoke-Control -Arguments @('stop', '-NoWait', '-ConfigPath', $script:spath)
+        $r = Invoke-Control -Arguments @('status', '-ConfigPath', $script:spath)
+        $r.Text | Should -Match 'stop -Phase'
+    }
+
+    It 'tells a disabled pipeline to re-issue the stop, not merely to re-enable' {
+        # The refusal predates the two stops and has the same inaccuracy: `enable` clears
+        # the flag, so re-enabling alone leaves a running pipeline with no stop pending.
+        Invoke-PnCommand -ConfigPath $script:spath -Command 'disable' | Out-Null
+        $r = Invoke-Control -Arguments @('stop', '-NoWait', '-ConfigPath', $script:spath)
+        $r.Text | Should -Match 'DISABLED'
+        $r.Text | Should -Match 're-issue|then stop again'
+        Get-Mode | Should -Be 'none' -Because 'the refusal must not leave a stop pending'
     }
 
     It 'waits the batch ceiling for a batch stop and the drain wait for a phase stop' {

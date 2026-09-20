@@ -521,8 +521,29 @@ function Show-PnState {
     # the phase named below, a batch stop after the ship. An extra line rather than a branch,
     # so the WORKING/IDLE verdict underneath still says what it is doing meanwhile.
     if ($proc.Count -gt 0 -and $st.Draining) {
-        $when = if ($st.DrainMode -eq 'phase') { 'when the current phase returns' } else { 'at the end of the batch in flight' }
-        Write-Host ("  STOPPING - a {0} stop is pending; the watcher exits {1}. Cancel it with: .\pn-control.ps1 start" -f $st.DrainMode, $when)
+        if (-not $st.Enabled) {
+            # DISABLED + a pending stop NEVER exits -- the loop tests the enabled flag at
+            # the top of the tick and never reaches the stop check. This line said STOPPING
+            # regardless, which was a confident falsehood about a watcher that was going to
+            # sleep there for ever, and it contradicted the IDLE verdict below it.
+            #
+            # Re-enabling is NOT offered as the way out, however much it reads like one:
+            # `enable` CLEARS the flag, so it ends the stop instead of letting it complete.
+            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)
+            Write-Warning '    Kill it:  .\pn-control.ps1 stop -Now      Or: start (which CLEARS the stop), then stop again.'
+        }
+        else {
+            $when = if ($st.DrainMode -eq 'phase') { 'when the current phase returns' } else { 'at the end of the batch in flight' }
+            Write-Host ("  STOPPING - a {0} stop is pending; the watcher exits {1}." -f $st.DrainMode, $when)
+            # SOONER, not just cancel: after a plain `stop` turns out to mean another four
+            # hours of mastering, that is the likelier question.
+            if ($st.DrainMode -eq 'batch') {
+                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'
+            }
+            else {
+                Write-Host '    Sooner:  stop -Now (at once)   Cancel:  start'
+            }
+        }
     }
 
     $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
@@ -885,10 +906,14 @@ switch ($Action) {
         }
 
         if (-not $st.Enabled) {
-            Write-Warning 'The pipeline is DISABLED, so a drain can never complete: the loop tests the'
-            Write-Warning 'enabled flag first and never reaches the drain check, so the watcher sleeps'
-            Write-Warning 'forever instead of exiting. Either re-enable it so the drain can run, or use:'
-            Write-Warning '    .\pn-control.ps1 stop -Now'
+            # "Re-enable it so the drain can run" was not quite true, and the untrue half
+            # is the half an operator acts on: `enable` CLEARS the flag, so re-enabling
+            # alone leaves a running pipeline with no stop pending. It takes both steps.
+            Write-Warning 'The pipeline is DISABLED, so a stop can never complete: the loop tests the'
+            Write-Warning 'enabled flag first and never reaches the stop check, so the watcher sleeps'
+            Write-Warning 'forever instead of exiting. Nothing was requested. Either:'
+            Write-Warning '    .\pn-control.ps1 start   and then stop again  (start clears any pending stop)'
+            Write-Warning '    .\pn-control.ps1 stop -Now                    (kill the watcher now)'
             [void](Show-PnState)
             break
         }

@@ -59,9 +59,17 @@ function Set-PnDrainRequested {
         if (-not (Test-Path -LiteralPath $Config.StateDir)) {
             New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
         }
-        # Mode FIRST, timestamp second: the reader takes line one, so a file truncated
-        # mid-write still answers the question that decides behaviour.
-        Set-Content -LiteralPath $path -Value @($Mode, (Get-Date).ToString('o')) -Encoding UTF8
+        # ATOMIC, like every other state file here (budget, fleet cache, claim slot,
+        # assemble state). It did not have to be while the flag meant only "a stop is
+        # pending": existence is not tearable. Its CONTENTS now decide WHICH stop, and
+        # Set-Content truncates before it writes -- so a reader landing in that window saw
+        # an empty file, which resolves to 'phase', and a phase boundary landing there
+        # would have stopped the watcher mid-batch on a batch stop. Microseconds wide and
+        # never observed; removed rather than reasoned about, since the helper is right here.
+        #
+        # Mode FIRST, timestamp second, so the line that decides behaviour is the one the
+        # reader takes.
+        Write-PnFileAtomic -Path $path -Content (($Mode, (Get-Date).ToString('o')) -join [Environment]::NewLine)
     }
     else {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }

@@ -1004,7 +1004,10 @@ Specifically:
   `status` names whichever is pending: `Draining  True (batch stop pending)`.
 - **`disable` together with a pending stop never exits.** A disabled watcher never reaches
   the drain check. `pn-control.ps1 stop` refuses to request one on a disabled pipeline for
-  this reason.
+  this reason, and if a pipeline is disabled while a stop is already pending, `status` says
+  `STUCK` rather than promising an exit that cannot come. Re-enabling is not the way out of
+  that: `enable` **clears** the pending stop, so it takes `start` and then `stop` again — or
+  `stop -Now`.
 - **`stop -Now`** loses nothing permanently, because the manifest resumes at its last
   phase. But it can leave Platinum Notes mid-batch, and the next Stage then quarantines
   those outputs as orphaned. Prefer `stop` or `stop -Phase`.
