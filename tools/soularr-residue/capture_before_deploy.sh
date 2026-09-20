@@ -125,16 +125,31 @@ if [ -s "$SL" ]; then
         | sort | uniq -c | sort -rn | head -20 | tee -a "$SUMMARY"
     say ""
 
-    say "--- 1b. ghost transfers BEING BORN (corroborating, not conclusive) ---"
-    # A file cancelled while its slskd ENQUEUE task was still running, i.e. it
-    # never left 'Queued, Locally'. NOT a reliable tell on its own: slskd says
-    # "A task was canceled." on shutdown too (see slskd_ops.py's
-    # SHUTDOWN_EXCEPTION notes). The ghost is this line paired with a LATE
-    # "Task for enqueue of <same file> ... completed successfully" and no state
-    # past 'Queued, Locally'. Context is printed so you can check that pairing.
-    say "count of 'A task was canceled.': $(grep -c 'A task was canceled\.' "$SL")"
-    say "count of 'The operation was canceled.' (ordinary cancels, for scale): $(grep -c 'The operation was canceled\.' "$SL")"
-    grep -B3 -A3 "A task was canceled\." "$SL" | cut -c1-260 > "$OUT/12-ghosts-born.txt"
+    say "--- 1b. ghost transfers BEING BORN ---"
+    # A file cancelled while its slskd ENQUEUE task was still running, so it never
+    # left 'Queued, Locally' and slskd's own store never recorded it.
+    #
+    # THE DISCRIMINATOR IS THE STACK FRAME, NOT THE MESSAGE. "A task was canceled."
+    # on its own is badly overloaded -- measured across three stacks it also
+    # appears in ordinary retry-exhaustion AggregateExceptions ("Read error:
+    # Remote connection closed ... (A task was canceled.)") and in the
+    # Completed, Cancelled marker that slskd_ops' REENQUEUE_GRACE handles on an
+    # slskd restart. Only a TaskCanceledException raised inside
+    #   slskd.Transfers.Downloads.DownloadService...EnqueueAsync
+    # means the cancel landed in the enqueue path, which is what strands the
+    # transfer. Counting the bare message instead overstates this by ~10x.
+    say "ghost births (cancelled inside EnqueueAsync): $(grep -c 'EnqueueAsync' "$SL")"
+    say "  for scale, the overloaded message:"
+    say "    'A task was canceled.'      $(grep -c 'A task was canceled\.' "$SL")"
+    say "    'The operation was canceled.' $(grep -c 'The operation was canceled\.' "$SL")"
+    # The ERR line just above each frame names the file and peer. Ghosts arrive in
+    # BATCHES -- up to 12 files of one album at once -- because a mass-cancel races
+    # the whole enqueue batch, so an album can be left permanently ungrabbable from
+    # that peer, not merely one track short.
+    grep -B3 -A1 "EnqueueAsync" "$SL" | cut -c1-260 > "$OUT/12-ghosts-born.txt"
+    grep -B3 "EnqueueAsync" "$SL" \
+        | sed -n 's/.*Download of \(.*\) from \(user \)\?\([^ ]*\) failed: A task was canceled.*/\3/p' \
+        | sort | uniq -c | sort -rn | head -20 | tee -a "$SUMMARY"
     say ""
 
     say "--- 1c. transfers left without a terminal state ---"
