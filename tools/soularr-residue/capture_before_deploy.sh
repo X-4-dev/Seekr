@@ -129,16 +129,33 @@ if [ -s "$SL" ]; then
     # A file cancelled while its slskd ENQUEUE task was still running, so it never
     # left 'Queued, Locally' and slskd's own store never recorded it.
     #
-    # THE DISCRIMINATOR IS THE STACK FRAME, NOT THE MESSAGE. "A task was canceled."
-    # on its own is badly overloaded -- measured across three stacks it also
-    # appears in ordinary retry-exhaustion AggregateExceptions ("Read error:
-    # Remote connection closed ... (A task was canceled.)") and in the
-    # Completed, Cancelled marker that slskd_ops' REENQUEUE_GRACE handles on an
-    # slskd restart. Only a TaskCanceledException raised inside
-    #   slskd.Transfers.Downloads.DownloadService...EnqueueAsync
-    # means the cancel landed in the enqueue path, which is what strands the
-    # transfer. Counting the bare message instead overstates this by ~10x.
-    say "ghost births (cancelled inside EnqueueAsync): $(grep -c 'EnqueueAsync' "$SL")"
+    # IT TAKES BOTH SIGNALS, AND NEITHER ALONE WILL DO.
+    #
+    #  * "A task was canceled." on its own is badly overloaded: it also appears in
+    #    ordinary retry-exhaustion AggregateExceptions ("Read error: Remote
+    #    connection closed ... (A task was canceled.)") and in the
+    #    Completed, Cancelled marker slskd_ops' REENQUEUE_GRACE handles on a
+    #    restart.
+    #  * An EnqueueAsync frame on its own is just as bad -- slskd prints it in the
+    #    stack trace of ANY failed enqueue. Measured live on a healthy test stack:
+    #    115 EnqueueAsync frames against ZERO cancellations. An earlier version of
+    #    this script counted the frame alone and would have reported 115 ghosts on
+    #    a stack that created none.
+    #
+    # A ghost is the CONJUNCTION: a TaskCanceledException whose stack reaches
+    # EnqueueAsync, i.e. the cancel landed in the enqueue path. Matched by
+    # proximity rather than by the exact frame, because the compiler-generated
+    # name (DisplayClass44_4 / b__11 on the production stacks, DisplayClass35_4 /
+    # b__10 on the test stack) changes between slskd builds.
+    #
+    # Validated both ways: 0 on a live healthy stack, and 2 / 10 / 24 on the three
+    # 2026-09-20 production captures, matching the counts derived by hand.
+    say "ghost births (a cancel that landed inside EnqueueAsync): $(awk '
+        /A task was canceled\./ { since = 0; armed = 1; next }
+        armed { since++; if (since > 4) armed = 0 }
+        armed && /EnqueueAsync/ { n++; armed = 0 }
+        END { print n + 0 }' "$SL")"
+    say "  (bare EnqueueAsync frames, NOT ghosts on their own): $(grep -c 'EnqueueAsync' "$SL")"
     say "  for scale, the overloaded message:"
     say "    'A task was canceled.'      $(grep -c 'A task was canceled\.' "$SL")"
     say "    'The operation was canceled.' $(grep -c 'The operation was canceled\.' "$SL")"
@@ -146,10 +163,22 @@ if [ -s "$SL" ]; then
     # BATCHES -- up to 12 files of one album at once -- because a mass-cancel races
     # the whole enqueue batch, so an album can be left permanently ungrabbable from
     # that peer, not merely one track short.
-    grep -B3 -A1 "EnqueueAsync" "$SL" | cut -c1-260 > "$OUT/12-ghosts-born.txt"
-    grep -B3 "EnqueueAsync" "$SL" \
-        | sed -n 's/.*Download of \(.*\) from \(user \)\?\([^ ]*\) failed: A task was canceled.*/\3/p' \
-        | sort | uniq -c | sort -rn | head -20 | tee -a "$SUMMARY"
+    # Same conjunction, keeping the ERR line that names the file and peer. Note
+    # the TWO arming rules: the "Download of ... failed:" line is the only one
+    # that may set `buf`, because the TaskCanceledException line immediately below
+    # it ALSO says "A task was canceled." and a single rule would overwrite the
+    # ERR line with it -- leaving every birth correctly counted but unattributable
+    # to a file or a peer.
+    awk '/Download of .* failed: A task was canceled\./ { buf = $0; since = 0; armed = 1; next }
+         /A task was canceled\./                        { since = 0; armed = 1; next }
+         armed { since++; if (since > 4) armed = 0 }
+         armed && /EnqueueAsync/ { if (buf != "") { print buf; print "    " $0 }; armed = 0 }' \
+        "$SL" | cut -c1-260 > "$OUT/12-ghosts-born.txt"
+    # Ghosts arrive in BATCHES -- 12 files of one album from one peer on
+    # downloader3 -- because a mass cancel races a whole enqueue, so an album can
+    # be left permanently ungrabbable from that peer rather than one track short.
+    sed -n 's/.*Download of .* from \(user \)\?\([^ ]*\) failed: A task was canceled.*/\2/p' \
+        "$OUT/12-ghosts-born.txt" | sort | uniq -c | sort -rn | head -20 | tee -a "$SUMMARY"
     say ""
 
     say "--- 1c. transfers left without a terminal state ---"
