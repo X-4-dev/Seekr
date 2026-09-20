@@ -193,7 +193,17 @@ def _transfer_is_finished(file, exc):
         return True
     try:
         record = soularr.slskd.transfers.get_download(file["username"], file["id"])
-    except Exception:
+    except Exception as read_exc:
+        # A 404 here is an ANSWER, not a failure: slskd no longer holds the
+        # transfer. It arrives as an exception because slskd answers a missing
+        # transfer with an empty body and slskd_api installs a session-wide
+        # raise_for_status hook (measured live 2026-09-20). _download_is_missing's
+        # own slow probe goes through that same hooked session, so it can never
+        # observe the 404 either -- only its fast path, reading the status off the
+        # cancel's own exception, sees one. This must not depend on which fired.
+        response = getattr(read_exc, "response", None)
+        if getattr(response, "status_code", None) == 404:
+            return True
         logger.debug(
             f"Could not re-read {file['filename']} after a failed cancel; "
             f"treating it as still live", exc_info=True)

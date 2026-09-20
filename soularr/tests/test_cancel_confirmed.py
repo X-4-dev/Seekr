@@ -100,6 +100,32 @@ class TestACancelThatRaised:
 
         assert not (dl_dir / "a.flac").exists()
 
+    def test_a_re_read_that_404s_means_gone_and_is_safe_to_delete(
+            self, s, mock_slskd, dl_dir, monkeypatch):
+        # Measured live: slskd answers a nonexistent transfer with 404 and an
+        # EMPTY body, and slskd_api installs a session-wide raise_for_status hook
+        # -- so the re-read RAISES rather than returning anything. That 404 still
+        # means slskd no longer holds the transfer, so the file is safe to delete.
+        #
+        # _download_is_missing's own slow probe cannot see this: it goes through
+        # the same hooked session, so it raises and reports "not missing". Its
+        # fast path (exc.response.status_code) covers the real cancel_download
+        # failure, but this function must not depend on which of the two fired.
+        class _Resp:
+            status_code = 404
+
+        class _Gone(Exception):
+            response = _Resp()
+
+        _write(dl_dir, "a.flac")
+        mock_slskd.transfers.cancel_download.side_effect = RuntimeError("500")
+        monkeypatch.setattr(soularr.slskd_ops, "_download_is_missing", lambda file, exc: False)
+        mock_slskd.transfers.get_download.side_effect = _Gone()
+
+        s.cancel_and_delete([_file()])
+
+        assert not (dl_dir / "a.flac").exists()
+
     def test_an_unreadable_slskd_keeps_the_bytes(
             self, s, mock_slskd, dl_dir, monkeypatch):
         # Cancel failed AND the state cannot be read. We do not know whether slskd
