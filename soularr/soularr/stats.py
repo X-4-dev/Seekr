@@ -33,7 +33,7 @@ import soularr
 logger = logging.getLogger("soularr")
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Wall-clock windows the /api/stats read API buckets by (rolling back from now).
 # "all" means no cutoff (lifetime). Unknown windows fall back to DEFAULT_WINDOW.
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS runs (
     deferred_count       INTEGER,
     needs_review_count   INTEGER,
     duplicate_count      INTEGER,
+    discarded_count      INTEGER,
     bytes_downloaded     INTEGER,
     search_seconds       REAL,
     monitor_seconds      REAL,
@@ -159,6 +160,12 @@ _OUTCOME_COLUMNS = {
     # import was skipped and the album diverted to duplicates_dir. This is a
     # download that was paid for and thrown away -- the wasted-bandwidth signal.
     "duplicate": "duplicate_count",
+    # beets backend: downloaded fine, but the best match was not worth a
+    # human's review, so the discard plugin disposed of it. Like `duplicate`
+    # this is bandwidth that was paid for and thrown away -- and unlike
+    # `needs_review` there is no folder left to find it in, so the count here
+    # is the only record that it happened.
+    "discarded": "discarded_count",
 }
 
 # EVERY outcome string written by stats_record_grab / stats_record_wanted must be
@@ -398,6 +405,9 @@ def init_stats_db(path):
     # the history reads correctly rather than as a run of zeros.
     if "duplicate_count" not in existing:
         conn.execute("ALTER TABLE runs ADD COLUMN duplicate_count INTEGER")
+    # v3 -> v4: same treatment for discarded_count.
+    if "discarded_count" not in existing:
+        conn.execute("ALTER TABLE runs ADD COLUMN discarded_count INTEGER")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
     return conn
@@ -699,6 +709,9 @@ def stats_recent_runs(db, limit=50):
         "COALESCE(r.duplicate_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'duplicate')"
         ") AS duplicate_count, "
+        "COALESCE(r.discarded_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'discarded')"
+        ") AS discarded_count, "
         "COALESCE(r.bytes_downloaded, "
         "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS bytes_downloaded, "
@@ -733,6 +746,11 @@ def stats_totals(db, cutoff=None):
         # counted as "failed".
         "(SELECT COUNT(*) FROM albums WHERE outcome = 'needs_review' "
         "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS needs_review, "
+        # discarded: also a successful download, and also not "failed" — but
+        # unlike needs_review no folder is left anywhere, so this count is the
+        # only surviving record that the album was ever here.
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'discarded' "
+        "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS discarded, "
         "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported' "
         "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS bytes_downloaded",
         {"cutoff": cutoff},

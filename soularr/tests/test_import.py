@@ -1550,3 +1550,64 @@ class TestBeetsRecovery:
         out = s.recover_pending_imports(loaded)
         assert seen == [True]
         assert out == {}
+
+
+# --------------------------------------------------------------------------- #
+# The "discarded" outcome
+# --------------------------------------------------------------------------- #
+def _discard_album(files=None):
+    """A grab_list entry shaped the way _import_with_beets reads one."""
+    return {
+        "album_id": 8412, "title": "Album", "artist": "Artist",
+        "year": "2020", "filetype": "flac", "track_count": 1,
+        "files": list(files or []),
+    }
+
+
+class TestDiscardedAccounting:
+    def _wire(self, s, monkeypatch, outcome="discarded"):
+        """Stub everything around _import_with_beets and report what it did."""
+        seen = {"parked": [], "recorded": [], "dropped": [], "cleared": []}
+        monkeypatch.setattr(s, "beets_import_album",
+                            lambda *a, **kw: outcome)
+        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
+        monkeypatch.setattr(s, "park_album_for_review",
+                            lambda *a: seen["parked"].append(a) or "/review/A")
+        monkeypatch.setattr(s.importer, "_drop_from_wanted",
+                            lambda ad, why: seen["dropped"].append(why))
+        monkeypatch.setattr(s, "stats_record_grab",
+                            lambda ad, outcome, **kw: seen["recorded"].append(outcome))
+        monkeypatch.setattr(s, "clear_search_denylist_entry",
+                            lambda aid: seen["cleared"].append(aid))
+        monkeypatch.setattr(s.importer, "record_import_success", lambda: None)
+        return seen
+
+    def test_discarded_album_is_dropped_from_wanted_and_not_parked(
+            self, s, monkeypatch, tmp_path):
+        seen = self._wire(s, monkeypatch)
+        s.delete_discards = True
+        s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
+        assert seen["parked"] == []          # the whole point: never reviewed
+        assert seen["recorded"] == ["discarded"]
+        assert seen["dropped"] and "discard" in seen["dropped"][0]
+
+    def test_the_search_denylist_tally_is_cleared(self, s, monkeypatch, tmp_path):
+        # The download itself succeeded; only the match failed. Same clearing
+        # every other terminal beets outcome does.
+        seen = self._wire(s, monkeypatch)
+        s.delete_discards = True
+        s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
+        assert seen["cleared"] == [8412]
+
+    def test_a_needs_review_album_still_parks(self, s, monkeypatch, tmp_path):
+        # Guards the guard: the discard branch must not have swallowed the
+        # parking path it sits next to.
+        seen = self._wire(s, monkeypatch, outcome="needs_review")
+        s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
+        assert seen["parked"]
+        assert seen["recorded"] == ["needs_review"]
+
+
+class TestDiscardedOutcomeColumn:
+    def test_discarded_has_a_runs_column(self, s):
+        assert s.stats._OUTCOME_COLUMNS["discarded"] == "discarded_count"

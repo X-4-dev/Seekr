@@ -920,12 +920,16 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     """
     Beets import tail: run `beet import -q` on the staged folder and account the
     outcome. A confident match is moved+tagged into processed_dir by beets itself; a
-    weak/no match is parked in needs_review_dir for a later manual `beet import`.
+    weak/no match is parked in needs_review_dir for a later manual `beet import`;
+    an already-owned album is diverted as a duplicate; and, when [Import]
+    discard_weak_matches is on, an album whose only candidates were unrelated
+    releases has already been disposed of by the `discard_weak` beets plugin.
 
-    In BOTH outcomes the album is dropped from the wanted list: the download itself
-    succeeded, so re-fetching it can't improve a metadata match — the review folder
-    is the to-do queue, not the wanted list. A hard beets failure (RuntimeError) is
-    left to propagate so the album stays journaled "importing" and is retried.
+    In EVERY one of those outcomes the album is dropped from the wanted list: the
+    download itself succeeded, so re-fetching it can't improve a metadata match —
+    the review folder is the to-do queue, not the wanted list. A hard beets
+    failure (RuntimeError) is left to propagate so the album stays journaled
+    "importing" and is retried.
     """
     # Files a prior interrupted run's beets import already moved into the library are
     # exempt from the completeness check, so this album can legitimately reach beets
@@ -1002,6 +1006,33 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         soularr.clear_search_denylist_entry(album_data["album_id"])
         record_import_success()
         _drop_from_wanted(album_data, "already in the beets library")
+        return
+    if outcome == "discarded":
+        # The discard plugin judged this album not worth a human's review and
+        # disposed of it during the run. Terminal, like every other outcome
+        # here: the download succeeded and re-fetching it cannot improve a
+        # metadata match. Deliberately NOT parked — the whole point is that the
+        # review queue should hold only albums where reviewing changes
+        # something.
+        #
+        # No scope-dir cleanup here on purpose: _remove_scope_dir already runs
+        # unconditionally in this function's caller once the tail returns, so
+        # the emptied .staging/<album_id>/ is cleared for a discarded album
+        # exactly as it is for a parked one.
+        logger.warning(
+            f"Discarded (not worth reviewing): {album_data['artist']} - "
+            f"{album_data['title']} ({release_type}) was downloaded, found no "
+            f"usable MusicBrainz match, and was "
+            + ("deleted" if soularr.delete_discards
+               else f"moved to {soularr.discard_dir}")
+            + f". It stays out of the review queue. If this album IS one you "
+            f"want, raise [Import] discard_max_distance or turn off "
+            f"discard_track_count, and re-add it."
+        )
+        soularr.stats_record_grab(album_data, "discarded")
+        soularr.clear_search_denylist_entry(album_data["album_id"])
+        record_import_success()
+        _drop_from_wanted(album_data, "discarded as not worth reviewing")
         return
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
