@@ -352,7 +352,8 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 .\pn-pipeline.ps1 status            # enabled? which batch, which phase, how many albums
 .\pn-pipeline.ps1 enable            # start processing
 .\pn-pipeline.ps1 disable           # stop; the loop then does nothing at all, no network
-.\pn-pipeline.ps1 drain             # finish the current batch, then exit cleanly
+.\pn-pipeline.ps1 drain             # finish the batch in flight, then exit cleanly
+.\pn-pipeline.ps1 drain -Phase      # exit when the current phase returns, holding the batch
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
 .\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint

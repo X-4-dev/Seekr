@@ -13,10 +13,22 @@
             cleared, so a plain start after "run N batches" runs without a limit; a budget
             with batches left is kept. -Batches N sets a new budget instead.
 
-    stop    Request a drain: the watcher stops when its current PHASE returns (the batch
-            resumes at that phase on the next start) and the process exits. Waits for it
-            to exit by default; -NoWait returns at once, -Now kills it instead. With no
-            watcher running it only disables the pipeline.
+    stop    Request a stop, of which there are THREE, in order of how much work they let
+            finish:
+
+              stop           finish the BATCH in flight -- every remaining phase, including
+                             the ship -- and stop before assembling another. Hours, if
+                             Platinum Notes has just started mastering. The default since
+                             2.44.0.
+              stop -Phase    stop when the current PHASE returns, holding the batch there;
+                             it resumes at that phase on the next start. This is what a
+                             plain `stop` did before 2.44.0. -Stage means the same thing.
+              stop -Now      kill the watcher. Immediate, and it can leave Platinum Notes
+                             mid-batch.
+
+            The first two wait for the watcher to exit by default and -NoWait returns at
+            once; neither is a timeout on the stop itself. With no watcher running, stop
+            only disables the pipeline.
 
     status  Everything `pn-pipeline.ps1 status` reports, plus whether a watcher is
             actually running, its heartbeat, what the scheduled task thinks, the batch's
@@ -50,19 +62,34 @@
     mid-batch with files in the staging trees, which the next Stage quarantines as orphaned
     output. Prefer a plain `stop`.
 
+.PARAMETER Phase
+    stop only. Stop when the current PHASE returns instead of at the end of the batch,
+    holding the batch where it is; it resumes at that phase on the next start. This is what
+    a plain `stop` did before 2.44.0, and it is the stop to use when you need the box back
+    without killing Platinum Notes mid-master. -Stage is an alias for it.
+
+    It is not a timeout either: if the current phase is 'process', Platinum Notes is
+    mastering and a phase stop still waits for that to finish. Only -Now is immediate.
+
 .PARAMETER NoWait
-    stop only. Request the drain and return immediately, instead of waiting for the
-    watcher to exit. The drain still happens; you just are not told when it finishes.
+    stop only. Request the stop and return immediately, instead of waiting for the
+    watcher to exit. The stop still happens; you just are not told when it finishes.
 
 .PARAMETER Wait
     Accepted and ignored: waiting is the default. Kept so existing notes and scripts
     do not break. Passed together with -NoWait, -NoWait wins.
 
 .PARAMETER TimeoutMinutes
-    stop only. How long to wait for the watcher to exit, up to 10080 (7 days). Omitted or
-    0, it is DrainWaitMinutes from config.psd1, itself defaulting to 60. It bounds only how
-    long this command WATCHES. It is not a timeout on the drain: when it expires nothing is
-    cancelled, the drain flag stays set, and the watcher still exits when its phase returns.
+    stop only. How long to wait for the watcher to exit, up to 10080 (7 days). Omitted or 0,
+    the default comes from config.psd1 and depends on which stop was asked for, because they
+    are waits for very different things:
+
+      stop           PnBatchCeilingHours (12 h), the pipeline's own bound on a batch.
+      stop -Phase    DrainWaitMinutes (60), sized for one phase returning.
+
+    It bounds only how long this command WATCHES. It is not a timeout on the stop: when it
+    expires nothing is cancelled, the flag stays set, and the watcher still stops where the
+    stop said it would.
 
 .PARAMETER Batches
     budget: set the budget to N more batches, counted from now. start: the same, then start --
@@ -127,19 +154,26 @@
 .EXAMPLE
     .\pn-control.ps1 stop
 
-    Drain: the watcher stops when its current phase returns, and this waits up to
-    DrainWaitMinutes for it to exit. The batch resumes at that phase on the next start.
+    Finish the batch in flight -- master it, ship it, tidy up -- then stop before assembling
+    another. Waits up to PnBatchCeilingHours for the watcher to exit; Ctrl+C stops the
+    waiting, not the pipeline.
+
+.EXAMPLE
+    .\pn-control.ps1 stop -Phase
+
+    Stop when the current phase returns, holding the batch there for the next start. What a
+    plain `stop` did before 2.44.0. -Stage is the same thing.
 
 .EXAMPLE
     .\pn-control.ps1 stop -TimeoutMinutes 240
 
-    Drain, and wait up to 4 hours for the watcher to exit -- for example while Platinum Notes
-    is mastering a large batch.
+    Stop at the end of the batch, and wait up to 4 hours for the watcher to exit -- a shorter
+    leash than PnBatchCeilingHours, or a longer one than a -Phase stop's default.
 
 .EXAMPLE
     .\pn-control.ps1 stop -NoWait
 
-    Request the drain and return at once. The watcher keeps running until its phase returns.
+    Request the stop and return at once. The watcher keeps running until the batch is done.
 
 .EXAMPLE
     .\pn-control.ps1 stop -Now
@@ -219,6 +253,10 @@ param(
     [string]$Action,
 
     [switch]$Now,
+    # stop: the PHASE stop -- what a plain `stop` did before 2.44.0. -Stage is the same
+    # switch under the name an operator is likelier to reach for.
+    [Alias('Stage')]
+    [switch]$Phase,
     # Waiting is the DEFAULT for stop. -Wait is still accepted so existing notes and
     # scripts keep working; it is now a no-op. -NoWait is the opt-out.
     [switch]$Wait,
@@ -347,7 +385,11 @@ function Show-PnState {
 
     Write-Host 'pipeline:'
     Write-Host ("  {0,-12} {1}" -f 'Enabled',  $st.Enabled)
-    Write-Host ("  {0,-12} {1}" -f 'Draining', $st.Draining)
+    # WHICH stop is pending, not merely that one is: 'batch' has hours of work left to do
+    # and 'phase' stops at the end of the one it is in, and an operator watching a pipeline
+    # that is still shipping needs to be able to tell those apart.
+    Write-Host ("  {0,-12} {1}" -f 'Draining', $(
+        if ($st.Draining) { "True ($($st.DrainMode) stop pending)" } else { $st.Draining }))
     Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $st.BudgetActive -Remaining $st.BudgetRemaining -Allotted $st.BudgetAllotted))
     Write-Host ("  {0,-12} {1}" -f 'BatchId',  $(if ($st.BatchId) { $st.BatchId } else { '(none)' }))
     Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
@@ -472,6 +514,38 @@ function Show-PnState {
 
     # ---- verdict: one line an operator can act on ----
     Write-Host 'verdict:'
+
+    # A STOP ALREADY ASKED FOR, said before anything else, because a watcher on its way out
+    # looks exactly like one that is not: same pid, same phase, same progress. Which stop it
+    # is decides how long the rest of the line stays true -- a phase stop lands at the end of
+    # the phase named below, a batch stop after the ship. An extra line rather than a branch,
+    # so the WORKING/IDLE verdict underneath still says what it is doing meanwhile.
+    if ($proc.Count -gt 0 -and $st.Draining) {
+        if (-not $st.Enabled) {
+            # DISABLED + a pending stop NEVER exits -- the loop tests the enabled flag at
+            # the top of the tick and never reaches the stop check. This line said STOPPING
+            # regardless, which was a confident falsehood about a watcher that was going to
+            # sleep there for ever, and it contradicted the IDLE verdict below it.
+            #
+            # Re-enabling is NOT offered as the way out, however much it reads like one:
+            # `enable` CLEARS the flag, so it ends the stop instead of letting it complete.
+            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)
+            Write-Warning '    Kill it:  .\pn-control.ps1 stop -Now      Or: start (which CLEARS the stop), then stop again.'
+        }
+        else {
+            $when = if ($st.DrainMode -eq 'phase') { 'when the current phase returns' } else { 'at the end of the batch in flight' }
+            Write-Host ("  STOPPING - a {0} stop is pending; the watcher exits {1}." -f $st.DrainMode, $when)
+            # SOONER, not just cancel: after a plain `stop` turns out to mean another four
+            # hours of mastering, that is the likelier question.
+            if ($st.DrainMode -eq 'batch') {
+                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'
+            }
+            else {
+                Write-Host '    Sooner:  stop -Now (at once)   Cancel:  start'
+            }
+        }
+    }
+
     $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
     if ($proc.Count -eq 0 -and $budgetSpent) {
         Write-Host '  STOPPED - batch budget spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N, or budget -Add N)'
@@ -663,7 +737,7 @@ switch ($Action) {
     }
 
     'start' {
-        if ($Now -or $Wait -or $NoWait) { Write-Warning '-Now, -Wait and -NoWait apply to stop only; ignored.' }
+        if ($Now -or $Wait -or $NoWait -or $Phase) { Write-Warning '-Now, -Phase, -Wait and -NoWait apply to stop only; ignored.' }
 
         # THE BATCH BUDGET, before anything else is touched. -Batches sets it.
         #
@@ -796,7 +870,13 @@ switch ($Action) {
         $st = Invoke-PnCommand -ConfigPath $configPath -Command 'status'
         $proc = Get-PnWatcherProcess
 
+        # WHICH STOP. Plain `stop` finishes the batch in flight; -Phase (alias -Stage) stops
+        # when the current phase returns, which is what a plain `stop` did before 2.44.0.
+        # -Now is neither: it kills the watcher, and nothing below this line applies to it.
+        $drainMode = if ($Phase) { 'phase' } else { 'batch' }
+
         if ($Now) {
+            if ($Phase) { Write-Warning '-Phase and -Now are contradictory; -Now wins and the watcher is killed.' }
             if ($PSCmdlet.ShouldProcess('pipeline', 'disable and kill the watcher')) {
                 Invoke-PnCommand -ConfigPath $configPath -Command 'disable' | Out-Null
                 Write-Host 'disabled'
@@ -826,30 +906,42 @@ switch ($Action) {
         }
 
         if (-not $st.Enabled) {
-            Write-Warning 'The pipeline is DISABLED, so a drain can never complete: the loop tests the'
-            Write-Warning 'enabled flag first and never reaches the drain check, so the watcher sleeps'
-            Write-Warning 'forever instead of exiting. Either re-enable it so the drain can run, or use:'
-            Write-Warning '    .\pn-control.ps1 stop -Now'
+            # "Re-enable it so the drain can run" was not quite true, and the untrue half
+            # is the half an operator acts on: `enable` CLEARS the flag, so re-enabling
+            # alone leaves a running pipeline with no stop pending. It takes both steps.
+            Write-Warning 'The pipeline is DISABLED, so a stop can never complete: the loop tests the'
+            Write-Warning 'enabled flag first and never reaches the stop check, so the watcher sleeps'
+            Write-Warning 'forever instead of exiting. Nothing was requested. Either:'
+            Write-Warning '    .\pn-control.ps1 start   and then stop again  (start clears any pending stop)'
+            Write-Warning '    .\pn-control.ps1 stop -Now                    (kill the watcher now)'
             [void](Show-PnState)
             break
         }
 
-        if ($PSCmdlet.ShouldProcess('pipeline', 'request drain')) {
-            Invoke-PnCommand -ConfigPath $configPath -Command 'drain' | Out-Null
+        if ($PSCmdlet.ShouldProcess('pipeline', "request a $drainMode stop")) {
+            Invoke-PnCommand -ConfigPath $configPath -Command 'drain' -DrainMode $drainMode | Out-Null
             if ($st.BatchId) {
-                # Since 2.15.0 a drain lands on the next PHASE boundary, not the end of the
-                # batch. It used to be checked only between batches, so a batch that could
-                # not finish -- a hung Platinum Notes handover, say -- made a drain
-                # impossible and this command waited DrainWaitMinutes for nothing.
                 $act = & $script:pnModule { param($p) Get-PnCurrentActivity -ManifestPhase $p } ([string]$st.Phase)
-                Write-Host "drain requested - batch $($st.BatchId) has completed '$($st.Phase)' and is in '$act'."
-                Write-Host "The watcher stops when '$act' returns, and resumes there on the next start."
-                if ($act -eq 'process') {
-                    Write-Host 'That phase is Platinum Notes mastering the batch, which can be hours.'
-                    Write-Host 'Use  .\pn-control.ps1 stop -Now  if you need it down before then.'
+                if ($drainMode -eq 'phase') {
+                    # Since 2.15.0 a phase stop lands on the next PHASE boundary, not the end
+                    # of the batch. It used to be checked only between batches, so a batch
+                    # that could not finish -- a hung Platinum Notes handover, say -- made a
+                    # drain impossible and this command waited DrainWaitMinutes for nothing.
+                    Write-Host "stop requested (-Phase) - batch $($st.BatchId) has completed '$($st.Phase)' and is in '$act'."
+                    Write-Host "The watcher stops when '$act' returns, and resumes there on the next start."
+                    if ($act -eq 'process') {
+                        Write-Host 'That phase is Platinum Notes mastering the batch, which can be hours.'
+                        Write-Host 'Use  .\pn-control.ps1 stop -Now  if you need it down before then.'
+                    }
+                }
+                else {
+                    Write-Host "stop requested - batch $($st.BatchId) has completed '$($st.Phase)' and is in '$act'."
+                    Write-Host 'The watcher finishes every remaining phase of this batch, ships it, and stops'
+                    Write-Host 'before assembling another. A whole batch can take hours.'
+                    Write-Host 'Sooner:  stop -Phase  (at the end of this phase)   stop -Now  (at once)'
                 }
             } else {
-                Write-Host 'drain requested - no active batch, so the watcher exits on its next tick.'
+                Write-Host "stop requested - no active batch, so the watcher exits on its next tick."
             }
         }
 
@@ -857,29 +949,54 @@ switch ($Action) {
             Write-Warning '-Wait and -NoWait are contradictory; -NoWait wins.'
         }
 
+        $lands = if ($drainMode -eq 'phase') { 'at the next phase boundary' } else { 'at the end of the batch' }
+
         if ($NoWait) {
             # Said plainly, because it has been read as "force stop": -NoWait stops this
             # command waiting. It does not stop the watcher any sooner, and on 2026-08-26
             # an operator reached for it to break out of a drain that could never complete
             # and was left with the watcher still running.
-            Write-Host 'not waiting (-NoWait). The watcher is STILL RUNNING and stops on its own at the'
-            Write-Host 'next phase boundary. This flag only ends the wait, not the watcher.'
+            Write-Host "not waiting (-NoWait). The watcher is STILL RUNNING and stops on its own $lands."
+            Write-Host 'This flag only ends the wait, not the watcher.'
             Write-Host 'Check:  .\pn-control.ps1 status      Force it down:  .\pn-control.ps1 stop -Now'
         }
         else {
             $waitMin = $TimeoutMinutes
             $waitSrc = '-TimeoutMinutes'
             if ($waitMin -le 0) {
-                $waitMin = [int]$cfgForWait.DrainWaitMinutes
-                $waitSrc = 'DrainWaitMinutes'
-                if ($waitMin -le 0) { $waitMin = 60; $waitSrc = 'built-in default' }
+                if ($drainMode -eq 'phase') {
+                    $waitMin = [int]$cfgForWait.DrainWaitMinutes
+                    $waitSrc = 'DrainWaitMinutes'
+                    if ($waitMin -le 0) { $waitMin = 60; $waitSrc = 'built-in default' }
+                }
+                else {
+                    # A WHOLE BATCH, not a phase: DrainWaitMinutes (60) is sized for one
+                    # phase returning, and a batch stop routinely outlasts it -- Process
+                    # alone runs for hours -- so the default wait would expire on every
+                    # healthy stop and print a warning about a pipeline doing exactly what
+                    # it was told. PnBatchCeilingHours is the pipeline's own idea of how
+                    # long a batch may take, so it is the honest bound here.
+                    $waitMin = [int]([double]$cfgForWait.PnBatchCeilingHours * 60)
+                    $waitSrc = 'PnBatchCeilingHours'
+                    if ($waitMin -le 0) { $waitMin = 720; $waitSrc = 'built-in default' }
+                    # Wait-PnWatcherGone takes minutes and 7 days is the documented ceiling
+                    # for -TimeoutMinutes; a config asking for more gets the same bound.
+                    if ($waitMin -gt 10080) { $waitMin = 10080; $waitSrc = "$waitSrc, capped at 7 days" }
+                }
             }
-            Write-Host "waiting up to $waitMin min for the watcher to exit (from $waitSrc)..."
+            $hrs = [math]::Round($waitMin / 60.0, 1)
+            Write-Host "waiting up to $waitMin min (~$hrs h) for the watcher to exit (from $waitSrc). Ctrl+C stops the waiting, not the pipeline."
             if (Wait-PnWatcherGone -Minutes $waitMin) { Write-Host 'watcher exited.' }
             else {
-                Write-Warning "gave up watching after $waitMin min. NOTHING WAS CANCELLED: the drain flag stays set and the watcher still exits at the next phase boundary."
-                Write-Warning "Waiting this long means the current phase has not returned. If that is 'process', Platinum Notes is still mastering and this is normal."
-                Write-Warning "If it is anything else, the phase is stuck: .\pn-control.ps1 status, then stop -Now."
+                Write-Warning "gave up watching after $waitMin min. NOTHING WAS CANCELLED: the stop is still pending and the watcher still exits $lands."
+                if ($drainMode -eq 'phase') {
+                    Write-Warning "Waiting this long means the current phase has not returned. If that is 'process', Platinum Notes is still mastering and this is normal."
+                    Write-Warning "If it is anything else, the phase is stuck: .\pn-control.ps1 status, then stop -Now."
+                }
+                else {
+                    Write-Warning "A batch that outlasts PnBatchCeilingHours is not normal: .\pn-control.ps1 status says which phase it is in."
+                    Write-Warning "Sooner:  .\pn-control.ps1 stop -Phase  (at the end of this phase)   stop -Now  (at once)."
+                }
             }
         }
         [void](Show-PnState)

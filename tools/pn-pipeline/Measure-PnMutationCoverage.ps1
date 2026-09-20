@@ -131,6 +131,9 @@ $tLadder = @((Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'),
              (Join-Path $mod 'tests\PnAppRestart.Tests.ps1'))
 # The RDP reconnect task settles before moving a session (2.42.0).
 $tRdp = @(Join-Path $mod 'tests\ReconnectConsole.Tests.ps1')
+# `stop` finishes the batch; `stop -Phase` stops at a phase boundary (2.44.0).
+$tDrainMode = @((Join-Path $mod 'tests\DrainMode.Tests.ps1'),
+                (Join-Path $mod 'tests\DrainMidBatch.Tests.ps1'))
 # status and watch read the last Assemble's recorded outcome (2.37.0).
 $tView = @((Join-Path $mod 'tests\AssembleState.Tests.ps1'),
            (Join-Path $mod 'tests\WatchView.Tests.ps1'),
@@ -419,7 +422,23 @@ $mutations = @(
     @{ F=$P; N='handover: no ladder, one attempt per tick'; From='if ($handoverAttempts -ge $plan.MaxAttempts) { break }'; To='break'; Tests=$tLadder }
     @{ F=$P; N='handover: the ladder never ends'; From='if (-not ($result.PSObject.Properties[''Started''] -and -not $result.Started)) { break }'; To='if ($false) { break }'; Tests=$tLadder }
     @{ F=$P; N='handover: a spent ladder holds for another tick'; From='            SpendNow = $true'; To='            SpendNow = $false'; Tests=$tLadder }
-    @{ F=$P; N='handover: a drain waits out the ladder'; From='if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }'; To='$null = $Config'; Tests=$tLadder }
+    @{ F=$P; N='handover: a drain waits out the ladder'; From="if ((Get-PnDrainMode -Config `$Config) -eq 'phase') { `$drained = `$true; break }"; To='$null = $Config'; Tests=$tLadder }
+
+    # ------------------------------- two stops: batch (default) and phase (2.44.0)
+    @{ F=$P;  N='stop: a batch stop cuts the handover ladder short'; From="if ((Get-PnDrainMode -Config `$Config) -eq 'phase') { `$drained = `$true; break }"; To='if (Get-PnDrainRequested -Config $Config) { $drained = $true; break }'; Tests=$tDrainMode }
+    @{ F=$SP; N='stop: a batch stop stops at a phase boundary'; From="if ((Get-PnDrainMode -Config `$Config) -eq 'phase') {`n            return [PSCustomObject]@{"; To="if (Get-PnDrainRequested -Config `$Config) {`n            return [PSCustomObject]@{"; Tests=$tDrainMode }
+    @{ F=$SP; N='stop: a phase stop runs the batch out'; From="if ((Get-PnDrainMode -Config `$Config) -eq 'phase') {`n            return [PSCustomObject]@{"; To="if ((Get-PnDrainMode -Config `$Config) -eq 'batch') {`n            return [PSCustomObject]@{"; Tests=$tDrainMode }
+    @{ F=$SP; N='stop: a batch stop never exits between batches'; From='if (Get-PnDrainRequested -Config $Config) {'; To="if ((Get-PnDrainMode -Config `$Config) -eq 'phase') {"; Tests=$tDrainMode }
+    @{ F=$SP; N='stop: a drain file with no mode reads as a batch stop'; From="    if (`$first -eq 'batch' -or `$first -eq 'phase') { return `$first }`n    return 'phase'"; To="    if (`$first -eq 'batch' -or `$first -eq 'phase') { return `$first }`n    return 'batch'"; Tests=$tDrainMode }
+    @{ F=$SP; N='stop: an unnamed mode means a batch stop'; From="[ValidateSet('batch', 'phase')][string]`$Mode = 'phase'"; To="[ValidateSet('batch', 'phase')][string]`$Mode = 'batch'"; Tests=$tDrainMode }
+    @{ F=$I;  N='stop: the drain command ignores the mode it was given'; From='Set-PnDrainRequested -Config $Config -Requested $true -Mode $DrainMode'; To="Set-PnDrainRequested -Config `$Config -Requested `$true -Mode 'phase'"; Tests=$tDrainMode }
+    @{ F=$I;  N='stop: an unqualified drain command means a phase stop'; From="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'batch',"; To="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'phase',"; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: -Phase is ignored and every stop is a batch stop'; From="`$drainMode = if (`$Phase) { 'phase' } else { 'batch' }"; To="`$drainMode = 'batch'"; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: status never says a stop is pending'; From='if ($proc.Count -gt 0 -and $st.Draining) {'; To='if ($false) {'; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: status promises a DISABLED pipeline will stop'; From='            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)'; To='            Write-Host ("  STOPPING - a {0} stop is pending" -f $st.DrainMode)'; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: status says only how to cancel, never how to land it sooner'; From="                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'"; To="                Write-Host '    Cancel:  start'"; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: a disabled pipeline is told re-enabling is enough'; From="            Write-Warning '    .\pn-control.ps1 start   and then stop again  (start clears any pending stop)'"; To="            Write-Warning '    re-enable it so the drain can run'"; Tests=$tDrainMode }
+    @{ F=$CT; N='stop: a batch stop waits only the phase wait'; From="                    `$waitMin = [int]([double]`$cfgForWait.PnBatchCeilingHours * 60)`n                    `$waitSrc = 'PnBatchCeilingHours'"; To="                    `$waitMin = [int]`$cfgForWait.DrainWaitMinutes`n                    `$waitSrc = 'DrainWaitMinutes'"; Tests=$tDrainMode }
     @{ F=$P; N='handover: a spent batch gets a full ladder again'; From='    if ($plan.MaxAttempts -gt 1 -and'; To='    if ($false -and'; Tests=$tLadder }
     @{ F=$P; N='handover: minutes and seconds are not a count'; From='$max = [int][math]::Max(1, [math]::Floor(($minutes * 60) / $seconds))'; To='$max = 3'; Tests=$tLadder }
 
