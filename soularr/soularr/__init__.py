@@ -191,6 +191,7 @@ queued_grace_polls = None
 # bytes do; importing in that window rolls the album back and leaves a complete
 # copy behind for the re-download to collide with (monitor._album_bytes_landed).
 files_settle_grace = None
+cancel_settle_grace = None
 # === Phase 4.1: transferring-target + admit ceiling ===
 # Target number of albums actively transferring bytes; the windowed driver pauses
 # refill once this many are "downloading". 0 = unset.

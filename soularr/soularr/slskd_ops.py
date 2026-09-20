@@ -78,6 +78,90 @@ def remove_local_file_and_orphans(folder, local_name):
     return removed
 
 
+# Transfer states in which slskd's EnqueueAsync task for that file is still
+# running. Cancelling in this window is what strands a transfer: slskd's Soulseek
+# client keeps it, slskd's own store never records it, and every later enqueue of
+# that file is refused with "tracked by the Soulseek client but not slskd" -- with
+# no id and no presence in get_downloads(), so Soularr can neither see nor cancel
+# it. It survives until slskd restarts.
+#
+# Measured on Downloader1 (2026-09-20, 2970 transitions): at the mass cancel
+# exactly one file was 'Queued, Locally' and it is the only one that ghosted, the
+# other 51 live files were 'Queued, Remotely' and cancelled cleanly; and across
+# 189 files the enqueue task never completed before the transfer had left
+# 'Requested' -- 189 of 189. So this pair is exactly "enqueue still in flight".
+MID_ENQUEUE_STATES = frozenset(("Queued, Locally", "Requested"))
+
+# Seconds between polls while waiting for a transfer to leave those states.
+CANCEL_SETTLE_POLL = 1
+
+
+def wait_out_mid_enqueue(files, grace=None):
+    """
+    Block until no file in `files` is still being enqueued by slskd, or until
+    cancel_settle_grace elapses.
+
+    Called before every cancel. Normal transfers leave the mid-enqueue window in
+    under two seconds, so in the common case this costs one slskd read and
+    returns; the wait only bites on a transfer slskd is genuinely slow to place,
+    which is precisely the one a cancel would strand.
+
+    PAST THE GRACE WE CANCEL ANYWAY and accept the ghost. Leaving a live transfer
+    uncancelled would mean an untracked download filling a folder no album owns --
+    exactly what _abandon() exists to prevent, and a worse failure than a ghost
+    now that a ghost no longer costs the album (_charge_unaccepted_peer).
+
+    Best-effort: an unreadable slskd returns immediately rather than holding the
+    caller, because this sits on the shutdown and operator-stop paths.
+    """
+    grace = soularr.cancel_settle_grace if grace is None else grace
+    if not grace or not files:
+        return
+    wanted = {}
+    for file in files:
+        username, filename = file.get("username"), file.get("filename")
+        if username and filename:
+            wanted.setdefault(username, set()).add(filename)
+    if not wanted:
+        return
+    deadline = time.monotonic() + grace
+    waited_for = None
+    while True:
+        pending = []
+        for username, filenames in wanted.items():
+            try:
+                download_list = soularr.slskd.transfers.get_downloads(username=username)
+            except Exception:
+                logger.debug(
+                    f"Could not read {username}'s downloads while waiting for enqueues "
+                    f"to settle; cancelling without the wait", exc_info=True)
+                return
+            for directory in download_list.get("directories", []):
+                for slskd_file in directory.get("files", []):
+                    if (slskd_file.get("filename") in filenames
+                            and slskd_file.get("state") in MID_ENQUEUE_STATES):
+                        pending.append(slskd_file.get("filename"))
+        if not pending:
+            if waited_for is not None:
+                logger.debug(
+                    f"Waited for {waited_for} transfer(s) to finish enqueueing before "
+                    f"cancelling")
+            return
+        if time.monotonic() >= deadline:
+            # The one line that says a ghost is about to be created, and for which
+            # files. Warning, not debug: this is a real (if now survivable) cost,
+            # and slskd must be restarted to clear what it leaves behind.
+            logger.warning(
+                f"{len(pending)} transfer(s) were still being enqueued by slskd after "
+                f"{grace}s ({', '.join(sorted(p.split(chr(92))[-1] for p in pending)[:5])}); "
+                f"cancelling anyway. slskd may keep them in its Soulseek client but not "
+                f"its own store, which blocks re-enqueueing them until slskd restarts."
+            )
+            return
+        waited_for = len(pending)
+        time.sleep(CANCEL_SETTLE_POLL)
+
+
 def _cancel_one(file):
     try:
         soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
@@ -96,6 +180,8 @@ def cancel_and_delete(files, workers=1):
     serial: one album, with nobody waiting on it, is every other caller.
     """
     files = list(files)
+    # Never cancel a transfer slskd is still enqueueing -- that is what strands it.
+    wait_out_mid_enqueue(files)
     if workers > 1 and len(files) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(files)),
                                 thread_name_prefix="cancel") as pool:
@@ -530,6 +616,14 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
         # source folder for an album this peer is no longer supplying, with nothing
         # tracking them — which is just as true when we give up because slskd went
         # unreadable as when registration stalled, so both exits come through here.
+        #
+        # The most dangerous cancel in the codebase: these files were enqueued
+        # seconds ago, so they are the MOST likely to still be mid-enqueue. This is
+        # the path that produced the batch ghosts — 12 files of one album at once.
+        doomed = [dict(slskd_file, username=username)
+                  for slskd_file in (target_dir or {}).get("files", [])
+                  if slskd_file["filename"] not in keep_filenames]
+        wait_out_mid_enqueue(doomed)
         for slskd_file in (target_dir or {}).get("files", []):
             if slskd_file["filename"] not in keep_filenames:
                 _cancel_slskd_file(username, slskd_file, "abandoned transfer")

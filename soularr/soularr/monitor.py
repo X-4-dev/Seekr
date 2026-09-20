@@ -605,13 +605,19 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         mutates the stall counter and must run exactly once per
                         album per cycle).
     """
-    def block_failing_peers(usernames):
+    def block_failing_peers(usernames, failures=1):
         """
         Temporarily block the given peer(s) for the current album so they aren't
         retried for it until the block decays. Recorded immediately on the first
         failed transfer — a failed download is a per-peer problem, so the album
         itself stays wanted and is re-searched against other peers next run rather
         than being counted toward the album-level search denylist.
+
+        `failures` is how many failures this one event counts for. It stays at 1
+        for an ordinary failed transfer, which is transient — a peer that went
+        offline mid-album deserves another go at it. Callers pass the threshold
+        only for a DETERMINISTIC failure, one that will repeat identically on
+        every retry; see the re-enqueue exhaustion in handle_failed_file.
         """
         if not soularr.enable_download_blocklist:
             return
@@ -619,15 +625,15 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         for username in {u for u in usernames if u}:
             soularr.block_album_user(
                 soularr.download_blocklist, album_id, username,
-                soularr.max_peer_download_failures,
+                soularr.max_peer_download_failures, failures=failures,
             )
             recorded = True
         if recorded:
             soularr.save_download_blocklist(soularr.download_blocklist_path, soularr.download_blocklist)
 
-    def delete_album(reason, block_users=None):
+    def delete_album(reason, block_users=None, block_failures=1):
         if block_users:
-            block_failing_peers(block_users)
+            block_failing_peers(block_users, failures=block_failures)
         soularr.cancel_and_delete(grab_list[album_id]["files"])
         logger.info(f"{reason} Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
         failed_grab.append({
@@ -731,7 +737,18 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                     # up immediately — a transient slskd timeout under load is not
                     # the same as a peer permanently failing to deliver the file.
                     if attempt >= max_retries:
-                        delete_album("Failed grab of", block_users=[file["username"]])
+                        # Every attempt of the ladder was refused, so this is no
+                        # longer plausibly transient: slskd would not take the file
+                        # back however often we ask. The usual cause is a ghosted
+                        # transfer — held in slskd's Soulseek client but not its own
+                        # store — which keeps refusing until slskd restarts. Charge
+                        # the threshold so the re-search takes this peer out of the
+                        # album rather than handing it straight back and running the
+                        # same doomed ladder again. Contrast the download-error
+                        # exhaustion below, which stays at one failure because a peer
+                        # going offline mid-album is genuinely transient.
+                        delete_album("Failed grab of", block_users=[file["username"]],
+                                     block_failures=soularr.max_peer_download_failures)
                         return True
                     delay = base_delay * (2 ** attempt)
                     download_file["retry_after"] = now + delay

@@ -608,6 +608,7 @@ def load_settings(cfg):
     # costs the whole album, which rolls back and is downloaded a second time.
     # 0 disables the wait and restores the pre-fix behaviour.
     soularr.files_settle_grace = max(0, cfg.getint("Download Settings", "files_settle_grace", fallback=120))
+    soularr.cancel_settle_grace = max(0, cfg.getint("Download Settings", "cancel_settle_grace", fallback=15))
     # Phase 4.1: split the single Phase 1 window into a transferring target + an
     # admit ceiling. max_transferring_albums is the number of albums we want
     # actively moving bytes (refill pauses once reached); max_admitted_albums is the

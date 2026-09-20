@@ -88,6 +88,10 @@ _DEFAULT_GLOBALS = {
     # unchanged; the gate's own tests (test_download_settle.py) set it explicitly
     # and put real files under a tmp_path download dir.
     "files_settle_grace": 0,
+    # 0 for the same reason as files_settle_grace above: every pre-existing test
+    # that cancels drives a MagicMock slskd, so a live settle wait would poll a
+    # mock that never leaves the mid-enqueue window. The wait's own tests set it.
+    "cancel_settle_grace": 0,
     "max_admit_retries": 2,
     # Disk-headroom admission gate. 0 = off, so the existing suite never measures
     # a disk and never sees a disk pause; the gate's own tests set them explicitly.
