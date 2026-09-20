@@ -422,6 +422,16 @@ enqueue_workers = 1
 # never delivers. 0 = no wait. Default 120.
 files_settle_grace = 120
 
+# cancel_settle_grace: seconds to wait for slskd to finish ENQUEUEING a
+# transfer before cancelling it. Cancelling mid-enqueue strands the transfer —
+# slskd's Soulseek client keeps it, slskd's own store never records it, and
+# every later enqueue of that file is refused ("tracked by the Soulseek client
+# but not slskd") until slskd restarts, so the album can never be grabbed from
+# that peer. Mid-enqueue means state "Queued, Locally" or "Requested"; normal
+# transfers leave that window in under 2s. Past the bound the cancel proceeds
+# anyway and names the files it may have stranded. 0 = no wait. Default 15.
+cancel_settle_grace = 15
+
 # Disk-headroom gate: pause admission when free space on the download volume
 # falls to disk_headroom_gb, resume when it is back up to disk_resume_gb.
 # Both in GB, both 0 (off) by default. See "Disk headroom" below.

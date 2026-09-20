@@ -27,7 +27,13 @@ def _setup(s, mock_slskd, *, search_workers=1, upload_speed=500,
     s.allowed_filetypes = ["flac"]
     s.download_filtering = False
     s.use_extension_whitelist = False
-    s.minimum_match_ratio = 0.5
+    # 0.8, not the old 0.5. At 0.5 album T2 matched folder "Artist - T1" at ratio
+    # 0.52 -- the common "Artist - T" prefix carries most of it -- so the pipeline
+    # happily enqueued T2 out of T1's folder and this test still passed, because
+    # it only counted enqueues. That is the H4 collision itself, and the
+    # cross-album folder guard now refuses it. Requiring a real match makes the
+    # fixture test what its name claims: each album finding ITS OWN folder.
+    s.minimum_match_ratio = 0.8
     s.ignored_users = []
     s.broken_user = []
     s.user_load = {}
@@ -52,10 +58,16 @@ def _setup(s, mock_slskd, *, search_workers=1, upload_speed=500,
     m = mock_slskd
     m.searches.search_text.return_value = {"id": "sid"}
     m.searches.state.return_value = {"state": "Completed, Succeeded"}
+    # Each album's folder holds a track only THAT album has. Previously every
+    # folder held an identical "01 trk.flac" and every album wanted a track called
+    # "trk", so all three albums matched folder "Artist - T1" equally well -- and
+    # the cross-album folder guard (H4) correctly refused to put three different
+    # albums into one download folder. The fixture was wrong, not the guard:
+    # three albums that cannot be told apart is not what this test is about.
     response = {"username": "alice", "hasFreeUploadSlot": True, "files": [
-        {"filename": r"music\Artist - T1\01 trk.flac", "size": 1000},
-        {"filename": r"music\Artist - T2\01 trk.flac", "size": 1000},
-        {"filename": r"music\Artist - T3\01 trk.flac", "size": 1000},
+        {"filename": r"music\Artist - T1\01 Alpha.flac", "size": 1000},
+        {"filename": r"music\Artist - T2\01 Bravo.flac", "size": 1000},
+        {"filename": r"music\Artist - T3\01 Charlie.flac", "size": 1000},
     ]}
     if upload_speed is not None:
         response["uploadSpeed"] = upload_speed
@@ -64,8 +76,10 @@ def _setup(s, mock_slskd, *, search_workers=1, upload_speed=500,
     def fake_directory(username, directory):
         # slskd users.directory returns BARE filenames; try_enqueue prepends
         # file_dir (see tests/test_slskd_interactions.py).
+        # Mirrors the per-folder track above: folder "Artist - Tn" holds "01 trkn".
+        title = {"1": "Alpha", "2": "Bravo", "3": "Charlie"}[directory.rsplit("T", 1)[-1]]
         return [{"name": directory, "files": [
-            {"filename": "01 trk.flac", "size": 1000, "bitRate": 1000},
+            {"filename": f"01 {title}.flac", "size": 1000, "bitRate": 1000},
         ]}]
     m.users.directory.side_effect = fake_directory
 
@@ -90,7 +104,7 @@ def _setup(s, mock_slskd, *, search_workers=1, upload_speed=500,
 def _album(aid):
     return {"id": aid, "title": "T%d" % aid, "artistName": "Artist",
             "releaseDate": "2020-01-01",
-            "media": [{"mediumNumber": 1, "tracks": [{"title": "trk"}]}]}
+            "media": [{"mediumNumber": 1, "tracks": [{"title": {1: "Alpha", 2: "Bravo", 3: "Charlie"}[aid]}]}]}
 
 
 def test_per_artist_broad_match_enqueues_sequential(s, mock_slskd):

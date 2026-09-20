@@ -156,7 +156,7 @@ class TestImportOwnership:
         grab_list = {5: {"artist": "A", "title": "T", "files": [],
                          "import_state": "importing"}}
         monkeypatch.setattr(s, "_remove_album_downloads", lambda files: None)
-        monkeypatch.setattr(s, "_release_album_load", lambda entry: None)
+        monkeypatch.setattr(s, "_release_album_load", lambda entry, album_id=None: None)
         monkeypatch.setattr(s, "save_grab_list_locked", lambda path, gl: None)
 
         s.monitor._run_threaded_import({"album_id": 5, "files": []},

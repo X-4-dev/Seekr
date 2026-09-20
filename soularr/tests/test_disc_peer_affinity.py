@@ -46,7 +46,7 @@ class TestDiscPeerAffinity:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         enqueued = []
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             enqueued.append((username, file_dir))
             return [{"filename": "x", "id": str(len(enqueued))}]
 
@@ -212,7 +212,7 @@ class TestEnqueueMultiAffinity:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         enqueued = []
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             enqueued.append((username, file_dir))
             return [{"filename": "x", "id": str(len(enqueued))}]
 

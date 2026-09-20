@@ -65,6 +65,15 @@ services:
       # three metadata sources then goes missing from every match decision.
       # Value comes from .env, which compose reads automatically.
       - DISCOGS_TOKEN=${DISCOGS_TOKEN:-}
+      # Control API key. WITHOUT IT the mutating endpoints (/api/stop, /api/run,
+      # /api/pause, /api/resume, /api/import) all answer 403 "control API key not
+      # configured; mutating endpoints disabled" and the stack can only be driven
+      # by restarting containers. Kept here deliberately so it does not have to be
+      # rediscovered and re-added for every piece of verification work. Read by
+      # api.resolve_control_config, which prefers [API] api_key in config.ini and
+      # falls back to this env var. Test environment only -- production sets a real
+      # secret.
+      - SOULARR_API_KEY=drive-test-key
     user: "1000:1000"
     # Loopback publish for host-side profiling/verification (curl /api/stats).
     # Seekr itself reaches Soularr over profile-net at http://soularr:8265, not

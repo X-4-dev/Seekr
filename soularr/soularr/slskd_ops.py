@@ -78,11 +78,159 @@ def remove_local_file_and_orphans(folder, local_name):
     return removed
 
 
+# Transfer states in which slskd's EnqueueAsync task for that file is still
+# running. Cancelling in this window is what strands a transfer: slskd's Soulseek
+# client keeps it, slskd's own store never records it, and every later enqueue of
+# that file is refused with "tracked by the Soulseek client but not slskd" -- with
+# no id and no presence in get_downloads(), so Soularr can neither see nor cancel
+# it. It survives until slskd restarts.
+#
+# Measured on Downloader1 (2026-09-20, 2970 transitions): at the mass cancel
+# exactly one file was 'Queued, Locally' and it is the only one that ghosted, the
+# other 51 live files were 'Queued, Remotely' and cancelled cleanly; and across
+# 189 files the enqueue task never completed before the transfer had left
+# 'Requested' -- 189 of 189. So this pair is exactly "enqueue still in flight".
+MID_ENQUEUE_STATES = frozenset(("Queued, Locally", "Requested"))
+
+# Seconds between polls while waiting for a transfer to leave those states.
+CANCEL_SETTLE_POLL = 1
+
+
+def wait_out_mid_enqueue(files, grace=None):
+    """
+    Block until no file in `files` is still being enqueued by slskd, or until
+    cancel_settle_grace elapses.
+
+    Called before every cancel. Normal transfers leave the mid-enqueue window in
+    under two seconds, so in the common case this costs one slskd read and
+    returns; the wait only bites on a transfer slskd is genuinely slow to place,
+    which is precisely the one a cancel would strand.
+
+    PAST THE GRACE WE CANCEL ANYWAY and accept the ghost. Leaving a live transfer
+    uncancelled would mean an untracked download filling a folder no album owns --
+    exactly what _abandon() exists to prevent, and a worse failure than a ghost
+    now that a ghost no longer costs the album (_charge_unaccepted_peer).
+
+    Best-effort: an unreadable slskd returns immediately rather than holding the
+    caller, because this sits on the shutdown and operator-stop paths.
+    """
+    grace = soularr.cancel_settle_grace if grace is None else grace
+    if not grace or not files:
+        return
+    wanted = {}
+    for file in files:
+        username, filename = file.get("username"), file.get("filename")
+        if username and filename:
+            wanted.setdefault(username, set()).add(filename)
+    if not wanted:
+        return
+    deadline = time.monotonic() + grace
+    waited_for = None
+    while True:
+        pending = []
+        expired = False
+        for username, filenames in wanted.items():
+            # Checked per PEER, not merely per sweep. An operator stop makes one
+            # cancel_and_delete call across every album at once (backlog's
+            # release path), so `wanted` can hold a couple of dozen peers; a
+            # deadline tested only after the whole sweep would let the grace
+            # overrun by however long those reads take, on the one path where
+            # someone is waiting at a terminal.
+            if time.monotonic() >= deadline:
+                expired = True
+                break
+            try:
+                download_list = soularr.slskd.transfers.get_downloads(username=username)
+            except Exception:
+                logger.debug(
+                    f"Could not read {username}'s downloads while waiting for enqueues "
+                    f"to settle; cancelling without the wait", exc_info=True)
+                return
+            for directory in download_list.get("directories", []):
+                for slskd_file in directory.get("files", []):
+                    if (slskd_file.get("filename") in filenames
+                            and slskd_file.get("state") in MID_ENQUEUE_STATES):
+                        pending.append(slskd_file.get("filename"))
+        if not pending and not expired:
+            if waited_for is not None:
+                logger.debug(
+                    f"Waited for {waited_for} transfer(s) to finish enqueueing before "
+                    f"cancelling")
+            return
+        if expired or time.monotonic() >= deadline:
+            # The one line that says a ghost is about to be created, and for which
+            # files. Warning, not debug: this is a real (if now survivable) cost,
+            # and slskd must be restarted to clear what it leaves behind.
+            #
+            # "at least", because running out of time part-way through the peer
+            # sweep leaves the rest unread -- the count is what was seen, not what
+            # is out there. Claiming a total we never measured would be worse than
+            # the vaguer phrasing.
+            named = sorted(p.split(chr(92))[-1] for p in pending)[:5]
+            logger.warning(
+                f"At least {len(pending)} transfer(s) were still being enqueued by slskd "
+                f"after {grace}s{' (' + ', '.join(named) + ')' if named else ''}; "
+                f"cancelling anyway. slskd may keep them in its Soulseek client but not "
+                f"its own store, which blocks re-enqueueing them until slskd restarts."
+            )
+            return
+        waited_for = len(pending)
+        time.sleep(CANCEL_SETTLE_POLL)
+
+
+def _transfer_is_finished(file, exc):
+    """
+    After a cancel that RAISED: is this transfer definitely not being written any
+    more? Only a definite answer counts as True.
+
+    A 404 means slskd no longer holds the transfer at all, so nothing can be
+    writing the file. Otherwise re-read the record: any Completed state is ended.
+    A read that itself fails leaves us unable to tell, and "unable to tell" must
+    not be treated as finished -- deleting a file slskd is still writing is the
+    whole bug (H3).
+    """
+    if _download_is_missing(file, exc):
+        return True
+    try:
+        record = soularr.slskd.transfers.get_download(file["username"], file["id"])
+    except Exception as read_exc:
+        # A 404 here is an ANSWER, not a failure: slskd no longer holds the
+        # transfer. It arrives as an exception because slskd answers a missing
+        # transfer with an empty body and slskd_api installs a session-wide
+        # raise_for_status hook (measured live 2026-09-20). _download_is_missing's
+        # own slow probe goes through that same hooked session, so it can never
+        # observe the 404 either -- only its fast path, reading the status off the
+        # cancel's own exception, sees one. This must not depend on which fired.
+        response = getattr(read_exc, "response", None)
+        if getattr(response, "status_code", None) == 404:
+            return True
+        logger.debug(
+            f"Could not re-read {file['filename']} after a failed cancel; "
+            f"treating it as still live", exc_info=True)
+        return False
+    state = (record or {}).get("state") or ""
+    return state.startswith("Completed")
+
+
 def _cancel_one(file):
+    """
+    Cancel one transfer. Returns True only when it is CONFIRMED no longer live --
+    either the cancel succeeded, or it failed and the transfer turns out to be
+    gone or ended anyway. False means slskd may still be writing the file, and
+    the caller must leave the bytes alone.
+
+    This return value is the whole H3 fix. Previously every exception was
+    swallowed here and the caller deleted the local file regardless; with slskd
+    still transferring, it then re-creates that file under its CLEAN name with
+    nothing tracking it, which is copy A of the double-download shape. Observed
+    live 2026-09-20 as a 500 from slskd's cancel endpoint.
+    """
     try:
         soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
-    except Exception:
+        return True
+    except Exception as exc:
         logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
+        return _transfer_is_finished(file, exc)
 
 
 def cancel_and_delete(files, workers=1):
@@ -91,24 +239,46 @@ def cancel_and_delete(files, workers=1):
 
     slskd's cancel blocks until the transfer winds down -- measured at 3-10s per
     file under search load -- so `workers` > 1 issues the cancels concurrently
-    (the slskd client is per-thread). Every cancel completes before any delete,
-    so a file is never removed while slskd may still write it. The default stays
-    serial: one album, with nobody waiting on it, is every other caller.
+    (the slskd client is per-thread). The default stays serial: one album, with
+    nobody waiting on it, is every other caller.
+
+    A file's local copy is deleted ONLY once its cancel is confirmed (see
+    _cancel_one). This used to promise that "every cancel completes before any
+    delete, so a file is never removed while slskd may still write it" -- which
+    was true only when the cancel succeeded. A cancel that raised was swallowed
+    and the delete went ahead anyway; slskd, still transferring, then re-created
+    the file under its clean name with nothing tracking it. The decision is per
+    file, so one unconfirmed cancel does not spare the rest of the album.
     """
     files = list(files)
+    # Never cancel a transfer slskd is still enqueueing -- that is what strands it.
+    wait_out_mid_enqueue(files)
     if workers > 1 and len(files) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(files)),
                                 thread_name_prefix="cancel") as pool:
-            list(pool.map(_cancel_one, files))
+            confirmed = list(pool.map(_cancel_one, files))
     else:
-        for file in files:
-            _cancel_one(file)
+        confirmed = [_cancel_one(file) for file in files]
     affected_dirs = set()
-    for file in files:
+    kept = []
+    for file, is_confirmed in zip(files, confirmed):
         delete_path = soularr.local_download_path(file)
         affected_dirs.add(delete_path)
+        if not is_confirmed:
+            # slskd may still be writing this file. Leaving the bytes costs disk
+            # the reaper will reclaim; deleting them costs an untracked re-created
+            # copy for the next grab to collide with.
+            kept.append(file["filename"].split("\\")[-1])
+            continue
         soularr.remove_local_file_and_orphans(
             delete_path, file["filename"].split("\\")[-1])
+    if kept:
+        logger.warning(
+            f"Kept the local copy of {len(kept)} file(s) whose cancel could not be "
+            f"confirmed ({', '.join(sorted(kept)[:5])}): slskd may still be writing "
+            f"them, and deleting a live transfer's file makes slskd re-create it "
+            f"untracked. The reaper will clean them up."
+        )
     # Remove source directories that are now empty; leave non-empty ones
     # (partial downloads or a co-located album still occupying the folder).
     for delete_path in affected_dirs:
@@ -398,7 +568,56 @@ def _cancel_slskd_file(username, slskd_file, why):
         logger.debug(f"Could not cancel {why}: {slskd_file['filename']}", exc_info=True)
 
 
-def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
+def _charge_unaccepted_peer(username, album_id, never_accepted, file_dir):
+    """
+    Charge `username` the FULL per-peer threshold for album_id after slskd refused
+    to accept part of the requested set, so the re-search picks a different
+    candidate instead of the same doomed one.
+
+    The threshold rather than one failure, unlike importer._block_rollback_peers:
+    this condition is deterministic, not transient. The usual cause is a transfer
+    slskd still tracks in its Soulseek client but not in its own store -- it logs
+    "Ignoring concurrent download enqueue attempt; transfer for <file> from <peer>
+    is tracked by the Soulseek client but not slskd" -- which has no slskd id, never
+    appears in transfers.get_downloads(), and so can be neither seen nor cancelled
+    from here. It survives until slskd restarts, so every retry of this album from
+    this peer registers the same short set and stalls exactly the same way. That is
+    the case block_album_user's `failures` argument exists for.
+
+    Scoped to album+peer: the peer keeps serving every OTHER album normally, and the
+    entry decays like any other. Best-effort; never raises into the admit path.
+    """
+    if not album_id or not soularr.enable_download_blocklist:
+        return
+    try:
+        soularr.block_album_user(
+            soularr.download_blocklist, album_id, username,
+            soularr.max_peer_download_failures,
+            failures=soularr.max_peer_download_failures,
+        )
+        soularr.save_download_blocklist(
+            soularr.download_blocklist_path, soularr.download_blocklist)
+    except Exception:
+        logger.warning(
+            f"Could not record a download failure against {username} after slskd "
+            f"refused {len(never_accepted)} file(s) of {file_dir}; the re-search may "
+            f"pick this peer again", exc_info=True)
+
+
+def _unaccepted_summary(never_accepted, limit=5):
+    """Basenames of the files slskd never registered, capped for the log line.
+
+    Capped because a peer that registers nothing puts the entire tracklist in one
+    line -- 95 paths on the box set this was diagnosed from.
+    """
+    names = sorted(f.split("\\")[-1] for f in never_accepted)
+    shown = ", ".join(names[:limit])
+    if len(names) > limit:
+        shown += f", +{len(names) - limit} more"
+    return shown
+
+
+def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
@@ -414,6 +633,14 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     album's OTHER tracked transfers — in-progress, queued, or already succeeded —
     and without this exemption the sweep would cancel-and-remove every one of them,
     killing the rest of the album on each retry.
+
+    album_id: the album this grab is for, if any. Supplied, a stalled registration
+    in which slskd accepted only PART of the requested set charges this peer a
+    download failure for that album, so the re-search moves to another candidate
+    instead of re-picking one slskd will refuse identically (see
+    _charge_unaccepted_peer). monitor.handle_failed_file passes none: its requeue is
+    a single file, so a shortfall leaves `registered` empty and takes the other exit,
+    which says nothing about the peer.
     """
     keep_filenames = keep_filenames or frozenset()
     downloads = []
@@ -473,6 +700,14 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
         # source folder for an album this peer is no longer supplying, with nothing
         # tracking them — which is just as true when we give up because slskd went
         # unreadable as when registration stalled, so both exits come through here.
+        #
+        # The most dangerous cancel in the codebase: these files were enqueued
+        # seconds ago, so they are the MOST likely to still be mid-enqueue. This is
+        # the path that produced the batch ghosts — 12 files of one album at once.
+        doomed = [dict(slskd_file, username=username)
+                  for slskd_file in (target_dir or {}).get("files", [])
+                  if slskd_file["filename"] not in keep_filenames]
+        wait_out_mid_enqueue(doomed)
         for slskd_file in (target_dir or {}).get("files", []):
             if slskd_file["filename"] not in keep_filenames:
                 _cancel_slskd_file(username, slskd_file, "abandoned transfer")
@@ -507,12 +742,18 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
         stalled += 1
         if stalled > ENQUEUE_STALL_POLLS:
             if registered:
+                never_accepted = requested_filenames - registered
                 logger.warning(
                     f"Only {len(registered)} of {len(requested_filenames)} enqueued file(s) "
                     f"for {username} registered in slskd before registration stalled "
-                    f"(dir: {file_dir}). Abandoning the whole grab rather than tracking a "
+                    f"(dir: {file_dir}). slskd never accepted {len(never_accepted)} of them "
+                    f"({_unaccepted_summary(never_accepted)}) - most likely a transfer it "
+                    f"still tracks in its Soulseek client but not in slskd, which no later "
+                    f"enqueue can replace and Soularr can neither see nor cancel; restart "
+                    f"slskd to clear it. Abandoning the whole grab rather than tracking a "
                     f"partial album that would import short."
                 )
+                _charge_unaccepted_peer(username, album_id, never_accepted, file_dir)
             else:
                 logger.warning(
                     f"Enqueued files for {username} did not appear in slskd downloads "
@@ -876,6 +1117,11 @@ def reconcile_in_flight(loaded):
             f"Resume reconcile: kept {len(reconciled)} in-flight album(s), "
             f"dropped {dropped} whose transfers are gone from slskd."
         )
+    # H4: folder_claims is in-memory, the grab list is persisted. The albums
+    # that survive reconciliation still own their download folders, so rebuild
+    # the claim table before anything new is admitted -- otherwise the first
+    # admission after a restart could be handed a folder already in use.
+    soularr.rebuild_folder_claims(reconciled)
     return reconciled
 
 

@@ -657,7 +657,7 @@ def release_unstarted(backlog, grab_list, state_by_id):
         if state_by_id.get(album_id) != "not_started":
             continue
         soularr.cancel_and_delete(entry.get("files") or [])
-        soularr._release_album_load(entry)
+        soularr._release_album_load(entry, album_id)
         del grab_list[album_id]
         dropped += 1
         returned_ids.append(album_id)
@@ -727,7 +727,7 @@ def stop_all(backlog, grab_list):
             [f for entry in stopping.values() for f in (entry.get("files") or [])],
             workers=STOP_CANCEL_WORKERS)
     for album_id, entry in stopping.items():
-        soularr._release_album_load(entry)
+        soularr._release_album_load(entry, album_id)
         grab_list.pop(album_id, None)
         returned_ids.append(album_id)
     dropped = len(stopping)
