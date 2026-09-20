@@ -258,6 +258,9 @@ _PROTECTED_DIR_GLOBALS = (
     "processed_dir",
     "needs_review_dir",
     "duplicates_dir",
+    # The reaper empties its CONTENTS on the discard retention window, but the
+    # directory itself is a configured destination the plugin keeps filing into.
+    "discard_dir",
     "dupe_quarantine_dir",
     "beets_staging_dir",
     "beets_config_dir",

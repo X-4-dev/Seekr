@@ -355,6 +355,45 @@ def load_settings(cfg):
     # Off restores the divert, for an operator who wants to confirm the calls.
     soularr.delete_duplicates = cfg.getboolean(
         "Import", "delete_duplicates", fallback=True)
+    # === Discarding albums not worth reviewing ===
+    # Albums whose only beets candidates are unrelated releases can only ever be
+    # deleted by the operator, so doing it by hand is the cost this removes.
+    # Opt-in: it deletes downloaded audio.
+    soularr.discard_weak_matches = cfg.getboolean(
+        "Import", "discard_weak_matches", fallback=False)
+    _discard = cfg.get("Import", "discard_dir", fallback="").strip()
+    soularr.discard_dir = _discard or None
+    soularr.delete_discards = cfg.getboolean(
+        "Import", "delete_discards", fallback=False)
+    soularr.discard_max_distance = cfg.getfloat(
+        "Import", "discard_max_distance", fallback=0.85)
+    soularr.discard_track_count = cfg.getboolean(
+        "Import", "discard_track_count", fallback=True)
+    soularr.discard_no_candidates = cfg.getboolean(
+        "Import", "discard_no_candidates", fallback=False)
+    soularr.discard_dry_run = cfg.getboolean(
+        "Import", "discard_dry_run", fallback=False)
+    soularr.discard_retention_days = max(0, cfg.getint(
+        "Import", "discard_retention_days", fallback=14))
+    # A move with no destination is a deletion by another name: the plugin reads
+    # an empty `dest` as "delete outright". Refusing here rather than there means
+    # an operator who wanted a recoverable discard dir and mistyped the key gets
+    # the feature switched off, not silent permanent deletion.
+    if soularr.discard_weak_matches and not soularr.delete_discards \
+            and not soularr.discard_dir:
+        logger.error(
+            "[Import] discard_weak_matches is on with delete_discards off, but "
+            "no discard_dir is set — that would delete albums outright instead "
+            "of filing them. Discarding is DISABLED; set discard_dir (and mount "
+            "it) or set delete_discards = True if you really want deletion."
+        )
+        soularr.discard_weak_matches = False
+    if soularr.discard_weak_matches and soularr.discard_no_candidates:
+        logger.warning(
+            "[Import] discard_no_candidates is ON. A MusicBrainz outage makes "
+            "beets find no candidate for EVERY album in a cycle, and all of "
+            "them will be discarded. Leave this off unless you accept that."
+        )
     # Where beets is told to file albums, before Soularr renames each finished one
     # into processed_dir. beets publishes an album a track at a time, so anything
     # reading processed_dir directly can collect a half-written album; importing

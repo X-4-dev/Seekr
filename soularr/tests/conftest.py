@@ -44,6 +44,16 @@ _DEFAULT_GLOBALS = {
     # the tests that exercise the divert turn it off explicitly, and a suite-only
     # default would hide every defect in the path that actually ships.
     "delete_duplicates": True,
+    # Discarding is off in the suite so every existing test sees the parking
+    # behaviour byte-for-byte; the discard tests set these explicitly.
+    "discard_weak_matches": False,
+    "discard_dir": None,
+    "delete_discards": False,
+    "discard_max_distance": 0.85,
+    "discard_track_count": True,
+    "discard_no_candidates": False,
+    "discard_dry_run": False,
+    "discard_retention_days": 14,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a
     # leaked staging root makes the run-time overlay appear in tests that assert

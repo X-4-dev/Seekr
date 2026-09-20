@@ -1,4 +1,5 @@
 """Tests for argument parsing, config loading, settings loading and the entry point."""
+import logging
 import configparser
 import os
 import shutil
@@ -956,3 +957,80 @@ class TestDaemonArgv:
         with open(os.path.join(here, "run.sh"), encoding="utf-8") as f:
             run_sh = f.read()
         assert s.DAEMON_ARGV_PATH in run_sh
+
+
+# --------------------------------------------------------------------------- #
+# [Import] discard-weak-match configuration
+# --------------------------------------------------------------------------- #
+class TestDiscardWeakConfig:
+    # The sections load_settings requires, same shape as
+    # TestMaybeReloadConfig._MINIMAL above, plus the [Import] block under test.
+    _BASE = (
+        "[Slskd]\napi_key = k\ndownload_dir = /dl\nhost_url = http://slskd\n"
+        "[Seekr]\nhost_url = http://seekr\n"
+        "[Search Settings]\nminimum_filename_match_ratio = 0.5\n"
+    )
+
+    def _load(self, s, monkeypatch, import_section=""):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = configparser.ConfigParser()
+        cfg.read_string(self._BASE + import_section)
+        s.load_settings(cfg)
+
+    def test_defaults_are_off(self, s, monkeypatch):
+        self._load(s, monkeypatch, "[Import]\nuse_beets = False\n")
+        assert s.discard_weak_matches is False
+        assert s.discard_dir is None
+        assert s.delete_discards is False
+        assert s.discard_max_distance == 0.85
+        assert s.discard_track_count is True
+        assert s.discard_no_candidates is False
+        assert s.discard_dry_run is False
+        assert s.discard_retention_days == 14
+
+    def test_enabling_without_a_dir_is_refused(self, s, monkeypatch, caplog):
+        # delete_discards off + no discard_dir would mean "move to nowhere",
+        # which the plugin's dispose() reads as "delete outright". Refuse.
+        with caplog.at_level(logging.ERROR):
+            self._load(s, monkeypatch, (
+                "[Import]\ndiscard_weak_matches = True\n"
+                "delete_discards = False\ndiscard_dir =\n"
+            ))
+        assert s.discard_weak_matches is False
+        assert "discard_dir" in caplog.text
+
+    def test_enabling_with_delete_discards_needs_no_dir(self, s, monkeypatch):
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_weak_matches = True\n"
+            "delete_discards = True\ndiscard_dir =\n"
+        ))
+        assert s.discard_weak_matches is True
+
+    def test_enabling_with_a_dir_is_allowed(self, s, monkeypatch):
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_weak_matches = True\n"
+            "delete_discards = False\ndiscard_dir = /discarded\n"
+        ))
+        assert s.discard_weak_matches is True
+        assert s.discard_dir == "/discarded"
+
+    def test_no_candidates_on_warns_about_the_outage_cascade(
+            self, s, monkeypatch, caplog):
+        with caplog.at_level(logging.WARNING):
+            self._load(s, monkeypatch, (
+                "[Import]\ndiscard_weak_matches = True\ndelete_discards = True\n"
+                "discard_no_candidates = True\n"
+            ))
+        assert s.discard_no_candidates is True
+        assert "MusicBrainz" in caplog.text
+
+    def test_negative_retention_floors_at_zero(self, s, monkeypatch):
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_weak_matches = True\ndelete_discards = True\n"
+            "discard_retention_days = -5\n"
+        ))
+        assert s.discard_retention_days == 0
+
+    def test_discard_dir_is_protected_from_sweeps(self, s):
+        s.discard_dir = "/discarded"
+        assert s._path_key("/discarded") in s.protected_dirs()

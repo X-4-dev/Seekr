@@ -73,6 +73,39 @@ duplicates_dir = None
 # it only moves the storage cost somewhere nobody looks. Off restores the divert,
 # for an operator who wants to confirm the call before the bytes go.
 delete_duplicates = True
+# === Discarding albums not worth reviewing (optional, default off) ===
+# beets parks every album it cannot confidently match. Some of those are worth a
+# human's time; the ones whose only candidates are unrelated releases are not.
+# With this on, the `discard_weak` beets plugin disposes of them during the
+# import run and Soularr accounts them as "discarded" instead of parking them.
+# Off by default: it deletes downloaded audio, so it is opt-in.
+discard_weak_matches = False
+# Where discarded albums are filed. Required unless delete_discards is on — the
+# config loader refuses to enable the feature without one of the two, because a
+# move with no destination is a deletion by another name.
+discard_dir = None
+# Delete a discarded album outright instead of filing it in discard_dir. Off by
+# default, unlike delete_duplicates: a duplicate is surplus by definition, but a
+# discard is a judgement call, and the retention window in discard_dir is what
+# makes a badly-chosen threshold recoverable.
+delete_discards = False
+# `distance` class threshold: discard when the best candidate is WORSE than this.
+# A beets distance, where 0.0 is perfect. Default 0.85 = similarity below 15%.
+# Note match.strong_rec_thresh is 0.18, so every album that parks already scores
+# ~0.18 or worse -- a threshold near that value would discard the entire queue.
+discard_max_distance = 0.85
+# Discard albums beets rejected on track count (a pressing disagreement).
+discard_track_count = True
+# Discard albums beets found NO candidate for. Off, and it should stay off: a
+# MusicBrainz outage produces this verdict for every album in a cycle, so
+# turning it on lets an upstream outage delete a cycle's downloads.
+discard_no_candidates = False
+# Decide and log, dispose nothing. The rollout step between "off" and "on".
+discard_dry_run = False
+# How long a discarded album survives in discard_dir before the reaper clears
+# it. Days, not seconds, and deliberately separate from Maintenance.reap_min_age
+# (24h): this window is the entire safety net for a wrong threshold.
+discard_retention_days = 14
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
