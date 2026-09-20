@@ -178,11 +178,49 @@ def wait_out_mid_enqueue(files, grace=None):
         time.sleep(CANCEL_SETTLE_POLL)
 
 
+def _transfer_is_finished(file, exc):
+    """
+    After a cancel that RAISED: is this transfer definitely not being written any
+    more? Only a definite answer counts as True.
+
+    A 404 means slskd no longer holds the transfer at all, so nothing can be
+    writing the file. Otherwise re-read the record: any Completed state is ended.
+    A read that itself fails leaves us unable to tell, and "unable to tell" must
+    not be treated as finished -- deleting a file slskd is still writing is the
+    whole bug (H3).
+    """
+    if _download_is_missing(file, exc):
+        return True
+    try:
+        record = soularr.slskd.transfers.get_download(file["username"], file["id"])
+    except Exception:
+        logger.debug(
+            f"Could not re-read {file['filename']} after a failed cancel; "
+            f"treating it as still live", exc_info=True)
+        return False
+    state = (record or {}).get("state") or ""
+    return state.startswith("Completed")
+
+
 def _cancel_one(file):
+    """
+    Cancel one transfer. Returns True only when it is CONFIRMED no longer live --
+    either the cancel succeeded, or it failed and the transfer turns out to be
+    gone or ended anyway. False means slskd may still be writing the file, and
+    the caller must leave the bytes alone.
+
+    This return value is the whole H3 fix. Previously every exception was
+    swallowed here and the caller deleted the local file regardless; with slskd
+    still transferring, it then re-creates that file under its CLEAN name with
+    nothing tracking it, which is copy A of the double-download shape. Observed
+    live 2026-09-20 as a 500 from slskd's cancel endpoint.
+    """
     try:
         soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
-    except Exception:
+        return True
+    except Exception as exc:
         logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
+        return _transfer_is_finished(file, exc)
 
 
 def cancel_and_delete(files, workers=1):
@@ -191,9 +229,16 @@ def cancel_and_delete(files, workers=1):
 
     slskd's cancel blocks until the transfer winds down -- measured at 3-10s per
     file under search load -- so `workers` > 1 issues the cancels concurrently
-    (the slskd client is per-thread). Every cancel completes before any delete,
-    so a file is never removed while slskd may still write it. The default stays
-    serial: one album, with nobody waiting on it, is every other caller.
+    (the slskd client is per-thread). The default stays serial: one album, with
+    nobody waiting on it, is every other caller.
+
+    A file's local copy is deleted ONLY once its cancel is confirmed (see
+    _cancel_one). This used to promise that "every cancel completes before any
+    delete, so a file is never removed while slskd may still write it" -- which
+    was true only when the cancel succeeded. A cancel that raised was swallowed
+    and the delete went ahead anyway; slskd, still transferring, then re-created
+    the file under its clean name with nothing tracking it. The decision is per
+    file, so one unconfirmed cancel does not spare the rest of the album.
     """
     files = list(files)
     # Never cancel a transfer slskd is still enqueueing -- that is what strands it.
@@ -201,16 +246,29 @@ def cancel_and_delete(files, workers=1):
     if workers > 1 and len(files) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(files)),
                                 thread_name_prefix="cancel") as pool:
-            list(pool.map(_cancel_one, files))
+            confirmed = list(pool.map(_cancel_one, files))
     else:
-        for file in files:
-            _cancel_one(file)
+        confirmed = [_cancel_one(file) for file in files]
     affected_dirs = set()
-    for file in files:
+    kept = []
+    for file, is_confirmed in zip(files, confirmed):
         delete_path = soularr.local_download_path(file)
         affected_dirs.add(delete_path)
+        if not is_confirmed:
+            # slskd may still be writing this file. Leaving the bytes costs disk
+            # the reaper will reclaim; deleting them costs an untracked re-created
+            # copy for the next grab to collide with.
+            kept.append(file["filename"].split("\\")[-1])
+            continue
         soularr.remove_local_file_and_orphans(
             delete_path, file["filename"].split("\\")[-1])
+    if kept:
+        logger.warning(
+            f"Kept the local copy of {len(kept)} file(s) whose cancel could not be "
+            f"confirmed ({', '.join(sorted(kept)[:5])}): slskd may still be writing "
+            f"them, and deleting a live transfer's file makes slskd re-create it "
+            f"untracked. The reaper will clean them up."
+        )
     # Remove source directories that are now empty; leave non-empty ones
     # (partial downloads or a co-located album still occupying the folder).
     for delete_path in affected_dirs:
