@@ -80,7 +80,7 @@ class TestWaitOutMidEnqueue:
         assert mock_slskd.transfers.get_downloads.call_count == 3
 
     def test_it_gives_up_after_the_grace_and_lets_the_cancel_through(
-            self, s, mock_slskd, settle_on, monkeypatch):
+            self, s, mock_slskd, settle_on, monkeypatch, caplog):
         # A genuinely wedged transfer must not hold the caller for ever. Past the
         # grace we cancel anyway and accept the ghost: leaving it live would mean
         # an untracked download filling a folder no album owns, which is what
@@ -90,8 +90,18 @@ class TestWaitOutMidEnqueue:
         monkeypatch.setattr(soularr.slskd_ops.time, "monotonic",
                             lambda: clock.__setitem__("t", clock["t"] + 4) or clock["t"])
         mock_slskd.transfers.get_downloads.return_value = _downloads(("a", "Queued, Locally"))
-        s.wait_out_mid_enqueue(_tracked("a"))
+
+        with caplog.at_level("WARNING"):
+            s.wait_out_mid_enqueue(_tracked("a"))
+
+        # Returned rather than looping for ever...
         assert mock_slskd.transfers.get_downloads.call_count <= 4
+        # ...and said so, naming the file it is about to strand and the fact that
+        # only an slskd restart clears what that leaves behind. This warning is the
+        # only way an operator learns a ghost was created, so it is part of the
+        # behaviour, not decoration.
+        assert "a" in caplog.text
+        assert "restart" in caplog.text.lower()
 
     def test_a_grace_of_zero_disables_the_wait(self, s, mock_slskd, monkeypatch):
         # Restores the old behaviour byte-for-byte, and costs slskd nothing.
@@ -112,6 +122,24 @@ class TestWaitOutMidEnqueue:
         mock_slskd.transfers.get_downloads.return_value = _downloads(("b", "Queued, Remotely"))
         s.wait_out_mid_enqueue(_tracked("a"))
         assert mock_slskd.transfers.get_downloads.call_count == 1
+
+    def test_an_expired_grace_stops_mid_sweep_rather_than_reading_every_peer(
+            self, s, mock_slskd, settle_on, monkeypatch):
+        # An operator stop makes ONE cancel_and_delete call across every album, so
+        # this can hold a couple of dozen peers. A deadline tested only after the
+        # whole sweep would overrun the grace by however long those reads take, on
+        # exactly the path where someone is waiting at a terminal.
+        clock = {"t": 0.0}
+        monkeypatch.setattr(soularr.slskd_ops.time, "monotonic",
+                            lambda: clock.__setitem__("t", clock["t"] + 20) or clock["t"])
+        mock_slskd.transfers.get_downloads.return_value = _downloads(("a", "Queued, Locally"))
+
+        files = [f for n in range(12) for f in _tracked("a", username=f"u{n}")]
+        s.wait_out_mid_enqueue(files)
+
+        # The grace (10s) is already blown by the first check, so it must bail out
+        # rather than working through all twelve peers.
+        assert mock_slskd.transfers.get_downloads.call_count < 12
 
     def test_it_waits_for_every_peer_of_a_multi_peer_album(self, s, mock_slskd, settle_on):
         # A multi-disc album is supplied by several peers and cancel_and_delete
@@ -147,23 +175,37 @@ class TestEveryCancelPathWaits:
         # _abandon() is the single most dangerous cancel there is: its files were
         # enqueued seconds ago, so they are the MOST likely to still be
         # mid-enqueue. This is the path that produced the batch ghosts.
+        #
+        # The assertion has to survive the fact that slskd_do_enqueue is ALREADY
+        # polling get_downloads to watch registration: "a poll happened before the
+        # cancel" is true with or without the settle wait and proves nothing. So
+        # the registered file is held mid-enqueue until AFTER the stall budget is
+        # spent, and the test asserts on the state slskd last reported when the
+        # cancel went out. Without the wait that is 'Queued, Locally' -- the ghost.
         monkeypatch.setattr(soularr, "enable_download_blocklist", False)
-        order = []
         polls = {"n": 0}
+        state_at_cancel = []
+        # Flip well after the stall budget, so only the settle wait can reach it.
+        flip_after = s.ENQUEUE_STALL_POLLS + 5
+
+        def state():
+            return "Queued, Locally" if polls["n"] < flip_after else "Queued, Remotely"
 
         def downloads(username=None):
             polls["n"] += 1
             # Registration never completes: 1 of 2 files, so the grab is abandoned.
-            order.append("poll")
-            return _downloads(("dir\\t1.flac", "Queued, Remotely"))
+            return _downloads(("dir\\t1.flac", state()))
         mock_slskd.transfers.enqueue.return_value = True
         mock_slskd.transfers.get_downloads.side_effect = downloads
         mock_slskd.transfers.cancel_download.side_effect = (
-            lambda **kw: order.append("cancel"))
+            lambda **kw: state_at_cancel.append(state()))
 
         files = [{"filename": "dir\\t1.flac", "size": 1},
                  {"filename": "dir\\t2.flac", "size": 1}]
         assert s.slskd_do_enqueue("u", files, "dir") is None
-        # The last poll before the first cancel is the settle read.
-        assert "cancel" in order
-        assert order[order.index("cancel") - 1] == "poll"
+
+        assert state_at_cancel, "the abandoned transfer was never cancelled"
+        assert state_at_cancel == ["Queued, Remotely"]
+        # The registration loop gives up well before the flip, so only the settle
+        # wait can have polled this far.
+        assert polls["n"] >= flip_after, "the settle wait never polled up to the flip"

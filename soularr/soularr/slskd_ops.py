@@ -128,7 +128,17 @@ def wait_out_mid_enqueue(files, grace=None):
     waited_for = None
     while True:
         pending = []
+        expired = False
         for username, filenames in wanted.items():
+            # Checked per PEER, not merely per sweep. An operator stop makes one
+            # cancel_and_delete call across every album at once (backlog's
+            # release path), so `wanted` can hold a couple of dozen peers; a
+            # deadline tested only after the whole sweep would let the grace
+            # overrun by however long those reads take, on the one path where
+            # someone is waiting at a terminal.
+            if time.monotonic() >= deadline:
+                expired = True
+                break
             try:
                 download_list = soularr.slskd.transfers.get_downloads(username=username)
             except Exception:
@@ -141,19 +151,25 @@ def wait_out_mid_enqueue(files, grace=None):
                     if (slskd_file.get("filename") in filenames
                             and slskd_file.get("state") in MID_ENQUEUE_STATES):
                         pending.append(slskd_file.get("filename"))
-        if not pending:
+        if not pending and not expired:
             if waited_for is not None:
                 logger.debug(
                     f"Waited for {waited_for} transfer(s) to finish enqueueing before "
                     f"cancelling")
             return
-        if time.monotonic() >= deadline:
+        if expired or time.monotonic() >= deadline:
             # The one line that says a ghost is about to be created, and for which
             # files. Warning, not debug: this is a real (if now survivable) cost,
             # and slskd must be restarted to clear what it leaves behind.
+            #
+            # "at least", because running out of time part-way through the peer
+            # sweep leaves the rest unread -- the count is what was seen, not what
+            # is out there. Claiming a total we never measured would be worse than
+            # the vaguer phrasing.
+            named = sorted(p.split(chr(92))[-1] for p in pending)[:5]
             logger.warning(
-                f"{len(pending)} transfer(s) were still being enqueued by slskd after "
-                f"{grace}s ({', '.join(sorted(p.split(chr(92))[-1] for p in pending)[:5])}); "
+                f"At least {len(pending)} transfer(s) were still being enqueued by slskd "
+                f"after {grace}s{' (' + ', '.join(named) + ')' if named else ''}; "
                 f"cancelling anyway. slskd may keep them in its Soulseek client but not "
                 f"its own store, which blocks re-enqueueing them until slskd restarts."
             )
