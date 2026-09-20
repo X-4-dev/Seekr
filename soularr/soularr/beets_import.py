@@ -149,15 +149,24 @@ class _PendingImport:
     so the caller's contract is unchanged. `tag` is the line beets wrote about this
     album in the `-l` log during that run ("skip", "duplicate-keep", ...) or None if
     it wrote none — the only thing that distinguishes a duplicate from a weak match.
+    `discarded` is the counterpart against the `discard_weak` plugin's own log: the
+    class it disposed this album under, or None — the only thing that distinguishes
+    a discarded album from an imported one, since both leave staging empty.
     """
 
-    __slots__ = ("folder", "done", "error", "tag", "search_ids")
+    __slots__ = ("folder", "done", "error", "tag", "search_ids", "discarded")
 
     def __init__(self, folder, search_ids=None):
         self.folder = folder
         self.done = threading.Event()
         self.error = None
         self.tag = None
+        # The class the `discard_weak` plugin disposed this album under
+        # ("track_count"/"distance"), or None. Set from the plugin's log by
+        # _assign_discards. A discarded album leaves NO audio in staging, which
+        # is the same signal a successful import leaves -- this is what tells
+        # them apart.
+        self.discarded = None
         # Tier A: release MBIDs to hand `beet --search-id`. An entry carrying
         # these MUST be imported alone -- see _take_batch.
         self.search_ids = list(search_ids or [])
@@ -622,6 +631,48 @@ def _assign_tags(entries, log_path, offset):
             os.path.basename(os.path.normpath(entry.folder)))
 
 
+# Tags the discard plugin writes for an album it actually disposed of. A
+# `would-` tag is a dry run: the album is still in staging and still parks, so
+# it must NOT be read as a discard.
+_DISCARD_TAGS = frozenset({"track_count", "distance"})
+
+
+def _assign_discards(entries, log_path, offset):
+    """Record on each entry the class the discard plugin disposed it under.
+
+    Deliberately the same shape as _assign_tags, against a different log, and
+    for the same reason: the file is append-only and never pruned, so the same
+    album appears in it from earlier runs. Reading only the bytes THIS run
+    appended is what stops a stale line being read as today's disposal -- and
+    here that would mean recording an album as deleted while it is still in
+    staging, then dropping it from the wanted list.
+
+    Best-effort in the same direction as _assign_tags: anything that cannot be
+    read leaves every entry's `discarded` None, which classifies the album the
+    way it did before this existed.
+    """
+    if offset is None:
+        return
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except OSError:
+        logger.debug("beets: could not read %s for discards", log_path, exc_info=True)
+        return
+    by_path, by_base = {}, {}
+    for raw in chunk.decode("utf-8", "replace").splitlines():
+        tag, _, path = raw.strip().partition(" ")
+        path = path.strip()
+        if not path or tag not in _DISCARD_TAGS:
+            continue
+        by_path[path] = tag
+        by_base[os.path.basename(os.path.normpath(path))] = tag
+    for entry in entries:
+        entry.discarded = by_path.get(entry.folder) or by_base.get(
+            os.path.basename(os.path.normpath(entry.folder)))
+
+
 def _invoke_beets(entries, config_dir, budget=None):
     """
     Run one `beet import -q` over `entries`' folders and return the CompletedProcess.
@@ -670,7 +721,11 @@ def _invoke_beets(entries, config_dir, budget=None):
     timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
     if budget is not None:
         timeout = min(timeout, budget)
+    # BOTH offsets are read before the run, not after: they mark where this
+    # run's lines start in two append-only logs neither of which is ever pruned.
+    discard_log = discarded_log_path()
     offset = _log_size(log_path)
+    discard_offset = _log_size(discard_log)
     try:
         result = soularr.subprocess.run(
             cmd, env=env, capture_output=True, text=True, timeout=timeout,
@@ -684,6 +739,7 @@ def _invoke_beets(entries, config_dir, budget=None):
             f"beets import timed out after {timeout}s: {', '.join(folders)}"
         ) from exc
     _assign_tags(entries, log_path, offset)
+    _assign_discards(entries, discard_log, discard_offset)
     return result
 
 
@@ -1274,6 +1330,11 @@ def _run_beets_single(entry, config_dir, deadline=None):
     shared across a fallback's retries; past it, remaining albums fail unattempted
     rather than extending the lock hold."""
     if not _audio_files_present(entry.folder):
+        if entry.discarded:
+            # Disposed of during the batch run. Not an import, and the tail of
+            # beets_import_album reads entry.discarded — nothing to say here.
+            entry.done.set()
+            return
         # beets moved this album's files out of staging during the batch run that
         # then exited non-zero. Whether it imported cleanly or errored AFTER moving
         # (e.g. failed the library write on a later disc) is not knowable from here,
@@ -1328,6 +1389,11 @@ def beets_import_album(staging_folder, search_ids=None):
                        own duplicate prompt with "Skip new"). The audio is still in
                        staging, exactly as for needs_review — but this is not a
                        metadata problem and does not belong in the review queue.
+      "discarded"    - the `discard_weak` plugin judged the album not worth a
+                       human's review and disposed of it during the run. No audio
+                       remains in staging, exactly as for "imported" — the
+                       plugin's log is the only thing that tells them apart,
+                       which is why the run captured it.
 
     Raises RuntimeError on a hard beets failure (non-zero exit, timeout, or `beet`
     not found) so the caller leaves the album journaled "importing" for recovery
@@ -1396,6 +1462,19 @@ def beets_import_album(staging_folder, search_ids=None):
     if entry.error is not None:
         raise entry.error
 
+    # BEFORE the _audio_files_present inference below, and that order is the
+    # whole point: a discarded album leaves staging empty, exactly as a
+    # successful import does, so checking audio first would record it as an
+    # import that never happened.
+    if entry.discarded:
+        logger.warning(
+            "beets: %s was DISCARDED (%s) rather than parked for review — its "
+            "audio has been %s. Nothing to review.",
+            staging_folder, entry.discarded,
+            "deleted" if soularr.delete_discards else
+            "moved to %s" % soularr.discard_dir,
+        )
+        return "discarded"
     # beets (move: yes) relocates a matched album's tracks out of staging. Audio
     # still present => it was left unimported, for one of two reasons that want
     # opposite handling. The folder looks identical either way; only the `-l` log

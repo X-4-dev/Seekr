@@ -39,7 +39,7 @@ def _empty(folder):
 
 
 def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
-              log_tags=None):
+              log_tags=None, discard_tags=None):
     """Build a fake subprocess.run. Records the last call on `.calls`.
 
     empties=True simulates a confident beets import (move: yes) by deleting the
@@ -51,6 +51,12 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
     `-l` log for it ("skip", "duplicate-keep", ...). beets writes a session banner
     plus one line per unimported album, and appends to a log that survives across
     runs — both of which the wrapper's tag parsing has to cope with.
+
+    discard_tags is the exact counterpart against the `discard_weak` plugin's own
+    log: it maps a staging folder's BASENAME to the tag that plugin would append
+    for it ("distance", "track_count", or a "would-" dry-run variant). Written
+    BEFORE the empties step, because the real plugin logs only after it has
+    disposed of the folder.
     """
     calls = []
 
@@ -64,6 +70,15 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
                 fh.write("import started Sun Jul 26 22:57:59 2026\n")
                 for folder in _cmd_folders(cmd):
                     tag = log_tags.get(os.path.basename(folder))
+                    if tag:
+                        fh.write(f"{tag} {folder}\n")
+        if discard_tags:
+            import soularr as _s
+            log = _s.discarded_log_path()
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, "a", encoding="utf-8") as fh:
+                for folder in _cmd_folders(cmd):
+                    tag = discard_tags.get(os.path.basename(folder))
                     if tag:
                         fh.write(f"{tag} {folder}\n")
         if empties:
@@ -1577,3 +1592,112 @@ class TestDiscardOverlay:
         s.discard_weak_matches = False
         path = s.beets_import._write_beets_overlay(str(tmp_path), None)
         assert "discard_weak:" not in open(path, encoding="utf-8").read()
+
+
+class TestDiscardedOutcome:
+    def _staged(self, tmp_path):
+        staging = tmp_path / "staging" / "8412" / "Artist - Album"
+        staging.mkdir(parents=True)
+        (staging / "01.flac").write_text("audio", encoding="utf-8")
+        return staging
+
+    def test_moved_away_album_with_a_log_line_is_discarded_not_imported(
+            self, s, tmp_path, monkeypatch):
+        """THE regression this whole task exists to prevent.
+
+        beets_import_album infers "imported" from "no audio left in staging".
+        A plugin that moved the folder away trips that inference, and the album
+        is recorded as a successful import that never happened.
+        """
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            empties=True, discard_tags={"Artist - Album": "distance"}))
+        assert s.beets_import_album(str(staging)) == "discarded"
+
+    def test_moved_away_album_with_no_log_line_is_still_imported(
+            self, s, tmp_path, monkeypatch):
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(staging)) == "imported"
+
+    def test_a_dry_run_line_does_not_make_it_discarded(
+            self, s, tmp_path, monkeypatch):
+        """A would- line means the plugin decided but disposed of nothing. The
+        audio is still there, so this album parks."""
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            empties=False, discard_tags={"Artist - Album": "would-distance"}))
+        assert s.beets_import_album(str(staging)) == "needs_review"
+
+    def test_a_line_from_an_earlier_run_is_not_read_as_this_run(
+            self, s, tmp_path, monkeypatch):
+        """The log is append-only and never pruned, so the same folder appears
+        in it from earlier runs. Only bytes THIS run appended count."""
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        os.makedirs(s.beets_config_dir, exist_ok=True)
+        with open(s.discarded_log_path(), "w", encoding="utf-8") as fh:
+            fh.write("distance %s\n" % staging)   # an EARLIER run's line
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(staging)) == "imported"
+
+    def test_track_count_class_is_carried_through(
+            self, s, tmp_path, monkeypatch):
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            empties=True, discard_tags={"Artist - Album": "track_count"}))
+        assert s.beets_import_album(str(staging)) == "discarded"
+
+
+class TestAssignDiscards:
+    def _entry(self, s, folder):
+        return s.beets_import._PendingImport(folder)
+
+    def test_matches_by_exact_path(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded == "distance"
+
+    def test_matches_by_basename(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("track_count /other/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded == "track_count"
+
+    def test_dry_run_lines_are_ignored(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("would-distance /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded is None
+
+    def test_unknown_offset_assigns_nothing(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), None)
+        assert entry.discarded is None
+
+    def test_missing_log_assigns_nothing(self, s, tmp_path):
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards(
+            [entry], str(tmp_path / "nope.log"), 0)
+        assert entry.discarded is None
+
+    def test_offset_scoping_skips_earlier_lines(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /staging/8412/A\n", encoding="utf-8")
+        offset = log.stat().st_size
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("track_count /staging/8412/B\n")
+        a, b = self._entry(s, "/staging/8412/A"), self._entry(s, "/staging/8412/B")
+        s.beets_import._assign_discards([a, b], str(log), offset)
+        assert a.discarded is None
+        assert b.discarded == "track_count"
