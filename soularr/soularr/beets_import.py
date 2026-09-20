@@ -244,6 +244,51 @@ def discarded_log_path():
     return os.path.join(soularr.beets_config_dir or "/data/beets", "discarded.log")
 
 
+# A staging folder carrying this file is never disposed of by the `discard_weak`
+# plugin, whatever beets thought of it. MUST match discard_weak.SENTINEL; the
+# two are separate constants because the plugin may not import this package.
+NO_DISCARD_SENTINEL = ".no-discard"
+
+
+def write_no_discard_sentinel(folder):
+    """Mark `folder` as exempt from discarding. True on success.
+
+    Written for an album whose tracks an interrupted earlier run already partly
+    imported. The remainder reaches beets SHORT, parks on missing tracks, and
+    would therefore be deleted outright under `discard_track_count` -- which
+    would destroy the only remaining copy of the half of the album that is not
+    in the library. The plugin cannot know that history; Soularr can.
+    """
+    try:
+        with open(os.path.join(folder, NO_DISCARD_SENTINEL), "w",
+                  encoding="utf-8") as fh:
+            fh.write(
+                "An earlier interrupted run already imported part of this album.\n"
+                "Do not discard the remainder.\n")
+        return True
+    except OSError:
+        logger.error(
+            "beets: could not write %s into %s. This album is PARTIAL and "
+            "would be discarded rather than parked if it fails on track count. "
+            "Check permissions on the staging dir.",
+            NO_DISCARD_SENTINEL, folder, exc_info=True,
+        )
+        return False
+
+
+def remove_no_discard_sentinel(folder):
+    """Remove the exemption marker, if present. Never raises.
+
+    Called after the import so the marker does not outlive the run that needed
+    it: left behind, it is a stray file in a staging folder that publishing and
+    the empty-wrapper sweep would then have to reason about.
+    """
+    try:
+        os.remove(os.path.join(folder, NO_DISCARD_SENTINEL))
+    except OSError:
+        pass
+
+
 # One `beet config` subprocess per process lifetime, not per import.
 _verdict_preflight_done = False
 

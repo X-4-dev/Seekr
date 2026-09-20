@@ -949,6 +949,12 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # only returns the album to the behaviour it had before this guard.
     album_data["beets_import_started"] = True
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
+    if consumed:
+        # PARTIAL album: exempt it from discarding before beets runs. It will
+        # park on missing tracks, which is correct — a human reconciling it
+        # against the library is exactly the right outcome, and deleting it
+        # would destroy the only copy of the unimported half.
+        soularr.write_no_discard_sentinel(import_folder_fullpath)
     # Tier A: when Seekr knows this album's release GROUP, resolve it against the
     # local mirror and hand beets the member RELEASE ids. beets then takes the
     # `search_ids` branch (autotag/match.py:431) and never issues a MusicBrainz
@@ -962,9 +968,16 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     search_ids = soularr.resolve_release_ids(
         album_data.get("mb_release_group_id")
     )
-    outcome = soularr.beets_import_album(
-        import_folder_fullpath, search_ids=search_ids
-    )
+    try:
+        outcome = soularr.beets_import_album(
+            import_folder_fullpath, search_ids=search_ids
+        )
+    finally:
+        # In a finally so the marker never outlives the run that needed it --
+        # including the hard-beets-failure path, which raises through here and
+        # is re-driven later against the same staging folder.
+        if consumed:
+            soularr.remove_no_discard_sentinel(import_folder_fullpath)
     if outcome == "duplicate":
         # beets matched it confidently and then found the album already in its
         # library, so it imported nothing. Not a metadata problem, so it never

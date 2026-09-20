@@ -1611,3 +1611,78 @@ class TestDiscardedAccounting:
 class TestDiscardedOutcomeColumn:
     def test_discarded_has_a_runs_column(self, s):
         assert s.stats._OUTCOME_COLUMNS["discarded"] == "discarded_count"
+
+
+class TestNoDiscardSentinel:
+    def test_constant_matches_the_plugin(self, s):
+        """The two constants are separate because the plugin may not import the
+        soularr package. Nothing but this test keeps them equal."""
+        import sys
+        sys.path.insert(0, os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "beets", "pluginpath"))
+        import discard_weak
+        assert s.NO_DISCARD_SENTINEL == discard_weak.SENTINEL
+
+    def _wire(self, s, monkeypatch, staging, outcome, seen):
+        monkeypatch.setattr(
+            s, "beets_import_album",
+            lambda *a, **kw: seen.update(
+                present=os.path.exists(
+                    os.path.join(str(staging), ".no-discard"))) or outcome)
+        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
+        monkeypatch.setattr(s, "park_album_for_review", lambda *a: str(staging))
+        monkeypatch.setattr(s.importer, "_drop_from_wanted", lambda *a: True)
+        monkeypatch.setattr(s, "stats_record_grab", lambda *a, **kw: None)
+        monkeypatch.setattr(s, "clear_search_denylist_entry", lambda *a: None)
+        monkeypatch.setattr(s.importer, "record_import_success", lambda: None)
+
+    def test_written_for_a_partially_consumed_album(
+            self, s, monkeypatch, tmp_path):
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        album = _discard_album(files=[
+            {"filename": "01.flac", "import_path": "x", "beets_consumed": True},
+            {"filename": "02.flac", "import_path": "y"},
+        ])
+        seen = {}
+        self._wire(s, monkeypatch, staging, "needs_review", seen)
+        s._import_with_beets(album, str(staging), "album")
+        assert seen["present"] is True
+
+    def test_not_written_for_a_whole_album(self, s, monkeypatch, tmp_path):
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        album = _discard_album(files=[{"filename": "01.flac", "import_path": "x"}])
+        seen = {}
+        self._wire(s, monkeypatch, staging, "imported", seen)
+        s._import_with_beets(album, str(staging), "album")
+        assert seen["present"] is False
+
+    def test_the_sentinel_never_outlives_the_run(
+            self, s, monkeypatch, tmp_path):
+        """Removed in a finally, so it is gone even when the import raises."""
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        album = _discard_album(files=[
+            {"filename": "01.flac", "import_path": "x", "beets_consumed": True},
+        ])
+        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
+
+        def _boom(*a, **kw):
+            raise RuntimeError("beets died mid-import")
+        monkeypatch.setattr(s, "beets_import_album", _boom)
+        with pytest.raises(RuntimeError):
+            s._import_with_beets(album, str(staging), "album")
+        assert not (staging / ".no-discard").exists()
+
+    def test_removed_after_the_run(self, s, tmp_path):
+        (tmp_path / ".no-discard").write_text("x", encoding="utf-8")
+        s.remove_no_discard_sentinel(str(tmp_path))
+        assert not (tmp_path / ".no-discard").exists()
+
+    def test_removal_of_an_absent_sentinel_is_quiet(self, s, tmp_path):
+        s.remove_no_discard_sentinel(str(tmp_path))  # must not raise
+
+    def test_write_reports_failure_rather_than_raising(self, s, tmp_path):
+        assert s.write_no_discard_sentinel(str(tmp_path / "no-such-dir")) is False
