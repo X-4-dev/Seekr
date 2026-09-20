@@ -1510,3 +1510,70 @@ class TestVerdictsLogPath:
     def test_falls_back_when_unset(self, s, monkeypatch):
         monkeypatch.setattr(s, "beets_config_dir", None)
         assert s.verdicts_log_path() == os.path.join("/data/beets", "verdicts.jsonl")
+
+
+class TestDiscardOverlay:
+    def test_off_emits_nothing(self, s):
+        s.discard_weak_matches = False
+        assert s.discard_overlay_yaml() == ""
+
+    def test_on_emits_an_enabled_block(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.beets_staging_dir = "/media/beets_staging"
+        s.slskd_download_dir = "/downloads"
+        out = s.discard_overlay_yaml()
+        assert "discard_weak:\n" in out
+        assert "  enabled: yes\n" in out
+        assert "  max_distance: 0.85\n" in out
+        assert "  no_candidates: park\n" in out
+        assert "  track_count: discard\n" in out
+        assert '  dest: "/discarded"\n' in out
+        assert '    - "/downloads"\n' in out
+
+    def test_beets_staging_dir_is_never_an_eligible_source(self, s):
+        """beets_staging_dir holds albums beets imported SUCCESSFULLY, waiting
+        to be published into processed_dir. Listing it as a source would make
+        finished albums eligible for deletion."""
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.beets_staging_dir = "/media/beets_staging"
+        s.slskd_download_dir = "/downloads"
+        assert "/media/beets_staging" not in s.discard_overlay_yaml()
+
+    def test_delete_discards_empties_dest(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.delete_discards = True
+        assert '  dest: ""\n' in s.discard_overlay_yaml()
+
+    def test_dry_run_is_carried(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.discard_dry_run = True
+        assert "  dry_run: yes\n" in s.discard_overlay_yaml()
+
+    def test_no_candidates_switch_is_carried(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.discard_no_candidates = True
+        assert "  no_candidates: discard\n" in s.discard_overlay_yaml()
+
+    def test_track_count_switch_is_carried(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.discard_track_count = False
+        assert "  track_count: park\n" in s.discard_overlay_yaml()
+
+    def test_overlay_file_carries_the_block(self, s, tmp_path):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.beets_staging_dir = str(tmp_path / "staging")
+        path = s.beets_import._write_beets_overlay(
+            str(tmp_path), s.beets_staging_dir)
+        assert "discard_weak:" in open(path, encoding="utf-8").read()
+
+    def test_overlay_file_omits_the_block_when_off(self, s, tmp_path):
+        s.discard_weak_matches = False
+        path = s.beets_import._write_beets_overlay(str(tmp_path), None)
+        assert "discard_weak:" not in open(path, encoding="utf-8").read()

@@ -223,6 +223,18 @@ def verdicts_log_path():
     return os.path.join(soularr.beets_config_dir or "/data/beets", "verdicts.jsonl")
 
 
+def discarded_log_path():
+    """Path to the log the `discard_weak` beets plugin appends to, one line per
+    album it disposed of.
+
+    Beside needs_review.log and verdicts.jsonl in the beets config dir, on the
+    same persistent /data mount. Soularr reads it back offset-scoped (see
+    _assign_discards) to tell a discarded album apart from an imported one --
+    both leave no audio in staging.
+    """
+    return os.path.join(soularr.beets_config_dir or "/data/beets", "discarded.log")
+
+
 # One `beet config` subprocess per process lifetime, not per import.
 _verdict_preflight_done = False
 
@@ -807,15 +819,60 @@ def staging_overlay_yaml(config_dir, staging_root):
     return "".join(out)
 
 
+def discard_overlay_yaml():
+    """The `discard_weak:` block, or "" when discarding is off.
+
+    Lives in the run-time overlay rather than /data/beets/config.yaml for the
+    reason _write_beets_overlay documents: that file is seeded once and never
+    reconciled, so a policy written there would be absent on every existing
+    deploy -- and a discard policy that silently fails to apply is the benign
+    direction, but one that silently applies STALE values is not.
+
+    `sources` is the rail-2 allowlist, and it is the DOWNLOAD dir alone.
+
+    Two different things are called staging here, and conflating them is a
+    deletion bug. The album beets is asked to import sits at
+    <slskd_download_dir>/.staging/<album_id>/<folder> (importer.py:690) -- that
+    is the source, and it is what may be discarded. `beets_staging_dir` is the
+    opposite: it is where beets FILES albums it imported successfully, before
+    publish_staged_albums renames them into processed_dir. Listing it here would
+    make finished albums awaiting publication eligible for deletion.
+
+    The download dir rather than its `.staging` subdirectory because an album
+    imported before the staging scope dir existed is staged directly in the
+    download dir (see soularr_verdict._split_staging_path's legacy note).
+    """
+    if not soularr.discard_weak_matches:
+        return ""
+    dest = "" if soularr.delete_discards else (soularr.discard_dir or "")
+    out = [
+        "discard_weak:\n",
+        "  enabled: yes\n",
+        "  max_distance: %s\n" % float(soularr.discard_max_distance),
+        "  no_candidates: %s\n" % (
+            "discard" if soularr.discard_no_candidates else "park"),
+        "  track_count: %s\n" % (
+            "discard" if soularr.discard_track_count else "park"),
+        "  dest: %s\n" % _yaml_quote(dest),
+        "  log: %s\n" % _yaml_quote(discarded_log_path()),
+        "  dry_run: %s\n" % ("yes" if soularr.discard_dry_run else "no"),
+        "  sources:\n",
+    ]
+    if soularr.slskd_download_dir:
+        out.append("    - %s\n" % _yaml_quote(soularr.slskd_download_dir))
+    return "".join(out)
+
+
 def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=None):
     """Write the run-time `beet -c` overlay. Returns its path.
 
-    Carries three things, any of which alone justifies the file:
+    Carries four things, any of which alone justifies the file:
 
       * the library DB, pinned so an unreadable config.yaml cannot silently
         divert the import into beets' `<BEETSDIR>/library.db` default,
-      * the staging root and its per-album path templates, and
-      * the MusicBrainz host, pointing beets at the local mirror's forwarder.
+      * the staging root and its per-album path templates,
+      * the MusicBrainz host, pointing beets at the local mirror's forwarder, and
+      * the discard policy, when [Import] discard_weak_matches is on.
 
     The library is always pinned, so this always writes and never returns None.
     It used to return None when neither of the other two was configured; that is
@@ -838,6 +895,7 @@ def _write_beets_overlay(config_dir, staging_root, mb_host=None, mb_ratelimit=No
             fh.write(library_overlay_yaml(config_dir))
             fh.write(musicbrainz_overlay_yaml(mb_host, mb_ratelimit))
             fh.write(staging_overlay_yaml(config_dir, staging_root))
+            fh.write(discard_overlay_yaml())
     except OSError:
         logger.exception(
             "beets: could not write the run-time overlay at %s; this run would "
