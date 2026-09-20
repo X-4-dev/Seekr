@@ -1208,3 +1208,81 @@ class TestContinuousStreamServicesTheReaper:
     def test_a_run_once_invocation_does_not_reap(self, s, monkeypatch):
         # Outside daemon mode nothing ever ran the reaper; keep it that way.
         assert self._drive(s, monkeypatch, status_enabled=False) == []
+
+
+# --------------------------------------------------------------------------- #
+# The discard dir, on its own retention window
+# --------------------------------------------------------------------------- #
+class TestDiscardSweep:
+    def _quiet(self, s, tmp_path, monkeypatch):
+        """Leave only the discard sweep doing anything this pass."""
+        s.slskd_download_dir = str(tmp_path / "downloads")
+        s.duplicates_dir = None
+        s.dupe_quarantine_dir = None
+        s.reap_min_age = DAY
+        monkeypatch.setattr(s.tasks, "discover_untracked_folders",
+                            lambda gl, now=None: [])
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+
+    def test_old_discards_are_removed(self, s, tmp_path, monkeypatch):
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = str(tmp_path / "discarded")
+        s.discard_retention_days = 14
+        old = _album(tmp_path / "discarded", "Artist - Album", age=15 * DAY)
+        report = s.reaper.run_pass({})
+        assert report["discarded_removed"] == 1
+        assert not old.exists()
+
+    def test_recent_discards_survive(self, s, tmp_path, monkeypatch):
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = str(tmp_path / "discarded")
+        s.discard_retention_days = 14
+        recent = _album(tmp_path / "discarded", "Artist - Album", age=0)
+        report = s.reaper.run_pass({})
+        assert report["discarded_removed"] == 0
+        assert recent.exists()
+
+    def test_retention_is_independent_of_reap_min_age(
+            self, s, tmp_path, monkeypatch):
+        """A discard two days old must survive even though reap_min_age is 24h.
+        The discard window is the safety net for a wrong threshold; sharing the
+        general cutoff would shrink it to a day."""
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = str(tmp_path / "discarded")
+        s.discard_retention_days = 14
+        s.reap_min_age = DAY
+        album = _album(tmp_path / "discarded", "Artist - Album", age=2 * DAY)
+        report = s.reaper.run_pass({})
+        assert report["discarded_removed"] == 0
+        assert album.exists()
+
+    def test_zero_retention_keeps_everything(self, s, tmp_path, monkeypatch):
+        """0 means "never sweep", not "delete immediately" — a retention window
+        that deletes on 0 does the exact opposite of its job."""
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = str(tmp_path / "discarded")
+        s.discard_retention_days = 0
+        album = _album(tmp_path / "discarded", "A", age=400 * DAY)
+        report = s.reaper.run_pass({})
+        assert report["discarded_removed"] == 0
+        assert album.exists()
+
+    def test_unset_discard_dir_sweeps_nothing(self, s, tmp_path, monkeypatch):
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = None
+        s.discard_retention_days = 14
+        report = s.reaper.run_pass({})
+        assert report["discarded_removed"] == 0
+        assert report["errors"] == 0
+
+    def test_the_discard_dir_itself_is_never_removed(
+            self, s, tmp_path, monkeypatch):
+        # reap_directory_contents empties the CONTENTS; the directory is a
+        # configured filing destination the plugin keeps writing into.
+        self._quiet(s, tmp_path, monkeypatch)
+        s.discard_dir = str(tmp_path / "discarded")
+        s.discard_retention_days = 14
+        _album(tmp_path / "discarded", "A", age=400 * DAY)
+        _aged(s.discard_dir, 400 * DAY)
+        s.reaper.run_pass({})
+        assert os.path.isdir(s.discard_dir)

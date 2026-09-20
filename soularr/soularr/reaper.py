@@ -1,10 +1,17 @@
 """
 Periodic reclamation of the storage the import pipeline leaves behind.
 
-Six things accumulate for ever without an operator emptying them by hand:
+Seven things accumulate for ever without an operator emptying them by hand:
 
   1. `duplicates_dir` — whole albums beets refused because the library ALREADY
      holds the release. Nothing reviews these, and nothing ever deletes them.
+  1b. `discard_dir` — whole albums the `discard_weak` beets plugin judged not
+     worth a human's review and filed here instead of deleting outright. Swept
+     on its OWN, longer window ([Import] discard_retention_days, default 14
+     days), not the shared reap_min_age: that window is the only thing standing
+     between a wrong discard threshold and permanently lost albums, and a day
+     is not a safety net. Unlike `needs_review_dir` below this IS in scope —
+     one is a human work queue, the other is a bin with a retention window.
   2. `dupe_quarantine_dir` — surplus audio the staging guard and orphans.py pull
      out of an album before importing it. Moved rather than deleted so a wrong
      call is recoverable; recoverable for ever is a leak.
@@ -906,6 +913,7 @@ def run_pass(grab_list=None, now=None):
     report = {
         "duplicates_removed": 0, "duplicates_bytes": 0,
         "quarantine_removed": 0, "quarantine_bytes": 0,
+        "discarded_removed": 0, "discarded_bytes": 0,
         # No _bytes twin: this one reclaims empty directories, and a byte count
         # that is always zero reads as a sweep that never works.
         "incomplete_removed": 0,
@@ -919,11 +927,24 @@ def run_pass(grab_list=None, now=None):
         "errors": 0, "interrupted": False, "skipped": None,
         "finished_at": now,
     }
-    for key, root, purpose in (
-            ("duplicates", soularr.duplicates_dir, "duplicates"),
-            ("quarantine", soularr.dupe_quarantine_dir, "quarantine")):
+    # Each root carries its OWN cutoff. duplicates and quarantine share the
+    # general reap_min_age (24h by default); discard_dir does not, because that
+    # window is the only thing standing between a wrong discard threshold and
+    # permanently lost albums -- a day is not a safety net. 0 days disables the
+    # discard sweep entirely rather than deleting everything instantly, which is
+    # the reading that makes a retention window do the opposite of its job.
+    discard_cutoff = (
+        now - (soularr.discard_retention_days * 86400)
+        if soularr.discard_retention_days else None
+    )
+    for key, root, purpose, root_cutoff in (
+            ("duplicates", soularr.duplicates_dir, "duplicates", cutoff),
+            ("quarantine", soularr.dupe_quarantine_dir, "quarantine", cutoff),
+            ("discarded", soularr.discard_dir, "discarded", discard_cutoff)):
+        if root_cutoff is None:
+            continue
         try:
-            part = soularr.reaper.reap_directory_contents(root, cutoff, purpose)
+            part = soularr.reaper.reap_directory_contents(root, root_cutoff, purpose)
         except Exception:
             logger.exception("Reaper: the %s sweep failed.", purpose)
             report["errors"] += 1
@@ -1005,15 +1026,18 @@ def run_pass(grab_list=None, now=None):
             report["skipped"] = part["skipped"]
 
     reclaimed = (report["duplicates_bytes"] + report["quarantine_bytes"]
+                 + report["discarded_bytes"]
                  + report["downloads_bytes"] + report["staging_bytes"]
                  + report["incomplete_files_bytes"])
     logger.info(
-        "Reaper finished: %d duplicate album(s), %d quarantined file(s), %d "
+        "Reaper finished: %d duplicate album(s), %d discarded album(s), %d "
+        "quarantined file(s), %d "
         "untracked download(s), %d staging leftover(s), %d partial file(s), %d "
         "empty incomplete dir(s) removed; %d salvaged into the library, %d "
         "parked for review, %d already owned and deleted. %.2f GB reclaimed "
         "(not counting duplicates beets deleted), %d error(s).",
-        report["duplicates_removed"], report["quarantine_removed"],
+        report["duplicates_removed"], report["discarded_removed"],
+        report["quarantine_removed"],
         report["downloads_removed"], report["staging_removed"],
         report["incomplete_files_removed"], report["incomplete_removed"],
         report["downloads_imported"] + report["staged_imported"],
