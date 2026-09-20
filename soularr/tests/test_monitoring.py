@@ -280,7 +280,7 @@ class TestMonitorDownloads:
                             lambda data, failed: imported.append(data["album_id"]))
         requeues = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir, keep_filenames=None:
+                            lambda username, files, file_dir, keep_filenames=None, album_id=None:
                             requeues.append(1) or [{"id": "newid"}])
         # File a succeeded; file b cancelled and stays cancelled after every
         # requeue -> retried to the limit, then the album is given up on.
@@ -415,7 +415,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         requeues = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir, keep_filenames=None:
+                            lambda username, files, file_dir, keep_filenames=None, album_id=None:
                             requeues.append(1) or [{"id": "newid"}])
         # Two files: a succeeded, b errored (and stays errored after requeue) ->
         # b is retried up to the 5-attempt limit, then the album is given up on.
@@ -455,7 +455,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         requeue_calls = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir, keep_filenames=None:
+                            lambda username, files, file_dir, keep_filenames=None, album_id=None:
                             requeue_calls.append(1) or None)
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
             "a": ("Completed, Succeeded", 10, 0),
@@ -492,7 +492,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         seen_keeps = []
 
-        def fake_enqueue(username, files, file_dir, keep_filenames=None):
+        def fake_enqueue(username, files, file_dir, keep_filenames=None, album_id=None):
             seen_keeps.append(set(keep_filenames or ()))
             return [{"id": "newid"}]
         monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)

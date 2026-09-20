@@ -561,7 +561,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         ok, downloads = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
         assert ok is True
@@ -578,7 +578,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "check_for_match", fake_check)
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac", match_info=info)
@@ -592,7 +592,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac", match_info=info)
@@ -619,7 +619,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
         assert ok is True
@@ -640,7 +640,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         chosen = []
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             chosen.append(username)
             return [{"filename": "x", "id": "1"}]
 
@@ -668,7 +668,7 @@ class TestTryEnqueue:
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
         sent = {}
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             sent["files"] = files
             return [{"filename": files[0]["filename"], "id": "1"}]
 
@@ -703,7 +703,7 @@ class TestTryMultiEnqueue:
                             lambda *a, **k: (True, directory, next(dirs)))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["d1", "d2"]}}
         ok, downloads = s.try_multi_enqueue(self._album(), results, "flac")
         assert ok is True
@@ -720,7 +720,7 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         enqueued = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: enqueued.append((username, file_dir))
+                            lambda username, files, file_dir, album_id=None: enqueued.append((username, file_dir))
                             or [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["d"]}}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac")
@@ -739,7 +739,7 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         enqueued = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: enqueued.append((username, file_dir))
+                            lambda username, files, file_dir, album_id=None: enqueued.append((username, file_dir))
                             or [{"filename": "x", "id": "1"}])
         results = {
             "u1": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 999},
@@ -764,7 +764,7 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "check_for_match", fake_check)
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
@@ -793,7 +793,7 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "check_for_match", fake_check)
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(album, results, "flac", match_info=info)
@@ -811,7 +811,7 @@ class TestTryMultiEnqueue:
                             lambda *a, **k: (True, directory, next(dirs)))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
@@ -839,7 +839,7 @@ class TestTryMultiEnqueue:
         # First disk enqueues, second fails -> rollback.
         calls = {"n": 0}
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             calls["n"] += 1
             return [{"filename": "x", "id": "1"}] if calls["n"] == 1 else None
 
@@ -862,7 +862,7 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "check_for_match",
                             lambda *a, **k: (True, directory, next(dirs)))
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             calls["n"] += 1
             if calls["n"] == 1:
                 return [{"filename": "x", "id": "1"}]
@@ -1400,7 +1400,7 @@ class TestEnqueuePlan:
     def test_success_builds_grab_entry_with_reserved_users(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         cand = ("u", {"files": [{"filename": "song.flac"}]}, "remote\\dir", 0.9, 100, True)
         grab, failed = {}, []
         assert s.enqueue_plan(self._plan(single=[cand]), grab, failed) is True
@@ -1416,7 +1416,7 @@ class TestEnqueuePlan:
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         sent = {}
 
-        def fake_enqueue(username, files, file_dir):
+        def fake_enqueue(username, files, file_dir, album_id=None):
             sent["files"] = files
             return [{"filename": files[0]["filename"], "id": "1"}]
 
@@ -1453,7 +1453,7 @@ class TestEnqueuePlan:
     def test_falls_back_across_candidates(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
 
-        def enq(username, files, file_dir):
+        def enq(username, files, file_dir, album_id=None):
             return None if username == "bad" else [{"filename": "x", "id": "1"}]
 
         monkeypatch.setattr(s, "slskd_do_enqueue", enq)
@@ -1467,7 +1467,7 @@ class TestEnqueuePlan:
     def test_falls_back_across_filetypes(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
 
-        def enq(username, files, file_dir):
+        def enq(username, files, file_dir, album_id=None):
             return None if username == "flacuser" else [{"filename": "x", "id": "1"}]
 
         monkeypatch.setattr(s, "slskd_do_enqueue", enq)
@@ -1490,7 +1490,7 @@ class TestEnqueuePlan:
     def test_multi_disk_success_records_all_reservations(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
         multi = [self._disk(1, [{"t": 1}]), self._disk(2, [{"t": 2}])]
         filetypes = [{"filetype": "flac", "single": [], "multi": multi}]
         grab = {}
@@ -1506,7 +1506,7 @@ class TestEnqueuePlan:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
         calls = {"n": 0}
 
-        def enq(username, files, file_dir):
+        def enq(username, files, file_dir, album_id=None):
             calls["n"] += 1
             return [{"filename": "x", "id": "1"}] if calls["n"] == 1 else None
 

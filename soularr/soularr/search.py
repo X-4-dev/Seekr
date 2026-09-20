@@ -554,7 +554,9 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
         # with folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
         try:
-            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            downloads = soularr.slskd_do_enqueue(
+                username=username, files=files, file_dir=file_dir,
+                album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 if match_info is not None:
@@ -692,7 +694,9 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         # with folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
         try:
-            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            downloads = soularr.slskd_do_enqueue(
+                username=username, files=files, file_dir=file_dir,
+                album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]
@@ -928,7 +932,9 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
         # folder_cache and must not be mutated.
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
         try:
-            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            downloads = soularr.slskd_do_enqueue(
+                username=username, files=files, file_dir=file_dir,
+                album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
                 if ratio is not None:
@@ -1010,7 +1016,9 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
     for disk, username, directory, file_dir in sources:
         files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
         try:
-            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            downloads = soularr.slskd_do_enqueue(
+                username=username, files=files, file_dir=file_dir,
+                album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]

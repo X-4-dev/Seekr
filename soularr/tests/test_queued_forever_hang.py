@@ -185,7 +185,7 @@ class TestWedgedTrackRetried:
                             lambda *a, **k: None)
         seen = {}
 
-        def fake_enqueue(username, data, file_dir, keep_filenames=None):
+        def fake_enqueue(username, data, file_dir, keep_filenames=None, album_id=None):
             seen["keep"] = keep_filenames
             return [{"id": "newid"}]
 
