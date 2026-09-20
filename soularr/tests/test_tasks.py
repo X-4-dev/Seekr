@@ -406,6 +406,22 @@ class TestImportUntrackedFolder:
         assert s.tasks.import_untracked_folder(str(tmp_path)) == "parked"
         assert moved == [(str(tmp_path), "/review", "needs-review")]
 
+    def test_a_discarded_album_is_not_reported_as_a_failure(
+            self, s, monkeypatch, tmp_path):
+        """The discard plugin disposed of the folder during the run, so there is
+        nothing left to park. Falling through to the relocation below would fail
+        on the missing source and report "failed" -- and "failed" here means the
+        MACHINERY broke (see reaper.reap_untracked_downloads), which it did
+        not."""
+        s.needs_review_dir = "/review"
+        s.discard_dir = "/discarded"
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "discarded")
+        moved = []
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: moved.append((f, d, p)))
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "discarded"
+        assert moved == []
+
     def test_a_duplicate_is_deleted(self, s, monkeypatch, tmp_path):
         # The default: the library already holds the release, so the swept copy
         # is surplus and the whole point of the sweep is to reclaim its space.

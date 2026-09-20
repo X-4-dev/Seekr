@@ -522,7 +522,8 @@ def reap_untracked_downloads(grab_list, cutoff):
     Residue is swept even with beets off: there is no audio in it, so there was
     never anything to salvage. `skipped` describes the SALVAGE phase only.
     """
-    report = {"imported": 0, "parked": 0, "duplicate": 0, "failed": 0,
+    report = {"imported": 0, "parked": 0, "duplicate": 0, "discarded": 0,
+              "failed": 0,
               "removed": 0, "bytes": 0, "errors": 0, "interrupted": False,
               "skipped": None}
     if soularr.tasks.snapshot()["state"] != soularr.tasks.IDLE:
@@ -723,7 +724,8 @@ def salvage_staged_orphans(grab_list, cutoff):
 
     Returns {"imported", "parked", "duplicate", "failed", "errors"}.
     """
-    report = {"imported": 0, "parked": 0, "duplicate": 0, "failed": 0, "errors": 0}
+    report = {"imported": 0, "parked": 0, "duplicate": 0, "discarded": 0,
+              "failed": 0, "errors": 0}
     if not soularr.use_beets or not soularr.slskd_download_dir:
         return report
     if soularr.tasks.snapshot()["state"] != soularr.tasks.IDLE:
@@ -919,9 +921,10 @@ def run_pass(grab_list=None, now=None):
         "incomplete_removed": 0,
         "incomplete_files_removed": 0, "incomplete_files_bytes": 0,
         "staged_imported": 0, "staged_parked": 0,
-        "staged_duplicate": 0, "staged_failed": 0,
+        "staged_duplicate": 0, "staged_discarded": 0, "staged_failed": 0,
         "downloads_imported": 0, "downloads_parked": 0,
-        "downloads_duplicate": 0, "downloads_failed": 0,
+        "downloads_duplicate": 0, "downloads_discarded": 0,
+        "downloads_failed": 0,
         "downloads_removed": 0, "downloads_bytes": 0,
         "staging_removed": 0, "staging_bytes": 0,
         "errors": 0, "interrupted": False, "skipped": None,
@@ -933,6 +936,13 @@ def run_pass(grab_list=None, now=None):
     # permanently lost albums -- a day is not a safety net. 0 days disables the
     # discard sweep entirely rather than deleting everything instantly, which is
     # the reading that makes a retention window do the opposite of its job.
+    #
+    # The window is time-since-DISPOSAL even though the sweep ages an entry by
+    # `_newest_mtime`: discard_weak stamps a fresh `.discarded-at` inside every
+    # album it files here, and the newest mtime in the tree is therefore the
+    # moment it landed. Without that stamp shutil.move would carry the album's
+    # original timestamps across, and an album the reaper salvaged long after it
+    # was downloaded would arrive already past the cutoff.
     discard_cutoff = (
         now - (soularr.discard_retention_days * 86400)
         if soularr.discard_retention_days else None
@@ -1009,7 +1019,8 @@ def run_pass(grab_list=None, now=None):
             logger.exception("Reaper: the staged-album salvage failed.")
             report["errors"] += 1
         else:
-            for name in ("imported", "parked", "duplicate", "failed"):
+            for name in ("imported", "parked", "duplicate", "discarded",
+                         "failed"):
                 report[f"staged_{name}"] = part[name]
             report["errors"] += part["errors"]
         try:
@@ -1018,8 +1029,8 @@ def run_pass(grab_list=None, now=None):
             logger.exception("Reaper: the download-dir sweep failed.")
             report["errors"] += 1
         else:
-            for name in ("imported", "parked", "duplicate", "failed",
-                         "removed", "bytes"):
+            for name in ("imported", "parked", "duplicate", "discarded",
+                         "failed", "removed", "bytes"):
                 report[f"downloads_{name}"] = part[name]
             report["errors"] += part["errors"]
             report["interrupted"] = part["interrupted"]
@@ -1034,7 +1045,8 @@ def run_pass(grab_list=None, now=None):
         "quarantined file(s), %d "
         "untracked download(s), %d staging leftover(s), %d partial file(s), %d "
         "empty incomplete dir(s) removed; %d salvaged into the library, %d "
-        "parked for review, %d already owned and deleted. %.2f GB reclaimed "
+        "parked for review, %d already owned and deleted, %d discarded as not "
+        "worth reviewing. %.2f GB reclaimed "
         "(not counting duplicates beets deleted), %d error(s).",
         report["duplicates_removed"], report["discarded_removed"],
         report["quarantine_removed"],
@@ -1043,6 +1055,7 @@ def run_pass(grab_list=None, now=None):
         report["downloads_imported"] + report["staged_imported"],
         report["downloads_parked"] + report["staged_parked"],
         report["downloads_duplicate"] + report["staged_duplicate"],
+        report["downloads_discarded"] + report["staged_discarded"],
         reclaimed / 1_000_000_000, report["errors"],
     )
     report["bytes_reclaimed"] = reclaimed

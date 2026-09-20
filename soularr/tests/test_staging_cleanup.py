@@ -179,6 +179,7 @@ class TestReapStagingResidue:
         monkeypatch.setattr(s.reaper, "reap_untracked_downloads",
                             lambda gl, cutoff: {
                                 "imported": 0, "parked": 0, "duplicate": 0,
+                                "discarded": 0,
                                 "failed": 0, "removed": 0, "bytes": 0,
                                 "errors": 0, "interrupted": False,
                                 "skipped": None})

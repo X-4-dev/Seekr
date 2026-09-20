@@ -42,6 +42,7 @@ choosing to accept that.
 """
 import os
 import shutil
+import time
 
 import beets
 from beets.plugins import BeetsPlugin
@@ -204,13 +205,36 @@ def path_is_eligible(path, library_dir, sources):
     return False
 
 
-def has_sentinel(folder):
-    """True when `folder` carries the do-not-discard sentinel.
+def has_sentinel(folder, sources=()):
+    """True when `folder`, or any ancestor of it inside `sources`, carries the
+    do-not-discard sentinel.
+
+    Ancestors and not just `folder` itself because the two are not always the
+    same directory. Soularr writes the sentinel into the album folder it hands
+    `beet import`; beets then makes its own tasks out of what it finds BELOW
+    that path, so a staged album holding a single audio-bearing subfolder
+    produces a task whose path is the subfolder. Checking only that subfolder
+    would miss the exemption and delete the surviving half of a half-imported
+    album -- the one thing the sentinel exists to prevent.
+
+    The walk stops at the source root, so the roots themselves are never read as
+    a blanket veto by accident; with no `sources` it degrades to `folder` alone.
 
     An OSError answers True: a folder we cannot inspect is never one we delete.
     """
+    roots = [r for r in (_resolved(s) for s in sources or ()) if r]
     try:
-        return os.path.exists(os.path.join(folder, SENTINEL))
+        current = _resolved(folder)
+        if current is None:
+            return True
+        while True:
+            if os.path.exists(os.path.join(current, SENTINEL)):
+                return True
+            parent = os.path.dirname(current)
+            if parent == current or not any(
+                    _is_within(parent, root) and parent != root for root in roots):
+                return False
+            current = parent
     except OSError:
         return True
 
@@ -231,6 +255,37 @@ def _unique(target):
     return "%s (%d)" % (target, os.getpid())
 
 
+DISPOSED_MARKER = ".discarded-at"
+
+
+def mark_disposed(folder):
+    """Stamp `folder` with the moment it was disposed of.
+
+    The retention window on discard_dir is meant to be time-since-disposal, but
+    the reaper ages an entry by the newest mtime anywhere beneath it and
+    `shutil.move` preserves the mtimes the album already carried. Without this,
+    an album the reaper salvaged long after it was downloaded arrives in the
+    discard dir already older than the window and can be deleted on the very
+    next pass, with none of the safety net it was promised.
+
+    A NEW file rather than a touch of the existing ones. Those timestamps are
+    part of the evidence the window exists to preserve, and the reaper takes the
+    MAX mtime in the tree -- so one fresh file re-dates the entry without
+    rewriting anything that was already there.
+
+    Best effort: the move has already succeeded by the time this runs, so a
+    failure here must not read as a failed disposal. The entry then ages by its
+    contents, exactly as it did before.
+    """
+    try:
+        with open(os.path.join(folder, DISPOSED_MARKER), "w",
+                  encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def dispose(path, dest):
     """Move `path` into `dest`, or delete it when `dest` is empty.
 
@@ -245,9 +300,34 @@ def dispose(path, dest):
         os.makedirs(dest, exist_ok=True)
         target = _unique(os.path.join(dest, os.path.basename(os.path.normpath(path))))
         shutil.move(path, target)
+        if os.path.isdir(target):
+            mark_disposed(target)
         return target
     except (OSError, shutil.Error):
         return None
+
+
+def log_is_writable(log_path):
+    """True when `log_path` can be appended to.
+
+    Checked BEFORE anything is disposed of, because the log is not a nicety: it
+    is the only signal that distinguishes a discarded album from an imported one
+    (both leave staging empty). A disposal whose log line cannot be written is
+    therefore a deletion that Soularr accounts as a successful import, so an
+    unwritable log means dispose of nothing at all.
+
+    Deliberately does not create the file: an empty discarded.log is itself a
+    misleading artefact, and a probe that leaves one behind would write it on
+    every dry run too.
+    """
+    parent = os.path.dirname(log_path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+        if os.path.exists(log_path):
+            return os.access(log_path, os.W_OK)
+        return os.access(parent, os.W_OK | os.X_OK)
+    except OSError:
+        return False
 
 
 def append_log(log_path, tag, path):
@@ -318,7 +398,8 @@ class DiscardWeakPlugin(BeetsPlugin):
                 # dispose of as a unit. Leave it alone.
                 return
             path = paths[0]
-            if has_sentinel(path):
+            sources = list(self.config["sources"].as_str_seq())
+            if has_sentinel(path, sources):
                 self._log.debug("discard_weak: %s carries %s; parking", path, SENTINEL)
                 return
             if not path_is_eligible(
@@ -330,7 +411,7 @@ class DiscardWeakPlugin(BeetsPlugin):
                     # have no as_filename equivalent.
                     path,
                     beets.config["directory"].as_filename(),
-                    list(self.config["sources"].as_str_seq())):
+                    sources):
                 self._log.debug("discard_weak: %s failed the path rails; parking", path)
                 return
             if not should_discard(task, self._policy()):
@@ -353,6 +434,14 @@ class DiscardWeakPlugin(BeetsPlugin):
         finished with every file in the run."""
         pending, self._pending = self._pending, []
         log_path, dest, dry_run = self._cfg()
+        if pending and not log_is_writable(log_path):
+            self._log.warning(
+                "discard_weak: %s cannot be written, so nothing was disposed of. "
+                "The log is the only record that tells a discarded album from an "
+                "imported one, and a disposal without it would be accounted as a "
+                "successful import. %d album(s) park as usual.",
+                log_path, len(pending))
+            return
         for klass, path in pending:
             try:
                 if dry_run:

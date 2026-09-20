@@ -189,7 +189,10 @@ class TestTheWeakAlbumIsDisposedOf:
         _result, paths = imported
         landed = paths["discarded"] / "Weak Folder"
         assert landed.is_dir()
-        assert sorted(p.name for p in landed.iterdir()) == ["01.wav", "02.wav"]
+        # Every audio file, plus the disposal stamp the reaper's retention
+        # window is measured from.
+        assert sorted(p.name for p in landed.iterdir()) == [
+            ".discarded-at", "01.wav", "02.wav"]
 
     def test_the_strong_album_was_imported_normally(self, imported):
         """The guard on the whole feature: a confident match is untouched.

@@ -8,6 +8,7 @@ task-shaped objects, so SimpleNamespace fakes exercise them fully.
 """
 import os
 import sys
+import time
 from types import SimpleNamespace
 
 _PLUGINPATH = os.path.join(
@@ -271,6 +272,47 @@ class TestDispose:
 
     def test_failure_returns_none(self, tmp_path):
         assert discard_weak.dispose(str(tmp_path / "gone"), "") is None
+
+    def test_disposal_is_stamped_with_now(self, tmp_path):
+        """The reaper ages a discarded album by the newest mtime in its tree and
+        shutil.move preserves the old ones, so without a fresh file the
+        retention window measures time-since-download, not time-since-disposal.
+        """
+        album = tmp_path / "src" / "Artist - Album"
+        album.mkdir(parents=True)
+        track = album / "01.flac"
+        track.write_text("audio", encoding="utf-8")
+        long_ago = time.time() - (400 * 86400)
+        os.utime(track, (long_ago, long_ago))
+        os.utime(album, (long_ago, long_ago))
+
+        landed = discard_weak.dispose(str(album), str(tmp_path / "discarded"))
+
+        marker = os.path.join(landed, discard_weak.DISPOSED_MARKER)
+        assert os.path.exists(marker)
+        assert os.path.getmtime(marker) > time.time() - 120
+        # The evidence the window exists to preserve is untouched.
+        assert abs(os.path.getmtime(
+            os.path.join(landed, "01.flac")) - long_ago) < 2
+
+    def test_unstampable_disposal_still_succeeds(self, tmp_path, monkeypatch):
+        """The move has already happened by the time the stamp is written, so a
+        stamp that fails must not read as a failed disposal -- that would
+        account a vanished album as parked."""
+        album = tmp_path / "src" / "A"
+        album.mkdir(parents=True)
+        monkeypatch.setattr(discard_weak, "mark_disposed", lambda folder: False)
+        landed = discard_weak.dispose(str(album), str(tmp_path / "d"))
+        assert landed == str(tmp_path / "d" / "A")
+        assert os.path.isdir(landed)
+
+    def test_mark_disposed_swallows_an_unwritable_folder(self, tmp_path):
+        assert discard_weak.mark_disposed(str(tmp_path / "nope")) is False
+
+    def test_deletion_needs_no_stamp(self, tmp_path):
+        album = tmp_path / "src" / "A"
+        album.mkdir(parents=True)
+        assert discard_weak.dispose(str(album), "") == ""
 
 
 class TestAppendLog:

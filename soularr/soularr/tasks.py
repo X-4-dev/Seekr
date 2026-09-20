@@ -62,7 +62,8 @@ def _zero_counters():
     return {
         "journal_total": 0, "journal_done": 0,
         "sweep_total": 0, "sweep_done": 0,
-        "imported": 0, "parked": 0, "duplicates": 0, "failed": 0,
+        "imported": 0, "parked": 0, "duplicates": 0, "discarded": 0,
+        "failed": 0,
     }
 
 
@@ -505,7 +506,7 @@ def import_untracked_folder(folder):
     """
     Hand one unclaimed album folder to beets and file the outcome.
 
-    Returns "imported", "parked", "duplicate", or "failed".
+    Returns "imported", "parked", "duplicate", "discarded", or "failed".
 
     Two differences from the normal import path, both forced by the folder being
     untracked:
@@ -579,6 +580,19 @@ def import_untracked_folder(folder):
             "it was deleted" if action == "deleted" else f"it was filed in {dest}",
         )
         return "duplicate"
+    if outcome == "discarded":
+        # The discard_weak plugin disposed of this folder during the run, so
+        # there is nothing left to park. Without this branch it falls into the
+        # needs-review relocation below, which fails on the missing source and
+        # reports "failed" — and "failed" here means the MACHINERY broke (see
+        # reaper.reap_untracked_downloads), which this is not.
+        logger.warning(
+            "Force import: %s was DISCARDED (not worth reviewing) and its audio "
+            "has been %s. Nothing was parked.", folder,
+            "deleted" if soularr.delete_discards
+            else f"moved to {soularr.discard_dir}",
+        )
+        return "discarded"
     # needs_review: beets could not confidently match it.
     if soularr._relocate_album_folder(
             folder, soularr.needs_review_dir, "needs-review") is None:
@@ -638,14 +652,16 @@ def run_pass(grab_list):
             break
         outcome = import_untracked_folder(folder)
         _bump({"imported": "imported", "parked": "parked",
-               "duplicate": "duplicates"}.get(outcome, "failed"))
+               "duplicate": "duplicates",
+               "discarded": "discarded"}.get(outcome, "failed"))
         _bump("sweep_done")
 
     result = dict(snapshot(), interrupted=interrupted)
     logger.info(
         "Force import finished: %d imported, %d parked for review, %d already "
-        "in the library, %d failed.",
-        result["imported"], result["parked"], result["duplicates"], result["failed"],
+        "in the library, %d discarded, %d failed.",
+        result["imported"], result["parked"], result["duplicates"],
+        result["discarded"], result["failed"],
     )
     return result
 

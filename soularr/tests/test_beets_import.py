@@ -1672,6 +1672,36 @@ class TestAssignDiscards:
         s.beets_import._assign_discards([entry], str(log), 0)
         assert entry.discarded == "track_count"
 
+    def test_matches_the_no_candidates_class(self, s, tmp_path):
+        """Every class the plugin can log must be read back. `no_candidates`
+        only fires under the non-default discard_no_candidates, and leaving it
+        out of _DISCARD_TAGS did not make that policy safe -- it made it silent:
+        the album is deleted, staging is empty, and the audio check downstream
+        then accounts the deletion as a successful import."""
+        log = tmp_path / "discarded.log"
+        log.write_text("no_candidates /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded == "no_candidates"
+
+    def test_matches_a_disposal_under_the_entry_folder(self, s, tmp_path):
+        """beets makes its own tasks out of what it finds BELOW the path it was
+        handed, so a staged album holding one audio-bearing subfolder is
+        disposed of -- and logged -- by that subfolder's path. Neither the exact
+        nor the basename match sees it."""
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /staging/8412/A/CD1\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded == "distance"
+
+    def test_a_sibling_folder_is_not_a_match(self, s, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("distance /staging/8412/AB/CD1\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded is None
+
     def test_dry_run_lines_are_ignored(self, s, tmp_path):
         log = tmp_path / "discarded.log"
         log.write_text("would-distance /staging/8412/A\n", encoding="utf-8")

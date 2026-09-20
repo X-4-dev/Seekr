@@ -732,7 +732,14 @@ def _assign_tags(entries, log_path, offset):
 # Tags the discard plugin writes for an album it actually disposed of. A
 # `would-` tag is a dry run: the album is still in staging and still parks, so
 # it must NOT be read as a discard.
-_DISCARD_TAGS = frozenset({"track_count", "distance"})
+#
+# MUST hold every class discard_weak.classify() can return, because the plugin
+# logs the class as the tag. `no_candidates` is in here even though it only
+# fires under the non-default `discard_no_candidates`: leaving it out does not
+# make that policy safe, it makes it SILENT -- the album is deleted, staging is
+# empty, no tag matches, and beets_import_album's audio check then accounts the
+# deletion as a successful import.
+_DISCARD_TAGS = frozenset({"no_candidates", "track_count", "distance"})
 
 
 def _assign_discards(entries, log_path, offset):
@@ -758,7 +765,7 @@ def _assign_discards(entries, log_path, offset):
     except OSError:
         logger.debug("beets: could not read %s for discards", log_path, exc_info=True)
         return
-    by_path, by_base = {}, {}
+    by_path, by_base, logged = {}, {}, []
     for raw in chunk.decode("utf-8", "replace").splitlines():
         tag, _, path = raw.strip().partition(" ")
         path = path.strip()
@@ -766,9 +773,28 @@ def _assign_discards(entries, log_path, offset):
             continue
         by_path[path] = tag
         by_base[os.path.basename(os.path.normpath(path))] = tag
+        logged.append((path, tag))
     for entry in entries:
-        entry.discarded = by_path.get(entry.folder) or by_base.get(
-            os.path.basename(os.path.normpath(entry.folder)))
+        entry.discarded = (
+            by_path.get(entry.folder)
+            or by_base.get(os.path.basename(os.path.normpath(entry.folder)))
+            # Third: a logged path UNDER this entry's folder. beets makes its own
+            # import tasks out of what it finds below the path it was handed, so a
+            # staged album holding a single audio-bearing subfolder produces a task
+            # whose path is that subfolder -- and the plugin logs, and disposes of,
+            # exactly that. Neither the exact nor the basename match sees it, and
+            # without this the album's audio is gone while `discarded` stays None,
+            # which the audio check below then reads as a successful import.
+            or _discard_under(entry.folder, logged))
+
+
+def _discard_under(folder, logged):
+    """The tag of the first logged disposal that sits inside `folder`, or None."""
+    prefix = os.path.normpath(folder) + os.sep
+    for path, tag in logged:
+        if os.path.normpath(path).startswith(prefix):
+            return tag
+    return None
 
 
 def _invoke_beets(entries, config_dir, budget=None):
@@ -1010,10 +1036,16 @@ def discard_overlay_yaml():
         "  dest: %s\n" % _yaml_quote(dest),
         "  log: %s\n" % _yaml_quote(discarded_log_path()),
         "  dry_run: %s\n" % ("yes" if soularr.discard_dry_run else "no"),
-        "  sources:\n",
     ]
     if soularr.slskd_download_dir:
+        out.append("  sources:\n")
         out.append("    - %s\n" % _yaml_quote(soularr.slskd_download_dir))
+    else:
+        # An explicit empty SEQUENCE, not a bare `sources:` key. The latter is
+        # YAML null, and confuse's as_str_seq() raises on it -- which the plugin
+        # swallows per album, so the whole rail would be an exception rather than
+        # the documented "empty list makes nothing eligible".
+        out.append("  sources: []\n")
     return "".join(out)
 
 

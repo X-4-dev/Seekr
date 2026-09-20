@@ -643,7 +643,7 @@ matters:**
 | `discard_track_count` | `True` | Discard albums beets rejected on track count. |
 | `discard_no_candidates` | `False` | Discard albums beets found **no** candidate for. |
 | `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
-| `discard_retention_days` | `14` | How long a discard survives in `discard_dir` before the reaper clears it. |
+| `discard_retention_days` | `14` | How long a discard survives in `discard_dir` before the reaper clears it. Counted from the moment it was filed, not from when it was downloaded — each discard carries a `.discarded-at` stamp so the window holds for albums the reaper salvaged months later. `0` disables the sweep. |
 
 **Do not set `discard_max_distance` anywhere near `match.strong_rec_thresh`**
 (0.18 in `beets/config.yaml`). `import.quiet` applies a match only on a strong

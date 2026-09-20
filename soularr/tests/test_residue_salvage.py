@@ -315,7 +315,8 @@ class TestRunPassWiring:
         monkeypatch.setattr(
             s.reaper, "salvage_staged_orphans",
             lambda gl, cutoff: calls.append("staged") or
-            {"imported": 2, "parked": 1, "duplicate": 3, "failed": 0, "errors": 0})
+            {"imported": 2, "parked": 1, "duplicate": 3, "discarded": 0,
+             "failed": 0, "errors": 0})
         monkeypatch.setattr(
             s.reaper, "reap_incomplete_files",
             lambda root, cutoff: calls.append(("incomplete", root)) or
@@ -323,6 +324,7 @@ class TestRunPassWiring:
         monkeypatch.setattr(s.reaper, "reap_untracked_downloads",
                             lambda gl, cutoff: {
                                 "imported": 0, "parked": 0, "duplicate": 0,
+                                "discarded": 0,
                                 "failed": 0, "removed": 0, "bytes": 0,
                                 "errors": 0, "interrupted": False, "skipped": None})
         report = s.reaper.run_pass({})

@@ -225,7 +225,11 @@ def count_discards(path):
             if tag.startswith("would-"):
                 report["would_discard"] += 1
                 continue
-            if tag not in ("track_count", "distance"):
+            # The same set beets_import._assign_discards reads the log with, not
+            # a second hand-written copy: a class missing from one and present in
+            # the other means the dry-run readback counts `would-<class>` lines
+            # that the real run then never reports at all.
+            if tag not in soularr.beets_import._DISCARD_TAGS:
                 continue
             report["discarded"] += 1
             report["by_class"][tag] = report["by_class"].get(tag, 0) + 1
