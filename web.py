@@ -256,14 +256,23 @@ class _PanelRun:
 
     cancelled = None
 
-    def __init__(self):
+    def __init__(self, *, cancellable: bool = False):
         self.lock = threading.Lock()
         self.state: dict = {"summary": None, "error": None}
+        #: An Event when the job can be interrupted, None when it cannot.
+        #: An Event rather than a bool because the request thread sets it
+        #: and the job thread reads it. Mirrors ScanRun.cancelled, so
+        #: _ImportPanel never has to ask which kind of run it holds.
+        self.cancelled = threading.Event() if cancellable else None
 
     def request_cancel(self) -> bool:
-        """Nothing to interrupt. Mirrors ScanRun.request_cancel so a caller
+        """Ask this run to stop at its next boundary. False when it is idle
+        or cannot be interrupted. Mirrors ScanRun.request_cancel so a caller
         never has to ask which kind of run it is holding."""
-        return False
+        if self.cancelled is None or not self.lock.locked():
+            return False
+        self.cancelled.set()
+        return True
 
 
 class _ImportPanel:
@@ -296,8 +305,9 @@ class _ImportPanel:
 
     def __init__(self, template: str,
                  extra_ctx: Optional[dict[str, str]] = None,
-                 run=None):
-        self._run = run if run is not None else _PanelRun()
+                 run=None, cancellable: bool = False):
+        self._run = (run if run is not None
+                     else _PanelRun(cancellable=cancellable))
         self._template = template
         self._extra_ctx = extra_ctx or {}
 
@@ -320,6 +330,30 @@ class _ImportPanel:
         """Ask this panel's job to stop. False when it is idle, or when the
         job is not the kind that can be interrupted."""
         return self._run.request_cancel()
+
+    def _claim(self) -> bool:
+        """Take the lock for a new run, clearing any stale cancel first.
+
+        False when a run is already in flight.
+
+        The clear is the whole point of routing every start through here.
+        ScanRun.begin() does the same thing, but only main.py's JSON
+        `POST /scan` ever called it -- the UI reaches the runner through
+        start() below, which used to acquire the lock directly. So a scan
+        cancelled from /ui/scan left the Event set, and the NEXT scan
+        started from the page saw should_stop() true on its first folder and
+        stopped at once, reporting a cancellation nobody asked for.
+
+        On the way IN, not on the way out, for the reason ScanRun states: a
+        cancel landing in the gap between one run finishing and the next
+        starting must not stop a run the operator never saw.
+        """
+        if not self.lock.acquire(blocking=False):
+            return False
+        cancel = self._run.cancelled
+        if cancel is not None:
+            cancel.clear()
+        return True
 
     @property
     def should_stop(self):
@@ -451,7 +485,7 @@ class _ImportPanel:
         the one they chose. Taken inside the failed acquire, so there is no
         window between testing the lock and answering.
         """
-        if not self.lock.acquire(blocking=False):
+        if not self._claim():
             if busy_response is not None:
                 return busy_response()
             # An import is already running; show its status and keep polling.
@@ -522,7 +556,11 @@ _ambiguous_add_panel = _ImportPanel("_ambiguous_add_status.html",
 # make a member's sweep mutually exclusive with an admin's manual sync. The
 # empty-artists sweep takes _artist_sync_lock for historical reasons; this one
 # deliberately does not.
-_fill_panel = _ImportPanel("_fill_status.html",
+# cancellable: unlike the six importers, this job has no upper bound. A
+# member can ask it to sweep every thin artist in the library, each one a
+# rate-limited network fetch, so "stop" has to mean something short of
+# restarting the container.
+_fill_panel = _ImportPanel("_fill_status.html", cancellable=True,
                            extra_ctx={"fill_total": "total",
                                       "fill_max_owned": "max_owned"})
 # The Lock objects under their historical names — tests hold these.
@@ -2343,9 +2381,30 @@ def thin_artists_sweep(
         job=lambda progress: _run_empty_sweep(
             sources, db, ids, resync=False, want_scope=scope,
             popular_top_n=top_n, progress=progress,
+            # Read through the panel, not captured as a bool: the operator
+            # presses Stop long after this lambda was built.
+            should_stop=_fill_panel.should_stop,
         ),
         fail_log=f"fill-discographies sweep failed over {len(ids)} artists",
     )
+
+
+@router.post("/ui/thin-artists/cancel", include_in_schema=False)
+def thin_artists_cancel(request: Request, csrf: str = Form("")):
+    """Ask the running sweep to stop at the next artist.
+
+    Answers with the panel either way: a stop that arrives just as the run
+    finishes is a race, not an error, and re-rendering is what tells the
+    operator which of the two happened. Mirrors scan_cancel.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return _fill_panel.error_response(
+            request, "Session expired — reload and try again.",
+        )
+    _fill_panel.request_cancel()
+    return _fill_panel.poll_response(request, 0)
 
 
 @router.get("/ui/partials/thin-artists-status", include_in_schema=False)
@@ -3769,6 +3828,7 @@ def _run_empty_sweep(
     sources, db, artist_ids: list[int], *, resync: bool, want_scope: str,
     popular_top_n: int,
     progress: Optional[Callable[..., None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """Loop the targeted artists sequentially. With `resync` each artist is
     re-synced (pull discography) before the want step; `want_scope` picks
@@ -3784,15 +3844,28 @@ def _run_empty_sweep(
     with (completed_so_far, total, that artist's name) and once after the
     loop with (total, total, None). Optional because the empty-artists page
     reaches this through _start_empty_sweep, which renders a panel with no
-    counter."""
+    counter.
+
+    `should_stop` is polled between artists. The granularity is deliberate:
+    the work for one artist is a network fetch that cannot be abandoned
+    half-done, so the stop lands on an artist boundary and everything
+    already marked wanted stays marked -- the run is a prefix of what it
+    would have been, which is the same property that makes a crashed run
+    safe. A stopped run reports `cancelled` so the panel can say so rather
+    than claiming it finished."""
     summary = {
         "resync": resync, "want_scope": want_scope,
         "popular_top_n": popular_top_n,
         "processed": 0, "albums_synced": 0,
         "albums_wanted": 0, "no_popularity": 0, "errors": 0,
-        "error_names": [],
+        "error_names": [], "cancelled": False,
     }
     for aid in artist_ids:
+        if should_stop is not None and should_stop():
+            # Checked before the artist is even looked up, so a stop costs
+            # nothing and the tally below stays the count actually done.
+            summary["cancelled"] = True
+            break
         artist = db.get_artist(aid)
         name = artist["name"] if artist else str(aid)
         if progress is not None:
@@ -3830,7 +3903,10 @@ def _run_empty_sweep(
         # Land the counter on total/total. Without this the panel's last
         # render sits one short of done for as long as the caller takes to
         # store the summary, which reads as a stall at the finish line.
-        progress(len(artist_ids), len(artist_ids), None)
+        # A STOPPED run lands on what it actually did instead: reporting
+        # 40 of 40 for a run halted at 12 would claim it finished.
+        done = summary["processed"] if summary["cancelled"] else len(artist_ids)
+        progress(done, len(artist_ids), None)
     return summary
 
 

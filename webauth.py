@@ -308,6 +308,7 @@ _USER_EXTRA_ALLOW = [
     _compile("POST", r"/ui/thin-artists"),            # Fill discographies: start a sweep
     _compile("GET", r"/ui/partials/thin-artists-preview"),  # ...live match count
     _compile("GET", r"/ui/partials/thin-artists-status"),   # ...status poll
+    _compile("POST", r"/ui/thin-artists/cancel"),     # ...stop a running sweep
 ]
 _USER_ALLOW = _DOWNLOADER_ALLOW + _USER_EXTRA_ALLOW
 

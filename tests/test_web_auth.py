@@ -550,5 +550,23 @@ class FillDiscographiesAllowlistTest(unittest.TestCase):
                                "/ui/partials/thin-artists-preview"))
 
 
+class FillDiscographiesCancelAllowlistTest(unittest.TestCase):
+    """The stop button is useless to the role it exists for if the
+    middleware denies it. Same default-deny trap as the four paths above,
+    and equally invisible to an admin."""
+
+    def test_the_user_role_may_stop_its_own_sweep(self):
+        self.assertTrue(webauth.can_access(
+            webauth.ROLE_USER, "POST", "/ui/thin-artists/cancel"))
+
+    def test_the_downloader_role_may_not(self):
+        self.assertFalse(webauth.can_access(
+            webauth.ROLE_DOWNLOADER, "POST", "/ui/thin-artists/cancel"))
+
+    def test_stopping_is_a_post_only_door(self):
+        self.assertFalse(webauth.can_access(
+            webauth.ROLE_USER, "GET", "/ui/thin-artists/cancel"))
+
+
 if __name__ == "__main__":
     unittest.main()

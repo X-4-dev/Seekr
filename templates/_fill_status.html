@@ -12,17 +12,38 @@
        shows its error here without losing the running panel. The poll 204s
        until the count moves, so the message stays put meanwhile. #}
     {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
-    <span class="badge running">Filling discographies…</span>
+    <span class="badge running">{% if cancelling %}Stopping…{% else %}Filling discographies…{% endif %}</span>
     {{ progress_line(progress) }}
-    <p class="muted">
-      {%- if import_want_scope == 'all' %}Marking every unowned release wanted for each artist.
-      {%- else %}Gathering popular releases (top {{ import_popular_top_n }} tracks) for each artist.{% endif %}
-      Safe to navigate away — the result will be waiting here when you come back.</p>
+    {% if cancelling %}
+      <p class="muted">Finishing the artist in flight, then stopping. What has
+        already been marked wanted stays marked — nothing is undone, and the
+        artists this run never reached are still there next time.</p>
+    {% else %}
+      <p class="muted">
+        {%- if import_want_scope == 'all' %}Marking every unowned release wanted for each artist.
+        {%- else %}Gathering popular releases (top {{ import_popular_top_n }} tracks) for each artist.{% endif %}
+        Safe to navigate away — the result will be waiting here when you come back.</p>
+      {% if cancellable %}
+        {# Its own route, not the filter form's, so a stop can never be
+           mistaken for a start. Mirrors _scan_status.html. #}
+        <form hx-post="/ui/thin-artists/cancel" hx-target="#fill-result"
+              hx-swap="outerHTML">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="secondary">Stop filling</button>
+        </form>
+      {% endif %}
+    {% endif %}
   {% elif error %}
     <div class="error-box">{{ error }}</div>
   {% elif summary %}
     <div class="notice">
+      {# A stopped run must not read like a finished one: the operator needs
+         to see it covered 12 of 400, not that it "processed 12". #}
+      {%- if summary.cancelled %}
+      Stopped after {{ summary.processed }} of {{ fill_total }} artist{{ '' if fill_total == 1 else 's' }}:
+      {%- else %}
       Processed {{ summary.processed }} artist{{ '' if summary.processed == 1 else 's' }}:
+      {%- endif %}
       {{ summary.albums_wanted }} release{{ '' if summary.albums_wanted == 1 else 's' }} marked wanted,
       {# Only the popular scope has a popularity step that can come up empty. #}
       {% if summary.want_scope == 'popular' %}{{ summary.no_popularity }} with no popularity data, {% endif %}

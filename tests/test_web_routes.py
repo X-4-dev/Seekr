@@ -40,6 +40,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
     _HAS_TESTCLIENT = False
 
 import art_cache
+import collectionscan
 import downloader
 import main
 import sourcelookup
@@ -9691,6 +9692,283 @@ class FillDiscographiesMarkupTest(_RouteFixture):
                     f"token; it needs hx-params=\"not csrf\" or the token "
                     f"is written to the query string on every keystroke",
                 )
+
+
+class PanelCancelFlagTest(unittest.TestCase):
+    """The cancel flag has to be cleared when a run STARTS, not when it ends.
+
+    ScanRun.begin() does that, but only main.py's JSON `POST /scan` calls it
+    — the UI goes through _ImportPanel.start, which acquires the lock
+    directly. So a scan cancelled from /ui/scan left the Event set, and the
+    next scan started from the page saw should_stop() true on its first
+    folder and stopped immediately, reporting a cancelled run nobody asked
+    to cancel.
+
+    Clearing on the way IN rather than OUT is deliberate, and is the reason
+    ScanRun.begin() does it there: a cancel that lands in the gap between a
+    run finishing and the next one starting must not stop a run the operator
+    never saw.
+    """
+
+    def _panel(self):
+        return web._ImportPanel("_fill_status.html", cancellable=True)
+
+    def test_a_cancel_does_not_leak_into_the_next_run(self):
+        panel = self._panel()
+        panel.lock.acquire(blocking=False)
+        self.assertFalse(panel.should_stop())
+        self.assertTrue(panel.request_cancel())
+        self.assertTrue(panel.should_stop())
+        panel.lock.release()
+
+        # Start again exactly as _ImportPanel.start does.
+        panel._claim()
+        try:
+            self.assertFalse(
+                panel.should_stop(),
+                "the previous run's cancel is still set, so this run would "
+                "stop on its first artist",
+            )
+        finally:
+            panel.lock.release()
+
+    def test_the_scan_panel_has_the_same_guarantee(self):
+        """The bug was found on the scan; it must be fixed there too, not
+        only on the new panel."""
+        panel = web._ImportPanel("_scan_status.html",
+                                 run=collectionscan.SCAN_RUN)
+        panel.lock.acquire(blocking=False)
+        panel.request_cancel()
+        panel.lock.release()
+        panel._claim()
+        try:
+            self.assertFalse(panel.should_stop())
+        finally:
+            panel.lock.release()
+
+    def test_a_non_cancellable_panel_is_unchanged(self):
+        """The six importer panels have nothing to interrupt and must keep
+        reporting so."""
+        panel = web._ImportPanel("_spotify_status.html")
+        self.assertFalse(panel.request_cancel())
+        self.assertFalse(panel.should_stop())
+        panel._claim()
+        try:
+            self.assertFalse(panel.request_cancel())
+            self.assertFalse(panel.should_stop())
+        finally:
+            panel.lock.release()
+
+    def test_cancel_is_refused_when_nothing_is_running(self):
+        panel = self._panel()
+        self.assertFalse(panel.request_cancel())
+        self.assertFalse(panel.should_stop())
+
+
+class SweepCancelTest(unittest.TestCase):
+    """_run_empty_sweep's stop check. The sweep is a member-facing job with
+    no upper bound on length, so 'stop' has to mean something."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+        self.ids = []
+        for name in ("Alpha", "Beta", "Gamma", "Delta"):
+            aid, _ = self.db.add_artist(
+                source="discogs", source_artist_id=name.lower(),
+                name=name, monitor_mode="all",
+            )
+            self.ids.append(aid)
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _sweep(self, should_stop=None, progress=None):
+        with patch.object(web, "_want_whole_discography", return_value=1):
+            return web._run_empty_sweep(
+                _FakeSources(), self.db, self.ids,
+                resync=False, want_scope="all", popular_top_n=10,
+                should_stop=should_stop, progress=progress,
+            )
+
+    def test_it_stops_at_the_next_artist_boundary(self):
+        """Granularity is deliberate: an artist in flight is a network call
+        that cannot be abandoned, so the stop lands between artists and what
+        was already marked wanted stays marked."""
+        calls = {"n": 0}
+
+        def _stop():
+            calls["n"] += 1
+            return calls["n"] > 2
+
+        summary = self._sweep(should_stop=_stop)
+        self.assertTrue(summary["cancelled"])
+        self.assertEqual(2, summary["processed"])
+        self.assertEqual(2, summary["albums_wanted"])
+
+    def test_an_uncancelled_run_reports_cancelled_false(self):
+        summary = self._sweep(should_stop=lambda: False)
+        self.assertFalse(summary["cancelled"])
+        self.assertEqual(4, summary["processed"])
+
+    def test_no_stop_predicate_still_works(self):
+        """The empty-artists sweep passes none."""
+        summary = self._sweep()
+        self.assertFalse(summary["cancelled"])
+        self.assertEqual(4, summary["processed"])
+
+    def test_a_cancelled_run_lands_the_counter_on_what_it_did(self):
+        """Not on total/total — a stopped run that renders 4 of 4 claims it
+        finished."""
+        seen = []
+        self._sweep(
+            should_stop=lambda: len(seen) > 2,
+            progress=lambda d, t, label=None: seen.append((d, t, label)),
+        )
+        done, total, label = seen[-1]
+        self.assertEqual(4, total)
+        self.assertLess(done, total)
+        self.assertIsNone(label)
+
+    def test_stopping_before_the_first_artist_does_nothing(self):
+        summary = self._sweep(should_stop=lambda: True)
+        self.assertTrue(summary["cancelled"])
+        self.assertEqual(0, summary["processed"])
+        self.assertEqual(0, summary["albums_wanted"])
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FillDiscographiesCancelTest(_RouteFixture):
+    """POST /ui/thin-artists/cancel. Without it a member could start a
+    sweep over every match and the only way to stop it was restarting the
+    container."""
+
+    def setUp(self):
+        super().setUp()
+        web._fill_panel = web._ImportPanel(
+            "_fill_status.html", cancellable=True,
+            extra_ctx={"fill_total": "total", "fill_max_owned": "max_owned"},
+        )
+
+    def _cancel(self, token="x"):
+        with patch.object(web, "_csrf_value_ok", return_value=token == "x"):
+            return self.client.post("/ui/thin-artists/cancel",
+                                    data={"csrf": token}, headers=_HEADERS)
+
+    def test_it_asks_a_running_sweep_to_stop(self):
+        web._fill_panel.lock.acquire()
+        try:
+            self.assertFalse(web._fill_panel.should_stop())
+            r = self._cancel()
+            self.assertEqual(200, r.status_code)
+            self.assertTrue(web._fill_panel.should_stop())
+        finally:
+            web._fill_panel.lock.release()
+
+    def test_the_panel_says_it_is_stopping(self):
+        web._fill_panel.lock.acquire()
+        try:
+            r = self._cancel()
+            self.assertIn("Stopping", r.text)
+        finally:
+            web._fill_panel.lock.release()
+
+    def test_cancelling_an_idle_panel_is_not_an_error(self):
+        """A stop that arrives just as the run ends is a race, not a
+        mistake; answering with the panel is what tells the operator which
+        of the two happened."""
+        r = self._cancel()
+        self.assertEqual(200, r.status_code)
+
+    def test_a_stale_csrf_token_cancels_nothing(self):
+        web._fill_panel.lock.acquire()
+        try:
+            r = self._cancel(token="stale")
+            self.assertFalse(web._fill_panel.should_stop())
+            self.assertIn("Session expired", r.text)
+        finally:
+            web._fill_panel.lock.release()
+
+    def test_the_running_panel_offers_a_stop_button(self):
+        web._fill_panel.lock.acquire()
+        try:
+            r = self.client.get("/ui/partials/thin-artists-status",
+                                headers=_HEADERS)
+            self.assertIn("/ui/thin-artists/cancel", r.text)
+            self.assertIn("Stop", r.text)
+        finally:
+            web._fill_panel.lock.release()
+
+    def test_an_idle_panel_offers_no_stop_button(self):
+        r = self.client.get("/ui/partials/thin-artists-status",
+                            headers=_HEADERS)
+        self.assertNotIn("/ui/thin-artists/cancel", r.text)
+
+    def test_a_stopped_run_is_reported_as_stopped_not_finished(self):
+        """The summary must not read like a completed sweep — an operator
+        who stopped a run at 12 of 400 needs to see that."""
+        web._fill_panel.state = {
+            "summary": {"resync": False, "want_scope": "popular",
+                        "popular_top_n": 5, "processed": 12,
+                        "albums_synced": 0, "albums_wanted": 30,
+                        "no_popularity": 0, "errors": 0, "error_names": [],
+                        "cancelled": True},
+            "error": None, "total": 400, "max_owned": 1,
+        }
+        r = self.client.get("/ui/partials/thin-artists-status",
+                            headers=_HEADERS)
+        self.assertIn("Stopped", r.text)
+        self.assertIn("12", r.text)
+        self.assertIn("400", r.text)
+        self.assertIn("30", r.text)
+
+    def test_a_completed_run_does_not_say_stopped(self):
+        web._fill_panel.state = {
+            "summary": {"resync": False, "want_scope": "popular",
+                        "popular_top_n": 5, "processed": 12,
+                        "albums_synced": 0, "albums_wanted": 30,
+                        "no_popularity": 0, "errors": 0, "error_names": [],
+                        "cancelled": False},
+            "error": None, "total": 12, "max_owned": 1,
+        }
+        r = self.client.get("/ui/partials/thin-artists-status",
+                            headers=_HEADERS)
+        self.assertNotIn("Stopped", r.text)
+        self.assertIn("Processed", r.text)
+
+    def test_the_sweep_is_handed_the_stop_predicate(self):
+        """Wiring the button to a job that never reads it would look
+        identical from the outside until someone pressed it."""
+        seen = {}
+
+        def _fake(sources, db, ids, **kw):
+            seen.update(kw)
+            return {"resync": False, "want_scope": "popular",
+                    "popular_top_n": 5, "processed": 0, "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": [], "cancelled": False}
+
+        aid = self._artist("Thin", sid="thin")
+        self.db.upsert_albums(aid, [
+            {"title": t, "year": 2000, "thumb": None, "release_type": "Album",
+             "source": "discogs", "source_priority": 0,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": None} for t in ("Kept", "Gap")])
+        kept = next(r["id"] for r in self.db.get_albums_for_artist(aid)
+                    if r["title"] == "Kept")
+        self.db.set_owned(kept, True)
+
+        with patch.object(web, "_csrf_value_ok", return_value=True), \
+             patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            self.client.post("/ui/thin-artists",
+                             data={"csrf": "x", "max_owned": 1,
+                                   "want_scope": "popular",
+                                   "popular_top_n": 5, "batch": 0},
+                             headers=_HEADERS)
+        self.assertIn("should_stop", seen)
+        self.assertTrue(callable(seen["should_stop"]))
 
 
 if __name__ == "__main__":
