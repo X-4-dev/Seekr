@@ -98,7 +98,10 @@ class _Fixture(unittest.TestCase):
         renders.
         """
         body = self._get()
-        start = body.index('<main class="container">')
+        # Matched on the opening tag's PREFIX, not the whole tag: <main>
+        # also carries id="page" now (the boost swap target), and a literal
+        # full-tag search breaks on any future attribute too.
+        start = body.index('<main class="container"')
         return body[start:body.index("</main>", start)]
 
 

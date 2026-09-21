@@ -75,6 +75,11 @@ class _FakeStorage:
         #: artist for, which is a property of the caller and invisible in the
         #: result — so it is asserted here or nowhere.
         self.signal_calls: list = []
+        #: (reldir, with_track_tags) per call. Its OWN list, because the two
+        #: flags gate two separate full parses of every audio file and a
+        #: test watching only one cannot see the other being asked for by
+        #: mistake.
+        self.tag_calls: list = []
         self.raise_on_signal_reread = False
 
     def available(self):
@@ -83,8 +88,10 @@ class _FakeStorage:
     def list_artist_dirs(self):
         return sorted(self.tree)
 
-    def inventory(self, artist_reldir, *, with_track_signal=True):
+    def inventory(self, artist_reldir, *, with_track_signal=True,
+                  with_track_tags=False):
         self.signal_calls.append((artist_reldir, with_track_signal))
+        self.tag_calls.append((artist_reldir, with_track_tags))
         if with_track_signal and self.raise_on_signal_reread:
             raise OSError("agent went away between the two reads")
         albums = []

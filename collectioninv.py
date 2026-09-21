@@ -564,6 +564,119 @@ def read_track_signal(album_dir: Path, MutagenFile,
         return [], []
     return titles, durations
 
+
+#: Tag keys per field, in preference order. Read out of what mutagen's
+#: format-sniffing loader actually exposes rather than assumed: ID3 frame
+#: names for MP3, Vorbis comment names for FLAC/Ogg, iTunes atoms for MP4.
+_TAG_KEYS = {
+    "title":  ("TIT2", "title", "\xa9nam"),
+    "artist": ("TPE1", "artist", "\xa9ART"),
+    "disc":   ("TPOS", "discnumber", "disk"),
+    "track":  ("TRCK", "tracknumber", "trkn"),
+}
+
+
+def _tag_first(tag_map, keys) -> Optional[str]:
+    """The first non-empty value among `keys`, as a stripped string."""
+    if not tag_map:
+        return None
+    for key in keys:
+        try:
+            value = tag_map.get(key)
+        except Exception:
+            value = None
+        if not value:
+            continue
+        first = value[0] if isinstance(value, (list, tuple)) else value
+        # MP4 disk/trkn are (number, total) tuples rather than "3/12" text.
+        if isinstance(first, (list, tuple)):
+            first = first[0] if first else None
+        text = str(first).strip() if first is not None else ""
+        if text:
+            return text
+    return None
+
+
+def _tag_number(tag_map, keys) -> Optional[int]:
+    """A track or disc number as an int. "3/12" is 3; anything unparseable
+    is None rather than 0 -- see the m041 note on nullability."""
+    text = _tag_first(tag_map, keys)
+    if not text:
+        return None
+    head = text.split("/", 1)[0].strip()
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def read_track_tags(album_dir: Path, MutagenFile,
+                    *, max_files: Optional[int] = None) -> list:
+    """Per-file tags for one album folder, as index rows.
+
+    Returns (relpath, title, track_artist, disc_no, track_no, duration_s)
+    sorted by relpath -- exactly the tuple `set_album_track_tags_bulk` takes.
+    `relpath` is POSIX and relative to `album_dir`, the same spelling
+    :func:`read_album_files` produces, because that identity is the join key
+    between `album_track_tags` and `album_files`. A test asserts it directly.
+
+    **This is the expensive one, and it is the same cost as
+    :func:`read_track_signal`** -- one mutagen open and one header decode per
+    audio file. Measured 2026-09-10 on the production collection: the track
+    signal was 87% of all per-folder work, 462ms per album against 57ms for
+    the sample-file tags, taking a full run from ~89min to ~10.5h over 24,916
+    folders. Only a caller that has been told to index may ask for it.
+
+    **Why this is not read_track_signal.** That function serves
+    identity-proof stage 3, and serves it correctly, by returning two
+    parallel lists of titles and durations. For an index it is wrong three
+    ways: nothing can be keyed back to a file, a file lacking either a title
+    or a duration is dropped (an index must still be able to PLAY it), and it
+    does not recurse into disc subdirectories the way the file manifest does.
+    It is also called with `TRACK_SIGNAL_FILE_CAP` (24), which would silently
+    lose every track past the 24th of an album. `max_files` here defaults to
+    None -- uncapped -- and no caller in the tree passes it.
+
+    Missing fields are None, never a placeholder. Duration comes from the
+    decoded audio header, not from TLEN, which is absent in practice.
+    """
+    if MutagenFile is None:
+        return []
+    out: list = []
+    for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.suffix.lower() not in MUSIC_EXTENSIONS:
+                continue
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                rel = path.relative_to(album_dir).as_posix()
+            except OSError:
+                continue
+            try:
+                handle = MutagenFile(str(path))
+            except Exception:
+                continue  # unreadable or undecodable: not an index row
+            if handle is None:
+                continue
+            tag_map = getattr(handle, "tags", None)
+            length = getattr(getattr(handle, "info", None), "length", 0) or 0
+            out.append((
+                rel,
+                _tag_first(tag_map, _TAG_KEYS["title"]),
+                _tag_first(tag_map, _TAG_KEYS["artist"]),
+                _tag_number(tag_map, _TAG_KEYS["disc"]),
+                _tag_number(tag_map, _TAG_KEYS["track"]),
+                int(round(length)) or None,
+            ))
+    out.sort(key=lambda t: t[0])
+    if max_files is not None:
+        out = out[:max_files]
+    return out
+
+
 def classify_id(value: str) -> str:
     v = value.strip()
     if not v:
@@ -620,7 +733,7 @@ def require_deps() -> tuple[Any, Any, Any, Any]:
 #: agent whose version it does not know rather than reading a truncated
 #: inventory as "the collection shrank" -- these are separately deployed
 #: containers on different boxes and they WILL diverge in practice.
-INVENTORY_VERSION = 1
+INVENTORY_VERSION = 2   # 2: albums carry track_tags (the m041 index)
 
 #: Duplicated from matching.py rather than imported, deliberately: this module
 #: is copied into the collection-agent image, which has no reason to carry the
@@ -647,6 +760,12 @@ class AlbumObservation:
     isrc: Optional[str] = None
     track_titles: list = field(default_factory=list)
     track_durations: list = field(default_factory=list)
+    #: The m041 index rows for this album: (relpath, title, track_artist,
+    #: disc_no, track_no, duration_s). Populated only when the caller asked
+    #: for the track signal, and empty otherwise -- an empty list means "not
+    #: read", never "no tags", which is why the scan skips the write rather
+    #: than clearing the index when the flag is off.
+    track_tags: list = field(default_factory=list)
     files: list = field(default_factory=list)
 
 
@@ -678,9 +797,17 @@ def list_artist_dirs(root: Path) -> list:
 
 
 def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
-                             with_track_signal: bool = True
+                             with_track_signal: bool = True,
+                             with_track_tags: bool = False
                              ) -> ArtistInventory:
     """Everything on disk under one artist directory.
+
+    `with_track_tags` decides whether :func:`read_track_tags` runs, and it is
+    deliberately a SEPARATE switch from `with_track_signal` even though both
+    read the same bytes. They have different consumers (identity-proof stage
+    3 against the m041 index), different shapes and different callers, and
+    folding them into one flag means every caller that wants either pays for
+    both -- which is two full parses of every audio file, not one.
 
     `with_track_signal` decides whether :func:`read_track_signal` runs. It is
     the expensive half of this function BY FAR -- measured 2026-09-10 against
@@ -730,6 +857,16 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             read_track_signal(album_dir, MutagenFile,
                               max_files=TRACK_SIGNAL_FILE_CAP)
             if with_track_signal else ([], []))
+        # Its OWN flag, not the signal's. Both open and decode every audio
+        # file, so sharing one flag made an indexing read parse each file
+        # TWICE -- and made the artist-add path (which always asks for the
+        # signal) pay for an index nobody asked it for.
+        #
+        # UNCAPPED, unlike the signal above: the cap is right for stage 3's
+        # evidence sample and wrong for an index, which would silently lose
+        # every track past the 24th.
+        track_tags = (read_track_tags(album_dir, MutagenFile)
+                      if with_track_tags else [])
 
         albums.append(AlbumObservation(
             title=title, year=year,
@@ -745,6 +882,7 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             label=tags.release_keys.get("label"),
             isrc=tags.release_keys.get("isrc"),
             track_titles=titles, track_durations=durations,
+            track_tags=track_tags,
             files=read_album_files(album_dir),
         ))
 
@@ -769,6 +907,7 @@ def inventory_to_json(inv: ArtistInventory) -> dict:
                 "label": a.label, "isrc": a.isrc,
                 "track_titles": a.track_titles,
                 "track_durations": a.track_durations,
+                "track_tags": [list(t) for t in a.track_tags],
                 "files": [list(f) for f in a.files],
             }
             for a in inv.albums
@@ -800,6 +939,7 @@ def inventory_from_json(payload: dict) -> ArtistInventory:
             label=a.get("label"), isrc=a.get("isrc"),
             track_titles=list(a.get("track_titles") or []),
             track_durations=list(a.get("track_durations") or []),
+            track_tags=[tuple(t) for t in (a.get("track_tags") or [])],
             files=[tuple(f) for f in (a.get("files") or [])],
         ))
     return ArtistInventory(

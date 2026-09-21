@@ -150,7 +150,8 @@ class Storage(Protocol):
         ...
 
     def inventory(self, artist_reldir: str, *,
-                  with_track_signal: bool = True
+                  with_track_signal: bool = True,
+                  with_track_tags: bool = False
                   ) -> "collectioninv.ArtistInventory":
         """One artist directory as observed on disk: its album folders, their
         tags, change signatures and file manifests.
@@ -242,7 +243,8 @@ class LocalStorage:
         return collectioninv.list_artist_dirs(self.root)
 
     def inventory(self, artist_reldir: str, *,
-                  with_track_signal: bool = True
+                  with_track_signal: bool = True,
+                  with_track_tags: bool = False
                   ) -> collectioninv.ArtistInventory:
         # Through pathsafe, not a bare join: `albums.path` gets this treatment
         # at album_dir() above, and an artist reldir arriving from a listing is
@@ -253,7 +255,8 @@ class LocalStorage:
         if target is None or not target.is_dir():
             raise OSError(f"not an artist directory: {artist_reldir!r}")
         return collectioninv.inventory_for_artist_dir(
-            self.root, artist_reldir, with_track_signal=with_track_signal)
+            self.root, artist_reldir, with_track_signal=with_track_signal,
+            with_track_tags=with_track_tags)
 
 
 def _walk(root: Path, album_dir: Path, prefix: str) -> list[Member]:
@@ -456,7 +459,8 @@ class RemoteStorage:
         return list(self._get_json("/list").get("dirs") or [])
 
     def inventory(self, artist_reldir: str, *,
-                  with_track_signal: bool = True
+                  with_track_signal: bool = True,
+                  with_track_tags: bool = False
                   ) -> collectioninv.ArtistInventory:
         # `track_signal` is sent on EVERY call, not only when suppressing it,
         # and it needs no INVENTORY_VERSION bump in either direction: an older
@@ -468,6 +472,13 @@ class RemoteStorage:
             self._get_json("/inventory", {
                 "path": artist_reldir,
                 "track_signal": "1" if with_track_signal else "0",
+                # Unlike track_signal this defaults to FALSE on the agent, so
+                # an older agent that ignores the parameter simply returns no
+                # tags and indexing is a no-op until both containers are new.
+                # That is the safe direction: the alternative would have an
+                # old agent silently returning an empty index that the scan
+                # would then treat as "read, and there is nothing there".
+                "track_tags": "1" if with_track_tags else "0",
             }))
 
     def _owned_rel(self, album: dict) -> Optional[str]:

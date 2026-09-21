@@ -17,7 +17,122 @@
   <link rel="stylesheet" href="{{ static_url('app.css') }}">
   <script src="{{ static_url('htmx.min.js') }}" defer></script>
 </head>
-<body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+{# hx-boost turns every in-app link into a swap of #page alone, so the
+   topbar and the player below <main> are never re-parsed and playback
+   survives navigation. The server still returns whole documents, so no
+   route changed and the pages work with JavaScript off.
+
+   hx-target / hx-select are deliberately NOT set here. htmx attributes are
+   INHERITED, and 34 of this app's ~99 hx-get/hx-post elements rely on the
+   default "target myself" — a global target would make every status poll
+   and lazy fragment swap itself into #page and blank the page. The retarget
+   is done in JS instead, scoped to boosted requests only. #}
+<body hx-boost="true"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+  <script>
+    // Boosted navigation swaps #page, and ONLY #page.
+    //
+    // This cannot be done with hx-target/hx-select on <body>, tempting as
+    // that is: htmx inherits those, and most of this app's polling
+    // fragments and lazy sections carry no hx-target because they mean
+    // "swap myself". Inheriting a global target makes the first status
+    // poll blank the page. Scoping the retarget to boosted requests keeps
+    // every one of them working untouched.
+    (function () {
+      document.addEventListener("htmx:beforeSwap", function (e) {
+        var cfg = e.detail && e.detail.requestConfig;
+        if (!cfg || !cfg.boosted) return;
+        var page = document.getElementById("page");
+        if (!page || !e.detail.serverResponse) return;
+        var doc;
+        try {
+          doc = new DOMParser().parseFromString(
+            e.detail.serverResponse, "text/html");
+        } catch (err) { return; }
+        // Where the request actually LANDED, which is not where it was sent
+        // whenever the server redirected. Only same-origin values are used,
+        // so a redirect can never steer this at another host.
+        var landed = "";
+        try {
+          var u = new URL((e.detail.xhr && e.detail.xhr.responseURL) ||
+                          cfg.path, window.location.href);
+          if (u.origin === window.location.origin) landed = u.href;
+        } catch (err) { landed = ""; }
+        // The session expired mid-visit and the middleware bounced us to the
+        // sign-in page. login.html extends base.html, so it HAS a #page and
+        // would otherwise swap a sign-in form into the signed-in shell, nav,
+        // player and all. It has to be a real navigation.
+        if (landed && new URL(landed).pathname === "/login") {
+          e.detail.shouldSwap = false;
+          window.location.href = landed;
+          return;
+        }
+        var fresh = doc.getElementById("page");
+        // A response with no #page is left to a real navigation rather than
+        // swapped in blank -- to where the request LANDED, because reloading
+        // the CURRENT url silently discards the navigation the user just
+        // asked for and drops them back where they started. An error
+        // response keeps the old reload: htmx has its own handling for those
+        // (the #hx-error toast) and navigating onto a 403 body would replace
+        // a working page with one.
+        if (!fresh) {
+          e.detail.shouldSwap = false;
+          if (landed && !e.detail.isError) window.location.href = landed;
+          else window.location.reload();
+          return;
+        }
+        e.detail.target = page;
+        e.detail.serverResponse = fresh.innerHTML;
+        var title = doc.querySelector("title");
+        if (title) document.title = title.textContent;
+      });
+    })();
+
+  </script>
+
+  <script>
+    // Page scripts, swap-safe.
+    //
+    // hx-boost swaps #page alone, so anything a page template binds to
+    // `document` or `document.body` SURVIVES the swap and registers again on
+    // the next visit. Duplicate delegated handlers fire twice per click, a
+    // leaked setInterval polls forever, and a leaked EventSource holds a
+    // proxied server thread open. All three are silent, which is why this is
+    // one shared helper rather than six ad-hoc fixes.
+    //
+    // onPage(name, setup) runs setup() now and after every #page swap,
+    // calling the previous run's teardown first. setup returns a teardown
+    // function, or nothing when it only binds inside #page — those handlers
+    // die with the swap on their own.
+    (function () {
+      var teardowns = {};
+      var registry = {};
+      function run(name, setup) {
+        if (teardowns[name]) {
+          // Never let a teardown failure block a swap.
+          try { teardowns[name](); } catch (e) { /* ignore */ }
+          teardowns[name] = null;
+        }
+        if (!document.getElementById("page")) return;
+        try {
+          teardowns[name] = setup() || null;
+        } catch (e) {
+          if (window.console) console.error("onPage:" + name, e);
+        }
+      }
+      window.onPage = function (name, setup) {
+        registry[name] = setup;
+        run(name, setup);
+      };
+      document.body.addEventListener("htmx:afterSwap", function (e) {
+        if (!e.target || e.target.id !== "page") return;
+        for (var name in registry) {
+          if (Object.prototype.hasOwnProperty.call(registry, name)) {
+            run(name, registry[name]);
+          }
+        }
+      });
+    })();
+  </script>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
   {# Quiet marker that survives the toast's 7s auto-hide, so a failure the
@@ -117,7 +232,9 @@
           </div>
         </details>
         {% endif %}
-        <form method="post" action="/logout" class="logout">
+        {# Not boosted: signing out must be a real navigation, not a
+           swap that leaves the signed-in shell on screen. #}
+        <form method="post" action="/logout" class="logout" hx-boost="false">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button type="submit" class="link">Sign Out</button>
         </form>
@@ -125,9 +242,14 @@
       {% endif %}
     </div>
   </header>
-  <main class="container">
+  {# id="page" is the swap target: everything outside it — the topbar and
+     the player below — survives a content swap untouched. #}
+  <main class="container" id="page">
     {% block content %}{% endblock %}
   </main>
+  {# Outside <main> on purpose. The <audio> used to live inside each tracks
+     panel, so every swap that replaced the row stopped the music. #}
+  {% if nav_active is defined %}{% include "_player.html" %}{% endif %}
 
   <script>
     // Thin top progress bar driven by HTMX request lifecycle — gives every
@@ -183,129 +305,6 @@
         e.target.replaceChildren();
       }
     });
-
-    // Audition player: delegated handlers so they cover every HTMX-swapped
-    // tracks panel (owned albums render their track rows as play buttons).
-    // Clicking a track row streams that file through the panel's <audio>;
-    // starting one first silences every other open panel, so only one
-    // track ever plays regardless of how many albums are expanded. When a
-    // track ends, playback auto-advances to the next playable row, and a
-    // finished album chains into the next owned album in the table —
-    // auto-opening its tracks panel when it isn't already expanded. A
-    // failed load marks the row and stops. Closing the panel (the shared
-    // tracks-toggle handler empties it) detaches the <audio>, which halts
-    // playback.
-    (function () {
-      function rows(panel) {
-        return Array.prototype.slice.call(
-          panel.querySelectorAll(".listen-track"));
-      }
-      function stopOthers(panel) {
-        Array.prototype.slice.call(
-          document.querySelectorAll(".album-listen-panel")
-        ).forEach(function (other) {
-          if (other === panel) return;
-          var audio = other.querySelector("audio");
-          if (audio && audio.getAttribute("src")) {
-            audio.pause();
-            // Dropping src (plus load()) aborts any in-flight buffering
-            // rather than just pausing on top of an open stream.
-            audio.removeAttribute("src");
-            audio.load();
-          }
-          rows(other).forEach(function (b) { b.classList.remove("playing"); });
-        });
-      }
-      var pendingAuto = null;  // panel td id an album chain is waiting on
-      function play(panel, btn) {
-        var audio = panel.querySelector("audio");
-        if (!audio) return;
-        pendingAuto = null;  // a direct play overrides an in-flight chain
-        stopOthers(panel);
-        rows(panel).forEach(function (b) {
-          b.classList.remove("playing", "play-failed");
-        });
-        btn.classList.add("playing");
-        audio.src = panel.getAttribute("data-stream-base") +
-          "&index=" + btn.getAttribute("data-index");
-        audio.play();
-      }
-      // Album chaining: when an album finishes, continue with the first
-      // track of the next owned album below it (owned rows are the only
-      // ones that can hold an audition panel). If that album's panel isn't
-      // expanded, auto-open it through the shared tracks-toggle so the
-      // chain composes with panel state; pendingAuto remembers which swap
-      // to resume on. An auto-opened album with nothing playable (plain
-      // listing) is closed again and the hunt moves on.
-      function nextAlbumPlay(group) {
-        if (!group) return;
-        for (var g = group.nextElementSibling; g; g = g.nextElementSibling) {
-          if (!g.matches || !g.matches(".album-group") ||
-              !g.querySelector(".badge.owned")) continue;
-          var track = g.querySelector(".listen-track");
-          if (track) {
-            play(track.closest(".album-listen-panel"), track);
-            return;
-          }
-          var btn = g.querySelector(".tracks-toggle");
-          var sel = btn && btn.getAttribute("hx-target");
-          var td = sel ? document.querySelector(sel) : null;
-          if (btn && td && !td.firstElementChild) {
-            pendingAuto = td.id;
-            btn.click();  // the toggle handler + htmx load the panel
-            return;
-          }
-          // Panel already open but not playable — try the next album.
-        }
-      }
-      document.body.addEventListener("htmx:afterSwap", function (e) {
-        if (!pendingAuto || e.target.id !== pendingAuto) return;
-        pendingAuto = null;
-        var track = e.target.querySelector(".listen-track");
-        if (track) {
-          play(track.closest(".album-listen-panel"), track);
-          return;
-        }
-        // Emptied before this ran = collapsed mid-load (user cancelled).
-        if (!e.target.firstElementChild) return;
-        // Loaded but nothing playable: undo the auto-open, keep hunting.
-        var btn = document.querySelector(
-          '.tracks-toggle[hx-target="#' + e.target.id + '"]');
-        if (btn) btn.setAttribute("aria-expanded", "false");
-        var group = e.target.closest(".album-group");
-        e.target.replaceChildren();
-        nextAlbumPlay(group);
-      });
-      document.addEventListener("click", function (e) {
-        var btn = e.target.closest(".listen-track");
-        if (!btn) return;
-        var panel = btn.closest(".album-listen-panel");
-        if (panel) play(panel, btn);
-      });
-      // 'ended' and 'error' don't bubble — listen in the capture phase and
-      // filter to the panels' own <audio>, since load errors from other
-      // elements (e.g. album cover images) come through here too.
-      document.addEventListener("ended", function (e) {
-        var panel = e.target.closest && e.target.closest(".album-listen-panel");
-        if (!panel) return;
-        var all = rows(panel);
-        var next = all[all.findIndex(function (b) {
-          return b.classList.contains("playing");
-        }) + 1];
-        if (next) {
-          play(panel, next);
-        } else {
-          all.forEach(function (b) { b.classList.remove("playing"); });
-          nextAlbumPlay(panel.closest(".album-group"));
-        }
-      }, true);
-      document.addEventListener("error", function (e) {
-        if (!e.target.matches || !e.target.matches(".album-listen-panel audio")) return;
-        var panel = e.target.closest(".album-listen-panel");
-        var current = panel.querySelector(".listen-track.playing");
-        if (current) current.classList.replace("playing", "play-failed");
-      }, true);
-    })();
 
     // Modal close: the #modal host holds an HTMX-swapped confirmation dialog.
     // Empty it on Cancel/Download click (the Download anchor's file download

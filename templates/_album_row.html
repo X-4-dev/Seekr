@@ -40,6 +40,12 @@
                   hx-include="#owned-filter">un-own</button>
           {% endif %}
           {% if downloads_enabled and album.path %}
+          {# Same gate as download: hidden when the collection host is
+             unreachable, rather than offering a control that would fail. #}
+          <button class="row-action" type="button" data-seed="album"
+                  data-album-id="{{ album.id }}">play</button>
+          <button class="row-action" type="button" data-seed="album"
+                  data-album-id="{{ album.id }}" data-enqueue="1">queue</button>
           {# Opens a size-confirmation modal (#modal) instead of downloading
              straight away; the modal's Download link starts the actual ZIP. #}
           <button class="row-action" type="button"

@@ -175,6 +175,22 @@ templates.env.filters["initial"] = _initial
 # the row lands in the C run rather than ahead of A.
 templates.env.filters["display_name"] = display_name
 
+
+def _mmss(seconds) -> str:
+    """Seconds as m:ss, or an empty string when unknown.
+
+    NOT "0:00" for unknown: an unindexed track has no duration, and a zero
+    would read as a real one — the same distinction m041 keeps by storing
+    NULL rather than 0.
+    """
+    if not seconds:
+        return ""
+    total = int(seconds)
+    return f"{total // 60}:{total % 60:02d}"
+
+
+templates.env.filters["mmss"] = _mmss
+
 _STATIC_DIR = Path(__file__).parent / "static"
 _static_ver_cache: dict[str, tuple[float, str]] = {}
 
@@ -820,10 +836,16 @@ def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
     audition = {}
     store = storage.get_storage(db)
     if store is not None and store.available():
+        # One read for the page, not one per row: expand-all renders a whole
+        # table of albums, which is why get_tracks_for_albums exists beside
+        # get_album_tracks and why this needs the same treatment.
+        tag_map = db.get_album_track_tags_bulk(
+            [a["id"] for a in albums if a["owned"]])
         for a in albums:
             if not a["owned"]:
                 continue
-            files = _audition_files(store.list_album(a))
+            files = _audition_files(store.list_album(a),
+                                    tag_map.get(a["id"]))
             if any(f["playable"] for f in files):
                 # The token is fresh but deliberately NOT stashed: expanding
                 # all tracks would otherwise push one plan per owned album
@@ -1043,6 +1065,9 @@ def library(
         _ctx(
             request,
             nav_active="library",
+            # The Random-album control needs it; every other play control
+            # lives on a page that already sets it.
+            downloads_enabled=_downloads_enabled(request),
             artists=rows,
             q=q,
             letter=letter,
@@ -1193,11 +1218,18 @@ def partial_search(request: Request):
         db.search_catalogue(q, limit=_SEARCH_LIMIT)
         if q else {"artists": [], "albums": []}
     )
+    # Owned tracks, from the m041 index. A third section because the first
+    # two answer "take me somewhere" and this one answers "play this" — a
+    # different intent, and the rarer one until the collection has been
+    # indexed at all. Hidden entirely when the collection is unreachable,
+    # the same way every other play control is.
+    tracks = (db.search_tracks(q, limit=_SEARCH_LIMIT)
+              if q and _downloads_enabled(request) else [])
     return templates.TemplateResponse(
         request,
         "_search_results.html",
         _ctx(request, q=q, artists=results["artists"],
-             albums=results["albums"]),
+             albums=results["albums"], tracks=tracks),
     )
 
 
@@ -1213,6 +1245,7 @@ def genres_page(request: Request):
         _ctx(
             request,
             nav_active="library",
+            downloads_enabled=_downloads_enabled(request),
             all_genres=db.get_all_genres(),
             alphabet=_ALPHABET,
         ),
@@ -2470,6 +2503,52 @@ def _counting_stream(source, on_done):
             log.exception("download-log finish failed")
 
 
+# Coalescing window for audition stream logging. One track is many HTTP
+# requests -- the browser re-requests with a Range on every seek -- so
+# without this a player skipping an album writes a row per skip plus a row
+# per scrub, and the Downloads page drowns the very signal the
+# account-sharing monitor is there to read. Longer than a track, shorter
+# than a listening session.
+_STREAM_LOG_TTL = 1800.0          # seconds
+_STREAM_LOG_MAX = 512             # bounded: this is a cache, not a ledger
+_stream_log_lock = threading.Lock()
+#: (user_id, album_id, relpath) -> (log_id, monotonic deadline)
+_stream_logs: "dict[tuple, tuple[int, float]]" = {}
+
+
+def _stream_log_id(key: tuple) -> Optional[int]:
+    """The open log row for `key`, or None when the window has closed.
+
+    In-process by design. A restart simply starts a new row: this is
+    best-effort accounting on top of a log that is already best-effort, and
+    the alternative -- a durable coalescing table -- would put a write on
+    the stream path to save rows on the read path.
+    """
+    now = time.monotonic()
+    with _stream_log_lock:
+        for k, (_lid, deadline) in list(_stream_logs.items()):
+            if deadline <= now:
+                _stream_logs.pop(k, None)
+        hit = _stream_logs.get(key)
+        return hit[0] if hit else None
+
+
+def _forget_stream_log(key: tuple) -> None:
+    with _stream_log_lock:
+        _stream_logs.pop(key, None)
+
+
+def _remember_stream_log(key: tuple, log_id: int) -> None:
+    now = time.monotonic()
+    with _stream_log_lock:
+        if len(_stream_logs) >= _STREAM_LOG_MAX:
+            # Evict the nearest-to-expiry rather than clearing: a burst of
+            # distinct tracks must not throw away the one being played.
+            oldest = min(_stream_logs, key=lambda k: _stream_logs[k][1])
+            _stream_logs.pop(oldest, None)
+        _stream_logs[key] = (log_id, now + _STREAM_LOG_TTL)
+
+
 def _start_download_log(
     request: Request,
     *,
@@ -2479,18 +2558,44 @@ def _start_download_log(
     file_count: int,
     planned_bytes: int,
     detail: str,
+    coalesce_key: Optional[tuple] = None,
 ):
     """Open a download_log row and return the on_done callback that closes it
-    (fed to _counting_stream). Shared by the ZIP and loose-file responses so
-    the audit fields the account-sharing monitor reads can't drift between the
-    two paths. Logging is best-effort — every DB call is guarded so it can
-    never break the download itself. `detail` is the free-form tail of the
-    audit log line (e.g. 'files=12' or the single file's name)."""
+    (fed to _counting_stream). Shared by the ZIP, loose-file and stream
+    responses so the audit fields the account-sharing monitor reads can't
+    drift between them. Logging is best-effort — every DB call is guarded so
+    it can never break the download itself. `detail` is the free-form tail of
+    the audit log line (e.g. 'files=12' or the single file's name).
+
+    `coalesce_key` folds repeat requests for the same thing onto one row
+    within _STREAM_LOG_TTL: the audition stream passes (user, album,
+    relpath), so a seek adds bytes to the track's row instead of opening
+    another. Callers that pass None behave exactly as they always have.
+    """
     db = request.app.state.db
     ip = _client_ip(request)
     # The session carries the display name (not the login handle); store it as
     # the who-snapshot so the row stays legible after the account is deleted.
     who = request.session.get("name", "") or ""
+
+    if coalesce_key is not None:
+        existing = _stream_log_id(coalesce_key)
+        if existing is not None:
+            def _accumulate(sent: int, final: str) -> None:
+                try:
+                    if not db.add_download_log_bytes(existing, sent, final):
+                        # The row is gone -- prune_download_log swept past
+                        # it. Drop the key so the next request opens a
+                        # fresh row instead of accumulating into nothing
+                        # for the rest of the window.
+                        _forget_stream_log(coalesce_key)
+                        log.warning(
+                            "download-log row %s vanished mid-window; "
+                            "%d bytes not recorded", existing, sent)
+                except Exception:
+                    log.exception("download-log accumulate failed")
+            return _accumulate
+
     log_id: Optional[int] = None
     try:
         log_id = db.start_download_log(
@@ -2507,6 +2612,8 @@ def _start_download_log(
         )
     except Exception:
         log.exception("download-log start failed")
+    if coalesce_key is not None and log_id is not None:
+        _remember_stream_log(coalesce_key, log_id)
     log.info(
         "download user=%s id=%s ip=%s kind=%s target=%s %s bytes=%d",
         who or "?", request.session.get("user_id"), ip,
@@ -3009,22 +3116,55 @@ def _parse_range(header: Optional[str], size: int):
     return None  # "bytes=-"
 
 
-def _audition_files(members: list[storage.Member]) -> list[dict]:
-    """The audio members of an album listing as audition rows for the tracks
-    panel: member index (the stream endpoint's selector), display name, and
-    whether a browser can decode it."""
+def _audition_files(members: list[storage.Member],
+                    tags: Optional[dict] = None) -> list[dict]:
+    """The audio members of an album listing as track rows.
+
+    Carries the member index (the legacy stream selector, kept so an open
+    page's URLs keep working), the relpath (the selector the PLAYER uses —
+    see album_stream), a display name, whether a browser can decode it,
+    and, where the album has been indexed, its m041 title/artist/duration
+    and disc/track numbers.
+
+    Sorted by (disc, track, relpath), with relpath as BOTH the tiebreak and
+    the fallback, so an unindexed album comes out in exactly the order this
+    has always produced. The index is only ever a *display* ordinal — the
+    stream selector is the relpath, so re-tagging can reorder the rows
+    without changing what any one of them plays.
+    """
+    tags = tags or {}
     files = []
     for i, m in enumerate(members):
         ext = Path(m.arcname).suffix.lower()
         if ext not in _STREAM_TYPES and ext not in _UNSTREAMABLE_AUDIO:
-            continue  # cover art, cues, logs — not part of an audition
+            continue  # cover art, cues, logs — not part of a listing
+        # Drop the arc prefix (the album dir itself); keep any deeper
+        # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
+        relpath = m.arcname.split("/", 1)[-1]
+        tag = tags.get(relpath) or {}
         files.append({
             "index": i,
-            # Drop the arc prefix (the album dir itself); keep any deeper
-            # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
-            "name": m.arcname.split("/", 1)[-1],
+            "path": relpath,
+            "name": tag.get("title") or relpath,
+            "title": tag.get("title"),
+            "track_artist": tag.get("track_artist"),
+            "duration_s": tag.get("duration_s"),
+            "disc_no": tag.get("disc_no"),
+            "track_no": tag.get("track_no"),
             "playable": ext in _STREAM_TYPES,
         })
+    # COALESCE semantics, not `or`: a track legitimately tagged 0 (a hidden
+    # or intro track) is a NUMBER, and `f["track_no"] or 999999` would turn
+    # it into the sentinel and sort it last. queue_tracks orders the very
+    # same rows in SQL with COALESCE(t.track_no, 999999), which keeps the 0
+    # and sorts it FIRST -- so the album seed and the artist/genre seeds put
+    # such a track at opposite ends of the same album. Only None is missing.
+    def _order(f):
+        disc = f["disc_no"] if f["disc_no"] is not None else 1
+        track = f["track_no"] if f["track_no"] is not None else 999999
+        return (disc, track, f["path"])
+
+    files.sort(key=_order)
     return files
 
 
@@ -3032,15 +3172,32 @@ def _audition_files(members: list[storage.Member]) -> list[dict]:
 def album_stream(
     request: Request,
     album_id: int,
-    index: int = Query(..., ge=0),
+    index: Optional[int] = Query(None, ge=0),
+    path: Optional[str] = None,
     plan: Optional[str] = None,
 ):
-    """One audio file of an owned album, served inline for the audition
-    player. `index` selects the member from the listing the tracks panel
-    stashed under `plan`; a cache miss re-lists so tokenless or expired
-    requests still resolve. Non-streamable members 404 — this endpoint is
-    strictly the playable-audio surface, the download endpoints serve
-    everything else."""
+    """One audio file of an owned album, served inline for the player.
+
+    Two selectors. `index` is the member's position in the listing the
+    tracks panel stashed under `plan` — the original, kept working because
+    an open page may still hold those URLs. `path` is the member's relpath
+    within the album, and it is what the PLAYER uses: a queue outlives the
+    page it was built on, and any re-scan that adds or removes a file
+    renumbers every index after it, so an index-selected queue entry would
+    silently start playing the wrong track. `path` cannot drift that way.
+
+    When both arrive, `path` wins and `index` is ignored — a stale bookmark
+    carrying both should play rather than 400.
+
+    `path` is resolved by MEMBERSHIP of this album's own listing, not by
+    sanitising the string: the value must equal a member's listing-relative
+    name exactly. There is no path arithmetic here, so there is no traversal
+    surface to defend; a value that is not in the listing is simply absent.
+
+    A cache miss re-lists, so tokenless or expired requests still resolve.
+    Non-streamable members 404 — this endpoint is strictly the
+    playable-audio surface, the download endpoints serve everything else.
+    """
     db = request.app.state.db
     store = storage.get_storage(db)
     album = db.get_album(album_id)
@@ -3052,9 +3209,20 @@ def album_stream(
         if plan and members:
             _stash_plan(request.app, "album-listen", album_id, members,
                         token=plan)
-    if index >= len(members):
+
+    member = None
+    if path is not None:
+        for m in members:
+            # The same spelling _audition_files renders and album_files
+            # stores: the arcname with the album-dir prefix dropped.
+            if m.arcname.split("/", 1)[-1] == path:
+                member = m
+                break
+    elif index is not None and index < len(members):
+        member = members[index]
+    if member is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    member = members[index]
+
     media_type = _STREAM_TYPES.get(Path(member.arcname).suffix.lower())
     if media_type is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
@@ -3084,6 +3252,10 @@ def album_stream(
         title=f"{artist_name} — {album['title']}",
         file_count=1, planned_bytes=length,
         detail=f"file={name} range={start}-{end}/{size}",
+        # Keyed on the TRACK, so a seek adds bytes to the row this track
+        # already has instead of opening another one.
+        coalesce_key=(request.session.get("user_id"), album_id,
+                      member.arcname.split("/", 1)[-1]),
     )
     headers = {
         "Accept-Ranges": "bytes",
@@ -3099,6 +3271,126 @@ def album_stream(
         media_type=media_type,
         headers=headers,
     )
+
+
+# --- Player queue seeds ----------------------------------------------------
+
+
+def _queue_row(album_id: int, relpath: str, title, artist: str, album: str,
+               duration_s) -> dict:
+    """One queue entry, in the shape player.js consumes.
+
+    Built in exactly one place so the album seed (which reads the storage
+    listing) and the other seeds (which read the DB manifest) cannot drift
+    into two different shapes.
+    """
+    return {
+        "albumId": album_id,
+        "path": relpath,
+        # Filename stem when the album is unindexed: a queue must be
+        # legible before anyone has paid for an indexing scan.
+        "title": title or Path(relpath).stem,
+        "artist": artist,
+        "album": album,
+        "durationS": duration_s,
+        "artUrl": f"/ui/art/album/{album_id}",
+    }
+
+
+def _album_queue_rows(request: Request, db, album_id: int,
+                      limit: int) -> list[dict]:
+    """One album's playable tracks, from the same listing the tracks panel
+    renders, annotated with the m041 index where it exists."""
+    album = db.get_album(album_id)
+    store = storage.get_storage(db)
+    if album is None or store is None or not album["owned"]:
+        return []
+    tags = db.get_album_track_tags(album_id)
+    # Resolved ONCE, not inside the loop: an unindexed album has no
+    # track_artist on any row, so the fallback used to fire per file and
+    # issue one get_artist query per track.
+    album_artist = _queue_artist_name(db, album)
+    rows: list[dict] = []
+    for f in _audition_files(store.list_album(album), tags):
+        if not f["playable"]:
+            continue
+        rows.append(_queue_row(
+            album_id, f["path"], f.get("title"),
+            f.get("track_artist") or album_artist,
+            album["title"], f.get("duration_s")))
+    return rows[:limit]
+
+
+def _queue_artist_name(db, album: dict) -> str:
+    artist = db.get_artist(album["artist_id"])
+    return strip_disambiguation(artist["name"]) if artist else "Unknown"
+
+
+@router.get("/ui/player/queue", include_in_schema=False)
+def player_queue(
+    request: Request,
+    seed: str,
+    album_id: Optional[int] = None,
+    artist_id: Optional[int] = None,
+    genre: Optional[str] = None,
+    limit: int = Query(500, ge=1, le=2000),
+    shuffle: int = 0,
+):
+    """Queue rows for one seed, as JSON for the player.
+
+    ONE route for every seed rather than one per seed: a single allowlist
+    entry is a smaller security surface than five, and a genre name in a
+    path segment is an allowlist regex nobody wants to own.
+
+    Returns an empty queue — not an error — when the collection backend is
+    unreachable, so the player degrades the way the download links already
+    do rather than surfacing a failure the operator cannot act on.
+    """
+    if not _downloads_enabled(request):
+        return JSONResponse({"tracks": []})
+    db = request.app.state.db
+
+    if seed == "album" and album_id is not None:
+        # The album seed reads the STORAGE LISTING, not the DB manifest,
+        # because it has to agree with the tracks panel exactly — the panel
+        # is what the operator is looking at when they press Play, and
+        # LocalStorage.list_album always walks the disk rather than reading
+        # album_files. A collection scanned before m017, or not scanned
+        # since a re-rip, would otherwise show a full panel beside an empty
+        # queue. The multi-album seeds below cannot afford a walk per album
+        # and use the manifest, which is also the only thing remote mode
+        # has.
+        rows = _album_queue_rows(request, db, album_id, limit)
+        return JSONResponse({"tracks": rows})
+
+    kwargs: dict = {"limit": limit}
+    if seed == "artist" and artist_id is not None:
+        kwargs["artist_id"] = artist_id
+    elif seed == "genre" and genre:
+        kwargs["genre"] = genre
+    elif seed == "similar" and artist_id is not None:
+        kwargs["similar_to"] = artist_id
+    elif seed == "random":
+        kwargs["random_albums"] = 1
+    else:
+        return JSONResponse({"error": "unknown seed"},
+                            status_code=status.HTTP_400_BAD_REQUEST)
+
+    # In the QUERY, before its LIMIT — see queue_tracks. Shuffling the
+    # returned list instead would only ever reorder the first `limit` rows
+    # in album-id order, so a genre or discography bigger than the limit
+    # could never reach its later albums at all.
+    rows = db.queue_tracks(shuffle=bool(shuffle), **kwargs)
+    tracks = [_queue_row(r["album_id"], r["relpath"], r["title"],
+                         # The album seed strips the "(2)" disambiguation
+                         # suffix; this path must too, or the same artist
+                         # reads differently depending on which control
+                         # started the queue. It only ever removes a
+                         # trailing parenthesised integer.
+                         strip_disambiguation(r["artist"]),
+                         r["album"], r["duration_s"])
+              for r in rows]
+    return JSONResponse({"tracks": tracks})
 
 
 # ---------------------------------------------------------------------------
@@ -3200,7 +3492,9 @@ def artist_related(request: Request, artist_id: int):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     related = db.get_owned_related(artist_id, limit=_RELATED_OWNED_LIMIT)
     return templates.TemplateResponse(
-        request, "_related_owned.html", _ctx(request, related=related),
+        request, "_related_owned.html",
+        _ctx(request, related=related, related_artist_id=artist_id,
+             downloads_enabled=_downloads_enabled(request)),
     )
 
 
@@ -4472,7 +4766,7 @@ def album_tracks(request: Request, album_id: int):
     store = storage.get_storage(db)
     if album["owned"] and store is not None and store.available():
         members = store.list_album(album)
-        files = _audition_files(members)
+        files = _audition_files(members, db.get_album_track_tags(album_id))
         if any(f["playable"] for f in files):
             token = _stash_plan(request.app, "album-listen", album_id, members)
             return templates.TemplateResponse(
@@ -6314,6 +6608,7 @@ def scan_start(
     background_tasks: BackgroundTasks,
     dry_run: str = Form(""),
     incremental: str = Form(""),
+    index_tracks: str = Form(""),
     add_artists: str = Form(""),
     tag_first: str = Form(""),
     album_id_tier: str = Form(""),
@@ -6348,6 +6643,7 @@ def scan_start(
             sources, db, backend,
             dry_run=_checked(dry_run),
             incremental=_checked(incremental),
+            index_tracks=_checked(index_tracks),
             add_artists=_checked(add_artists),
             monitor_mode=monitor_mode,
             workers=workers,

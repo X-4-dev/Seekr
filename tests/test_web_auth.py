@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from pathlib import Path
 
 import webauth
 from webauth import (
@@ -513,3 +514,73 @@ class LoginThrottleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlayerQueueAccessTest(unittest.TestCase):
+    """One route for every player seed, so one allowlist entry. A downloader
+    can already stream and download every owned album, so seeding a queue
+    grants nothing new."""
+
+    def test_a_downloader_may_seed_a_player_queue(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/player/queue"))
+
+    def test_a_user_may_seed_a_player_queue(self):
+        self.assertTrue(can_access(ROLE_USER, "GET", "/ui/player/queue"))
+
+    def test_an_unknown_role_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/player/queue"))
+
+    def test_it_is_read_only(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "POST", "/ui/player/queue"))
+
+
+class TopbarSearchAccessTest(unittest.TestCase):
+    """A pre-existing gap, closed with the Tracks section.
+
+    base.html renders the topbar search box for every role that has a nav,
+    but /ui/partials/search was in neither non-admin allowlist — the box was
+    on screen and 403'd for downloader and user. It exposes album and artist
+    names both roles already reach through the Library, and now also
+    playable tracks, which they can already stream.
+    """
+
+    def test_a_downloader_may_use_the_topbar_search(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/partials/search"))
+
+    def test_a_user_may_use_the_topbar_search(self):
+        self.assertTrue(can_access(ROLE_USER, "GET", "/ui/partials/search"))
+
+    def test_an_unknown_role_still_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/partials/search"))
+
+
+class StreamProbeMethodTest(unittest.TestCase):
+    """The player probes a failed stream to tell 404 from 401.
+
+    The allowlist is per (method, path) and lists only GET, so a HEAD
+    probe is refused with a 403 that the player would report as "signed
+    out". Admins bypass the allowlist, so that would have shown up only
+    for downloader and user sessions — which is exactly the kind of bug
+    that reaches production. player.js uses a one-byte ranged GET; this
+    pins why.
+    """
+
+    def test_head_is_not_allowed_on_the_stream_route(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "HEAD", "/ui/albums/1/stream"))
+        self.assertFalse(
+            can_access(ROLE_USER, "HEAD", "/ui/albums/1/stream"))
+
+    def test_get_is_what_the_probe_must_use(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/albums/1/stream"))
+        self.assertTrue(
+            can_access(ROLE_USER, "GET", "/ui/albums/1/stream"))
+
+    def test_the_player_probes_with_a_ranged_get_not_a_head(self):
+        js = Path("static", "player.js").read_text(encoding="utf-8")
+        self.assertNotIn('method: "HEAD"', js)
+        self.assertIn('"Range": "bytes=0-0"', js)
