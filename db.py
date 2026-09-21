@@ -1331,6 +1331,132 @@ class Database:
                     out["shells"].append(row)
         return out
 
+    # ------------------------------------------------------------------
+    # Thinly-owned artists — the Fill discographies page
+    #
+    # Sibling of empty_artists() above: the same grouped scan of albums,
+    # with the HAVING moved one notch up. empty_artists owns owned_count
+    # == 0; this owns 1..max_owned. The two must stay disjoint or the same
+    # artist is offered by both pages with different remedies.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _thin_artists_sql(
+        max_owned: int, genre_id: Optional[int], exclude_wanted: bool,
+    ) -> tuple[str, list]:
+        """The grouped SELECT behind thin_artists and thin_artists_count.
+
+        Built once and shared so the count can never disagree with the list
+        it is counting — the operator is shown the count and the sweep acts
+        on the list, so a drift between them is a lie about what is about to
+        happen.
+
+        Returns (sql, params). The caller appends ORDER BY / LIMIT.
+        """
+        # INNER join, unlike empty_artists': an artist with no album rows can
+        # never satisfy owned_count >= 1, so there is nothing to preserve.
+        where = [f"NOT {_blocked_predicate('ar')}"]
+        params: list = []
+        if genre_id is not None:
+            # Callers MUST have run _ensure_artist_genres() first; see
+            # thin_artists below.
+            where.append(
+                "ar.id IN (SELECT artist_id FROM artist_genres"
+                "          WHERE genre_id = ?)"
+            )
+            params.append(genre_id)
+
+        having = [
+            "owned_count BETWEEN 1 AND ?",
+            # What makes an artist actionable: at least one row the sweep can
+            # actually flip. set_wanted_for_artist only touches
+            # monitored = 1 AND owned = 0, so this predicate is that UPDATE's
+            # WHERE clause counted ahead of time. It also does the excluding
+            # the page needs, without special-casing any of it: local
+            # placeholders (m033) whose albums are all owned, artists whose
+            # sync never returned a discography, and artists the operator
+            # pinned to monitor_mode='none' all land on zero here.
+            "wantable_count > 0",
+        ]
+        having_params: list = [max_owned]
+        if exclude_wanted:
+            # A filter, not stored state: this page is deliberately
+            # stateless, and this is what stops a repeat random batch
+            # re-offering artists whose last sweep has not downloaded yet.
+            having.append("wanted_count = 0")
+
+        sql = f"""
+            SELECT ar.id, ar.name,
+                   COUNT(al.id) AS release_count,
+                   COALESCE(SUM(al.owned), 0) AS owned_count,
+                   SUM(CASE WHEN al.owned = 0 AND al.monitored = 1
+                            THEN 1 ELSE 0 END) AS wantable_count,
+                   COALESCE(SUM(al.wanted), 0) AS wanted_count
+            FROM artists ar
+            JOIN albums al ON al.artist_id = ar.id
+            WHERE {' AND '.join(where)}
+            GROUP BY ar.id
+            HAVING {' AND '.join(having)}
+        """
+        return sql, params + having_params
+
+    def thin_artists(
+        self,
+        *,
+        max_owned: int = 1,
+        genre_id: Optional[int] = None,
+        exclude_wanted: bool = False,
+        limit: Optional[int] = None,
+        shuffle: bool = False,
+    ) -> list[dict]:
+        """Artists the collection barely owns but could own more of.
+
+        `max_owned` is the inclusive ceiling on owned releases (1 by
+        default — the artists represented by a single album).
+        `genre_id` narrows to one aggregated artist genre, `exclude_wanted`
+        drops artists already carrying a wanted album, and
+        `shuffle` + `limit` draw a random batch.
+
+        The LIMIT is applied after the HAVING, so a random batch is a sample
+        of the artists that qualify — not a random slice of the catalogue
+        that is then filtered down to a handful.
+
+        Read-only; a full grouped scan of albums, run on demand.
+        """
+        if genre_id is not None:
+            # Mandatory, and its failure is silent: artist_genres is
+            # materialized and starts stale in every process, so a reader
+            # that skips this gets an empty result set rather than an error
+            # and the filter looks like it simply matched nothing.
+            self._ensure_artist_genres()
+        sql, params = self._thin_artists_sql(
+            max_owned, genre_id, exclude_wanted)
+        sql += (" ORDER BY RANDOM()" if shuffle
+                else " ORDER BY ar.name COLLATE NOCASE, ar.id")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = params + [limit]
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def thin_artists_count(
+        self,
+        *,
+        max_owned: int = 1,
+        genre_id: Optional[int] = None,
+        exclude_wanted: bool = False,
+    ) -> int:
+        """How many artists thin_artists would return for these filters,
+        without materializing them — the preview line's number."""
+        if genre_id is not None:
+            self._ensure_artist_genres()
+        sql, params = self._thin_artists_sql(
+            max_owned, genre_id, exclude_wanted)
+        with self._ro() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM ({sql})", params).fetchone()
+        return int(row[0]) if row else 0
+
     def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
         """Rows already holding this folded name, for an importer's ambiguity
         report — "you already have two of these" is what turns a refusal into
