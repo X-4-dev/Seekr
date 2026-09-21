@@ -2565,3 +2565,104 @@ class ScanSignatureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackIndexTest(_DBFixture):
+    """m041/m042 accessors. The join to album_files is the load-bearing part
+    of search_tracks: spec §3.2 makes a tag row whose file has gone invisible
+    rather than deleting it eagerly."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Radiohead")
+        rows = self.db.upsert_local_albums(self.artist_id, [
+            {"title": "Kid A", "year": 2000, "path": "Radiohead/Kid A",
+             "release_type": None},
+        ])
+        self.album_id = rows[0]["id"]
+        self.db.set_owned_bulk([(self.album_id, "Radiohead/Kid A")])
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("01 Everything In Its Right Place.flac", 100, 1.0),
+            ("02 Kid A.flac", 200, 2.0),
+        ])])
+
+    def _index(self):
+        return self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything In Its Right Place.flac",
+             "Everything In Its Right Place", "Radiohead", 1, 1, 251),
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+
+    def test_tags_round_trip_by_relpath(self):
+        self._index()
+        tags = self.db.get_album_track_tags(self.album_id)
+        self.assertEqual(set(tags), {
+            "01 Everything In Its Right Place.flac", "02 Kid A.flac"})
+        self.assertEqual(tags["02 Kid A.flac"]["duration_s"], 274)
+        self.assertEqual(tags["02 Kid A.flac"]["track_no"], 2)
+
+    def test_nulls_round_trip_as_none_not_zero(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("02 Kid A.flac", None, None, None, None, None),
+        ])])
+        row = self.db.get_album_track_tags(self.album_id)["02 Kid A.flac"]
+        self.assertIsNone(row["title"])
+        self.assertIsNone(row["duration_s"])
+
+    def test_reindexing_replaces_the_album_set_wholesale(self):
+        self._index()
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+        self.assertEqual(
+            set(self.db.get_album_track_tags(self.album_id)), {"02 Kid A.flac"})
+
+    def test_a_missing_album_is_reported_not_fatal(self):
+        missing = self.db.set_album_track_tags_bulk([
+            (999999, [("x.flac", "X", None, None, None, None)]),
+            (self.album_id, [("02 Kid A.flac", "Kid A", None, 1, 2, 274)]),
+        ])
+        self.assertEqual(missing, [999999])
+        self.assertEqual(len(self.db.get_album_track_tags(self.album_id)), 1)
+
+    def test_search_finds_a_track_by_title(self):
+        self._index()
+        self.assertEqual(self.db.search_tracks("idiot"), [])
+        hits = self.db.search_tracks("everything")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["relpath"],
+                         "01 Everything In Its Right Place.flac")
+        self.assertEqual(hits[0]["artist_name"], "Radiohead")
+        self.assertEqual(hits[0]["album_id"], self.album_id)
+
+    def test_search_matches_a_prefix_as_you_type(self):
+        self._index()
+        self.assertEqual(len(self.db.search_tracks("everyth")), 1)
+
+    def test_search_hides_a_tag_row_whose_file_is_gone(self):
+        # Spec §3.2: no cascade from album_files, so strays are made
+        # invisible by the join rather than deleted eagerly.
+        self._index()
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("02 Kid A.flac", 200, 2.0),
+        ])])
+        self.assertEqual(self.db.search_tracks("everything"), [])
+        self.assertEqual(len(self.db.search_tracks("kid")), 1)
+
+    def test_search_ignores_unowned_albums(self):
+        self._index()
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET owned = 0 WHERE id = ?",
+                         (self.album_id,))
+        self.assertEqual(self.db.search_tracks("everything"), [])
+
+    def test_punctuation_only_search_returns_nothing_rather_than_raising(self):
+        self._index()
+        self.assertEqual(self.db.search_tracks("!!!"), [])
+
+    def test_search_survives_fts_syntax_in_the_query(self):
+        # _fts_query quotes every token; "and" and a stray quote are the two
+        # inputs that raise OperationalError unquoted.
+        self._index()
+        self.assertEqual(self.db.search_tracks("and"), [])
+        self.assertEqual(self.db.search_tracks('every"thing'), [])

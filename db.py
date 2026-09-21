@@ -4615,6 +4615,123 @@ class Database:
         return [dict(r) for r in rows]
 
     # ---------------------------------------------------------------------
+    # On-disk track index (m041) and its FTS5 mirror (m042)
+    # ---------------------------------------------------------------------
+
+    def set_album_track_tags_bulk(
+        self, items: list[tuple[int, list[tuple]]],
+    ) -> list[int]:
+        """Replace the track index of many albums in one write transaction.
+
+        Each item is (album_id, [(relpath, title, track_artist, disc_no,
+        track_no, duration_s), ...]) and an album's rows are rewritten
+        wholesale, so a file removed on disk leaves no stray. Albums that
+        don't exist are skipped and their ids returned — the batch is not
+        aborted — mirroring set_album_files_bulk and set_album_genres_bulk.
+        Batched for the same reason those are: one commit for the list rather
+        than a WAL fsync per album.
+
+        DELETE-then-plain-INSERT, never INSERT OR REPLACE. m042's FTS mirror
+        is maintained by row triggers, and a REPLACE reuses the row without
+        firing the AFTER DELETE trigger unless recursive_triggers is on — the
+        index would drift silently.
+        """
+        missing: list[int] = []
+        with self._tx() as conn:
+            for album_id, tags in items:
+                exists = conn.execute(
+                    "SELECT 1 FROM albums WHERE id = ?", (album_id,)
+                ).fetchone()
+                if exists is None:
+                    missing.append(album_id)
+                    continue
+                conn.execute(
+                    "DELETE FROM album_track_tags WHERE album_id = ?",
+                    (album_id,),
+                )
+                if tags:
+                    conn.executemany(
+                        """
+                        INSERT INTO album_track_tags
+                            (album_id, relpath, title, track_artist,
+                             disc_no, track_no, duration_s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [(album_id, rel, title, artist, disc, no, dur)
+                         for rel, title, artist, disc, no, dur in tags],
+                    )
+        return missing
+
+    def get_album_track_tags(self, album_id: int) -> dict[str, dict]:
+        """One album's track index keyed by relpath, for the tracks panel.
+
+        A dict rather than a list because the caller joins it onto the file
+        manifest, which is the authority on WHICH files exist; this only says
+        what is known about them.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT relpath, title, track_artist, disc_no, track_no,
+                       duration_s
+                  FROM album_track_tags
+                 WHERE album_id = ?
+                """,
+                (album_id,),
+            ).fetchall()
+        return {r["relpath"]: dict(r) for r in rows}
+
+    def search_tracks(self, query: str, *, limit: int = 10) -> list[dict]:
+        """Tracks matching `query`, for the topbar search's Tracks section.
+
+        Owned albums only, and joined to `album_files` so a tag row whose
+        file has since gone is invisible (spec §3.2: no cascade, no eager
+        delete).
+
+        The capped-candidates shape is copied from search_catalogue and is
+        not optional: `ORDER BY bm25(...)` has no early termination, so an
+        unbounded ordering costs time proportional to the match set. Measured
+        2026-09-21 at 816k index rows: 19 ms capped against 205 ms unbounded.
+        Taking a bounded slice first and ranking only that bounds the work
+        for any term, at the cost of ranking the best of the first
+        _SEARCH_CANDIDATES matches by rowid rather than the best overall.
+        """
+        match = self._fts_query(query)
+        if not match:
+            return []
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                WITH candidates AS (
+                    SELECT rowid AS tag_rowid,
+                           bm25(track_search) AS score
+                      FROM track_search
+                     WHERE track_search MATCH ?
+                     LIMIT ?
+                )
+                SELECT t.album_id     AS album_id,
+                       al.artist_id   AS artist_id,
+                       t.relpath      AS relpath,
+                       t.title        AS title,
+                       t.track_artist AS track_artist,
+                       t.duration_s   AS duration_s,
+                       al.title       AS album_title,
+                       ar.name        AS artist_name
+                  FROM candidates c
+                  JOIN album_track_tags t  ON t.rowid = c.tag_rowid
+                  JOIN albums  al ON al.id = t.album_id
+                  JOIN artists ar ON ar.id = al.artist_id
+                  JOIN album_files f
+                    ON f.album_id = t.album_id AND f.relpath = t.relpath
+                 WHERE al.owned = 1
+                 ORDER BY c.score, t.album_id, t.relpath
+                 LIMIT ?
+                """,
+                (match, _SEARCH_CANDIDATES, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------------------------------------------------------------------
     # Scan signature cache (m040)
     # ---------------------------------------------------------------------
 
