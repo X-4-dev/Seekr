@@ -1148,8 +1148,6 @@ class ArtistByUrlTest(_CacheIsolated):
                 client.artist_by_url("https://open.spotify.com/artist/x")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -1253,3 +1251,7 @@ class SearchArtistsDetailTest(unittest.TestCase):
     def test_a_row_with_nothing_to_say_carries_an_empty_list(self):
         rows = self._search([{"id": _MBID_A, "name": "Nirvana", "score": 100}])
         self.assertEqual(rows[0]["detail_parts"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

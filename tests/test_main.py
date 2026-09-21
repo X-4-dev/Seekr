@@ -1497,8 +1497,6 @@ class ReferenceSetThreadingTest(unittest.TestCase):
                           "must default to None so existing callers are safe")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DropIfEmptyAcceptanceTest(_MainFixture):
@@ -1815,3 +1813,7 @@ class ScanEndpointTest(unittest.TestCase):
         with patch.object(main.collectionscan, "run_scan",
                           return_value={"stats": {}}):
             self.assertEqual(self._post().status_code, 202)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1160,8 +1160,6 @@ class SearchByCatnoLabelTest(_CacheIsolated):
             self.assertIsNone(client.search_by_catno_label("CAT1", "Virgin"))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -1241,3 +1239,7 @@ class PrimaryImageTest(unittest.TestCase):
     def test_none_when_there_are_no_images(self):
         self.assertIsNone(primary_image({"images": []}))
         self.assertIsNone(primary_image({}))
+
+
+if __name__ == "__main__":
+    unittest.main()

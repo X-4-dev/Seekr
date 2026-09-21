@@ -2333,8 +2333,6 @@ class SearchCatalogueTest(_DBFixture):
         self.assertEqual([a["name"] for a in out["artists"]], ["Sigur Rós"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class SaveTracksDurationTest(_DBFixture):
@@ -2563,3 +2561,7 @@ class ScanSignatureTest(unittest.TestCase):
         entries = [(f"Artist{i}/Album", (i, i * 10, i)) for i in range(500)]
         self.db.set_scan_signatures("default", entries)
         self.assertEqual(len(self.db.get_scan_signatures("default")), 500)
+
+
+if __name__ == "__main__":
+    unittest.main()
