@@ -26,6 +26,7 @@ import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9543,6 +9544,27 @@ class FillDiscographiesPageTest(_RouteFixture):
         self.assertEqual(200, r.status_code)
         self.assertIn("No artists match", r.text)
 
+    def test_unparseable_query_params_fall_back_instead_of_422ing(self):
+        """The route's docstring promises every parameter falls back, and
+        these arrive from a URL a person may have hand-edited. Declaring
+        them `int` made FastAPI reject a stray letter with 422 before the
+        handler ran, so the panel that exists to say how big the run will
+        be rendered an htmx error toast instead.
+
+        422 is not 500, which is why the numeric-junk test above passed
+        while this case was broken.
+        """
+        for query in ("max_owned=abc", "genre_id=x", "max_owned=1.5",
+                      "max_owned=", "genre_id=", "max_owned=%20",
+                      "genre_id=1;drop"):
+            with self.subTest(query=query):
+                r = self.client.get(
+                    f"/ui/partials/thin-artists-preview?{query}",
+                    headers=_HEADERS)
+                self.assertEqual(200, r.status_code)
+                # And it falls back to the default view, not an empty one.
+                self.assertIn("match", r.text)
+
     def test_the_import_menu_carries_the_entry_and_highlights_it(self):
         """The page is unreachable without this link — there is nothing else
         pointing at /ui/thin-artists anywhere in the UI."""
@@ -9571,6 +9593,104 @@ class FillDiscographiesPageTest(_RouteFixture):
                     f"/ui/partials/thin-artists-preview?{query}",
                     headers=_HEADERS)
                 self.assertEqual(200, r.status_code)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FillDiscographiesMarkupTest(_RouteFixture):
+    """Structural checks on the rendered page that no route test can make.
+
+    Both of these were live defects found by driving the page in a real
+    browser after every unit test passed:
+
+    1. `hx-include="closest form"` on a node with no <form> ancestor makes
+       htmx 1.9.12 throw `Cannot read properties of null (reading
+       'matches')` while it walks the initial DOM. Processing stops there,
+       so EVERY hx-trigger="load" after that node silently never fires and
+       the page opens blank.
+    2. An `hx-include` that pulls in a form holding the CSRF hidden input
+       puts the session's token in the query string of a GET, where it
+       lands in the access log, the proxy log and browser history.
+    """
+
+    class _Scan(HTMLParser):
+        """Collect (tag, attrs, open-ancestor-tags) for every element."""
+
+        VOID = {"input", "img", "br", "hr", "meta", "link", "source"}
+
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.stack = []
+            self.seen = []
+
+        def handle_starttag(self, tag, attrs):
+            d = dict(attrs)
+            self.seen.append((tag, d, list(self.stack)))
+            if tag not in self.VOID:
+                self.stack.append(tag)
+
+        def handle_startendtag(self, tag, attrs):
+            self.seen.append((tag, dict(attrs), list(self.stack)))
+
+        def handle_endtag(self, tag):
+            if tag in self.stack:
+                while self.stack and self.stack.pop() != tag:
+                    pass
+
+    def _scan(self):
+        r = self.client.get("/ui/thin-artists", headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        p = self._Scan()
+        p.feed(r.text)
+        return r.text, p.seen
+
+    def test_no_closest_include_without_that_ancestor(self):
+        text, seen = self._scan()
+        self.assertIn("hx-include", text, "page should still use hx-include")
+        for tag, attrs, ancestors in seen:
+            inc = attrs.get("hx-include", "")
+            if inc.startswith("closest "):
+                want = inc.split(None, 1)[1].strip()
+                with self.subTest(tag=tag, id=attrs.get("id"), include=inc):
+                    self.assertIn(
+                        want, ancestors,
+                        f"<{tag} id={attrs.get('id')!r}> asks htmx for "
+                        f"'{inc}' but has no <{want}> ancestor; htmx "
+                        f"dereferences null and aborts DOM processing, "
+                        f"killing every load trigger after it",
+                    )
+
+    def test_every_hx_include_selector_resolves(self):
+        """An id/class selector that matches nothing is the same class of
+        bug, just quieter: the request goes out with no filters."""
+        text, seen = self._scan()
+        ids = {a.get("id") for _t, a, _anc in seen if a.get("id")}
+        for tag, attrs, _anc in seen:
+            inc = attrs.get("hx-include", "")
+            if inc.startswith("#"):
+                with self.subTest(tag=tag, include=inc):
+                    self.assertIn(inc[1:], ids,
+                                  f"hx-include='{inc}' matches no element")
+
+    def test_no_get_partial_carries_the_csrf_token(self):
+        """A GET that serializes the form would put the token in the URL."""
+        _text, seen = self._scan()
+        csrf_forms = {
+            anc[-1] if anc else None
+            for tag, a, anc in seen
+            if tag == "input" and a.get("name") == "csrf"
+        }
+        self.assertTrue(csrf_forms, "expected a csrf hidden input on the page")
+        for tag, attrs, _anc in seen:
+            if "hx-get" not in attrs or "hx-include" not in attrs:
+                continue
+            with self.subTest(tag=tag, get=attrs["hx-get"]):
+                params = attrs.get("hx-params", "")
+                self.assertTrue(
+                    params.startswith("not ") and "csrf" in params,
+                    f"{attrs['hx-get']} includes a form holding the CSRF "
+                    f"token; it needs hx-params=\"not csrf\" or the token "
+                    f"is written to the query string on every keystroke",
+                )
 
 
 if __name__ == "__main__":

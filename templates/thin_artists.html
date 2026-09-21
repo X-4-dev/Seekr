@@ -11,21 +11,26 @@
    change so the operator sees the size of the run before starting it; the
    submit POSTs the same fields. They share _fill_filters on the server, so
    the number shown and the set swept cannot drift apart. #}
-<form class="lastfm-form" hx-post="/ui/thin-artists" hx-target="#fill-result"
-      hx-swap="outerHTML" hx-indicator="#fill-busy">
+{# id, and every hx-include below points at it by id rather than "closest
+   form". The preview and status panels sit OUTSIDE this form, and htmx
+   1.9.12 dereferences the null that "closest form" returns there --
+   throwing mid-walk, which stops it processing the rest of the document
+   and silently kills every hx-trigger="load" after that node. #}
+<form id="thin-filters" class="lastfm-form" hx-post="/ui/thin-artists"
+      hx-target="#fill-result" hx-swap="outerHTML" hx-indicator="#fill-busy">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label class="field" title="Artists owning this many albums or fewer are offered">
     <span>Own this many or fewer</span>
     <input type="number" name="max_owned" value="1" min="1"
            max="{{ max_owned_ceiling }}"
            hx-get="/ui/partials/thin-artists-preview" hx-target="#thin-preview"
-           hx-swap="outerHTML" hx-include="closest form" hx-trigger="change, keyup changed delay:400ms">
+           hx-swap="outerHTML" hx-include="#thin-filters" hx-params="not csrf" hx-trigger="change, keyup changed delay:400ms">
   </label>
   <label class="field" title="Narrow to one genre, using each artist's aggregated genres">
     <span>Genre</span>
     <select name="genre_id" hx-get="/ui/partials/thin-artists-preview"
             hx-target="#thin-preview" hx-swap="outerHTML"
-            hx-include="closest form" hx-trigger="change">
+            hx-include="#thin-filters" hx-params="not csrf" hx-trigger="change">
       <option value="0" selected>Every genre</option>
       {% for g in all_genres %}
       <option value="{{ g.id }}">{{ g.name }} ({{ g.artist_count }})</option>
@@ -57,7 +62,7 @@
            title="Hide artists that already have something on the wanted list — useful when repeating a random batch, since a wanted album stays unowned until it downloads">
       <input type="checkbox" name="exclude_wanted" value="on"
              hx-get="/ui/partials/thin-artists-preview" hx-target="#thin-preview"
-             hx-swap="outerHTML" hx-include="closest form" hx-trigger="change">
+             hx-swap="outerHTML" hx-include="#thin-filters" hx-params="not csrf" hx-trigger="change">
       <span>Skip artists with albums already wanted</span>
     </label>
   </fieldset>
@@ -68,7 +73,7 @@
 
 {# Loaded on open and re-rendered by the filter controls above. #}
 <div id="thin-preview" hx-get="/ui/partials/thin-artists-preview"
-     hx-trigger="load" hx-swap="outerHTML" hx-include="closest form"></div>
+     hx-trigger="load" hx-swap="outerHTML" hx-include="#thin-filters" hx-params="not csrf"></div>
 
 {# Stable live region: the inner #fill-result is swapped on each poll, so the
    aria-live wrapper sits outside it to announce changes. The load trigger
