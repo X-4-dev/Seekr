@@ -9543,6 +9543,24 @@ class FillDiscographiesPageTest(_RouteFixture):
         self.assertEqual(200, r.status_code)
         self.assertIn("No artists match", r.text)
 
+    def test_the_import_menu_carries_the_entry_and_highlights_it(self):
+        """The page is unreachable without this link — there is nothing else
+        pointing at /ui/thin-artists anywhere in the UI."""
+        r = self.client.get("/ui/thin-artists", headers=_HEADERS)
+        self.assertIn('href="/ui/thin-artists"', r.text)
+        # The Import group is marked active while one of its pages is open.
+        self.assertRegex(
+            r.text,
+            r'<summary class="active">\s*Import\s*</summary>',
+        )
+
+    def test_the_entry_appears_on_the_other_import_pages_too(self):
+        """A nav entry conditional on the wrong capability flag is invisible
+        from everywhere except the page it links to, which is exactly the
+        bug that hides it in production."""
+        r = self.client.get("/ui/spotify", headers=_HEADERS)
+        self.assertIn('href="/ui/thin-artists"', r.text)
+
     def test_junk_query_params_do_not_500_a_read_only_panel(self):
         """Every filter arrives from a URL an operator may have edited or
         kept in a tab. Junk must fall back, never fail the render."""

@@ -83,12 +83,13 @@
            the width to spare, and the entries are alphabetical so a growing
            list stays scannable. #}
         {% if can_add or can_lastfm or can_spotify or can_recommendations %}
-        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify'] %}
+        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify', 'thin-artists'] %}
         <details class="nav-group">
           <summary class="{{ 'active' if import_active else '' }}">Import</summary>
           <div class="nav-group__menu">
             {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add artist</a>{% endif %}
             {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
+            {% if can_wanted %}<a href="/ui/thin-artists" class="{{ 'active' if nav_active == 'thin-artists' else '' }}">Fill discographies</a>{% endif %}
             {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm tag</a>{% endif %}
             {% if can_lastfm %}<a href="/ui/listenbrainz" class="{{ 'active' if nav_active == 'listenbrainz' else '' }}">ListenBrainz</a>{% endif %}
             {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar artists</a>{% endif %}
