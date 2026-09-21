@@ -4,6 +4,10 @@
 <div class="page-head">
   <div>
     <h1>Library</h1>
+    {% if downloads_enabled %}
+    <button type="button" class="link" data-seed="random"
+            title="Play a random owned album">Random album</button>
+    {% endif %}
   </div>
   <div class="collection-stats">
     <span class="count" id="artist-count">{{ "{:,}".format(total) }} artist{{ '' if total == 1 else 's' }}</span>
@@ -69,7 +73,7 @@
   // search sends a letter-less query, so reset to "All". (The "Genres" tab is
   // a plain link — a full navigation — so it doesn't take part in the
   // light/reset dance; data-letter buttons only.)
-  (function () {
+  onPage("library-rail", function () {
     var rail = document.querySelector(".az-rail");
     var filters = document.getElementById("filters");
     if (!rail || !filters) return;
@@ -88,6 +92,8 @@
     filters.addEventListener("input", function (e) {
       if (e.target.matches('input[name="q"]')) resetToAll();
     });
-  })();
+    // No teardown: every listener above is bound inside
+    // #page and dies with the swap.
+  });
 </script>
 {% endblock %}

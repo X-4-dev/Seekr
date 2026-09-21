@@ -30,7 +30,9 @@
               data-file-count="{{ file_count }}"
               data-modal-close>Files</button>
       {% endif %}
-      <a class="button-link" href="{{ download_url }}"
+      {# hx-boost="false": a boosted anchor AJAXes the response into the
+         page instead of saving the file. #}
+      <a class="button-link" href="{{ download_url }}" hx-boost="false"
          data-modal-close>{{ download_label | default('ZIP') }}</a>
     </div>
   </div>

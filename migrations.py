@@ -1828,6 +1828,150 @@ def _m040_album_scan_signatures(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 041: the on-disk track index
+#
+# What the FILES say, per file -- as against `tracks`, which is what the
+# SOURCES say a release contains. Two different facts from two different
+# places, so two different tables; nothing here reconciles them.
+#
+#   (album_id, relpath) -> title, track_artist, disc_no, track_no, duration_s
+#
+# `relpath` is POSIX and relative to the album directory: the same spelling
+# `album_files` stores, which is what makes the two joinable. A test asserts
+# that identity against the parser, because it is the whole join key.
+#
+# Every tag column is NULLABLE and UNDEFAULTED, for the reason m029 gives
+# about `tracks.duration_s`: a DEFAULT 0 would quietly turn every unindexed
+# track into a zero-second one, and zero compares equal to zero.
+#
+# The FK cascades from `albums`, matching album_files/tracks/album_genres:
+# dropping an album clears its index.
+#
+# There is deliberately NO foreign key to album_files(album_id, relpath),
+# tempting as the composite is. `set_album_files_bulk` rewrites an album's
+# manifest wholesale -- DELETE then INSERT -- on every scan that touches the
+# album, including a scan run with the index flag OFF. A cascade from there
+# would destroy an index a previous run paid ten hours to build. Instead the
+# index is read only through a JOIN to album_files, so a row whose file has
+# gone is invisible, and re-indexing an album replaces its set wholesale,
+# which prunes the strays at the moment the truth is next known.
+#
+# No separate index on album_id: the composite primary key is a left-prefix
+# index on it already.
+# ---------------------------------------------------------------------------
+
+
+def _m041_album_track_tags(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_track_tags (
+            album_id     INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            relpath      TEXT    NOT NULL,
+            title        TEXT,
+            track_artist TEXT,
+            disc_no      INTEGER,
+            track_no     INTEGER,
+            duration_s   INTEGER,
+            PRIMARY KEY (album_id, relpath)
+        );
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration 042: FTS5 over the track index
+#
+# Same tokenizer and the same trigger-maintained shape as m021's
+# `album_search`, for the reason m021 states: a trigger fires whatever wrote
+# the row, so a writer added later cannot forget to reindex.
+#
+# `rowid` mirrors album_track_tags' implicit rowid. FTS5 has no composite
+# rowid, and (album_id, relpath) is a composite, so the implicit one is the
+# only handle -- which is also why the writer must DELETE-then-plain-INSERT
+# rather than INSERT OR REPLACE: a replace reuses the row without firing the
+# delete trigger unless recursive_triggers is on, and the FTS would drift.
+#
+# (A foreign-key CASCADE from `albums` DOES fire the row-level AFTER DELETE
+# trigger even at recursive_triggers=0 -- verified against SQLite directly,
+# not assumed -- so dropping an album clears its FTS rows too.)
+#
+# `album_title` and `artist_name` are denormalised at write time so a track
+# can be found by the album or artist it belongs to. Denormalised means
+# staleable, so the two UPDATE triggers on `albums`/`artists` re-index a
+# renamed album's or artist's tracks -- bounded by the OWNED albums an artist
+# has, because nothing else is ever indexed.
+#
+# No backfill: album_track_tags is created empty one migration earlier, so
+# there is nothing yet to index.
+# ---------------------------------------------------------------------------
+
+
+def _m042_track_search(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS track_search USING fts5(
+            title,
+            track_artist,
+            album_title,
+            artist_name,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS track_search_ai
+        AFTER INSERT ON album_track_tags BEGIN
+            INSERT INTO track_search
+                (rowid, title, track_artist, album_title, artist_name)
+            VALUES (
+                new.rowid,
+                COALESCE(new.title, ''),
+                COALESCE(new.track_artist, ''),
+                COALESCE((SELECT title FROM albums WHERE id = new.album_id), ''),
+                COALESCE((SELECT ar.name FROM albums al
+                            JOIN artists ar ON ar.id = al.artist_id
+                           WHERE al.id = new.album_id), '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_ad
+        AFTER DELETE ON album_track_tags BEGIN
+            DELETE FROM track_search WHERE rowid = old.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_au
+        AFTER UPDATE OF title, track_artist ON album_track_tags BEGIN
+            UPDATE track_search
+               SET title        = COALESCE(new.title, ''),
+                   track_artist = COALESCE(new.track_artist, '')
+             WHERE rowid = new.rowid;
+        END;
+
+        -- Scoped `OF title, artist_id` so the hot-path album writes (owned,
+        -- wanted, monitored, path, updated_at) cost nothing, exactly as m021
+        -- scopes its own albums trigger.
+        CREATE TRIGGER IF NOT EXISTS track_search_album_au
+        AFTER UPDATE OF title, artist_id ON albums BEGIN
+            UPDATE track_search
+               SET album_title = COALESCE(new.title, ''),
+                   artist_name = COALESCE((SELECT name FROM artists
+                                            WHERE id = new.artist_id), '')
+             WHERE rowid IN (SELECT rowid FROM album_track_tags
+                              WHERE album_id = new.id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_artist_au
+        AFTER UPDATE OF name ON artists BEGIN
+            UPDATE track_search
+               SET artist_name = COALESCE(new.name, '')
+             WHERE rowid IN (SELECT t.rowid FROM album_track_tags t
+                               JOIN albums a ON a.id = t.album_id
+                              WHERE a.artist_id = new.id);
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1872,6 +2016,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("039_worker_identity_and_departure",
      _m039_worker_identity_and_departure, False),
     ("040_album_scan_signatures", _m040_album_scan_signatures, False),
+    ("041_album_track_tags", _m041_album_track_tags, False),
+    ("042_track_search", _m042_track_search, False),
 ]
 
 

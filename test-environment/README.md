@@ -204,7 +204,7 @@ test-environment/
 ├── slskd2/slskd.yml         # stack 2's slskd — NO account here; it comes from .env (§1.1)
 ├── soularr2/config.ini      # stack 2's Soularr: worker_name soularr2, drives slskd2
 ├── agent-music/.gitkeep     # drop real music here for the collection-agent overlay (§12)
-├── e2e-harness/             # browser-driven E2E tests + live probes (60 files) — see §9.1
+├── e2e-harness/             # browser-driven E2E tests + live probes (67 files) — see §9.1
 └── README.md                # this file
 ```
 
@@ -736,7 +736,7 @@ docker compose logs -f soularr
 
 ### 9.1 `e2e-harness/` — driving the running stack
 
-The unit suite runs on the host against fakes. `e2e-harness/` is the other half: **60
+The unit suite runs on the host against fakes. `e2e-harness/` is the other half: **67
 tracked scripts that drive the stack you just started**, in a real browser or against
 the real source APIs. Nothing here is collected by pytest — each file is a standalone
 script with a `main()`, run deliberately, because each one costs real time, real
@@ -783,7 +783,38 @@ docker compose exec -e PYTHONPATH=/app:/tmp seekr python /tmp/test_core_ui.py
 | `test_owned_bytes.py` | The owned-album byte paths — audition, Range requests, ZIP. |
 | `test_identity.py` | The admin **Identity** page — the identity gate's four logs. Checks the rendered counts against the DB, and two things a unit test structurally cannot: that the page renders in **milliseconds at 2.4M `album_provenance` rows** (it took 3.1–7.5 s before m031's partial index), and that it holds **zero** forms/buttons/inputs *counted in the DOM* rather than grepped from the HTML. |
 | `test_remaining_paths.py` | The UI actions nothing else covers. |
+| `test_player_shell.py`, `seed_player_scratch.py` | **Host-side, no stack** — see below. The global player and the `hx-boost` shell: the sign-in form must not be boosted, a boosted nav landing on `/login` must really navigate, and a click on the seek thumb must not freeze the progress bar. |
 | `recon.py` | Dumps the actionable controls on each page, so a targeted test can be written against real selectors instead of guessed ones. |
+
+##### `test_player_shell.py` runs differently from everything above it
+
+It does **not** use `drive.py`, does **not** run in the container, and does not need
+the stack up. `seed_player_scratch.py` builds its own DB and music root (three
+generated 30-second WAVs — the progress bar can only be tested against audio that
+actually decodes), and the drive runs on the host against **system Edge**
+(`channel="msedge"`), because Playwright's browsers are not installed here and
+`playwright install` fails on this host.
+
+```bash
+./.venv/Scripts/python.exe test-environment/e2e-harness/seed_player_scratch.py /tmp/pscratch
+SEEKR_DB_PATH=/tmp/pscratch/seekr.db SEEKR_API_KEY=verifykey \
+  SEEKR_INSECURE_COOKIES=1 SEEKR_SESSION_SECRET=verifysecret \
+  ./.venv/Scripts/python.exe -m uvicorn main:app --host 127.0.0.1 --port 8765 &
+./.venv/Scripts/python.exe test-environment/e2e-harness/test_player_shell.py
+```
+
+Both env vars are load-bearing: without `SEEKR_API_KEY` startup aborts outright
+(`JSON API is unauthenticated`), and without `SEEKR_INSECURE_COOKIES=1` the session
+cookie is `Secure`, a plain-http client drops it, and every assertion sees HTTP 200
+with the **sign-in page** body instead of the page it asked for.
+
+**A green run proves nothing by itself** — these three defects are all "the page
+quietly does the wrong thing", so each check passes against a tree where the defect
+is absent for the wrong reason. Confirm the drive still detects them by checking the
+pre-fix files out, restarting uvicorn (templates are cached, static is not), re-running,
+then restoring. Against `0d07baa` the control run shows 0 error nodes and no `#player`
+on sign-in, 18 nav links still on screen behind the sign-in form, and the seek bar
+frozen at 2 while the audio ran 2.13 → 5.66.
 | `check_fleet_config.py` | **Fleet.** Static, no containers: does any stack share a Soulseek account, media tree, slskd, API key or worker_name? Run before bringing a stack up. See [§1.1](#11-the-fleet-more-than-one-download-stack). |
 | `probe_fleet.py` | **Fleet.** `workers` / `disjoint` / `guard` / `expiry` against the running stacks. `disjoint` also cross-references each stack's log against who holds the lease. |
 | `fleet_fixture.py` | **Fleet.** Runs *inside* the seekr container; builds and drops the duplicate-artist collision fixture through `db`'s own helpers. Driven by `probe_fleet.py guard`. |

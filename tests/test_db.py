@@ -2565,3 +2565,382 @@ class ScanSignatureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackIndexTest(_DBFixture):
+    """m041/m042 accessors. The join to album_files is the load-bearing part
+    of search_tracks: spec §3.2 makes a tag row whose file has gone invisible
+    rather than deleting it eagerly."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Radiohead")
+        rows = self.db.upsert_local_albums(self.artist_id, [
+            {"title": "Kid A", "year": 2000, "path": "Radiohead/Kid A",
+             "release_type": None},
+        ])
+        self.album_id = rows[0]["id"]
+        self.db.set_owned_bulk([(self.album_id, "Radiohead/Kid A")])
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("01 Everything In Its Right Place.flac", 100, 1.0),
+            ("02 Kid A.flac", 200, 2.0),
+        ])])
+
+    def _index(self):
+        return self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything In Its Right Place.flac",
+             "Everything In Its Right Place", "Radiohead", 1, 1, 251),
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+
+    def test_tags_round_trip_by_relpath(self):
+        self._index()
+        tags = self.db.get_album_track_tags(self.album_id)
+        self.assertEqual(set(tags), {
+            "01 Everything In Its Right Place.flac", "02 Kid A.flac"})
+        self.assertEqual(tags["02 Kid A.flac"]["duration_s"], 274)
+        self.assertEqual(tags["02 Kid A.flac"]["track_no"], 2)
+
+    def test_nulls_round_trip_as_none_not_zero(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("02 Kid A.flac", None, None, None, None, None),
+        ])])
+        row = self.db.get_album_track_tags(self.album_id)["02 Kid A.flac"]
+        self.assertIsNone(row["title"])
+        self.assertIsNone(row["duration_s"])
+
+    def test_reindexing_replaces_the_album_set_wholesale(self):
+        self._index()
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+        self.assertEqual(
+            set(self.db.get_album_track_tags(self.album_id)), {"02 Kid A.flac"})
+
+    def test_a_missing_album_is_reported_not_fatal(self):
+        missing = self.db.set_album_track_tags_bulk([
+            (999999, [("x.flac", "X", None, None, None, None)]),
+            (self.album_id, [("02 Kid A.flac", "Kid A", None, 1, 2, 274)]),
+        ])
+        self.assertEqual(missing, [999999])
+        self.assertEqual(len(self.db.get_album_track_tags(self.album_id)), 1)
+
+    def test_search_finds_a_track_by_title(self):
+        self._index()
+        self.assertEqual(self.db.search_tracks("idiot"), [])
+        hits = self.db.search_tracks("everything")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["relpath"],
+                         "01 Everything In Its Right Place.flac")
+        self.assertEqual(hits[0]["artist_name"], "Radiohead")
+        self.assertEqual(hits[0]["album_id"], self.album_id)
+
+    def test_search_matches_a_prefix_as_you_type(self):
+        self._index()
+        self.assertEqual(len(self.db.search_tracks("everyth")), 1)
+
+    def test_search_hides_a_tag_row_whose_file_is_gone(self):
+        # Spec §3.2: no cascade from album_files, so strays are made
+        # invisible by the join rather than deleted eagerly.
+        self._index()
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("02 Kid A.flac", 200, 2.0),
+        ])])
+        self.assertEqual(self.db.search_tracks("everything"), [])
+        self.assertEqual(len(self.db.search_tracks("kid")), 1)
+
+    def test_search_ignores_unowned_albums(self):
+        self._index()
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET owned = 0 WHERE id = ?",
+                         (self.album_id,))
+        self.assertEqual(self.db.search_tracks("everything"), [])
+
+    def test_punctuation_only_search_returns_nothing_rather_than_raising(self):
+        self._index()
+        self.assertEqual(self.db.search_tracks("!!!"), [])
+
+    def test_search_survives_fts_syntax_in_the_query(self):
+        # _fts_query quotes every token; "and" and a stray quote are the two
+        # inputs that raise OperationalError unquoted.
+        self._index()
+        self.assertEqual(self.db.search_tracks("and"), [])
+        self.assertEqual(self.db.search_tracks('every"thing'), [])
+
+
+class DownloadLogAccumulationTest(_DBFixture):
+    """add_download_log_bytes — folding one track's many HTTP requests onto
+    one row. The account-sharing monitor reads GB-per-user, so the total has
+    to stay exact; what it loses is per-Range-request granularity, which
+    nothing read."""
+
+    def _open(self):
+        # user_id None, not 1: the column is a real FK to users(id), and an
+        # API-key session carries no user id either.
+        return self.db.start_download_log(
+            user_id=None, username="u", role="user", ip="127.0.0.1",
+            user_agent="ua", kind="album-stream", target_id=10,
+            title="Radiohead — Kid A", file_count=1, planned_bytes=100)
+
+    def test_bytes_accumulate_onto_the_existing_row(self):
+        log_id = self._open()
+        self.db.finish_download_log(log_id, 40, "completed")
+        self.db.add_download_log_bytes(log_id, 60, "completed")
+        row = self.db.list_download_log(limit=10)[0]
+        self.assertEqual(row["bytes_sent"], 100)
+
+    def test_accumulating_does_not_add_a_row(self):
+        log_id = self._open()
+        self.db.add_download_log_bytes(log_id, 10, "completed")
+        self.db.add_download_log_bytes(log_id, 10, "completed")
+        self.assertEqual(len(self.db.list_download_log(limit=10)), 1)
+
+    def test_it_refreshes_the_finished_timestamp_and_status(self):
+        log_id = self._open()
+        self.db.add_download_log_bytes(log_id, 10, "aborted")
+        row = self.db.list_download_log(limit=10)[0]
+        self.assertEqual(row["status"], "aborted")
+        self.assertIsNotNone(row["finished_at"])
+
+    def test_it_never_touches_another_row(self):
+        first = self._open()
+        second = self._open()
+        self.db.add_download_log_bytes(first, 25, "completed")
+        rows = {r["id"]: r for r in self.db.list_download_log(limit=10)}
+        self.assertEqual(rows[first]["bytes_sent"], 25)
+        self.assertEqual(rows[second]["bytes_sent"], 0)
+
+
+class QueueTracksTest(_DBFixture):
+    """Database.queue_tracks — the one builder behind every player seed.
+
+    album_files is the authority on which files exist; the m041 index only
+    says what is known about them. Hence the LEFT JOIN, and hence an
+    unindexed album still producing a playable queue.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Radiohead")
+        self.album_id = self._owned_album("Kid A", [
+            ("01 Everything.flac", 1, 1.0),
+            ("02 Kid A.flac", 1, 1.0),
+            ("cover.jpg", 1, 1.0),
+        ])
+
+    def _owned_album(self, title, files, artist_id=None):
+        artist_id = artist_id or self.artist_id
+        rows = self.db.upsert_local_albums(artist_id, [
+            {"title": title, "year": 2000, "path": "X/" + title,
+             "release_type": None}])
+        album_id = rows[0]["id"]
+        self.db.set_owned_bulk([(album_id, "X/" + title)])
+        self.db.set_album_files_bulk([(album_id, files)])
+        return album_id
+
+    def _index(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", "Radiohead", 1, 1, 251),
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+
+    # --- what counts as a queueable track ---------------------------------
+
+    def test_an_album_queue_holds_its_audio_files(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["01 Everything.flac", "02 Kid A.flac"])
+
+    def test_non_audio_is_excluded(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertNotIn("cover.jpg", [t["relpath"] for t in q])
+
+    def test_undecodable_audio_is_excluded(self):
+        # .ape is audio the collection may hold and no browser can decode.
+        # Queuing it would hand the player a file the stream endpoint 404s.
+        aid = self._owned_album("Bonus", [("01 a.flac", 1, 1.0),
+                                          ("02 b.ape", 1, 1.0)])
+        q = self.db.queue_tracks(album_id=aid)
+        self.assertEqual([t["relpath"] for t in q], ["01 a.flac"])
+
+    def test_every_playable_extension_is_queueable(self):
+        aid = self._owned_album("Formats", [
+            ("t" + str(i) + ext, 1, 1.0)
+            for i, ext in enumerate(db_module.PLAYABLE_EXTENSIONS)])
+        self.assertEqual(len(self.db.queue_tracks(album_id=aid)),
+                         len(db_module.PLAYABLE_EXTENSIONS))
+
+    def test_an_uppercase_extension_still_queues(self):
+        aid = self._owned_album("Shouty", [("01 LOUD.FLAC", 1, 1.0)])
+        self.assertEqual(len(self.db.queue_tracks(album_id=aid)), 1)
+
+    def test_unowned_albums_are_never_queued(self):
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET owned = 0 WHERE id = ?",
+                         (self.album_id,))
+        self.assertEqual(self.db.queue_tracks(album_id=self.album_id), [])
+
+    def test_no_seed_returns_nothing_rather_than_the_whole_library(self):
+        self.assertEqual(self.db.queue_tracks(), [])
+
+    def test_the_limit_is_honoured(self):
+        self.assertEqual(
+            len(self.db.queue_tracks(album_id=self.album_id, limit=1)), 1)
+
+    # --- metadata and ordering --------------------------------------------
+
+    def test_an_indexed_album_carries_titles_and_durations(self):
+        self._index()
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual(q[0]["title"], "Everything")
+        self.assertEqual(q[0]["duration_s"], 251)
+
+    def test_an_unindexed_album_still_queues_with_null_metadata(self):
+        # Spec 5.3: the player must work before anyone has paid for an
+        # indexing scan. The route fills the title from the relpath stem.
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual(len(q), 2)
+        self.assertIsNone(q[0]["title"])
+        self.assertIsNone(q[0]["duration_s"])
+
+    def test_it_orders_by_disc_then_track_then_relpath(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", None, 1, 9, None),
+            ("02 Kid A.flac", "Kid A", None, 1, 2, None),
+        ])])
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["02 Kid A.flac", "01 Everything.flac"])
+
+    def test_a_later_disc_sorts_after_an_earlier_one(self):
+        aid = self._owned_album("Discs", [("CD1/02 b.flac", 1, 1.0),
+                                          ("CD2/01 a.flac", 1, 1.0)])
+        self.db.set_album_track_tags_bulk([(aid, [
+            ("CD2/01 a.flac", "A", None, 2, 1, None),
+            ("CD1/02 b.flac", "B", None, 1, 2, None),
+        ])])
+        self.assertEqual(
+            [t["relpath"] for t in self.db.queue_tracks(album_id=aid)],
+            ["CD1/02 b.flac", "CD2/01 a.flac"])
+
+    def test_an_unindexed_album_falls_back_to_relpath_order(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["01 Everything.flac", "02 Kid A.flac"])
+
+    def test_the_track_artist_wins_over_the_album_artist(self):
+        # A compilation's per-file artist is the useful one to show.
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", "Thom Yorke", 1, 1, 10),
+        ])])
+        by_path = {t["relpath"]: t
+                   for t in self.db.queue_tracks(album_id=self.album_id)}
+        self.assertEqual(by_path["01 Everything.flac"]["artist"], "Thom Yorke")
+        self.assertEqual(by_path["02 Kid A.flac"]["artist"], "Radiohead")
+
+    # --- the seeds ---------------------------------------------------------
+
+    def test_an_artist_queue_spans_their_owned_albums(self):
+        self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        self.assertEqual(len(self.db.queue_tracks(artist_id=self.artist_id)), 3)
+
+    def test_a_genre_queue_finds_albums_through_their_artist(self):
+        # set_album_genres_bulk refreshes the materialized artist_genres
+        # itself, once per distinct artist -- no separate call.
+        self.db.set_album_genres_bulk([(self.album_id, ["Rock"])])
+        self.assertEqual(len(self.db.queue_tracks(genre="Rock")), 2)
+        self.assertEqual(self.db.queue_tracks(genre="Jazz"), [])
+
+    def test_a_genre_queue_rebuilds_a_stale_artist_genres(self):
+        # artist_genres is materialized and EVERY reader has to rebuild
+        # first: the generation counter starts unequal at each startup, and
+        # a settings write (the genre-formula knobs) invalidates the whole
+        # relation. queue_tracks read it without that guard, so in the
+        # stale window a genre whose page is visibly full of artists handed
+        # back an empty queue.
+        self.db.set_album_genres_bulk([(self.album_id, ["Rock"])])
+        # The drift the counter exists to repair: something wrote genres
+        # while this process wasn't looking, so the materialized table no
+        # longer matches album_genres.
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM artist_genres")
+        # ...and a settings write marks the relation stale, the public
+        # trigger for the same invalidation.
+        self.db.set_setting("config.SOME_KNOB", "1")
+        self.assertEqual(len(self.db.queue_tracks(genre="Rock")), 2)
+
+    def test_a_similar_queue_reaches_an_owned_neighbour(self):
+        other, _ = self.db.add_local_artist("Portishead")
+        neighbour_album = self._owned_album(
+            "Dummy", [("01 Mysterons.flac", 1, 1.0)], artist_id=other)
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Portishead", "mbid": None}])
+        q = self.db.queue_tracks(similar_to=self.artist_id)
+        self.assertEqual([t["album_id"] for t in q], [neighbour_album])
+
+    def test_a_similar_queue_excludes_the_seed_artist_itself(self):
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Radiohead", "mbid": None}])
+        self.assertEqual(self.db.queue_tracks(similar_to=self.artist_id), [])
+
+    def test_a_neighbour_matched_twice_is_queued_once(self):
+        # m018 stores neighbours by NAME, and a refresh can leave two rows
+        # that both resolve to the same owned artist (one carrying its mbid,
+        # one its name). A JOIN onto artist_similar emitted that artist's
+        # every track once per matching row, so "Play similar" played each
+        # track twice in a row.
+        other, _ = self.db.add_local_artist("Portishead")
+        self._owned_album("Dummy", [("01 Mysterons.flac", 1, 1.0)],
+                          artist_id=other)
+        with self.db._tx() as conn:
+            conn.execute("UPDATE artists SET mb_id = ? WHERE id = ?",
+                         ("mbid-portishead", other))
+        self.db.replace_artist_similar(self.artist_id, [
+            {"name": "Portishead", "mbid": None},
+            {"name": "Portishead", "mbid": "mbid-portishead"},
+        ])
+        q = self.db.queue_tracks(similar_to=self.artist_id)
+        self.assertEqual([t["relpath"] for t in q], ["01 Mysterons.flac"])
+
+    # --- shuffle -----------------------------------------------------------
+
+    def test_shuffle_draws_from_beyond_the_limit(self):
+        """Randomising the RESULT can only reorder the rows the LIMIT
+        already took, which for an artist or genre bigger than the limit
+        means the later albums can never come up at all. Randomising in the
+        query makes every album reachable."""
+        second = self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        # limit=1 over two albums: unshuffled it is always the first album
+        # by id; shuffled, the second one has to turn up eventually.
+        self.assertEqual(
+            {self.db.queue_tracks(artist_id=self.artist_id,
+                                  limit=1)[0]["album_id"]
+             for _ in range(20)},
+            {self.album_id})
+        seen = {self.db.queue_tracks(artist_id=self.artist_id, shuffle=True,
+                                     limit=1)[0]["album_id"]
+                for _ in range(40)}
+        self.assertIn(second, seen)
+
+    def test_shuffle_changes_nothing_about_which_tracks_qualify(self):
+        plain = self.db.queue_tracks(artist_id=self.artist_id)
+        shuffled = self.db.queue_tracks(artist_id=self.artist_id,
+                                        shuffle=True)
+        self.assertEqual({t["relpath"] for t in plain},
+                         {t["relpath"] for t in shuffled})
+
+    def test_a_random_queue_returns_one_albums_worth(self):
+        self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        q = self.db.queue_tracks(random_albums=1)
+        self.assertTrue(q)
+        self.assertEqual(len({t["album_id"] for t in q}), 1)
+
+
+class PlayableExtensionParityTest(unittest.TestCase):
+    def test_the_queue_and_the_stream_endpoint_agree_on_what_plays(self):
+        # A queue that hands the player a file the stream endpoint 404s is a
+        # dead entry the listener has to skip past. Pinned rather than kept
+        # in step by hand.
+        import web
+        self.assertEqual(set(db_module.PLAYABLE_EXTENSIONS),
+                         set(web._STREAM_TYPES))

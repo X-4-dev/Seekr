@@ -1106,6 +1106,13 @@ def hold_as_local(db, inv, *, dry_run: bool = False) -> Optional[int]:
     ]
     if manifests:
         db.set_album_files_bulk(manifests)
+    tags = [
+        (by_title[a.title.strip()], list(a.track_tags))
+        for a in inv.albums
+        if a.track_tags and a.title.strip() in by_title
+    ]
+    if tags:
+        db.set_album_track_tags_bulk(tags)
     genres = [
         (by_title[a.title.strip()], a.genres)
         for a in inv.albums
@@ -1280,7 +1287,13 @@ def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
     """
     try:
         fresh = _with_agent_retry(
-            lambda: ctx.storage.inventory(reldir, with_track_signal=True),
+            lambda: ctx.storage.inventory(
+                reldir, with_track_signal=True,
+                # This re-read REPLACES the main pass's inventory, so on an
+                # indexing run it has to carry the tags too or a
+                # newly-added artist's albums would be the only unindexed
+                # ones. Off otherwise: nothing here reads them.
+                with_track_tags=ctx.index_tracks),
             what=f"track-signal re-read of {reldir}",
             should_stop=ctx.should_stop,
         )
@@ -1445,6 +1458,7 @@ def _own_matched_albums(
 
     pending_own: list = []          # (album_id, path) for set_owned_bulk
     pending_files: list = []        # (album_id, files)
+    pending_tags: list = []         # (album_id, track_tags)
     pending_genres: list = []       # (album_id, genres)
     pending_rg: list = []           # (album_id, release_group_id)
     matched_dirs: set = set()
@@ -1545,6 +1559,11 @@ def _own_matched_albums(
                 pending_genres.append((row["id"], obs.genres))
             if obs.files:
                 pending_files.append((row["id"], list(obs.files)))
+                # Only when the index was actually read. An empty
+                # track_tags means "not read" -- writing it would erase the
+                # album's index on every scan run with the flag off.
+                if obs.track_tags:
+                    pending_tags.append((row["id"], list(obs.track_tags)))
 
             # The three lines below are per-ALBUM narration, deliberately, and
             # deliberately not gated behind DEBUG. They existed in the CLI this
@@ -1592,6 +1611,9 @@ def _own_matched_albums(
         db.set_album_genres_bulk(pending_genres)
     if pending_files:
         db.set_album_files_bulk(pending_files)
+    if pending_tags:
+        db.set_album_track_tags_bulk(pending_tags)
+        _bump(stats, "tracks_indexed", sum(len(t) for _id, t in pending_tags))
     if pending_own:
         db.set_owned_bulk(pending_own)
     # One row at a time, and AFTER the owns: each backfill is independently
@@ -1633,6 +1655,11 @@ class _ScanContext:
     cached: dict
     dry_run: bool
     incremental: bool
+    #: Read and store the per-file track index (m041). OFF by default: it
+    #: turns the main pass's lean folder read back into a full one, which is
+    #: 87% of per-folder work -- 0.215s -> 1.523s per folder, ~89min ->
+    #: ~10.5h over 24,916 production folders. See _with_track_signal.
+    index_tracks: bool
     add_artists: bool
     monitor_mode: str
     diagnose: bool
@@ -1709,7 +1736,9 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
         # collection: it was 87% of all per-folder work, 1.523s -> 0.215s
         # per folder, ~10.5h -> ~89min for 24,916 folders.
         inv = _with_agent_retry(
-            lambda: ctx.storage.inventory(reldir, with_track_signal=False),
+            lambda: ctx.storage.inventory(
+                reldir, with_track_signal=False,
+                with_track_tags=ctx.index_tracks),
             what=f"inventory of {reldir}",
             # Also give up the moment a SIBLING worker declares the agent
             # gone. Without that, every worker already inside a wait serves
@@ -1887,6 +1916,7 @@ def run_scan(
     sources_registry, db, storage_backend, *,
     dry_run: bool = False,
     incremental: bool = False,
+    index_tracks: bool = False,
     add_artists: bool = True,
     monitor_mode: str = "all",
     workers: int = 1,
@@ -1912,6 +1942,20 @@ def run_scan(
     cannot answer, the run raises ScanAborted having recorded NO signatures --
     otherwise the next `--incremental` run would skip folders this one never
     looked at, and that miss would be permanent.
+
+    `index_tracks` reads and stores the per-file track index (m041). It is
+    OFF by default and must stay that way: it turns the main pass's lean
+    folder read back into a full one, measured at 87% of per-folder work
+    (0.215s -> 1.523s per folder, ~89min -> ~10.5h over 24,916 production
+    folders). Combined with `incremental` it indexes only CHANGED albums, so
+    an existing collection needs one non-incremental indexing run before the
+    index is complete.
+
+    The SCAN FORM ticks its box by default, and that is not a contradiction:
+    the form also ticks `incremental`, and it is the pair that is cheap. This
+    default stays False so that a caller which passes neither -- a script, a
+    test, an API client posting a partial body -- cannot silently sign itself
+    up for the full read.
 
     `lookups` DEFAULTS TO ONE BUILT FROM `sources_registry`, and that default
     is load-bearing rather than a convenience. When it was `None`, every caller
@@ -2063,6 +2107,7 @@ def run_scan(
         cached=cached,
         dry_run=dry_run,
         incremental=incremental,
+        index_tracks=index_tracks,
         add_artists=add_artists,
         monitor_mode=monitor_mode,
         diagnose=diagnose,

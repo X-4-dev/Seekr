@@ -10,7 +10,14 @@
     </p>
   {% else %}
     {% if error %}<p class="error">{{ error }}</p>{% endif %}
-    <form method="post" action="/login" class="stack">
+    {# Not boosted, for the same reason Sign Out isn't. Two ways this breaks
+       under hx-boost: htmx only swaps 2xx/3xx, so a wrong password (401) or
+       a throttle (429) would swap nothing at all and the form would sit
+       there silently; and a SUCCESSFUL sign-in redirects to /ui, whose #page
+       would then be swapped into the signed-OUT shell — no nav, no player,
+       because both live outside #page and are only rendered when nav_active
+       is defined. Signing in has to be a real navigation. #}
+    <form method="post" action="/login" class="stack" hx-boost="false">
       <label>Username
         <input type="text" name="username" autofocus
                autocomplete="username" required>

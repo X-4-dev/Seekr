@@ -8,7 +8,7 @@
   // Drag-to-reorder the queue. The default order is by date added; once the
   // user drags an artist group, the full visible order is posted to
   // /ui/wanted/reorder and persisted as each artist's manual priority.
-  (function () {
+  onPage("queue-sortable", function () {
     function csrfToken() {
       var raw = document.body.getAttribute("hx-headers");
       if (!raw) return null;
@@ -49,14 +49,20 @@
     }
 
     initSortable();
-    document.body.addEventListener("htmx:afterSwap", function (e) {
+    // On document.body, so it outlives a #page swap and would stack up one
+    // copy per visit to the queue.
+    function onSwap(e) {
       if (e.target && e.target.id === "queue-list") initSortable();
-    });
-  })();
+    }
+    document.body.addEventListener("htmx:afterSwap", onSwap);
+    return function () {
+      document.body.removeEventListener("htmx:afterSwap", onSwap);
+    };
+  });
 </script>
 {# Delegated so it keeps working after the form is swapped in by HTMX. #}
 <script>
-  (function () {
+  onPage("queue-controls", function () {
     function albumBoxes(scope) {
       return scope.querySelectorAll('input[name="album_ids"]');
     }
@@ -104,7 +110,7 @@
 
     // Collapse/expand an artist's release list. Mirrors the per-album
     // "tracks" toggle: a second click hides what the first revealed.
-    document.addEventListener("click", function (e) {
+    function onClick(e) {
       var all = e.target.closest("#toggle-all-wanted");
       if (all) {
         var collapse = all.getAttribute("aria-expanded") !== "false";
@@ -123,9 +129,9 @@
       var collapsed = section.classList.toggle("collapsed");
       btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
       syncToggleAll();
-    });
+    }
 
-    document.addEventListener("change", function (e) {
+    function onChange(e) {
       var t = e.target;
       if (t.id === "select-all-wanted") {
         var wrap = document.getElementById("queue-list");
@@ -143,19 +149,19 @@
         syncGlobal();
       }
       syncRemoveBtn();
-    });
+    }
 
     // Both the remove action and the periodic full refresh swap #queue-list for
     // a freshly rendered (all unchecked, all collapsed) list, so re-sync after
     // every swap as well as on first load.
     syncRemoveBtn();
     syncToggleAll();
-    document.body.addEventListener("htmx:afterSwap", function (e) {
+    function onSwap(e) {
       if (e.target && e.target.id === "queue-list") {
         syncRemoveBtn();
         syncToggleAll();
       }
-    });
+    }
 
     // The full refresh must never destroy work in progress. A swap resets every
     // checkbox, re-collapses every group and rebinds Sortable, so skip it (not
@@ -171,10 +177,10 @@
       if (document.querySelector(".sortable-chosen")) return true;
       return false;
     }
-    document.body.addEventListener("htmx:beforeRequest", function (e) {
+    function onBeforeRequest(e) {
       var el = e.detail && e.detail.elt;
       if (el && el.id === "queue-list" && listIsBusy()) e.preventDefault();
-    });
+    }
 
     // --- the 15s badge poll -------------------------------------------------
     // Replacing the whole list four times a minute meant re-running the unpaged
@@ -248,9 +254,26 @@
         .catch(function () { /* a failed poll is a no-op; the page stands */ });
     }
 
+    document.addEventListener("click", onClick);
+    document.addEventListener("change", onChange);
+    document.body.addEventListener("htmx:afterSwap", onSwap);
+    document.body.addEventListener("htmx:beforeRequest", onBeforeRequest);
+
+    var timer = null;
     if (document.getElementById("queue-list")) {
       pollStates();
-      setInterval(pollStates, 15000);
+      timer = setInterval(pollStates, 15000);
     }
-  })();
+
+    // Leaving the queue is a SWAP now, not an unload. Without this the
+    // timer keeps polling for the rest of the session -- one more poll per
+    // visit -- and every delegated handler fires an extra time per click.
+    return function () {
+      if (timer) clearInterval(timer);
+      document.removeEventListener("click", onClick);
+      document.removeEventListener("change", onChange);
+      document.body.removeEventListener("htmx:afterSwap", onSwap);
+      document.body.removeEventListener("htmx:beforeRequest", onBeforeRequest);
+    };
+  });
 </script>

@@ -117,6 +117,12 @@ class _RouteFixture(unittest.TestCase):
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
 
+        # The stream-log coalescing cache is module state keyed on
+        # (user, album_id, relpath), and every test here builds a FRESH
+        # database in which those ids mean something else. Left over, one
+        # test's open row id is another's phantom.
+        web._stream_logs.clear()
+
         self._saved = {
             "db": main.db,
             "state_db": getattr(main.app.state, "db", None),
@@ -4197,9 +4203,21 @@ class _MusicRootFixture(_RouteFixture):
             d = self.music / "Portishead" / f"{title} ({year})"
             d.mkdir(parents=True, exist_ok=True)
             for name in files:
-                (d / name).write_bytes(b"\x00\x01")
+                # parents, so a name may carry a disc subfolder
+                # ("CD1/01.mp3") the way a real multi-disc rip does.
+                target = d / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"\x00\x01")
         if own:
             self.db.set_owned(album_id, True, path=rel)
+            if files:
+                # What a scan leaves behind. LocalStorage ignores the
+                # manifest and always walks the disk, but the multi-album
+                # player seeds read it (a walk per album is not affordable,
+                # and remote mode has nothing else), so a fixture without
+                # it is not a scanned collection.
+                self.db.set_album_files_bulk([(album_id, [
+                    (name, 2, 1.0) for name in files])])
         return album_id
 
 
@@ -4634,18 +4652,22 @@ class AuditionTest(_MusicRootFixture):
         # The panel carries the stream URL base (with a plan token) once;
         # each playable row carries its member index. Sorted walk order:
         # mp3=0, flac=1, cover.jpg=2, notes.wma=3.
-        self.assertRegex(
-            r.text, rf'data-stream-base="/ui/albums/{album_id}/stream\?plan=[\w-]+"')
-        self.assertIn('data-index="0"', r.text)
-        self.assertIn('data-index="1"', r.text)
-        self.assertEqual(r.text.count("data-index"), 2)
+        # Rows carry their relpath, which is what the player selects by;
+        # the panel no longer owns an <audio> or a plan token, because the
+        # player that reads them lives in the shell now.
+        self.assertIn('data-path="01 one.mp3"', r.text)
+        self.assertIn('data-path="02 two.flac"', r.text)
+        self.assertEqual(r.text.count("data-path"), 2)
         self.assertIn("01 one.mp3", r.text)
         self.assertIn("02 two.flac", r.text)
         # Non-audio files don't appear; non-playable audio is listed but inert.
         self.assertNotIn("cover.jpg", r.text)
         self.assertIn("notes.wma", r.text)
         self.assertIn("not streamable", r.text)
-        self.assertIn("<audio", r.text)
+        self.assertNotIn("<audio", r.text)
+        # The per-track DOWNLOAD still selects by index -- that endpoint is
+        # unchanged, and only the stream selector moved to relpath.
+        self.assertIn("download/track/preview?index=0", r.text)
 
     def test_tracks_panel_prefers_audition_over_stored_listing(self):
         self._enable()
@@ -4653,7 +4675,7 @@ class AuditionTest(_MusicRootFixture):
         self.db.save_tracks(album_id, [
             {"medium_number": 1, "position": 1, "title": "Mysterons"}])
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
-        self.assertIn('data-index="0"', r.text)
+        self.assertIn('data-path="01 one.mp3"', r.text)
         self.assertNotIn("Mysterons", r.text)
 
     def test_tracks_panel_plain_when_downloads_disabled(self):
@@ -4661,7 +4683,7 @@ class AuditionTest(_MusicRootFixture):
         album_id = self._listen_album()
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("data-index", r.text)
+        self.assertNotIn("data-path", r.text)
         self.assertNotIn("<audio", r.text)
 
     def test_tracks_panel_plain_when_not_owned(self):
@@ -4669,7 +4691,7 @@ class AuditionTest(_MusicRootFixture):
         album_id = self._listen_album(own=False)
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("data-index", r.text)
+        self.assertNotIn("data-path", r.text)
         self.assertNotIn("<audio", r.text)
 
     def test_tracks_panel_plain_when_no_streamable_audio(self):
@@ -4677,7 +4699,7 @@ class AuditionTest(_MusicRootFixture):
         album_id = self._listen_album(files=("cover.jpg", "notes.wma"))
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("data-index", r.text)
+        self.assertNotIn("data-path", r.text)
         self.assertNotIn("<audio", r.text)
 
     def test_tracks_panel_rows_offer_track_downloads(self):
@@ -4699,15 +4721,13 @@ class AuditionTest(_MusicRootFixture):
             {"medium_number": 1, "position": 1, "title": "Silence"}])
         r = self.client.get(f"/ui/artists/{self.aid}/albums?tracks=all",
                             headers=_HEADERS)
-        self.assertIn("data-stream-base", r.text)
-        self.assertIn('data-index="0"', r.text)
+        self.assertIn('data-path="01 one.mp3"', r.text)
         self.assertIn("Silence", r.text)
-        # The pre-rendered token is deliberately not stashed (expand-all must
-        # not flood the plan cache) — the first stream self-heals under it.
-        token = re.search(r"plan=([\w-]+)", r.text).group(1)
-        r2 = self.client.get(
-            f"/ui/albums/{album_id}/stream?index=0&plan={token}",
-            headers=_HEADERS)
+        # No plan token any more: the panel does not own a player, so there
+        # is no panel-scoped session to cache a listing for.
+        self.assertNotIn("plan=", r.text)
+        r2 = self.client.get(f"/ui/albums/{album_id}/stream",
+                             params={"path": "01 one.mp3"}, headers=_HEADERS)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.content, b"0123456789")
 
@@ -4722,6 +4742,96 @@ class AuditionTest(_MusicRootFixture):
         # contains that substring.
         self.assertNotIn(f"/albums/{album_id}/listen", r.text)
         self.assertIn("/tracks", r.text)
+
+    # --- selecting a track by relpath ---------------------------------------
+    #
+    # The player selects by path, never by index: a queue outlives the page
+    # that built it, and any re-scan that adds or removes a file renumbers
+    # every index after it.
+
+    def _stream_path(self, album_id, path, **kw):
+        headers = dict(_HEADERS)
+        headers.update(kw.pop("headers", {}))
+        return self.client.get(
+            f"/ui/albums/{album_id}/stream",
+            params={"path": path}, headers=headers, **kw)
+
+    def test_a_track_can_be_selected_by_path(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream_path(album_id, "01 one.mp3")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")
+        self.assertEqual(r.headers["content-type"], "audio/mpeg")
+
+    def test_path_selects_the_same_bytes_as_the_equivalent_index(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "01 one.mp3").content,
+                         self._stream(album_id, 0).content)
+
+    def test_a_path_outside_the_listing_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        for bad in ("../../etc/passwd", "/etc/passwd", "elsewhere.mp3",
+                    "../Dummy (1994)/01 one.mp3"):
+            with self.subTest(path=bad):
+                self.assertEqual(
+                    self._stream_path(album_id, bad).status_code, 404)
+
+    def test_a_path_that_is_only_a_prefix_of_a_member_is_a_404(self):
+        # Membership, not string matching: no partial, normalised or
+        # prefix match resolves to a file.
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "01 one").status_code,
+                         404)
+
+    def test_a_non_streamable_member_selected_by_path_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "notes.wma").status_code,
+                         404)
+        self.assertEqual(self._stream_path(album_id, "cover.jpg").status_code,
+                         404)
+
+    def test_path_wins_when_both_path_and_index_are_sent(self):
+        # A stale bookmark carrying both should play, not 400.
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(
+            f"/ui/albums/{album_id}/stream",
+            params={"path": "01 one.mp3", "index": 1}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")       # the mp3, not the flac
+        self.assertEqual(r.headers["content-type"], "audio/mpeg")
+
+    def test_neither_path_nor_index_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(f"/ui/albums/{album_id}/stream", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+    def test_range_still_works_when_selecting_by_path(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream_path(album_id, "01 one.mp3",
+                              headers={"Range": "bytes=2-5"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"2345")
+        self.assertEqual(r.headers["content-range"], "bytes 2-5/10")
+
+    def test_a_multi_disc_path_keeps_its_subfolder(self):
+        self._enable()
+        album_id = self._album("Discs", 2001, 9,
+                               files=("CD1/01 opener.mp3", "CD2/01 closer.mp3"))
+        self.assertEqual(
+            self._stream_path(album_id, "CD1/01 opener.mp3").status_code, 200)
+        self.assertEqual(
+            self._stream_path(album_id, "CD2/01 closer.mp3").status_code, 200)
+        # The bare leaf name is NOT a member of the listing.
+        self.assertEqual(
+            self._stream_path(album_id, "01 opener.mp3").status_code, 404)
 
     # --- stream endpoint ----------------------------------------------------
 
@@ -4804,39 +4914,702 @@ class AuditionTest(_MusicRootFixture):
         album_id = self._listen_album(own=False)
         self.assertEqual(self._stream(album_id, 0).status_code, 404)
 
-    def test_stream_records_log_row_full_and_range(self):
+    def test_one_track_writes_one_log_row_however_many_requests(self):
+        """Rewritten deliberately. This used to assert two rows for two
+        requests to the same track, which is what the browser does on every
+        seek — a player skipping an album wrote a row per skip plus a row
+        per scrub and buried the account-sharing monitor's signal in its own
+        noise. The TOTAL is what that monitor reads, and it stays exact."""
+        self._enable()
+        album_id = self._listen_album()
+        self._stream(album_id, 0)                                 # 10 bytes
+        self._stream(album_id, 0, headers={"Range": "bytes=2-5"})  # 4 bytes
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "album-stream")
+        self.assertEqual(row["target_id"], album_id)
+        self.assertEqual(row["status"], "completed")
+        self.assertIn("Dummy", row["title"])
+        self.assertEqual(row["bytes_sent"], 14)
+
+    def test_two_tracks_stay_two_rows(self):
         self._enable()
         album_id = self._listen_album()
         self._stream(album_id, 0)
-        self._stream(album_id, 0, headers={"Range": "bytes=2-5"})
-        rows = self.db.list_download_log()
+        self._stream(album_id, 1)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
         self.assertEqual(len(rows), 2)
-        by_planned = sorted(rows, key=lambda r: r["planned_bytes"])
-        ranged, full = by_planned
-        for row in (full, ranged):
-            self.assertEqual(row["kind"], "album-stream")
-            self.assertEqual(row["target_id"], album_id)
-            self.assertEqual(row["status"], "completed")
-            self.assertIn("Dummy", row["title"])
-        self.assertEqual(full["planned_bytes"], 10)
-        self.assertEqual(full["bytes_sent"], 10)
-        self.assertEqual(ranged["planned_bytes"], 4)
-        self.assertEqual(ranged["bytes_sent"], 4)
 
-    def test_stream_reuses_tracks_panel_plan_without_rewalk(self):
+    def test_the_same_track_in_two_albums_stays_two_rows(self):
+        self._enable()
+        first = self._listen_album()
+        second = self._album("Third", 2008, 7, files=("01 one.mp3",))
+        self._stream_path(first, "01 one.mp3")
+        self._stream_path(second, "01 one.mp3")
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 2)
+
+    def test_a_zip_download_is_not_coalesced(self):
+        # Only the stream path passes a coalescing key; everything else
+        # behaves exactly as it always has.
         self._enable()
         album_id = self._listen_album()
-        panel = self.client.get(f"/ui/albums/{album_id}/tracks",
-                                headers=_HEADERS)
-        token = re.search(r"plan=([\w-]+)", panel.text).group(1)
+        for _ in range(2):
+            self.client.get(f"/ui/albums/{album_id}/download",
+                            headers=_HEADERS)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album"]
+        self.assertEqual(len(rows), 2)
+
+    def test_an_expired_window_starts_a_new_row(self):
+        self._enable()
+        album_id = self._listen_album()
+        with patch.object(web, "_STREAM_LOG_TTL", -1):
+            self._stream(album_id, 0)
+            self._stream(album_id, 0)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 2)
+
+    def test_a_pruned_row_does_not_swallow_later_bytes(self):
+        """prune_download_log deletes rows past the retention window. A
+        cached id that outlives its row would accumulate into nothing and
+        lose the bytes from the audit log — the opposite of what this log
+        is for. The key is dropped and the next request opens a fresh row.
+        """
+        self._enable()
+        album_id = self._listen_album()
+        self._stream(album_id, 0)
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM download_log")
+        self._stream(album_id, 0)          # accumulate fails -> key dropped
+        self._stream(album_id, 0)          # ...so this one records again
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["bytes_sent"], 10)
+
+    def test_the_coalescing_cache_is_bounded(self):
+        # It is a cache, not a ledger: a long listening session must not
+        # grow it without limit.
+        self._enable()
+        album_id = self._listen_album()
+        with patch.object(web, "_STREAM_LOG_MAX", 2):
+            for name in ("01 one.mp3", "02 two.flac", "01 one.mp3"):
+                self._stream_path(album_id, name)
+            self.assertLessEqual(len(web._stream_logs), 2)
+
+    def test_a_supplied_plan_token_still_avoids_a_re_walk(self):
+        """The plan path is unchanged and still honoured — a page opened
+        before this deploy holds URLs that carry a token.
+
+        What went away is the panel MINTING one. The panel no longer owns
+        an <audio>, so there is no panel-scoped session to cache a listing
+        for, and the player's own URLs carry no token: stashing one per
+        queued album would evict pending download plans, which is the same
+        reason expand-all has always refused to stash (_PLAN_MAX is 64 and
+        shared). The cost is one directory walk per stream request in
+        local mode — a manifest read in remote mode, which is the
+        deployment where bytes are expensive — and the old code already
+        paid it on any cache miss.
+        """
+        self._enable()
+        album_id = self._listen_album()
+        members = storage.get_storage(self.db).list_album(
+            self.db.get_album(album_id))
+        token = web._stash_plan(main.app, "album-listen", album_id, members)
         with patch.object(storage, "_walk",
                           side_effect=AssertionError("re-walked")):
             r = self.client.get(
-                f"/ui/albums/{album_id}/stream?index=0&plan={token}",
+                f"/ui/albums/{album_id}/stream",
+                params={"path": "01 one.mp3", "plan": token},
                 headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.content, b"0123456789")
 
+
+
+class PlayerQueueTest(_MusicRootFixture):
+    """GET /ui/player/queue — one route for every seed.
+
+    One route rather than five: a single allowlist entry is a smaller
+    security surface, and a genre name in a path segment is an allowlist
+    regex nobody wants to own.
+    """
+
+    def _queue(self, **params):
+        return self.client.get("/ui/player/queue", params=params,
+                               headers=_HEADERS)
+
+    def _album_with_audio(self, title="Dummy", year=1994, master=1):
+        return self._album(title, year, master,
+                           files=("01 one.mp3", "02 two.flac", "cover.jpg"))
+
+    def test_the_album_seed_returns_the_queue_shape(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        r = self._queue(seed="album", album_id=album_id)
+        self.assertEqual(r.status_code, 200)
+        track = r.json()["tracks"][0]
+        self.assertEqual(
+            set(track),
+            {"albumId", "path", "title", "artist", "album", "durationS",
+             "artUrl"})
+        self.assertEqual(track["albumId"], album_id)
+        self.assertEqual(track["artUrl"], f"/ui/art/album/{album_id}")
+        self.assertEqual(track["album"], "Dummy")
+        self.assertEqual(track["artist"], "Portishead")
+
+    def test_non_audio_never_reaches_the_queue(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        paths = [t["path"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]]
+        self.assertEqual(paths, ["01 one.mp3", "02 two.flac"])
+
+    def test_an_unindexed_track_titles_from_its_filename_stem(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        titles = {t["path"]: t["title"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]}
+        self.assertEqual(titles["01 one.mp3"], "01 one")
+        self.assertIsNone(
+            self._queue(seed="album",
+                        album_id=album_id).json()["tracks"][0]["durationS"])
+
+    def test_an_indexed_track_carries_its_real_title_and_duration(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        first = self._queue(seed="album",
+                            album_id=album_id).json()["tracks"][0]
+        self.assertEqual(first["title"], "Mysterons")
+        self.assertEqual(first["durationS"], 305)
+
+    def test_the_queue_entry_path_actually_streams(self):
+        # The contract that matters: every row the queue hands the player
+        # must be playable by the stream endpoint, or it is a dead entry
+        # the listener has to skip past.
+        self._enable()
+        album_id = self._album_with_audio()
+        for t in self._queue(seed="album",
+                             album_id=album_id).json()["tracks"]:
+            with self.subTest(path=t["path"]):
+                r = self.client.get(f"/ui/albums/{album_id}/stream",
+                                    params={"path": t["path"]},
+                                    headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
+    def test_a_track_tagged_zero_orders_the_same_in_both_seeds(self):
+        # A track number of 0 is a real number -- a hidden or intro track --
+        # and _tag_number stores it as 0, not None. The album seed sorts in
+        # Python and the artist seed in SQL, and the two have to agree: `or
+        # 999999` in the Python turned the 0 into the missing-value sentinel
+        # and sorted it LAST, while COALESCE in the SQL kept it and sorted it
+        # FIRST, so the same album came out reversed depending on which
+        # control started the queue.
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Intro", "Portishead", None, 0, 12),
+            ("02 two.flac", "Mysterons", "Portishead", None, 3, 305)])])
+        album_paths = [t["path"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]]
+        artist_paths = [t["path"] for t in self._queue(
+            seed="artist", artist_id=self.aid).json()["tracks"]]
+        self.assertEqual(album_paths, ["01 one.mp3", "02 two.flac"])
+        self.assertEqual(album_paths, artist_paths)
+
+    def test_the_artist_seed_spans_the_discography(self):
+        self._enable()
+        self._album_with_audio()
+        self._album("Third", 2008, 2, files=("01 silence.mp3",))
+        tracks = self._queue(seed="artist",
+                             artist_id=self.aid).json()["tracks"]
+        self.assertEqual(len(tracks), 3)
+
+    def test_the_random_seed_returns_one_album(self):
+        self._enable()
+        self._album_with_audio()
+        tracks = self._queue(seed="random").json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual(len({t["albumId"] for t in tracks}), 1)
+
+    def test_the_genre_seed_reaches_albums_through_their_artist(self):
+        # Exercised at the ROUTE, not just the builder: this is where a
+        # mismatch between player.js's parameter names and the handler
+        # would bite, and both halves are edited by hand.
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        tracks = self._queue(seed="genre", genre="Trip Hop").json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual({t["albumId"] for t in tracks}, {album_id})
+        self.assertEqual(
+            self._queue(seed="genre", genre="Polka").json()["tracks"], [])
+
+    def test_the_similar_seed_reaches_an_owned_neighbour(self):
+        self._enable()
+        neighbour = self._artist("Massive Attack", sid="9")
+        self.db.upsert_albums(neighbour, [{
+            "title": "Mezzanine", "year": 1998, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 77,
+            "mb_release_group_id": None, "deezer_album_id": None}])
+        nid = next(a["id"] for a in self.db.get_albums_for_artist(neighbour))
+        d = self.music / "Portishead" / "Mezzanine (1998)"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "01 angel.mp3").write_bytes(bytes([0, 1]))
+        self.db.set_owned(nid, True, path="Portishead/Mezzanine (1998)")
+        self.db.set_album_files_bulk([(nid, [("01 angel.mp3", 2, 1.0)])])
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        tracks = self._queue(seed="similar",
+                             artist_id=self.aid).json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {nid})
+
+    def test_an_unknown_seed_is_a_400(self):
+        self._enable()
+        self.assertEqual(self._queue(seed="wat").status_code, 400)
+
+    def test_a_seed_missing_its_argument_is_a_400(self):
+        # 'album' with no album_id must not fall through to "everything".
+        self._enable()
+        self.assertEqual(self._queue(seed="album").status_code, 400)
+        self.assertEqual(self._queue(seed="artist").status_code, 400)
+        self.assertEqual(self._queue(seed="genre").status_code, 400)
+
+    def test_the_queue_is_empty_when_the_collection_is_unreachable(self):
+        # Empty, not an error: the player degrades the way the download
+        # links already do rather than surfacing a failure nobody can act on.
+        self._enable()
+        album_id = self._album_with_audio()
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            r = self._queue(seed="album", album_id=album_id)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["tracks"], [])
+
+    def test_an_unowned_album_yields_nothing(self):
+        self._enable()
+        album_id = self._album("Ghost", 1999, 5, files=("01 one.mp3",),
+                               own=False)
+        self.assertEqual(
+            self._queue(seed="album", album_id=album_id).json()["tracks"], [])
+
+    def test_shuffle_keeps_the_set_and_only_reorders(self):
+        self._enable()
+        self._album_with_audio()
+        self._album("Third", 2008, 2, files=("01 silence.mp3",))
+        plain = self._queue(seed="artist",
+                            artist_id=self.aid).json()["tracks"]
+        shuffled = self._queue(seed="artist", artist_id=self.aid,
+                               shuffle=1).json()["tracks"]
+        self.assertEqual({t["path"] for t in plain},
+                         {t["path"] for t in shuffled})
+
+    def test_the_album_seed_works_without_a_db_manifest(self):
+        """The album seed reads the storage listing, not album_files, so it
+        agrees with the tracks panel even on a collection that has not been
+        scanned since m017. A full panel beside an empty queue is the
+        confusing failure this avoids."""
+        self._enable()
+        album_id = self._album_with_audio()
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM album_files WHERE album_id = ?",
+                         (album_id,))
+        tracks = self._queue(seed="album",
+                             album_id=album_id).json()["tracks"]
+        self.assertEqual([t["path"] for t in tracks],
+                         ["01 one.mp3", "02 two.flac"])
+
+    def test_the_multi_album_seeds_do_need_the_manifest(self):
+        """Stated rather than discovered. A walk per album is not
+        affordable across a discography, and remote mode has no disk to
+        walk — so artist/genre/similar/random read what the scan wrote."""
+        self._enable()
+        self._album_with_audio()
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM album_files")
+        self.assertEqual(
+            self._queue(seed="artist", artist_id=self.aid).json()["tracks"],
+            [])
+
+    def test_the_limit_is_bounded_by_the_route(self):
+        self._enable()
+        self._album_with_audio()
+        self.assertEqual(self._queue(seed="random", limit=0).status_code, 422)
+        self.assertEqual(
+            self._queue(seed="random", limit=99999).status_code, 422)
+
+
+class GlobalPlayerTest(_MusicRootFixture):
+    """The player lives in the shell, not in the tracks panel.
+
+    The <audio> used to sit inside each panel, so every htmx swap that
+    replaced the row — the owned filter, a wanted toggle, expand-all, the
+    queue poll — tore it down mid-track.
+    """
+
+    def test_the_player_shell_is_on_every_page(self):
+        for path in ("/ui", "/ui/queue"):
+            with self.subTest(page=path):
+                r = self.client.get(path, headers=_HEADERS)
+                self.assertIn('id="player-audio"', r.text)
+
+    def test_the_player_sits_outside_the_swap_target(self):
+        # The entire point: a swap of #page must not be able to reach it.
+        body = self.client.get("/ui", headers=_HEADERS).text
+        self.assertIn('id="page"', body)
+        self.assertGreater(body.index('id="player-audio"'),
+                           body.index("</main>"))
+
+    def test_the_player_script_is_cache_busted(self):
+        # Served through static_url, or every deploy ships a stale player.
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertRegex(r.text, r'src="/static/player\.js\?v=[^"]+"')
+
+    def test_the_login_page_has_no_player(self):
+        r = self.client.get("/login")
+        self.assertNotIn("player-audio", r.text)
+
+    def test_a_tracks_panel_no_longer_carries_its_own_audio(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 one.mp3", "02 two.flac"))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertNotIn("<audio", r.text)
+        self.assertNotIn("data-stream-base", r.text)
+
+    def test_track_rows_carry_their_relpath_and_album(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-path="01 one.mp3"', r.text)
+        self.assertIn(f'data-album-id="{album_id}"', r.text)
+
+    def test_a_multi_disc_row_carries_its_subfolder(self):
+        self._enable()
+        album_id = self._album("Discs", 2001, 4,
+                               files=("CD1/01 a.mp3", "CD2/01 b.mp3"))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-path="CD1/01 a.mp3"', r.text)
+        self.assertIn('data-path="CD2/01 b.mp3"', r.text)
+
+    def test_the_panel_offers_play_and_queue_for_the_whole_album(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-seed="album"', r.text)
+        self.assertIn('data-enqueue="1"', r.text)
+
+    def test_the_panel_shows_a_duration_when_the_album_is_indexed(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 274)])])
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn("4:34", r.text)
+        self.assertIn("Mysterons", r.text)
+
+    def test_an_unindexed_panel_shows_filenames_and_no_duration(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn("01 one.mp3", r.text)
+        self.assertNotIn("listen-dur", r.text)
+
+    def test_the_panel_orders_by_disc_and_track_when_indexed(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 one.mp3", "02 two.flac"))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Later", None, 1, 9, None),
+            ("02 two.flac", "Earlier", None, 1, 2, None)])])
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertLess(r.text.index("Earlier"), r.text.index("Later"))
+
+    def test_expand_all_still_renders_playable_panels(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}/albums?tracks=all",
+                            headers=_HEADERS)
+        self.assertIn('data-path="01 one.mp3"', r.text)
+        self.assertNotIn("<audio", r.text)
+
+
+class DiscoverySurfacesTest(_MusicRootFixture):
+    """The seed buttons, and the Tracks section of the topbar search.
+
+    One [data-seed] markup shape everywhere, all handled by the player's
+    single delegated listener.
+    """
+
+    def test_the_album_row_offers_play_and_queue(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn('data-seed="album"', r.text)
+        self.assertIn('data-enqueue="1"', r.text)
+
+    def test_the_artist_page_offers_play_all_and_shuffle(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn('data-seed="artist"', r.text)
+        self.assertIn('data-shuffle="1"', r.text)
+
+    def test_the_library_offers_a_random_album(self):
+        self._enable()
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn('data-seed="random"', r.text)
+
+    def test_the_genres_page_offers_play_genre(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        self.assertIn('data-seed="genre"', r.text)
+        self.assertIn('data-genre="Trip Hop"', r.text)
+
+    def test_the_genre_play_button_is_not_nested_in_the_chip_anchor(self):
+        # A <button> inside an <a> is invalid HTML and browsers reparse it.
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        chip = re.search(r'<a class="genre-chip".*?</a>', r.text, re.S).group(0)
+        self.assertNotIn("<button", chip)
+
+    def test_the_related_section_seeds_from_the_page_artist(self):
+        # The fragment is rendered standalone, where there is no `artist` in
+        # context — so the id is passed explicitly or the button vanishes.
+        self._enable()
+        # A distinct sid: _artist defaults to "1", and a second call with
+        # the same one returns the EXISTING artist -- which get_owned_related
+        # then correctly excludes as the seed itself.
+        self._artist("Massive Attack", sid="2")
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        r = self.client.get(f"/ui/artists/{self.aid}/related", headers=_HEADERS)
+        self.assertIn('data-seed="similar"', r.text)
+        self.assertIn(f'data-artist-id="{self.aid}"', r.text)
+
+    def test_every_seed_control_hides_when_the_collection_is_down(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            for path in ("/ui", "/ui/genres", f"/ui/artists/{self.aid}"):
+                with self.subTest(page=path):
+                    r = self.client.get(path, headers=_HEADERS)
+                    self.assertNotIn("data-seed", r.text)
+
+    # --- the Tracks search section ----------------------------------------
+
+    def test_the_search_partial_has_a_tracks_section(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        r = self.client.get("/ui/partials/search", params={"q": "mysterons"},
+                            headers=_HEADERS)
+        self.assertIn("Tracks", r.text)
+        self.assertIn('data-path="01 one.mp3"', r.text)
+        self.assertIn(f'data-album-id="{album_id}"', r.text)
+
+    def test_a_track_hit_seeds_its_album_so_it_plays_in_context(self):
+        # data-album-id as well as data-path: a search result should play
+        # the record it belongs to, not a queue of one.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        r = self.client.get("/ui/partials/search", params={"q": "mysterons"},
+                            headers=_HEADERS)
+        hit = re.search(r'<button[^>]*search-hit--play[^>]*>', r.text).group(0)
+        self.assertIn("data-album-id", hit)
+        self.assertIn("data-path", hit)
+
+    def test_a_search_with_no_track_hits_omits_the_section(self):
+        self._enable()
+        r = self.client.get("/ui/partials/search",
+                            params={"q": "zzzznothing"}, headers=_HEADERS)
+        self.assertNotIn(">Tracks<", r.text)
+
+    def test_tracks_are_hidden_when_the_collection_is_unreachable(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            r = self.client.get("/ui/partials/search",
+                                params={"q": "mysterons"}, headers=_HEADERS)
+        self.assertNotIn(">Tracks<", r.text)
+
+    def test_an_unindexed_collection_still_searches_artists_and_albums(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get("/ui/partials/search", params={"q": "dummy"},
+                            headers=_HEADERS)
+        self.assertIn("Albums", r.text)
+
+
+class BoostedShellTest(_MusicRootFixture):
+    """hx-boost turns navigation into a swap of #page alone, so the topbar
+    and the player below <main> are never re-parsed and playback survives
+    moving around the app."""
+
+    def test_the_shell_is_boosted(self):
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn('hx-boost="true"', r.text)
+        self.assertIn('id="page"', r.text)
+
+    def test_the_body_carries_no_inherited_target_or_select(self):
+        """This asserted hx-target/hx-select on <body> until a browser
+        drive showed what that does: htmx INHERITS them, and 34 of this
+        app's ~99 hx-get/hx-post elements carry no hx-target because they
+        mean "swap myself" — so the first status poll swapped its own
+        response into #page and blanked the page.
+
+        The retarget is scoped to boosted requests in JS instead. Keep the
+        attributes off the body.
+        """
+        r = self.client.get("/ui", headers=_HEADERS)
+        body_tag = re.search(r"<body[^>]*>", r.text).group(0)
+        self.assertIn('hx-boost="true"', body_tag)
+        self.assertNotIn("hx-target", body_tag)
+        self.assertNotIn("hx-select", body_tag)
+
+    def test_the_boosted_retarget_hook_is_present_and_scoped(self):
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn("htmx:beforeSwap", r.text)
+        # Scoped, or it would hijack every partial swap in the app.
+        self.assertIn("boosted", r.text)
+
+    def test_a_partial_still_targets_itself(self):
+        # The regression the body attributes caused: a load-triggered
+        # fragment must carry no inherited target that would redirect its
+        # swap into #page.
+        r = self.client.get("/ui", headers=_HEADERS)
+        strip = re.search(
+            r'<div[^>]*hx-get="/ui/partials/status-strip"[^>]*>', r.text)
+        self.assertIsNotNone(strip)
+        self.assertNotIn("#page", strip.group(0))
+
+    def test_the_logout_form_opts_out(self):
+        # Signing out must be a real navigation, not a swap that leaves
+        # the signed-in shell on screen.
+        r = self.client.get("/ui", headers=_HEADERS)
+        form = re.search(r'<form[^>]*action="/logout"[^>]*>', r.text).group(0)
+        self.assertIn('hx-boost="false"', form)
+
+    def test_the_download_confirm_anchor_opts_out(self):
+        # A boosted anchor AJAXes the response into the page instead of
+        # saving the file.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                            headers=_HEADERS)
+        anchor = re.search(r"<a[^>]*download[^>]*>", r.text)
+        self.assertIsNotNone(anchor, r.text[:400])
+        self.assertIn('hx-boost="false"', anchor.group(0))
+
+    def test_the_wanted_export_anchor_opts_out(self):
+        r = self.client.get("/ui/queue", headers=_HEADERS)
+        if "wanted-export" not in r.text:
+            self.skipTest("queue page renders no export link here")
+        anchor = re.search(r'<a class="wanted-export"[^>]*>', r.text).group(0)
+        self.assertIn('hx-boost="false"', anchor)
+
+    def test_a_boosted_request_still_returns_the_whole_document(self):
+        # hx-select pulls #page out of a full page, so the server is
+        # unchanged and a JS-less browser still works.
+        r = self.client.get("/ui", headers={**_HEADERS, "HX-Request": "true",
+                                            "HX-Boosted": "true"})
+        self.assertIn("<!doctype html>", r.text.lower())
+        self.assertIn('id="page"', r.text)
+        self.assertIn('id="player-audio"', r.text)
+
+    def test_every_page_the_nav_links_to_carries_the_swap_target(self):
+        # A page whose content block does not land inside #page would be
+        # swapped into oblivion by a boosted link.
+        for path in ("/ui", "/ui/queue", "/ui/genres", "/ui/add",
+                     "/ui/recommendations", "/ui/downloader", "/ui/settings",
+                     "/ui/scan", "/ui/imports", "/ui/download-log"):
+            with self.subTest(page=path):
+                r = self.client.get(path, headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+                self.assertIn('id="page"', r.text)
+
+
+class PageScriptHygieneTest(unittest.TestCase):
+    """Every page script must register through onPage.
+
+    hx-boost swaps #page alone, so a listener bound to `document` or
+    `document.body` by a page template survives the swap and registers
+    again on the next visit: duplicate delegated handlers fire twice per
+    click, a leaked setInterval polls forever, and a leaked EventSource
+    holds a proxied server thread open. All three are silent, so this is a
+    structural guard rather than a behavioural one — a seventh page script
+    cannot quietly skip the convention.
+    """
+
+    _PAGE_SCRIPTS = (
+        "_queue_scripts.html", "downloader.html", "empty_artists.html",
+        "artist_detail.html", "library.html", "genres.html",
+    )
+
+    def _read(self, name):
+        return Path("templates", name).read_text(encoding="utf-8")
+
+    def test_every_page_script_registers_through_onpage(self):
+        offenders = [n for n in self._PAGE_SCRIPTS
+                     if "<script" in self._read(n)
+                     and "onPage(" not in self._read(n)]
+        self.assertEqual(offenders, [])
+
+    def test_no_page_script_binds_to_document_outside_onpage(self):
+        # The specific hazard: a bare document/body listener registered at
+        # script top level rather than inside an onPage setup.
+        for name in self._PAGE_SCRIPTS:
+            body = self._read(name)
+            with self.subTest(template=name):
+                self.assertNotIn("document.addEventListener", body.split(
+                    "onPage(")[0])
+                self.assertNotIn("document.body.addEventListener",
+                                 body.split("onPage(")[0])
+
+    def test_the_teardown_returners_remove_what_they_added(self):
+        # A teardown that calls removeEventListener with a fresh anonymous
+        # function removes nothing, so every removal must name a function.
+        import re as _re
+        for name in self._PAGE_SCRIPTS:
+            for call in _re.findall(r"removeEventListener\(([^)]*)\)",
+                                    self._read(name)):
+                with self.subTest(template=name, call=call):
+                    self.assertNotIn("function", call)
+
+    def test_the_onpage_helper_is_in_the_shell(self):
+        body = Path("templates", "base.html").read_text(encoding="utf-8")
+        self.assertIn("window.onPage", body)
+
+
+class MmssFilterTest(unittest.TestCase):
+    def test_it_formats_minutes_and_seconds(self):
+        self.assertEqual(web._mmss(274), "4:34")
+        self.assertEqual(web._mmss(59), "0:59")
+        self.assertEqual(web._mmss(600), "10:00")
+
+    def test_unknown_is_empty_not_zero(self):
+        # An unindexed track has no duration, and "0:00" would read as a
+        # real one — the same distinction m041 keeps by storing NULL.
+        self.assertEqual(web._mmss(None), "")
+        self.assertEqual(web._mmss(0), "")
 
 class _FakeAgentResponse:
     def __init__(self, status_code, body=b""):
@@ -8865,6 +9638,16 @@ class ScanPageTest(_RouteFixture):
         # -- and SHARED with main.py's POST /scan -- so one test's run would
         # otherwise be the next test's "already running". A private ScanRun
         # keeps the cancel path exercisable without touching the real one.
+        #
+        # RESTORED afterwards, and that is not tidiness. Leaving the private
+        # panel in place rebinds web._scan_panel for the rest of the process,
+        # so test_scan_wiring's "both surfaces share one lock" then compares
+        # this panel's lock against the real collectionscan.SCAN_RUN's and
+        # fails. A full run only passed because pytest walks files
+        # alphabetically and test_scan_wiring sorts before test_web_routes --
+        # any subset, -k selection or xdist split that reverses them broke.
+        real_panel = web._scan_panel
+        self.addCleanup(setattr, web, "_scan_panel", real_panel)
         web._scan_panel = web._ImportPanel(
             "_scan_status.html", run=web.collectionscan.ScanRun())
 
@@ -8896,6 +9679,25 @@ class ScanPageTest(_RouteFixture):
         for field in ("dry_run", "incremental", "add_artists", "tag_first",
                       "diagnose", "monitor_mode", "workers"):
             self.assertIn(f'name="{field}"', r.text)
+
+    def test_the_form_ticks_the_three_boxes_a_normal_scan_wants(self):
+        """Incremental, Add missing artists and Index tracks are what an
+        operator wants almost every time, so the form arrives with them on.
+
+        Index tracks belongs with the other two *because* it is incremental:
+        with Incremental also on, only albums whose files changed are re-read,
+        which is the cheap case. Leaving it off is what lets the index fall
+        behind the collection silently -- a scan never erases an index, it
+        just stops extending it.
+        """
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        for field in ("incremental", "add_artists", "index_tracks"):
+            with self.subTest(field=field):
+                self.assertIn(f'name="{field}" checked', r.text)
+        # And the expensive/rare ones are NOT pre-ticked.
+        for field in ("dry_run", "tag_first", "album_id_tier", "diagnose"):
+            with self.subTest(field=field):
+                self.assertIn(f'name="{field}">', r.text)
 
     def test_the_worker_ceiling_on_the_form_is_the_real_one(self):
         """A form that offers a value the server clamps is a form that lies."""
@@ -8935,6 +9737,22 @@ class ScanPageTest(_RouteFixture):
         self.assertFalse(kwargs["add_artists"])   # absent = unchecked
         self.assertEqual(kwargs["workers"], 4)
         self.assertEqual(kwargs["monitor_mode"], "none")
+
+    def test_the_index_tracks_checkbox_reaches_the_runner(self):
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "index_tracks": "on"})
+        self.assertTrue(run.call_args.kwargs["index_tracks"])
+
+    def test_index_tracks_is_off_when_the_box_is_unticked(self):
+        """The FORM ticks this box by default, but the handler must still read
+        an absent field as off -- that is how an operator turns it off, and
+        `run_scan(index_tracks=...)` keeps its own False default so no
+        non-UI caller silently starts paying for the full read."""
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x"})
+        self.assertFalse(run.call_args.kwargs["index_tracks"])
 
     def test_workers_are_clamped_rather_than_rejected(self):
         """The form is not the API. A page posting a silly number should get a

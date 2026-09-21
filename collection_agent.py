@@ -207,6 +207,18 @@ def inventory(
             "server that does not send it gets the old payload."
         ),
     ),
+    track_tags: bool = Query(
+        False,
+        description=(
+            "Include each album's per-file track index (title, artist, disc, "
+            "track, duration), keyed by the same relpath the file manifest "
+            "uses. Costs the same full parse track_signal does, which is why "
+            "it is a separate switch: asking for both parses every file "
+            "twice. Defaults to FALSE, unlike track_signal, so an older "
+            "server that never sends it gets no index rather than paying for "
+            "one nothing will read."
+        ),
+    ),
     x_api_key: Optional[str] = Header(default=None),
 ):
     """One artist directory's albums, tags, signatures and file manifests.
@@ -232,7 +244,8 @@ def inventory(
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return collectioninv.inventory_to_json(
         collectioninv.inventory_for_artist_dir(
-            _root(), path, with_track_signal=track_signal))
+            _root(), path, with_track_signal=track_signal,
+            with_track_tags=track_tags))
 
 
 @app.get("/list")

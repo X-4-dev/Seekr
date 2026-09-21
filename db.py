@@ -59,6 +59,21 @@ _write_lock = threading.Lock()
 # fairly arbitrary anyway).
 _SEARCH_CANDIDATES = 500
 
+#: Extensions a browser can decode, mirroring web._STREAM_TYPES. A queue must
+#: never hand the player a file the stream endpoint will 404, so the two sets
+#: are pinned equal by a test rather than kept in step by hand.
+#:
+#: NOT the same set as collectioninv.MUSIC_EXTENSIONS, and deliberately so.
+#: That one decides "is this directory an album", and widening it would change
+#: what the scan considers ownable. The practical consequence is that `.aac`
+#: and `.oga` -- streamable, but absent from MUSIC_EXTENSIONS -- queue and play
+#: fine from the album_files manifest while never receiving a title or
+#: duration from the index. Filenames stand in, exactly as they do for an
+#: album nobody has indexed yet.
+PLAYABLE_EXTENSIONS = (
+    ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wav",
+)
+
 #: The scan signature cache's default collection identifier (m040). A
 #: deployment with one collection has exactly one value for it. It must NEVER
 #: be derived from the mount path or the collection mode -- that is precisely
@@ -4798,6 +4813,278 @@ class Database:
         return [dict(r) for r in rows]
 
     # ---------------------------------------------------------------------
+    # On-disk track index (m041) and its FTS5 mirror (m042)
+    # ---------------------------------------------------------------------
+
+    def set_album_track_tags_bulk(
+        self, items: list[tuple[int, list[tuple]]],
+    ) -> list[int]:
+        """Replace the track index of many albums in one write transaction.
+
+        Each item is (album_id, [(relpath, title, track_artist, disc_no,
+        track_no, duration_s), ...]) and an album's rows are rewritten
+        wholesale, so a file removed on disk leaves no stray. Albums that
+        don't exist are skipped and their ids returned — the batch is not
+        aborted — mirroring set_album_files_bulk and set_album_genres_bulk.
+        Batched for the same reason those are: one commit for the list rather
+        than a WAL fsync per album.
+
+        DELETE-then-plain-INSERT, never INSERT OR REPLACE. m042's FTS mirror
+        is maintained by row triggers, and a REPLACE reuses the row without
+        firing the AFTER DELETE trigger unless recursive_triggers is on — the
+        index would drift silently.
+        """
+        missing: list[int] = []
+        with self._tx() as conn:
+            for album_id, tags in items:
+                exists = conn.execute(
+                    "SELECT 1 FROM albums WHERE id = ?", (album_id,)
+                ).fetchone()
+                if exists is None:
+                    missing.append(album_id)
+                    continue
+                conn.execute(
+                    "DELETE FROM album_track_tags WHERE album_id = ?",
+                    (album_id,),
+                )
+                if tags:
+                    conn.executemany(
+                        """
+                        INSERT INTO album_track_tags
+                            (album_id, relpath, title, track_artist,
+                             disc_no, track_no, duration_s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [(album_id, rel, title, artist, disc, no, dur)
+                         for rel, title, artist, disc, no, dur in tags],
+                    )
+        return missing
+
+    def get_album_track_tags(self, album_id: int) -> dict[str, dict]:
+        """One album's track index keyed by relpath, for the tracks panel.
+
+        A dict rather than a list because the caller joins it onto the file
+        manifest, which is the authority on WHICH files exist; this only says
+        what is known about them.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT relpath, title, track_artist, disc_no, track_no,
+                       duration_s
+                  FROM album_track_tags
+                 WHERE album_id = ?
+                """,
+                (album_id,),
+            ).fetchall()
+        return {r["relpath"]: dict(r) for r in rows}
+
+    def queue_tracks(
+        self,
+        *,
+        album_id: Optional[int] = None,
+        artist_id: Optional[int] = None,
+        genre: Optional[str] = None,
+        similar_to: Optional[int] = None,
+        random_albums: int = 0,
+        shuffle: bool = False,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Playable tracks for one player seed. Exactly one seed at a time.
+
+        `album_files` is the authority on which files exist; the m041 index
+        only says what is known about them. Hence the LEFT JOIN: an album
+        nobody has indexed yet still produces a playable queue, just without
+        titles or durations — the route fills the title from the filename
+        stem.
+
+        Ordered by (disc, track, relpath) with relpath as BOTH the tiebreak
+        and the fallback, so an unindexed album comes out in exactly the
+        order the tracks panel has always shown. Selection is by relpath
+        everywhere, never by this ordinal: re-tagging may change the order
+        without changing what any row plays.
+
+        `shuffle` randomises IN THE QUERY, before the LIMIT, and that is why
+        it lives here rather than being a random.shuffle over the result. A
+        genre with more playable tracks than `limit`, or a discography
+        longer than it, would otherwise only ever shuffle the first `limit`
+        rows in album-id order — so the later albums could never come up at
+        all, and "Shuffle" would draw from the same fixed set every time.
+
+        Owned albums only, and no seed means no rows — never "everything",
+        which is the difference between a mis-typed parameter and handing
+        someone the entire collection.
+        """
+        where = ["al.owned = 1"]
+        params: list = []
+        join = ""
+        if album_id is not None:
+            where.append("al.id = ?")
+            params.append(album_id)
+        elif artist_id is not None:
+            where.append("al.artist_id = ?")
+            params.append(artist_id)
+        elif genre is not None:
+            # artist_genres is MATERIALIZED, and every reader of it has to
+            # rebuild first -- the generation counter starts stale at every
+            # startup by design, and a genre-formula knob change invalidates
+            # the whole relation. Without this the seed reads an empty or
+            # stale table and hands back an empty queue for a genre whose
+            # page is visibly full of artists. Called before _ro() because
+            # the rebuild takes the write lock.
+            self._ensure_artist_genres()
+            join = ("JOIN artist_genres ag ON ag.artist_id = al.artist_id "
+                    "JOIN genres g ON g.id = ag.genre_id")
+            where.append("g.name = ?")
+            params.append(genre)
+        elif similar_to is not None:
+            # The same identity rule get_owned_similar_artists uses: a
+            # neighbour is owned when its mbid matches an artist's mb_id OR
+            # its folded name matches normalized_name. m018 stores
+            # neighbours by NAME, not by id, so the match runs outward from
+            # the seed's neighbour list onto whichever artists match.
+            #
+            # EXISTS, not a JOIN onto artist_similar, and not for style: an
+            # artist can satisfy BOTH arms (one neighbour row carrying its
+            # mbid, another carrying its name) and a join then emits that
+            # artist's every track once per matching row. EXISTS is true at
+            # most once per artist, so the queue can't hold duplicates.
+            # `ar` is already joined on al.artist_id, so no second copy of
+            # `artists` is needed either.
+            where.append(
+                "EXISTS (SELECT 1 FROM artist_similar sim"
+                "         WHERE sim.artist_id = ?"
+                "           AND ((sim.neighbor_mbid IS NOT NULL"
+                "                 AND sim.neighbor_mbid <> ''"
+                "                 AND ar.mb_id = sim.neighbor_mbid)"
+                "             OR (sim.neighbor_norm <> ''"
+                "                 AND ar.normalized_name ="
+                "                     sim.neighbor_norm)))"
+            )
+            where.append("ar.id <> ?")      # never the seed artist itself
+            params.extend([similar_to, similar_to])
+        elif random_albums > 0:
+            where.append(
+                "al.id IN (SELECT id FROM albums WHERE owned = 1 "
+                "ORDER BY RANDOM() LIMIT ?)")
+            params.append(random_albums)
+        else:
+            return []
+
+        # LOWER() on both sides: the collection holds '.FLAC' as readily as
+        # '.flac', and a case-sensitive match would drop those silently.
+        ext_clause = " OR ".join(
+            ["LOWER(f.relpath) LIKE ?"] * len(PLAYABLE_EXTENSIONS))
+        params.extend("%" + e for e in PLAYABLE_EXTENSIONS)
+        params.append(limit)
+        order = ("RANDOM()" if shuffle else
+                 "al.id, COALESCE(t.disc_no, 1), "
+                 "COALESCE(t.track_no, 999999), f.relpath")
+
+        sql = f"""
+            SELECT al.id        AS album_id,
+                   al.artist_id AS artist_id,
+                   f.relpath    AS relpath,
+                   t.title      AS title,
+                   t.duration_s AS duration_s,
+                   COALESCE(t.track_artist, ar.name) AS artist,
+                   al.title     AS album
+              FROM album_files f
+              JOIN albums  al ON al.id = f.album_id
+              JOIN artists ar ON ar.id = al.artist_id
+              {join}
+              LEFT JOIN album_track_tags t
+                     ON t.album_id = f.album_id AND t.relpath = f.relpath
+             WHERE {' AND '.join(where)}
+               AND ({ext_clause})
+             ORDER BY {order}
+             LIMIT ?
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_album_track_tags_bulk(
+        self, album_ids: list[int]
+    ) -> dict[int, dict[str, dict]]:
+        """The track index for many albums at once, {album_id: {relpath: row}}.
+
+        The expand-all path renders a whole page of albums, so the
+        per-album accessor would be one query per row — the same reason
+        get_tracks_for_albums exists beside get_album_tracks.
+        """
+        out: dict[int, dict[str, dict]] = {aid: {} for aid in album_ids}
+        if not album_ids:
+            return out
+        # Chunked: SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on
+        # older builds, and a page of albums can exceed that.
+        with self._ro() as conn:
+            for start in range(0, len(album_ids), 500):
+                chunk = album_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"""
+                    SELECT album_id, relpath, title, track_artist, disc_no,
+                           track_no, duration_s
+                      FROM album_track_tags
+                     WHERE album_id IN ({marks})
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out[r["album_id"]][r["relpath"]] = dict(r)
+        return out
+
+    def search_tracks(self, query: str, *, limit: int = 10) -> list[dict]:
+        """Tracks matching `query`, for the topbar search's Tracks section.
+
+        Owned albums only, and joined to `album_files` so a tag row whose
+        file has since gone is invisible (spec §3.2: no cascade, no eager
+        delete).
+
+        The capped-candidates shape is copied from search_catalogue and is
+        not optional: `ORDER BY bm25(...)` has no early termination, so an
+        unbounded ordering costs time proportional to the match set. Measured
+        2026-09-21 at 816k index rows: 19 ms capped against 205 ms unbounded.
+        Taking a bounded slice first and ranking only that bounds the work
+        for any term, at the cost of ranking the best of the first
+        _SEARCH_CANDIDATES matches by rowid rather than the best overall.
+        """
+        match = self._fts_query(query)
+        if not match:
+            return []
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                WITH candidates AS (
+                    SELECT rowid AS tag_rowid,
+                           bm25(track_search) AS score
+                      FROM track_search
+                     WHERE track_search MATCH ?
+                     LIMIT ?
+                )
+                SELECT t.album_id     AS album_id,
+                       al.artist_id   AS artist_id,
+                       t.relpath      AS relpath,
+                       t.title        AS title,
+                       t.track_artist AS track_artist,
+                       t.duration_s   AS duration_s,
+                       al.title       AS album_title,
+                       ar.name        AS artist_name
+                  FROM candidates c
+                  JOIN album_track_tags t  ON t.rowid = c.tag_rowid
+                  JOIN albums  al ON al.id = t.album_id
+                  JOIN artists ar ON ar.id = al.artist_id
+                  JOIN album_files f
+                    ON f.album_id = t.album_id AND f.relpath = t.relpath
+                 WHERE al.owned = 1
+                 ORDER BY c.score, t.album_id, t.relpath
+                 LIMIT ?
+                """,
+                (match, _SEARCH_CANDIDATES, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------------------------------------------------------------------
     # Scan signature cache (m040)
     # ---------------------------------------------------------------------
 
@@ -5131,6 +5418,39 @@ class Database:
                 """,
                 (bytes_sent, status, _now(), log_id),
             )
+
+    def add_download_log_bytes(
+        self, log_id: int, extra: int, status: str
+    ) -> bool:
+        """Add `extra` bytes to an open row rather than opening another one.
+
+        For the audition stream, where one track is many HTTP requests: the
+        browser re-requests with a Range on every seek, so a player skipping
+        an album would write a row per skip plus a row per scrub and bury
+        the account-sharing monitor's signal in its own noise.
+
+        The monitor reads GB-per-user, so the total stays exact. What it
+        loses is the ability to count individual Range requests, which it
+        never used.
+
+        **Returns False when the row is gone**, and the caller must react
+        rather than shrug: :meth:`prune_download_log` deletes rows past the
+        retention window, so a caller holding an id across that sweep would
+        otherwise accumulate into nothing and silently lose the bytes from
+        the audit log — the opposite of what this log is for.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE download_log
+                   SET bytes_sent  = bytes_sent + ?,
+                       status      = ?,
+                       finished_at = ?
+                 WHERE id = ?
+                """,
+                (extra, status, _now(), log_id),
+            )
+            return cur.rowcount > 0
 
     def list_download_log(
         self,

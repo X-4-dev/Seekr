@@ -236,7 +236,7 @@
 </section>
 
 <script>
-  (function () {
+  onPage("empty-artists", function () {
     // Each bucket list has a header "select all" checkbox that toggles every
     // row checkbox in its own table; the header also reflects the rows'
     // combined state (all / none / some -> indeterminate) as they change.
@@ -276,7 +276,10 @@
       if (input) input.disabled = off;
     }
 
-    document.addEventListener("click", function (e) {
+    // Named, not anonymous: removeEventListener with a fresh anonymous
+    // function removes nothing, and these are bound to `document`, which
+    // outlives the swap.
+    function onClick(e) {
       var t = e.target;
       if (!t || !t.closest) return;
       var btn = t.closest(".bucket-toggle");
@@ -287,9 +290,9 @@
       btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
       var label = btn.querySelector(".bucket-toggle__label");
       if (label) label.textContent = collapsed ? "Show list" : "Hide list";
-    });
+    }
 
-    document.addEventListener("change", function (e) {
+    function onChange(e) {
       var t = e.target;
       if (!t || !t.closest) return;
       if (t.classList.contains("js-select-all")) {
@@ -305,11 +308,19 @@
         var form = t.closest("form");
         if (form) syncTopN(form);
       }
-    });
+    }
+
+    document.addEventListener("click", onClick);
+    document.addEventListener("change", onChange);
 
     // The scope select can be restored by the browser on a back/reload, so
     // settle the top-N control against whatever it actually reads now.
     document.querySelectorAll(".bucket form").forEach(syncTopN);
-  })();
+
+    return function () {
+      document.removeEventListener("click", onClick);
+      document.removeEventListener("change", onChange);
+    };
+  });
 </script>
 {% endblock %}
