@@ -1,0 +1,182 @@
+"""What the operator typed into the Add box, turned into a source reference.
+
+One box takes two kinds of input. Most of the time it is a name and the answer
+is a ranked search across three sources; sometimes it is an id the operator
+already holds — from a beets tag, from a browser tab open on the artist — and
+the answer is exactly one artist. This module decides which, and never guesses
+between them.
+
+**The guard to understand before changing anything here.** Artist, release and
+album ids are different id spaces that OVERLAP: `sourcelookup` already records
+that Discogs "master 21070 and release 21070 are unrelated records". A pasted
+release URL matched by a lazy `/(\\d+)/` therefore does not fail — it resolves
+to a REAL artist, with a real name and a real thumbnail, and the wrong
+discography is added with nothing on screen to suggest it. So every pattern
+here matches its entity segment literally, and a recognised host carrying
+anything other than an artist raises rather than falling through to a name
+search.
+
+**And the ruling that shapes the rest.** A bare integer is a valid artist id
+on both Discogs and Deezer, and is also a plausible name (1975, 311, 10cc).
+Nothing in the string picks a winner, so bare digits keep their existing
+meaning and go to the name cascade. An operator who means an id says which.
+
+No HTTP lives here. `lookup_artist` dispatches to `sourcelookup`, which
+already owns the MBID guard and the miss-versus-outage distinction.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import NamedTuple, Optional
+from urllib.parse import quote
+
+import sourcelookup
+from sourcelookup import InvalidSourceId
+
+MUSICBRAINZ = "musicbrainz"
+DISCOGS = "discogs"
+DEEZER = "deezer"
+
+#: The one mapping from a source string to how it is written for a human —
+#: used by the result row's badge, the outbound link's title, and the
+#: endpoint's error messages. A second copy is how "MusicBrainz" becomes
+#: "Musicbrainz" in one of the three.
+LABEL = {
+    MUSICBRAINZ: "MusicBrainz",
+    DISCOGS: "Discogs",
+    DEEZER: "Deezer",
+}
+
+_ARTIST_URLS = {
+    MUSICBRAINZ: "https://musicbrainz.org/artist/{}",
+    DISCOGS: "https://www.discogs.com/artist/{}",
+    DEEZER: "https://www.deezer.com/artist/{}",
+}
+
+
+class SourceRef(NamedTuple):
+    """One artist, named the way the Add form names it."""
+
+    source: str
+    source_artist_id: str
+
+
+def label(source: Optional[str]) -> str:
+    """The display name for a source. Unknown strings title-case rather than
+    raising: this feeds a badge on a rendered page."""
+    key = (source or "").lower()
+    return LABEL.get(key, key.title())
+
+
+def artist_url(source: Optional[str], source_id) -> Optional[str]:
+    """The artist's page on its source, or None when one can't be built.
+
+    Built here rather than in the templates because this module already knows
+    how to take these URLs apart, and a builder that disagrees with its parser
+    is a bug waiting for a paste.
+    """
+    template = _ARTIST_URLS.get((source or "").lower())
+    if not template or source_id in (None, ""):
+        return None
+    return template.format(quote(str(source_id), safe=""))
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+_PREFIXES = {
+    "mb": MUSICBRAINZ,
+    "mbid": MUSICBRAINZ,
+    "musicbrainz": MUSICBRAINZ,
+    "discogs": DISCOGS,
+    "deezer": DEEZER,
+}
+_PREFIX_RE = re.compile(r"^([A-Za-z]+)\s*:\s*(.*)$")
+
+#: host -> (a test for "this names that source at all", the entity/id split).
+#: The optional two-letter group is the locale segment Discogs and Deezer both
+#: carry (deezer.com/en/artist/1424), matched the same way
+#: `sourcelookup._DEEZER_ALBUM_URL_RE` matches it. It cannot swallow a real
+#: entity segment: `[a-z]{2}/` needs a slash after exactly two letters.
+_URL_SOURCES = (
+    (MUSICBRAINZ, re.compile(r"musicbrainz\.org/", re.I),
+     re.compile(r"musicbrainz\.org/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
+    (DISCOGS, re.compile(r"discogs\.com/", re.I),
+     re.compile(r"discogs\.com/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
+    (DEEZER, re.compile(r"deezer\.com/", re.I),
+     re.compile(r"deezer\.com/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
+)
+
+#: A Discogs artist slug is "125246-Savage-2": the id is what precedes the
+#: first hyphen, and nothing else. Anchored at the start of the segment so the
+#: disambiguating trailing "2" can never be taken for the id.
+_NUMERIC_ID_RE = re.compile(r"^(\d+)(?:-|$)")
+
+
+def _artist_id_from(source: str, segment: str) -> Optional[str]:
+    """The artist id inside a URL segment or a prefix payload, or None."""
+    segment = (segment or "").strip()
+    if source == MUSICBRAINZ:
+        # One validator for MBIDs in this codebase, and it is not a copy.
+        return segment.lower() if sourcelookup.MB_UUID_RE.match(segment) else None
+    match = _NUMERIC_ID_RE.match(segment)
+    return match.group(1) if match else None
+
+
+def _parse_url(query: str) -> Optional[SourceRef]:
+    """A pasted source URL as a ref. Raises when the host is one of ours and
+    the rest of the URL is not an artist we can address."""
+    for source, host_re, url_re in _URL_SOURCES:
+        if not host_re.search(query):
+            continue
+        match = url_re.search(query)
+        if not match:
+            raise InvalidSourceId(
+                f"That doesn't look like a {LABEL[source]} artist page.")
+        entity, segment = match.group(1).lower(), match.group(2)
+        if entity != "artist":
+            raise InvalidSourceId(
+                f"That's a {LABEL[source]} {entity} page, not an artist page.")
+        artist_id = _artist_id_from(source, segment)
+        if artist_id is None:
+            raise InvalidSourceId(
+                f"That {LABEL[source]} link carries no usable artist id.")
+        return SourceRef(source, artist_id)
+    return None
+
+
+def parse_artist_query(query: Optional[str]) -> Optional[SourceRef]:
+    """A source reference, or None when the query is a name.
+
+    Raises `InvalidSourceId` when the query states a source — by prefix or by
+    host — and the id beside it is unusable. That is deliberately not a
+    fallback to a name search: sending the literal string "discogs:abc" to
+    Discogs' search API and rendering whatever comes back is a worse answer
+    than a refusal.
+    """
+    query = (query or "").strip()
+    if not query:
+        return None
+
+    from_url = _parse_url(query)
+    if from_url is not None:
+        return from_url
+
+    prefix_match = _PREFIX_RE.match(query)
+    if prefix_match and prefix_match.group(1).lower() in _PREFIXES:
+        source = _PREFIXES[prefix_match.group(1).lower()]
+        payload = prefix_match.group(2).strip()
+        artist_id = _artist_id_from(source, payload)
+        if artist_id is None:
+            raise InvalidSourceId(
+                f"{payload!r} isn't a valid {LABEL[source]} artist id."
+                if payload else
+                f"That's a {LABEL[source]} prefix with no id after it.")
+        return SourceRef(source, artist_id)
+
+    if sourcelookup.MB_UUID_RE.match(query):
+        return SourceRef(MUSICBRAINZ, query.lower())
+
+    return None
