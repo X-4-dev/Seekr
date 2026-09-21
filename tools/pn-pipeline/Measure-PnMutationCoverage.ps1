@@ -209,7 +209,7 @@ $mutations = @(
        To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tParity }
     @{ F=$CRE; N='remote uncovered slot reads as claimed, not UNKNOWN'
        From="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'UNKNOWN' }"
-       To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tParity }
+       To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tRemote }
     # Anchored through the NEXT TWO LINES: `-Size 40` appears twice in this file (SlotStates
     # and ClaimAlbums), and the pair below is what makes this one the SlotStates chunker.
     @{ F=$CRE; N='remote sends every slot in one command'
