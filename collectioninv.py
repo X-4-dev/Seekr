@@ -797,9 +797,17 @@ def list_artist_dirs(root: Path) -> list:
 
 
 def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
-                             with_track_signal: bool = True
+                             with_track_signal: bool = True,
+                             with_track_tags: bool = False
                              ) -> ArtistInventory:
     """Everything on disk under one artist directory.
+
+    `with_track_tags` decides whether :func:`read_track_tags` runs, and it is
+    deliberately a SEPARATE switch from `with_track_signal` even though both
+    read the same bytes. They have different consumers (identity-proof stage
+    3 against the m041 index), different shapes and different callers, and
+    folding them into one flag means every caller that wants either pays for
+    both -- which is two full parses of every audio file, not one.
 
     `with_track_signal` decides whether :func:`read_track_signal` runs. It is
     the expensive half of this function BY FAR -- measured 2026-09-10 against
@@ -849,11 +857,16 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             read_track_signal(album_dir, MutagenFile,
                               max_files=TRACK_SIGNAL_FILE_CAP)
             if with_track_signal else ([], []))
+        # Its OWN flag, not the signal's. Both open and decode every audio
+        # file, so sharing one flag made an indexing read parse each file
+        # TWICE -- and made the artist-add path (which always asks for the
+        # signal) pay for an index nobody asked it for.
+        #
         # UNCAPPED, unlike the signal above: the cap is right for stage 3's
         # evidence sample and wrong for an index, which would silently lose
         # every track past the 24th.
         track_tags = (read_track_tags(album_dir, MutagenFile)
-                      if with_track_signal else [])
+                      if with_track_tags else [])
 
         albums.append(AlbumObservation(
             title=title, year=year,

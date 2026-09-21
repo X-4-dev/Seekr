@@ -50,6 +50,11 @@
       <span>Album-id tier</span>
       <input type="checkbox" name="album_id_tier">
     </label>
+    <label class="field field-narrow"
+           title="Also read every file's tags to build the track index the player searches and orders by. Measured on this collection: it takes a full scan from about 90 minutes to about 10.5 hours, because reading every file is 87% of the work of reading a folder. Combined with Incremental it only indexes albums whose files changed — so run it once without Incremental first.">
+      <span>Index tracks</span>
+      <input type="checkbox" name="index_tracks">
+    </label>
   </fieldset>
 
   <fieldset class="import-options">

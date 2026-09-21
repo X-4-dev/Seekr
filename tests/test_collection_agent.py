@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -280,6 +281,42 @@ class InventoryEndpointTest(CollectionAgentTest):
         album = self._get("Portishead").json()["albums"][0]
         self.assertIn("track_titles", album)
         self.assertIn("track_durations", album)
+
+    def test_the_track_index_is_its_own_parameter(self):
+        """Its own switch, because it is its own full parse of every audio
+        file — the same cost track_signal carries. Folding the two together
+        meant a caller wanting either paid for both.
+
+        Asserted at the flag rather than at the content: this fixture's
+        "audio" is ten bytes of ASCII, which mutagen correctly declines to
+        decode, so every parse returns empty here whatever is asked for.
+        What the ENDPOINT is responsible for is passing the two switches
+        through independently, and that is what this pins.
+        """
+        seen = {}
+
+        def _spy(root, path, *, with_track_signal=True, with_track_tags=False):
+            seen.update(signal=with_track_signal, tags=with_track_tags)
+            return collectioninv.ArtistInventory(
+                version=collectioninv.INVENTORY_VERSION,
+                reldir=path, name=path, albums=[])
+
+        with patch.object(collection_agent.collectioninv,
+                          "inventory_for_artist_dir", _spy):
+            self.client.get(
+                "/inventory",
+                params={"path": "Portishead", "track_signal": "0",
+                        "track_tags": "1"},
+                headers={"X-API-Key": _KEY})
+        self.assertEqual(seen, {"signal": False, "tags": True})
+
+    def test_the_track_index_is_off_unless_asked_for(self):
+        """Opposite default to track_signal, deliberately. An older SERVER
+        never sends track_tags, and it must not be charged for an index it
+        will not read; an older AGENT ignores it and returns none, so
+        indexing is a no-op until both containers are new."""
+        album = self._get("Portishead").json()["albums"][0]
+        self.assertEqual(album.get("track_tags", []), [])
 
     def test_the_version_is_unchanged_by_the_parameter(self):
         """Both shapes are the SAME wire version on purpose: the field is

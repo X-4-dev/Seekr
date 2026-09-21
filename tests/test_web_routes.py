@@ -8930,6 +8930,20 @@ class ScanPageTest(_RouteFixture):
         self.assertEqual(kwargs["workers"], 4)
         self.assertEqual(kwargs["monitor_mode"], "none")
 
+    def test_the_index_tracks_checkbox_reaches_the_runner(self):
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x", "index_tracks": "on"})
+        self.assertTrue(run.call_args.kwargs["index_tracks"])
+
+    def test_index_tracks_defaults_to_off_when_unchecked(self):
+        """It must stay opt-in: on, a full production scan goes from ~90min
+        to ~10.5h, because reading every file is 87% of reading a folder."""
+        with self._no_csrf(), self._ran() as run:
+            self.client.post("/ui/scan", headers=_HEADERS,
+                             data={"csrf": "x"})
+        self.assertFalse(run.call_args.kwargs["index_tracks"])
+
     def test_workers_are_clamped_rather_than_rejected(self):
         """The form is not the API. A page posting a silly number should get a
         scan, not a validation error -- the API model is where the bound is

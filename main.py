@@ -2805,6 +2805,19 @@ class ScanRequest(BaseModel):
             "read `upstream_reachable_tag_id` before turning it on."
         ),
     )
+    index_tracks: bool = Field(
+        False,
+        description=(
+            "Also read every file's tags into the on-disk track index "
+            "(m041) the player searches and orders by. Off by default and "
+            "measured: reading every file is 87% of the cost of reading a "
+            "folder, taking a full production scan from ~89 min to ~10.5 h "
+            "(1.523s against 0.215s per folder over 24,916 folders). "
+            "Combined with `incremental` it indexes only albums whose files "
+            "changed, so an existing collection needs one non-incremental "
+            "indexing run before the index is complete."
+        ),
+    )
 
 
 def _run_scan_job(options: ScanRequest) -> None:
@@ -2827,6 +2840,7 @@ def _run_scan_job(options: ScanRequest) -> None:
             sources, db, storage.get_storage(db),
             dry_run=options.dry_run,
             incremental=options.incremental,
+            index_tracks=options.index_tracks,
             add_artists=options.add_artists,
             monitor_mode=options.monitor_mode,
             workers=options.workers,

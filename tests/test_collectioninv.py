@@ -613,17 +613,33 @@ class ReadTrackTagsTest(_TreeTest):
 
 
 class InventoryTrackTagsTest(_TreeTest):
-    def test_the_signal_flag_also_controls_the_tags(self):
+    def test_the_tags_have_their_own_flag_not_the_signals(self):
+        """Both reads open and decode every audio file, so one shared flag
+        meant an indexing read parsed each file TWICE — and made the
+        artist-add path, which always wants the signal, pay for an index
+        nobody asked it for."""
         self._write("Radiohead/Kid A/01.flac")
         with patch.object(collectioninv, "require_deps",
                           return_value=(None, None, None, _StubMutagen())):
-            off = collectioninv.inventory_for_artist_dir(
-                self.root, "Radiohead", with_track_signal=False)
-            on = collectioninv.inventory_for_artist_dir(
+            signal_only = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead",
+                with_track_signal=True, with_track_tags=False)
+            tags_only = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead",
+                with_track_signal=False, with_track_tags=True)
+        self.assertEqual(signal_only.albums[0].track_tags, [])
+        self.assertTrue(signal_only.albums[0].track_titles)
+        self.assertEqual(len(tags_only.albums[0].track_tags), 1)
+        self.assertEqual(tags_only.albums[0].track_tags[0][0], "01.flac")
+        self.assertEqual(tags_only.albums[0].track_titles, [])
+
+    def test_tags_default_to_off_so_no_caller_pays_for_them_by_accident(self):
+        self._write("Radiohead/Kid A/01.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
                 self.root, "Radiohead", with_track_signal=True)
-        self.assertEqual(off.albums[0].track_tags, [])
-        self.assertEqual(len(on.albums[0].track_tags), 1)
-        self.assertEqual(on.albums[0].track_tags[0][0], "01.flac")
+        self.assertEqual(inv.albums[0].track_tags, [])
 
     def test_the_tags_are_uncapped_while_the_signal_stays_capped(self):
         # inventory_for_artist_dir passes TRACK_SIGNAL_FILE_CAP to
@@ -633,7 +649,8 @@ class InventoryTrackTagsTest(_TreeTest):
         with patch.object(collectioninv, "require_deps",
                           return_value=(None, None, None, _StubMutagen())):
             inv = collectioninv.inventory_for_artist_dir(
-                self.root, "Radiohead", with_track_signal=True)
+                self.root, "Radiohead",
+                with_track_signal=True, with_track_tags=True)
         self.assertEqual(len(inv.albums[0].track_tags), 30)
         self.assertEqual(len(inv.albums[0].track_titles),
                          collectioninv.TRACK_SIGNAL_FILE_CAP)
@@ -643,7 +660,7 @@ class InventoryTrackTagsTest(_TreeTest):
         with patch.object(collectioninv, "require_deps",
                           return_value=(None, None, None, _StubMutagen())):
             inv = collectioninv.inventory_for_artist_dir(
-                self.root, "Radiohead", with_track_signal=True)
+                self.root, "Radiohead", with_track_tags=True)
         back = collectioninv.inventory_from_json(
             collectioninv.inventory_to_json(inv))
         self.assertEqual(back.albums[0].track_tags, inv.albums[0].track_tags)
@@ -656,7 +673,7 @@ class InventoryTrackTagsTest(_TreeTest):
         with patch.object(collectioninv, "require_deps",
                           return_value=(None, None, None, _StubMutagen())):
             inv = collectioninv.inventory_for_artist_dir(
-                self.root, "Radiohead", with_track_signal=True)
+                self.root, "Radiohead", with_track_tags=True)
         back = collectioninv.inventory_from_json(
             collectioninv.inventory_to_json(inv))
         self.assertIsInstance(back.albums[0].track_tags[0], tuple)

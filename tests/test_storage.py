@@ -477,8 +477,9 @@ class RemoteInventoryTest(unittest.TestCase):
         self.storage.inventory("Artist")
         self.assertEqual(self.session.calls[-1]["url"],
                          "http://agent:8266/inventory")
-        self.assertEqual(self.session.calls[-1]["params"],
-                         {"path": "Artist", "track_signal": "1"})
+        self.assertEqual(
+            self.session.calls[-1]["params"],
+            {"path": "Artist", "track_signal": "1", "track_tags": "0"})
 
     def test_suppressing_the_track_signal_reaches_the_agent(self):
         """87% of the cost of the call, and the ONLY way the server can
@@ -496,6 +497,27 @@ class RemoteInventoryTest(unittest.TestCase):
         self._serve(self._inv_payload())
         self.storage.inventory("Artist", with_track_signal=True)
         self.assertIn("track_signal", self.session.calls[-1]["params"])
+
+    def test_the_track_index_is_a_separate_parameter(self):
+        """Its own switch, because it is its own full parse of every audio
+        file. Sharing track_signal's flag meant asking for either paid for
+        both."""
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_signal=True,
+                               with_track_tags=True)
+        params = self.session.calls[-1]["params"]
+        self.assertEqual(params["track_signal"], "1")
+        self.assertEqual(params["track_tags"], "1")
+
+    def test_the_track_index_defaults_to_off_on_the_wire(self):
+        """Unlike track_signal, which defaults ON so an older server keeps
+        the old payload. An older AGENT ignores track_tags and returns none,
+        so indexing is a no-op until both containers are new — the safe
+        direction, since the alternative is an empty index the scan would
+        record as "read, and there is nothing there"."""
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist")
+        self.assertEqual(self.session.calls[-1]["params"]["track_tags"], "0")
 
     def test_the_signature_arrives_as_a_tuple(self):
         """A list would never compare equal to the cached signature, so

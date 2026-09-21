@@ -146,9 +146,15 @@ def main(argv=None) -> int:
             def list_artist_dirs(self):
                 return list(self._names)
 
-            def inventory(self, reldir, *, with_track_signal=True):
+            # Both switches forwarded, and they are two switches on purpose:
+            # each gates its own full parse of every audio file, so a
+            # wrapper that collapsed them would double the cost of the very
+            # thing this tool exists to measure.
+            def inventory(self, reldir, *, with_track_signal=True,
+                          with_track_tags=False):
                 return self._inner.inventory(
-                    reldir, with_track_signal=with_track_signal)
+                    reldir, with_track_signal=with_track_signal,
+                    with_track_tags=with_track_tags)
 
         backend = _Scoped(backend, dirs)
 
