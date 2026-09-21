@@ -11,6 +11,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import collectioninv
@@ -480,6 +481,135 @@ class TrackSignalFlagTest(unittest.TestCase):
             self.root, "Aphex Twin", with_track_signal=True)
         self.assertEqual(default.albums[0].track_titles,
                          explicit.albums[0].track_titles)
+
+
+class _StubMutagen:
+    """Stands in for mutagen's format-sniffing loader.
+
+    The real one needs genuine audio bytes; these tests are about the walk,
+    the field extraction and the failure handling, none of which care what
+    decoded the file.
+    """
+
+    def __init__(self, tags=("default",), length=240.0, raise_on=None):
+        if tags == ("default",):
+            tags = {"title": ["T"], "artist": ["A"]}
+        self._tags = tags
+        self._length = length
+        self._raise_on = raise_on
+
+    def __call__(self, path):
+        if self._raise_on and str(path).endswith(self._raise_on):
+            raise OSError("unreadable")
+        return SimpleNamespace(
+            tags=self._tags,
+            info=SimpleNamespace(length=self._length),
+        )
+
+
+class ReadTrackTagsTest(_TreeTest):
+    """read_track_tags — the index parser.
+
+    Distinct from read_track_signal, which cannot be reused: it returns two
+    parallel lists (nothing can be keyed back to a file), drops any file
+    without both a title and a duration, does not recurse into disc
+    subfolders, and is called with TRACK_SIGNAL_FILE_CAP=24.
+    """
+
+    def test_the_relpaths_match_read_album_files_exactly(self):
+        # THE join key. album_track_tags rows are useless if this drifts.
+        self._write("Album/01.flac")
+        self._write("Album/CD2/02.flac")
+        self._write("Album/cover.jpg")
+        album = self.root / "Album"
+        tags = collectioninv.read_track_tags(album, _StubMutagen())
+        files = collectioninv.read_album_files(album)
+        audio = {r for r, _s, _m in files
+                 if r.rsplit(".", 1)[-1].lower() in ("flac", "mp3")}
+        self.assertEqual({t[0] for t in tags}, audio)
+
+    def test_it_recurses_into_disc_subdirectories(self):
+        self._write("Album/CD1/01.flac")
+        self._write("Album/CD2/01.flac")
+        tags = collectioninv.read_track_tags(self.root / "Album",
+                                             _StubMutagen())
+        self.assertEqual([t[0] for t in tags], ["CD1/01.flac", "CD2/01.flac"])
+
+    def test_it_is_sorted_by_relpath(self):
+        self._write("Album/10.flac")
+        self._write("Album/02.flac")
+        tags = collectioninv.read_track_tags(self.root / "Album",
+                                             _StubMutagen())
+        self.assertEqual([t[0] for t in tags], ["02.flac", "10.flac"])
+
+    def test_non_audio_is_not_indexed(self):
+        self._write("Album/01.flac")
+        self._write("Album/cover.jpg")
+        self._write("Album/rip.log")
+        tags = collectioninv.read_track_tags(self.root / "Album",
+                                             _StubMutagen())
+        self.assertEqual([t[0] for t in tags], ["01.flac"])
+
+    def test_a_file_with_no_tags_is_kept_with_nulls(self):
+        # read_track_signal drops these; an index must not, or the file
+        # becomes unplayable from the player's queue.
+        self._write("Album/01.flac")
+        tags = collectioninv.read_track_tags(
+            self.root / "Album", _StubMutagen(tags=None, length=0))
+        self.assertEqual(len(tags), 1)
+        rel, title, artist, disc, no, dur = tags[0]
+        self.assertEqual(rel, "01.flac")
+        self.assertIsNone(title)
+        self.assertIsNone(artist)
+        self.assertIsNone(dur)
+
+    def test_a_zero_length_header_reads_as_none_not_zero(self):
+        self._write("Album/01.flac")
+        tags = collectioninv.read_track_tags(
+            self.root / "Album", _StubMutagen(length=0))
+        self.assertIsNone(tags[0][5])
+
+    def test_it_reads_title_artist_disc_and_track_number(self):
+        self._write("Album/01.flac")
+        tags = collectioninv.read_track_tags(
+            self.root / "Album",
+            _StubMutagen(tags={"title": ["Creep"], "artist": ["Radiohead"],
+                               "discnumber": ["1"], "tracknumber": ["3/12"]},
+                         length=238.6))
+        rel, title, artist, disc, no, dur = tags[0]
+        self.assertEqual(title, "Creep")
+        self.assertEqual(artist, "Radiohead")
+        self.assertEqual(disc, 1)
+        self.assertEqual(no, 3)        # "3/12" -> 3
+        self.assertEqual(dur, 239)     # rounded from the decoded header
+
+    def test_it_is_uncapped_by_default(self):
+        # TRACK_SIGNAL_FILE_CAP is 24 and read_track_signal is called with it.
+        # Inheriting that here would silently lose every track past the 24th.
+        for i in range(1, 31):
+            self._write(f"Album/{i:02d}.flac")
+        tags = collectioninv.read_track_tags(self.root / "Album",
+                                             _StubMutagen())
+        self.assertEqual(len(tags), 30)
+
+    def test_max_files_caps_when_a_caller_asks(self):
+        for i in range(1, 11):
+            self._write(f"Album/{i:02d}.flac")
+        tags = collectioninv.read_track_tags(self.root / "Album",
+                                             _StubMutagen(), max_files=4)
+        self.assertEqual(len(tags), 4)
+
+    def test_an_unreadable_file_is_skipped_not_fatal(self):
+        self._write("Album/01.flac")
+        self._write("Album/02.flac")
+        tags = collectioninv.read_track_tags(
+            self.root / "Album", _StubMutagen(raise_on="02.flac"))
+        self.assertEqual([t[0] for t in tags], ["01.flac"])
+
+    def test_no_mutagen_means_no_index_rather_than_a_crash(self):
+        self._write("Album/01.flac")
+        self.assertEqual(
+            collectioninv.read_track_tags(self.root / "Album", None), [])
 
 
 if __name__ == "__main__":

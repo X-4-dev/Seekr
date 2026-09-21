@@ -564,6 +564,119 @@ def read_track_signal(album_dir: Path, MutagenFile,
         return [], []
     return titles, durations
 
+
+#: Tag keys per field, in preference order. Read out of what mutagen's
+#: format-sniffing loader actually exposes rather than assumed: ID3 frame
+#: names for MP3, Vorbis comment names for FLAC/Ogg, iTunes atoms for MP4.
+_TAG_KEYS = {
+    "title":  ("TIT2", "title", "\xa9nam"),
+    "artist": ("TPE1", "artist", "\xa9ART"),
+    "disc":   ("TPOS", "discnumber", "disk"),
+    "track":  ("TRCK", "tracknumber", "trkn"),
+}
+
+
+def _tag_first(tag_map, keys) -> Optional[str]:
+    """The first non-empty value among `keys`, as a stripped string."""
+    if not tag_map:
+        return None
+    for key in keys:
+        try:
+            value = tag_map.get(key)
+        except Exception:
+            value = None
+        if not value:
+            continue
+        first = value[0] if isinstance(value, (list, tuple)) else value
+        # MP4 disk/trkn are (number, total) tuples rather than "3/12" text.
+        if isinstance(first, (list, tuple)):
+            first = first[0] if first else None
+        text = str(first).strip() if first is not None else ""
+        if text:
+            return text
+    return None
+
+
+def _tag_number(tag_map, keys) -> Optional[int]:
+    """A track or disc number as an int. "3/12" is 3; anything unparseable
+    is None rather than 0 -- see the m041 note on nullability."""
+    text = _tag_first(tag_map, keys)
+    if not text:
+        return None
+    head = text.split("/", 1)[0].strip()
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def read_track_tags(album_dir: Path, MutagenFile,
+                    *, max_files: Optional[int] = None) -> list:
+    """Per-file tags for one album folder, as index rows.
+
+    Returns (relpath, title, track_artist, disc_no, track_no, duration_s)
+    sorted by relpath -- exactly the tuple `set_album_track_tags_bulk` takes.
+    `relpath` is POSIX and relative to `album_dir`, the same spelling
+    :func:`read_album_files` produces, because that identity is the join key
+    between `album_track_tags` and `album_files`. A test asserts it directly.
+
+    **This is the expensive one, and it is the same cost as
+    :func:`read_track_signal`** -- one mutagen open and one header decode per
+    audio file. Measured 2026-09-10 on the production collection: the track
+    signal was 87% of all per-folder work, 462ms per album against 57ms for
+    the sample-file tags, taking a full run from ~89min to ~10.5h over 24,916
+    folders. Only a caller that has been told to index may ask for it.
+
+    **Why this is not read_track_signal.** That function serves
+    identity-proof stage 3, and serves it correctly, by returning two
+    parallel lists of titles and durations. For an index it is wrong three
+    ways: nothing can be keyed back to a file, a file lacking either a title
+    or a duration is dropped (an index must still be able to PLAY it), and it
+    does not recurse into disc subdirectories the way the file manifest does.
+    It is also called with `TRACK_SIGNAL_FILE_CAP` (24), which would silently
+    lose every track past the 24th of an album. `max_files` here defaults to
+    None -- uncapped -- and no caller in the tree passes it.
+
+    Missing fields are None, never a placeholder. Duration comes from the
+    decoded audio header, not from TLEN, which is absent in practice.
+    """
+    if MutagenFile is None:
+        return []
+    out: list = []
+    for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.suffix.lower() not in MUSIC_EXTENSIONS:
+                continue
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                rel = path.relative_to(album_dir).as_posix()
+            except OSError:
+                continue
+            try:
+                handle = MutagenFile(str(path))
+            except Exception:
+                continue  # unreadable or undecodable: not an index row
+            if handle is None:
+                continue
+            tag_map = getattr(handle, "tags", None)
+            length = getattr(getattr(handle, "info", None), "length", 0) or 0
+            out.append((
+                rel,
+                _tag_first(tag_map, _TAG_KEYS["title"]),
+                _tag_first(tag_map, _TAG_KEYS["artist"]),
+                _tag_number(tag_map, _TAG_KEYS["disc"]),
+                _tag_number(tag_map, _TAG_KEYS["track"]),
+                int(round(length)) or None,
+            ))
+    out.sort(key=lambda t: t[0])
+    if max_files is not None:
+        out = out[:max_files]
+    return out
+
+
 def classify_id(value: str) -> str:
     v = value.strip()
     if not v:
