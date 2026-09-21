@@ -270,5 +270,70 @@ class CountTest(_ThinFixture):
         self.assertEqual(4, self.db.thin_artists_count(max_owned=1))
 
 
+class StaleWantedFlagTest(_ThinFixture):
+    """`wanted` survives being owned, so counting it raw is wrong.
+
+    set_owned deliberately preserves albums.wanted (so un-owning restores
+    the intent), and every queue query in db.py therefore reads
+    `wanted = 1 AND monitored = 1 AND owned = 0`. A bare SUM(al.wanted)
+    counts flags that no longer put anything on the queue.
+    """
+
+    def _artist_with_stale_flag(self) -> int:
+        aid = self._artist("Stale Flag")
+        kept, _gap = self._albums(aid, ["Kept", "Gap"])
+        # Want it, then own it — the order that leaves the flag behind.
+        self.db.set_album_wanted(kept, True)
+        self._own(kept)
+        return aid
+
+    def test_a_wanted_flag_on_an_owned_album_is_not_counted(self):
+        aid = self._artist_with_stale_flag()
+        (row,) = self.db.thin_artists(max_owned=1)
+        self.assertEqual(aid, row["id"])
+        self.assertEqual(
+            0, row["wanted_count"],
+            "an owned album's leftover wanted flag queues nothing, so the "
+            "'Already wanted' column must not report it",
+        )
+
+    def test_exclude_wanted_keeps_an_artist_whose_queue_is_empty(self):
+        """THE bug this class exists for. The checkbox reads 'Skip artists
+        with albums already wanted' — meaning already on the queue. An
+        artist whose only flag sits on an owned album has an empty queue,
+        and is exactly the artist this page is for."""
+        aid = self._artist_with_stale_flag()
+        self.assertIn(aid, self._ids(max_owned=1, exclude_wanted=True))
+
+    def test_a_genuinely_queued_album_still_counts(self):
+        """The guard must not swing the other way and count nothing."""
+        aid = self._artist("Really Queued")
+        kept, gap = self._albums(aid, ["Kept", "Gap"])
+        self._own(kept)
+        self.db.set_album_wanted(gap, True)
+        (row,) = self.db.thin_artists(max_owned=1)
+        self.assertEqual(1, row["wanted_count"])
+        self.assertNotIn(aid, self._ids(max_owned=1, exclude_wanted=True))
+
+    def test_an_unmonitored_wanted_album_is_not_counted_either(self):
+        """monitored = 0 is the other half of the queue predicate: the
+        downloader never sees the row, so it is not "already wanted".
+
+        Two gaps, so the artist still has something wantable and stays in
+        the result set -- otherwise wantable_count > 0 would drop it and
+        there would be no row to assert on.
+        """
+        aid = self._artist("Partly Monitored")
+        kept, gap_a, _gap_b = self._albums(aid, ["Kept", "Gap A", "Gap B"])
+        self._own(kept)
+        self.db.set_album_wanted(gap_a, True)
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET monitored = 0 WHERE id = ?",
+                         (gap_a,))
+        (row,) = self.db.thin_artists(max_owned=1)
+        self.assertEqual(1, row["wantable_count"])
+        self.assertEqual(0, row["wanted_count"])
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

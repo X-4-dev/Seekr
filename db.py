@@ -1391,7 +1391,18 @@ class Database:
                    COALESCE(SUM(al.owned), 0) AS owned_count,
                    SUM(CASE WHEN al.owned = 0 AND al.monitored = 1
                             THEN 1 ELSE 0 END) AS wantable_count,
-                   COALESCE(SUM(al.wanted), 0) AS wanted_count
+                   -- The full queue predicate, not a bare SUM(al.wanted).
+                   -- set_owned PRESERVES `wanted` across owning (so
+                   -- un-owning restores the intent), which leaves flags on
+                   -- owned rows that queue nothing -- and every other
+                   -- wanted query in this file reads
+                   -- `wanted = 1 AND monitored = 1 AND owned = 0` for
+                   -- exactly that reason. Counting the raw flag made
+                   -- exclude_wanted hide artists whose queue is empty,
+                   -- which is precisely the artist this page is for.
+                   SUM(CASE WHEN al.wanted = 1 AND al.owned = 0
+                                 AND al.monitored = 1
+                            THEN 1 ELSE 0 END) AS wanted_count
             FROM artists ar
             JOIN albums al ON al.artist_id = ar.id
             WHERE {' AND '.join(where)}
