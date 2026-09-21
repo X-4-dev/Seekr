@@ -10513,6 +10513,15 @@ class FillDiscographiesMarkupTest(_RouteFixture):
     2. An `hx-include` that pulls in a form holding the CSRF hidden input
        puts the session's token in the query string of a GET, where it
        lands in the access log, the proxy log and browser history.
+    3. The status panel sat BELOW a preview of up to fifty rows, so
+       submitting swapped a panel about two thousand pixels under the
+       button that was clicked -- nothing appeared to happen, and the
+       running badge, the progress counter and the Stop button were
+       off-screen for the whole run.
+    4. Four controls outerHTML-swapping one #thin-preview with no hx-sync:
+       two changes close together and the second response lands on a node
+       the first already replaced, so htmx throws and the preview is left
+       disagreeing with the filters.
     """
 
     class _Scan(HTMLParser):
@@ -10561,6 +10570,68 @@ class FillDiscographiesMarkupTest(_RouteFixture):
                         f"dereferences null and aborts DOM processing, "
                         f"killing every load trigger after it",
                     )
+
+    def test_the_status_panel_sits_above_the_preview(self):
+        """The submit button swaps #fill-result. With the preview's fifty
+        rows between the two, that swap happened far below the fold: the
+        operator pressed "Add to wanted" and saw nothing move, and the
+        running badge, the progress counter and the Stop button stayed
+        off-screen for the length of a run that can last hours.
+
+        Order in the document is the whole fix, which is why it is asserted
+        here -- a route test reads both panels and cannot tell that one is
+        unreachable from the other.
+        """
+        text, _seen = self._scan()
+        result = text.index('id="fill-result"')
+        preview = text.index('id="thin-preview"')
+        self.assertLess(
+            result, preview,
+            "the status panel must render before the preview, or the POST's "
+            "swap target is a screenful (or ten) below the submit button",
+        )
+
+    def test_the_preview_triggers_share_one_request_queue(self):
+        """Four controls GET the preview and each outerHTML-swaps the same
+        #thin-preview. Two changes close together and the second response
+        swaps a node the first already replaced: htmx 1.9.12 dereferences
+        null and throws, and the count on screen stops matching the filters
+        beside it -- the one thing this panel exists not to do.
+
+        Reproduced in a real browser: two filter changes 1500ms apart are
+        clean, the same two back-to-back throw. Not exotic at scale either,
+        since the grouped scan behind the preview takes most of a second on
+        a real library and the album-count field fires on a 400ms keyup.
+
+        The anchor must be the form: #thin-preview is replaced by every
+        swap, so a queue held there is a queue thrown away each time.
+        """
+        _text, seen = self._scan()
+        triggers = [(t, a) for t, a, _anc in seen
+                    if "thin-artists-preview" in a.get("hx-get", "")]
+        self.assertGreaterEqual(len(triggers), 4,
+                                "expected the filter controls plus the "
+                                "load-triggered preview div")
+        for tag, attrs in triggers:
+            with self.subTest(tag=tag, name=attrs.get("name")):
+                self.assertEqual(
+                    "#thin-filters:replace", attrs.get("hx-sync"),
+                    f"<{tag} name={attrs.get('name')!r}> GETs the preview "
+                    f"without joining the form's sync queue",
+                )
+
+    def test_the_submit_is_not_in_that_queue(self):
+        """`replace` aborts whatever is in flight. Putting the POST in the
+        same queue would let a stray keyup cancel the sweep the operator
+        just started."""
+        _text, seen = self._scan()
+        posts = [a for t, a, _anc in seen
+                 if a.get("hx-post") == "/ui/thin-artists"]
+        self.assertTrue(posts, "expected the sweep form")
+        for attrs in posts:
+            self.assertIsNone(attrs.get("hx-sync"),
+                              "the sweep POST must not be abortable by a "
+                              "preview request")
 
     def test_every_hx_include_selector_resolves(self):
         """An id/class selector that matches nothing is the same class of
