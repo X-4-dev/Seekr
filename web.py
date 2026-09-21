@@ -516,6 +516,15 @@ _spotify_panel = _ImportPanel("_spotify_status.html",
 # works through the refusal list while the next import runs.
 _ambiguous_add_panel = _ImportPanel("_ambiguous_add_status.html",
                                     extra_ctx={"added_name": "name"})
+# Fill discographies — the inward-facing counterpart to the importers above.
+# Its own lock, like every other panel: the per-source rate budget is enforced
+# at the lane pool (sources/_lanes.py), not here, so there is no reason to
+# make a member's sweep mutually exclusive with an admin's manual sync. The
+# empty-artists sweep takes _artist_sync_lock for historical reasons; this one
+# deliberately does not.
+_fill_panel = _ImportPanel("_fill_status.html",
+                           extra_ctx={"fill_total": "total",
+                                      "fill_max_owned": "max_owned"})
 # The Lock objects under their historical names — tests hold these.
 _lastfm_import_lock = _lastfm_panel.lock
 _lastfm_similar_import_lock = _lastfm_similar_panel.lock
@@ -2168,6 +2177,116 @@ def spotify_import(
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
 def partial_spotify_status(request: Request, poll: int = 0, seen: int = -1):
     return _spotify_panel.poll_response(request, poll, seen)
+
+
+# ---------------------------------------------------------------------------
+# Fill discographies
+#
+# Every importer above points outward — tags, charts, playlists, related
+# artists — and brings in artists the library does not have. This one points
+# inward: artists already owned, but represented by one or two albums.
+#
+# It imports nothing. sync already pulled each artist's whole discography into
+# `albums` with owned = 0, so the candidates are rows that exist; the "add" is
+# flipping albums.wanted. Naming that an import would be misleading about both
+# what it costs and what can go wrong.
+# ---------------------------------------------------------------------------
+
+#: Inclusive ceiling on the owned-albums threshold. 10 is well past useful —
+#: it is a guard on a hand-rolled POST, not a considered limit.
+_FILL_MAX_OWNED_CEILING = 10
+
+
+def _fill_filters(max_owned: int, genre_id: int,
+                  exclude_wanted: str) -> dict:
+    """Settle the three filter fields into thin_artists kwargs.
+
+    Shared by the preview and the sweep so the two cannot disagree: the
+    operator is shown a count by one and the run is built by the other, and a
+    drift between them is a lie about what is about to happen.
+
+    Every field falls back rather than 400s. These arrive from a form that may
+    have been open in a tab across a restart, and the fallbacks are all the
+    narrow reading — the cheap end of each axis.
+    """
+    if not 1 <= max_owned <= _FILL_MAX_OWNED_CEILING:
+        max_owned = 1
+    return {
+        "max_owned": max_owned,
+        # 0 is the select's "every genre" option and the unposted-field
+        # default; both mean no genre predicate at all.
+        "genre_id": genre_id if genre_id > 0 else None,
+        # Unchecked checkboxes aren't posted; the absent field must read as
+        # "no". Same parse as empty_artists_want's resync box.
+        "exclude_wanted": exclude_wanted.strip().lower()
+        in ("on", "true", "1", "yes"),
+    }
+
+
+@router.post("/ui/thin-artists", include_in_schema=False)
+def thin_artists_sweep(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    max_owned: int = Form(1),
+    genre_id: int = Form(0),
+    exclude_wanted: str = Form(""),
+    want_scope: str = Form("popular"),
+    popular_top_n: int = Form(0),
+    batch: int = Form(0),
+    csrf: str = Form(""),
+):
+    """Resolve the filters to a concrete artist list and sweep it.
+
+    The list is resolved HERE, not inside the background job: the operator was
+    shown a count for this filter set, and the job must act on the set that
+    count described rather than re-query a database the job itself is
+    mutating.
+    """
+    if not _csrf_value_ok(request, csrf):
+        return _fill_panel.error_response(
+            request, "Session expired — reload and try again.",
+        )
+    db = request.app.state.db
+    filters = _fill_filters(max_owned, genre_id, exclude_wanted)
+    # A stale form or a hand-rolled POST falls back to the cheaper scope
+    # rather than flooding the Wanted page off an unrecognised value.
+    scope = want_scope if want_scope in _EMPTY_WANT_SCOPES else "popular"
+    # Resolved here rather than down in want_popular_for_artist so the status
+    # panel can name the number it actually used.
+    top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(db)
+    # 0 (and anything negative) means "every match"; a positive number is a
+    # random sample of that size.
+    limit = batch if batch > 0 else None
+    rows = db.thin_artists(**filters, limit=limit, shuffle=limit is not None)
+    if not rows:
+        # Not an error in the run — an empty filter. Starting a sweep over
+        # nothing would render "processed 0 artists", which reads like the
+        # sweep failed rather than like the filters matched nobody.
+        return _fill_panel.error_response(
+            request,
+            "No artists match those filters — try a higher album count, "
+            "a different genre, or clear the wanted filter.",
+        )
+    ids = [row["id"] for row in rows]
+    sources = request.app.state.sources
+    return _fill_panel.start(
+        background_tasks, request,
+        {"total": len(ids), "max_owned": filters["max_owned"],
+         "want_scope": scope, "popular_top_n": top_n},
+        job=lambda progress: _run_empty_sweep(
+            sources, db, ids, resync=False, want_scope=scope,
+            popular_top_n=top_n, progress=progress,
+        ),
+        fail_log=f"fill-discographies sweep failed over {len(ids)} artists",
+    )
+
+
+@router.get("/ui/partials/thin-artists-status", include_in_schema=False)
+def partial_thin_artists_status(request: Request, poll: int = 0,
+                                seen: int = -1):
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _fill_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------

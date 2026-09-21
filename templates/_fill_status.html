@@ -1,0 +1,36 @@
+{% from "_import_progress.html" import progress_line, seen_param %}
+{# Fill-discographies sweep status — swap target for the form POST, the
+   page-load probe, and its own 2s poll while a run is active. Mirrors
+   _spotify_status.html; the summary half mirrors _empty_sweep_status.html,
+   because it is the same _run_empty_sweep summary dict.
+
+   This sweep can run for hours, so the progress line is not decoration:
+   it is the only thing separating "still working" from "wedged". #}
+<div id="fill-result"{% if running %} hx-get="/ui/partials/thin-artists-status?poll=1&amp;seen={{ seen_param(progress) }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    {# A rejected submit (stale CSRF, empty match set) while a run is active
+       shows its error here without losing the running panel. The poll 204s
+       until the count moves, so the message stays put meanwhile. #}
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <span class="badge running">Filling discographies…</span>
+    {{ progress_line(progress) }}
+    <p class="muted">
+      {%- if import_want_scope == 'all' %}Marking every unowned release wanted for each artist.
+      {%- else %}Gathering popular releases (top {{ import_popular_top_n }} tracks) for each artist.{% endif %}
+      Safe to navigate away — the result will be waiting here when you come back.</p>
+  {% elif error %}
+    <div class="error-box">{{ error }}</div>
+  {% elif summary %}
+    <div class="notice">
+      Processed {{ summary.processed }} artist{{ '' if summary.processed == 1 else 's' }}:
+      {{ summary.albums_wanted }} release{{ '' if summary.albums_wanted == 1 else 's' }} marked wanted,
+      {# Only the popular scope has a popularity step that can come up empty. #}
+      {% if summary.want_scope == 'popular' %}{{ summary.no_popularity }} with no popularity data, {% endif %}
+      {{ summary.errors }} error{{ '' if summary.errors == 1 else 's' }}.
+      {% if summary.want_scope == 'popular' %}Popularity was read from each artist's top {{ summary.popular_top_n }} tracks.{% endif %}
+      {% if summary.error_names %}
+      <p class="muted">Failed: {{ summary.error_names|map('display_name')|join(', ') }}</p>
+      {% endif %}
+    </div>
+  {% endif %}
+</div>

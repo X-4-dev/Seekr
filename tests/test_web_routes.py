@@ -9245,5 +9245,212 @@ class SweepProgressTest(unittest.TestCase):
         self.assertEqual(3, summary["albums_wanted"])
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FillDiscographiesSweepTest(_RouteFixture):
+    """POST /ui/thin-artists — resolve the filters to a concrete artist list,
+    then hand that list to the shared sweep loop through an import panel."""
+
+    def setUp(self):
+        super().setUp()
+        self.thin = []
+        for i in range(3):
+            aid = self._artist(f"Thin {i}", sid=f"thin-{i}")
+            self.db.upsert_albums(aid, [
+                {"title": f"Kept {i}", "year": 2000, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+                {"title": f"Gap {i}", "year": 2001, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+            ])
+            kept = next(r["id"] for r in self.db.get_albums_for_artist(aid)
+                        if r["title"] == f"Kept {i}")
+            self.db.set_owned(kept, True)
+            self.thin.append(aid)
+        # An artist with two owned albums: above the default threshold.
+        fat = self._artist("Fat", sid="fat")
+        self.db.upsert_albums(fat, [
+            {"title": t, "year": 2000, "thumb": None, "release_type": "Album",
+             "source": "discogs", "source_priority": 0,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": None}
+            for t in ("A", "B", "C")
+        ])
+        for title in ("A", "B"):
+            album = next(r["id"] for r in self.db.get_albums_for_artist(fat)
+                         if r["title"] == title)
+            self.db.set_owned(album, True)
+        self.fat = fat
+        # A fresh panel per test: the lock and last-run state are module
+        # globals, and a run left behind by one test would make the next
+        # one's start() refuse.
+        web._fill_panel = web._ImportPanel(
+            "_fill_status.html",
+            extra_ctx={"fill_total": "total", "fill_max_owned": "max_owned"},
+        )
+
+    def _post(self, **form):
+        body = {"csrf": "x", "max_owned": 1, "want_scope": "popular",
+                "popular_top_n": 5, "batch": 0, **form}
+        with patch.object(web, "_csrf_value_ok", return_value=True):
+            return self.client.post("/ui/thin-artists", data=body,
+                                    headers=_HEADERS)
+
+    def test_it_sweeps_exactly_the_artists_the_filters_match(self):
+        seen = {}
+
+        def _fake(sources, db, ids, **kw):
+            seen["ids"] = list(ids)
+            seen["kw"] = kw
+            return {"resync": False, "want_scope": "popular",
+                    "popular_top_n": 5, "processed": len(ids),
+                    "albums_synced": 0, "albums_wanted": 0,
+                    "no_popularity": 0, "errors": 0, "error_names": []}
+
+        with patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            r = self._post()
+        self.assertEqual(200, r.status_code)
+        self.assertEqual(sorted(self.thin), sorted(seen["ids"]))
+        self.assertNotIn(self.fat, seen["ids"])
+        self.assertFalse(seen["kw"]["resync"])
+
+    def test_a_random_batch_takes_a_subset_of_the_matches(self):
+        seen = {}
+
+        def _fake(sources, db, ids, **kw):
+            seen["ids"] = list(ids)
+            return {"resync": False, "want_scope": "popular",
+                    "popular_top_n": 5, "processed": len(ids),
+                    "albums_synced": 0, "albums_wanted": 0,
+                    "no_popularity": 0, "errors": 0, "error_names": []}
+
+        with patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            self._post(batch=2)
+        self.assertEqual(2, len(seen["ids"]))
+        for aid in seen["ids"]:
+            self.assertIn(aid, self.thin)
+
+    def test_a_junk_want_scope_falls_back_to_popular(self):
+        """A stale form or a hand-rolled POST must not flood the Wanted page
+        with every single and compilation in the library."""
+        seen = {}
+        with patch.object(web, "_run_empty_sweep",
+                          side_effect=lambda s, d, i, **kw: seen.update(kw)
+                          or {"resync": False, "want_scope": "popular",
+                              "popular_top_n": 5, "processed": 0,
+                              "albums_synced": 0, "albums_wanted": 0,
+                              "no_popularity": 0, "errors": 0,
+                              "error_names": []}):
+            self._post(want_scope="everything")
+        self.assertEqual("popular", seen["want_scope"])
+
+    def test_an_out_of_range_threshold_falls_back_to_one(self):
+        seen = {}
+
+        def _fake(sources, db, ids, **kw):
+            seen["ids"] = list(ids)
+            return {"resync": False, "want_scope": "popular",
+                    "popular_top_n": 5, "processed": 0, "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            self._post(max_owned=999)
+        # Clamped to 1, so the two-owned artist is still out.
+        self.assertNotIn(self.fat, seen["ids"])
+
+    def test_an_unticked_exclude_wanted_reads_as_false(self):
+        """An unchecked box posts nothing at all; the absent field must not
+        be read as 'on'."""
+        gap = next(r["id"] for r in self.db.get_albums_for_artist(self.thin[0])
+                   if r["title"] == "Gap 0")
+        self.db.set_album_wanted(gap, True)
+        seen = {}
+
+        def _fake(sources, db, ids, **kw):
+            seen["ids"] = list(ids)
+            return {"resync": False, "want_scope": "popular",
+                    "popular_top_n": 5, "processed": 0, "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            self._post()
+        self.assertIn(self.thin[0], seen["ids"])
+
+        with patch.object(web, "_run_empty_sweep", side_effect=_fake):
+            self._post(exclude_wanted="on")
+        self.assertNotIn(self.thin[0], seen["ids"])
+
+    def test_a_stale_csrf_token_starts_nothing(self):
+        with patch.object(web, "_csrf_value_ok", return_value=False):
+            with patch.object(web, "_run_empty_sweep") as sweep:
+                r = self.client.post(
+                    "/ui/thin-artists",
+                    data={"csrf": "stale", "max_owned": 1,
+                          "want_scope": "popular"},
+                    headers=_HEADERS,
+                )
+        sweep.assert_not_called()
+        self.assertIn("Session expired", r.text)
+
+    def test_matching_nothing_reports_it_instead_of_starting_a_run(self):
+        """Zero matches is a normal outcome of a narrow filter. Starting a
+        run over an empty list would render a 'sweep finished, 0 artists'
+        panel that reads like the filters were wrong rather than empty."""
+        with patch.object(web, "_run_empty_sweep") as sweep:
+            r = self._post(max_owned=1, genre_id=424242)
+        sweep.assert_not_called()
+        self.assertEqual(200, r.status_code)
+        self.assertIn("No artists match", r.text)
+
+    def test_a_second_submit_while_running_does_not_start_a_second_sweep(self):
+        web._fill_panel.lock.acquire()
+        try:
+            with patch.object(web, "_run_empty_sweep") as sweep:
+                r = self._post()
+            sweep.assert_not_called()
+            self.assertEqual(200, r.status_code)
+        finally:
+            web._fill_panel.lock.release()
+
+    def test_the_status_poll_204s_while_the_count_has_not_moved(self):
+        web._fill_panel.state = {
+            "summary": None, "error": None, "total": 3, "max_owned": 1,
+            "progress": {"done": 2, "total": 3, "label": "Beta"},
+        }
+        web._fill_panel.lock.acquire()
+        try:
+            same = self.client.get(
+                "/ui/partials/thin-artists-status?poll=1&seen=2",
+                headers=_HEADERS)
+            moved = self.client.get(
+                "/ui/partials/thin-artists-status?poll=1&seen=1",
+                headers=_HEADERS)
+        finally:
+            web._fill_panel.lock.release()
+        self.assertEqual(204, same.status_code)
+        self.assertEqual(200, moved.status_code)
+        self.assertIn("2 of 3", moved.text)
+        self.assertIn("Beta", moved.text)
+
+    def test_an_idle_panel_renders_the_last_run(self):
+        web._fill_panel.state = {
+            "summary": {"resync": False, "want_scope": "popular",
+                        "popular_top_n": 5, "processed": 12,
+                        "albums_synced": 0, "albums_wanted": 34,
+                        "no_popularity": 2, "errors": 0, "error_names": []},
+            "error": None, "total": 12, "max_owned": 1,
+        }
+        r = self.client.get("/ui/partials/thin-artists-status",
+                            headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertIn("12", r.text)
+        self.assertIn("34", r.text)
+        self.assertIn("no popularity data", r.text)
+
+
 if __name__ == "__main__":
     unittest.main()
