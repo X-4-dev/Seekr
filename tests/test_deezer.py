@@ -749,3 +749,36 @@ class SearchArtistsDetailTest(unittest.TestCase):
             rows = client.search_artists("savage")
         self.assertEqual([r["detail_parts"] for r in rows],
                          [["12 albums"], ["1 album"]])
+
+
+class CatalogSizeCoercionTest(unittest.TestCase):
+    """`(nb_album or 0, ...)` looks safe and is not: a non-integer is truthy,
+    survives the `or`, and then raises TypeError inside the sort — taking the
+    whole source out silently, because every caller logs and swallows.
+    MusicBrainz has already done this with `score`."""
+
+    _MIXED = {"data": [
+        {"id": 1, "name": "Savage", "nb_album": "12", "nb_fan": 3},
+        {"id": 2, "name": "Savage", "nb_album": 5, "nb_fan": 9},
+    ]}
+
+    def test_search_artists_ranks_a_stringified_count_rather_than_raising(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._MIXED):
+            rows = client.search_artists("savage")
+        self.assertEqual([r["source_artist_id"] for r in rows], ["1", "2"])
+
+    def test_resolve_artist_picks_the_bigger_catalogue_not_a_traceback(self):
+        client = _make_client()
+        clear_all_caches()
+        with patch.object(client, "get", return_value=self._MIXED):
+            self.assertEqual(client.resolve_artist("Savage"), 1)
+
+    def test_junk_ranks_as_zero_rather_than_above_a_real_count(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": [
+            {"id": 1, "name": "A", "nb_album": "many"},
+            {"id": 2, "name": "B", "nb_album": 3},
+        ]}):
+            rows = client.search_artists("a")
+        self.assertEqual([r["source_artist_id"] for r in rows], ["2", "1"])

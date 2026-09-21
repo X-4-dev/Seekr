@@ -155,6 +155,30 @@ def _duration_seconds(value) -> Optional[int]:
     return seconds if seconds > 0 else None
 
 
+def _catalog_size(r: dict) -> tuple[int, int]:
+    """Deezer's catalogue size for one hit, coerced, biggest first.
+
+    `(nb_album or 0, nb_fan or 0)` looks safe and is not: a non-integer is
+    truthy, so it survives the `or` and then raises `TypeError: '<' not
+    supported between 'str' and 'int'` inside the sort — taking the whole
+    source out with it, silently, because every caller of these two methods
+    logs and swallows. MusicBrainz has already done exactly this with
+    `score` (see `musicbrainz._search_score`, which exists for that reason),
+    so it is a shape this codebase has been bitten by rather than a
+    hypothetical.
+
+    One definition, because `resolve_artist` and `search_artists` both rank
+    by it and they must rank identically.
+    """
+    def _int(value) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    return (_int(r.get("nb_album")), _int(r.get("nb_fan")))
+
+
 def album_count_parts(doc: dict) -> list[str]:
     """Deezer's catalogue size as a one-item subtitle, or nothing.
 
@@ -300,9 +324,6 @@ class DeezerClient(BaseClient):
         if not results:
             return None
 
-        def _catalog_size(r: dict) -> tuple[int, int]:
-            return (r.get("nb_album") or 0, r.get("nb_fan") or 0)
-
         target = normalize_title(name)
         exact = [
             r for r in results
@@ -338,9 +359,6 @@ class DeezerClient(BaseClient):
         ) or {}
 
         results = data.get("data") or []
-
-        def _catalog_size(r: dict) -> tuple[int, int]:
-            return (r.get("nb_album") or 0, r.get("nb_fan") or 0)
 
         return [
             {
