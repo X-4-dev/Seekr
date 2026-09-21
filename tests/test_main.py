@@ -679,7 +679,9 @@ class SourceLookupTest(_MainFixture):
         main.sources = _FakeSources(
             discogs=_FakeClient(get_body={"id": 7, "name": "Band"}),
         )
-        self.assertEqual(main.lookup_discogs_artist(7), {"id": 7, "name": "Band"})
+        self.assertEqual(
+            main.lookup_discogs_artist(7),
+            {"id": 7, "name": "Band", "thumb": None, "detail_parts": []})
 
     def test_discogs_artist_404_on_empty(self):
         main.sources = _FakeSources(discogs=_FakeClient(get_body=None))

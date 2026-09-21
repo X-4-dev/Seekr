@@ -58,8 +58,10 @@ class ArtistLookupTest(unittest.TestCase):
     def test_a_musicbrainz_artist_comes_back_as_id_and_name(self):
         mb = _Client({f"/artist/{_MBID}": {"id": _MBID, "name": "Björk",
                                            "profile": "ignored"}})
-        self.assertEqual(sourcelookup.musicbrainz_artist(_Sources(mb), _MBID),
-                         {"id": _MBID, "name": "Björk"})
+        self.assertEqual(
+            sourcelookup.musicbrainz_artist(_Sources(mb), _MBID),
+            {"id": _MBID, "name": "Björk", "thumb": None,
+             "detail_parts": []})
 
     def test_a_missing_artist_is_None_not_an_exception(self):
         self.assertIsNone(
@@ -87,9 +89,11 @@ class ArtistLookupTest(unittest.TestCase):
         dc = _Client({"/artists/7": {"id": 7, "name": "B"}})
         srcs = _Sources(deezer=dz, discogs=dc)
         self.assertEqual(sourcelookup.deezer_artist(srcs, 7),
-                         {"id": 7, "name": "A"})
+                         {"id": 7, "name": "A", "thumb": None,
+                          "detail_parts": []})
         self.assertEqual(sourcelookup.discogs_artist(srcs, 7),
-                         {"id": 7, "name": "B"})
+                         {"id": 7, "name": "B", "thumb": None,
+                          "detail_parts": []})
 
 
 class DiscogsArtistSearchTest(unittest.TestCase):
@@ -221,3 +225,51 @@ class AlbumLookupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArtistLookupPresentationTest(unittest.TestCase):
+    """The Add page's result row needs a picture and a subtitle, and these are
+    the only three functions that fetch an artist by id. The keys are additive:
+    the scan's callers read "id" and "name" and are blind to the rest."""
+
+    def test_musicbrainz_carries_detail_parts_and_no_thumb(self):
+        mb = _Client({f"/artist/{_MBID}": {
+            "id": _MBID, "name": "Nirvana", "type": "Group",
+            "area": {"name": "United States"},
+            "disambiguation": "1980s Seattle grunge band",
+        }})
+        found = sourcelookup.musicbrainz_artist(_Sources(musicbrainz=mb), _MBID)
+        self.assertIsNone(found["thumb"])   # MB holds no artist images
+        self.assertEqual(found["detail_parts"],
+                         ["Group", "United States", "1980s Seattle grunge band"])
+
+    def test_discogs_carries_the_primary_thumb_and_no_detail(self):
+        dc = _Client({"/artists/125246": {
+            "id": 125246, "name": "Savage (2)",
+            "images": [{"type": "secondary", "uri150": "no.jpg"},
+                       {"type": "primary", "uri150": "yes.jpg"}],
+        }})
+        found = sourcelookup.discogs_artist(_Sources(discogs=dc), 125246)
+        self.assertEqual(found["thumb"], "yes.jpg")
+        self.assertEqual(found["detail_parts"], [])
+
+    def test_deezer_carries_a_thumb_and_an_album_count(self):
+        dz = _Client({"/artist/1424": {
+            "id": 1424, "name": "Savage", "picture_small": "s.jpg",
+            "nb_album": 12,
+        }})
+        found = sourcelookup.deezer_artist(_Sources(deezer=dz), 1424)
+        self.assertEqual(found["thumb"], "s.jpg")
+        self.assertEqual(found["detail_parts"], ["12 albums"])
+
+    def test_a_body_missing_every_optional_field_still_shapes(self):
+        # The keys must be present and typed even when the source says nothing:
+        # the template indexes them unconditionally.
+        dz = _Client({"/artist/1424": {"id": 1424, "name": "Bare"}})
+        found = sourcelookup.deezer_artist(_Sources(deezer=dz), 1424)
+        self.assertIsNone(found["thumb"])
+        self.assertEqual(found["detail_parts"], [])
+
+    def test_a_miss_is_still_none_and_carries_no_keys(self):
+        dz = _Client({})
+        self.assertIsNone(sourcelookup.deezer_artist(_Sources(deezer=dz), 1424))

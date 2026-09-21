@@ -48,6 +48,9 @@ import re
 from typing import Optional
 
 from matching import normalize_title, strip_disambiguation
+from sources.deezer import album_count_parts
+from sources.discogs import primary_image
+from sources.musicbrainz import artist_detail_parts
 
 log = logging.getLogger("seekr.sourcelookup")
 
@@ -91,25 +94,60 @@ def _shaped_artist(body: Optional[dict], id_key: str) -> Optional[dict]:
 # Artist lookups
 # ---------------------------------------------------------------------------
 
+def _with_presentation(shaped, body, *, thumb, detail_parts):
+    """Add the Add page's two presentation keys to a shaped artist.
+
+    Additive by design: `main.py`'s endpoints and `collectionscan`'s adapter
+    read "id" and "name" and are blind to the rest. A miss (`shaped is None`)
+    stays a miss and grows no keys — the caller's test is `if not found`,
+    and a dict is truthy.
+
+    Both keys are always present and always typed: `thumb` is a str or None,
+    `detail_parts` is a list that may be empty but is never None. The template
+    indexes them unconditionally.
+    """
+    if shaped is None:
+        return None
+    shaped["thumb"] = thumb(body) if thumb else None
+    shaped["detail_parts"] = detail_parts(body) if detail_parts else []
+    return shaped
+
+
 def musicbrainz_artist(sources, mb_id: str) -> Optional[dict]:
-    """The MusicBrainz artist with this MBID, or None if MB holds none."""
+    """The MusicBrainz artist with this MBID, or None if MB holds none.
+
+    `thumb` is always None — MB carries no artist images — and
+    `detail_parts` is what makes an MB row identifiable instead (see
+    `artist_detail_parts`).
+    """
     if not MB_UUID_RE.match(mb_id or ""):
         raise InvalidSourceId("Invalid MusicBrainz id")
     # MusicBrainzClient.get_strict already injects fmt=json.
-    return _shaped_artist(sources.musicbrainz.get_strict(f"/artist/{mb_id}"),
-                          id_key="id")
+    body = sources.musicbrainz.get_strict(f"/artist/{mb_id}")
+    return _with_presentation(
+        _shaped_artist(body, id_key="id"), body,
+        thumb=None, detail_parts=artist_detail_parts,
+    )
 
 
 def deezer_artist(sources, deezer_id: int) -> Optional[dict]:
     """The Deezer artist with this id, or None if Deezer holds none."""
-    return _shaped_artist(sources.deezer.get_strict(f"/artist/{int(deezer_id)}"),
-                          id_key="id")
+    body = sources.deezer.get_strict(f"/artist/{int(deezer_id)}")
+    return _with_presentation(
+        _shaped_artist(body, id_key="id"), body,
+        thumb=lambda b: b.get("picture_small") or b.get("picture_medium"),
+        detail_parts=album_count_parts,
+    )
 
 
 def discogs_artist(sources, discogs_id: int) -> Optional[dict]:
     """The Discogs artist with this id, or None if Discogs holds none."""
-    return _shaped_artist(
-        sources.discogs.get_strict(f"/artists/{int(discogs_id)}"), id_key="id")
+    body = sources.discogs.get_strict(f"/artists/{int(discogs_id)}")
+    return _with_presentation(
+        _shaped_artist(body, id_key="id"), body,
+        thumb=lambda b: (primary_image(b) or {}).get("uri150"),
+        detail_parts=None,
+    )
 
 
 def search_discogs_artist(sources, name: str) -> Optional[dict]:
