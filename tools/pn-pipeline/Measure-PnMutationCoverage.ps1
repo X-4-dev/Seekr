@@ -1,7 +1,18 @@
 <#
     .SYNOPSIS
-        Measures how much of the disk-headroom, quarantine-retry and condemned-sweep
-        behaviour the tests are actually watching.
+        Measures how much of the pipeline's behaviour the tests are actually watching.
+
+        SCOPE, kept honest: **213 mutations across 18 files** at 2.45.0 -- Quarantine,
+        Phases, Transfer, ClaimFlow, Start-PnPipeline, Disk, Claims, Batch, Config,
+        Invoke-PnCommand, Albums, Budget, Verify, State, AssembleState, ConfigReload,
+        pn-control.ps1 and Reconnect-PnConsole.ps1. It began as disk-headroom,
+        quarantine-retry and condemned-sweep only, and that description outlived the truth
+        by some margin; if you add mutations for another file, say so here.
+
+        KNOWN BLIND SPOT: `Private\ClaimsLocal.ps1` and `Private\ClaimsRemote.ps1` have no
+        mutations at all. They are the two hand-kept parallel implementations of the same
+        13 claim methods, so a divergence between them is exactly what nothing here would
+        catch -- and `ClaimContract.Tests.ps1` checks only that the methods EXIST on both.
 
     .DESCRIPTION
         A GREEN TEST THAT HAS NEVER BEEN RED IS AN ASSERTION ABOUT NOTHING.
@@ -92,9 +103,20 @@ $AS = Join-Path $mod 'Private\AssembleState.ps1'
 $PG = Join-Path $mod 'Private\Progress.ps1'
 $RL = Join-Path $mod 'Private\ConfigReload.ps1'
 $RC = Join-Path $mod 'Reconnect-PnConsole.ps1'
+# The two hand-kept parallel claim seams. They had NO mutations until 2.45.0, which made
+# them the one place a divergence between the seams could hide from both this harness and
+# the suite -- see tests\ClaimSeamParity.Tests.ps1, which is what kills most of these.
+$CLO = Join-Path $mod 'Private\ClaimsLocal.ps1'
+$CRE = Join-Path $mod 'Private\ClaimsRemote.ps1'
+$PT  = Join-Path $mod 'Private\PnTemp.ps1'
+$PE  = Join-Path $mod 'Private\PnErrors.ps1'
 $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
+# The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
+# ClaimsRemote mutations -- the pair that had no mutations at all before this version.
+$tParity = @((Join-Path $mod 'tests\ClaimSeamParity.Tests.ps1'))
+$tNew    = @((Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -168,11 +190,79 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
 $mutations = @(
+    # ---------------------------------------------------------- ClaimsLocal.ps1 / ClaimsRemote.ps1
+    # The seam pair. Killed by ClaimSeamParity.Tests.ps1, which asserts the two
+    # implementations return the SAME answers rather than merely both having the methods.
+    @{ F=$CLO; N='local commit verdict renamed'
+       From="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'COMMITTED' }"
+       To  ="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'DONE' }"; Tests=$tParity }
+    @{ F=$CLO; N='local owner check never finds a foreign marker'
+       From='    $foreign = @($markers | Where-Object { $_ -cne $mine })'
+       To  ='    $foreign = @()'; Tests=$tParity }
+    @{ F=$CLO; N='local owner marker match is case-insensitive'
+       From='$markers | Where-Object { $_ -cne $mine }'
+       To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tParity }
+    @{ F=$CRE; N='remote uncovered slot reads as claimed, not UNKNOWN'
+       From="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'UNKNOWN' }"
+       To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tParity }
+    # Anchored through the NEXT TWO LINES: `-Size 40` appears twice in this file (SlotStates
+    # and ClaimAlbums), and the pair below is what makes this one the SlotStates chunker.
+    @{ F=$CRE; N='remote sends every slot in one command'
+       From="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 40)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"
+       To  ="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 100000)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"; Tests=$tRemote }
+
+    # ---------------------------------------------------------- PnTemp.ps1 (2.45.0)
+    @{ F=$PT; N='temp sweep deletes anything, not just PN intermediates'
+       From='            if (-not (Test-PnAppTempIntermediate -Name $f.Name)) { continue }'
+       To  ='            if ($false) { continue }'; Tests=$tNew }
+    @{ F=$PT; N='temp sweep ignores the batch start time'
+       From='            if ($f.LastWriteTime -ge $OlderThan) { $result.Skipped++; continue }'
+       To  ='            if ($false) { $result.Skipped++; continue }'; Tests=$tNew }
+    @{ F=$PT; N='temp sweep runs while Platinum Notes is alive'
+       From='    if ($running) {'
+       To  ='    if ($false) {'; Tests=$tNew }
+    @{ F=$PT; N='temp roots enumerated rather than probed'
+       From='    foreach ($n in 0..16) {'
+       To  ='    foreach ($n in 0..0) {'; Tests=$tNew }
+
+    # ---------------------------------------------------------- PnErrors.ps1 (2.45.0)
+    @{ F=$PE; N='PN error index ignores the batch window'
+       From='                    if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
+       To  ='                    if ($false) { continue }'; Tests=$tNew }
+    @{ F=$PE; N='PN failures not scoped to the album that owns them'
+       From='        if ($k.StartsWith($prefix)) {'
+       To  ='        if ($true) {'; Tests=$tNew }
+    @{ F=$PE; N='DirectShow COMException treated as a permanent file fault'
+       From="        if (`$t -match 'CorruptFileException') {"
+       To  ="        if (`$t -match 'CorruptFileException|COMException') {"; Tests=$tNew }
+
+    # ---------------------------------------------------------- State.ps1 (2.45.0)
+    @{ F=$ST; N='repeat-reason detection ignores the previous reason'
+       From="            (`$n -gt 1 -and `$t.ContainsKey('Reason') -and [string]`$t['Reason'] -ceq [string]`$Reason)"
+       To  ='            $false'; Tests=$tNew }
+    @{ F=$ST; N='repeat-reason match is case-insensitive'
+       From="[string]`$t['Reason'] -ceq [string]`$Reason)"
+       To  ="[string]`$t['Reason'] -eq [string]`$Reason)"; Tests=$tNew }
+    @{ F=$ST; N='stale counter sweep has no age window'
+       From='        if ($f.LastWriteTime -ge $cut) { $result.Kept++; continue }'
+       To  ='        if ($false) { $result.Kept++; continue }'; Tests=$tNew }
+
+    # ---------------------------------------------------------- Batch.ps1 (2.45.0)
+    @{ F=$BT; N='abandoned marker never written'
+       From='    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) } catch { }'
+       To  =''; Tests=$tNew }
+    @{ F=$BT; N='abandoned backfill never runs, losing legacy abandonments'
+       From='    Initialize-PnAbandonedIndex -Config $Config'
+       To  =''; Tests=$tNew }
+    @{ F=$BT; N='a stale abandoned marker is trusted over the manifest'
+       From='        if ($null -eq $m -or -not $m.Abandoned) {'
+       To  ='        if ($false) {'; Tests=$tNew }
+
     # ---------------------------------------------------------- Quarantine.ps1
     @{ F=$Q; N='attempt key not composite';       From='return "quarantine|$RelPath"'; To='return $RelPath' }
     @{ F=$Q; N='max default not 2';               From='    if ($n -lt 1) { return 2 }'; To='    if ($n -lt 1) { return 5 }' }
@@ -225,7 +315,7 @@ $mutations = @(
 
     # -------------------------------------------------------------- Phases.ps1
     @{ F=$P; N='retry-source seed dropped';       From='        if ($srcName -eq $script:PnRetrySource -and'; To='        if ($false -and' }
-    @{ F=$P; N='-Permanent still counts';         From='    if (-not $Permanent) {'; To='    if ($true) {' }
+    @{ F=$P; N='-Permanent still counts';         From='    $isPermanent = [bool]$Permanent'; To='    $isPermanent = $true' }
     @{ F=$P; N='verdict never written';           From='    Write-PnQuarantineVerdict -Config $Config -Path $base -Verdict ([PSCustomObject]@{'; To='    $null = ([PSCustomObject]@{' }
     @{ F=$P; N='sweep is not wrapped in Housekeep'
        From="    try { Invoke-PnCondemnedSweep -Config `$Config -Manifest `$Manifest | Out-Null }`n    catch {"

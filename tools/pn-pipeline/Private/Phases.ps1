@@ -687,6 +687,9 @@ function Invoke-PnPullPhase {
                 }
                 elseif ($v -eq 'CEDED') {
                     Set-PnAlbumCeded -Config $Config -Manifest $Manifest -Album $a -Reason 'its claim was released to another pipeline before it could be committed'
+                    # Another pipeline owns it now, so this box's pull counter for it guards
+                    # nothing and would strand for ever. See the note in Invoke-PnPullFailure.
+                    Clear-PnAttempt -Config $Config -Key (Get-PnPullAttemptKey -Source $src -RelPath $a.RelPath)
                 }
                 else {
                     $chunkFailed[[string]$src] = $true
@@ -1205,6 +1208,35 @@ function Invoke-PnCollectPhase {
     $anyOutput = @(Get-ChildItem -LiteralPath $Config.PnOutputDir -File -Recurse -Filter '*_pn.*' -ErrorAction SilentlyContinue)
     $expected  = [int](@($Manifest.Albums | Where-Object { $_.Status -eq 'pending' } |
                          Measure-Object -Property TrackCount -Sum).Sum)
+
+    # WHAT PLATINUM NOTES ITSELF SAID, read ONCE for the whole phase and consulted per
+    # album below. Bounded to this batch, and entirely best-effort: a log that is missing,
+    # locked or unparseable leaves Collect behaving exactly as it did before. See
+    # Private/PnErrors.ps1.
+    $pnFailures = $null
+    try {
+        $since = $null
+        if ($Manifest.CreatedUtc) {
+            try { $since = [datetime]::Parse([string]$Manifest.CreatedUtc, [Globalization.CultureInfo]::InvariantCulture,
+                                             [Globalization.DateTimeStyles]::RoundtripKind) } catch { $since = $null }
+        }
+        $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since
+    }
+    catch { $pnFailures = $null }
+
+    # A LICENCE FAILURE IS NOT 40 BAD ALBUMS. PN refusing to process looks, album by album,
+    # exactly like every album being defective -- and would quarantine the lot, spending a
+    # retry on each simultaneously. Systemic instead: the batch is untouched and resumes
+    # once the licence is fixed.
+    if ($null -ne $pnFailures -and $pnFailures.Licensing -and $anyOutput.Count -eq 0) {
+        Add-PnPendingAlert -Config $Config -Message (
+            "Platinum Notes logged a LICENSING failure during batch $($Manifest.BatchId) and produced no output. " +
+            "Check its activation (it is per-user, and DPAPI-protected activation data does not survive a " +
+            "password change on the pipeline account). The batch is held, not abandoned.")
+        return (New-PnPhaseResult -Success $false -Outcome 'systemic' `
+            -Message 'Platinum Notes logged a licensing failure and mastered nothing; the batch is held')
+    }
+
     if ($expected -gt 0 -and $anyOutput.Count -eq 0) {
         # Not one output anywhere means PN's output folder or mirroring changed.
         return (New-PnPhaseResult -Success $false -Outcome 'systemic' `
@@ -1223,9 +1255,27 @@ function Invoke-PnCollectPhase {
         $found     = @(Get-ChildItem -LiteralPath $outDir -File -Filter '*_pn.*' -ErrorAction SilentlyContinue)
 
         if ($found.Count -lt $a.TrackCount) {
-            Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
-                -Source $albSource `
-                -Reason "expected $($a.TrackCount) output(s), found $($found.Count)"
+            # ASK PN WHY BEFORE GUESSING. "expected 12, found 11" is the same sentence for a
+            # transient crash and for a track that can never be decoded, and the difference
+            # is one wasted mastering pass plus, at the end of it, a deleted album.
+            $why  = "expected $($a.TrackCount) output(s), found $($found.Count)"
+            $perm = $false
+            if ($null -ne $pnFailures) {
+                $inDir = @(Get-PnAppAlbumFailure -Index $pnFailures `
+                               -StagedDir ([System.IO.Path]::Combine($Config.PnInputDir, $stageRel)))
+                if (@($inDir).Count -gt 0) {
+                    $why  = "$why. " + (Format-PnAppAlbumFailureReason -Failures $inDir)
+                    $perm = $true
+                }
+            }
+            if ($perm) {
+                Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                    -Source $albSource -Permanent -Reason $why
+            }
+            else {
+                Move-PnAlbumToFailed -Config $Config -Manifest $Manifest -RelPath $a.RelPath `
+                    -Source $albSource -Reason $why
+            }
             continue
         }
 
@@ -1670,6 +1720,45 @@ function Invoke-PnHousekeepPhase {
             -Message "condemned sweep failed: $($_.Exception.Message)"
     }
 
+    # PLATINUM NOTES' OWN LEFTOVERS. Same rule as the condemned sweep above: hung off this
+    # phase because PN is demonstrably not running and the trees are already empty, wrapped
+    # so it can never fail a batch. Bounded by the batch's own start, so nothing written
+    # during this batch is touched. See Private/PnTemp.ps1 for why this is the pipeline's
+    # problem: the leak lands on the volume Test-PnDiskHeadroom measures.
+    try {
+        $since = $null
+        if ($Manifest.CreatedUtc) {
+            try { $since = ([datetime]::Parse([string]$Manifest.CreatedUtc)).ToLocalTime() } catch { $since = $null }
+        }
+        $t = Invoke-PnAppTempSweep -Config $Config -OlderThan $since
+        if ($t.Swept -gt 0) {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId -Message (
+                "swept $($t.Swept) abandoned Platinum Notes temp file(s), $([math]::Round($t.Bytes/1GB,2))GB reclaimed")
+        }
+        elseif ($t.Skipped -gt 0 -and $t.Reason -eq '') {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId -Message (
+                "$($t.Skipped) Platinum Notes temp file(s) left in place (too recent, or still held)")
+        }
+    }
+    catch {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
+            -Message "Platinum Notes temp sweep failed: $($_.Exception.Message)"
+    }
+
+    # THE BRACES for the retry counters (Private/State.ps1). Every give-up path clears its
+    # own since 2.45.0; this catches the ones whose owner never got the chance.
+    try {
+        $s = Invoke-PnStaleAttemptSweep -Config $Config
+        if ($s.Removed -gt 0) {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId `
+                -Message "swept $($s.Removed) stale retry counter(s) from the state directory"
+        }
+    }
+    catch {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `
+            -Message "stale counter sweep failed: $($_.Exception.Message)"
+    }
+
     # A retired batch must not leave a progress file behind, or `watch` shows a stale bar
     # from the batch before while the next one is still assembling.
     Clear-PnProgress -Config $Config
@@ -1761,8 +1850,14 @@ function Move-PnAlbumToFailed {
     $qBytes  = [long]0
     if ($null -ne $mAlb) { $qTracks = [int]$mAlb.TrackCount; $qBytes = [long]$mAlb.Bytes }
 
+    # A PLAIN BOOL, not the switch. $Permanent is a [switch]; assigning to one replaces the
+    # SwitchParameter with a bool and works, but silently changes a variable's type
+    # mid-function, which is the shape of trap this codebase keeps paying for. The repeat-
+    # reason promotion below sets this instead, and the verdict is written from it.
+    $isPermanent = [bool]$Permanent
+
     $attempts = 0
-    if (-not $Permanent) {
+    if (-not $isPermanent) {
         $qKey     = Get-PnQuarantineAttemptKey -RelPath $RelPath
         $qRelease = Get-PnAlbumRelease -TrackCount $qTracks -Bytes $qBytes
 
@@ -1775,7 +1870,32 @@ function Move-PnAlbumToFailed {
             (Get-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease) -lt 1) {
             Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease | Out-Null
         }
-        $attempts = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease
+        $attempts = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease -Reason $Reason
+
+        # AN IDENTICAL REASON TWICE IS EVIDENCE, and acting on it is the general form of the
+        # MAX_PATH rule two hundred lines above: "retrying it could only fail identically".
+        #
+        # ONLY WHEN THERE IS A PASS LEFT TO SAVE, and the arithmetic matters. At the default
+        # MaxQuarantineAttempts = 2 the second quarantine ALREADY condemns the album, and
+        # the pass this rule exists to prevent was spent before that quarantine was written
+        # -- so promoting here would save nothing and would only relabel the operator's
+        # "2 quarantine(s) against a budget of 2" as a permanence they cannot act on.
+        # (CondemnedSweep.Tests.ps1's end-to-end case is what caught that.) The guard below
+        # keeps this silent under the default and useful under a larger budget.
+        #
+        # WHAT ACTUALLY SAVES THE FIRST WASTED PASS IS COLLECT READING PN'S OWN ERROR LOG
+        # (Private/PnErrors.ps1), which marks the album permanent at the FIRST quarantine
+        # because PN named the file. This rule is the backstop for the classes that log
+        # names nothing about, and for deployments running a budget of three or more.
+        $qMax = Get-PnMaxQuarantineAttempts -Config $Config
+        if ((Test-PnAttemptReasonRepeated) -and $attempts -lt $qMax) {
+            $isPermanent = $true
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'quarantine' -Batch $Manifest.BatchId `
+                -Album $RelPath -Message (
+                    "failed for the same reason twice, so retrying cannot help: marked permanent after " +
+                    "$attempts of $qMax quarantine(s), saving $($qMax - $attempts) further Platinum Notes " +
+                    "pass(es). Reason: $Reason")
+        }
     }
 
     # SELF-DESCRIBING, because manifests retire and both the retry source and the sweep
@@ -1787,7 +1907,7 @@ function Move-PnAlbumToFailed {
         Source         = $srcName
         BatchId        = [string]$Manifest.BatchId
         Reason         = $Reason
-        Permanent      = [bool]$Permanent
+        Permanent      = $isPermanent
         Attempts       = $attempts
         QuarantinedUtc = (Get-Date).ToUniversalTime().ToString('o')
     })

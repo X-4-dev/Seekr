@@ -913,6 +913,23 @@ function Invoke-PnPullFailure {
         Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($Album.RelPath)"
     }
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $Album.RelPath -Source $src -Status 'quarantined'
+
+    # THE COUNTER HAS NOTHING LEFT TO GUARD, so it must not be left behind.
+    #
+    # An exhausted counter excludes this album from every future batch (Batch.ps1's
+    # per-album filter) -- which is exactly right while the album is still sitting in
+    # CompletedPath. By the time control reaches here it is NOT: it has been moved to
+    # .pn-failed, released back to the stack, or skipped outright. The stack-side move is
+    # what excludes it now.
+    #
+    # Leaving it was not merely untidy. Test-PnAnyAttemptRecorded is ONE directory listing
+    # standing in for a per-album MD5 and Test-Path over the whole source, and its premise
+    # is that the state directory is empty on a healthy pipeline. A single stranded counter
+    # falsifies that for ever, and nothing sweeps StateDir. MEASURED 2026-09-21 over 3,000
+    # albums: 2.28 ms per Assemble poll with an empty StateDir, 5,394 ms with one stranded
+    # file -- a 2,365x penalty, every poll, until somebody deleted StateDir by hand (which
+    # is the redeploy step, and takes the pipeline token with it).
+    Clear-PnAttempt -Config $Config -Key $pullKey
     return ''
 }
 

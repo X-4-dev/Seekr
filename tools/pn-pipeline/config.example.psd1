@@ -259,6 +259,34 @@
     HeartbeatStaleMinutes = 30
     LogRetentionDays     = 30
 
+    # ---- Platinum Notes' own files -------------------------------------------------
+    #
+    # Where PN writes its trace log. Leave it unset and the pipeline looks beside
+    # PnExePath, then under %LOCALAPPDATA% and %APPDATA%. Set it if PN is configured to
+    # log somewhere else.
+    #
+    # WHAT IT BUYS. Collect's only diagnosis for a short album used to be a count against
+    # a count -- "expected 12 output(s), found 11" -- which reads the same for a transient
+    # PN crash and for a track PN can never decode. PN names the file and the reason in
+    # this log at the same moment. With it, an undecodable or corrupt track is quarantined
+    # PERMANENTLY with the real reason instead of costing a second full mastering pass
+    # (measured: 179 such events over 35 albums in five months, every one retried once
+    # before the album was condemned). Without it, everything behaves exactly as before.
+    # PnErrorLogPath = 'C:\Users\you\AppData\Local\Programs\Mixed In Key\Platinum Notes 10\PlatinumNotesErrorLog.xml'
+    #
+    # PN decodes each track to an uncompressed intermediate in its own temp directory and
+    # does not always manage to delete it -- measured, 338 files and 15-25GB left behind
+    # over five months, on the SAME VOLUME as the staging trees. Test-PnDiskHeadroom sizes
+    # every batch against that volume's FREE space, so the leak silently shrinks every
+    # future batch and reads as "batches stop short of BatchTargetTracks". Housekeep now
+    # sweeps files older than the batch that just finished, and only while PN is not
+    # running. Set to $false to turn that off.
+    # PnTempSweep = $true
+    #
+    # Where to look for it. Unset means %LOCALAPPDATA%\Temp, including the numbered
+    # per-session subdirectories Terminal Services creates.
+    # PnTempRoot = 'C:\Users\you\AppData\Local\Temp'
+
     # How long Ship waits before looking a second time at a mastered output directory that
     # did not answer, before giving up and quarantining the album. The fault this exists
     # for was momentary -- a directory unreadable for an instant, present again afterwards

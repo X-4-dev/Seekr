@@ -348,16 +348,39 @@ and kills the pipeline mid-batch**. The two are not the same thing.
 
 ## Daily use
 
+**Use `pn-control.ps1`, not the raw commands below.** It manages the watcher **process**
+and the flags **together**; `pn-pipeline.ps1 enable`/`disable` only write a flag file and
+neither starts nor stops anything, so `Enabled True` with a dead watcher looks exactly
+like a healthy idle pipeline. `DEPLOY.md` §Day-to-day is the operational reference and is
+kept current; this section covers only the raw commands it wraps.
+
+```powershell
+.\pn-control.ps1 start              # enable, and make sure a watcher is actually running
+.\pn-control.ps1 stop               # finish the BATCH in flight, then stop -- and wait for it
+.\pn-control.ps1 stop -Phase        # stop when the current PHASE returns, holding the batch
+.\pn-control.ps1 stop -Now          # disable and kill immediately
+.\pn-control.ps1 status             # flags, batch, whether a watcher is alive, heartbeat, verdict
+.\pn-control.ps1 watch              # live view (Ctrl+C stops watching, never the pipeline)
+```
+
+The raw commands, which the above wrap:
+
 ```powershell
 .\pn-pipeline.ps1 status            # enabled? which batch, which phase, how many albums
-.\pn-pipeline.ps1 enable            # start processing
-.\pn-pipeline.ps1 disable           # stop; the loop then does nothing at all, no network
+.\pn-pipeline.ps1 enable            # set the flag ONLY -- starts no process
+.\pn-pipeline.ps1 disable           # clear the flag ONLY -- stops no process
 .\pn-pipeline.ps1 drain             # finish the batch in flight, then exit cleanly
 .\pn-pipeline.ps1 drain -Phase      # exit when the current phase returns, holding the batch
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
 .\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
+
+> **`disable` together with a pending stop never exits.** A disabled watcher never reaches
+> the drain check, so it sleeps for ever. `pn-control.ps1 stop` refuses to request one on a
+> disabled pipeline, and `status` reports `STUCK` rather than promising an exit that cannot
+> come. `enable` **clears** a pending stop, so re-enabling is not the way out of it: it
+> takes `start` then `stop` again, or `stop -Now`.
 
 **Quarantined albums now retry themselves.** When Collect or Ship gives up on an album it
 *quarantines that album* — both halves saved under `failed\<batch>\<album>\`, beside a
@@ -594,10 +617,30 @@ folders rather than artist folders, or move while `pn-control.ps1 status` shows 
 ## Tests
 
 ```powershell
-powershell.exe -NoProfile -Command "Invoke-Pester tools\pn-pipeline\tests"
+powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester tools\pn-pipeline\tests"
 ```
 
-No Platinum Notes, no desktop and no network required: both seams have mocks.
+No Platinum Notes, no desktop and no network required: both seams have mocks. Expect
+**1,050 passed, 0 failed — and 0 skipped**.
+
+> **`Skipped` is the number to read, not just `Failed`.** 60 tests across six files run the
+> real claim and ship shell commands through **Git Bash**, and they are the only
+> behavioural coverage of the production (WinSCP) claim seam — whose 13 methods are
+> otherwise kept in step with the Local seam by hand. Without Git for Windows they skip,
+> the run still says `Failed: 0`, and it reads as a pass. The suite prints
+> `WARNING: Git Bash not found` when that happens; install Git and run it again.
+>
+> Run it under **Windows PowerShell 5.1**, not pwsh 7 — four child-process tests fail
+> under 7 for launcher reasons that have nothing to do with the code.
+
+**End-to-end scripts**, which need a real server and are run by hand:
+
+| Script | Proves |
+| --- | --- |
+| `verify-claims.ps1` | two pipelines racing for the same albums claim disjoint sets |
+| `verify-multisource.ps1` | a batch assembled and pulled across several download stacks |
+| `verify-fleet-gather.ps1` | the Seekr registry drives which stacks are gathered from |
+| `verify-ship-rename.ps1` | Ship's temp-then-rename lands albums atomically at the destination |
 
 ### Mutation coverage
 
