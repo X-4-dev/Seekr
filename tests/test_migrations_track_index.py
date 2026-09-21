@@ -102,3 +102,77 @@ class AlbumTrackTagsSchemaTest(unittest.TestCase):
                 "SELECT COUNT(*) FROM album_track_tags").fetchone()[0],
             1,
         )
+
+
+class TrackSearchTriggerTest(unittest.TestCase):
+    """m042's triggers. They exist instead of Python-side refresh calls for
+    the reason m021 gives about album_search: a trigger cannot be forgotten
+    by a writer added later."""
+
+    def _hits(self, conn, match):
+        return [r["rowid"] for r in conn.execute(
+            "SELECT rowid FROM track_search WHERE track_search MATCH ?",
+            (match,))]
+
+    def test_insert_indexes_the_row(self):
+        conn = _conn()
+        _tag(conn)
+        self.assertEqual(len(self._hits(conn, '"Everything"')), 1)
+
+    def test_the_album_and_artist_are_indexed_alongside_the_title(self):
+        conn = _conn()
+        _tag(conn)
+        self.assertEqual(len(self._hits(conn, '"Kid A"')), 1)
+        self.assertEqual(len(self._hits(conn, '"Radiohead"')), 1)
+
+    def test_delete_removes_the_row(self):
+        conn = _conn()
+        _tag(conn)
+        conn.execute("DELETE FROM album_track_tags WHERE album_id = 10")
+        self.assertEqual(self._hits(conn, '"Everything"'), [])
+
+    def test_the_cascade_from_albums_also_clears_the_index(self):
+        # The FK cascade fires the row-level AFTER DELETE trigger, so the FTS
+        # must not be left holding rows for a deleted album.
+        conn = _conn()
+        _tag(conn)
+        conn.execute("DELETE FROM albums WHERE id = 10")
+        self.assertEqual(self._hits(conn, '"Everything"'), [])
+
+    def test_updating_the_title_reindexes(self):
+        conn = _conn()
+        _tag(conn)
+        conn.execute(
+            "UPDATE album_track_tags SET title = 'Idioteque' "
+            "WHERE album_id = 10"
+        )
+        self.assertEqual(self._hits(conn, '"Everything"'), [])
+        self.assertEqual(len(self._hits(conn, '"Idioteque"')), 1)
+
+    def test_renaming_the_album_reindexes_its_tracks(self):
+        # Denormalised columns go stale on a rename; m021 solves exactly this
+        # for album_search and this mirrors it.
+        conn = _conn()
+        _tag(conn)
+        conn.execute("UPDATE albums SET title = 'Amnesiac' WHERE id = 10")
+        self.assertEqual(self._hits(conn, '"Kid A"'), [])
+        self.assertEqual(len(self._hits(conn, '"Amnesiac"')), 1)
+
+    def test_renaming_the_artist_reindexes_their_tracks(self):
+        # track_artist is deliberately something else: it is the FILE's own
+        # tag, and renaming the library's artist row must NOT rewrite it —
+        # nothing retagged the file. Leaving it as 'Radiohead' would make
+        # this assertion pass or fail on the wrong column.
+        conn = _conn()
+        _tag(conn, track_artist="Thom Yorke")
+        conn.execute("UPDATE artists SET name = 'On A Friday' WHERE id = 1")
+        self.assertEqual(self._hits(conn, '"Radiohead"'), [])
+        self.assertEqual(len(self._hits(conn, '"On A Friday"')), 1)
+        # The file's own tag is untouched by the library rename.
+        self.assertEqual(len(self._hits(conn, '"Thom Yorke"')), 1)
+
+    def test_a_null_title_indexes_as_empty_rather_than_failing(self):
+        conn = _conn()
+        _tag(conn, title=None, track_artist=None)
+        # Still findable by its album, which is the point of denormalising.
+        self.assertEqual(len(self._hits(conn, '"Kid A"')), 1)

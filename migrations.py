@@ -1880,6 +1880,98 @@ def _m041_album_track_tags(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 042: FTS5 over the track index
+#
+# Same tokenizer and the same trigger-maintained shape as m021's
+# `album_search`, for the reason m021 states: a trigger fires whatever wrote
+# the row, so a writer added later cannot forget to reindex.
+#
+# `rowid` mirrors album_track_tags' implicit rowid. FTS5 has no composite
+# rowid, and (album_id, relpath) is a composite, so the implicit one is the
+# only handle -- which is also why the writer must DELETE-then-plain-INSERT
+# rather than INSERT OR REPLACE: a replace reuses the row without firing the
+# delete trigger unless recursive_triggers is on, and the FTS would drift.
+#
+# (A foreign-key CASCADE from `albums` DOES fire the row-level AFTER DELETE
+# trigger even at recursive_triggers=0 -- verified against SQLite directly,
+# not assumed -- so dropping an album clears its FTS rows too.)
+#
+# `album_title` and `artist_name` are denormalised at write time so a track
+# can be found by the album or artist it belongs to. Denormalised means
+# staleable, so the two UPDATE triggers on `albums`/`artists` re-index a
+# renamed album's or artist's tracks -- bounded by the OWNED albums an artist
+# has, because nothing else is ever indexed.
+#
+# No backfill: album_track_tags is created empty one migration earlier, so
+# there is nothing yet to index.
+# ---------------------------------------------------------------------------
+
+
+def _m042_track_search(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS track_search USING fts5(
+            title,
+            track_artist,
+            album_title,
+            artist_name,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS track_search_ai
+        AFTER INSERT ON album_track_tags BEGIN
+            INSERT INTO track_search
+                (rowid, title, track_artist, album_title, artist_name)
+            VALUES (
+                new.rowid,
+                COALESCE(new.title, ''),
+                COALESCE(new.track_artist, ''),
+                COALESCE((SELECT title FROM albums WHERE id = new.album_id), ''),
+                COALESCE((SELECT ar.name FROM albums al
+                            JOIN artists ar ON ar.id = al.artist_id
+                           WHERE al.id = new.album_id), '')
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_ad
+        AFTER DELETE ON album_track_tags BEGIN
+            DELETE FROM track_search WHERE rowid = old.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_au
+        AFTER UPDATE OF title, track_artist ON album_track_tags BEGIN
+            UPDATE track_search
+               SET title        = COALESCE(new.title, ''),
+                   track_artist = COALESCE(new.track_artist, '')
+             WHERE rowid = new.rowid;
+        END;
+
+        -- Scoped `OF title, artist_id` so the hot-path album writes (owned,
+        -- wanted, monitored, path, updated_at) cost nothing, exactly as m021
+        -- scopes its own albums trigger.
+        CREATE TRIGGER IF NOT EXISTS track_search_album_au
+        AFTER UPDATE OF title, artist_id ON albums BEGIN
+            UPDATE track_search
+               SET album_title = COALESCE(new.title, ''),
+                   artist_name = COALESCE((SELECT name FROM artists
+                                            WHERE id = new.artist_id), '')
+             WHERE rowid IN (SELECT rowid FROM album_track_tags
+                              WHERE album_id = new.id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS track_search_artist_au
+        AFTER UPDATE OF name ON artists BEGIN
+            UPDATE track_search
+               SET artist_name = COALESCE(new.name, '')
+             WHERE rowid IN (SELECT t.rowid FROM album_track_tags t
+                               JOIN albums a ON a.id = t.album_id
+                              WHERE a.artist_id = new.id);
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1925,6 +2017,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
      _m039_worker_identity_and_departure, False),
     ("040_album_scan_signatures", _m040_album_scan_signatures, False),
     ("041_album_track_tags", _m041_album_track_tags, False),
+    ("042_track_search", _m042_track_search, False),
 ]
 
 
