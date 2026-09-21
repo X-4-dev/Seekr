@@ -36,7 +36,7 @@
     <li><label>
       <input type="radio" name="target_mb_id" value="{{ c.mb_id }}"
              {{ "checked" if loop.first else "" }}>
-      <a href="https://musicbrainz.org/artist/{{ c.mb_id }}" target="_blank"
+      <a href="{{ source_artist_url('musicbrainz', c.mb_id) }}" target="_blank"
          rel="noopener noreferrer">{{ c.name }}</a>
       {% if c.disambiguation %}<em>({{ c.disambiguation }})</em>{% endif %}
     </label></li>

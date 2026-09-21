@@ -12,7 +12,7 @@
       {{ r.pointed_by }} of your artists
     </span>
     {% if r.mbid %}
-    <a class="rec__ext" href="https://musicbrainz.org/artist/{{ r.mbid }}"
+    <a class="rec__ext" href="{{ source_artist_url('musicbrainz', r.mbid) }}"
        target="_blank" rel="noopener">MusicBrainz ↗</a>
     {% endif %}
   </div>
