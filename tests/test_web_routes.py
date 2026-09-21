@@ -4191,7 +4191,11 @@ class _MusicRootFixture(_RouteFixture):
             d = self.music / "Portishead" / f"{title} ({year})"
             d.mkdir(parents=True, exist_ok=True)
             for name in files:
-                (d / name).write_bytes(b"\x00\x01")
+                # parents, so a name may carry a disc subfolder
+                # ("CD1/01.mp3") the way a real multi-disc rip does.
+                target = d / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"\x00\x01")
         if own:
             self.db.set_owned(album_id, True, path=rel)
         return album_id
@@ -4716,6 +4720,96 @@ class AuditionTest(_MusicRootFixture):
         # contains that substring.
         self.assertNotIn(f"/albums/{album_id}/listen", r.text)
         self.assertIn("/tracks", r.text)
+
+    # --- selecting a track by relpath ---------------------------------------
+    #
+    # The player selects by path, never by index: a queue outlives the page
+    # that built it, and any re-scan that adds or removes a file renumbers
+    # every index after it.
+
+    def _stream_path(self, album_id, path, **kw):
+        headers = dict(_HEADERS)
+        headers.update(kw.pop("headers", {}))
+        return self.client.get(
+            f"/ui/albums/{album_id}/stream",
+            params={"path": path}, headers=headers, **kw)
+
+    def test_a_track_can_be_selected_by_path(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream_path(album_id, "01 one.mp3")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")
+        self.assertEqual(r.headers["content-type"], "audio/mpeg")
+
+    def test_path_selects_the_same_bytes_as_the_equivalent_index(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "01 one.mp3").content,
+                         self._stream(album_id, 0).content)
+
+    def test_a_path_outside_the_listing_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        for bad in ("../../etc/passwd", "/etc/passwd", "elsewhere.mp3",
+                    "../Dummy (1994)/01 one.mp3"):
+            with self.subTest(path=bad):
+                self.assertEqual(
+                    self._stream_path(album_id, bad).status_code, 404)
+
+    def test_a_path_that_is_only_a_prefix_of_a_member_is_a_404(self):
+        # Membership, not string matching: no partial, normalised or
+        # prefix match resolves to a file.
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "01 one").status_code,
+                         404)
+
+    def test_a_non_streamable_member_selected_by_path_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream_path(album_id, "notes.wma").status_code,
+                         404)
+        self.assertEqual(self._stream_path(album_id, "cover.jpg").status_code,
+                         404)
+
+    def test_path_wins_when_both_path_and_index_are_sent(self):
+        # A stale bookmark carrying both should play, not 400.
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(
+            f"/ui/albums/{album_id}/stream",
+            params={"path": "01 one.mp3", "index": 1}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")       # the mp3, not the flac
+        self.assertEqual(r.headers["content-type"], "audio/mpeg")
+
+    def test_neither_path_nor_index_is_a_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(f"/ui/albums/{album_id}/stream", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+    def test_range_still_works_when_selecting_by_path(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream_path(album_id, "01 one.mp3",
+                              headers={"Range": "bytes=2-5"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"2345")
+        self.assertEqual(r.headers["content-range"], "bytes 2-5/10")
+
+    def test_a_multi_disc_path_keeps_its_subfolder(self):
+        self._enable()
+        album_id = self._album("Discs", 2001, 9,
+                               files=("CD1/01 opener.mp3", "CD2/01 closer.mp3"))
+        self.assertEqual(
+            self._stream_path(album_id, "CD1/01 opener.mp3").status_code, 200)
+        self.assertEqual(
+            self._stream_path(album_id, "CD2/01 closer.mp3").status_code, 200)
+        # The bare leaf name is NOT a member of the listing.
+        self.assertEqual(
+            self._stream_path(album_id, "01 opener.mp3").status_code, 404)
 
     # --- stream endpoint ----------------------------------------------------
 

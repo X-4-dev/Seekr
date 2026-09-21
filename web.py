@@ -3032,15 +3032,32 @@ def _audition_files(members: list[storage.Member]) -> list[dict]:
 def album_stream(
     request: Request,
     album_id: int,
-    index: int = Query(..., ge=0),
+    index: Optional[int] = Query(None, ge=0),
+    path: Optional[str] = None,
     plan: Optional[str] = None,
 ):
-    """One audio file of an owned album, served inline for the audition
-    player. `index` selects the member from the listing the tracks panel
-    stashed under `plan`; a cache miss re-lists so tokenless or expired
-    requests still resolve. Non-streamable members 404 — this endpoint is
-    strictly the playable-audio surface, the download endpoints serve
-    everything else."""
+    """One audio file of an owned album, served inline for the player.
+
+    Two selectors. `index` is the member's position in the listing the
+    tracks panel stashed under `plan` — the original, kept working because
+    an open page may still hold those URLs. `path` is the member's relpath
+    within the album, and it is what the PLAYER uses: a queue outlives the
+    page it was built on, and any re-scan that adds or removes a file
+    renumbers every index after it, so an index-selected queue entry would
+    silently start playing the wrong track. `path` cannot drift that way.
+
+    When both arrive, `path` wins and `index` is ignored — a stale bookmark
+    carrying both should play rather than 400.
+
+    `path` is resolved by MEMBERSHIP of this album's own listing, not by
+    sanitising the string: the value must equal a member's listing-relative
+    name exactly. There is no path arithmetic here, so there is no traversal
+    surface to defend; a value that is not in the listing is simply absent.
+
+    A cache miss re-lists, so tokenless or expired requests still resolve.
+    Non-streamable members 404 — this endpoint is strictly the
+    playable-audio surface, the download endpoints serve everything else.
+    """
     db = request.app.state.db
     store = storage.get_storage(db)
     album = db.get_album(album_id)
@@ -3052,9 +3069,20 @@ def album_stream(
         if plan and members:
             _stash_plan(request.app, "album-listen", album_id, members,
                         token=plan)
-    if index >= len(members):
+
+    member = None
+    if path is not None:
+        for m in members:
+            # The same spelling _audition_files renders and album_files
+            # stores: the arcname with the album-dir prefix dropped.
+            if m.arcname.split("/", 1)[-1] == path:
+                member = m
+                break
+    elif index is not None and index < len(members):
+        member = members[index]
+    if member is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    member = members[index]
+
     media_type = _STREAM_TYPES.get(Path(member.arcname).suffix.lower())
     if media_type is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
