@@ -511,5 +511,44 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(self.throttle.retry_after("someone-new"), 0)
 
 
+class FillDiscographiesAllowlistTest(unittest.TestCase):
+    """The Fill discographies page is member-facing, so it has to be in the
+    user allowlist — that list, not the handler's _is_member check, is what
+    the middleware enforces. A missing entry is invisible to an admin
+    (can_access short-circuits True for them) and a hard denial for everyone
+    else."""
+
+    _PATHS = [
+        ("GET", "/ui/thin-artists"),
+        ("POST", "/ui/thin-artists"),
+        ("GET", "/ui/partials/thin-artists-preview"),
+        ("GET", "/ui/partials/thin-artists-status"),
+    ]
+
+    def test_the_user_role_may_reach_every_fill_path(self):
+        for method, path in self._PATHS:
+            with self.subTest(method=method, path=path):
+                self.assertTrue(
+                    webauth.can_access(webauth.ROLE_USER, method, path))
+
+    def test_the_downloader_role_may_reach_none_of_them(self):
+        """A downloader is pinned to owned albums and never sees the wanted
+        list, so a page whose whole purpose is adding to it is not theirs."""
+        for method, path in self._PATHS:
+            with self.subTest(method=method, path=path):
+                self.assertFalse(
+                    webauth.can_access(webauth.ROLE_DOWNLOADER, method, path))
+
+    def test_the_sweep_is_a_post_only_door(self):
+        """GET /ui/thin-artists renders the form; starting a run must not be
+        reachable by a GET, or a prefetched link could launch one."""
+        self.assertFalse(
+            webauth.can_access(webauth.ROLE_USER, "POST",
+                               "/ui/partials/thin-artists-status"))
+        self.assertFalse(
+            webauth.can_access(webauth.ROLE_USER, "POST",
+                               "/ui/partials/thin-artists-preview"))
+
+
 if __name__ == "__main__":
     unittest.main()

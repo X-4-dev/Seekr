@@ -260,9 +260,10 @@ _DOWNLOADER_ALLOW = [
 
 # The "user" group is a superset of the downloader: it additionally sees all
 # albums (owned + missing), can mark albums/artists wanted, and may use the
-# Add, Last.fm, Wanted, and Imports pages. It still can NOT own, un-want from the artist
-# page, change monitoring, sync, or reach Settings/Users — those paths are
-# simply absent from the allowlist (default-deny).
+# Add, Last.fm, Wanted, Imports, and Fill discographies pages. It still can NOT
+# own, un-want from the artist page, change monitoring, sync, or reach
+# Settings/Users — those paths are simply absent from the allowlist
+# (default-deny).
 _USER_EXTRA_ALLOW = [
     _compile("POST", r"/ui/artists/{id}/wanted"),     # Want all missing
     _compile("POST", r"/ui/albums/{id}/wanted"),      # Mark an album wanted
@@ -303,6 +304,10 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/partials/import-activity"), # Import activity: poll
     _compile("GET", r"/ui/recommendations"),          # Related-artists discovery page
     _compile("GET", r"/ui/partials/recommendations"), # Recommendations: pagination
+    _compile("GET", r"/ui/thin-artists"),             # Fill discographies page
+    _compile("POST", r"/ui/thin-artists"),            # Fill discographies: start a sweep
+    _compile("GET", r"/ui/partials/thin-artists-preview"),  # ...live match count
+    _compile("GET", r"/ui/partials/thin-artists-status"),   # ...status poll
 ]
 _USER_ALLOW = _DOWNLOADER_ALLOW + _USER_EXTRA_ALLOW
 
