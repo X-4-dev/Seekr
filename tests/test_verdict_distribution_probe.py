@@ -178,8 +178,6 @@ class TallyTest(unittest.TestCase):
         self.assertEqual(probe.shares(probe.tally([], "deezer")), {})
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class RefusalClassifierTest(unittest.TestCase):
@@ -292,3 +290,7 @@ class ParallelGuardTest(unittest.TestCase):
 
     def test_a_single_worker_needs_no_proxy(self):
         probe.check_parallel_config(workers=1, proxy_url="")
+
+
+if __name__ == "__main__":
+    unittest.main()

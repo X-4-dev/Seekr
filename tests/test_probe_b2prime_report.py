@@ -176,8 +176,6 @@ class ClassifyTest(unittest.TestCase):
              "examined": ["deezer_id"], "columns": []}]))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class NarrowToLeadTest(unittest.TestCase):
@@ -370,3 +368,7 @@ class CandidatesApplyTheLeadRuleTest(unittest.TestCase):
         b.commit(); b.close()
 
         self.assertEqual(probe.candidates(self.seekr, self.beets), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

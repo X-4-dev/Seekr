@@ -372,8 +372,6 @@ class RedactUrlTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class EnvExampleContractTest(unittest.TestCase):
@@ -417,3 +415,7 @@ class EnvExampleContractTest(unittest.TestCase):
             f"in env.example but in no catalog section: {extra}. Either add a "
             f"Setting for it or, if it is read at boot from os.environ, list "
             f"it in BOOT_ONLY with the reason.")
+
+
+if __name__ == "__main__":
+    unittest.main()

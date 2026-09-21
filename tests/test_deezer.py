@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from sources import SourceUnavailable
 from sources.lookupcache import clear_all_caches
-from sources.deezer import DeezerClient, DeezerError
+from sources.deezer import DeezerClient, DeezerError, album_count_parts
 from tests.test_base_client import _FakeResp, _FakeSession
 
 
@@ -655,8 +655,6 @@ class SearchTrackTest(_CacheIsolated):
         get.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -718,3 +716,111 @@ class TrackDurationTest(unittest.TestCase):
         with patch.object(client, "get", return_value=body):
             tracks = client.fetch_tracks(1)
         self.assertIsNone(tracks[0].duration_s)
+
+
+class AlbumCountPartsTest(unittest.TestCase):
+    def test_plural_and_thousands_separator(self):
+        self.assertEqual(album_count_parts({"nb_album": 1234}),
+                         ["1,234 albums"])
+
+    def test_singular(self):
+        self.assertEqual(album_count_parts({"nb_album": 1}), ["1 album"])
+
+    def test_zero_and_missing_say_nothing(self):
+        # A tribute page with no catalogue is the case this exists to expose,
+        # but "0 albums" as a subtitle reads like a fetch failure. The row's
+        # position at the bottom of the nb_album sort already says it.
+        self.assertEqual(album_count_parts({"nb_album": 0}), [])
+        self.assertEqual(album_count_parts({}), [])
+
+    def test_a_non_integer_is_ignored_rather_than_formatted(self):
+        self.assertEqual(album_count_parts({"nb_album": "many"}), [])
+        self.assertEqual(album_count_parts({"nb_album": True}), [])
+
+    def test_a_stringified_count_reads_the_same_as_the_sort_read_it(self):
+        # The sort coerces "12" to 12 and ranks the row first; a subtitle
+        # that then said nothing would withhold the evidence for that rank
+        # from exactly the row it matters most for.
+        self.assertEqual(album_count_parts({"nb_album": "12"}), ["12 albums"])
+
+
+class AnsweredShapeTest(unittest.TestCase):
+    """A body that parsed but is not an object is a malformed answer.
+
+    `_answered` read it with `.get()`, which raises AttributeError on a list --
+    neither SourceUnavailable nor a clean not-found, so it escaped every
+    caller's handling and 500'd the route. It runs INSIDE get_strict, so
+    sourcelookup's guard on the returned body is downstream and never got the
+    chance to see it.
+    """
+
+    def test_a_list_body_is_an_outage_not_a_traceback(self):
+        client = _make_client()
+        with self.assertRaises(SourceUnavailable):
+            client._answered([{"id": 1}], "GET /artist/1")
+
+    def test_a_scalar_body_is_an_outage_too(self):
+        client = _make_client()
+        for body in ("a string", 42, True):
+            with self.subTest(body=body):
+                with self.assertRaises(SourceUnavailable):
+                    client._answered(body, "GET /artist/1")
+
+    def test_a_real_object_still_passes_through(self):
+        client = _make_client()
+        self.assertEqual(client._answered({"id": 1, "name": "A"}, "w"),
+                         {"id": 1, "name": "A"})
+
+    def test_a_code_800_body_is_still_a_clean_not_found(self):
+        client = _make_client()
+        self.assertIsNone(
+            client._answered({"error": {"code": 800}}, "GET /artist/9"))
+
+
+class SearchArtistsDetailTest(unittest.TestCase):
+    def test_rows_carry_an_album_count(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": [
+            _result(7, "Savage", nb_album=12),
+            _result(8, "Savage", nb_album=1),
+        ]}):
+            rows = client.search_artists("savage")
+        self.assertEqual([r["detail_parts"] for r in rows],
+                         [["12 albums"], ["1 album"]])
+
+
+class CatalogSizeCoercionTest(unittest.TestCase):
+    """`(nb_album or 0, ...)` looks safe and is not: a non-integer is truthy,
+    survives the `or`, and then raises TypeError inside the sort — taking the
+    whole source out silently, because every caller logs and swallows.
+    MusicBrainz has already done this with `score`."""
+
+    _MIXED = {"data": [
+        {"id": 1, "name": "Savage", "nb_album": "12", "nb_fan": 3},
+        {"id": 2, "name": "Savage", "nb_album": 5, "nb_fan": 9},
+    ]}
+
+    def test_search_artists_ranks_a_stringified_count_rather_than_raising(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._MIXED):
+            rows = client.search_artists("savage")
+        self.assertEqual([r["source_artist_id"] for r in rows], ["1", "2"])
+
+    def test_resolve_artist_picks_the_bigger_catalogue_not_a_traceback(self):
+        client = _make_client()
+        clear_all_caches()
+        with patch.object(client, "get", return_value=self._MIXED):
+            self.assertEqual(client.resolve_artist("Savage"), 1)
+
+    def test_junk_ranks_as_zero_rather_than_above_a_real_count(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": [
+            {"id": 1, "name": "A", "nb_album": "many"},
+            {"id": 2, "name": "B", "nb_album": 3},
+        ]}):
+            rows = client.search_artists("a")
+        self.assertEqual([r["source_artist_id"] for r in rows], ["2", "1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

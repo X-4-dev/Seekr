@@ -488,8 +488,6 @@ class RetractionRelabelTest(_RetractionFixture):
         self.assertEqual(album["source"], "deezer")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class QuarantineBulkTest(_Fixture):
@@ -590,3 +588,7 @@ class ArtistHasOwnedAlbumsTest(_Fixture):
             )
         self.assertIn("idx_albums_artist_owned_monitored", plan)
         self.assertNotIn("SCAN albums", plan)
+
+
+if __name__ == "__main__":
+    unittest.main()

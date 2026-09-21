@@ -86,6 +86,34 @@ _LB_FLOOR = 0.25
 _RATE_PROFILE = dict(min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5)
 
 
+def _rank(value) -> float:
+    """One API-supplied number, coerced, for use as a sort key.
+
+    `value or 0` looks defensive and is not: a non-numeric is truthy, so it
+    survives the `or` and reaches the comparison, where it raises
+    `TypeError: '<' not supported between instances of 'str' and 'int'`
+    inside the sort — taking the whole call out with it. Every caller here
+    returns a list an importer walks, so the visible symptom is not a
+    traceback but a silently empty result.
+
+    Not hypothetical for this codebase: MusicBrainz has already returned
+    `score` as a string (`musicbrainz._search_score` exists for that), and
+    `deezer._count` carries the same guard for the same reason.
+
+    A stringified number still ranks as that number; anything else ranks as 0
+    rather than taking the sort down. float, not int, because a similarity
+    score is fractional. `bool` is excluded rather than coerced, the same way
+    `deezer._count` excludes it: `float(True)` is 1.0, which would rank a
+    field carrying a flag above a real count of zero.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class ListenBrainzClient(BaseClient):
     def __init__(
         self,
@@ -145,7 +173,7 @@ class ListenBrainzClient(BaseClient):
         ]
         # Missing counts sort last (treated as 0). Stable sort preserves the
         # API's own order among equal counts.
-        recs.sort(key=lambda r: r.get("total_listen_count") or 0, reverse=True)
+        recs.sort(key=lambda r: _rank(r.get("total_listen_count")), reverse=True)
 
         out: list[RemoteTopTrack] = []
         seen: set[str] = set()
@@ -440,7 +468,7 @@ class ListenBrainzClient(BaseClient):
             if not isinstance(tags, list):
                 return []
             entries = [t for t in tags if isinstance(t, dict)]
-            entries.sort(key=lambda t: t.get("count") or 0, reverse=True)
+            entries.sort(key=lambda t: _rank(t.get("count")), reverse=True)
             names: list[str] = []
             seen: set[str] = set()
             for t in entries:
@@ -503,7 +531,7 @@ class ListenBrainzClient(BaseClient):
         # The dataset is returned sorted by score desc; re-sort defensively so
         # our offset/window is on a stable ranking regardless of server order.
         entries = [e for e in data if isinstance(e, dict)]
-        entries.sort(key=lambda e: e.get("score") or 0, reverse=True)
+        entries.sort(key=lambda e: _rank(e.get("score")), reverse=True)
 
         out: list[dict] = []
         for e in entries:

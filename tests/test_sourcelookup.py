@@ -47,6 +47,16 @@ class _Client:
         return self.search
 
 
+class _Always:
+    """A `bodies` mapping that answers every path with the same body."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def get(self, _path):
+        return self.body
+
+
 class _Sources:
     def __init__(self, musicbrainz=None, deezer=None, discogs=None):
         self.musicbrainz = musicbrainz or _Client()
@@ -58,8 +68,10 @@ class ArtistLookupTest(unittest.TestCase):
     def test_a_musicbrainz_artist_comes_back_as_id_and_name(self):
         mb = _Client({f"/artist/{_MBID}": {"id": _MBID, "name": "Björk",
                                            "profile": "ignored"}})
-        self.assertEqual(sourcelookup.musicbrainz_artist(_Sources(mb), _MBID),
-                         {"id": _MBID, "name": "Björk"})
+        self.assertEqual(
+            sourcelookup.musicbrainz_artist(_Sources(mb), _MBID),
+            {"id": _MBID, "name": "Björk", "thumb": None,
+             "detail_parts": []})
 
     def test_a_missing_artist_is_None_not_an_exception(self):
         self.assertIsNone(
@@ -87,9 +99,11 @@ class ArtistLookupTest(unittest.TestCase):
         dc = _Client({"/artists/7": {"id": 7, "name": "B"}})
         srcs = _Sources(deezer=dz, discogs=dc)
         self.assertEqual(sourcelookup.deezer_artist(srcs, 7),
-                         {"id": 7, "name": "A"})
+                         {"id": 7, "name": "A", "thumb": None,
+                          "detail_parts": []})
         self.assertEqual(sourcelookup.discogs_artist(srcs, 7),
-                         {"id": 7, "name": "B"})
+                         {"id": 7, "name": "B", "thumb": None,
+                          "detail_parts": []})
 
 
 class DiscogsArtistSearchTest(unittest.TestCase):
@@ -217,6 +231,100 @@ class AlbumLookupTest(unittest.TestCase):
         dz = _Client({"/album/4242": {"id": 4242, "title": "Geogaddi"}})
         self.assertEqual(sourcelookup.deezer_album(_Sources(deezer=dz), 4242),
                          {"id": 4242, "title": "Geogaddi"})
+
+
+class ArtistLookupPresentationTest(unittest.TestCase):
+    """The Add page's result row needs a picture and a subtitle, and these are
+    the only three functions that fetch an artist by id. The keys are additive:
+    the scan's callers read "id" and "name" and are blind to the rest."""
+
+    def test_musicbrainz_carries_detail_parts_and_no_thumb(self):
+        mb = _Client({f"/artist/{_MBID}": {
+            "id": _MBID, "name": "Nirvana", "type": "Group",
+            "area": {"name": "United States"},
+            "disambiguation": "1980s Seattle grunge band",
+        }})
+        found = sourcelookup.musicbrainz_artist(_Sources(musicbrainz=mb), _MBID)
+        self.assertIsNone(found["thumb"])   # MB holds no artist images
+        self.assertEqual(found["detail_parts"],
+                         ["Group", "United States", "1980s Seattle grunge band"])
+
+    def test_discogs_carries_the_primary_thumb_and_no_detail(self):
+        dc = _Client({"/artists/125246": {
+            "id": 125246, "name": "Savage (2)",
+            "images": [{"type": "secondary", "uri150": "no.jpg"},
+                       {"type": "primary", "uri150": "yes.jpg"}],
+        }})
+        found = sourcelookup.discogs_artist(_Sources(discogs=dc), 125246)
+        self.assertEqual(found["thumb"], "yes.jpg")
+        self.assertEqual(found["detail_parts"], [])
+
+    def test_deezer_carries_a_thumb_and_an_album_count(self):
+        dz = _Client({"/artist/1424": {
+            "id": 1424, "name": "Savage", "picture_small": "s.jpg",
+            "nb_album": 12,
+        }})
+        found = sourcelookup.deezer_artist(_Sources(deezer=dz), 1424)
+        self.assertEqual(found["thumb"], "s.jpg")
+        self.assertEqual(found["detail_parts"], ["12 albums"])
+
+    def test_a_body_missing_every_optional_field_still_shapes(self):
+        # The keys must be present and typed even when the source says nothing:
+        # the template indexes them unconditionally.
+        dz = _Client({"/artist/1424": {"id": 1424, "name": "Bare"}})
+        found = sourcelookup.deezer_artist(_Sources(deezer=dz), 1424)
+        self.assertIsNone(found["thumb"])
+        self.assertEqual(found["detail_parts"], [])
+
+    def test_a_miss_is_still_none_and_carries_no_keys(self):
+        dz = _Client({})
+        self.assertIsNone(sourcelookup.deezer_artist(_Sources(deezer=dz), 1424))
+
+
+class MalformedBodyTest(unittest.TestCase):
+    """A body that parsed as JSON but is not a record reads as a miss.
+
+    `get_strict` promises "the source answered", not "the source answered in
+    the shape we expect". A JSON array -- an edge/WAF error page, an endpoint
+    that changed shape -- is truthy, so the old `if not body` let it through
+    and the next `body.get(...)` raised AttributeError. That is not
+    SourceUnavailable, so it escaped `main.py`'s and `web.py`'s handlers and
+    500'd the route; on the Add page's htmx partial a 500 means no swap at
+    all, so the operator saw nothing whatsoever.
+    """
+
+    _JUNK = ([{"id": 1, "name": "x"}], "a string", 42, [], {})
+
+    def test_every_artist_lookup_treats_a_non_object_as_a_miss(self):
+        for body in self._JUNK:
+            for name, call in (
+                ("musicbrainz", lambda s: sourcelookup.musicbrainz_artist(
+                    s, _MBID)),
+                ("deezer", lambda s: sourcelookup.deezer_artist(s, 1424)),
+                ("discogs", lambda s: sourcelookup.discogs_artist(s, 125246)),
+            ):
+                with self.subTest(body=body, source=name):
+                    client = _Client()
+                    client.bodies = _Always(body)
+                    self.assertIsNone(call(_Sources(
+                        musicbrainz=client, deezer=client, discogs=client)))
+
+    def test_every_album_lookup_treats_a_non_object_as_a_miss(self):
+        for body in self._JUNK:
+            for name, call in (
+                ("mb_release", lambda s: sourcelookup.musicbrainz_release(
+                    s, _MBID)),
+                ("mb_xref",
+                 lambda s: sourcelookup.musicbrainz_release_group_xref(s, _RG)),
+                ("discogs_release",
+                 lambda s: sourcelookup.discogs_release(s, 1)),
+                ("deezer_album", lambda s: sourcelookup.deezer_album(s, 1)),
+            ):
+                with self.subTest(body=body, source=name):
+                    client = _Client()
+                    client.bodies = _Always(body)
+                    self.assertIsNone(call(_Sources(
+                        musicbrainz=client, deezer=client, discogs=client)))
 
 
 if __name__ == "__main__":

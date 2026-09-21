@@ -242,8 +242,6 @@ class CalibrationTest(unittest.TestCase):
                          "agree")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class OwnedBandTest(unittest.TestCase):
@@ -347,3 +345,7 @@ class OverturnTest(unittest.TestCase):
 
     def test_no_verdict_id_is_not_an_overturn(self):
         self.assertEqual(adj.overturn(proved_id=None, held_id=27), "no_verdict")
+
+
+if __name__ == "__main__":
+    unittest.main()

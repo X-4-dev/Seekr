@@ -1868,5 +1868,58 @@ class ImportFromLibraryTest(unittest.TestCase):
         self.assertEqual(result["candidates"], 0)
 
 
+class RankCoercionTest(unittest.TestCase):
+    """Every ranked LB response sorts on a number the API supplied.
+
+    `value or 0` looks defensive and is not: a non-numeric is truthy, so it
+    survives the `or` and raises TypeError inside the sort. All three callers
+    return a list an importer walks, so the symptom is not a traceback but a
+    silently empty result. MusicBrainz has already sent `score` as a string.
+    """
+
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_top_tracks_ranks_a_stringified_listen_count(self):
+        c = self._client()
+        payload = [_rec("Mid", "50"), _rec("Top", 100), _rec("Low", "10")]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_tracks(mbid="u1", limit=10)
+        self.assertEqual([t.title for t in out], ["Top", "Mid", "Low"])
+
+    def test_similar_artists_ranks_a_stringified_score(self):
+        c = self._client()
+        payload = [_sim("Mid", "m", "50"), _sim("Top", "t", 100),
+                   _sim("Low", "l", "10")]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("seed-mbid", 25)
+        self.assertEqual([a["name"] for a in out], ["Top", "Mid", "Low"])
+
+    def test_a_fractional_score_still_ranks_fractionally(self):
+        # float, not int: rounding 0.9 and 0.1 both to 0 would flatten the
+        # ranking this endpoint exists to provide.
+        c = self._client()
+        payload = [_sim("Low", "l", 0.1), _sim("Top", "t", 0.9)]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("seed-mbid", 25)
+        self.assertEqual([a["name"] for a in out], ["Top", "Low"])
+
+    def test_release_group_tags_ranks_a_stringified_count(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[
+            _tag("pop", "9", "g-pop"), _tag("rock", 50, "g-rock"),
+        ])}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1"]),
+                             {"rg1": ["rock", "pop"]})
+
+    def test_junk_ranks_as_zero_rather_than_taking_the_sort_down(self):
+        c = self._client()
+        payload = [_rec("Junk", "lots"), _rec("Real", 5)]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_tracks(mbid="u1", limit=10)
+        self.assertEqual([t.title for t in out], ["Real", "Junk"])
+
+
 if __name__ == "__main__":
     unittest.main()

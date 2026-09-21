@@ -126,6 +126,30 @@ def _search_score(artist: dict) -> int:
         return 0
 
 
+def artist_detail_parts(doc: dict) -> list[str]:
+    """The facts that tell two same-named artists apart, most general first.
+
+    Three rows reading "Nirvana" are indistinguishable; "Group · US · 1980s
+    Seattle grunge band" against "Group · GB · 1960s psychedelic band" is not.
+    Every field here is already in the artist document MB returns for both a
+    search and a lookup, so this costs no extra request.
+
+    Parts, not a joined string: the template owns the separator, so the
+    search path and the id-lookup path cannot drift about what it is. A
+    missing or blank field is dropped rather than contributed as "" — the
+    caller joins whatever it is handed, and an empty part renders as a
+    trailing separator.
+    """
+    parts = []
+    for value in (doc.get("type"),
+                  (doc.get("area") or {}).get("name"),
+                  doc.get("disambiguation")):
+        text = (value or "").strip()
+        if text:
+            parts.append(text)
+    return parts
+
+
 # Artist-level URL relationships. main.py carries the release-group-level
 # equivalents of these; the path segment differs and must not be loosened,
 # because Discogs' artist / master / release id spaces overlap and are
@@ -721,6 +745,8 @@ class MusicBrainzClient(BaseClient):
 
         Results are sorted by MB score descending. Thumbnails are not
         available from the MB search API, so `thumb` is always None.
+        `detail_parts` carries MB's type/area/disambiguation, which is what
+        actually separates namesakes here — see `artist_detail_parts`.
         """
         data = self.get(
             "/artist",
@@ -735,6 +761,7 @@ class MusicBrainzClient(BaseClient):
                 "source_artist_id": a["id"],
                 "name": a.get("name", ""),
                 "thumb": None,
+                "detail_parts": artist_detail_parts(a),
             }
             for a in sorted(artists, key=_search_score, reverse=True)
             if a.get("id")

@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from sources import RemoteTrack
+from sources import RemoteTrack, SourceUnavailable
 from unittest.mock import MagicMock, patch
 
 try:
@@ -41,6 +41,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
 import art_cache
 import downloader
 import main
+import sourcelookup
 import storage
 import sync
 import web
@@ -396,6 +397,135 @@ class UiGetPageTest(_RouteFixture):
             r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Recovered", r.text)
+
+    def test_a_bare_mbid_does_one_lookup_and_no_name_search(self):
+        mbid = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
+        sources = main.app.state.sources
+        with patch.object(sourcelookup, "musicbrainz_artist", return_value={
+            "id": mbid, "name": "Nirvana", "thumb": None,
+            "detail_parts": ["Group", "United States"],
+        }), patch.object(sources.discogs, "search_artists") as searched:
+            r = self.client.get(f"/ui/partials/artist-search?q={mbid}",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nirvana", r.text)
+        self.assertIn(f"musicbrainz.org/artist/{mbid}", r.text)
+        self.assertIn("United States", r.text)
+        searched.assert_not_called()
+
+    def test_a_bare_name_still_runs_the_cascade(self):
+        # The regression guard on the branch added above it.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists",
+                          return_value=[]) as searched:
+            self.client.get("/ui/partials/artist-search?q=Nirvana",
+                            headers=_HEADERS)
+        searched.assert_called_once()
+
+    def test_an_id_the_source_does_not_hold_says_so_not_no_matches(self):
+        with patch.object(sourcelookup, "discogs_artist", return_value=None):
+            r = self.client.get("/ui/partials/artist-search?q=discogs:125246",
+                                headers=_HEADERS)
+        self.assertIn("125246", r.text)
+        self.assertIn("Discogs", r.text)
+        self.assertNotIn("No matches", r.text)
+
+    def test_an_outage_says_so_not_no_matches(self):
+        # "No matches" for an outage sends the operator hunting for a bad id.
+        with patch.object(sourcelookup, "deezer_artist",
+                          side_effect=SourceUnavailable("down")):
+            r = self.client.get("/ui/partials/artist-search?q=deezer:1424",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Deezer", r.text)
+        self.assertNotIn("No matches", r.text)
+
+    def test_a_release_url_is_refused_and_never_looked_up(self):
+        with patch.object(sourcelookup, "discogs_artist") as lookup:
+            r = self.client.get(
+                "/ui/partials/artist-search"
+                "?q=https://www.discogs.com/release/125246",
+                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("release", r.text.lower())
+        lookup.assert_not_called()
+
+    def test_every_source_row_links_to_its_own_artist_page(self):
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[
+            {"discogs_id": 125246, "name": "Savage (2)", "thumb": None},
+        ]):
+            r = self.client.get("/ui/partials/artist-search?q=savage",
+                                headers=_HEADERS)
+        self.assertIn('href="https://www.discogs.com/artist/125246"', r.text)
+        self.assertIn('rel="noopener"', r.text)
+
+    def test_a_musicbrainz_row_shows_its_disambiguation(self):
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]), \
+             patch.object(sources.musicbrainz, "search_artists", return_value=[
+                 {"source": "musicbrainz", "source_artist_id": "uuid-1",
+                  "name": "Nirvana", "thumb": None,
+                  "detail_parts": ["Group", "United Kingdom",
+                                   "1960s psychedelic band"]},
+             ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn("Group · United Kingdom · 1960s psychedelic band",
+                      r.text)
+        # The badge's spelling is the one mapping, not a second copy.
+        self.assertIn("MusicBrainz", r.text)
+        self.assertNotIn("Musicbrainz", r.text)
+
+    def test_each_add_button_names_the_artist_it_adds(self):
+        # Three buttons all reading "Add" are "Add, Add, Add" to a screen
+        # reader, on the one control meant to tell namesakes apart.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[
+            {"discogs_id": 1, "name": "Nirvana", "thumb": None},
+        ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn('aria-label="Add Nirvana"', r.text)
+
+    def test_the_add_buttons_accessible_name_separates_namesakes(self):
+        # "Add Nirvana" three times is no more use than "Add" three times, and
+        # namesakes are exactly what this box returns. The detail parts are the
+        # only thing on the row that tells them apart, so the accessible name
+        # carries them — the rule _import_result_row.html already applies.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]), \
+             patch.object(sources.musicbrainz, "search_artists", return_value=[
+                 {"source": "musicbrainz", "source_artist_id": "uuid-1",
+                  "name": "Nirvana", "thumb": None,
+                  "detail_parts": ["Group", "United States"]},
+                 {"source": "musicbrainz", "source_artist_id": "uuid-2",
+                  "name": "Nirvana", "thumb": None,
+                  "detail_parts": ["Group", "United Kingdom"]},
+             ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn('aria-label="Add Nirvana · Group · United States"', r.text)
+        self.assertIn('aria-label="Add Nirvana · Group · United Kingdom"',
+                      r.text)
+
+    def test_the_detail_line_is_titled_because_it_is_clipped(self):
+        # The row is clipped to one line on purpose so the Add button cannot
+        # move. At phone width that clips away the disambiguation -- the part
+        # that separates namesakes. A screen reader still gets it from the
+        # button's accessible name, so without a title the sighted
+        # narrow-viewport reader is the only one who cannot recover it.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]),              patch.object(sources.musicbrainz, "search_artists", return_value=[
+                 {"source": "musicbrainz", "source_artist_id": "uuid-1",
+                  "name": "Nirvana", "thumb": None,
+                  "detail_parts": ["Group", "US", "1980s Seattle grunge band"]},
+             ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn(
+            '<span class="rdetail" title="Group · US · '
+            '1980s Seattle grunge band">', r.text)
 
     def test_artist_detail_and_albums_fragment(self):
         aid = self._artist("Detail", thumb="http://cdn.example/artist.jpg")
@@ -1039,7 +1169,8 @@ class UiPostTest(_RouteFixture):
         album_id = self._bare_album()
         remote = [RemoteTrack(medium_number=1, position=1, title="T1",
                               duration_s=320)]
-        with self._no_csrf(),              patch.object(web, "fetch_tracks_for_single_album",
+        with self._no_csrf(), \
+             patch.object(web, "fetch_tracks_for_single_album",
                           return_value=remote):
             self.client.post(f"/ui/albums/{album_id}/tracks/fetch",
                              headers=_HEADERS)
@@ -1241,7 +1372,8 @@ class DownloaderUiTest(_RouteFixture):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         live = dict(self._LIVE, force_import={
             "state": "running", "sweep_done": 6, "sweep_total": 77})
-        with patch.object(web.downloader, "status", return_value=live),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with patch.object(web.downloader, "status", return_value=live), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
         self.assertIn("Force import: running", r.text)
         self.assertIn("(6/77)", r.text)
@@ -1252,7 +1384,8 @@ class DownloaderUiTest(_RouteFixture):
     def test_force_import_button_is_offered_when_idle(self):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         live = dict(self._LIVE, force_import={"state": "idle"})
-        with patch.object(web.downloader, "status", return_value=live),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with patch.object(web.downloader, "status", return_value=live), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
         self.assertIn('hx-post="/ui/downloader/import"', r.text)
 
@@ -1261,7 +1394,8 @@ class DownloaderUiTest(_RouteFixture):
         # the button must still be offered, not hidden or crashed on.
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         self.assertNotIn("force_import", self._LIVE)
-        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
         self.assertIn('hx-post="/ui/downloader/import"', r.text)
 
@@ -1292,7 +1426,10 @@ class DownloaderUiTest(_RouteFixture):
             called.update(action=action)
             return 200, {"ok": True, "command": action}
 
-        with self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with self._no_csrf(), \
+             patch.object(web.downloader, "command", fake_command), \
+             patch.object(web.downloader, "status", return_value=dict(self._LIVE)), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.post("/ui/downloader/stop", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(called, {"action": "stop"})
@@ -1301,7 +1438,8 @@ class DownloaderUiTest(_RouteFixture):
     def test_stop_button_asks_for_confirmation(self):
         # Stop deletes partial downloads; one misclick must not do that.
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
-        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
         i = r.text.index('hx-post="/ui/downloader/stop"')
         button = r.text[r.text.rindex("<button", 0, i):r.text.index("</button>", i)]
@@ -2638,7 +2776,8 @@ class AmbiguousAddRouteTest(_RouteFixture):
         self.assertEqual(kw["popular_top_n"], 7)
 
     def test_a_bad_csrf_is_refused(self):
-        with patch.object(web, "_csrf_value_ok", lambda r, t: False),              patch.object(web, "import_chosen_artist") as imp:
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False), \
+             patch.object(web, "import_chosen_artist") as imp:
             r = self.client.post("/ui/imports/add-candidate",
                                  data=self.FORM, headers=_HEADERS)
         self.assertEqual(r.status_code, 403)
@@ -2788,7 +2927,8 @@ class AmbiguousAddRouteTest(_RouteFixture):
     def test_dismiss_removes_the_row_and_changes_nothing(self):
         # View-only: it must not touch the library, and it must not pretend
         # a decision was recorded -- the artist is simply still not added.
-        with patch.object(web, "_csrf_value_ok", lambda r, t: True),              patch.object(web, "import_chosen_artist") as imp:
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True), \
+             patch.object(web, "import_chosen_artist") as imp:
             r = self.client.post("/ui/imports/dismiss-candidate",
                                  data={"csrf": "x"}, headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
@@ -7324,7 +7464,8 @@ class FleetPanelTest(_RouteFixture):
         """The 5s poll and the control buttons must carry the selection, or
         the panel snaps back to the pool and the buttons silently widen from
         one stack to the whole fleet."""
-        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with self._two_stacks(), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             html = self.client.get(
                 "/ui/partials/downloader-status?worker=beta",
                 headers=_HEADERS).text
@@ -7334,7 +7475,8 @@ class FleetPanelTest(_RouteFixture):
         self.assertIn('data-selected-worker="beta"', html)
 
     def test_an_unscoped_panel_emits_pool_wide_urls(self):
-        with self._two_stacks(),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with self._two_stacks(), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             html = self.client.get("/ui/partials/downloader-status",
                                    headers=_HEADERS).text
         self.assertIn('hx-post="/ui/downloader/run"', html)
@@ -7347,7 +7489,9 @@ class FleetPanelTest(_RouteFixture):
             seen.append(base_url)
             return 200, {"ok": True}
 
-        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with self._two_stacks(), self._no_csrf(), \
+             patch.object(web.downloader, "command", fake_command), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             r = self.client.post("/ui/downloader/pause?worker=beta",
                                  headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
@@ -7362,7 +7506,9 @@ class FleetPanelTest(_RouteFixture):
             seen.append(base_url)
             return 200, {"ok": True}
 
-        with self._two_stacks(), self._no_csrf(),                 patch.object(web.downloader, "command", fake_command),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+        with self._two_stacks(), self._no_csrf(), \
+             patch.object(web.downloader, "command", fake_command), \
+             patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
             self.client.post("/ui/downloader/pause", headers=_HEADERS)
         self.assertEqual(sorted(seen), ["http://a:8265", "http://b:8265"])
 
@@ -8621,6 +8767,36 @@ class BlockedArtistUiTest(_RouteFixture):
         self.assertNotIn("Various Artists", r.text)
         self.assertIn("Various Cruelties", r.text)
 
+    def test_the_add_search_never_offers_a_blocked_name_by_id_either(self):
+        # How the row was found doesn't change what Add would do with it:
+        # mint a placeholder, which is not what the button means. What it
+        # changes is what the operator is TOLD: an id that resolved cleanly
+        # and was then withheld must say so, not read as "No matches" — the
+        # source answered, the id was right, and the shrug sends the operator
+        # hunting for a problem that isn't there.
+        with patch.object(sourcelookup, "deezer_artist", return_value={
+            "id": 1424, "name": "Various Artists", "thumb": None,
+            "detail_parts": [],
+        }):
+            r = self.client.get("/ui/partials/artist-search?q=deezer:1424",
+                                headers=_HEADERS)
+        self.assertNotIn("No matches", r.text)
+        self.assertIn("blocked list", r.text)
+        # Named, but not offered: no Add form is rendered for it.
+        self.assertNotIn('hx-post="/ui/add"', r.text)
+
+    def test_a_name_matching_only_blocked_artists_still_says_no_matches(self):
+        # The shrug is right here: "nothing to offer you" is the whole truth
+        # for a name, and the operator asserted nothing that was refused.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[
+            {"discogs_id": 1, "name": "Various Artists", "thumb": None},
+        ]):
+            r = self.client.get("/ui/partials/artist-search?q=various+artists",
+                                headers=_HEADERS)
+        self.assertIn("No matches", r.text)
+        self.assertNotIn('hx-post="/ui/add"', r.text)
+
 
     def test_the_actions_menu_is_not_rendered_empty(self):
         """Every capability inside it is withdrawn for a blocked artist, so
@@ -8666,8 +8842,6 @@ class BlockedArtistUiTest(_RouteFixture):
                 (album["id"],)).fetchone()["wanted"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ScanPageTest(_RouteFixture):
@@ -8981,3 +9155,7 @@ class ScanPageTest(_RouteFixture):
     def test_the_nav_links_the_page_for_an_admin(self):
         r = self.client.get("/ui/scan", headers=_HEADERS)
         self.assertIn('href="/ui/scan"', r.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

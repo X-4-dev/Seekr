@@ -59,9 +59,9 @@
          table on every artist page. #}
       <span class="dot">•</span>
       <span class="hero__links">
-        {% if artist.discogs_id %}<a href="https://www.discogs.com/artist/{{ artist.discogs_id }}" target="_blank" rel="noopener">Discogs ↗</a>{% endif %}
-        {% if artist.mb_id %}<a href="https://musicbrainz.org/artist/{{ artist.mb_id }}" target="_blank" rel="noopener">MusicBrainz ↗</a>{% endif %}
-        {% if artist.deezer_id %}<a href="https://www.deezer.com/artist/{{ artist.deezer_id }}" target="_blank" rel="noopener">Deezer ↗</a>{% endif %}
+        {% if artist.discogs_id %}<a href="{{ source_artist_url('discogs', artist.discogs_id) }}" target="_blank" rel="noopener">Discogs ↗</a>{% endif %}
+        {% if artist.mb_id %}<a href="{{ source_artist_url('musicbrainz', artist.mb_id) }}" target="_blank" rel="noopener">MusicBrainz ↗</a>{% endif %}
+        {% if artist.deezer_id %}<a href="{{ source_artist_url('deezer', artist.deezer_id) }}" target="_blank" rel="noopener">Deezer ↗</a>{% endif %}
       </span>
       {% endif %}
     </div>

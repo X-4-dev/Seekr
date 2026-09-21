@@ -679,7 +679,9 @@ class SourceLookupTest(_MainFixture):
         main.sources = _FakeSources(
             discogs=_FakeClient(get_body={"id": 7, "name": "Band"}),
         )
-        self.assertEqual(main.lookup_discogs_artist(7), {"id": 7, "name": "Band"})
+        self.assertEqual(
+            main.lookup_discogs_artist(7),
+            {"id": 7, "name": "Band", "thumb": None, "detail_parts": []})
 
     def test_discogs_artist_404_on_empty(self):
         main.sources = _FakeSources(discogs=_FakeClient(get_body=None))
@@ -1495,8 +1497,6 @@ class ReferenceSetThreadingTest(unittest.TestCase):
                           "must default to None so existing callers are safe")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DropIfEmptyAcceptanceTest(_MainFixture):
@@ -1813,3 +1813,7 @@ class ScanEndpointTest(unittest.TestCase):
         with patch.object(main.collectionscan, "run_scan",
                           return_value={"stats": {}}):
             self.assertEqual(self._post().status_code, 202)
+
+
+if __name__ == "__main__":
+    unittest.main()

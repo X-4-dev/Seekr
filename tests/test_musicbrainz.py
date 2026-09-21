@@ -27,8 +27,12 @@ from sources.lookupcache import clear_all_caches
 from sources.musicbrainz import (
     MusicBrainzClient,
     MusicBrainzError,
+    artist_detail_parts,
     barcode_variants,
 )
+
+
+_MBID_A = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
 
 
 def _make_client() -> MusicBrainzClient:
@@ -1144,8 +1148,6 @@ class ArtistByUrlTest(_CacheIsolated):
                 client.artist_by_url("https://open.spotify.com/artist/x")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -1203,3 +1205,53 @@ class TrackDurationTest(unittest.TestCase):
                 {"position": 1, "title": "X", "length": None})):
             tracks = client._tracks_from_release("rel-1")
         self.assertIsNone(tracks[0].duration_s)
+
+
+class ArtistDetailPartsTest(unittest.TestCase):
+    def test_type_area_and_disambiguation_in_that_order(self):
+        self.assertEqual(
+            artist_detail_parts({
+                "type": "Group",
+                "area": {"name": "United States"},
+                "disambiguation": "1980s Seattle grunge band",
+            }),
+            ["Group", "United States", "1980s Seattle grunge band"],
+        )
+
+    def test_missing_and_blank_fields_are_dropped_not_blanked(self):
+        # A namesake with no disambiguation must read "Group · GB", never
+        # "Group · GB · " — the template joins whatever it is handed.
+        self.assertEqual(
+            artist_detail_parts({"type": "Group", "area": {"name": "  "},
+                                 "disambiguation": None}),
+            ["Group"],
+        )
+
+    def test_empty_document_is_an_empty_list_never_none(self):
+        self.assertEqual(artist_detail_parts({}), [])
+
+
+class SearchArtistsDetailTest(unittest.TestCase):
+    def _search(self, artists):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"artists": artists}):
+            return client.search_artists("nirvana")
+
+    def test_rows_carry_detail_parts(self):
+        rows = self._search([{
+            "id": _MBID_A, "name": "Nirvana", "score": 100, "type": "Group",
+            "area": {"name": "United Kingdom"},
+            "disambiguation": "1960s psychedelic band",
+        }])
+        self.assertEqual(
+            rows[0]["detail_parts"],
+            ["Group", "United Kingdom", "1960s psychedelic band"],
+        )
+
+    def test_a_row_with_nothing_to_say_carries_an_empty_list(self):
+        rows = self._search([{"id": _MBID_A, "name": "Nirvana", "score": 100}])
+        self.assertEqual(rows[0]["detail_parts"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

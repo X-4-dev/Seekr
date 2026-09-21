@@ -59,6 +59,7 @@ from fastapi.templating import Jinja2Templates
 
 import art_cache
 import artistmerge
+import artistquery
 import artistsplit
 import downloader
 import fleet
@@ -68,9 +69,10 @@ import storage
 import webauth
 import zipstream
 from matching import display_name, normalize_title, strip_disambiguation
+from sourcelookup import InvalidSourceId
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
-from sources import spotify_scrape
+from sources import SourceUnavailable, spotify_scrape
 from sources.lastfm import SIMILAR_MAX
 from sources.listenbrainz import (
     DEFAULT_FRESH_SORT,
@@ -200,6 +202,14 @@ def static_url(name: str) -> str:
 
 
 templates.env.globals["static_url"] = static_url
+
+# Outbound links to a source's own artist page, and the source's display
+# name. Both delegate to artistquery: it already knows how to take these
+# URLs apart, and a builder that disagrees with its parser is a bug waiting
+# for a paste. Registered as globals rather than filters because the call
+# reads as a function of two things, not a transformation of one.
+templates.env.globals["source_artist_url"] = artistquery.artist_url
+templates.env.globals["source_label"] = artistquery.label
 
 router = APIRouter()
 
@@ -1232,39 +1242,103 @@ def add_page(request: Request):
 
 @router.get("/ui/partials/artist-search", include_in_schema=False)
 def partial_artist_search(request: Request, q: str = ""):
+    """The Add box. A name runs the three-source cascade; a source id, URL or
+    prefix resolves exactly one artist.
+
+    The two paths treat failure differently on purpose. A name is a question
+    ("who is called this?") and an empty answer is a real answer, so the
+    cascade keeps swallowing errors and showing "No matches". An id is an
+    assertion ("this artist exists, fetch it") and a failure to honour it is
+    news — three different pieces of news, which "No matches" would collapse
+    into one misleading sentence.
+    """
+    q = q.strip()
     results = None
-    if q.strip():
-        sources = request.app.state.sources
+    ref = None
+    if q:
         try:
-            raw = sources.discogs.search_artists(q.strip())
-            results = [
-                {**r, "source": "discogs", "source_artist_id": str(r["discogs_id"])}
-                for r in raw
-            ]
-        except Exception:
-            log.exception("Discogs search failed for %r", q)
-            results = []
-        if not results:
+            ref = artistquery.parse_artist_query(q)
+        except InvalidSourceId as exc:
+            return _artist_search_response(request, error=str(exc))
+        if ref is not None:
             try:
-                results = sources.musicbrainz.search_artists(q.strip())
-            except Exception:
-                log.exception("MusicBrainz search failed for %r", q)
-        if not results:
-            try:
-                results = sources.deezer.search_artists(q.strip())
-            except Exception:
-                log.exception("Deezer search failed for %r", q)
+                row = artistquery.lookup_artist(request.app.state.sources, ref)
+            except SourceUnavailable:
+                log.warning("%s lookup failed for %r", ref.source, q)
+                return _artist_search_response(
+                    request,
+                    error=f"{artistquery.label(ref.source)} didn't answer. "
+                          f"Try again.",
+                )
+            if row is None:
+                return _artist_search_response(
+                    request,
+                    error=f"{artistquery.label(ref.source)} has no artist "
+                          f"{ref.source_artist_id}.",
+                )
+            results = [row]
+        else:
+            results = _search_artists_by_name(request, q)
     if results:
         # A blocked name must not be offered as something to add: pressing Add
         # on it would only mint a placeholder, which is not what the button
         # means. Folded on both sides (normalize_title), the same comparison
-        # every other door makes.
+        # every other door makes — and the same rule on both paths, because
+        # how the row was found does not change what Add would do.
         keys, _ = request.app.state.db.blocked_artist_keys()
-        results = [r for r in results
-                   if normalize_title(r.get("name") or "") not in keys]
+        kept = [r for r in results
+                if normalize_title(r.get("name") or "") not in keys]
+        # Dropping the only row an id named leaves "No matches." — the one
+        # sentence this endpoint exists to avoid, and on the most confusing
+        # case of all: the source answered, the id was right, and seekr
+        # shrugs. A name that matched only blocked artists keeps the shrug,
+        # because there "nothing to offer you" is the whole truth.
+        if ref is not None and results and not kept:
+            return _artist_search_response(
+                request,
+                error=f"{results[0]['name']} is on the blocked list, so it "
+                      f"can't be added. Unblock it first.",
+            )
+        results = kept
+    return _artist_search_response(request, results=results)
+
+
+def _artist_search_response(request: Request, *, results=None,
+                            error: Optional[str] = None) -> Response:
     return templates.TemplateResponse(
-        request, "_artist_results.html", _ctx(request, results=results)
+        request, "_artist_results.html",
+        _ctx(request, results=results, error=error),
     )
+
+
+def _search_artists_by_name(request: Request, q: str) -> list:
+    """The three-source cascade, unchanged: Discogs, then MusicBrainz, then
+    Deezer, each tried only when the one before it found nothing. Every
+    failure is logged and swallowed — an empty answer to a name is a real
+    answer, and a source being down must not abort the other two."""
+    sources = request.app.state.sources
+    results: list = []
+    try:
+        raw = sources.discogs.search_artists(q)
+        results = [
+            {**r, "source": "discogs", "source_artist_id": str(r["discogs_id"]),
+             "detail_parts": []}
+            for r in raw
+        ]
+    except Exception:
+        log.exception("Discogs search failed for %r", q)
+        results = []
+    if not results:
+        try:
+            results = sources.musicbrainz.search_artists(q)
+        except Exception:
+            log.exception("MusicBrainz search failed for %r", q)
+    if not results:
+        try:
+            results = sources.deezer.search_artists(q)
+        except Exception:
+            log.exception("Deezer search failed for %r", q)
+    return results or []
 
 
 # Add-artist job state, same shape and rationale as the Last.fm import

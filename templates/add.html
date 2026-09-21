@@ -2,10 +2,14 @@
 {% block title %}Add artist — seekr{% endblock %}
 {% block content %}
 <h1>Add artist</h1>
-<p class="lead">Search by name — tries Discogs, MusicBrainz, and Deezer in order.
-  seekr cross-resolves all three sources and pulls the full discography.</p>
+<p class="lead">Search by name — tries Discogs, MusicBrainz, and Deezer in
+  order. To go straight to one artist, paste its page link from any of the
+  three, or type its id: a bare MusicBrainz id, or one saying which source it
+  belongs to, like <code>discogs:125246</code> or <code>deezer:1424</code>
+  — seekr cross-resolves all three sources either way and pulls the full
+  discography.</p>
 <div class="add-controls">
-  <input class="search" type="search" name="q" placeholder="Search by name…"
+  <input class="search" type="search" name="q" placeholder="Name, id, or a pasted artist link…"
          autocomplete="off" autofocus
          hx-get="/ui/partials/artist-search"
          hx-trigger="input changed delay:300ms, search"

@@ -37,6 +37,7 @@ from sources.discogs import (
     _parse_tracklist,
     _vinyl_side_to_medium,
     clean_profile_markup,
+    primary_image,
 )
 
 
@@ -1159,8 +1160,6 @@ class SearchByCatnoLabelTest(_CacheIsolated):
             self.assertIsNone(client.search_by_catno_label("CAT1", "Virgin"))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -1219,3 +1218,28 @@ class TrackDurationTest(unittest.TestCase):
             [{"type_": "track", "position": "1", "title": "A",
               "duration": "0:00"}])
         self.assertIsNone(tracks[0].duration_s)
+
+
+class PrimaryImageTest(unittest.TestCase):
+    def test_prefers_the_primary_over_an_earlier_secondary(self):
+        self.assertEqual(
+            primary_image({"images": [
+                {"type": "secondary", "uri150": "no.jpg"},
+                {"type": "primary", "uri150": "yes.jpg"},
+            ]}),
+            {"type": "primary", "uri150": "yes.jpg"},
+        )
+
+    def test_falls_back_to_the_first_when_none_is_primary(self):
+        self.assertEqual(
+            primary_image({"images": [{"uri150": "first.jpg"}]}),
+            {"uri150": "first.jpg"},
+        )
+
+    def test_none_when_there_are_no_images(self):
+        self.assertIsNone(primary_image({"images": []}))
+        self.assertIsNone(primary_image({}))
+
+
+if __name__ == "__main__":
+    unittest.main()

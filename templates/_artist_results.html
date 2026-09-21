@@ -1,18 +1,51 @@
-{% if results is none %}
+{% if error %}
+  {# An id is an assertion, so a failure to honour it gets a sentence rather
+     than the shrug "No matches" gives a name that matched nobody. #}
+  <div class="empty search-error" role="alert">{{ error }}</div>
+{% elif results is none %}
 {% elif not results %}
   <div class="empty">No matches.</div>
 {% else %}
 <ul class="results">
   {% for r in results %}
+  {% set label = source_label(r.source) %}
+  {% set url = source_artist_url(r.source, r.source_artist_id) %}
+  {# The button's accessible name, and the same rule _import_result_row.html
+     already applies: the bare name is not one. Three namesakes are exactly
+     what this box returns, and "Add Nirvana" three times is no more use to a
+     screen-reader user than "Add" three times — the detail parts are the only
+     thing on the row that tells them apart, so they belong in the name. #}
+  {% set add_label = r.name ~ (" · " ~ r.detail_parts|join(' · ')
+                               if r.detail_parts else "") %}
   <li class="result" style="--i: {{ loop.index0 }}">
     {% if r.thumb %}
       <img src="{{ r.thumb }}" alt="" class="thumb">
     {% else %}
       <span class="album-cover"><span class="album-cover__ph">♪</span></span>
     {% endif %}
-    <span class="rname">{{ r.name }}</span>
+    <span class="rname">
+      {# The name links out so the operator can check WHICH namesake this is
+         before adding a whole discography. MusicBrainz rows carry no
+         thumbnail at all, so for them the link and the subtitle are the only
+         way to tell one Nirvana from another. #}
+      {% if url %}
+        <a href="{{ url }}" target="_blank" rel="noopener"
+           title="Open on {{ label }}">{{ r.name }}</a>
+      {% else %}
+        {{ r.name }}
+      {% endif %}
+      {% if r.detail_parts %}
+      {# Titled as well as shown: the row is deliberately clipped to one line
+         so the Add button can't move, and at phone width that clips away the
+         disambiguation — the very part that separates two namesakes. A screen
+         reader still gets all of it from the button's accessible name, so
+         without this the sighted narrow-viewport reader is the only one who
+         cannot recover it. #}
+      <span class="rdetail" title="{{ r.detail_parts|join(' · ') }}">{{ r.detail_parts|join(' · ') }}</span>
+      {% endif %}
+    </span>
     {% if r.source != 'discogs' %}
-      <span class="source-badge">{{ {'musicbrainz': 'MusicBrainz', 'deezer': 'Deezer'}.get(r.source, r.source|title) }}</span>
+      <span class="source-badge">{{ label }}</span>
     {% endif %}
     {# The add runs in the background; the form swaps in the status panel
        above the results and rides the page's monitor-mode select along. #}
@@ -23,7 +56,7 @@
       <input type="hidden" name="source_artist_id" value="{{ r.source_artist_id }}">
       <input type="hidden" name="name" value="{{ r.name }}">
       <input type="hidden" name="thumb" value="{{ r.thumb or '' }}">
-      <button type="submit">Add</button>
+      <button type="submit" aria-label="Add {{ add_label }}">Add</button>
     </form>
   </li>
   {% endfor %}
