@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from sources import RemoteTrack
+from sources import RemoteTrack, SourceUnavailable
 from unittest.mock import MagicMock, patch
 
 try:
@@ -41,6 +41,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
 import art_cache
 import downloader
 import main
+import sourcelookup
 import storage
 import sync
 import web
@@ -396,6 +397,95 @@ class UiGetPageTest(_RouteFixture):
             r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Recovered", r.text)
+
+    def test_a_bare_mbid_does_one_lookup_and_no_name_search(self):
+        mbid = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
+        sources = main.app.state.sources
+        with patch.object(sourcelookup, "musicbrainz_artist", return_value={
+            "id": mbid, "name": "Nirvana", "thumb": None,
+            "detail_parts": ["Group", "United States"],
+        }), patch.object(sources.discogs, "search_artists") as searched:
+            r = self.client.get(f"/ui/partials/artist-search?q={mbid}",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nirvana", r.text)
+        self.assertIn(f"musicbrainz.org/artist/{mbid}", r.text)
+        self.assertIn("United States", r.text)
+        searched.assert_not_called()
+
+    def test_a_bare_name_still_runs_the_cascade(self):
+        # The regression guard on the branch added above it.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists",
+                          return_value=[]) as searched:
+            self.client.get("/ui/partials/artist-search?q=Nirvana",
+                            headers=_HEADERS)
+        searched.assert_called_once()
+
+    def test_an_id_the_source_does_not_hold_says_so_not_no_matches(self):
+        with patch.object(sourcelookup, "discogs_artist", return_value=None):
+            r = self.client.get("/ui/partials/artist-search?q=discogs:125246",
+                                headers=_HEADERS)
+        self.assertIn("125246", r.text)
+        self.assertIn("Discogs", r.text)
+        self.assertNotIn("No matches", r.text)
+
+    def test_an_outage_says_so_not_no_matches(self):
+        # "No matches" for an outage sends the operator hunting for a bad id.
+        with patch.object(sourcelookup, "deezer_artist",
+                          side_effect=SourceUnavailable("down")):
+            r = self.client.get("/ui/partials/artist-search?q=deezer:1424",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Deezer", r.text)
+        self.assertNotIn("No matches", r.text)
+
+    def test_a_release_url_is_refused_and_never_looked_up(self):
+        with patch.object(sourcelookup, "discogs_artist") as lookup:
+            r = self.client.get(
+                "/ui/partials/artist-search"
+                "?q=https://www.discogs.com/release/125246",
+                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("release", r.text.lower())
+        lookup.assert_not_called()
+
+    def test_every_source_row_links_to_its_own_artist_page(self):
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[
+            {"discogs_id": 125246, "name": "Savage (2)", "thumb": None},
+        ]):
+            r = self.client.get("/ui/partials/artist-search?q=savage",
+                                headers=_HEADERS)
+        self.assertIn('href="https://www.discogs.com/artist/125246"', r.text)
+        self.assertIn('rel="noopener"', r.text)
+
+    def test_a_musicbrainz_row_shows_its_disambiguation(self):
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]),              patch.object(sources.musicbrainz, "search_artists", return_value=[
+                 {"source": "musicbrainz", "source_artist_id": "uuid-1",
+                  "name": "Nirvana", "thumb": None,
+                  "detail_parts": ["Group", "United Kingdom",
+                                   "1960s psychedelic band"]},
+             ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn("Group · United Kingdom · 1960s psychedelic band",
+                      r.text)
+        # The badge's spelling is the one mapping, not a second copy.
+        self.assertIn("MusicBrainz", r.text)
+        self.assertNotIn("Musicbrainz", r.text)
+
+    def test_each_add_button_names_the_artist_it_adds(self):
+        # Three buttons all reading "Add" are "Add, Add, Add" to a screen
+        # reader, on the one control meant to tell namesakes apart.
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[
+            {"discogs_id": 1, "name": "Nirvana", "thumb": None},
+        ]):
+            r = self.client.get("/ui/partials/artist-search?q=nirvana",
+                                headers=_HEADERS)
+        self.assertIn('aria-label="Add Nirvana"', r.text)
 
     def test_artist_detail_and_albums_fragment(self):
         aid = self._artist("Detail", thumb="http://cdn.example/artist.jpg")
@@ -8620,6 +8710,18 @@ class BlockedArtistUiTest(_RouteFixture):
                                 headers=_HEADERS)
         self.assertNotIn("Various Artists", r.text)
         self.assertIn("Various Cruelties", r.text)
+
+    def test_the_add_search_never_offers_a_blocked_name_by_id_either(self):
+        # How the row was found doesn't change what Add would do with it:
+        # mint a placeholder, which is not what the button means.
+        with patch.object(sourcelookup, "deezer_artist", return_value={
+            "id": 1424, "name": "Various Artists", "thumb": None,
+            "detail_parts": [],
+        }):
+            r = self.client.get("/ui/partials/artist-search?q=deezer:1424",
+                                headers=_HEADERS)
+        self.assertIn("No matches", r.text)
+        self.assertNotIn("Various Artists", r.text)
 
 
     def test_the_actions_menu_is_not_rendered_empty(self):

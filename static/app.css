@@ -2031,9 +2031,38 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   animation: rise 0.4s both;
   animation-delay: calc(var(--i, 0) * 26ms);
   transition: border-color 0.15s;
+  /* A grid item's automatic minimum is its min-content width, and .rdetail
+     below is `nowrap`: without this a long MusicBrainz disambiguation makes
+     the whole page scroll sideways on a phone instead of ellipsising. */
+  min-width: 0;
 }
 .result:hover { border-color: var(--gold); }
-.result .rname { flex: 1; font-weight: 500; }
+/* The name cell now holds a linked name and, under it, the facts that tell
+   namesakes apart — so it stacks rather than sitting on one line. */
+.result .rname {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-weight: 500;
+}
+.result .rname a { color: inherit; text-decoration: none; }
+.result .rname a:hover { text-decoration: underline; text-decoration-color: var(--gold); }
+.result .rname a:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; border-radius: 2px; }
+/* One line, ellipsised: a long MusicBrainz disambiguation must not grow the
+   row and push the Add button around as the operator types. */
+.rdetail {
+  font-weight: 400;
+  font-size: 0.82rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The id path's refusals. Tighter than a full empty state: it answers one
+   query rather than describing an empty page. */
+.search-error { padding: 1.2rem 1rem; }
 .result .thumb {
   width: 46px; height: 46px;
   object-fit: cover;
