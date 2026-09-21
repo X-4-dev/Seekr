@@ -95,18 +95,38 @@ _PREFIXES = {
 }
 _PREFIX_RE = re.compile(r"^([A-Za-z]+)\s*:\s*(.*)$")
 
-#: host -> (a test for "this names that source at all", the entity/id split).
-#: The optional two-letter group is the locale segment Discogs and Deezer both
-#: carry (deezer.com/en/artist/1424), matched the same way
-#: `sourcelookup._DEEZER_ALBUM_URL_RE` matches it. It cannot swallow a real
-#: entity segment: `[a-z]{2}/` needs a slash after exactly two letters.
+
+def _host_patterns(domain: str) -> tuple[re.Pattern, re.Pattern]:
+    """(does this name that source at all, the entity/id split) for one host.
+
+    The host has to START where a host can start — at the beginning of the
+    query or after a scheme's `//` — and any subdomain in front of it ends in
+    a dot. A bare `discogs.com/` substring search also matches
+    `evil-discogs.com/` and the middle of a sentence, and either one silently
+    resolves a real, wrong artist — the whole failure this module exists to
+    prevent, reached from the host side instead of the entity side.
+
+    A URL inside another URL's query still matches, deliberately: a link
+    copied out of a search result or a tracker arrives as
+    `...?q=https://www.discogs.com/artist/125246`, and the artist it names is
+    the one the operator meant.
+
+    The optional two-letter group is the locale segment Discogs and Deezer
+    both carry (deezer.com/en/artist/1424), matched the same way
+    `sourcelookup._DEEZER_ALBUM_URL_RE` matches it. It cannot swallow a real
+    entity segment: `[a-z]{2}/` needs a slash after exactly two letters.
+    """
+    host = rf"(?:^|//)(?:[A-Za-z0-9-]+\.)*{domain}/"
+    return (
+        re.compile(host, re.I),
+        re.compile(host + r"(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I),
+    )
+
+
 _URL_SOURCES = (
-    (MUSICBRAINZ, re.compile(r"musicbrainz\.org/", re.I),
-     re.compile(r"musicbrainz\.org/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
-    (DISCOGS, re.compile(r"discogs\.com/", re.I),
-     re.compile(r"discogs\.com/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
-    (DEEZER, re.compile(r"deezer\.com/", re.I),
-     re.compile(r"deezer\.com/(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I)),
+    (MUSICBRAINZ, *_host_patterns(r"musicbrainz\.org")),
+    (DISCOGS, *_host_patterns(r"discogs\.com")),
+    (DEEZER, *_host_patterns(r"deezer\.com")),
 )
 
 #: A Discogs artist slug is "125246-Savage-2": the id is what precedes the

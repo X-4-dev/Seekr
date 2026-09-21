@@ -157,6 +157,39 @@ class WrongEntityTest(unittest.TestCase):
         with self.assertRaises(InvalidSourceId):
             parse_artist_query("https://www.discogs.com/artist/Savage")
 
+    def test_a_lookalike_host_is_not_that_source(self):
+        # "discogs.com/" as a bare substring also matches evil-discogs.com,
+        # and the id it yields resolves to a REAL artist on the REAL Discogs
+        # — the same silent-wrong-artist failure as a release URL, reached
+        # from the other side. The host must start where a host can start.
+        for query in ("https://evil-discogs.com/artist/1",
+                      "https://notdeezer.com/artist/1",
+                      "http://musicbrainz.org.example.invalid/artist/"
+                      "5b11f4ce-a62d-471e-81fc-a69a8278c7da"):
+            with self.subTest(query=query):
+                self.assertIsNone(parse_artist_query(query))
+
+    def test_a_name_that_merely_mentions_a_host_is_still_a_name(self):
+        self.assertIsNone(parse_artist_query("Songs about discogs.com/artist/1"))
+
+    def test_subdomains_and_a_missing_scheme_still_resolve(self):
+        for query in ("https://www.discogs.com/artist/125246",
+                      "discogs.com/artist/125246",
+                      "www.discogs.com/artist/125246"):
+            with self.subTest(query=query):
+                self.assertEqual(parse_artist_query(query),
+                                 SourceRef("discogs", "125246"))
+
+    def test_a_link_wrapped_in_another_urls_query_still_resolves(self):
+        # How a link arrives when it is copied out of a search result rather
+        # than off the artist's own page. The artist it names is the one the
+        # operator meant, so this one is matched on purpose.
+        self.assertEqual(
+            parse_artist_query(
+                "https://www.example.com/url?q=https://www.discogs.com/"
+                "artist/125246"),
+            SourceRef("discogs", "125246"))
+
 
 class LabelTest(unittest.TestCase):
     def test_the_three_display_names(self):
