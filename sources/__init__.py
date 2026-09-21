@@ -24,6 +24,7 @@ sources/_lanes.py and are re-exported here):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -62,6 +63,25 @@ log = logging.getLogger(__name__)
 # than waiting.
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 30
+
+# How long a caller waits for a free lane before giving up. `LanePool.borrow`
+# defaults to waiting forever, and its own docstring says why that is wrong
+# here: "if every lane is held by a stalled request, an unbounded wait here
+# hangs the client with it". Lanes cannot leak — borrow() returns one in an
+# unconditional `finally` — so the failure this bounds is a PILE-UP, not a
+# deadlock: lane_count defaults to 1, and a throttled lane sleeps up to
+# MAX_RETRY_AFTER (300s) while holding it, so callers queue behind it and the
+# nth waits n*300s with nothing capping n.
+#
+# Deliberately ABOVE MAX_RETRY_AFTER plus one whole request: a legitimate
+# throttle must never trip this, or a 429 the client is correctly waiting out
+# would start failing every other caller. That makes it a backstop against an
+# unbounded queue, NOT a latency bound for an interactive caller — bounding
+# THAT means passing a deadline per call, which is a policy this layer cannot
+# pick on the caller's behalf (see bounded_retry, which exists for the same
+# reason on the retry side).
+DEFAULT_LANE_WAIT = MAX_RETRY_AFTER + DEFAULT_CONNECT_TIMEOUT + DEFAULT_READ_TIMEOUT + 20
+
 
 class SourceUnavailable(RuntimeError):
     """A source did not answer: transport failure, 5xx, a throttle that
@@ -205,6 +225,7 @@ class BaseClient:
         default_headers: Optional[dict] = None,
         source_name: Optional[str] = None,
         throttle_statuses: Iterable[int] = (429,),
+        lane_wait: Optional[float] = DEFAULT_LANE_WAIT,
     ):
         # Short tag prefixed to every log line so a 429/timeout/HTTP error in
         # the shared container logs names its source instead of leaving the
@@ -221,6 +242,10 @@ class BaseClient:
 
         # requests accepts a (connect, read) tuple directly.
         self.timeout = (connect_timeout, read_timeout)
+
+        # Longest this client waits for a free lane. None blocks for
+        # ever, which is what LanePool.borrow warns against.
+        self._lane_wait = lane_wait
 
         # Statuses that mean "you are being throttled, back off and retry"
         # rather than "this request is permanently rejected". 429 is the
@@ -360,7 +385,21 @@ class BaseClient:
         pool, so any per-call state on `self` would be clobbered by a
         concurrent caller.
         """
-        with self._pool.borrow() as lane:
+        stack = contextlib.ExitStack()
+        try:
+            lane = stack.enter_context(self._pool.borrow(timeout=self._lane_wait))
+        except TimeoutError:
+            # Only the wait raises this; entering the stack separately keeps
+            # the body out of the except, so a genuine timeout inside the
+            # request cannot be misreported as a wedged pool.
+            log.error(
+                "[%s] GET %s gave up after %ss waiting for a free lane "
+                "(all %d busy)",
+                self.source_name, url, self._lane_wait, len(self._pool.lanes),
+            )
+            return None, None
+
+        with stack:
             lane.limiter.acquire()
 
             try:

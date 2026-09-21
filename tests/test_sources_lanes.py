@@ -20,7 +20,10 @@ from unittest.mock import patch
 
 import sync
 from sources import (
+    DEFAULT_LANE_WAIT,
+    MAX_RETRY_AFTER,
     BaseClient,
+    SourceUnavailable,
     Lane,
     LanePool,
     RateLimiter,
@@ -319,6 +322,46 @@ class GetJsonLaneTest(unittest.TestCase):
         )
         c.get_json("https://h/d", rate_limit_header="X-RL")
         self.assertEqual(c._pool._lanes[0].limiter._remaining, 5)
+
+    def test_waiting_for_a_lane_is_bounded_rather_than_forever(self):
+        """LanePool.borrow blocks for ever by default, and its own docstring
+        says why that is wrong here. Lanes cannot leak, so what this bounds is
+        a PILE-UP: one lane, a throttled holder sleeping up to MAX_RETRY_AFTER,
+        and callers queueing behind it with nothing capping the queue.
+        """
+        c = self._client(lane_count=1)
+        c._lane_wait = 0.05
+        held = threading.Event()
+        release = threading.Event()
+
+        def _hog():
+            with c._pool.borrow():
+                held.set()
+                release.wait(5)
+
+        t = threading.Thread(target=_hog, daemon=True)
+        t.start()
+        self.assertTrue(held.wait(5))
+        try:
+            started = time.monotonic()
+            # get_json collapses every failure to None...
+            self.assertIsNone(c.get_json("https://h/wedged"))
+            # ...and the strict route calls it what it is: we never asked.
+            with self.assertRaises(SourceUnavailable):
+                c.get_json_strict("https://h/wedged")
+            self.assertLess(time.monotonic() - started, 4)
+        finally:
+            release.set()
+            t.join(5)
+        # The hog put its lane back; the client is still usable.
+        self._stub_all(c, FakeResp(200, {"v": 1}))
+        self.assertEqual(c.get_json("https://h/after"), {"v": 1})
+
+    def test_the_default_wait_cannot_trip_on_a_legitimate_throttle(self):
+        # A 429 holds its lane for up to MAX_RETRY_AFTER while it sleeps off
+        # the Retry-After. If the cap sat below that, a throttle the client is
+        # correctly waiting out would start failing every other caller.
+        self.assertGreater(DEFAULT_LANE_WAIT, MAX_RETRY_AFTER)
 
 
 # ---------------------------------------------------------------------------
