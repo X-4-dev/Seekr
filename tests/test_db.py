@@ -2060,6 +2060,27 @@ class EmptyArtistsTest(_DBFixture):
             ids("resyncable") | ids("dead") | ids("phantom") | ids("shells"),
         )
 
+    def test_same_named_artists_come_back_in_a_stable_order(self):
+        """The tiebreaker used to be a second `ar.name`, which ties again on
+        the same column and leaves the pair's order to the query plan. Two
+        artists sharing a name is not exotic here — an m033 placeholder and
+        an unresolved duplicate both produce one — and the buckets are
+        rendered as checkbox lists the operator ticks, so a pair that swaps
+        places between renders is a pair they can delete the wrong one of.
+        """
+        first = self._artist("Twin")
+        # add_artist keys on source_artist_id, so this is a second row with
+        # the same display name rather than an upsert of the first.
+        second, _ = self.db.add_artist(
+            source="discogs", source_artist_id="twin-2", name="Twin")
+        orders = set()
+        for _ in range(5):
+            out = self.db.empty_artists()
+            orders.add(tuple(a["id"] for a in out["phantom"]))
+        self.assertEqual(1, len(orders), f"order varied between runs: {orders}")
+        self.assertEqual((min(first, second), max(first, second)),
+                         orders.pop())
+
     def test_shell_with_xref_stays_in_shells(self):
         # A shell (has releases, owns none) that ALSO carries a source id must
         # land in shells, not resyncable: the release_count check takes

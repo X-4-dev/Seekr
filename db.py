@@ -1326,7 +1326,14 @@ class Database:
             WHERE NOT {_blocked_predicate('ar')}
             GROUP BY ar.id
             HAVING release_count = 0 OR owned_count = 0
-            ORDER BY ar.name COLLATE NOCASE, ar.name
+            -- ar.id as the tiebreaker, not a second ar.name: two artists
+            -- sharing a name (which m033 placeholders and an unresolved
+            -- duplicate both produce) tied under the first key and then
+            -- tied again under the same column, leaving their order up to
+            -- the query plan. The buckets below are rendered as checkbox
+            -- lists the operator ticks, so a pair that swaps places between
+            -- two renders is a pair they can select the wrong one of.
+            ORDER BY ar.name COLLATE NOCASE, ar.id
         """
         out = {"resyncable": [], "dead": [], "phantom": [], "shells": []}
         with self._ro() as conn:

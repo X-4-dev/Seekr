@@ -56,7 +56,14 @@
     <label class="field"
            title="0 sweeps every match; any other number takes a random sample of that many artists">
       <span>Random batch</span>
-      <input type="number" name="batch" value="0" min="0" max="10000">
+      {# Drives the preview like the filters above it. It changes the size of
+         the run rather than which artists qualify, but the panel prints the
+         run size, so leaving it out left that number stale the moment a
+         batch was typed. Same keyup delay as the album-count field. #}
+      <input type="number" name="batch" value="0" min="0" max="10000"
+             hx-get="/ui/partials/thin-artists-preview" hx-target="#thin-preview"
+             hx-swap="outerHTML" hx-include="#thin-filters" hx-params="not csrf"
+             hx-trigger="change, keyup changed delay:400ms">
     </label>
     <label class="field field-check"
            title="Hide artists that already have something on the wanted list — useful when repeating a random batch, since a wanted album stays unowned until it downloads">

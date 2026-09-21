@@ -9648,8 +9648,10 @@ class ScanPageTest(_RouteFixture):
         # any subset, -k selection or xdist split that reverses them broke.
         real_panel = web._scan_panel
         self.addCleanup(setattr, web, "_scan_panel", real_panel)
-        web._scan_panel = web._ImportPanel(
-            "_scan_status.html", run=web.collectionscan.ScanRun())
+        # web.py's factory over a private run, not a hand-rebuilt panel:
+        # everything except the run must match the shipped one, and a copy
+        # is where that stops being true without anything failing.
+        web._scan_panel = web._new_scan_panel(web.collectionscan.ScanRun())
 
     def _no_csrf(self):
         return patch.multiple(
@@ -9801,6 +9803,15 @@ class ScanPageTest(_RouteFixture):
                                  data={"csrf": "x"})
         self.assertEqual(r.status_code, 403)
         self.assertFalse(run.called)
+
+    def test_a_non_admin_cannot_read_the_scan_panel(self):
+        """The third scan route. No scan path is in any role allowlist, so
+        the middleware already denies a non-admin session — but this was the
+        only one of the three relying on that alone, and the panel it
+        renders names collection paths and the folders a run failed on."""
+        with patch.object(web, "_require_admin", return_value=False):
+            r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
 
     # --- the panel ---------------------------------------------------------
 
@@ -10106,10 +10117,17 @@ class FillDiscographiesSweepTest(_RouteFixture):
         # A fresh panel per test: the lock and last-run state are module
         # globals, and a run left behind by one test would make the next
         # one's start() refuse.
-        web._fill_panel = web._ImportPanel(
-            "_fill_status.html",
-            extra_ctx={"fill_total": "total", "fill_max_owned": "max_owned"},
-        )
+        #
+        # Through web.py's own factory, never a hand-rebuilt _ImportPanel.
+        # Each argument is load-bearing and a copy drops them silently:
+        # `cancellable=True` had already gone missing here, handing every
+        # test in this class a panel whose should_stop was a constant False.
+        # And restored afterwards -- this writes a module global, so a panel
+        # left behind is a panel every later test in the process sees.
+        self._real_fill_panel = web._fill_panel
+        self.addCleanup(
+            lambda: setattr(web, "_fill_panel", self._real_fill_panel))
+        web._fill_panel = web._new_fill_panel()
 
     def _post(self, **form):
         body = {"csrf": "x", "max_owned": 1, "want_scope": "popular",
@@ -10151,6 +10169,32 @@ class FillDiscographiesSweepTest(_RouteFixture):
         self.assertEqual(2, len(seen["ids"]))
         for aid in seen["ids"]:
             self.assertIn(aid, self.thin)
+
+    def test_a_crashed_sweep_does_not_report_a_failed_import(self):
+        """Nothing is imported here — the rows are already in the library
+        and the sweep flips albums.wanted. Telling a member their import
+        failed points them at a page that was never involved."""
+        with patch.object(web, "_run_empty_sweep",
+                          side_effect=RuntimeError("boom")):
+            self._post()
+        r = self.client.get("/ui/partials/thin-artists-status",
+                            headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertNotIn("Import failed", r.text)
+        self.assertIn("Sweep failed", r.text)
+
+    def test_a_second_submit_while_running_does_not_rescan(self):
+        """Resolving the filters is a full grouped scan of `albums`. A
+        double-clicked submit used to pay for a whole one and then be told a
+        sweep was already running."""
+        web._fill_panel.lock.acquire()
+        try:
+            with patch.object(self.db, "thin_artists") as scan:
+                r = self._post()
+            self.assertEqual(200, r.status_code)
+            scan.assert_not_called()
+        finally:
+            web._fill_panel.lock.release()
 
     def test_a_junk_want_scope_falls_back_to_popular(self):
         """A stale form or a hand-rolled POST must not flood the Wanted page
@@ -10413,6 +10457,46 @@ class FillDiscographiesPageTest(_RouteFixture):
                     headers=_HEADERS)
                 self.assertEqual(200, r.status_code)
 
+    def test_the_preview_states_the_run_size_when_a_batch_narrows_it(self):
+        """The count sits directly above "Add to wanted", so it is read as
+        the size of the run. The form sends `batch` to the preview already
+        (hx-include names the whole form) but the route ignored it, so a
+        batch of 2 against 3 matches still promised 3 -- and at the scale
+        this page is for, 25 against 4,000."""
+        r = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=1&batch=2",
+            headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertIn("3", r.text)            # the match count, still shown
+        self.assertIn("random 2", r.text)     # ...and the run size beside it
+
+    def test_a_batch_at_or_above_the_match_count_is_not_called_a_batch(self):
+        """The sweep applies it as a LIMIT, so a batch wider than the set is
+        every row. "A random 50 of 3" would be a narrowing the run does not
+        actually make."""
+        for query in ("batch=0", "batch=3", "batch=50", "batch=-4",
+                      "batch=abc", "batch="):
+            with self.subTest(query=query):
+                r = self.client.get(
+                    f"/ui/partials/thin-artists-preview?max_owned=1&{query}",
+                    headers=_HEADERS)
+                self.assertEqual(200, r.status_code)
+                self.assertNotIn("random", r.text.lower())
+
+    def test_the_batch_field_drives_the_preview(self):
+        """Wiring the route to read `batch` is only half of it: without a
+        trigger on the field, the run-size line stays stale until some
+        other filter happens to move."""
+        r = self.client.get("/ui/thin-artists", headers=_HEADERS)
+        batch_input = next(
+            line for line in r.text.splitlines() if 'name="batch"' in line)
+        # The attribute may sit on a continuation line; check the element's
+        # whole tag rather than that one line.
+        tag_start = r.text.index('name="batch"')
+        tag = r.text[r.text.rindex("<input", 0, tag_start):
+                     r.text.index(">", tag_start)]
+        self.assertIn("thin-artists-preview", tag, batch_input)
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class FillDiscographiesMarkupTest(_RouteFixture):
@@ -10582,6 +10666,54 @@ class PanelCancelFlagTest(unittest.TestCase):
         self.assertFalse(panel.request_cancel())
         self.assertFalse(panel.should_stop())
 
+    def test_both_kinds_of_run_own_the_clear_themselves(self):
+        """_claim() delegates to the run's begin() rather than carrying its
+        own copy of the clear-on-the-way-in rule. ScanRun.begin() is also
+        main.py's door onto the same runner, so a second statement of the
+        rule inside the panel is one that can drift from the door beside
+        it. Both kinds must answer begin() identically."""
+        for run in (web._PanelRun(cancellable=True), collectionscan.ScanRun()):
+            with self.subTest(run=type(run).__name__):
+                self.assertTrue(run.begin())
+                self.assertFalse(run.begin(), "begin() double-claimed")
+                run.cancelled.set()
+                run.lock.release()
+                self.assertTrue(run.begin())
+                self.assertFalse(run.cancelled.is_set())
+                run.lock.release()
+
+    def test_a_non_cancellable_run_still_begins(self):
+        """The six importers have no Event to clear; begin() is still how
+        start() claims them, so it must not trip over the None."""
+        run = web._PanelRun()
+        self.assertIsNone(run.cancelled)
+        self.assertTrue(run.begin())
+        self.assertFalse(run.begin())
+        run.lock.release()
+
+
+class PanelFailureMessageTest(unittest.TestCase):
+    """What a crashed run tells the operator.
+
+    Every panel said "Import failed" because every panel used to be an
+    importer. The scan and the Fill discographies sweep are not — the sweep
+    marks rows already in the library wanted and imports nothing at all — so
+    the default sent whoever pressed the button looking for an import that
+    never ran.
+    """
+
+    def test_an_importer_keeps_the_default(self):
+        self.assertIn("Import failed",
+                      web._ImportPanel("_spotify_status.html")._fail_message)
+
+    def test_the_shipped_non_import_panels_say_what_they_are(self):
+        """web.py's own construction, not a copy of it: the point of the
+        test is that the real panels were given the argument."""
+        self.assertNotIn("Import", web._fill_panel._fail_message)
+        self.assertIn("Sweep failed", web._fill_panel._fail_message)
+        self.assertNotIn("Import", web._scan_panel._fail_message)
+        self.assertIn("Scan failed", web._scan_panel._fail_message)
+
 
 class SweepCancelTest(unittest.TestCase):
     """_run_empty_sweep's stop check. The sweep is a member-facing job with
@@ -10665,10 +10797,12 @@ class FillDiscographiesCancelTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        web._fill_panel = web._ImportPanel(
-            "_fill_status.html", cancellable=True,
-            extra_ctx={"fill_total": "total", "fill_max_owned": "max_owned"},
-        )
+        # web.py's factory, and put back afterwards, for the reasons
+        # FillDiscographiesSweepTest.setUp gives.
+        self._real_fill_panel = web._fill_panel
+        self.addCleanup(
+            lambda: setattr(web, "_fill_panel", self._real_fill_panel))
+        web._fill_panel = web._new_fill_panel()
 
     def _cancel(self, token="x"):
         with patch.object(web, "_csrf_value_ok", return_value=token == "x"):

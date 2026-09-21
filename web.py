@@ -281,6 +281,22 @@ class _PanelRun:
         #: _ImportPanel never has to ask which kind of run it holds.
         self.cancelled = threading.Event() if cancellable else None
 
+    def begin(self) -> bool:
+        """Claim the run, clearing any stale cancel. False when one is
+        already in flight. Mirrors ScanRun.begin -- the two are the only
+        things an _ImportPanel is ever handed, and start() calls this
+        without knowing which it holds.
+
+        Cleared on the way IN, not on the way out, for the reason ScanRun
+        gives: a cancel landing in the gap between one run finishing and the
+        next starting must not stop a run the operator never saw.
+        """
+        if not self.lock.acquire(blocking=False):
+            return False
+        if self.cancelled is not None:
+            self.cancelled.clear()
+        return True
+
     def request_cancel(self) -> bool:
         """Ask this run to stop at its next boundary. False when it is idle
         or cannot be interrupted. Mirrors ScanRun.request_cancel so a caller
@@ -321,11 +337,18 @@ class _ImportPanel:
 
     def __init__(self, template: str,
                  extra_ctx: Optional[dict[str, str]] = None,
-                 run=None, cancellable: bool = False):
+                 run=None, cancellable: bool = False,
+                 fail_message: str = "Import failed — check the server logs."):
         self._run = (run if run is not None
                      else _PanelRun(cancellable=cancellable))
         self._template = template
         self._extra_ctx = extra_ctx or {}
+        #: What a crashed run tells the operator. A default rather than a
+        #: required argument because six of the nine panels really are
+        #: imports; the scan and the Fill discographies sweep are not, and
+        #: telling someone who pressed "Scan collection" that an import
+        #: failed sends them looking for an import that never ran.
+        self._fail_message = fail_message
 
     # The lock and the state live on `_run` so a shared one is shared in
     # earnest -- delegating rather than copying is what stops the two surfaces
@@ -352,24 +375,20 @@ class _ImportPanel:
 
         False when a run is already in flight.
 
+        Delegated to the run rather than done here, so the clear-on-the-way-in
+        policy has ONE statement. Both kinds of run own it (_PanelRun.begin
+        and ScanRun.begin), and the scan's is reached by main.py's JSON
+        `POST /scan` as well -- a copy of the rule in the panel is a copy
+        that can drift from the door next to it.
+
         The clear is the whole point of routing every start through here.
-        ScanRun.begin() does the same thing, but only main.py's JSON
-        `POST /scan` ever called it -- the UI reaches the runner through
-        start() below, which used to acquire the lock directly. So a scan
+        Only `POST /scan` used to call begin(); the UI reached the runner
+        through start() below, which acquired the lock directly. So a scan
         cancelled from /ui/scan left the Event set, and the NEXT scan
         started from the page saw should_stop() true on its first folder and
         stopped at once, reporting a cancellation nobody asked for.
-
-        On the way IN, not on the way out, for the reason ScanRun states: a
-        cancel landing in the gap between one run finishing and the next
-        starting must not stop a run the operator never saw.
         """
-        if not self.lock.acquire(blocking=False):
-            return False
-        cancel = self._run.cancelled
-        if cancel is not None:
-            cancel.clear()
-        return True
+        return self._run.begin()
 
     @property
     def should_stop(self):
@@ -473,7 +492,10 @@ class _ImportPanel:
 
     def start(self, background_tasks: BackgroundTasks, request: Request,
               run_state: dict,
-              job: Callable[[Callable[[int, int], None]], dict],
+              # progress is (done, total, label=None) since the sweep began
+              # naming the artist in flight; `...` because the six importers
+              # still call it with two arguments and both shapes are correct.
+              job: Callable[[Callable[..., None]], dict],
               fail_log: str,
               friendly_error: Optional[
                   Callable[[Exception], Optional[str]]] = None,
@@ -535,7 +557,7 @@ class _ImportPanel:
                     log.warning("%s: %s", fail_log, exc)
                 else:
                     log.exception(fail_log)
-                    msg = "Import failed — check the server logs."
+                    msg = self._fail_message
                 self.state = {**run_state, "summary": None, "error": msg}
             finally:
                 self.lock.release()
@@ -576,9 +598,36 @@ _ambiguous_add_panel = _ImportPanel("_ambiguous_add_status.html",
 # member can ask it to sweep every thin artist in the library, each one a
 # rate-limited network fetch, so "stop" has to mean something short of
 # restarting the container.
-_fill_panel = _ImportPanel("_fill_status.html", cancellable=True,
-                           extra_ctx={"fill_total": "total",
-                                      "fill_max_owned": "max_owned"})
+# extra_ctx carries `fill_total` alone: _fill_status.html needs the size the
+# run STARTED with to say "stopped after 12 of 400", which the summary does
+# not record. max_owned was mapped here too and read nowhere -- the summary
+# line describes the run by what it did, not by the filter that chose it.
+
+
+def _new_fill_panel() -> _ImportPanel:
+    """Build the Fill discographies panel.
+
+    A factory, alone among the nine, because this is the one panel the tests
+    rebuild: the lock and the last-run state are module-level, so a run left
+    behind by one test makes the next one's start() refuse, and each class
+    that drives a sweep replaces the global with a fresh one.
+
+    Rebuilding it by hand meant re-typing the arguments at every such site,
+    and every argument is load-bearing in a way a copy silently drops.
+    `cancellable=True` already went missing from one fixture, which handed
+    every test in that class a panel whose should_stop was a constant False
+    and which rendered no Stop button -- web.py could have lost the flag
+    outright and those tests would still have passed. A fixture that calls
+    this gets whatever the shipped panel gets.
+    """
+    return _ImportPanel("_fill_status.html", cancellable=True,
+                        extra_ctx={"fill_total": "total"},
+                        fail_message="Sweep failed — check the server logs. "
+                                     "Anything already marked wanted stays "
+                                     "marked.")
+
+
+_fill_panel = _new_fill_panel()
 # The Lock objects under their historical names — tests hold these.
 _lastfm_import_lock = _lastfm_panel.lock
 _lastfm_similar_import_lock = _lastfm_similar_panel.lock
@@ -2312,6 +2361,29 @@ def _fill_filters(max_owned, genre_id, exclude_wanted: str) -> dict:
     }
 
 
+def _fill_batch(batch, total: Optional[int] = None) -> int:
+    """The Random batch field as a run size: 0 means "every match".
+
+    Shared by the preview and the sweep for the same reason _fill_filters is.
+    The filters decide WHICH artists qualify and this decides how many of
+    them get swept, so a preview that read the filters but not this one
+    printed the match count as though it were the run size — set a batch of
+    25 against 4,000 matches and the line above the button still promised
+    4,000.
+
+    `total` collapses a batch at or above the match count back to 0: the
+    sweep applies it as a LIMIT, and a LIMIT wider than the set is every
+    row. Saying "a random 100 of 40" would be a distinction the run does not
+    actually make.
+    """
+    batch = _fill_int(batch, 0)
+    if batch <= 0:
+        return 0
+    if total is not None and batch >= total:
+        return 0
+    return batch
+
+
 #: How many matching artists the preview lists. The COUNT is always the whole
 #: set — this caps only the sample, so the panel stays a fixed size whether it
 #: matched six artists or six thousand.
@@ -2342,6 +2414,11 @@ def partial_thin_artists_preview(
     max_owned: str = "1",
     genre_id: str = "0",
     exclude_wanted: str = "",
+    # Not a filter — it does not change WHICH artists qualify — but it does
+    # change how many of them the run touches, so the panel has to know it
+    # or the number it prints is not the size of the run. The form already
+    # sends it (hx-include names the whole form); it was simply not read.
+    batch: str = "0",
 ):
     """The match count and a sample of the matches, re-rendered whenever a
     filter changes. Read-only, and every parameter falls back rather than
@@ -2361,7 +2438,13 @@ def partial_thin_artists_preview(
         request,
         "_thin_artists_preview.html",
         _ctx(request, total=total, artists=artists,
-             preview_rows=_FILL_PREVIEW_ROWS),
+             preview_rows=_FILL_PREVIEW_ROWS,
+             # The sweep's own reading of the field: 0 or less means "every
+             # match", and a batch at or above the match count is every
+             # match too, because it becomes a LIMIT wider than the set.
+             # Normalised here so the template states the run size rather
+             # than re-deriving the rule.
+             batch=_fill_batch(batch, total)),
     )
 
 
@@ -2384,10 +2467,26 @@ def thin_artists_sweep(
     count described rather than re-query a database the job itself is
     mutating.
     """
+    # The same guard the page, the preview, the status poll and the cancel
+    # all carry. The webauth allowlist is the boundary that actually stops a
+    # downloader here, but this is the one route of the five that STARTS
+    # work, so it is the last one that should depend on a single list entry
+    # staying correct.
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
         return _fill_panel.error_response(
             request, "Session expired — reload and try again.",
         )
+    # Before the scan below, not after it. Resolving the filters is a full
+    # grouped scan of `albums` -- seconds on a real library -- and a
+    # double-clicked submit would pay for a whole one only to be told a
+    # sweep is already running. start() still makes the authoritative claim;
+    # this is the cheap read that keeps the common accident cheap. Answered
+    # with the same panel the cancel route uses, so there is no second
+    # already-running render to drift.
+    if _fill_panel.lock.locked():
+        return _fill_panel.poll_response(request, 0)
     db = request.app.state.db
     filters = _fill_filters(max_owned, genre_id, exclude_wanted)
     # A stale form or a hand-rolled POST falls back to the cheaper scope
@@ -2397,8 +2496,10 @@ def thin_artists_sweep(
     # panel can name the number it actually used.
     top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(db)
     # 0 (and anything negative) means "every match"; a positive number is a
-    # random sample of that size.
-    limit = batch if batch > 0 else None
+    # random sample of that size. Through _fill_batch, which is what the
+    # preview reads too, so the size it printed is the size that runs.
+    size = _fill_batch(batch)
+    limit = size or None
     rows = db.thin_artists(**filters, limit=limit, shuffle=limit is not None)
     if not rows:
         # Not an error in the run — an empty filter. Starting a sweep over
@@ -6863,9 +6964,28 @@ def users_set_disabled(
 # tests/test_import_surface_contract.py holds the two level.
 # ---------------------------------------------------------------------------
 
+def _new_scan_panel(run) -> _ImportPanel:
+    """Build the scan panel over `run`.
+
+    A factory for the same reason _new_fill_panel is one: the tests rebuild
+    this panel per test over a PRIVATE ScanRun, so that one test's run is
+    not the next one's "already running" on a runner main.py shares. Every
+    argument but `run` has to match the shipped panel, and a hand-rebuilt
+    copy is where that quietly stops being true.
+    """
+    return _ImportPanel(
+        "_scan_status.html", run=run,
+        # Word for word what main.py's POST /scan already stores for the
+        # same failure of the same runner. Two doors onto one scan reported
+        # it two ways -- this one as "Import failed", for a job that imports
+        # nothing, which sent whoever pressed "Scan collection" looking for
+        # an import that never ran.
+        fail_message="Scan failed — check the server logs.")
+
+
 #: Shares its lock and state with main.py's POST /scan, through
 #: collectionscan.SCAN_RUN. See _ImportPanel's `run` argument.
-_scan_panel = _ImportPanel("_scan_status.html", run=collectionscan.SCAN_RUN)
+_scan_panel = _new_scan_panel(collectionscan.SCAN_RUN)
 
 
 @router.get("/ui/scan", include_in_schema=False)
@@ -6977,4 +7097,10 @@ def scan_cancel(request: Request, csrf: str = Form("")):
 
 @router.get("/ui/partials/scan-status", include_in_schema=False)
 def partial_scan_status(request: Request, poll: int = 0, seen: int = -1):
+    # The same guard /ui/scan and /ui/scan/cancel carry. No scan path is in
+    # any role allowlist, so the middleware already denies every non-admin
+    # session -- but this was the one scan route relying on that alone, and
+    # the panel it renders names collection paths and per-folder failures.
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     return _scan_panel.poll_response(request, poll, seen)

@@ -5,7 +5,15 @@
    two must never be confused: the sweep acts on `total` artists, and an
    operator who read the list length as the run size would start something an
    order of magnitude larger than they meant to. Hence the count leads, and
-   the list says out loud when it is only a sample. #}
+   the list says out loud when it is only a sample.
+
+   `batch` is the run size when Random batch narrows it, and 0 when the run
+   is every match -- already collapsed to 0 by _fill_batch when the number
+   typed is at or above `total`, so this template never has to decide
+   whether a batch is really a narrowing. It is stated on its own line
+   because it is the number that answers "how much am I about to start",
+   and while the preview ignored it that line said `total` and was
+   wrong by however far the two differed. #}
 <div id="thin-preview">
   {% if total %}
   <p class="lead">
@@ -14,6 +22,13 @@
     <span class="muted">Showing the first {{ preview_rows }}.</span>
     {% endif %}
   </p>
+  {% if batch %}
+  {# Says "not the ones listed below" on purpose: the sample under this is
+     the first rows by name and the run is a random draw, so the artists
+     shown here are not the artists that will be swept. #}
+  <p class="lead">This run will sweep a <strong>random {{ batch }}</strong>
+    of them, not the ones listed below.</p>
+  {% endif %}
   <div class="table-scroll">
     <table class="albums">
       <thead>
