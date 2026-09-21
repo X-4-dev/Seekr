@@ -190,6 +190,55 @@ class WrongEntityTest(unittest.TestCase):
                 "artist/125246"),
             SourceRef("discogs", "125246"))
 
+    def test_a_wrapped_link_with_the_wrapper_s_own_parameters_still_resolves(
+            self):
+        # The shape that actually arrives: a redirector never carries only
+        # the one parameter. An id segment that ran on past `&` into `sa=U`
+        # matched no id at all, so the case the test above exists to support
+        # was refused for every real paste.
+        self.assertEqual(
+            parse_artist_query(
+                "https://www.example.com/url?q=https://www.discogs.com/"
+                "artist/125246&sa=U&ved=2ahUKEwi"),
+            SourceRef("discogs", "125246"))
+        self.assertEqual(
+            parse_artist_query(
+                f"https://www.example.com/url?q=https://musicbrainz.org/"
+                f"artist/{_MBID}&sa=U"),
+            SourceRef("musicbrainz", _MBID))
+
+    def test_a_refusal_only_names_the_entity_when_it_is_one(self):
+        # Discogs' legacy URL form puts the title first, so the slug lands in
+        # the entity group: "That's a Discogs savage-tonight page" describes
+        # nothing the operator can act on. Still refused either way -- this
+        # pins the wording, not the guard.
+        with self.assertRaises(InvalidSourceId) as caught:
+            parse_artist_query(
+                "https://www.discogs.com/Savage-Tonight/master/21070")
+        self.assertNotIn("savage-tonight", str(caught.exception).lower())
+        self.assertIn("doesn't look like a Discogs artist page",
+                      str(caught.exception))
+
+    def test_a_real_entity_is_still_named(self):
+        with self.assertRaises(InvalidSourceId) as caught:
+            parse_artist_query("https://www.discogs.com/master/21070")
+        self.assertIn("master", str(caught.exception))
+
+    def test_a_numeric_id_is_normalised_so_the_refusal_echoes_what_ran(self):
+        # The ref's id is echoed in "Discogs has no artist X" while the lookup
+        # goes out as int(X); un-normalised the two disagree.
+        self.assertEqual(parse_artist_query("discogs:0125246"),
+                         SourceRef("discogs", "125246"))
+        self.assertEqual(
+            parse_artist_query("https://www.deezer.com/artist/0001424"),
+            SourceRef("deezer", "1424"))
+
+    def test_a_locale_carrying_a_region_tag_still_resolves(self):
+        # Discogs' language segments are not all two letters.
+        self.assertEqual(
+            parse_artist_query("https://www.discogs.com/zh-CN/artist/125246"),
+            SourceRef("discogs", "125246"))
+
 
 class LabelTest(unittest.TestCase):
     def test_the_three_display_names(self):

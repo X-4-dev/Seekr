@@ -109,17 +109,25 @@ def _host_patterns(domain: str) -> tuple[re.Pattern, re.Pattern]:
     A URL inside another URL's query still matches, deliberately: a link
     copied out of a search result or a tracker arrives as
     `...?q=https://www.discogs.com/artist/125246`, and the artist it names is
-    the one the operator meant.
+    the one the operator meant. `&` therefore ends the id segment just as `?`
+    and `#` do: a real wrapper never carries only the one parameter, so
+    `...?q=https://www.discogs.com/artist/125246&sa=U&ved=2ahU` is the shape
+    that actually arrives, and an id segment that swallowed `&sa=U` matched
+    no id at all and refused the paste.
 
-    The optional two-letter group is the locale segment Discogs and Deezer
-    both carry (deezer.com/en/artist/1424), matched the same way
-    `sourcelookup._DEEZER_ALBUM_URL_RE` matches it. It cannot swallow a real
-    entity segment: `[a-z]{2}/` needs a slash after exactly two letters.
+    The optional locale group is the segment Discogs and Deezer both carry
+    (deezer.com/en/artist/1424, discogs.com/zh-CN/artist/125246), matched the
+    same way `sourcelookup._DEEZER_ALBUM_URL_RE` matches it. It cannot
+    swallow a real entity segment: it needs a slash after exactly two
+    letters, or after a two-letter region tag on top of them.
     """
     host = rf"(?:^|//)(?:[A-Za-z0-9-]+\.)*{domain}/"
     return (
         re.compile(host, re.I),
-        re.compile(host + r"(?:[a-z]{2}/)?([a-z-]+)/([^/?#\s]+)", re.I),
+        re.compile(
+            host + r"(?:[a-z]{2}(?:-[a-z]{2})?/)?([a-z-]+)/([^/?#&\s]+)",
+            re.I,
+        ),
     )
 
 
@@ -134,6 +142,16 @@ _URL_SOURCES = (
 #: disambiguating trailing "2" can never be taken for the id.
 _NUMERIC_ID_RE = re.compile(r"^(\d+)(?:-|$)")
 
+#: The entity segments these three hosts actually use. Only used to decide
+#: whether a refusal can name what the URL pointed at — never to decide
+#: WHETHER to refuse, which is `entity != "artist"` and nothing else. A
+#: segment missing from here is still refused; it is just described generically.
+_KNOWN_ENTITIES = frozenset({
+    "artist", "release", "release-group", "master", "label", "album",
+    "track", "playlist", "recording", "work", "area", "series", "show",
+    "podcast", "radio", "user", "profile", "search", "ws",
+})
+
 
 def _artist_id_from(source: str, segment: str) -> Optional[str]:
     """The artist id inside a URL segment or a prefix payload, or None."""
@@ -142,7 +160,11 @@ def _artist_id_from(source: str, segment: str) -> Optional[str]:
         # One validator for MBIDs in this codebase, and it is not a copy.
         return segment.lower() if sourcelookup.MB_UUID_RE.match(segment) else None
     match = _NUMERIC_ID_RE.match(segment)
-    return match.group(1) if match else None
+    # Normalised, because the ref's id is echoed back in "Discogs has no
+    # artist X" while the lookup itself goes out as int(X): un-normalised,
+    # "discogs:0125246" queries 125246 and then reports the miss against
+    # 0125246, which is an id the operator never typed and cannot look up.
+    return str(int(match.group(1))) if match else None
 
 
 def _parse_url(query: str) -> Optional[SourceRef]:
@@ -157,8 +179,17 @@ def _parse_url(query: str) -> Optional[SourceRef]:
                 f"That doesn't look like a {LABEL[source]} artist page.")
         entity, segment = match.group(1).lower(), match.group(2)
         if entity != "artist":
+            # Only name the entity when it IS one. Discogs' legacy URL form
+            # puts the title first — /Savage-Tonight/master/21070 — so the
+            # slug lands in the entity group and the specific message becomes
+            # "That's a Discogs savage-tonight page", which describes nothing
+            # the operator can act on. The generic sentence is the honest one:
+            # we could not find an artist in this URL. Both refuse, which is
+            # what the guard is for; this only picks the wording.
             raise InvalidSourceId(
-                f"That's a {LABEL[source]} {entity} page, not an artist page.")
+                f"That's a {LABEL[source]} {entity} page, not an artist page."
+                if entity in _KNOWN_ENTITIES else
+                f"That doesn't look like a {LABEL[source]} artist page.")
         artist_id = _artist_id_from(source, segment)
         if artist_id is None:
             raise InvalidSourceId(
