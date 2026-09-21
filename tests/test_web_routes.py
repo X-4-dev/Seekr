@@ -5438,11 +5438,42 @@ class BoostedShellTest(_MusicRootFixture):
     and the player below <main> are never re-parsed and playback survives
     moving around the app."""
 
-    def test_the_shell_is_boosted_onto_the_page_target(self):
+    def test_the_shell_is_boosted(self):
         r = self.client.get("/ui", headers=_HEADERS)
         self.assertIn('hx-boost="true"', r.text)
-        self.assertIn('hx-target="#page"', r.text)
-        self.assertIn('hx-select="#page"', r.text)
+        self.assertIn('id="page"', r.text)
+
+    def test_the_body_carries_no_inherited_target_or_select(self):
+        """This asserted hx-target/hx-select on <body> until a browser
+        drive showed what that does: htmx INHERITS them, and 34 of this
+        app's ~99 hx-get/hx-post elements carry no hx-target because they
+        mean "swap myself" — so the first status poll swapped its own
+        response into #page and blanked the page.
+
+        The retarget is scoped to boosted requests in JS instead. Keep the
+        attributes off the body.
+        """
+        r = self.client.get("/ui", headers=_HEADERS)
+        body_tag = re.search(r"<body[^>]*>", r.text).group(0)
+        self.assertIn('hx-boost="true"', body_tag)
+        self.assertNotIn("hx-target", body_tag)
+        self.assertNotIn("hx-select", body_tag)
+
+    def test_the_boosted_retarget_hook_is_present_and_scoped(self):
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn("htmx:beforeSwap", r.text)
+        # Scoped, or it would hijack every partial swap in the app.
+        self.assertIn("boosted", r.text)
+
+    def test_a_partial_still_targets_itself(self):
+        # The regression the body attributes caused: a load-triggered
+        # fragment must carry no inherited target that would redirect its
+        # swap into #page.
+        r = self.client.get("/ui", headers=_HEADERS)
+        strip = re.search(
+            r'<div[^>]*hx-get="/ui/partials/status-strip"[^>]*>', r.text)
+        self.assertIsNotNone(strip)
+        self.assertNotIn("#page", strip.group(0))
 
     def test_the_logout_form_opts_out(self):
         # Signing out must be a real navigation, not a swap that leaves
