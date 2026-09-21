@@ -1343,12 +1343,17 @@ class Database:
     @staticmethod
     def _thin_artists_sql(
         max_owned: int, genre_id: Optional[int], exclude_wanted: bool,
+        *, with_total: bool = False,
     ) -> tuple[str, list]:
-        """The grouped SELECT behind thin_artists and thin_artists_count.
+        """The grouped SELECT behind both thin_artists entry points.
 
-        Built once and shared so the count can never disagree with the list
-        it is counting — the operator is shown the count and the sweep acts
-        on the list, so a drift between them is a lie about what is about to
+        `with_total` adds a COUNT(*) OVER () window column, which is how
+        the preview gets the whole match count and its capped sample from
+        ONE scan. The count used to be a second query over the same
+        predicates; sharing the builder kept the two honest, but the window
+        makes their agreement structural instead — the number the operator
+        is shown and the set the sweep acts on are now literally the same
+        result, and a drift between them is a lie about what is about to
         happen.
 
         Returns (sql, params). The caller appends ORDER BY / LIMIT.
@@ -1385,6 +1390,10 @@ class Database:
             # re-offering artists whose last sweep has not downloaded yet.
             having.append("wanted_count = 0")
 
+        # Evaluated after GROUP BY/HAVING and before LIMIT, so it counts
+        # every artist that QUALIFIES, not the page being returned. Empty
+        # string when unwanted, so the sweep's call plans identically.
+        total_col = ", COUNT(*) OVER () AS _total" if with_total else ""
         sql = f"""
             SELECT ar.id, ar.name,
                    COUNT(al.id) AS release_count,
@@ -1403,6 +1412,7 @@ class Database:
                    SUM(CASE WHEN al.wanted = 1 AND al.owned = 0
                                  AND al.monitored = 1
                             THEN 1 ELSE 0 END) AS wanted_count
+                   {total_col}
             FROM artists ar
             JOIN albums al ON al.artist_id = ar.id
             WHERE {' AND '.join(where)}
@@ -1434,6 +1444,50 @@ class Database:
 
         Read-only; a full grouped scan of albums, run on demand.
         """
+        rows, _total = self._thin_artists_query(
+            max_owned=max_owned, genre_id=genre_id,
+            exclude_wanted=exclude_wanted, limit=limit, shuffle=shuffle,
+            with_total=False,
+        )
+        return rows
+
+    def thin_artists_with_total(
+        self,
+        *,
+        max_owned: int = 1,
+        genre_id: Optional[int] = None,
+        exclude_wanted: bool = False,
+        limit: Optional[int] = None,
+        shuffle: bool = False,
+    ) -> tuple[list[dict], int]:
+        """`(rows, total)` for one filter set, in a SINGLE scan.
+
+        The preview needs both: the whole match count, and a capped sample
+        to show. Asking twice meant two full grouped scans of `albums` per
+        render, and left the number shown free to drift from the list under
+        it if the two predicates were ever edited apart.
+
+        COUNT(*) OVER () is evaluated after GROUP BY/HAVING and before
+        LIMIT, so `total` counts every artist that qualifies, not the page
+        returned. Agreement is therefore structural rather than a
+        convention two separate methods have to keep.
+        """
+        return self._thin_artists_query(
+            max_owned=max_owned, genre_id=genre_id,
+            exclude_wanted=exclude_wanted, limit=limit, shuffle=shuffle,
+            with_total=True,
+        )
+
+    def _thin_artists_query(
+        self, *, max_owned: int, genre_id: Optional[int],
+        exclude_wanted: bool, limit: Optional[int], shuffle: bool,
+        with_total: bool,
+    ) -> tuple[list[dict], int]:
+        """Build and run the statement behind both public entry points, so
+        the ordering, the limit and the genre rebuild cannot differ between
+        them. Returns (rows, total); `total` is len(rows) when the caller
+        did not ask for the window count.
+        """
         if genre_id is not None:
             # Mandatory, and its failure is silent: artist_genres is
             # materialized and starts stale in every process, so a reader
@@ -1441,32 +1495,24 @@ class Database:
             # and the filter looks like it simply matched nothing.
             self._ensure_artist_genres()
         sql, params = self._thin_artists_sql(
-            max_owned, genre_id, exclude_wanted)
+            max_owned, genre_id, exclude_wanted, with_total=with_total)
         sql += (" ORDER BY RANDOM()" if shuffle
                 else " ORDER BY ar.name COLLATE NOCASE, ar.id")
         if limit is not None:
             sql += " LIMIT ?"
             params = params + [limit]
         with self._ro() as conn:
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
-
-    def thin_artists_count(
-        self,
-        *,
-        max_owned: int = 1,
-        genre_id: Optional[int] = None,
-        exclude_wanted: bool = False,
-    ) -> int:
-        """How many artists thin_artists would return for these filters,
-        without materializing them — the preview line's number."""
-        if genre_id is not None:
-            self._ensure_artist_genres()
-        sql, params = self._thin_artists_sql(
-            max_owned, genre_id, exclude_wanted)
-        with self._ro() as conn:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM ({sql})", params).fetchone()
-        return int(row[0]) if row else 0
+            raw = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        if not with_total:
+            return raw, len(raw)
+        # Lift the window column off the rows: `total` describes the query,
+        # not an artist, and leaving it on each row invites a template to
+        # render it per line. An empty result carries no row to read it
+        # from, and 0 is the honest answer there.
+        total = raw[0]["_total"] if raw else 0
+        for row in raw:
+            del row["_total"]
+        return raw, int(total)
 
     def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
         """Rows already holding this folded name, for an importer's ambiguity

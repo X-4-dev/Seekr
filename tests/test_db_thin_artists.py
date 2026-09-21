@@ -7,6 +7,7 @@ count agrees with the list it is supposed to be counting.
 
 from __future__ import annotations
 
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,22 +190,6 @@ class GenreTest(_ThinFixture):
         got = self.db.thin_artists(max_owned=1, genre_id=jazz_id)
         self.assertEqual([jazz], [r["id"] for r in got])
 
-    def test_the_count_rebuilds_a_stale_materialized_table_too(self):
-        """thin_artists_count is a second door onto the same query and needs
-        its own _ensure call — a preview whose count says 0 while the list
-        below it shows rows is worse than either being wrong alone."""
-        self._thin_with_genre("Jazz Act", "Jazz")
-        with self.db._ro() as conn:
-            jazz_id = conn.execute(
-                "SELECT id FROM genres WHERE name = 'Jazz'").fetchone()[0]
-        with self.db._tx() as conn:
-            conn.execute("DELETE FROM artist_genres")
-        self.db._artist_genres_built = -1
-        self.db._artist_genres_gen += 1
-
-        self.assertEqual(
-            1, self.db.thin_artists_count(max_owned=1, genre_id=jazz_id))
-
 
 class BatchTest(_ThinFixture):
     def _make(self, n: int) -> None:
@@ -244,13 +229,45 @@ class BatchTest(_ThinFixture):
 
 
 class CountTest(_ThinFixture):
-    def test_the_count_agrees_with_the_list_it_counts(self):
-        """The preview shows the count and the sweep acts on the list. If
-        these two disagree the operator is told one number and gets another."""
-        for i in range(5):
-            aid = self._artist(f"Thin {i}")
+    """thin_artists_with_total — the preview's single query.
+
+    The preview needs two things about one filter set: how many artists
+    match, and a sample of them. Asking twice meant two full grouped scans
+    of `albums` per render (~1.17s measured at 1.2M albums), and left the
+    two numbers free to disagree if the predicates ever drifted.
+
+    COUNT(*) OVER () is evaluated after GROUP BY/HAVING and before
+    LIMIT, so one query yields the whole match count alongside the capped
+    sample — and agreement between them stops being a convention the two
+    methods have to keep and becomes a property of the query.
+    """
+
+    def _make_thin(self, n: int) -> None:
+        for i in range(n):
+            aid = self._artist(f"Thin {i:02d}")
             owned, _missing = self._albums(aid, [f"Kept {i}", f"Missing {i}"])
             self._own(owned)
+
+    def test_the_total_is_the_whole_match_set_not_the_page(self):
+        """THE point of the fusion. A limited sample must still report how
+        many artists the sweep would actually touch — an operator reading
+        the list length as the run size starts something far larger than
+        they meant to."""
+        self._make_thin(9)
+        rows, total = self.db.thin_artists_with_total(max_owned=1, limit=4)
+        self.assertEqual(4, len(rows))
+        self.assertEqual(9, total)
+
+    def test_the_total_survives_a_shuffled_batch(self):
+        self._make_thin(9)
+        rows, total = self.db.thin_artists_with_total(
+            max_owned=1, limit=3, shuffle=True)
+        self.assertEqual(3, len(rows))
+        self.assertEqual(9, total)
+
+    def test_it_agrees_with_the_unlimited_list(self):
+        """The invariant the old separate count existed to protect."""
+        self._make_thin(5)
         fat = self._artist("Fat")
         a, b, _c = self._albums(fat, ["One", "Two", "Three"])
         self._own(a)
@@ -259,15 +276,80 @@ class CountTest(_ThinFixture):
         for kwargs in ({"max_owned": 1}, {"max_owned": 2},
                        {"max_owned": 1, "exclude_wanted": True}):
             with self.subTest(**kwargs):
-                self.assertEqual(len(self.db.thin_artists(**kwargs)),
-                                 self.db.thin_artists_count(**kwargs))
+                rows, total = self.db.thin_artists_with_total(**kwargs)
+                self.assertEqual(len(rows), total)
+                self.assertEqual(len(self.db.thin_artists(**kwargs)), total)
 
-    def test_the_count_ignores_limit_and_shuffle(self):
-        for i in range(4):
-            aid = self._artist(f"Thin {i}")
-            owned, _missing = self._albums(aid, [f"Kept {i}", f"Missing {i}"])
-            self._own(owned)
-        self.assertEqual(4, self.db.thin_artists_count(max_owned=1))
+    def test_an_empty_match_set_reports_zero(self):
+        """No rows means no row to carry the window count, so the total has
+        to come from somewhere else — and 0 is the honest answer, not None."""
+        rows, total = self.db.thin_artists_with_total(max_owned=1)
+        self.assertEqual([], rows)
+        self.assertEqual(0, total)
+
+    def test_the_rows_do_not_leak_the_window_column(self):
+        """`total` is a property of the query, not of an artist. Leaving it
+        on each row would invite a template to render it per artist."""
+        self._make_thin(2)
+        rows, _total = self.db.thin_artists_with_total(max_owned=1)
+        self.assertNotIn("total", rows[0])
+        self.assertEqual(
+            {"id", "name", "release_count", "owned_count",
+             "wantable_count", "wanted_count"},
+            set(rows[0]),
+        )
+
+    def test_it_rebuilds_a_stale_materialized_table(self):
+        """Same trap as thin_artists: artist_genres starts stale in every
+        process, and a reader that skips _ensure_artist_genres gets an
+        empty set rather than an error."""
+        aid = self._artist("Jazz Act")
+        owned, _missing = self._albums(aid, ["Kept", "Missing"])
+        self._own(owned)
+        self.db.set_album_genres(owned, ["Jazz"])
+        with self.db._ro() as conn:
+            jazz_id = conn.execute(
+                "SELECT id FROM genres WHERE name = 'Jazz'").fetchone()[0]
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM artist_genres")
+        self.db._artist_genres_built = -1
+        self.db._artist_genres_gen += 1
+
+        rows, total = self.db.thin_artists_with_total(
+            max_owned=1, genre_id=jazz_id)
+        self.assertEqual(1, total)
+        self.assertEqual([aid], [r["id"] for r in rows])
+
+    def test_one_query_does_the_work(self):
+        """The whole reason this method exists. Counting the statements
+        keeps a well-meaning refactor from quietly reintroducing the second
+        scan behind the same signature."""
+        self._make_thin(3)
+        seen = []
+        real = self.db._ro
+
+        @contextlib.contextmanager
+        def _spy():
+            # sqlite3.Connection.execute is read-only, so trace the
+            # connection rather than wrapping the method.
+            with real() as conn:
+                conn.set_trace_callback(seen.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        self.db._ro = _spy
+        try:
+            rows, total = self.db.thin_artists_with_total(
+                max_owned=1, limit=2)
+        finally:
+            self.db._ro = real
+        self.assertEqual(2, len(rows))
+        self.assertEqual(3, total)
+        selects = [q for q in seen if q.lstrip().upper().startswith("SELECT")]
+        self.assertEqual(1, len(selects),
+                         f"expected one SELECT, got {len(selects)}: {selects}")
 
 
 class StaleWantedFlagTest(_ThinFixture):

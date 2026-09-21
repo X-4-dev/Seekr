@@ -2318,12 +2318,16 @@ def partial_thin_artists_preview(
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
     filters = _fill_filters(max_owned, genre_id, exclude_wanted)
+    # One scan, not two. `total` is every artist that matches; `artists` is
+    # the capped sample shown. Asking separately cost a second full grouped
+    # scan of `albums` on every filter change (~0.6s each at 1.2M albums)
+    # and let the number shown drift from the list under it.
+    artists, total = db.thin_artists_with_total(
+        **filters, limit=_FILL_PREVIEW_ROWS)
     return templates.TemplateResponse(
         request,
         "_thin_artists_preview.html",
-        _ctx(request,
-             total=db.thin_artists_count(**filters),
-             artists=db.thin_artists(**filters, limit=_FILL_PREVIEW_ROWS),
+        _ctx(request, total=total, artists=artists,
              preview_rows=_FILL_PREVIEW_ROWS),
     )
 
