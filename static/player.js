@@ -106,12 +106,27 @@
     }
     el.title.textContent = t.title || t.path;
     el.sub.textContent = [t.artist, t.album].filter(Boolean).join(" · ");
-    if (t.artUrl && el.art.getAttribute("src") !== t.artUrl) {
-      el.art.src = t.artUrl;
+    // A background rather than an <img src>: see _player.html.
+    var art = t.artUrl ? 'url("' + t.artUrl + '")' : "";
+    if (el.art.style.backgroundImage !== art) {
+      el.art.style.backgroundImage = art;
     }
     el.toggle.setAttribute("aria-label", el.audio.paused ? "Play" : "Pause");
     el.toggle.textContent = el.audio.paused ? "▶" : "⏸";
+    markPlayingRow(t);
     renderQueue();
+  }
+
+  // The tracks panel used to mark its own playing row, because the player
+  // lived inside it. It does not any more, so the marking is done from
+  // here -- across whatever panels happen to be open.
+  function markPlayingRow(t) {
+    var rows = document.querySelectorAll(".listen-track");
+    Array.prototype.forEach.call(rows, function (row) {
+      var on = !!t && row.dataset.path === t.path &&
+        String(row.dataset.albumId) === String(t.albumId);
+      row.classList.toggle("playing", on);
+    });
   }
 
   function renderQueue() {
@@ -236,9 +251,15 @@
     // and move on rather than stalling on a dead entry.
     //
     // A media error carries no status code, so this cannot tell 404 from
-    // 401 directly -- it asks the server, which is cheap and happens only
-    // when playback has already failed.
-    fetch(srcFor(t), {method: "HEAD"}).then(function (r) {
+    // 401 directly -- it asks the server, which happens only when playback
+    // has already failed.
+    //
+    // A one-byte ranged GET, NOT a HEAD: the allowlist in webauth.py is
+    // per (method, path) and only lists GET, so a HEAD from a downloader
+    // or user session is refused by the middleware with a 403 -- which
+    // this function would then report as "signed out". Admins bypass the
+    // allowlist, so that bug would have appeared only for other roles.
+    fetch(srcFor(t), {headers: {"Range": "bytes=0-0"}}).then(function (r) {
       if (r.status === 401 || r.status === 403) {
         el.audio.pause();
         note("Signed out — sign in again to keep listening.");
@@ -380,6 +401,14 @@
   });
 
   window.addEventListener("pagehide", save);
+
+  // A tracks panel opened AFTER playback started has no marker yet, and a
+  // boosted navigation replaces #page wholesale. Re-mark on every swap;
+  // this listener is registered once, because this file is outside the
+  // swap target.
+  document.body.addEventListener("htmx:afterSwap", function () {
+    markPlayingRow(current());
+  });
 
   // --- delegated page events -----------------------------------------------
   // Delegated from document so they keep working across every swap without

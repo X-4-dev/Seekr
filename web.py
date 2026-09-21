@@ -680,12 +680,6 @@ def _ctx(request: Request, **extra) -> dict:
     ctx = {
         "csrf": request.session.get("csrf", ""),
         "name": request.session.get("name", ""),
-        # Every play/download control is gated on this, and an UNDEFINED
-        # name is falsy in Jinja -- a template that reads it from a context
-        # that forgot to set it renders no control and says nothing. It is
-        # cheap (a cached reachability probe), so it lives here rather than
-        # being remembered per route.
-        "downloads_enabled": _downloads_enabled(request),
     }
     ctx.update(_caps(request))
     ctx.update(extra)
@@ -1072,6 +1066,9 @@ def library(
         _ctx(
             request,
             nav_active="library",
+            # The Random-album control needs it; every other play control
+            # lives on a page that already sets it.
+            downloads_enabled=_downloads_enabled(request),
             artists=rows,
             q=q,
             letter=letter,
@@ -1249,6 +1246,7 @@ def genres_page(request: Request):
         _ctx(
             request,
             nav_active="library",
+            downloads_enabled=_downloads_enabled(request),
             all_genres=db.get_all_genres(),
             alphabet=_ALPHABET,
         ),
@@ -3477,7 +3475,8 @@ def artist_related(request: Request, artist_id: int):
     related = db.get_owned_related(artist_id, limit=_RELATED_OWNED_LIMIT)
     return templates.TemplateResponse(
         request, "_related_owned.html",
-        _ctx(request, related=related, related_artist_id=artist_id),
+        _ctx(request, related=related, related_artist_id=artist_id,
+             downloads_enabled=_downloads_enabled(request)),
     )
 
 

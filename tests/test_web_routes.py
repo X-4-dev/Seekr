@@ -5113,6 +5113,39 @@ class PlayerQueueTest(_MusicRootFixture):
         self.assertTrue(tracks)
         self.assertEqual(len({t["albumId"] for t in tracks}), 1)
 
+    def test_the_genre_seed_reaches_albums_through_their_artist(self):
+        # Exercised at the ROUTE, not just the builder: this is where a
+        # mismatch between player.js's parameter names and the handler
+        # would bite, and both halves are edited by hand.
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        tracks = self._queue(seed="genre", genre="Trip Hop").json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual({t["albumId"] for t in tracks}, {album_id})
+        self.assertEqual(
+            self._queue(seed="genre", genre="Polka").json()["tracks"], [])
+
+    def test_the_similar_seed_reaches_an_owned_neighbour(self):
+        self._enable()
+        neighbour = self._artist("Massive Attack", sid="9")
+        self.db.upsert_albums(neighbour, [{
+            "title": "Mezzanine", "year": 1998, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 77,
+            "mb_release_group_id": None, "deezer_album_id": None}])
+        nid = next(a["id"] for a in self.db.get_albums_for_artist(neighbour))
+        d = self.music / "Portishead" / "Mezzanine (1998)"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "01 angel.mp3").write_bytes(bytes([0, 1]))
+        self.db.set_owned(nid, True, path="Portishead/Mezzanine (1998)")
+        self.db.set_album_files_bulk([(nid, [("01 angel.mp3", 2, 1.0)])])
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        tracks = self._queue(seed="similar",
+                             artist_id=self.aid).json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {nid})
+
     def test_an_unknown_seed_is_a_400(self):
         self._enable()
         self.assertEqual(self._queue(seed="wat").status_code, 400)

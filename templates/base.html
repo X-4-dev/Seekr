@@ -19,11 +19,92 @@
 </head>
 {# hx-boost turns every in-app link into a swap of #page alone, so the
    topbar and the player below <main> are never re-parsed and playback
-   survives navigation. hx-select pulls #page out of the full document the
-   server already returns, so no route changed and the pages still work
-   with JavaScript off — a boosted link is an ordinary link then. #}
-<body hx-boost="true" hx-target="#page" hx-select="#page"
-      hx-swap="innerHTML"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+   survives navigation. The server still returns whole documents, so no
+   route changed and the pages work with JavaScript off.
+
+   hx-target / hx-select are deliberately NOT set here. htmx attributes are
+   INHERITED, and 34 of this app's ~99 hx-get/hx-post elements rely on the
+   default "target myself" — a global target would make every status poll
+   and lazy fragment swap itself into #page and blank the page. The retarget
+   is done in JS instead, scoped to boosted requests only. #}
+<body hx-boost="true"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+  <script>
+    // Boosted navigation swaps #page, and ONLY #page.
+    //
+    // This cannot be done with hx-target/hx-select on <body>, tempting as
+    // that is: htmx inherits those, and most of this app's polling
+    // fragments and lazy sections carry no hx-target because they mean
+    // "swap myself". Inheriting a global target makes the first status
+    // poll blank the page. Scoping the retarget to boosted requests keeps
+    // every one of them working untouched.
+    (function () {
+      document.addEventListener("htmx:beforeSwap", function (e) {
+        var cfg = e.detail && e.detail.requestConfig;
+        if (!cfg || !cfg.boosted) return;
+        var page = document.getElementById("page");
+        if (!page || !e.detail.serverResponse) return;
+        var doc;
+        try {
+          doc = new DOMParser().parseFromString(
+            e.detail.serverResponse, "text/html");
+        } catch (err) { return; }
+        var fresh = doc.getElementById("page");
+        // A response with no #page (a redirect to /login, an error page)
+        // is left to htmx's own handling rather than swapped in blank.
+        if (!fresh) { e.detail.shouldSwap = false; window.location.reload(); return; }
+        e.detail.target = page;
+        e.detail.serverResponse = fresh.innerHTML;
+        var title = doc.querySelector("title");
+        if (title) document.title = title.textContent;
+      });
+    })();
+
+  </script>
+
+  <script>
+    // Page scripts, swap-safe.
+    //
+    // hx-boost swaps #page alone, so anything a page template binds to
+    // `document` or `document.body` SURVIVES the swap and registers again on
+    // the next visit. Duplicate delegated handlers fire twice per click, a
+    // leaked setInterval polls forever, and a leaked EventSource holds a
+    // proxied server thread open. All three are silent, which is why this is
+    // one shared helper rather than six ad-hoc fixes.
+    //
+    // onPage(name, setup) runs setup() now and after every #page swap,
+    // calling the previous run's teardown first. setup returns a teardown
+    // function, or nothing when it only binds inside #page — those handlers
+    // die with the swap on their own.
+    (function () {
+      var teardowns = {};
+      var registry = {};
+      function run(name, setup) {
+        if (teardowns[name]) {
+          // Never let a teardown failure block a swap.
+          try { teardowns[name](); } catch (e) { /* ignore */ }
+          teardowns[name] = null;
+        }
+        if (!document.getElementById("page")) return;
+        try {
+          teardowns[name] = setup() || null;
+        } catch (e) {
+          if (window.console) console.error("onPage:" + name, e);
+        }
+      }
+      window.onPage = function (name, setup) {
+        registry[name] = setup;
+        run(name, setup);
+      };
+      document.body.addEventListener("htmx:afterSwap", function (e) {
+        if (!e.target || e.target.id !== "page") return;
+        for (var name in registry) {
+          if (Object.prototype.hasOwnProperty.call(registry, name)) {
+            run(name, registry[name]);
+          }
+        }
+      });
+    })();
+  </script>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
   {# Quiet marker that survives the toast's 7s auto-hide, so a failure the
@@ -143,49 +224,6 @@
   {% if nav_active is defined %}{% include "_player.html" %}{% endif %}
 
   <script>
-    // Page scripts, swap-safe.
-    //
-    // hx-boost swaps #page alone, so anything a page template binds to
-    // `document` or `document.body` SURVIVES the swap and registers again on
-    // the next visit. Duplicate delegated handlers fire twice per click, a
-    // leaked setInterval polls forever, and a leaked EventSource holds a
-    // proxied server thread open. All three are silent, which is why this is
-    // one shared helper rather than six ad-hoc fixes.
-    //
-    // onPage(name, setup) runs setup() now and after every #page swap,
-    // calling the previous run's teardown first. setup returns a teardown
-    // function, or nothing when it only binds inside #page — those handlers
-    // die with the swap on their own.
-    (function () {
-      var teardowns = {};
-      var registry = {};
-      function run(name, setup) {
-        if (teardowns[name]) {
-          // Never let a teardown failure block a swap.
-          try { teardowns[name](); } catch (e) { /* ignore */ }
-          teardowns[name] = null;
-        }
-        if (!document.getElementById("page")) return;
-        try {
-          teardowns[name] = setup() || null;
-        } catch (e) {
-          if (window.console) console.error("onPage:" + name, e);
-        }
-      }
-      window.onPage = function (name, setup) {
-        registry[name] = setup;
-        run(name, setup);
-      };
-      document.body.addEventListener("htmx:afterSwap", function (e) {
-        if (!e.target || e.target.id !== "page") return;
-        for (var name in registry) {
-          if (Object.prototype.hasOwnProperty.call(registry, name)) {
-            run(name, registry[name]);
-          }
-        }
-      });
-    })();
-
     // Thin top progress bar driven by HTMX request lifecycle — gives every
     // swap a perceptible "working…" cue the bare UI never had.
     (function () {

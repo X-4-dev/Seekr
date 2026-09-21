@@ -18,8 +18,11 @@
   <audio id="player-prefetch" preload="none"></audio>
 
   <div class="player__now">
-    {# Empty alt: the title beside it already names the album. #}
-    <img id="player-art" class="player__art" alt="" width="48" height="48">
+    {# A div with a CSS background, not an <img>. The art is decorative
+       (the title beside it names the album), and the library index holds
+       15k rows on the promise that the page emits no <img> at all -- a
+       promise a bar on every page would quietly break. #}
+    <div id="player-art" class="player__art" role="presentation"></div>
     <div class="player__meta">
       <div id="player-title" class="player__title"></div>
       <div id="player-sub" class="player__sub muted"></div>

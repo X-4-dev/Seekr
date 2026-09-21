@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from pathlib import Path
 
 import webauth
 from webauth import (
@@ -554,3 +555,32 @@ class TopbarSearchAccessTest(unittest.TestCase):
 
     def test_an_unknown_role_still_may_not(self):
         self.assertFalse(can_access("nobody", "GET", "/ui/partials/search"))
+
+
+class StreamProbeMethodTest(unittest.TestCase):
+    """The player probes a failed stream to tell 404 from 401.
+
+    The allowlist is per (method, path) and lists only GET, so a HEAD
+    probe is refused with a 403 that the player would report as "signed
+    out". Admins bypass the allowlist, so that would have shown up only
+    for downloader and user sessions — which is exactly the kind of bug
+    that reaches production. player.js uses a one-byte ranged GET; this
+    pins why.
+    """
+
+    def test_head_is_not_allowed_on_the_stream_route(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "HEAD", "/ui/albums/1/stream"))
+        self.assertFalse(
+            can_access(ROLE_USER, "HEAD", "/ui/albums/1/stream"))
+
+    def test_get_is_what_the_probe_must_use(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/albums/1/stream"))
+        self.assertTrue(
+            can_access(ROLE_USER, "GET", "/ui/albums/1/stream"))
+
+    def test_the_player_probes_with_a_ranged_get_not_a_head(self):
+        js = Path("static", "player.js").read_text(encoding="utf-8")
+        self.assertNotIn('method: "HEAD"', js)
+        self.assertIn('"Range": "bytes=0-0"', js)
