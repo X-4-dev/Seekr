@@ -2197,8 +2197,24 @@ def partial_spotify_status(request: Request, poll: int = 0, seen: int = -1):
 _FILL_MAX_OWNED_CEILING = 10
 
 
-def _fill_filters(max_owned: int, genre_id: int,
-                  exclude_wanted: str) -> dict:
+def _fill_int(value, default: int) -> int:
+    """An int from whatever the wire supplied, or `default`.
+
+    The filters reach the preview as QUERY parameters, so they are whatever
+    someone typed into the address bar. Declaring them `int` on the route
+    hands the rejection to FastAPI, which answers 422 BEFORE the handler
+    runs — and a 422 renders an htmx error toast in place of the panel whose
+    whole job is telling the operator how big the run will be. Parsing here
+    instead is what makes the fall-back promise below actually true for a
+    stray letter, not only for a number out of range.
+    """
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _fill_filters(max_owned, genre_id, exclude_wanted: str) -> dict:
     """Settle the three filter fields into thin_artists kwargs.
 
     Shared by the preview and the sweep so the two cannot disagree: the
@@ -2206,9 +2222,11 @@ def _fill_filters(max_owned: int, genre_id: int,
     drift between them is a lie about what is about to happen.
 
     Every field falls back rather than 400s. These arrive from a form that may
-    have been open in a tab across a restart, and the fallbacks are all the
-    narrow reading — the cheap end of each axis.
+    have been open in a tab across a restart, or from a hand-edited URL, and
+    the fallbacks are all the narrow reading — the cheap end of each axis.
     """
+    max_owned = _fill_int(max_owned, 1)
+    genre_id = _fill_int(genre_id, 0)
     if not 1 <= max_owned <= _FILL_MAX_OWNED_CEILING:
         max_owned = 1
     return {
@@ -2247,8 +2265,11 @@ def thin_artists_page(request: Request):
 @router.get("/ui/partials/thin-artists-preview", include_in_schema=False)
 def partial_thin_artists_preview(
     request: Request,
-    max_owned: int = 1,
-    genre_id: int = 0,
+    # Declared `str`, not `int`: these are query parameters off a URL a
+    # person may have edited, and `int` would let FastAPI 422 the render
+    # before _fill_filters ever got the chance to fall back. See _fill_int.
+    max_owned: str = "1",
+    genre_id: str = "0",
     exclude_wanted: str = "",
 ):
     """The match count and a sample of the matches, re-rendered whenever a
@@ -3796,7 +3817,11 @@ def _run_empty_sweep(
                 if not stats.get("top_tracks_found"):
                     summary["no_popularity"] += 1
         except Exception:
-            log.exception("empty-artist sweep failed for %s", aid)
+            # Neutral wording: this loop backs BOTH the admin
+            # empty-artists sweep and the member Fill discographies
+            # sweep, and naming one of them in the other's traceback
+            # sends whoever is reading the log to the wrong page.
+            log.exception("artist sweep failed for %s", aid)
             summary["errors"] += 1
             if len(summary["error_names"]) < 20:
                 summary["error_names"].append(name)
