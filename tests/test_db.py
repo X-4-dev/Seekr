@@ -2666,3 +2666,46 @@ class TrackIndexTest(_DBFixture):
         self._index()
         self.assertEqual(self.db.search_tracks("and"), [])
         self.assertEqual(self.db.search_tracks('every"thing'), [])
+
+
+class DownloadLogAccumulationTest(_DBFixture):
+    """add_download_log_bytes — folding one track's many HTTP requests onto
+    one row. The account-sharing monitor reads GB-per-user, so the total has
+    to stay exact; what it loses is per-Range-request granularity, which
+    nothing read."""
+
+    def _open(self):
+        # user_id None, not 1: the column is a real FK to users(id), and an
+        # API-key session carries no user id either.
+        return self.db.start_download_log(
+            user_id=None, username="u", role="user", ip="127.0.0.1",
+            user_agent="ua", kind="album-stream", target_id=10,
+            title="Radiohead — Kid A", file_count=1, planned_bytes=100)
+
+    def test_bytes_accumulate_onto_the_existing_row(self):
+        log_id = self._open()
+        self.db.finish_download_log(log_id, 40, "completed")
+        self.db.add_download_log_bytes(log_id, 60, "completed")
+        row = self.db.list_download_log(limit=10)[0]
+        self.assertEqual(row["bytes_sent"], 100)
+
+    def test_accumulating_does_not_add_a_row(self):
+        log_id = self._open()
+        self.db.add_download_log_bytes(log_id, 10, "completed")
+        self.db.add_download_log_bytes(log_id, 10, "completed")
+        self.assertEqual(len(self.db.list_download_log(limit=10)), 1)
+
+    def test_it_refreshes_the_finished_timestamp_and_status(self):
+        log_id = self._open()
+        self.db.add_download_log_bytes(log_id, 10, "aborted")
+        row = self.db.list_download_log(limit=10)[0]
+        self.assertEqual(row["status"], "aborted")
+        self.assertIsNotNone(row["finished_at"])
+
+    def test_it_never_touches_another_row(self):
+        first = self._open()
+        second = self._open()
+        self.db.add_download_log_bytes(first, 25, "completed")
+        rows = {r["id"]: r for r in self.db.list_download_log(limit=10)}
+        self.assertEqual(rows[first]["bytes_sent"], 25)
+        self.assertEqual(rows[second]["bytes_sent"], 0)

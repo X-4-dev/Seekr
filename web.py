@@ -2470,6 +2470,52 @@ def _counting_stream(source, on_done):
             log.exception("download-log finish failed")
 
 
+# Coalescing window for audition stream logging. One track is many HTTP
+# requests -- the browser re-requests with a Range on every seek -- so
+# without this a player skipping an album writes a row per skip plus a row
+# per scrub, and the Downloads page drowns the very signal the
+# account-sharing monitor is there to read. Longer than a track, shorter
+# than a listening session.
+_STREAM_LOG_TTL = 1800.0          # seconds
+_STREAM_LOG_MAX = 512             # bounded: this is a cache, not a ledger
+_stream_log_lock = threading.Lock()
+#: (user_id, album_id, relpath) -> (log_id, monotonic deadline)
+_stream_logs: "dict[tuple, tuple[int, float]]" = {}
+
+
+def _stream_log_id(key: tuple) -> Optional[int]:
+    """The open log row for `key`, or None when the window has closed.
+
+    In-process by design. A restart simply starts a new row: this is
+    best-effort accounting on top of a log that is already best-effort, and
+    the alternative -- a durable coalescing table -- would put a write on
+    the stream path to save rows on the read path.
+    """
+    now = time.monotonic()
+    with _stream_log_lock:
+        for k, (_lid, deadline) in list(_stream_logs.items()):
+            if deadline <= now:
+                _stream_logs.pop(k, None)
+        hit = _stream_logs.get(key)
+        return hit[0] if hit else None
+
+
+def _forget_stream_log(key: tuple) -> None:
+    with _stream_log_lock:
+        _stream_logs.pop(key, None)
+
+
+def _remember_stream_log(key: tuple, log_id: int) -> None:
+    now = time.monotonic()
+    with _stream_log_lock:
+        if len(_stream_logs) >= _STREAM_LOG_MAX:
+            # Evict the nearest-to-expiry rather than clearing: a burst of
+            # distinct tracks must not throw away the one being played.
+            oldest = min(_stream_logs, key=lambda k: _stream_logs[k][1])
+            _stream_logs.pop(oldest, None)
+        _stream_logs[key] = (log_id, now + _STREAM_LOG_TTL)
+
+
 def _start_download_log(
     request: Request,
     *,
@@ -2479,18 +2525,44 @@ def _start_download_log(
     file_count: int,
     planned_bytes: int,
     detail: str,
+    coalesce_key: Optional[tuple] = None,
 ):
     """Open a download_log row and return the on_done callback that closes it
-    (fed to _counting_stream). Shared by the ZIP and loose-file responses so
-    the audit fields the account-sharing monitor reads can't drift between the
-    two paths. Logging is best-effort — every DB call is guarded so it can
-    never break the download itself. `detail` is the free-form tail of the
-    audit log line (e.g. 'files=12' or the single file's name)."""
+    (fed to _counting_stream). Shared by the ZIP, loose-file and stream
+    responses so the audit fields the account-sharing monitor reads can't
+    drift between them. Logging is best-effort — every DB call is guarded so
+    it can never break the download itself. `detail` is the free-form tail of
+    the audit log line (e.g. 'files=12' or the single file's name).
+
+    `coalesce_key` folds repeat requests for the same thing onto one row
+    within _STREAM_LOG_TTL: the audition stream passes (user, album,
+    relpath), so a seek adds bytes to the track's row instead of opening
+    another. Callers that pass None behave exactly as they always have.
+    """
     db = request.app.state.db
     ip = _client_ip(request)
     # The session carries the display name (not the login handle); store it as
     # the who-snapshot so the row stays legible after the account is deleted.
     who = request.session.get("name", "") or ""
+
+    if coalesce_key is not None:
+        existing = _stream_log_id(coalesce_key)
+        if existing is not None:
+            def _accumulate(sent: int, final: str) -> None:
+                try:
+                    if not db.add_download_log_bytes(existing, sent, final):
+                        # The row is gone -- prune_download_log swept past
+                        # it. Drop the key so the next request opens a
+                        # fresh row instead of accumulating into nothing
+                        # for the rest of the window.
+                        _forget_stream_log(coalesce_key)
+                        log.warning(
+                            "download-log row %s vanished mid-window; "
+                            "%d bytes not recorded", existing, sent)
+                except Exception:
+                    log.exception("download-log accumulate failed")
+            return _accumulate
+
     log_id: Optional[int] = None
     try:
         log_id = db.start_download_log(
@@ -2507,6 +2579,8 @@ def _start_download_log(
         )
     except Exception:
         log.exception("download-log start failed")
+    if coalesce_key is not None and log_id is not None:
+        _remember_stream_log(coalesce_key, log_id)
     log.info(
         "download user=%s id=%s ip=%s kind=%s target=%s %s bytes=%d",
         who or "?", request.session.get("user_id"), ip,
@@ -3112,6 +3186,10 @@ def album_stream(
         title=f"{artist_name} — {album['title']}",
         file_count=1, planned_bytes=length,
         detail=f"file={name} range={start}-{end}/{size}",
+        # Keyed on the TRACK, so a seek adds bytes to the row this track
+        # already has instead of opening another one.
+        coalesce_key=(request.session.get("user_id"), album_id,
+                      member.arcname.split("/", 1)[-1]),
     )
     headers = {
         "Accept-Ranges": "bytes",

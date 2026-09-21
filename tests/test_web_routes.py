@@ -115,6 +115,12 @@ class _RouteFixture(unittest.TestCase):
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
 
+        # The stream-log coalescing cache is module state keyed on
+        # (user, album_id, relpath), and every test here builds a FRESH
+        # database in which those ids mean something else. Left over, one
+        # test's open row id is another's phantom.
+        web._stream_logs.clear()
+
         self._saved = {
             "db": main.db,
             "state_db": getattr(main.app.state, "db", None),
@@ -4892,24 +4898,93 @@ class AuditionTest(_MusicRootFixture):
         album_id = self._listen_album(own=False)
         self.assertEqual(self._stream(album_id, 0).status_code, 404)
 
-    def test_stream_records_log_row_full_and_range(self):
+    def test_one_track_writes_one_log_row_however_many_requests(self):
+        """Rewritten deliberately. This used to assert two rows for two
+        requests to the same track, which is what the browser does on every
+        seek — a player skipping an album wrote a row per skip plus a row
+        per scrub and buried the account-sharing monitor's signal in its own
+        noise. The TOTAL is what that monitor reads, and it stays exact."""
+        self._enable()
+        album_id = self._listen_album()
+        self._stream(album_id, 0)                                 # 10 bytes
+        self._stream(album_id, 0, headers={"Range": "bytes=2-5"})  # 4 bytes
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "album-stream")
+        self.assertEqual(row["target_id"], album_id)
+        self.assertEqual(row["status"], "completed")
+        self.assertIn("Dummy", row["title"])
+        self.assertEqual(row["bytes_sent"], 14)
+
+    def test_two_tracks_stay_two_rows(self):
         self._enable()
         album_id = self._listen_album()
         self._stream(album_id, 0)
-        self._stream(album_id, 0, headers={"Range": "bytes=2-5"})
-        rows = self.db.list_download_log()
+        self._stream(album_id, 1)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
         self.assertEqual(len(rows), 2)
-        by_planned = sorted(rows, key=lambda r: r["planned_bytes"])
-        ranged, full = by_planned
-        for row in (full, ranged):
-            self.assertEqual(row["kind"], "album-stream")
-            self.assertEqual(row["target_id"], album_id)
-            self.assertEqual(row["status"], "completed")
-            self.assertIn("Dummy", row["title"])
-        self.assertEqual(full["planned_bytes"], 10)
-        self.assertEqual(full["bytes_sent"], 10)
-        self.assertEqual(ranged["planned_bytes"], 4)
-        self.assertEqual(ranged["bytes_sent"], 4)
+
+    def test_the_same_track_in_two_albums_stays_two_rows(self):
+        self._enable()
+        first = self._listen_album()
+        second = self._album("Third", 2008, 7, files=("01 one.mp3",))
+        self._stream_path(first, "01 one.mp3")
+        self._stream_path(second, "01 one.mp3")
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 2)
+
+    def test_a_zip_download_is_not_coalesced(self):
+        # Only the stream path passes a coalescing key; everything else
+        # behaves exactly as it always has.
+        self._enable()
+        album_id = self._listen_album()
+        for _ in range(2):
+            self.client.get(f"/ui/albums/{album_id}/download",
+                            headers=_HEADERS)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album"]
+        self.assertEqual(len(rows), 2)
+
+    def test_an_expired_window_starts_a_new_row(self):
+        self._enable()
+        album_id = self._listen_album()
+        with patch.object(web, "_STREAM_LOG_TTL", -1):
+            self._stream(album_id, 0)
+            self._stream(album_id, 0)
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 2)
+
+    def test_a_pruned_row_does_not_swallow_later_bytes(self):
+        """prune_download_log deletes rows past the retention window. A
+        cached id that outlives its row would accumulate into nothing and
+        lose the bytes from the audit log — the opposite of what this log
+        is for. The key is dropped and the next request opens a fresh row.
+        """
+        self._enable()
+        album_id = self._listen_album()
+        self._stream(album_id, 0)
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM download_log")
+        self._stream(album_id, 0)          # accumulate fails -> key dropped
+        self._stream(album_id, 0)          # ...so this one records again
+        rows = [r for r in self.db.list_download_log()
+                if r["kind"] == "album-stream"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["bytes_sent"], 10)
+
+    def test_the_coalescing_cache_is_bounded(self):
+        # It is a cache, not a ledger: a long listening session must not
+        # grow it without limit.
+        self._enable()
+        album_id = self._listen_album()
+        with patch.object(web, "_STREAM_LOG_MAX", 2):
+            for name in ("01 one.mp3", "02 two.flac", "01 one.mp3"):
+                self._stream_path(album_id, name)
+            self.assertLessEqual(len(web._stream_logs), 2)
 
     def test_stream_reuses_tracks_panel_plan_without_rewalk(self):
         self._enable()

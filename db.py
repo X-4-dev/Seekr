@@ -5066,6 +5066,39 @@ class Database:
                 (bytes_sent, status, _now(), log_id),
             )
 
+    def add_download_log_bytes(
+        self, log_id: int, extra: int, status: str
+    ) -> bool:
+        """Add `extra` bytes to an open row rather than opening another one.
+
+        For the audition stream, where one track is many HTTP requests: the
+        browser re-requests with a Range on every seek, so a player skipping
+        an album would write a row per skip plus a row per scrub and bury
+        the account-sharing monitor's signal in its own noise.
+
+        The monitor reads GB-per-user, so the total stays exact. What it
+        loses is the ability to count individual Range requests, which it
+        never used.
+
+        **Returns False when the row is gone**, and the caller must react
+        rather than shrug: :meth:`prune_download_log` deletes rows past the
+        retention window, so a caller holding an id across that sweep would
+        otherwise accumulate into nothing and silently lose the bytes from
+        the audit log — the opposite of what this log is for.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE download_log
+                   SET bytes_sent  = bytes_sent + ?,
+                       status      = ?,
+                       finished_at = ?
+                 WHERE id = ?
+                """,
+                (extra, status, _now(), log_id),
+            )
+            return cur.rowcount > 0
+
     def list_download_log(
         self,
         *,
