@@ -1,0 +1,39 @@
+{# The match count and a sample of the matches. Swapped in whenever a filter
+   changes, and on page load.
+
+   `total` is the whole set and `artists` is capped at `preview_rows`. The
+   two must never be confused: the sweep acts on `total` artists, and an
+   operator who read the list length as the run size would start something an
+   order of magnitude larger than they meant to. Hence the count leads, and
+   the list says out loud when it is only a sample. #}
+<div id="thin-preview">
+  {% if total %}
+  <p class="lead">
+    <strong>{{ total }}</strong> artist{{ '' if total == 1 else 's' }} match.
+    {% if total > preview_rows %}
+    <span class="muted">Showing the first {{ preview_rows }}.</span>
+    {% endif %}
+  </p>
+  <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr><th>Artist</th><th>Owned</th><th>Available to want</th><th>Already wanted</th></tr>
+      </thead>
+      <tbody>
+        {% for a in artists %}
+        <tr>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name|display_name }}</a></td>
+          <td class="muted">{{ a.owned_count }}</td>
+          <td class="muted">{{ a.wantable_count }}</td>
+          <td class="muted">{{ a.wanted_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="lead">No artists match those filters.</p>
+  <p class="muted">Try a higher album count, a different genre, or clear the
+    already-wanted filter.</p>
+  {% endif %}
+</div>

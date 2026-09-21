@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Fill discographies — seekr{% endblock %}
+{% block content %}
+<h1>Fill discographies</h1>
+<p class="lead">Artists you own one or two albums by, and what else they
+  released. Nothing is downloaded from a new source here — seekr already knows
+  these releases from syncing each artist; this marks them wanted so the
+  downloader picks them up.</p>
+
+{# One form drives both the preview and the run. The preview GETs on every
+   change so the operator sees the size of the run before starting it; the
+   submit POSTs the same fields. They share _fill_filters on the server, so
+   the number shown and the set swept cannot drift apart. #}
+<form class="lastfm-form" hx-post="/ui/thin-artists" hx-target="#fill-result"
+      hx-swap="outerHTML" hx-indicator="#fill-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="field" title="Artists owning this many albums or fewer are offered">
+    <span>Own this many or fewer</span>
+    <input type="number" name="max_owned" value="1" min="1"
+           max="{{ max_owned_ceiling }}"
+           hx-get="/ui/partials/thin-artists-preview" hx-target="#thin-preview"
+           hx-swap="outerHTML" hx-include="closest form" hx-trigger="change, keyup changed delay:400ms">
+  </label>
+  <label class="field" title="Narrow to one genre, using each artist's aggregated genres">
+    <span>Genre</span>
+    <select name="genre_id" hx-get="/ui/partials/thin-artists-preview"
+            hx-target="#thin-preview" hx-swap="outerHTML"
+            hx-include="closest form" hx-trigger="change">
+      <option value="0" selected>Every genre</option>
+      {% for g in all_genres %}
+      <option value="{{ g.id }}">{{ g.name }} ({{ g.artist_count }})</option>
+      {% endfor %}
+    </select>
+  </label>
+  <fieldset class="import-options">
+    <legend>Options</legend>
+    <label class="field"
+           title="Popular — mark only the albums holding each artist's top tracks. Whole discography — mark every unowned release, including singles, compilations and live albums.">
+      <span>Want</span>
+      <select name="want_scope">
+        <option value="popular" selected>Popular releases only</option>
+        <option value="all">Whole discography</option>
+      </select>
+    </label>
+    <label class="field"
+           title="How many top tracks decide 'popular' — their albums are marked wanted">
+      <span>Top tracks</span>
+      <input type="number" name="popular_top_n"
+             value="{{ popular_default }}" min="1" max="100">
+    </label>
+    <label class="field"
+           title="0 sweeps every match; any other number takes a random sample of that many artists">
+      <span>Random batch</span>
+      <input type="number" name="batch" value="0" min="0" max="10000">
+    </label>
+    <label class="field field-check"
+           title="Hide artists that already have something on the wanted list — useful when repeating a random batch, since a wanted album stays unowned until it downloads">
+      <input type="checkbox" name="exclude_wanted" value="on"
+             hx-get="/ui/partials/thin-artists-preview" hx-target="#thin-preview"
+             hx-swap="outerHTML" hx-include="closest form" hx-trigger="change">
+      <span>Skip artists with albums already wanted</span>
+    </label>
+  </fieldset>
+  <button type="submit">Add to wanted</button>
+</form>
+
+<p id="fill-busy" class="htmx-indicator muted">Starting…</p>
+
+{# Loaded on open and re-rendered by the filter controls above. #}
+<div id="thin-preview" hx-get="/ui/partials/thin-artists-preview"
+     hx-trigger="load" hx-swap="outerHTML" hx-include="closest form"></div>
+
+{# Stable live region: the inner #fill-result is swapped on each poll, so the
+   aria-live wrapper sits outside it to announce changes. The load trigger
+   means revisiting the page shows a still-running sweep (or the last run's
+   result) instead of a blank panel. #}
+<div aria-live="polite">
+  <div id="fill-result" hx-get="/ui/partials/thin-artists-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
+{% endblock %}

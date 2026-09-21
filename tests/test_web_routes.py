@@ -9452,5 +9452,108 @@ class FillDiscographiesSweepTest(_RouteFixture):
         self.assertIn("no popularity data", r.text)
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FillDiscographiesPageTest(_RouteFixture):
+    """GET /ui/thin-artists and its live preview. The preview is the only
+    thing that tells the operator how big a run they are about to start."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(3):
+            aid = self._artist(f"Thin {i}", sid=f"thin-{i}")
+            self.db.upsert_albums(aid, [
+                {"title": f"Kept {i}", "year": 2000, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+                {"title": f"Gap {i}", "year": 2001, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+            ])
+            kept = next(r["id"] for r in self.db.get_albums_for_artist(aid)
+                        if r["title"] == f"Kept {i}")
+            self.db.set_owned(kept, True)
+
+    def test_the_page_renders_with_the_form_and_the_nav_entry(self):
+        r = self.client.get("/ui/thin-artists", headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertIn("Fill discographies", r.text)
+        self.assertIn('name="max_owned"', r.text)
+        self.assertIn('name="want_scope"', r.text)
+        self.assertIn('name="batch"', r.text)
+        self.assertIn('name="exclude_wanted"', r.text)
+        self.assertIn('name="genre_id"', r.text)
+
+    def test_the_preview_reports_the_match_count(self):
+        r = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=1", headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertIn("3", r.text)
+        self.assertIn("Thin 0", r.text)
+
+    def test_the_preview_follows_the_threshold(self):
+        fat = self._artist("Fat", sid="fat")
+        self.db.upsert_albums(fat, [
+            {"title": t, "year": 2000, "thumb": None, "release_type": "Album",
+             "source": "discogs", "source_priority": 0,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": None}
+            for t in ("A", "B", "C")
+        ])
+        for title in ("A", "B"):
+            album = next(r["id"] for r in self.db.get_albums_for_artist(fat)
+                         if r["title"] == title)
+            self.db.set_owned(album, True)
+
+        one = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=1", headers=_HEADERS)
+        two = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=2", headers=_HEADERS)
+        self.assertNotIn("Fat", one.text)
+        self.assertIn("Fat", two.text)
+
+    def test_the_preview_says_the_list_is_a_sample_when_it_is(self):
+        """The count is the whole set; the list is capped. Reading "50
+        artists" off a page about to sweep 1,800 is the failure this
+        sentence exists to prevent."""
+        for i in range(web._FILL_PREVIEW_ROWS + 5):
+            aid = self._artist(f"Many {i:03d}", sid=f"many-{i}")
+            self.db.upsert_albums(aid, [
+                {"title": f"K{i}", "year": 2000, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+                {"title": f"G{i}", "year": 2001, "thumb": None,
+                 "release_type": "Album", "source": "discogs",
+                 "source_priority": 0, "discogs_master_id": None,
+                 "mb_release_group_id": None, "deezer_album_id": None},
+            ])
+            kept = next(r["id"] for r in self.db.get_albums_for_artist(aid)
+                        if r["title"] == f"K{i}")
+            self.db.set_owned(kept, True)
+        r = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=1", headers=_HEADERS)
+        self.assertIn("showing the first", r.text.lower())
+
+    def test_the_preview_reports_an_empty_match_set_plainly(self):
+        r = self.client.get(
+            "/ui/partials/thin-artists-preview?max_owned=1&genre_id=424242",
+            headers=_HEADERS)
+        self.assertEqual(200, r.status_code)
+        self.assertIn("No artists match", r.text)
+
+    def test_junk_query_params_do_not_500_a_read_only_panel(self):
+        """Every filter arrives from a URL an operator may have edited or
+        kept in a tab. Junk must fall back, never fail the render."""
+        for query in ("max_owned=0", "max_owned=-3", "max_owned=999",
+                      "genre_id=-1", "exclude_wanted=maybe"):
+            with self.subTest(query=query):
+                r = self.client.get(
+                    f"/ui/partials/thin-artists-preview?{query}",
+                    headers=_HEADERS)
+                self.assertEqual(200, r.status_code)
+
+
 if __name__ == "__main__":
     unittest.main()

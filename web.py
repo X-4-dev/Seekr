@@ -2223,6 +2223,52 @@ def _fill_filters(max_owned: int, genre_id: int,
     }
 
 
+#: How many matching artists the preview lists. The COUNT is always the whole
+#: set — this caps only the sample, so the panel stays a fixed size whether it
+#: matched six artists or six thousand.
+_FILL_PREVIEW_ROWS = 50
+
+
+@router.get("/ui/thin-artists", include_in_schema=False)
+def thin_artists_page(request: Request):
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    return templates.TemplateResponse(
+        request,
+        "thin_artists.html",
+        _ctx(request, nav_active="thin-artists",
+             all_genres=db.get_all_genres(),
+             popular_default=_popular_default(db),
+             max_owned_ceiling=_FILL_MAX_OWNED_CEILING),
+    )
+
+
+@router.get("/ui/partials/thin-artists-preview", include_in_schema=False)
+def partial_thin_artists_preview(
+    request: Request,
+    max_owned: int = 1,
+    genre_id: int = 0,
+    exclude_wanted: str = "",
+):
+    """The match count and a sample of the matches, re-rendered whenever a
+    filter changes. Read-only, and every parameter falls back rather than
+    failing — these arrive from a URL, and a junk value must not 500 a panel
+    whose whole job is telling the operator how big the run will be."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    filters = _fill_filters(max_owned, genre_id, exclude_wanted)
+    return templates.TemplateResponse(
+        request,
+        "_thin_artists_preview.html",
+        _ctx(request,
+             total=db.thin_artists_count(**filters),
+             artists=db.thin_artists(**filters, limit=_FILL_PREVIEW_ROWS),
+             preview_rows=_FILL_PREVIEW_ROWS),
+    )
+
+
 @router.post("/ui/thin-artists", include_in_schema=False)
 def thin_artists_sweep(
     request: Request,
