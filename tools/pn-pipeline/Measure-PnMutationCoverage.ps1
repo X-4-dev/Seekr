@@ -206,7 +206,7 @@ $mutations = @(
        To  ='    $foreign = @()'; Tests=$tParity }
     @{ F=$CLO; N='local owner marker match is case-insensitive'
        From='$markers | Where-Object { $_ -cne $mine }'
-       To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tParity }
+       To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tLocal }
     @{ F=$CRE; N='remote uncovered slot reads as claimed, not UNKNOWN'
        From="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'UNKNOWN' }"
        To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tRemote }
