@@ -110,6 +110,22 @@ def _barcode_matches(requested: str, found: Optional[str]) -> bool:
     return bool(set(barcode_variants(requested)) & set(barcode_variants(found)))
 
 
+def primary_image(data: dict) -> Optional[dict]:
+    """The image to show for a Discogs entity: the one flagged primary, else
+    the first, else None.
+
+    Module-level because two callers need the same choice — `get_artist_meta`
+    for the artist page's hero and `sourcelookup.discogs_artist` for the Add
+    page's result thumbnail — and a second copy of this selection is how the
+    two come to show different pictures of the same artist.
+    """
+    images = data.get("images") or []
+    return (
+        next((i for i in images if i.get("type") == "primary"), None)
+        or (images[0] if images else None)
+    )
+
+
 class DiscogsClient(BaseClient):
     def __init__(
         self,
@@ -260,10 +276,7 @@ class DiscogsClient(BaseClient):
         if not data:
             return None
 
-        images = data.get("images") or []
-        primary = next(
-            (i for i in images if i.get("type") == "primary"), None,
-        ) or (images[0] if images else None)
+        primary = primary_image(data)
 
         profile = (data.get("profile") or "").strip()
         return RemoteArtistMeta(

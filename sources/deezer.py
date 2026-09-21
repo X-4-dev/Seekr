@@ -155,6 +155,21 @@ def _duration_seconds(value) -> Optional[int]:
     return seconds if seconds > 0 else None
 
 
+def album_count_parts(doc: dict) -> list[str]:
+    """Deezer's catalogue size as a one-item subtitle, or nothing.
+
+    Deezer's namesakes are overwhelmingly thin karaoke and tribute pages, and
+    `nb_album` is the field that exposes them — it is already read to sort
+    search results, so this is free. Zero and missing both say nothing: "0
+    albums" beneath a name reads as a failed fetch rather than as evidence,
+    and the row's position at the bottom of the sort already carries it.
+    """
+    count = doc.get("nb_album")
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return []
+    return [f"{count:,} album" + ("" if count == 1 else "s")]
+
+
 class DeezerClient(BaseClient):
     def __init__(
         self,
@@ -333,6 +348,7 @@ class DeezerClient(BaseClient):
                 "source_artist_id": str(r["id"]),
                 "name": r.get("name", ""),
                 "thumb": r.get("picture_small"),
+                "detail_parts": album_count_parts(r),
             }
             for r in sorted(results, key=_catalog_size, reverse=True)
             if r.get("id")

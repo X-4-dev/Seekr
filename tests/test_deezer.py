@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from sources import SourceUnavailable
 from sources.lookupcache import clear_all_caches
-from sources.deezer import DeezerClient, DeezerError
+from sources.deezer import DeezerClient, DeezerError, album_count_parts
 from tests.test_base_client import _FakeResp, _FakeSession
 
 
@@ -718,3 +718,34 @@ class TrackDurationTest(unittest.TestCase):
         with patch.object(client, "get", return_value=body):
             tracks = client.fetch_tracks(1)
         self.assertIsNone(tracks[0].duration_s)
+
+
+class AlbumCountPartsTest(unittest.TestCase):
+    def test_plural_and_thousands_separator(self):
+        self.assertEqual(album_count_parts({"nb_album": 1234}),
+                         ["1,234 albums"])
+
+    def test_singular(self):
+        self.assertEqual(album_count_parts({"nb_album": 1}), ["1 album"])
+
+    def test_zero_and_missing_say_nothing(self):
+        # A tribute page with no catalogue is the case this exists to expose,
+        # but "0 albums" as a subtitle reads like a fetch failure. The row's
+        # position at the bottom of the nb_album sort already says it.
+        self.assertEqual(album_count_parts({"nb_album": 0}), [])
+        self.assertEqual(album_count_parts({}), [])
+
+    def test_a_non_integer_is_ignored_rather_than_formatted(self):
+        self.assertEqual(album_count_parts({"nb_album": "many"}), [])
+
+
+class SearchArtistsDetailTest(unittest.TestCase):
+    def test_rows_carry_an_album_count(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": [
+            _result(7, "Savage", nb_album=12),
+            _result(8, "Savage", nb_album=1),
+        ]}):
+            rows = client.search_artists("savage")
+        self.assertEqual([r["detail_parts"] for r in rows],
+                         [["12 albums"], ["1 album"]])
