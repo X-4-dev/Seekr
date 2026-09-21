@@ -5282,6 +5282,58 @@ class GlobalPlayerTest(_MusicRootFixture):
         self.assertNotIn("<audio", r.text)
 
 
+class PageScriptHygieneTest(unittest.TestCase):
+    """Every page script must register through onPage.
+
+    hx-boost swaps #page alone, so a listener bound to `document` or
+    `document.body` by a page template survives the swap and registers
+    again on the next visit: duplicate delegated handlers fire twice per
+    click, a leaked setInterval polls forever, and a leaked EventSource
+    holds a proxied server thread open. All three are silent, so this is a
+    structural guard rather than a behavioural one — a seventh page script
+    cannot quietly skip the convention.
+    """
+
+    _PAGE_SCRIPTS = (
+        "_queue_scripts.html", "downloader.html", "empty_artists.html",
+        "artist_detail.html", "library.html", "genres.html",
+    )
+
+    def _read(self, name):
+        return Path("templates", name).read_text(encoding="utf-8")
+
+    def test_every_page_script_registers_through_onpage(self):
+        offenders = [n for n in self._PAGE_SCRIPTS
+                     if "<script" in self._read(n)
+                     and "onPage(" not in self._read(n)]
+        self.assertEqual(offenders, [])
+
+    def test_no_page_script_binds_to_document_outside_onpage(self):
+        # The specific hazard: a bare document/body listener registered at
+        # script top level rather than inside an onPage setup.
+        for name in self._PAGE_SCRIPTS:
+            body = self._read(name)
+            with self.subTest(template=name):
+                self.assertNotIn("document.addEventListener", body.split(
+                    "onPage(")[0])
+                self.assertNotIn("document.body.addEventListener",
+                                 body.split("onPage(")[0])
+
+    def test_the_teardown_returners_remove_what_they_added(self):
+        # A teardown that calls removeEventListener with a fresh anonymous
+        # function removes nothing, so every removal must name a function.
+        import re as _re
+        for name in self._PAGE_SCRIPTS:
+            for call in _re.findall(r"removeEventListener\(([^)]*)\)",
+                                    self._read(name)):
+                with self.subTest(template=name, call=call):
+                    self.assertNotIn("function", call)
+
+    def test_the_onpage_helper_is_in_the_shell(self):
+        body = Path("templates", "base.html").read_text(encoding="utf-8")
+        self.assertIn("window.onPage", body)
+
+
 class MmssFilterTest(unittest.TestCase):
     def test_it_formats_minutes_and_seconds(self):
         self.assertEqual(web._mmss(274), "4:34")

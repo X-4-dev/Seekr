@@ -184,13 +184,14 @@
   // would drape an absolutely-positioned panel over the result of the thing
   // you just clicked. The number input is not an action — clicking into it
   // must not close the menu you set it in.
-  (function () {
+  onPage("artist-actions-menu", function () {
     var menu = document.querySelector(".actions-menu");
     if (!menu) return;
     menu.addEventListener("click", function (e) {
       if (e.target.closest("button")) menu.open = false;
     });
-  })();
+    // No teardown: the menu is inside #page and dies with the swap.
+  });
 </script>
 
 {% if can_want %}

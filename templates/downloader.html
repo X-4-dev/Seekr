@@ -49,7 +49,7 @@
 </section>
 
 <script>
-(function () {
+onPage("downloader-log", function () {
   var btn = document.querySelector(".dl-log-toggle");
   var pre = document.querySelector(".dl-log-output");
   var stat = document.querySelector(".dl-log-status");
@@ -127,16 +127,18 @@
     btn.setAttribute("aria-expanded", "false");
   }
 
-  btn.addEventListener("click", function () {
-    if (es) stop(); else start();
-  });
+  function onToggle() { if (es) stop(); else start(); }
+  btn.addEventListener("click", onToggle);
 
   // Follow the panel's worker switcher. The switcher lives inside the polled
   // #downloader-status fragment and this button does not, so the selection
   // arrives via a data attribute on each swap rather than a shared variable.
   // A live stream is restarted, because leaving it on the previous stack while
   // the panel above says otherwise is worse than a moment's gap.
-  document.body.addEventListener("htmx:afterSwap", function (e) {
+  // Named and torn down below: this one is on document.body, which
+  // outlives a #page swap, so an anonymous handler would stack up one
+  // copy per visit to this page.
+  function onSwap(e) {
     var panel = (e.target && e.target.id === "downloader-status")
       ? e.target : document.getElementById("downloader-status");
     if (!panel) return;
@@ -147,13 +149,28 @@
     if (url === btn.dataset.logUrl) return;
     btn.dataset.logUrl = url;
     if (es) { stop(); lines = []; start(); }
-  });
+  }
+  document.body.addEventListener("htmx:afterSwap", onSwap);
 
   // Clean up the SSE connection when the user navigates away, so the
   // proxied requests.get(stream=True) call in the server thread can exit.
   // pagehide also covers the bfcache/mobile case beforeunload can miss.
-  window.addEventListener("beforeunload", function () { if (es) es.close(); });
-  window.addEventListener("pagehide", function () { if (es) es.close(); });
-}());
+  function closeStream() { if (es) es.close(); }
+  window.addEventListener("beforeunload", closeStream);
+  window.addEventListener("pagehide", closeStream);
+
+  // Navigating away from this page is now a SWAP, not an unload, so the
+  // unload handlers above never fire — without this teardown the stream
+  // (and the server thread proxying it) would outlive the page that
+  // opened it, one per visit.
+  return function () {
+    closeStream();
+    es = null;
+    btn.removeEventListener("click", onToggle);
+    document.body.removeEventListener("htmx:afterSwap", onSwap);
+    window.removeEventListener("beforeunload", closeStream);
+    window.removeEventListener("pagehide", closeStream);
+  };
+});
 </script>
 {% endblock %}

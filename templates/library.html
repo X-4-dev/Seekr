@@ -69,7 +69,7 @@
   // search sends a letter-less query, so reset to "All". (The "Genres" tab is
   // a plain link — a full navigation — so it doesn't take part in the
   // light/reset dance; data-letter buttons only.)
-  (function () {
+  onPage("library-rail", function () {
     var rail = document.querySelector(".az-rail");
     var filters = document.getElementById("filters");
     if (!rail || !filters) return;
@@ -88,6 +88,8 @@
     filters.addEventListener("input", function (e) {
       if (e.target.matches('input[name="q"]')) resetToAll();
     });
-  })();
+    // No teardown: every listener above is bound inside
+    // #page and dies with the swap.
+  });
 </script>
 {% endblock %}
