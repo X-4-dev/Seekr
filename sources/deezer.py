@@ -155,28 +155,36 @@ def _duration_seconds(value) -> Optional[int]:
     return seconds if seconds > 0 else None
 
 
+def _count(value) -> int:
+    """One API-supplied count, coerced to an int it is safe to sort and
+    format with. Anything unusable is 0.
+
+    `value or 0` looks safe and is not: a non-integer is truthy, so it
+    survives the `or` and then raises `TypeError: '<' not supported between
+    'str' and 'int'` inside a sort — taking the whole source out with it,
+    silently, because every caller of these methods logs and swallows.
+    MusicBrainz has already done exactly this with `score` (see
+    `musicbrainz._search_score`, which exists for that reason), so it is a
+    shape this codebase has been bitten by rather than a hypothetical.
+
+    `bool` is excluded rather than coerced: `True` is an `int` and would
+    render as "1 album".
+    """
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _catalog_size(r: dict) -> tuple[int, int]:
     """Deezer's catalogue size for one hit, coerced, biggest first.
-
-    `(nb_album or 0, nb_fan or 0)` looks safe and is not: a non-integer is
-    truthy, so it survives the `or` and then raises `TypeError: '<' not
-    supported between 'str' and 'int'` inside the sort — taking the whole
-    source out with it, silently, because every caller of these two methods
-    logs and swallows. MusicBrainz has already done exactly this with
-    `score` (see `musicbrainz._search_score`, which exists for that reason),
-    so it is a shape this codebase has been bitten by rather than a
-    hypothetical.
 
     One definition, because `resolve_artist` and `search_artists` both rank
     by it and they must rank identically.
     """
-    def _int(value) -> int:
-        try:
-            return int(value or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    return (_int(r.get("nb_album")), _int(r.get("nb_fan")))
+    return (_count(r.get("nb_album")), _count(r.get("nb_fan")))
 
 
 def album_count_parts(doc: dict) -> list[str]:
@@ -187,9 +195,12 @@ def album_count_parts(doc: dict) -> list[str]:
     search results, so this is free. Zero and missing both say nothing: "0
     albums" beneath a name reads as a failed fetch rather than as evidence,
     and the row's position at the bottom of the sort already carries it.
+
+    Coerced through the same `_count` the sort uses, so a stringified count
+    cannot rank a row first and then leave it with no subtitle to say why.
     """
-    count = doc.get("nb_album")
-    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+    count = _count(doc.get("nb_album"))
+    if count <= 0:
         return []
     return [f"{count:,} album" + ("" if count == 1 else "s")]
 
@@ -633,6 +644,16 @@ class DeezerClient(BaseClient):
         """
         if data is None:
             raise SourceUnavailable(f"deezer: {what} did not answer")
+        if not isinstance(data, dict):
+            # Deezer answers every real request with an object, so anything
+            # else is a malformed answer, not a clean not-found. Reading it
+            # with .get() raised AttributeError instead — which is neither
+            # SourceUnavailable nor None, so it escaped every caller's
+            # handling and 500'd the route. This runs INSIDE get_strict, so
+            # sourcelookup's own guard on the returned body is downstream of
+            # it and never got the chance.
+            raise SourceUnavailable(
+                f"deezer: {what} returned {type(data).__name__}, not an object")
         err = data.get("error")
         if isinstance(err, dict):
             if err.get("code") == _DEEZER_DATA_NOT_FOUND:

@@ -73,6 +73,21 @@ class InvalidSourceId(ValueError):
     """
 
 
+def _mapping(body) -> Optional[dict]:
+    """The body when it is a non-empty JSON object, else None.
+
+    `get_strict` promises "the source answered", not "the source answered in
+    the shape we expect": `resp.json()` hands back whatever parsed, and a JSON
+    array -- an edge/WAF error page, an endpoint that changed shape -- is
+    truthy. `if not body` therefore lets it through and the next
+    `body.get(...)` raises AttributeError, which is NOT SourceUnavailable, so
+    it escapes every caller's `except SourceUnavailable` and 500s the route
+    instead of reading as the miss it is. Each function below already promises
+    None for "not a usable record"; a body we cannot index is one.
+    """
+    return body if isinstance(body, dict) and body else None
+
+
 def _shaped_artist(body: Optional[dict], id_key: str) -> Optional[dict]:
     """`{"id", "name"}`, or None when the body is not a usable artist.
 
@@ -81,6 +96,7 @@ def _shaped_artist(body: Optional[dict], id_key: str) -> Optional[dict]:
     name matches nothing in a way that reads as a mismatch rather than as the
     malformed answer it is.
     """
+    body = _mapping(body)
     if not body:
         return None
     name = body.get("name")
@@ -247,6 +263,7 @@ def musicbrainz_release_group_xref(sources, rg_id: str) -> Optional[dict]:
         raise InvalidSourceId("Invalid MusicBrainz release group id")
     body = sources.musicbrainz.get_strict(
         f"/release-group/{rg_id}", params={"inc": "url-rels"})
+    body = _mapping(body)
     if not body:
         return None
 
@@ -288,6 +305,7 @@ def musicbrainz_release(sources, release_id: str) -> Optional[dict]:
         raise InvalidSourceId("Invalid MusicBrainz release id")
     body = sources.musicbrainz.get_strict(
         f"/release/{release_id}", params={"inc": "release-groups"})
+    body = _mapping(body)
     if not body:
         return None
     rg_id = (body.get("release-group") or {}).get("id")
@@ -305,6 +323,7 @@ def discogs_release(sources, release_id: int) -> Optional[dict]:
     outcome and not a failure.
     """
     body = sources.discogs.get_strict(f"/releases/{int(release_id)}")
+    body = _mapping(body)
     if not body:
         return None
     title = body.get("title")
@@ -317,6 +336,7 @@ def discogs_release(sources, release_id: int) -> Optional[dict]:
 def deezer_album(sources, album_id: int) -> Optional[dict]:
     """`{id, title}` for a Deezer album, or None if Deezer holds none."""
     body = sources.deezer.get_strict(f"/album/{int(album_id)}")
+    body = _mapping(body)
     if not body:
         return None
     title = body.get("title")

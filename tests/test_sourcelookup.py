@@ -47,6 +47,16 @@ class _Client:
         return self.search
 
 
+class _Always:
+    """A `bodies` mapping that answers every path with the same body."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def get(self, _path):
+        return self.body
+
+
 class _Sources:
     def __init__(self, musicbrainz=None, deezer=None, discogs=None):
         self.musicbrainz = musicbrainz or _Client()
@@ -223,10 +233,6 @@ class AlbumLookupTest(unittest.TestCase):
                          {"id": 4242, "title": "Geogaddi"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ArtistLookupPresentationTest(unittest.TestCase):
     """The Add page's result row needs a picture and a subtitle, and these are
     the only three functions that fetch an artist by id. The keys are additive:
@@ -273,3 +279,53 @@ class ArtistLookupPresentationTest(unittest.TestCase):
     def test_a_miss_is_still_none_and_carries_no_keys(self):
         dz = _Client({})
         self.assertIsNone(sourcelookup.deezer_artist(_Sources(deezer=dz), 1424))
+
+
+class MalformedBodyTest(unittest.TestCase):
+    """A body that parsed as JSON but is not a record reads as a miss.
+
+    `get_strict` promises "the source answered", not "the source answered in
+    the shape we expect". A JSON array -- an edge/WAF error page, an endpoint
+    that changed shape -- is truthy, so the old `if not body` let it through
+    and the next `body.get(...)` raised AttributeError. That is not
+    SourceUnavailable, so it escaped `main.py`'s and `web.py`'s handlers and
+    500'd the route; on the Add page's htmx partial a 500 means no swap at
+    all, so the operator saw nothing whatsoever.
+    """
+
+    _JUNK = ([{"id": 1, "name": "x"}], "a string", 42, [], {})
+
+    def test_every_artist_lookup_treats_a_non_object_as_a_miss(self):
+        for body in self._JUNK:
+            for name, call in (
+                ("musicbrainz", lambda s: sourcelookup.musicbrainz_artist(
+                    s, _MBID)),
+                ("deezer", lambda s: sourcelookup.deezer_artist(s, 1424)),
+                ("discogs", lambda s: sourcelookup.discogs_artist(s, 125246)),
+            ):
+                with self.subTest(body=body, source=name):
+                    client = _Client()
+                    client.bodies = _Always(body)
+                    self.assertIsNone(call(_Sources(
+                        musicbrainz=client, deezer=client, discogs=client)))
+
+    def test_every_album_lookup_treats_a_non_object_as_a_miss(self):
+        for body in self._JUNK:
+            for name, call in (
+                ("mb_release", lambda s: sourcelookup.musicbrainz_release(
+                    s, _MBID)),
+                ("mb_xref",
+                 lambda s: sourcelookup.musicbrainz_release_group_xref(s, _RG)),
+                ("discogs_release",
+                 lambda s: sourcelookup.discogs_release(s, 1)),
+                ("deezer_album", lambda s: sourcelookup.deezer_album(s, 1)),
+            ):
+                with self.subTest(body=body, source=name):
+                    client = _Client()
+                    client.bodies = _Always(body)
+                    self.assertIsNone(call(_Sources(
+                        musicbrainz=client, deezer=client, discogs=client)))
+
+
+if __name__ == "__main__":
+    unittest.main()

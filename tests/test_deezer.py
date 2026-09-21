@@ -655,8 +655,6 @@ class SearchTrackTest(_CacheIsolated):
         get.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TrackDurationTest(unittest.TestCase):
@@ -737,6 +735,46 @@ class AlbumCountPartsTest(unittest.TestCase):
 
     def test_a_non_integer_is_ignored_rather_than_formatted(self):
         self.assertEqual(album_count_parts({"nb_album": "many"}), [])
+        self.assertEqual(album_count_parts({"nb_album": True}), [])
+
+    def test_a_stringified_count_reads_the_same_as_the_sort_read_it(self):
+        # The sort coerces "12" to 12 and ranks the row first; a subtitle
+        # that then said nothing would withhold the evidence for that rank
+        # from exactly the row it matters most for.
+        self.assertEqual(album_count_parts({"nb_album": "12"}), ["12 albums"])
+
+
+class AnsweredShapeTest(unittest.TestCase):
+    """A body that parsed but is not an object is a malformed answer.
+
+    `_answered` read it with `.get()`, which raises AttributeError on a list --
+    neither SourceUnavailable nor a clean not-found, so it escaped every
+    caller's handling and 500'd the route. It runs INSIDE get_strict, so
+    sourcelookup's guard on the returned body is downstream and never got the
+    chance to see it.
+    """
+
+    def test_a_list_body_is_an_outage_not_a_traceback(self):
+        client = _make_client()
+        with self.assertRaises(SourceUnavailable):
+            client._answered([{"id": 1}], "GET /artist/1")
+
+    def test_a_scalar_body_is_an_outage_too(self):
+        client = _make_client()
+        for body in ("a string", 42, True):
+            with self.subTest(body=body):
+                with self.assertRaises(SourceUnavailable):
+                    client._answered(body, "GET /artist/1")
+
+    def test_a_real_object_still_passes_through(self):
+        client = _make_client()
+        self.assertEqual(client._answered({"id": 1, "name": "A"}, "w"),
+                         {"id": 1, "name": "A"})
+
+    def test_a_code_800_body_is_still_a_clean_not_found(self):
+        client = _make_client()
+        self.assertIsNone(
+            client._answered({"error": {"code": 800}}, "GET /artist/9"))
 
 
 class SearchArtistsDetailTest(unittest.TestCase):
@@ -782,3 +820,7 @@ class CatalogSizeCoercionTest(unittest.TestCase):
         ]}):
             rows = client.search_artists("a")
         self.assertEqual([r["source_artist_id"] for r in rows], ["2", "1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

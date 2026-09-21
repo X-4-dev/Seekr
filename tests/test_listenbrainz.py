@@ -1868,10 +1868,6 @@ class ImportFromLibraryTest(unittest.TestCase):
         self.assertEqual(result["candidates"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RankCoercionTest(unittest.TestCase):
     """Every ranked LB response sorts on a number the API supplied.
 
@@ -1923,3 +1919,7 @@ class RankCoercionTest(unittest.TestCase):
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_tracks(mbid="u1", limit=10)
         self.assertEqual([t.title for t in out], ["Real", "Junk"])
+
+
+if __name__ == "__main__":
+    unittest.main()

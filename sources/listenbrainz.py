@@ -33,30 +33,6 @@ from . import BaseClient, RateLimiter, RemoteTopTrack
 
 log = logging.getLogger(__name__)
 
-def _rank(value) -> float:
-    """One API-supplied number, coerced, for use as a sort key.
-
-    `value or 0` looks defensive and is not: a non-numeric is truthy, so it
-    survives the `or` and reaches the comparison, where it raises
-    `TypeError: '<' not supported between instances of 'str' and 'int'`
-    inside the sort — taking the whole call out with it. Every caller here
-    returns a list an importer walks, so the visible symptom is not a
-    traceback but a silently empty result.
-
-    Not hypothetical for this codebase: MusicBrainz has already returned
-    `score` as a string (`musicbrainz._search_score` exists for that), and
-    `deezer._catalog_size` carries the same guard for the same reason.
-
-    A stringified number still ranks as that number; anything else ranks as 0
-    rather than taking the sort down. float, not int, because a similarity
-    score is fractional.
-    """
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 API_BASE = "https://api.listenbrainz.org"
 LABS_BASE = "https://labs.api.listenbrainz.org"
 SOURCE_NAME = "listenbrainz"
@@ -108,6 +84,34 @@ TAGS_BATCH = 50
 # few requests, so this is rarely the binding constraint.
 _LB_FLOOR = 0.25
 _RATE_PROFILE = dict(min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5)
+
+
+def _rank(value) -> float:
+    """One API-supplied number, coerced, for use as a sort key.
+
+    `value or 0` looks defensive and is not: a non-numeric is truthy, so it
+    survives the `or` and reaches the comparison, where it raises
+    `TypeError: '<' not supported between instances of 'str' and 'int'`
+    inside the sort — taking the whole call out with it. Every caller here
+    returns a list an importer walks, so the visible symptom is not a
+    traceback but a silently empty result.
+
+    Not hypothetical for this codebase: MusicBrainz has already returned
+    `score` as a string (`musicbrainz._search_score` exists for that), and
+    `deezer._count` carries the same guard for the same reason.
+
+    A stringified number still ranks as that number; anything else ranks as 0
+    rather than taking the sort down. float, not int, because a similarity
+    score is fractional. `bool` is excluded rather than coerced, the same way
+    `deezer._count` excludes it: `float(True)` is 1.0, which would rank a
+    field carrying a flag above a real count of zero.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class ListenBrainzClient(BaseClient):
