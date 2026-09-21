@@ -612,5 +612,65 @@ class ReadTrackTagsTest(_TreeTest):
             collectioninv.read_track_tags(self.root / "Album", None), [])
 
 
+class InventoryTrackTagsTest(_TreeTest):
+    def test_the_signal_flag_also_controls_the_tags(self):
+        self._write("Radiohead/Kid A/01.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            off = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=False)
+            on = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=True)
+        self.assertEqual(off.albums[0].track_tags, [])
+        self.assertEqual(len(on.albums[0].track_tags), 1)
+        self.assertEqual(on.albums[0].track_tags[0][0], "01.flac")
+
+    def test_the_tags_are_uncapped_while_the_signal_stays_capped(self):
+        # inventory_for_artist_dir passes TRACK_SIGNAL_FILE_CAP to
+        # read_track_signal. The index must not inherit it.
+        for i in range(1, 31):
+            self._write(f"Radiohead/Kid A/{i:02d}.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=True)
+        self.assertEqual(len(inv.albums[0].track_tags), 30)
+        self.assertEqual(len(inv.albums[0].track_titles),
+                         collectioninv.TRACK_SIGNAL_FILE_CAP)
+
+    def test_the_tags_survive_the_agent_json_round_trip(self):
+        self._write("Radiohead/Kid A/01.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=True)
+        back = collectioninv.inventory_from_json(
+            collectioninv.inventory_to_json(inv))
+        self.assertEqual(back.albums[0].track_tags, inv.albums[0].track_tags)
+
+    def test_each_tag_row_returns_as_a_tuple_not_a_list(self):
+        # Same rule the manifest entries follow: callers unpack positionally
+        # and a list would still unpack, but the two halves must agree so a
+        # remote inventory is indistinguishable from a local one.
+        self._write("Radiohead/Kid A/01.flac")
+        with patch.object(collectioninv, "require_deps",
+                          return_value=(None, None, None, _StubMutagen())):
+            inv = collectioninv.inventory_for_artist_dir(
+                self.root, "Radiohead", with_track_signal=True)
+        back = collectioninv.inventory_from_json(
+            collectioninv.inventory_to_json(inv))
+        self.assertIsInstance(back.albums[0].track_tags[0], tuple)
+
+    def test_an_old_payload_without_track_tags_reads_as_empty(self):
+        back = collectioninv.inventory_from_json({
+            "version": 1, "reldir": "A", "name": "A",
+            "albums": [{"title": "X", "year": None, "reldir": "A/X"}],
+        })
+        self.assertEqual(back.albums[0].track_tags, [])
+
+    def test_the_inventory_version_was_bumped(self):
+        self.assertEqual(collectioninv.INVENTORY_VERSION, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

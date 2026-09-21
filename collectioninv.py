@@ -733,7 +733,7 @@ def require_deps() -> tuple[Any, Any, Any, Any]:
 #: agent whose version it does not know rather than reading a truncated
 #: inventory as "the collection shrank" -- these are separately deployed
 #: containers on different boxes and they WILL diverge in practice.
-INVENTORY_VERSION = 1
+INVENTORY_VERSION = 2   # 2: albums carry track_tags (the m041 index)
 
 #: Duplicated from matching.py rather than imported, deliberately: this module
 #: is copied into the collection-agent image, which has no reason to carry the
@@ -760,6 +760,12 @@ class AlbumObservation:
     isrc: Optional[str] = None
     track_titles: list = field(default_factory=list)
     track_durations: list = field(default_factory=list)
+    #: The m041 index rows for this album: (relpath, title, track_artist,
+    #: disc_no, track_no, duration_s). Populated only when the caller asked
+    #: for the track signal, and empty otherwise -- an empty list means "not
+    #: read", never "no tags", which is why the scan skips the write rather
+    #: than clearing the index when the flag is off.
+    track_tags: list = field(default_factory=list)
     files: list = field(default_factory=list)
 
 
@@ -843,6 +849,11 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             read_track_signal(album_dir, MutagenFile,
                               max_files=TRACK_SIGNAL_FILE_CAP)
             if with_track_signal else ([], []))
+        # UNCAPPED, unlike the signal above: the cap is right for stage 3's
+        # evidence sample and wrong for an index, which would silently lose
+        # every track past the 24th.
+        track_tags = (read_track_tags(album_dir, MutagenFile)
+                      if with_track_signal else [])
 
         albums.append(AlbumObservation(
             title=title, year=year,
@@ -858,6 +869,7 @@ def inventory_for_artist_dir(root: Path, artist_reldir: str, *,
             label=tags.release_keys.get("label"),
             isrc=tags.release_keys.get("isrc"),
             track_titles=titles, track_durations=durations,
+            track_tags=track_tags,
             files=read_album_files(album_dir),
         ))
 
@@ -882,6 +894,7 @@ def inventory_to_json(inv: ArtistInventory) -> dict:
                 "label": a.label, "isrc": a.isrc,
                 "track_titles": a.track_titles,
                 "track_durations": a.track_durations,
+                "track_tags": [list(t) for t in a.track_tags],
                 "files": [list(f) for f in a.files],
             }
             for a in inv.albums
@@ -913,6 +926,7 @@ def inventory_from_json(payload: dict) -> ArtistInventory:
             label=a.get("label"), isrc=a.get("isrc"),
             track_titles=list(a.get("track_titles") or []),
             track_durations=list(a.get("track_durations") or []),
+            track_tags=[tuple(t) for t in (a.get("track_tags") or [])],
             files=[tuple(f) for f in (a.get("files") or [])],
         ))
     return ArtistInventory(
