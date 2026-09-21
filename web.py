@@ -1254,6 +1254,7 @@ def partial_artist_search(request: Request, q: str = ""):
     """
     q = q.strip()
     results = None
+    ref = None
     if q:
         try:
             ref = artistquery.parse_artist_query(q)
@@ -1285,8 +1286,20 @@ def partial_artist_search(request: Request, q: str = ""):
         # every other door makes — and the same rule on both paths, because
         # how the row was found does not change what Add would do.
         keys, _ = request.app.state.db.blocked_artist_keys()
-        results = [r for r in results
-                   if normalize_title(r.get("name") or "") not in keys]
+        kept = [r for r in results
+                if normalize_title(r.get("name") or "") not in keys]
+        # Dropping the only row an id named leaves "No matches." — the one
+        # sentence this endpoint exists to avoid, and on the most confusing
+        # case of all: the source answered, the id was right, and seekr
+        # shrugs. A name that matched only blocked artists keeps the shrug,
+        # because there "nothing to offer you" is the whole truth.
+        if ref is not None and results and not kept:
+            return _artist_search_response(
+                request,
+                error=f"{results[0]['name']} is on the blocked list, so it "
+                      f"can't be added. Unblock it first.",
+            )
+        results = kept
     return _artist_search_response(request, results=results)
 
 
