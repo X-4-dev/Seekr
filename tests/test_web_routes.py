@@ -9632,6 +9632,16 @@ class ScanPageTest(_RouteFixture):
         # -- and SHARED with main.py's POST /scan -- so one test's run would
         # otherwise be the next test's "already running". A private ScanRun
         # keeps the cancel path exercisable without touching the real one.
+        #
+        # RESTORED afterwards, and that is not tidiness. Leaving the private
+        # panel in place rebinds web._scan_panel for the rest of the process,
+        # so test_scan_wiring's "both surfaces share one lock" then compares
+        # this panel's lock against the real collectionscan.SCAN_RUN's and
+        # fails. A full run only passed because pytest walks files
+        # alphabetically and test_scan_wiring sorts before test_web_routes --
+        # any subset, -k selection or xdist split that reverses them broke.
+        real_panel = web._scan_panel
+        self.addCleanup(setattr, web, "_scan_panel", real_panel)
         web._scan_panel = web._ImportPanel(
             "_scan_status.html", run=web.collectionscan.ScanRun())
 
@@ -9663,6 +9673,25 @@ class ScanPageTest(_RouteFixture):
         for field in ("dry_run", "incremental", "add_artists", "tag_first",
                       "diagnose", "monitor_mode", "workers"):
             self.assertIn(f'name="{field}"', r.text)
+
+    def test_the_form_ticks_the_three_boxes_a_normal_scan_wants(self):
+        """Incremental, Add missing artists and Index tracks are what an
+        operator wants almost every time, so the form arrives with them on.
+
+        Index tracks belongs with the other two *because* it is incremental:
+        with Incremental also on, only albums whose files changed are re-read,
+        which is the cheap case. Leaving it off is what lets the index fall
+        behind the collection silently -- a scan never erases an index, it
+        just stops extending it.
+        """
+        r = self.client.get("/ui/scan", headers=_HEADERS)
+        for field in ("incremental", "add_artists", "index_tracks"):
+            with self.subTest(field=field):
+                self.assertIn(f'name="{field}" checked', r.text)
+        # And the expensive/rare ones are NOT pre-ticked.
+        for field in ("dry_run", "tag_first", "album_id_tier", "diagnose"):
+            with self.subTest(field=field):
+                self.assertIn(f'name="{field}">', r.text)
 
     def test_the_worker_ceiling_on_the_form_is_the_real_one(self):
         """A form that offers a value the server clamps is a form that lies."""
@@ -9709,9 +9738,11 @@ class ScanPageTest(_RouteFixture):
                              data={"csrf": "x", "index_tracks": "on"})
         self.assertTrue(run.call_args.kwargs["index_tracks"])
 
-    def test_index_tracks_defaults_to_off_when_unchecked(self):
-        """It must stay opt-in: on, a full production scan goes from ~90min
-        to ~10.5h, because reading every file is 87% of reading a folder."""
+    def test_index_tracks_is_off_when_the_box_is_unticked(self):
+        """The FORM ticks this box by default, but the handler must still read
+        an absent field as off -- that is how an operator turns it off, and
+        `run_scan(index_tracks=...)` keeps its own False default so no
+        non-UI caller silently starts paying for the full read."""
         with self._no_csrf(), self._ran() as run:
             self.client.post("/ui/scan", headers=_HEADERS,
                              data={"csrf": "x"})

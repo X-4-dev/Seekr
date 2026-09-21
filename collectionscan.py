@@ -1951,6 +1951,12 @@ def run_scan(
     an existing collection needs one non-incremental indexing run before the
     index is complete.
 
+    The SCAN FORM ticks its box by default, and that is not a contradiction:
+    the form also ticks `incremental`, and it is the pair that is cheap. This
+    default stays False so that a caller which passes neither -- a script, a
+    test, an API client posting a partial body -- cannot silently sign itself
+    up for the full read.
+
     `lookups` DEFAULTS TO ONE BUILT FROM `sources_registry`, and that default
     is load-bearing rather than a convenience. When it was `None`, every caller
     in the tree omitted the argument and three things were silently off in
