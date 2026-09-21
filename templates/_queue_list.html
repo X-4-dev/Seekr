@@ -53,7 +53,8 @@
        selection handler in _queue_scripts.html keeps it in step. #}
     <button type="submit" class="danger danger--quiet"
             id="remove-selected-wanted" disabled>Remove selected</button>
-    <a class="wanted-export" href="/ui/wanted.txt" download
+    {# hx-boost="false": this saves a file, it does not navigate. #}
+    <a class="wanted-export" href="/ui/wanted.txt" download hx-boost="false"
        title="Download the wanted list as plain text">Export .txt</a>
   </div>
   {# Drag a handle to reorder the queue; the new order is posted to

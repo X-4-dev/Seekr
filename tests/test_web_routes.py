@@ -5282,6 +5282,63 @@ class GlobalPlayerTest(_MusicRootFixture):
         self.assertNotIn("<audio", r.text)
 
 
+class BoostedShellTest(_MusicRootFixture):
+    """hx-boost turns navigation into a swap of #page alone, so the topbar
+    and the player below <main> are never re-parsed and playback survives
+    moving around the app."""
+
+    def test_the_shell_is_boosted_onto_the_page_target(self):
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn('hx-boost="true"', r.text)
+        self.assertIn('hx-target="#page"', r.text)
+        self.assertIn('hx-select="#page"', r.text)
+
+    def test_the_logout_form_opts_out(self):
+        # Signing out must be a real navigation, not a swap that leaves
+        # the signed-in shell on screen.
+        r = self.client.get("/ui", headers=_HEADERS)
+        form = re.search(r'<form[^>]*action="/logout"[^>]*>', r.text).group(0)
+        self.assertIn('hx-boost="false"', form)
+
+    def test_the_download_confirm_anchor_opts_out(self):
+        # A boosted anchor AJAXes the response into the page instead of
+        # saving the file.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                            headers=_HEADERS)
+        anchor = re.search(r"<a[^>]*download[^>]*>", r.text)
+        self.assertIsNotNone(anchor, r.text[:400])
+        self.assertIn('hx-boost="false"', anchor.group(0))
+
+    def test_the_wanted_export_anchor_opts_out(self):
+        r = self.client.get("/ui/queue", headers=_HEADERS)
+        if "wanted-export" not in r.text:
+            self.skipTest("queue page renders no export link here")
+        anchor = re.search(r'<a class="wanted-export"[^>]*>', r.text).group(0)
+        self.assertIn('hx-boost="false"', anchor)
+
+    def test_a_boosted_request_still_returns_the_whole_document(self):
+        # hx-select pulls #page out of a full page, so the server is
+        # unchanged and a JS-less browser still works.
+        r = self.client.get("/ui", headers={**_HEADERS, "HX-Request": "true",
+                                            "HX-Boosted": "true"})
+        self.assertIn("<!doctype html>", r.text.lower())
+        self.assertIn('id="page"', r.text)
+        self.assertIn('id="player-audio"', r.text)
+
+    def test_every_page_the_nav_links_to_carries_the_swap_target(self):
+        # A page whose content block does not land inside #page would be
+        # swapped into oblivion by a boosted link.
+        for path in ("/ui", "/ui/queue", "/ui/genres", "/ui/add",
+                     "/ui/recommendations", "/ui/downloader", "/ui/settings",
+                     "/ui/scan", "/ui/imports", "/ui/download-log"):
+            with self.subTest(page=path):
+                r = self.client.get(path, headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+                self.assertIn('id="page"', r.text)
+
+
 class PageScriptHygieneTest(unittest.TestCase):
     """Every page script must register through onPage.
 

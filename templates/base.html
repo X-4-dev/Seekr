@@ -17,7 +17,13 @@
   <link rel="stylesheet" href="{{ static_url('app.css') }}">
   <script src="{{ static_url('htmx.min.js') }}" defer></script>
 </head>
-<body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+{# hx-boost turns every in-app link into a swap of #page alone, so the
+   topbar and the player below <main> are never re-parsed and playback
+   survives navigation. hx-select pulls #page out of the full document the
+   server already returns, so no route changed and the pages still work
+   with JavaScript off — a boosted link is an ordinary link then. #}
+<body hx-boost="true" hx-target="#page" hx-select="#page"
+      hx-swap="innerHTML"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
   {# Quiet marker that survives the toast's 7s auto-hide, so a failure the
@@ -117,7 +123,9 @@
           </div>
         </details>
         {% endif %}
-        <form method="post" action="/logout" class="logout">
+        {# Not boosted: signing out must be a real navigation, not a
+           swap that leaves the signed-in shell on screen. #}
+        <form method="post" action="/logout" class="logout" hx-boost="false">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button type="submit" class="link">Sign Out</button>
         </form>
