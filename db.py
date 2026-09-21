@@ -4704,6 +4704,7 @@ class Database:
         genre: Optional[str] = None,
         similar_to: Optional[int] = None,
         random_albums: int = 0,
+        shuffle: bool = False,
         limit: int = 500,
     ) -> list[dict]:
         """Playable tracks for one player seed. Exactly one seed at a time.
@@ -4720,6 +4721,13 @@ class Database:
         everywhere, never by this ordinal: re-tagging may change the order
         without changing what any row plays.
 
+        `shuffle` randomises IN THE QUERY, before the LIMIT, and that is why
+        it lives here rather than being a random.shuffle over the result. A
+        genre with more playable tracks than `limit`, or a discography
+        longer than it, would otherwise only ever shuffle the first `limit`
+        rows in album-id order — so the later albums could never come up at
+        all, and "Shuffle" would draw from the same fixed set every time.
+
         Owned albums only, and no seed means no rows — never "everything",
         which is the difference between a mis-typed parameter and handing
         someone the entire collection.
@@ -4734,6 +4742,14 @@ class Database:
             where.append("al.artist_id = ?")
             params.append(artist_id)
         elif genre is not None:
+            # artist_genres is MATERIALIZED, and every reader of it has to
+            # rebuild first -- the generation counter starts stale at every
+            # startup by design, and a genre-formula knob change invalidates
+            # the whole relation. Without this the seed reads an empty or
+            # stale table and hands back an empty queue for a genre whose
+            # page is visibly full of artists. Called before _ro() because
+            # the rebuild takes the write lock.
+            self._ensure_artist_genres()
             join = ("JOIN artist_genres ag ON ag.artist_id = al.artist_id "
                     "JOIN genres g ON g.id = ag.genre_id")
             where.append("g.name = ?")
@@ -4742,18 +4758,27 @@ class Database:
             # The same identity rule get_owned_similar_artists uses: a
             # neighbour is owned when its mbid matches an artist's mb_id OR
             # its folded name matches normalized_name. m018 stores
-            # neighbours by NAME, not by id, so the join runs outward from
+            # neighbours by NAME, not by id, so the match runs outward from
             # the seed's neighbour list onto whichever artists match.
-            join = (
-                "JOIN artists sa ON sa.id = al.artist_id "
-                "JOIN artist_similar sim ON ("
-                "  (sim.neighbor_mbid IS NOT NULL AND sim.neighbor_mbid <> ''"
-                "   AND sa.mb_id = sim.neighbor_mbid)"
-                "  OR (sim.neighbor_norm <> ''"
-                "      AND sa.normalized_name = sim.neighbor_norm))"
+            #
+            # EXISTS, not a JOIN onto artist_similar, and not for style: an
+            # artist can satisfy BOTH arms (one neighbour row carrying its
+            # mbid, another carrying its name) and a join then emits that
+            # artist's every track once per matching row. EXISTS is true at
+            # most once per artist, so the queue can't hold duplicates.
+            # `ar` is already joined on al.artist_id, so no second copy of
+            # `artists` is needed either.
+            where.append(
+                "EXISTS (SELECT 1 FROM artist_similar sim"
+                "         WHERE sim.artist_id = ?"
+                "           AND ((sim.neighbor_mbid IS NOT NULL"
+                "                 AND sim.neighbor_mbid <> ''"
+                "                 AND ar.mb_id = sim.neighbor_mbid)"
+                "             OR (sim.neighbor_norm <> ''"
+                "                 AND ar.normalized_name ="
+                "                     sim.neighbor_norm)))"
             )
-            where.append("sim.artist_id = ?")
-            where.append("sa.id <> ?")      # never the seed artist itself
+            where.append("ar.id <> ?")      # never the seed artist itself
             params.extend([similar_to, similar_to])
         elif random_albums > 0:
             where.append(
@@ -4769,6 +4794,9 @@ class Database:
             ["LOWER(f.relpath) LIKE ?"] * len(PLAYABLE_EXTENSIONS))
         params.extend("%" + e for e in PLAYABLE_EXTENSIONS)
         params.append(limit)
+        order = ("RANDOM()" if shuffle else
+                 "al.id, COALESCE(t.disc_no, 1), "
+                 "COALESCE(t.track_no, 999999), f.relpath")
 
         sql = f"""
             SELECT al.id        AS album_id,
@@ -4786,10 +4814,7 @@ class Database:
                      ON t.album_id = f.album_id AND t.relpath = f.relpath
              WHERE {' AND '.join(where)}
                AND ({ext_clause})
-             ORDER BY al.id,
-                      COALESCE(t.disc_no, 1),
-                      COALESCE(t.track_no, 999999),
-                      f.relpath
+             ORDER BY {order}
              LIMIT ?
         """
         with self._ro() as conn:

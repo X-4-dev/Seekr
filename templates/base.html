@@ -48,10 +48,38 @@
           doc = new DOMParser().parseFromString(
             e.detail.serverResponse, "text/html");
         } catch (err) { return; }
+        // Where the request actually LANDED, which is not where it was sent
+        // whenever the server redirected. Only same-origin values are used,
+        // so a redirect can never steer this at another host.
+        var landed = "";
+        try {
+          var u = new URL((e.detail.xhr && e.detail.xhr.responseURL) ||
+                          cfg.path, window.location.href);
+          if (u.origin === window.location.origin) landed = u.href;
+        } catch (err) { landed = ""; }
+        // The session expired mid-visit and the middleware bounced us to the
+        // sign-in page. login.html extends base.html, so it HAS a #page and
+        // would otherwise swap a sign-in form into the signed-in shell, nav,
+        // player and all. It has to be a real navigation.
+        if (landed && new URL(landed).pathname === "/login") {
+          e.detail.shouldSwap = false;
+          window.location.href = landed;
+          return;
+        }
         var fresh = doc.getElementById("page");
-        // A response with no #page (a redirect to /login, an error page)
-        // is left to htmx's own handling rather than swapped in blank.
-        if (!fresh) { e.detail.shouldSwap = false; window.location.reload(); return; }
+        // A response with no #page is left to a real navigation rather than
+        // swapped in blank -- to where the request LANDED, because reloading
+        // the CURRENT url silently discards the navigation the user just
+        // asked for and drops them back where they started. An error
+        // response keeps the old reload: htmx has its own handling for those
+        // (the #hx-error toast) and navigating onto a 403 body would replace
+        // a working page with one.
+        if (!fresh) {
+          e.detail.shouldSwap = false;
+          if (landed && !e.detail.isError) window.location.href = landed;
+          else window.location.reload();
+          return;
+        }
         e.detail.target = page;
         e.detail.serverResponse = fresh.innerHTML;
         var title = doc.querySelector("title");

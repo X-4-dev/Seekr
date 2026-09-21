@@ -23,7 +23,6 @@ import hashlib
 import logging
 import mimetypes
 import os
-import random
 import re
 import secrets
 import signal
@@ -3154,8 +3153,18 @@ def _audition_files(members: list[storage.Member],
             "track_no": tag.get("track_no"),
             "playable": ext in _STREAM_TYPES,
         })
-    files.sort(key=lambda f: (f["disc_no"] or 1, f["track_no"] or 999999,
-                              f["path"]))
+    # COALESCE semantics, not `or`: a track legitimately tagged 0 (a hidden
+    # or intro track) is a NUMBER, and `f["track_no"] or 999999` would turn
+    # it into the sentinel and sort it last. queue_tracks orders the very
+    # same rows in SQL with COALESCE(t.track_no, 999999), which keeps the 0
+    # and sorts it FIRST -- so the album seed and the artist/genre seeds put
+    # such a track at opposite ends of the same album. Only None is missing.
+    def _order(f):
+        disc = f["disc_no"] if f["disc_no"] is not None else 1
+        track = f["track_no"] if f["track_no"] is not None else 999999
+        return (disc, track, f["path"])
+
+    files.sort(key=_order)
     return files
 
 
@@ -3297,13 +3306,17 @@ def _album_queue_rows(request: Request, db, album_id: int,
     if album is None or store is None or not album["owned"]:
         return []
     tags = db.get_album_track_tags(album_id)
+    # Resolved ONCE, not inside the loop: an unindexed album has no
+    # track_artist on any row, so the fallback used to fire per file and
+    # issue one get_artist query per track.
+    album_artist = _queue_artist_name(db, album)
     rows: list[dict] = []
     for f in _audition_files(store.list_album(album), tags):
         if not f["playable"]:
             continue
         rows.append(_queue_row(
             album_id, f["path"], f.get("title"),
-            f.get("track_artist") or _queue_artist_name(db, album),
+            f.get("track_artist") or album_artist,
             album["title"], f.get("duration_s")))
     return rows[:limit]
 
@@ -3363,14 +3376,19 @@ def player_queue(
         return JSONResponse({"error": "unknown seed"},
                             status_code=status.HTTP_400_BAD_REQUEST)
 
-    rows = db.queue_tracks(**kwargs)
-    if shuffle:
-        # Server-side, so "shuffle artist" over a 40-album discography is
-        # shuffled across the WHOLE discography rather than within the
-        # slice the limit happened to take.
-        random.shuffle(rows)
+    # In the QUERY, before its LIMIT — see queue_tracks. Shuffling the
+    # returned list instead would only ever reorder the first `limit` rows
+    # in album-id order, so a genre or discography bigger than the limit
+    # could never reach its later albums at all.
+    rows = db.queue_tracks(shuffle=bool(shuffle), **kwargs)
     tracks = [_queue_row(r["album_id"], r["relpath"], r["title"],
-                         r["artist"], r["album"], r["duration_s"])
+                         # The album seed strips the "(2)" disambiguation
+                         # suffix; this path must too, or the same artist
+                         # reads differently depending on which control
+                         # started the queue. It only ever removes a
+                         # trailing parenthesised integer.
+                         strip_disambiguation(r["artist"]),
+                         r["album"], r["duration_s"])
               for r in rows]
     return JSONResponse({"tracks": tracks})
 

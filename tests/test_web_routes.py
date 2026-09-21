@@ -5098,6 +5098,26 @@ class PlayerQueueTest(_MusicRootFixture):
                                     headers=_HEADERS)
                 self.assertEqual(r.status_code, 200)
 
+    def test_a_track_tagged_zero_orders_the_same_in_both_seeds(self):
+        # A track number of 0 is a real number -- a hidden or intro track --
+        # and _tag_number stores it as 0, not None. The album seed sorts in
+        # Python and the artist seed in SQL, and the two have to agree: `or
+        # 999999` in the Python turned the 0 into the missing-value sentinel
+        # and sorted it LAST, while COALESCE in the SQL kept it and sorted it
+        # FIRST, so the same album came out reversed depending on which
+        # control started the queue.
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Intro", "Portishead", None, 0, 12),
+            ("02 two.flac", "Mysterons", "Portishead", None, 3, 305)])])
+        album_paths = [t["path"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]]
+        artist_paths = [t["path"] for t in self._queue(
+            seed="artist", artist_id=self.aid).json()["tracks"]]
+        self.assertEqual(album_paths, ["01 one.mp3", "02 two.flac"])
+        self.assertEqual(album_paths, artist_paths)
+
     def test_the_artist_seed_spans_the_discography(self):
         self._enable()
         self._album_with_audio()

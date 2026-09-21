@@ -366,7 +366,21 @@
     setVolume(Number(el.volume.value) / 100);
     save();
   });
+  // `change` alone is NOT enough to clear the flag. A range input only fires
+  // it when the value actually moved, so a click that lands on the thumb
+  // without dragging leaves `seeking` true forever -- and timeupdate then
+  // stops writing the bar for the rest of the session, freezing it at the
+  // position of that one click. Every way the gesture can end clears it.
+  function endSeek() { seeking = false; }
   el.seek.addEventListener("pointerdown", function () { seeking = true; });
+  el.seek.addEventListener("pointerup", endSeek);
+  el.seek.addEventListener("pointercancel", endSeek);
+  el.seek.addEventListener("blur", endSeek);
+  // While dragging, the elapsed label follows the handle rather than the
+  // audio, which is still playing from where it was.
+  el.seek.addEventListener("input", function () {
+    if (seeking) el.elapsed.textContent = mmss(Number(el.seek.value));
+  });
   el.seek.addEventListener("change", function () {
     seeking = false;
     try { el.audio.currentTime = Number(el.seek.value); } catch (e) { /**/ }

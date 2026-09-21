@@ -2851,6 +2851,24 @@ class QueueTracksTest(_DBFixture):
         self.assertEqual(len(self.db.queue_tracks(genre="Rock")), 2)
         self.assertEqual(self.db.queue_tracks(genre="Jazz"), [])
 
+    def test_a_genre_queue_rebuilds_a_stale_artist_genres(self):
+        # artist_genres is materialized and EVERY reader has to rebuild
+        # first: the generation counter starts unequal at each startup, and
+        # a settings write (the genre-formula knobs) invalidates the whole
+        # relation. queue_tracks read it without that guard, so in the
+        # stale window a genre whose page is visibly full of artists handed
+        # back an empty queue.
+        self.db.set_album_genres_bulk([(self.album_id, ["Rock"])])
+        # The drift the counter exists to repair: something wrote genres
+        # while this process wasn't looking, so the materialized table no
+        # longer matches album_genres.
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM artist_genres")
+        # ...and a settings write marks the relation stale, the public
+        # trigger for the same invalidation.
+        self.db.set_setting("config.SOME_KNOB", "1")
+        self.assertEqual(len(self.db.queue_tracks(genre="Rock")), 2)
+
     def test_a_similar_queue_reaches_an_owned_neighbour(self):
         other, _ = self.db.add_local_artist("Portishead")
         neighbour_album = self._owned_album(
@@ -2864,6 +2882,52 @@ class QueueTracksTest(_DBFixture):
         self.db.replace_artist_similar(
             self.artist_id, [{"name": "Radiohead", "mbid": None}])
         self.assertEqual(self.db.queue_tracks(similar_to=self.artist_id), [])
+
+    def test_a_neighbour_matched_twice_is_queued_once(self):
+        # m018 stores neighbours by NAME, and a refresh can leave two rows
+        # that both resolve to the same owned artist (one carrying its mbid,
+        # one its name). A JOIN onto artist_similar emitted that artist's
+        # every track once per matching row, so "Play similar" played each
+        # track twice in a row.
+        other, _ = self.db.add_local_artist("Portishead")
+        self._owned_album("Dummy", [("01 Mysterons.flac", 1, 1.0)],
+                          artist_id=other)
+        with self.db._tx() as conn:
+            conn.execute("UPDATE artists SET mb_id = ? WHERE id = ?",
+                         ("mbid-portishead", other))
+        self.db.replace_artist_similar(self.artist_id, [
+            {"name": "Portishead", "mbid": None},
+            {"name": "Portishead", "mbid": "mbid-portishead"},
+        ])
+        q = self.db.queue_tracks(similar_to=self.artist_id)
+        self.assertEqual([t["relpath"] for t in q], ["01 Mysterons.flac"])
+
+    # --- shuffle -----------------------------------------------------------
+
+    def test_shuffle_draws_from_beyond_the_limit(self):
+        """Randomising the RESULT can only reorder the rows the LIMIT
+        already took, which for an artist or genre bigger than the limit
+        means the later albums can never come up at all. Randomising in the
+        query makes every album reachable."""
+        second = self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        # limit=1 over two albums: unshuffled it is always the first album
+        # by id; shuffled, the second one has to turn up eventually.
+        self.assertEqual(
+            {self.db.queue_tracks(artist_id=self.artist_id,
+                                  limit=1)[0]["album_id"]
+             for _ in range(20)},
+            {self.album_id})
+        seen = {self.db.queue_tracks(artist_id=self.artist_id, shuffle=True,
+                                     limit=1)[0]["album_id"]
+                for _ in range(40)}
+        self.assertIn(second, seen)
+
+    def test_shuffle_changes_nothing_about_which_tracks_qualify(self):
+        plain = self.db.queue_tracks(artist_id=self.artist_id)
+        shuffled = self.db.queue_tracks(artist_id=self.artist_id,
+                                        shuffle=True)
+        self.assertEqual({t["relpath"] for t in plain},
+                         {t["relpath"] for t in shuffled})
 
     def test_a_random_queue_returns_one_albums_worth(self):
         self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
