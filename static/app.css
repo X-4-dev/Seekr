@@ -3098,3 +3098,10 @@ tr.is-disabled:hover { opacity: 1; }
   color: var(--fg);
   filter: none;
 }
+
+/* Genre chip + its play control. The button cannot live inside the chip
+   (a <button> in an <a> is invalid HTML), so the pair shares a cell and the
+   filter hides the cell rather than the link. */
+.genre-cell { display: flex; align-items: center; gap: 0.3rem; }
+.genre-cell[hidden] { display: none; }
+.genre-play { font-size: 0.72rem; line-height: 1; }

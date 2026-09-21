@@ -680,6 +680,12 @@ def _ctx(request: Request, **extra) -> dict:
     ctx = {
         "csrf": request.session.get("csrf", ""),
         "name": request.session.get("name", ""),
+        # Every play/download control is gated on this, and an UNDEFINED
+        # name is falsy in Jinja -- a template that reads it from a context
+        # that forgot to set it renders no control and says nothing. It is
+        # cheap (a cached reachability probe), so it lives here rather than
+        # being remembered per route.
+        "downloads_enabled": _downloads_enabled(request),
     }
     ctx.update(_caps(request))
     ctx.update(extra)
@@ -1216,11 +1222,18 @@ def partial_search(request: Request):
         db.search_catalogue(q, limit=_SEARCH_LIMIT)
         if q else {"artists": [], "albums": []}
     )
+    # Owned tracks, from the m041 index. A third section because the first
+    # two answer "take me somewhere" and this one answers "play this" — a
+    # different intent, and the rarer one until the collection has been
+    # indexed at all. Hidden entirely when the collection is unreachable,
+    # the same way every other play control is.
+    tracks = (db.search_tracks(q, limit=_SEARCH_LIMIT)
+              if q and _downloads_enabled(request) else [])
     return templates.TemplateResponse(
         request,
         "_search_results.html",
         _ctx(request, q=q, artists=results["artists"],
-             albums=results["albums"]),
+             albums=results["albums"], tracks=tracks),
     )
 
 
@@ -3463,7 +3476,8 @@ def artist_related(request: Request, artist_id: int):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     related = db.get_owned_related(artist_id, limit=_RELATED_OWNED_LIMIT)
     return templates.TemplateResponse(
-        request, "_related_owned.html", _ctx(request, related=related),
+        request, "_related_owned.html",
+        _ctx(request, related=related, related_artist_id=artist_id),
     )
 
 

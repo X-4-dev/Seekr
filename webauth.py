@@ -241,6 +241,12 @@ _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui"),                          # Library
     _compile("GET", r"/ui/partials/artists"),         # Library pagination/search
     _compile("GET", r"/ui/genres"),                   # Browse-by-genre subpage
+    # base.html renders the topbar search box for every role that has a nav,
+    # but this fragment was in neither non-admin allowlist — so the box was
+    # on screen and 403'd for downloader and user. It exposes album and
+    # artist names both roles already reach through the Library, and it now
+    # also carries playable tracks, which they can already stream.
+    _compile("GET", r"/ui/partials/search"),          # Topbar search fragment
     _compile("GET", r"/ui/artists/{id}"),             # Artist page
     _compile("GET", r"/ui/artists/{id}/albums"),      # Album table fragment
     _compile("GET", r"/ui/artists/{id}/related"),     # Related-artists (owned) fragment

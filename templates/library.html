@@ -4,6 +4,10 @@
 <div class="page-head">
   <div>
     <h1>Library</h1>
+    {% if downloads_enabled %}
+    <button type="button" class="link" data-seed="random"
+            title="Play a random owned album">Random album</button>
+    {% endif %}
   </div>
   <div class="collection-stats">
     <span class="count" id="artist-count">{{ "{:,}".format(total) }} artist{{ '' if total == 1 else 's' }}</span>

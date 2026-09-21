@@ -5282,6 +5282,124 @@ class GlobalPlayerTest(_MusicRootFixture):
         self.assertNotIn("<audio", r.text)
 
 
+class DiscoverySurfacesTest(_MusicRootFixture):
+    """The seed buttons, and the Tracks section of the topbar search.
+
+    One [data-seed] markup shape everywhere, all handled by the player's
+    single delegated listener.
+    """
+
+    def test_the_album_row_offers_play_and_queue(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn('data-seed="album"', r.text)
+        self.assertIn('data-enqueue="1"', r.text)
+
+    def test_the_artist_page_offers_play_all_and_shuffle(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn('data-seed="artist"', r.text)
+        self.assertIn('data-shuffle="1"', r.text)
+
+    def test_the_library_offers_a_random_album(self):
+        self._enable()
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn('data-seed="random"', r.text)
+
+    def test_the_genres_page_offers_play_genre(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        self.assertIn('data-seed="genre"', r.text)
+        self.assertIn('data-genre="Trip Hop"', r.text)
+
+    def test_the_genre_play_button_is_not_nested_in_the_chip_anchor(self):
+        # A <button> inside an <a> is invalid HTML and browsers reparse it.
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        chip = re.search(r'<a class="genre-chip".*?</a>', r.text, re.S).group(0)
+        self.assertNotIn("<button", chip)
+
+    def test_the_related_section_seeds_from_the_page_artist(self):
+        # The fragment is rendered standalone, where there is no `artist` in
+        # context — so the id is passed explicitly or the button vanishes.
+        self._enable()
+        # A distinct sid: _artist defaults to "1", and a second call with
+        # the same one returns the EXISTING artist -- which get_owned_related
+        # then correctly excludes as the seed itself.
+        self._artist("Massive Attack", sid="2")
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        r = self.client.get(f"/ui/artists/{self.aid}/related", headers=_HEADERS)
+        self.assertIn('data-seed="similar"', r.text)
+        self.assertIn(f'data-artist-id="{self.aid}"', r.text)
+
+    def test_every_seed_control_hides_when_the_collection_is_down(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            for path in ("/ui", "/ui/genres", f"/ui/artists/{self.aid}"):
+                with self.subTest(page=path):
+                    r = self.client.get(path, headers=_HEADERS)
+                    self.assertNotIn("data-seed", r.text)
+
+    # --- the Tracks search section ----------------------------------------
+
+    def test_the_search_partial_has_a_tracks_section(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        r = self.client.get("/ui/partials/search", params={"q": "mysterons"},
+                            headers=_HEADERS)
+        self.assertIn("Tracks", r.text)
+        self.assertIn('data-path="01 one.mp3"', r.text)
+        self.assertIn(f'data-album-id="{album_id}"', r.text)
+
+    def test_a_track_hit_seeds_its_album_so_it_plays_in_context(self):
+        # data-album-id as well as data-path: a search result should play
+        # the record it belongs to, not a queue of one.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        r = self.client.get("/ui/partials/search", params={"q": "mysterons"},
+                            headers=_HEADERS)
+        hit = re.search(r'<button[^>]*search-hit--play[^>]*>', r.text).group(0)
+        self.assertIn("data-album-id", hit)
+        self.assertIn("data-path", hit)
+
+    def test_a_search_with_no_track_hits_omits_the_section(self):
+        self._enable()
+        r = self.client.get("/ui/partials/search",
+                            params={"q": "zzzznothing"}, headers=_HEADERS)
+        self.assertNotIn(">Tracks<", r.text)
+
+    def test_tracks_are_hidden_when_the_collection_is_unreachable(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            r = self.client.get("/ui/partials/search",
+                                params={"q": "mysterons"}, headers=_HEADERS)
+        self.assertNotIn(">Tracks<", r.text)
+
+    def test_an_unindexed_collection_still_searches_artists_and_albums(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get("/ui/partials/search", params={"q": "dummy"},
+                            headers=_HEADERS)
+        self.assertIn("Albums", r.text)
+
+
 class BoostedShellTest(_MusicRootFixture):
     """hx-boost turns navigation into a swap of #page alone, so the topbar
     and the player below <main> are never re-parsed and playback survives

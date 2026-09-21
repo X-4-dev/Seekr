@@ -171,6 +171,13 @@
      a scan has reported at least one owned album's location. Available to
      downloaders too — it's their main action, which is why it stays out here. #}
   {% if has_downloadable %}
+  {# Same gate as the ZIP: both need a reachable collection. #}
+  <button class="button-link ghost" type="button" data-seed="artist"
+          title="Play every owned album by this artist"
+          data-artist-id="{{ artist.id }}">Play all</button>
+  <button class="button-link ghost" type="button" data-seed="artist"
+          title="Play this discography in a random order"
+          data-artist-id="{{ artist.id }}" data-shuffle="1">Shuffle</button>
   <button class="button-link ghost" type="button"
           title="Download every owned album with a known location as one ZIP"
           hx-get="/ui/artists/{{ artist.id }}/download/preview"

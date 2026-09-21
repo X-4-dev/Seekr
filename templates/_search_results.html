@@ -4,7 +4,7 @@
    alone is ambiguous across a 1.27M-row catalogue. #}
 {% if not q %}
 <p class="search-panel__hint">Search artists and albums. Type at least one character.</p>
-{% elif not artists and not albums %}
+{% elif not artists and not albums and not tracks %}
 <p class="search-panel__hint">No matches for “{{ q }}”.</p>
 {% else %}
 {% if artists %}
@@ -31,6 +31,25 @@
     {% if al.owned %}<span class="badge owned">Owned</span>
     {% elif al.wanted %}<span class="badge wanted">Wanted ✓</span>{% endif %}
   </a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if tracks %}
+{# Third section, and last: the first two answer "take me somewhere", this
+   one answers "play this". A hit seeds its whole ALBUM and starts at that
+   track, so a search result plays in context rather than as a queue of
+   one — which is why it carries data-album-id as well as data-path. #}
+<h2 class="search-panel__heading">Tracks</h2>
+<ul class="search-hits">
+  {% for t in tracks %}
+  <li><button type="button" class="search-hit search-hit--play listen-track"
+              data-album-id="{{ t.album_id }}" data-path="{{ t.relpath }}">
+    <span class="search-hit__name">{{ t.title or t.relpath }}</span>
+    <span class="search-hit__meta">
+      {{ t.artist_name|display_name }} · {{ t.album_title }}
+      {%- if t.duration_s %} · {{ t.duration_s|mmss }}{% endif %}
+    </span>
+  </button></li>
   {% endfor %}
 </ul>
 {% endif %}

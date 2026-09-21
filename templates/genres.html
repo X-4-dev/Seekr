@@ -30,9 +30,20 @@
 
 <div class="genre-grid">
   {% for g in all_genres %}
-  <a class="genre-chip" href="/ui?genres={{ g.id }}" data-name="{{ g.name|lower }}">
-    {{ g.name }} <span class="genre-count">{{ g.artist_count }}</span>
-  </a>
+  {# The play control sits BESIDE the chip, not inside it: a <button>
+     nested in an <a> is invalid HTML that browsers reparse. data-name moves
+     to the wrapper so the filter below hides the pair together rather than
+     hiding the link and leaving its button floating. #}
+  <div class="genre-cell" data-name="{{ g.name|lower }}">
+    <a class="genre-chip" href="/ui?genres={{ g.id }}">
+      {{ g.name }} <span class="genre-count">{{ g.artist_count }}</span>
+    </a>
+    {% if downloads_enabled %}
+    <button type="button" class="link genre-play" data-seed="genre"
+            data-genre="{{ g.name }}" data-shuffle="1"
+            aria-label="Play {{ g.name }}">&#9654;</button>
+    {% endif %}
+  </div>
   {% endfor %}
 </div>
 <div class="empty" id="genre-empty" hidden>No genres match that filter.</div>
@@ -48,7 +59,7 @@
     var grid = document.querySelector(".genre-grid");
     var empty = document.getElementById("genre-empty");
     if (!input || !grid) return;
-    var chips = Array.prototype.slice.call(grid.querySelectorAll(".genre-chip"));
+    var chips = Array.prototype.slice.call(grid.querySelectorAll(".genre-cell"));
     input.addEventListener("input", function () {
       var q = input.value.trim().toLowerCase();
       var shown = 0;

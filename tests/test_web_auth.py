@@ -533,3 +533,24 @@ class PlayerQueueAccessTest(unittest.TestCase):
     def test_it_is_read_only(self):
         self.assertFalse(
             can_access(ROLE_DOWNLOADER, "POST", "/ui/player/queue"))
+
+
+class TopbarSearchAccessTest(unittest.TestCase):
+    """A pre-existing gap, closed with the Tracks section.
+
+    base.html renders the topbar search box for every role that has a nav,
+    but /ui/partials/search was in neither non-admin allowlist — the box was
+    on screen and 403'd for downloader and user. It exposes album and artist
+    names both roles already reach through the Library, and now also
+    playable tracks, which they can already stream.
+    """
+
+    def test_a_downloader_may_use_the_topbar_search(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/partials/search"))
+
+    def test_a_user_may_use_the_topbar_search(self):
+        self.assertTrue(can_access(ROLE_USER, "GET", "/ui/partials/search"))
+
+    def test_an_unknown_role_still_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/partials/search"))

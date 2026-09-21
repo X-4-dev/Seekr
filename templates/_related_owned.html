@@ -4,6 +4,18 @@
 {% if related %}
 <section class="related">
   <h2 class="related__heading">Related Artists</h2>
+  {# Seeded from the artist whose page this is, not from a row: "similar"
+     means the owned neighbours of THIS artist. These rows are owned, unlike
+     the Discover ones, so there is something to play.
+
+     related_artist_id is passed explicitly — this fragment is rendered both
+     inline and standalone from /ui/artists/{id}/related, and the standalone
+     context has no `artist`. #}
+  {% if related_artist_id and downloads_enabled %}
+  <button type="button" class="link" data-seed="similar"
+          data-artist-id="{{ related_artist_id }}" data-shuffle="1"
+          title="Play owned artists similar to this one">Play similar</button>
+  {% endif %}
   <ul class="related__list">
     {% for r in related %}
     <li class="related__item">
