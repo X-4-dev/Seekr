@@ -180,3 +180,47 @@ def parse_artist_query(query: Optional[str]) -> Optional[SourceRef]:
         return SourceRef(MUSICBRAINZ, query.lower())
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Lookup
+# ---------------------------------------------------------------------------
+
+#: Dispatch by source. The numeric sources take an int, which is how
+#: `sourcelookup` declares them and where the coercion belongs.
+#:
+#: The lambda indirection is deliberate and must not be "simplified" to a bare
+#: `sourcelookup.musicbrainz_artist` reference: binding the function at import
+#: time would make a `patch.object` on the module invisible to this dict.
+_LOOKUPS = {
+    MUSICBRAINZ: lambda sources, sid: sourcelookup.musicbrainz_artist(
+        sources, sid),
+    DISCOGS: lambda sources, sid: sourcelookup.discogs_artist(
+        sources, int(sid)),
+    DEEZER: lambda sources, sid: sourcelookup.deezer_artist(sources, int(sid)),
+}
+
+
+def lookup_artist(sources, ref: SourceRef) -> Optional[dict]:
+    """The one artist a ref names, shaped as a result row, or None.
+
+    Propagates `SourceUnavailable` rather than reading an outage as a miss —
+    that distinction is the whole reason `sourcelookup` uses `get_strict`, and
+    the endpoint renders the two differently because telling an operator their
+    id is wrong when the source is merely down sends them hunting for a
+    problem that isn't there.
+
+    The row's id is the one in the RESPONSE, not the one that was typed: a
+    source answering an alias or a merged record normalises itself into the
+    Add form.
+    """
+    found = _LOOKUPS[ref.source](sources, ref.source_artist_id)
+    if not found:
+        return None
+    return {
+        "source": ref.source,
+        "source_artist_id": str(found["id"]),
+        "name": found["name"],
+        "thumb": found.get("thumb"),
+        "detail_parts": found.get("detail_parts") or [],
+    }

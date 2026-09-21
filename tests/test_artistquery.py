@@ -10,10 +10,13 @@ exist for that one failure mode.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import artistquery
+import sourcelookup
 from artistquery import SourceRef, parse_artist_query
 from sourcelookup import InvalidSourceId
+from sources import SourceUnavailable
 
 _MBID = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
 
@@ -166,3 +169,58 @@ class LabelTest(unittest.TestCase):
         # string must degrade to something readable, not 500 the partial.
         self.assertEqual(artistquery.label("bandcamp"), "Bandcamp")
         self.assertEqual(artistquery.label(""), "")
+
+
+class _Sources:
+    """Only ever reached through sourcelookup, which the tests patch."""
+
+
+class LookupArtistTest(unittest.TestCase):
+    def test_a_hit_becomes_a_result_row(self):
+        found = {"id": 125246, "name": "Savage (2)", "thumb": "t.jpg",
+                 "detail_parts": []}
+        with patch.object(sourcelookup, "discogs_artist",
+                          return_value=found) as lookup:
+            row = artistquery.lookup_artist(
+                _Sources(), SourceRef("discogs", "125246"))
+        self.assertEqual(row, {
+            "source": "discogs", "source_artist_id": "125246",
+            "name": "Savage (2)", "thumb": "t.jpg", "detail_parts": [],
+        })
+        # Numeric sources take an int id, the way sourcelookup declares them.
+        self.assertEqual(lookup.call_args.args[1], 125246)
+
+    def test_the_id_comes_from_the_body_not_from_what_was_typed(self):
+        # A source that answers an alias or a merged record normalises itself
+        # into the Add form, so the artist is stored under the id the source
+        # actually uses.
+        found = {"id": "canonical-id", "name": "Nirvana", "thumb": None,
+                 "detail_parts": ["Group"]}
+        with patch.object(sourcelookup, "musicbrainz_artist",
+                          return_value=found):
+            row = artistquery.lookup_artist(
+                _Sources(), SourceRef("musicbrainz", _MBID))
+        self.assertEqual(row["source_artist_id"], "canonical-id")
+
+    def test_a_miss_is_none(self):
+        with patch.object(sourcelookup, "deezer_artist", return_value=None):
+            self.assertIsNone(artistquery.lookup_artist(
+                _Sources(), SourceRef("deezer", "1424")))
+
+    def test_an_outage_propagates_rather_than_reading_as_a_miss(self):
+        # The whole point of sourcelookup's get_strict contract. Swallowing
+        # this here would tell the operator their id is wrong when the source
+        # is merely down.
+        with patch.object(sourcelookup, "deezer_artist",
+                          side_effect=SourceUnavailable("down")):
+            with self.assertRaises(SourceUnavailable):
+                artistquery.lookup_artist(
+                    _Sources(), SourceRef("deezer", "1424"))
+
+    def test_missing_presentation_keys_default_rather_than_raising(self):
+        with patch.object(sourcelookup, "deezer_artist",
+                          return_value={"id": 1, "name": "Bare"}):
+            row = artistquery.lookup_artist(
+                _Sources(), SourceRef("deezer", "1"))
+        self.assertIsNone(row["thumb"])
+        self.assertEqual(row["detail_parts"], [])
