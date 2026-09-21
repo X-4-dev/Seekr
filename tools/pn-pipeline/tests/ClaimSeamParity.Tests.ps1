@@ -61,6 +61,17 @@ BeforeAll {
         # A SECOND pipeline, same albums: it must be refused, not served.
         $rival = $Transfer.ClaimAlbums('pnB', ('c' * 32), 'B2', $items)
 
+        # TWO BOXES WRONGLY SHARING A PIPELINE NAME. They carry different tokens, and each
+        # must refuse the other's claim directory rather than trample it -- the guard
+        # Get-PnPipelineIdentity exists for. A mutation blinding the foreign-owner check
+        # survived the first version of this contract, which never produced a collision.
+        $twin = $Transfer.ClaimAlbums('pnA', ('d' * 32), 'B1',
+                    @([PSCustomObject]@{ Slot = 'a0003'; RelPath = 'Artist\Two' }))
+        # And the marker comparison is case-SENSITIVE, so a token differing only in case is
+        # still a different owner.
+        $twinCase = $Transfer.ClaimAlbums('pnA', ([string]$Token).ToUpperInvariant(), 'B1',
+                        @([PSCustomObject]@{ Slot = 'a0004'; RelPath = 'Artist\Two' }))
+
         $commit    = $Transfer.CommitAlbums('pnA', 'B1', @('a0001'))
         $afterComm = $Transfer.SlotStates('pnA', 'B1', $items)
         $list      = $Transfer.ListClaims()
@@ -73,6 +84,9 @@ BeforeAll {
             ClaimWon2       = [string]$claim.Verdicts['a0002']
             StateHeld       = [string]$states['a0001']
             RivalRefused1   = [string]$rival.Verdicts['a0001']
+            TwinStatus      = [string]$twin.Status
+            TwinNamesOwner  = [bool]([string]$twin.Detail -match '^\.owner-')
+            TwinCaseStatus  = [string]$twinCase.Status
             CommitVerdict   = [string]$commit.Verdicts['a0001']
             StateAfterCommit= [string]$afterComm['a0001']
             ListedBatches   = @($list.Batches).Count
@@ -113,6 +127,12 @@ Describe 'Claim seam parity' {
             $script:localOut.RivalRefused1 | Should -Not -Be 'WON' `
                 -Because 'two pipelines winning the same album is the duplicate-download bug claims exist to stop'
         }
+
+        It 'refuses a TWIN of itself: same name, different token' {
+            $script:localOut.TwinStatus     | Should -Be 'owner'
+            $script:localOut.TwinNamesOwner | Should -BeTrue -Because 'the detail must name the marker that refused it'
+            $script:localOut.TwinCaseStatus | Should -Be 'owner' -Because 'the marker comparison is case-SENSITIVE'
+        }
     }
 
     Context 'the WinSCP seam' -Skip:$script:NoBash {
@@ -146,6 +166,12 @@ Describe 'Claim seam parity' {
 
         It 'refuses a rival pipeline the albums it already holds' {
             $script:winOut.RivalRefused1 | Should -Not -Be 'WON'
+        }
+
+        It 'refuses a TWIN of itself: same name, different token' {
+            $script:winOut.TwinStatus     | Should -Be 'owner'
+            $script:winOut.TwinNamesOwner | Should -BeTrue
+            $script:winOut.TwinCaseStatus | Should -Be 'owner'
         }
     }
 
