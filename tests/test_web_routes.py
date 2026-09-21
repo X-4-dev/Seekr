@@ -3060,7 +3060,11 @@ class SpotifyImportRouteTest(_RouteFixture):
                 "/ui/spotify", headers=_HEADERS,
                 data={"playlist": self._PID, "mode": "artists"},
             )
-        self.assertEqual(during.get("progress"), {"done": 3, "total": 10})
+        # `label` is the third key every panel's progress dict carries. The
+        # importers pass two arguments and so leave it None; only the Fill
+        # discographies sweep names the artist it is on.
+        self.assertEqual(during.get("progress"),
+                         {"done": 3, "total": 10, "label": None})
         self.assertNotIn("progress", web._spotify_panel.state)
 
     def test_a_form_error_survives_the_counters_swaps(self):
@@ -9155,6 +9159,90 @@ class ScanPageTest(_RouteFixture):
     def test_the_nav_links_the_page_for_an_admin(self):
         r = self.client.get("/ui/scan", headers=_HEADERS)
         self.assertIn('href="/ui/scan"', r.text)
+
+
+class SweepProgressTest(unittest.TestCase):
+    """_run_empty_sweep's progress callback — what turns "Sweep running…"
+    into "3 of 40". A slow sweep and a wedged one are indistinguishable
+    without it, and this loop can run for hours."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+        self.ids = []
+        for name in ("Alpha", "Beta", "Gamma"):
+            aid, _ = self.db.add_artist(
+                source="discogs", source_artist_id=name.lower(),
+                name=name, monitor_mode="all",
+            )
+            self.ids.append(aid)
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _run(self, **kw):
+        seen = []
+        with patch.object(web, "_want_whole_discography", return_value=2):
+            summary = web._run_empty_sweep(
+                _FakeSources(), self.db, self.ids,
+                resync=False, want_scope="all", popular_top_n=10,
+                progress=lambda done, total, label=None:
+                    seen.append((done, total, label)),
+                **kw,
+            )
+        return summary, seen
+
+    def test_it_reports_each_artist_as_it_starts_it(self):
+        _summary, seen = self._run()
+        self.assertEqual(
+            [(0, 3, "Alpha"), (1, 3, "Beta"), (2, 3, "Gamma"), (3, 3, None)],
+            seen,
+        )
+
+    def test_the_final_call_shows_the_run_complete(self):
+        """The loop's last progress call is made with done == total, so the
+        panel never freezes one short of finished while the summary is
+        being stored."""
+        _summary, seen = self._run()
+        done, total, label = seen[-1]
+        self.assertEqual(total, done)
+        self.assertIsNone(label)
+
+    def test_a_failing_artist_still_advances_the_count(self):
+        """One bad artist must not make the counter look stuck — the loop
+        already tallies and skips, and the count has to agree."""
+        seen = []
+        boom = [RuntimeError("source exploded"), 2, 2]
+
+        def _flaky(*_a, **_kw):
+            outcome = boom.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with patch.object(web, "_want_whole_discography", side_effect=_flaky):
+            summary = web._run_empty_sweep(
+                _FakeSources(), self.db, self.ids,
+                resync=False, want_scope="all", popular_top_n=10,
+                progress=lambda done, total, label=None:
+                    seen.append((done, total, label)),
+            )
+        self.assertEqual(1, summary["errors"])
+        self.assertEqual(3, summary["processed"])
+        self.assertEqual((3, 3, None), seen[-1])
+
+    def test_it_still_runs_without_a_progress_callback(self):
+        """The empty-artists page calls this with no progress argument and
+        must keep working."""
+        with patch.object(web, "_want_whole_discography", return_value=1):
+            summary = web._run_empty_sweep(
+                _FakeSources(), self.db, self.ids,
+                resync=False, want_scope="all", popular_top_n=10,
+            )
+        self.assertEqual(3, summary["processed"])
+        self.assertEqual(3, summary["albums_wanted"])
 
 
 if __name__ == "__main__":

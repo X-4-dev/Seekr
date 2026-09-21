@@ -459,7 +459,8 @@ class _ImportPanel:
                                 **self._extra(self.state))
         self.state = {**run_state, "summary": None, "error": None}
 
-        def _progress(done: int, total: int) -> None:
+        def _progress(done: int, total: int,
+                      label: Optional[str] = None) -> None:
             # Replaced wholesale, never mutated — the same discipline every
             # other write to `state` follows, so a poll can never catch a
             # half-updated snapshot. Called only from the importer's
@@ -467,9 +468,12 @@ class _ImportPanel:
             # form_error is carried across: a rejected submit's message must
             # survive the counter's own updates, which is the whole reason
             # error_response stores it rather than only rendering it.
+            # `label` is optional and defaults to None: the six importer
+            # panels call this with two arguments and must keep working.
             self.state = {**run_state, "summary": None, "error": None,
                           "form_error": self.state.get("form_error"),
-                          "progress": {"done": done, "total": total}}
+                          "progress": {"done": done, "total": total,
+                                       "label": label}}
 
         def _run() -> None:
             try:
@@ -3578,6 +3582,7 @@ def _want_whole_discography(sources, db, artist_id: int, name: str) -> int:
 def _run_empty_sweep(
     sources, db, artist_ids: list[int], *, resync: bool, want_scope: str,
     popular_top_n: int,
+    progress: Optional[Callable[..., None]] = None,
 ) -> dict:
     """Loop the targeted artists sequentially. With `resync` each artist is
     re-synced (pull discography) before the want step; `want_scope` picks
@@ -3587,7 +3592,13 @@ def _run_empty_sweep(
 
     The axes are independent, hence separate keyword arguments rather than one
     mode string. A per-artist failure is tallied and skipped so one bad
-    artist never aborts the batch (mirrors sync_all_artists)."""
+    artist never aborts the batch (mirrors sync_all_artists).
+
+    `progress` is the _ImportPanel callback: called once before each artist
+    with (completed_so_far, total, that artist's name) and once after the
+    loop with (total, total, None). Optional because the empty-artists page
+    reaches this through _start_empty_sweep, which renders a panel with no
+    counter."""
     summary = {
         "resync": resync, "want_scope": want_scope,
         "popular_top_n": popular_top_n,
@@ -3598,6 +3609,11 @@ def _run_empty_sweep(
     for aid in artist_ids:
         artist = db.get_artist(aid)
         name = artist["name"] if artist else str(aid)
+        if progress is not None:
+            # Before the work, not after: the label names the artist now
+            # being fetched, so a run that wedges says WHICH artist it
+            # wedged on. `done` stays the count actually finished.
+            progress(summary["processed"], len(artist_ids), name)
         try:
             if resync:
                 report = sync_artist(sources, db, aid)
@@ -3620,6 +3636,11 @@ def _run_empty_sweep(
             if len(summary["error_names"]) < 20:
                 summary["error_names"].append(name)
         summary["processed"] += 1
+    if progress is not None:
+        # Land the counter on total/total. Without this the panel's last
+        # render sits one short of done for as long as the caller takes to
+        # store the summary, which reads as a stall at the finish line.
+        progress(len(artist_ids), len(artist_ids), None)
     return summary
 
 

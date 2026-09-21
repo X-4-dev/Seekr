@@ -8,10 +8,15 @@
    report): "1 of 1" is noise, and the panel is already named after the single
    artist it is adding. Hidden too before the importer reports anything, which
    is the pre-phase — the playlist scrape or chart fetch — where there is no
-   total to count against yet. #}
+   total to count against yet.
+
+   `label`, when a job supplies one, names the artist currently being
+   worked on. The importers supply none and render exactly as before; the
+   Fill discographies sweep does, because it can run for hours and "which
+   artist is it stuck on" is the question an operator actually has. #}
 {% macro progress_line(progress) -%}
 {% if progress and progress.total > 1 %}
-    <p class="muted import-progress">{{ progress.done }} of {{ progress.total }} artists</p>
+    <p class="muted import-progress">{{ progress.done }} of {{ progress.total }} artists{% if progress.label %} — {{ progress.label|display_name }}{% endif %}</p>
 {% endif %}
 {%- endmacro %}
 
