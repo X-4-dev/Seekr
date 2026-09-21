@@ -1828,6 +1828,58 @@ def _m040_album_scan_signatures(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 041: the on-disk track index
+#
+# What the FILES say, per file -- as against `tracks`, which is what the
+# SOURCES say a release contains. Two different facts from two different
+# places, so two different tables; nothing here reconciles them.
+#
+#   (album_id, relpath) -> title, track_artist, disc_no, track_no, duration_s
+#
+# `relpath` is POSIX and relative to the album directory: the same spelling
+# `album_files` stores, which is what makes the two joinable. A test asserts
+# that identity against the parser, because it is the whole join key.
+#
+# Every tag column is NULLABLE and UNDEFAULTED, for the reason m029 gives
+# about `tracks.duration_s`: a DEFAULT 0 would quietly turn every unindexed
+# track into a zero-second one, and zero compares equal to zero.
+#
+# The FK cascades from `albums`, matching album_files/tracks/album_genres:
+# dropping an album clears its index.
+#
+# There is deliberately NO foreign key to album_files(album_id, relpath),
+# tempting as the composite is. `set_album_files_bulk` rewrites an album's
+# manifest wholesale -- DELETE then INSERT -- on every scan that touches the
+# album, including a scan run with the index flag OFF. A cascade from there
+# would destroy an index a previous run paid ten hours to build. Instead the
+# index is read only through a JOIN to album_files, so a row whose file has
+# gone is invisible, and re-indexing an album replaces its set wholesale,
+# which prunes the strays at the moment the truth is next known.
+#
+# No separate index on album_id: the composite primary key is a left-prefix
+# index on it already.
+# ---------------------------------------------------------------------------
+
+
+def _m041_album_track_tags(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_track_tags (
+            album_id     INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            relpath      TEXT    NOT NULL,
+            title        TEXT,
+            track_artist TEXT,
+            disc_no      INTEGER,
+            track_no     INTEGER,
+            duration_s   INTEGER,
+            PRIMARY KEY (album_id, relpath)
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1872,6 +1924,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("039_worker_identity_and_departure",
      _m039_worker_identity_and_departure, False),
     ("040_album_scan_signatures", _m040_album_scan_signatures, False),
+    ("041_album_track_tags", _m041_album_track_tags, False),
 ]
 
 
