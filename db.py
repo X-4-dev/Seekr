@@ -4795,6 +4795,37 @@ class Database:
         with self._ro() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def get_album_track_tags_bulk(
+        self, album_ids: list[int]
+    ) -> dict[int, dict[str, dict]]:
+        """The track index for many albums at once, {album_id: {relpath: row}}.
+
+        The expand-all path renders a whole page of albums, so the
+        per-album accessor would be one query per row — the same reason
+        get_tracks_for_albums exists beside get_album_tracks.
+        """
+        out: dict[int, dict[str, dict]] = {aid: {} for aid in album_ids}
+        if not album_ids:
+            return out
+        # Chunked: SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on
+        # older builds, and a page of albums can exceed that.
+        with self._ro() as conn:
+            for start in range(0, len(album_ids), 500):
+                chunk = album_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"""
+                    SELECT album_id, relpath, title, track_artist, disc_no,
+                           track_no, duration_s
+                      FROM album_track_tags
+                     WHERE album_id IN ({marks})
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out[r["album_id"]][r["relpath"]] = dict(r)
+        return out
+
     def search_tracks(self, query: str, *, limit: int = 10) -> list[dict]:
         """Tracks matching `query`, for the topbar search's Tracks section.
 

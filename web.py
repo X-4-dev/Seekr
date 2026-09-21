@@ -176,6 +176,22 @@ templates.env.filters["initial"] = _initial
 # the row lands in the C run rather than ahead of A.
 templates.env.filters["display_name"] = display_name
 
+
+def _mmss(seconds) -> str:
+    """Seconds as m:ss, or an empty string when unknown.
+
+    NOT "0:00" for unknown: an unindexed track has no duration, and a zero
+    would read as a real one — the same distinction m041 keeps by storing
+    NULL rather than 0.
+    """
+    if not seconds:
+        return ""
+    total = int(seconds)
+    return f"{total // 60}:{total % 60:02d}"
+
+
+templates.env.filters["mmss"] = _mmss
+
 _STATIC_DIR = Path(__file__).parent / "static"
 _static_ver_cache: dict[str, tuple[float, str]] = {}
 
@@ -821,10 +837,16 @@ def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
     audition = {}
     store = storage.get_storage(db)
     if store is not None and store.available():
+        # One read for the page, not one per row: expand-all renders a whole
+        # table of albums, which is why get_tracks_for_albums exists beside
+        # get_album_tracks and why this needs the same treatment.
+        tag_map = db.get_album_track_tags_bulk(
+            [a["id"] for a in albums if a["owned"]])
         for a in albums:
             if not a["owned"]:
                 continue
-            files = _audition_files(store.list_album(a))
+            files = _audition_files(store.list_album(a),
+                                    tag_map.get(a["id"]))
             if any(f["playable"] for f in files):
                 # The token is fresh but deliberately NOT stashed: expanding
                 # all tracks would otherwise push one plan per owned album
@@ -4713,7 +4735,7 @@ def album_tracks(request: Request, album_id: int):
     store = storage.get_storage(db)
     if album["owned"] and store is not None and store.available():
         members = store.list_album(album)
-        files = _audition_files(members)
+        files = _audition_files(members, db.get_album_track_tags(album_id))
         if any(f["playable"] for f in files):
             token = _stash_plan(request.app, "album-listen", album_id, members)
             return templates.TemplateResponse(

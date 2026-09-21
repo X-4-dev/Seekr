@@ -1,0 +1,61 @@
+{# The global player.
+
+   Included by base.html OUTSIDE <main>, which is the whole point: <main> is
+   the only thing that gets swapped, and the per-panel <audio> this replaces
+   died on every swap that touched its row — the owned filter, a wanted
+   toggle, expand-all, the queue page's poll. Acting on an album while
+   listening to it used to stop the music.
+
+   Two <audio> elements. The visible one plays; the hidden one prefetches
+   the NEXT queue entry and nothing further, because in remote-collection
+   mode every byte crosses the tailnet through the agent and an uncancelled
+   prefetch is a whole FLAC of wasted transfer per skip.
+
+   Hidden until something is queued, so a library with no collection
+   configured looks exactly as it did. #}
+<div id="player" class="player" hidden aria-label="Player">
+  <audio id="player-audio"></audio>
+  <audio id="player-prefetch" preload="none"></audio>
+
+  <div class="player__now">
+    {# Empty alt: the title beside it already names the album. #}
+    <img id="player-art" class="player__art" alt="" width="48" height="48">
+    <div class="player__meta">
+      <div id="player-title" class="player__title"></div>
+      <div id="player-sub" class="player__sub muted"></div>
+    </div>
+  </div>
+
+  <div class="player__controls">
+    <button type="button" id="player-prev" class="ghost"
+            aria-label="Previous track">&#9198;</button>
+    <button type="button" id="player-toggle" class="ghost"
+            aria-label="Play">&#9654;</button>
+    <button type="button" id="player-next" class="ghost"
+            aria-label="Next track">&#9197;</button>
+  </div>
+
+  <div class="player__seek">
+    <span id="player-elapsed" class="muted">0:00</span>
+    {# aria-label rather than a visible one: the times either side are the
+       visible labelling, and a second copy would be announced twice. #}
+    <input type="range" id="player-seek" min="0" max="0" value="0" step="1"
+           aria-label="Seek">
+    <span id="player-duration" class="muted">0:00</span>
+  </div>
+
+  <div class="player__right">
+    <input type="range" id="player-volume" min="0" max="100" value="100"
+           step="1" aria-label="Volume">
+    <button type="button" id="player-queue-toggle" class="ghost"
+            aria-expanded="false" aria-controls="player-queue">
+      Queue <span id="player-queue-count">0</span>
+    </button>
+  </div>
+
+  {# aria-live so a track finishing and the list advancing is announced
+     rather than silently changing under a screen reader. #}
+  <ol id="player-queue" class="player__queue" hidden aria-live="polite"></ol>
+  <p id="player-note" class="player__note" hidden role="status"></p>
+</div>
+<script src="{{ static_url('player.js') }}" defer></script>

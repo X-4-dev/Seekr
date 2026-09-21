@@ -1,13 +1,23 @@
-<div class="album-tracks-panel{% if files %} album-listen-panel{% endif %}"
-     {%- if files %} data-stream-base="{{ stream_base }}"{% endif %}>
-  {# No hide control here — a second click on the originating "tracks" button
-     clears this panel (see the tracks-toggle handler in base.html); for the
-     audition variant that also detaches the <audio>, halting playback. #}
+<div class="album-tracks-panel">
+  {# No hide control here — a second click on the originating "tracks"
+     button clears this panel (see the tracks-toggle handler in base.html). #}
   {% if files %}
-  {# Audition variant (owned album with streamable files): each on-disk
-     track is a play row wired to the player JS in base.html, plus a
-     per-track download that opens the usual size-confirmation modal.
-     Unplayable rows can't stream but download fine. #}
+  {# Player variant (owned album with streamable files). Rows hand their
+     track to the global player in base.html; there is deliberately no
+     <audio> here any more. One used to live in this panel, which put it
+     inside the blast radius of every htmx swap that replaced the row — the
+     owned filter, a wanted toggle, expand-all, the queue poll — so acting
+     on an album while listening to it stopped the music.
+
+     Rows carry data-path, not data-index: a queue outlives the page that
+     built it, and a re-scan renumbers indices. The per-track DOWNLOAD
+     still goes by index, because that endpoint is unchanged. #}
+  <p class="listen-actions">
+    <button type="button" class="link" data-seed="album"
+            data-album-id="{{ album_id }}">Play album</button>
+    <button type="button" class="link" data-seed="album"
+            data-album-id="{{ album_id }}" data-enqueue="1">Queue album</button>
+  </p>
   <ol class="listen-list">
     {% for f in files %}
     {# The download button leads each row so its right float shares the
@@ -17,7 +27,11 @@
                 hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
                 hx-target="#modal" hx-swap="innerHTML">download</button>
       <button type="button" class="link listen-track"
-              data-index="{{ f.index }}">{{ f.name }}</button></li>
+              data-album-id="{{ album_id }}"
+              data-path="{{ f.path }}">{{ f.name }}</button>
+      {%- if f.duration_s %}
+      <span class="listen-dur muted">{{ f.duration_s|mmss }}</span>
+      {%- endif %}</li>
     {% else %}
     <li class="listen-unplayable muted">
       <button type="button" class="link listen-dl"
@@ -27,7 +41,6 @@
     {% endif %}
     {% endfor %}
   </ol>
-  <audio controls preload="none"></audio>
   {% elif media %}
     {% for medium in media %}
       {% if media|length > 1 %}
