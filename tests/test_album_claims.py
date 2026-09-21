@@ -537,13 +537,25 @@ class RenewReleaseTest(_QueueFixture):
     def test_renew_actually_pushes_the_expiry_out(self):
         """A renew that reports success without moving expires_at leaves every
         lease dying on its original schedule, which reads as a healthy worker
-        losing its albums for no reason."""
-        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=1)
+        losing its albums for no reason.
+
+        The two TTLs differ on purpose: the gap between the expiries has to come
+        from the TTL, never from the clock. Claiming and renewing on the same
+        _TTL would land both expiries in the same whole second, so a CORRECT
+        renew would fail this assertion. The tempting dodge -- claim on a short
+        TTL so the renew visibly overtakes it -- is what made this test flaky:
+        _epoch_now() truncates to whole seconds, so ttl_seconds=1 buys only
+        whatever fraction of the current second is left. A claim landing at
+        x.999 was genuinely expired 2ms later, renew_claims rightly refused it,
+        and the expiry never moved. Keep both TTLs long and unequal.
+        """
+        self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)
         with self.db._ro() as conn:
             before = conn.execute(
                 "SELECT expires_at FROM album_claims WHERE album_id = ?",
                 (self.alpha1,)).fetchone()[0]
-        self.assertEqual(self.db.renew_claims("w1", [self.alpha1], _TTL), [])
+        self.assertEqual(
+            self.db.renew_claims("w1", [self.alpha1], _TTL * 2), [])
         with self.db._ro() as conn:
             after = conn.execute(
                 "SELECT expires_at FROM album_claims WHERE album_id = ?",
