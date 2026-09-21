@@ -513,3 +513,23 @@ class LoginThrottleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlayerQueueAccessTest(unittest.TestCase):
+    """One route for every player seed, so one allowlist entry. A downloader
+    can already stream and download every owned album, so seeding a queue
+    grants nothing new."""
+
+    def test_a_downloader_may_seed_a_player_queue(self):
+        self.assertTrue(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/player/queue"))
+
+    def test_a_user_may_seed_a_player_queue(self):
+        self.assertTrue(can_access(ROLE_USER, "GET", "/ui/player/queue"))
+
+    def test_an_unknown_role_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/player/queue"))
+
+    def test_it_is_read_only(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "POST", "/ui/player/queue"))

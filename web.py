@@ -23,6 +23,7 @@ import hashlib
 import logging
 import mimetypes
 import os
+import random
 import re
 import secrets
 import signal
@@ -3083,22 +3084,45 @@ def _parse_range(header: Optional[str], size: int):
     return None  # "bytes=-"
 
 
-def _audition_files(members: list[storage.Member]) -> list[dict]:
-    """The audio members of an album listing as audition rows for the tracks
-    panel: member index (the stream endpoint's selector), display name, and
-    whether a browser can decode it."""
+def _audition_files(members: list[storage.Member],
+                    tags: Optional[dict] = None) -> list[dict]:
+    """The audio members of an album listing as track rows.
+
+    Carries the member index (the legacy stream selector, kept so an open
+    page's URLs keep working), the relpath (the selector the PLAYER uses —
+    see album_stream), a display name, whether a browser can decode it,
+    and, where the album has been indexed, its m041 title/artist/duration
+    and disc/track numbers.
+
+    Sorted by (disc, track, relpath), with relpath as BOTH the tiebreak and
+    the fallback, so an unindexed album comes out in exactly the order this
+    has always produced. The index is only ever a *display* ordinal — the
+    stream selector is the relpath, so re-tagging can reorder the rows
+    without changing what any one of them plays.
+    """
+    tags = tags or {}
     files = []
     for i, m in enumerate(members):
         ext = Path(m.arcname).suffix.lower()
         if ext not in _STREAM_TYPES and ext not in _UNSTREAMABLE_AUDIO:
-            continue  # cover art, cues, logs — not part of an audition
+            continue  # cover art, cues, logs — not part of a listing
+        # Drop the arc prefix (the album dir itself); keep any deeper
+        # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
+        relpath = m.arcname.split("/", 1)[-1]
+        tag = tags.get(relpath) or {}
         files.append({
             "index": i,
-            # Drop the arc prefix (the album dir itself); keep any deeper
-            # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
-            "name": m.arcname.split("/", 1)[-1],
+            "path": relpath,
+            "name": tag.get("title") or relpath,
+            "title": tag.get("title"),
+            "track_artist": tag.get("track_artist"),
+            "duration_s": tag.get("duration_s"),
+            "disc_no": tag.get("disc_no"),
+            "track_no": tag.get("track_no"),
             "playable": ext in _STREAM_TYPES,
         })
+    files.sort(key=lambda f: (f["disc_no"] or 1, f["track_no"] or 999999,
+                              f["path"]))
     return files
 
 
@@ -3205,6 +3229,117 @@ def album_stream(
         media_type=media_type,
         headers=headers,
     )
+
+
+# --- Player queue seeds ----------------------------------------------------
+
+
+def _queue_row(album_id: int, relpath: str, title, artist: str, album: str,
+               duration_s) -> dict:
+    """One queue entry, in the shape player.js consumes.
+
+    Built in exactly one place so the album seed (which reads the storage
+    listing) and the other seeds (which read the DB manifest) cannot drift
+    into two different shapes.
+    """
+    return {
+        "albumId": album_id,
+        "path": relpath,
+        # Filename stem when the album is unindexed: a queue must be
+        # legible before anyone has paid for an indexing scan.
+        "title": title or Path(relpath).stem,
+        "artist": artist,
+        "album": album,
+        "durationS": duration_s,
+        "artUrl": f"/ui/art/album/{album_id}",
+    }
+
+
+def _album_queue_rows(request: Request, db, album_id: int,
+                      limit: int) -> list[dict]:
+    """One album's playable tracks, from the same listing the tracks panel
+    renders, annotated with the m041 index where it exists."""
+    album = db.get_album(album_id)
+    store = storage.get_storage(db)
+    if album is None or store is None or not album["owned"]:
+        return []
+    tags = db.get_album_track_tags(album_id)
+    rows: list[dict] = []
+    for f in _audition_files(store.list_album(album), tags):
+        if not f["playable"]:
+            continue
+        rows.append(_queue_row(
+            album_id, f["path"], f.get("title"),
+            f.get("track_artist") or _queue_artist_name(db, album),
+            album["title"], f.get("duration_s")))
+    return rows[:limit]
+
+
+def _queue_artist_name(db, album: dict) -> str:
+    artist = db.get_artist(album["artist_id"])
+    return strip_disambiguation(artist["name"]) if artist else "Unknown"
+
+
+@router.get("/ui/player/queue", include_in_schema=False)
+def player_queue(
+    request: Request,
+    seed: str,
+    album_id: Optional[int] = None,
+    artist_id: Optional[int] = None,
+    genre: Optional[str] = None,
+    limit: int = Query(500, ge=1, le=2000),
+    shuffle: int = 0,
+):
+    """Queue rows for one seed, as JSON for the player.
+
+    ONE route for every seed rather than one per seed: a single allowlist
+    entry is a smaller security surface than five, and a genre name in a
+    path segment is an allowlist regex nobody wants to own.
+
+    Returns an empty queue — not an error — when the collection backend is
+    unreachable, so the player degrades the way the download links already
+    do rather than surfacing a failure the operator cannot act on.
+    """
+    if not _downloads_enabled(request):
+        return JSONResponse({"tracks": []})
+    db = request.app.state.db
+
+    if seed == "album" and album_id is not None:
+        # The album seed reads the STORAGE LISTING, not the DB manifest,
+        # because it has to agree with the tracks panel exactly — the panel
+        # is what the operator is looking at when they press Play, and
+        # LocalStorage.list_album always walks the disk rather than reading
+        # album_files. A collection scanned before m017, or not scanned
+        # since a re-rip, would otherwise show a full panel beside an empty
+        # queue. The multi-album seeds below cannot afford a walk per album
+        # and use the manifest, which is also the only thing remote mode
+        # has.
+        rows = _album_queue_rows(request, db, album_id, limit)
+        return JSONResponse({"tracks": rows})
+
+    kwargs: dict = {"limit": limit}
+    if seed == "artist" and artist_id is not None:
+        kwargs["artist_id"] = artist_id
+    elif seed == "genre" and genre:
+        kwargs["genre"] = genre
+    elif seed == "similar" and artist_id is not None:
+        kwargs["similar_to"] = artist_id
+    elif seed == "random":
+        kwargs["random_albums"] = 1
+    else:
+        return JSONResponse({"error": "unknown seed"},
+                            status_code=status.HTTP_400_BAD_REQUEST)
+
+    rows = db.queue_tracks(**kwargs)
+    if shuffle:
+        # Server-side, so "shuffle artist" over a 40-album discography is
+        # shuffled across the WHOLE discography rather than within the
+        # slice the limit happened to take.
+        random.shuffle(rows)
+    tracks = [_queue_row(r["album_id"], r["relpath"], r["title"],
+                         r["artist"], r["album"], r["duration_s"])
+              for r in rows]
+    return JSONResponse({"tracks": tracks})
 
 
 # ---------------------------------------------------------------------------

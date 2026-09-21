@@ -59,6 +59,21 @@ _write_lock = threading.Lock()
 # fairly arbitrary anyway).
 _SEARCH_CANDIDATES = 500
 
+#: Extensions a browser can decode, mirroring web._STREAM_TYPES. A queue must
+#: never hand the player a file the stream endpoint will 404, so the two sets
+#: are pinned equal by a test rather than kept in step by hand.
+#:
+#: NOT the same set as collectioninv.MUSIC_EXTENSIONS, and deliberately so.
+#: That one decides "is this directory an album", and widening it would change
+#: what the scan considers ownable. The practical consequence is that `.aac`
+#: and `.oga` -- streamable, but absent from MUSIC_EXTENSIONS -- queue and play
+#: fine from the album_files manifest while never receiving a title or
+#: duration from the index. Filenames stand in, exactly as they do for an
+#: album nobody has indexed yet.
+PLAYABLE_EXTENSIONS = (
+    ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wav",
+)
+
 #: The scan signature cache's default collection identifier (m040). A
 #: deployment with one collection has exactly one value for it. It must NEVER
 #: be derived from the mount path or the collection mode -- that is precisely
@@ -4680,6 +4695,105 @@ class Database:
                 (album_id,),
             ).fetchall()
         return {r["relpath"]: dict(r) for r in rows}
+
+    def queue_tracks(
+        self,
+        *,
+        album_id: Optional[int] = None,
+        artist_id: Optional[int] = None,
+        genre: Optional[str] = None,
+        similar_to: Optional[int] = None,
+        random_albums: int = 0,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Playable tracks for one player seed. Exactly one seed at a time.
+
+        `album_files` is the authority on which files exist; the m041 index
+        only says what is known about them. Hence the LEFT JOIN: an album
+        nobody has indexed yet still produces a playable queue, just without
+        titles or durations — the route fills the title from the filename
+        stem.
+
+        Ordered by (disc, track, relpath) with relpath as BOTH the tiebreak
+        and the fallback, so an unindexed album comes out in exactly the
+        order the tracks panel has always shown. Selection is by relpath
+        everywhere, never by this ordinal: re-tagging may change the order
+        without changing what any row plays.
+
+        Owned albums only, and no seed means no rows — never "everything",
+        which is the difference between a mis-typed parameter and handing
+        someone the entire collection.
+        """
+        where = ["al.owned = 1"]
+        params: list = []
+        join = ""
+        if album_id is not None:
+            where.append("al.id = ?")
+            params.append(album_id)
+        elif artist_id is not None:
+            where.append("al.artist_id = ?")
+            params.append(artist_id)
+        elif genre is not None:
+            join = ("JOIN artist_genres ag ON ag.artist_id = al.artist_id "
+                    "JOIN genres g ON g.id = ag.genre_id")
+            where.append("g.name = ?")
+            params.append(genre)
+        elif similar_to is not None:
+            # The same identity rule get_owned_similar_artists uses: a
+            # neighbour is owned when its mbid matches an artist's mb_id OR
+            # its folded name matches normalized_name. m018 stores
+            # neighbours by NAME, not by id, so the join runs outward from
+            # the seed's neighbour list onto whichever artists match.
+            join = (
+                "JOIN artists sa ON sa.id = al.artist_id "
+                "JOIN artist_similar sim ON ("
+                "  (sim.neighbor_mbid IS NOT NULL AND sim.neighbor_mbid <> ''"
+                "   AND sa.mb_id = sim.neighbor_mbid)"
+                "  OR (sim.neighbor_norm <> ''"
+                "      AND sa.normalized_name = sim.neighbor_norm))"
+            )
+            where.append("sim.artist_id = ?")
+            where.append("sa.id <> ?")      # never the seed artist itself
+            params.extend([similar_to, similar_to])
+        elif random_albums > 0:
+            where.append(
+                "al.id IN (SELECT id FROM albums WHERE owned = 1 "
+                "ORDER BY RANDOM() LIMIT ?)")
+            params.append(random_albums)
+        else:
+            return []
+
+        # LOWER() on both sides: the collection holds '.FLAC' as readily as
+        # '.flac', and a case-sensitive match would drop those silently.
+        ext_clause = " OR ".join(
+            ["LOWER(f.relpath) LIKE ?"] * len(PLAYABLE_EXTENSIONS))
+        params.extend("%" + e for e in PLAYABLE_EXTENSIONS)
+        params.append(limit)
+
+        sql = f"""
+            SELECT al.id        AS album_id,
+                   al.artist_id AS artist_id,
+                   f.relpath    AS relpath,
+                   t.title      AS title,
+                   t.duration_s AS duration_s,
+                   COALESCE(t.track_artist, ar.name) AS artist,
+                   al.title     AS album
+              FROM album_files f
+              JOIN albums  al ON al.id = f.album_id
+              JOIN artists ar ON ar.id = al.artist_id
+              {join}
+              LEFT JOIN album_track_tags t
+                     ON t.album_id = f.album_id AND t.relpath = f.relpath
+             WHERE {' AND '.join(where)}
+               AND ({ext_clause})
+             ORDER BY al.id,
+                      COALESCE(t.disc_no, 1),
+                      COALESCE(t.track_no, 999999),
+                      f.relpath
+             LIMIT ?
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def search_tracks(self, query: str, *, limit: int = 10) -> list[dict]:
         """Tracks matching `query`, for the topbar search's Tracks section.

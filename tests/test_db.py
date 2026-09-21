@@ -2709,3 +2709,174 @@ class DownloadLogAccumulationTest(_DBFixture):
         rows = {r["id"]: r for r in self.db.list_download_log(limit=10)}
         self.assertEqual(rows[first]["bytes_sent"], 25)
         self.assertEqual(rows[second]["bytes_sent"], 0)
+
+
+class QueueTracksTest(_DBFixture):
+    """Database.queue_tracks — the one builder behind every player seed.
+
+    album_files is the authority on which files exist; the m041 index only
+    says what is known about them. Hence the LEFT JOIN, and hence an
+    unindexed album still producing a playable queue.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Radiohead")
+        self.album_id = self._owned_album("Kid A", [
+            ("01 Everything.flac", 1, 1.0),
+            ("02 Kid A.flac", 1, 1.0),
+            ("cover.jpg", 1, 1.0),
+        ])
+
+    def _owned_album(self, title, files, artist_id=None):
+        artist_id = artist_id or self.artist_id
+        rows = self.db.upsert_local_albums(artist_id, [
+            {"title": title, "year": 2000, "path": "X/" + title,
+             "release_type": None}])
+        album_id = rows[0]["id"]
+        self.db.set_owned_bulk([(album_id, "X/" + title)])
+        self.db.set_album_files_bulk([(album_id, files)])
+        return album_id
+
+    def _index(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", "Radiohead", 1, 1, 251),
+            ("02 Kid A.flac", "Kid A", "Radiohead", 1, 2, 274),
+        ])])
+
+    # --- what counts as a queueable track ---------------------------------
+
+    def test_an_album_queue_holds_its_audio_files(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["01 Everything.flac", "02 Kid A.flac"])
+
+    def test_non_audio_is_excluded(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertNotIn("cover.jpg", [t["relpath"] for t in q])
+
+    def test_undecodable_audio_is_excluded(self):
+        # .ape is audio the collection may hold and no browser can decode.
+        # Queuing it would hand the player a file the stream endpoint 404s.
+        aid = self._owned_album("Bonus", [("01 a.flac", 1, 1.0),
+                                          ("02 b.ape", 1, 1.0)])
+        q = self.db.queue_tracks(album_id=aid)
+        self.assertEqual([t["relpath"] for t in q], ["01 a.flac"])
+
+    def test_every_playable_extension_is_queueable(self):
+        aid = self._owned_album("Formats", [
+            ("t" + str(i) + ext, 1, 1.0)
+            for i, ext in enumerate(db_module.PLAYABLE_EXTENSIONS)])
+        self.assertEqual(len(self.db.queue_tracks(album_id=aid)),
+                         len(db_module.PLAYABLE_EXTENSIONS))
+
+    def test_an_uppercase_extension_still_queues(self):
+        aid = self._owned_album("Shouty", [("01 LOUD.FLAC", 1, 1.0)])
+        self.assertEqual(len(self.db.queue_tracks(album_id=aid)), 1)
+
+    def test_unowned_albums_are_never_queued(self):
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET owned = 0 WHERE id = ?",
+                         (self.album_id,))
+        self.assertEqual(self.db.queue_tracks(album_id=self.album_id), [])
+
+    def test_no_seed_returns_nothing_rather_than_the_whole_library(self):
+        self.assertEqual(self.db.queue_tracks(), [])
+
+    def test_the_limit_is_honoured(self):
+        self.assertEqual(
+            len(self.db.queue_tracks(album_id=self.album_id, limit=1)), 1)
+
+    # --- metadata and ordering --------------------------------------------
+
+    def test_an_indexed_album_carries_titles_and_durations(self):
+        self._index()
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual(q[0]["title"], "Everything")
+        self.assertEqual(q[0]["duration_s"], 251)
+
+    def test_an_unindexed_album_still_queues_with_null_metadata(self):
+        # Spec 5.3: the player must work before anyone has paid for an
+        # indexing scan. The route fills the title from the relpath stem.
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual(len(q), 2)
+        self.assertIsNone(q[0]["title"])
+        self.assertIsNone(q[0]["duration_s"])
+
+    def test_it_orders_by_disc_then_track_then_relpath(self):
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", None, 1, 9, None),
+            ("02 Kid A.flac", "Kid A", None, 1, 2, None),
+        ])])
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["02 Kid A.flac", "01 Everything.flac"])
+
+    def test_a_later_disc_sorts_after_an_earlier_one(self):
+        aid = self._owned_album("Discs", [("CD1/02 b.flac", 1, 1.0),
+                                          ("CD2/01 a.flac", 1, 1.0)])
+        self.db.set_album_track_tags_bulk([(aid, [
+            ("CD2/01 a.flac", "A", None, 2, 1, None),
+            ("CD1/02 b.flac", "B", None, 1, 2, None),
+        ])])
+        self.assertEqual(
+            [t["relpath"] for t in self.db.queue_tracks(album_id=aid)],
+            ["CD1/02 b.flac", "CD2/01 a.flac"])
+
+    def test_an_unindexed_album_falls_back_to_relpath_order(self):
+        q = self.db.queue_tracks(album_id=self.album_id)
+        self.assertEqual([t["relpath"] for t in q],
+                         ["01 Everything.flac", "02 Kid A.flac"])
+
+    def test_the_track_artist_wins_over_the_album_artist(self):
+        # A compilation's per-file artist is the useful one to show.
+        self.db.set_album_track_tags_bulk([(self.album_id, [
+            ("01 Everything.flac", "Everything", "Thom Yorke", 1, 1, 10),
+        ])])
+        by_path = {t["relpath"]: t
+                   for t in self.db.queue_tracks(album_id=self.album_id)}
+        self.assertEqual(by_path["01 Everything.flac"]["artist"], "Thom Yorke")
+        self.assertEqual(by_path["02 Kid A.flac"]["artist"], "Radiohead")
+
+    # --- the seeds ---------------------------------------------------------
+
+    def test_an_artist_queue_spans_their_owned_albums(self):
+        self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        self.assertEqual(len(self.db.queue_tracks(artist_id=self.artist_id)), 3)
+
+    def test_a_genre_queue_finds_albums_through_their_artist(self):
+        # set_album_genres_bulk refreshes the materialized artist_genres
+        # itself, once per distinct artist -- no separate call.
+        self.db.set_album_genres_bulk([(self.album_id, ["Rock"])])
+        self.assertEqual(len(self.db.queue_tracks(genre="Rock")), 2)
+        self.assertEqual(self.db.queue_tracks(genre="Jazz"), [])
+
+    def test_a_similar_queue_reaches_an_owned_neighbour(self):
+        other, _ = self.db.add_local_artist("Portishead")
+        neighbour_album = self._owned_album(
+            "Dummy", [("01 Mysterons.flac", 1, 1.0)], artist_id=other)
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Portishead", "mbid": None}])
+        q = self.db.queue_tracks(similar_to=self.artist_id)
+        self.assertEqual([t["album_id"] for t in q], [neighbour_album])
+
+    def test_a_similar_queue_excludes_the_seed_artist_itself(self):
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Radiohead", "mbid": None}])
+        self.assertEqual(self.db.queue_tracks(similar_to=self.artist_id), [])
+
+    def test_a_random_queue_returns_one_albums_worth(self):
+        self._owned_album("Amnesiac", [("01 Pyramid.flac", 1, 1.0)])
+        q = self.db.queue_tracks(random_albums=1)
+        self.assertTrue(q)
+        self.assertEqual(len({t["album_id"] for t in q}), 1)
+
+
+class PlayableExtensionParityTest(unittest.TestCase):
+    def test_the_queue_and_the_stream_endpoint_agree_on_what_plays(self):
+        # A queue that hands the player a file the stream endpoint 404s is a
+        # dead entry the listener has to skip past. Pinned rather than kept
+        # in step by hand.
+        import web
+        self.assertEqual(set(db_module.PLAYABLE_EXTENSIONS),
+                         set(web._STREAM_TYPES))

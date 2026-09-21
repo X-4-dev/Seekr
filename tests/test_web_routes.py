@@ -4204,6 +4204,14 @@ class _MusicRootFixture(_RouteFixture):
                 target.write_bytes(b"\x00\x01")
         if own:
             self.db.set_owned(album_id, True, path=rel)
+            if files:
+                # What a scan leaves behind. LocalStorage ignores the
+                # manifest and always walks the disk, but the multi-album
+                # player seeds read it (a walk per album is not affordable,
+                # and remote mode has nothing else), so a fixture without
+                # it is not a scanned collection.
+                self.db.set_album_files_bulk([(album_id, [
+                    (name, 2, 1.0) for name in files])])
         return album_id
 
 
@@ -5000,6 +5008,167 @@ class AuditionTest(_MusicRootFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.content, b"0123456789")
 
+
+
+class PlayerQueueTest(_MusicRootFixture):
+    """GET /ui/player/queue — one route for every seed.
+
+    One route rather than five: a single allowlist entry is a smaller
+    security surface, and a genre name in a path segment is an allowlist
+    regex nobody wants to own.
+    """
+
+    def _queue(self, **params):
+        return self.client.get("/ui/player/queue", params=params,
+                               headers=_HEADERS)
+
+    def _album_with_audio(self, title="Dummy", year=1994, master=1):
+        return self._album(title, year, master,
+                           files=("01 one.mp3", "02 two.flac", "cover.jpg"))
+
+    def test_the_album_seed_returns_the_queue_shape(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        r = self._queue(seed="album", album_id=album_id)
+        self.assertEqual(r.status_code, 200)
+        track = r.json()["tracks"][0]
+        self.assertEqual(
+            set(track),
+            {"albumId", "path", "title", "artist", "album", "durationS",
+             "artUrl"})
+        self.assertEqual(track["albumId"], album_id)
+        self.assertEqual(track["artUrl"], f"/ui/art/album/{album_id}")
+        self.assertEqual(track["album"], "Dummy")
+        self.assertEqual(track["artist"], "Portishead")
+
+    def test_non_audio_never_reaches_the_queue(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        paths = [t["path"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]]
+        self.assertEqual(paths, ["01 one.mp3", "02 two.flac"])
+
+    def test_an_unindexed_track_titles_from_its_filename_stem(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        titles = {t["path"]: t["title"] for t in self._queue(
+            seed="album", album_id=album_id).json()["tracks"]}
+        self.assertEqual(titles["01 one.mp3"], "01 one")
+        self.assertIsNone(
+            self._queue(seed="album",
+                        album_id=album_id).json()["tracks"][0]["durationS"])
+
+    def test_an_indexed_track_carries_its_real_title_and_duration(self):
+        self._enable()
+        album_id = self._album_with_audio()
+        self.db.set_album_track_tags_bulk([(album_id, [
+            ("01 one.mp3", "Mysterons", "Portishead", 1, 1, 305)])])
+        first = self._queue(seed="album",
+                            album_id=album_id).json()["tracks"][0]
+        self.assertEqual(first["title"], "Mysterons")
+        self.assertEqual(first["durationS"], 305)
+
+    def test_the_queue_entry_path_actually_streams(self):
+        # The contract that matters: every row the queue hands the player
+        # must be playable by the stream endpoint, or it is a dead entry
+        # the listener has to skip past.
+        self._enable()
+        album_id = self._album_with_audio()
+        for t in self._queue(seed="album",
+                             album_id=album_id).json()["tracks"]:
+            with self.subTest(path=t["path"]):
+                r = self.client.get(f"/ui/albums/{album_id}/stream",
+                                    params={"path": t["path"]},
+                                    headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
+    def test_the_artist_seed_spans_the_discography(self):
+        self._enable()
+        self._album_with_audio()
+        self._album("Third", 2008, 2, files=("01 silence.mp3",))
+        tracks = self._queue(seed="artist",
+                             artist_id=self.aid).json()["tracks"]
+        self.assertEqual(len(tracks), 3)
+
+    def test_the_random_seed_returns_one_album(self):
+        self._enable()
+        self._album_with_audio()
+        tracks = self._queue(seed="random").json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual(len({t["albumId"] for t in tracks}), 1)
+
+    def test_an_unknown_seed_is_a_400(self):
+        self._enable()
+        self.assertEqual(self._queue(seed="wat").status_code, 400)
+
+    def test_a_seed_missing_its_argument_is_a_400(self):
+        # 'album' with no album_id must not fall through to "everything".
+        self._enable()
+        self.assertEqual(self._queue(seed="album").status_code, 400)
+        self.assertEqual(self._queue(seed="artist").status_code, 400)
+        self.assertEqual(self._queue(seed="genre").status_code, 400)
+
+    def test_the_queue_is_empty_when_the_collection_is_unreachable(self):
+        # Empty, not an error: the player degrades the way the download
+        # links already do rather than surfacing a failure nobody can act on.
+        self._enable()
+        album_id = self._album_with_audio()
+        with patch.object(web, "_downloads_enabled", return_value=False):
+            r = self._queue(seed="album", album_id=album_id)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["tracks"], [])
+
+    def test_an_unowned_album_yields_nothing(self):
+        self._enable()
+        album_id = self._album("Ghost", 1999, 5, files=("01 one.mp3",),
+                               own=False)
+        self.assertEqual(
+            self._queue(seed="album", album_id=album_id).json()["tracks"], [])
+
+    def test_shuffle_keeps_the_set_and_only_reorders(self):
+        self._enable()
+        self._album_with_audio()
+        self._album("Third", 2008, 2, files=("01 silence.mp3",))
+        plain = self._queue(seed="artist",
+                            artist_id=self.aid).json()["tracks"]
+        shuffled = self._queue(seed="artist", artist_id=self.aid,
+                               shuffle=1).json()["tracks"]
+        self.assertEqual({t["path"] for t in plain},
+                         {t["path"] for t in shuffled})
+
+    def test_the_album_seed_works_without_a_db_manifest(self):
+        """The album seed reads the storage listing, not album_files, so it
+        agrees with the tracks panel even on a collection that has not been
+        scanned since m017. A full panel beside an empty queue is the
+        confusing failure this avoids."""
+        self._enable()
+        album_id = self._album_with_audio()
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM album_files WHERE album_id = ?",
+                         (album_id,))
+        tracks = self._queue(seed="album",
+                             album_id=album_id).json()["tracks"]
+        self.assertEqual([t["path"] for t in tracks],
+                         ["01 one.mp3", "02 two.flac"])
+
+    def test_the_multi_album_seeds_do_need_the_manifest(self):
+        """Stated rather than discovered. A walk per album is not
+        affordable across a discography, and remote mode has no disk to
+        walk — so artist/genre/similar/random read what the scan wrote."""
+        self._enable()
+        self._album_with_audio()
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM album_files")
+        self.assertEqual(
+            self._queue(seed="artist", artist_id=self.aid).json()["tracks"],
+            [])
+
+    def test_the_limit_is_bounded_by_the_route(self):
+        self._enable()
+        self._album_with_audio()
+        self.assertEqual(self._queue(seed="random", limit=0).status_code, 422)
+        self.assertEqual(
+            self._queue(seed="random", limit=99999).status_code, 422)
 
 class _FakeAgentResponse:
     def __init__(self, status_code, body=b""):
