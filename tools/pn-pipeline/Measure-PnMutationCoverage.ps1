@@ -410,11 +410,26 @@ $mutations = @(
     @{ F=$LG; N='a truncated line is parsed as if it were whole'
        From='    if ($f.Count -lt 6) { return $null }'
        To  ='    if ($f.Count -lt 1) { return $null }'; Tests=$tLogLine }
+    # BOTH cultures, not just the exact parse's. The first version of this mutated only
+    # TryParseExact and SURVIVED -- correctly: under ar-SA that call FAILS rather than
+    # returning a wrong date, and the invariant TryParse fallback below then rescues it.
+    # The protection is over-determined, and what actually holds it is the FALLBACK's
+    # culture. Same lesson as §14j: when a mutation survives, ask first whether it is a
+    # faithful model of the defect. The defect is "the parse is culture-sensitive", which
+    # is only true when BOTH are.
     @{ F=$LG; N='the log timestamp is read through the machine''s culture'
        From='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
-                                  [Globalization.CultureInfo]::InvariantCulture,'
+                                  [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::InvariantCulture,'
        To  ='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
-                                  [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tLogLine }
+                                  [Globalization.CultureInfo]::CurrentCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tLogLine }
     # A newline in a WinSCP or .NET error would break the one-event-per-line contract at
     # every reader; the flattening is what stops it.
     @{ F=$LG; N='a free-text field is written without flattening its newlines and tabs'
