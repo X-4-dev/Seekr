@@ -19,6 +19,13 @@
                         which takes over the screen and clicks) -> Collect -> Ship ->
                         Housekeep. NEEDS THE CONSOLE. See the doc.
 
+                        *** ASK THE OPERATOR FIRST, EVERY SESSION. *** It seizes the
+                        screen and the mouse for the whole batch, it runs the path that
+                        DELETES albums (ef82e72 made those verdicts live and only unit
+                        tests have touched them), and it repoints Platinum Notes'
+                        OutputFolder. Permission once is not permission always.
+                        Every other switch here is safe unasked.
+
       -TearDown         Removes the fixture and restores PN's OutputFolder if -Setup
                         changed it.
 
@@ -68,6 +75,10 @@
 param(
     [Parameter(ParameterSetName = 'Setup')][switch]$Setup,
     [Parameter(ParameterSetName = 'Drive')][switch]$Drive,
+    # A GATE, not a formality. -Drive refuses without it. A prompt would hang a
+    # non-interactive caller, and an agent reaching for -Drive unasked is exactly what
+    # this stops -- so the permission has to be typed, by someone who read why.
+    [Parameter(ParameterSetName = 'Drive')][switch]$OperatorApproved,
     [Parameter(ParameterSetName = 'Report')][switch]$Report,
     [Parameter(ParameterSetName = 'TearDown')][switch]$TearDown,
     [string]$FixtureRoot = 'C:\pn-live',
@@ -148,6 +159,25 @@ if ($TearDown) {
 # --- drive -----------------------------------------------------------------------
 if ($Drive) {
     Write-Head 'Drive one batch through the REAL Platinum Notes'
+    if (-not $OperatorApproved) {
+        throw @'
+-Drive needs -OperatorApproved, and the operator has to have actually approved it.
+
+  1. It seizes the screen and the mouse for the whole batch. START PROCESSING has no UI
+     Automation peer, so the worker clicks by coordinate: nobody can use the machine
+     while it runs, and a touched mouse or a moved window loses the click -- which is
+     indistinguishable from Platinum Notes failing.
+  2. It runs the path that DELETES albums. ef82e72 made the permanence verdicts live for
+     the first time and nothing but unit tests has exercised them.
+  3. It repoints Platinum Notes' OutputFolder (backed up, restored by -TearDown).
+
+Permission once is not permission always -- ask again next session.
+Everything else here is safe unasked: -Setup, -Report, -TearDown, diagnose-clicks.ps1.
+
+Read docs/handoff-2026-09-22-pn-live-drive.md, then:
+  .\drive-pn-live.ps1 -Drive -OperatorApproved
+'@
+    }
     if (-not (Test-Path -LiteralPath $paths.Config)) {
         throw "No fixture at $fx. Run -Setup first."
     }
