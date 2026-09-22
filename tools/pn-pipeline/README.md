@@ -648,6 +648,21 @@ No Platinum Notes, no desktop and no network required: both seams have mocks. Ex
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; .\Measure-PnMutationCoverage.ps1"
 ```
 
+**Prefer `Watch-PnMutationRun.ps1`**, which runs exactly that and adds what a ~90-minute
+silent job needs — progress (`-Report` from a second shell) and four preflight guards:
+
+```powershell
+powershell.exe -NoProfile -File .\Watch-PnMutationRun.ps1
+powershell.exe -NoProfile -File .\Watch-PnMutationRun.ps1 -Report
+```
+
+It refuses to start if `$ErrorActionPreference` is not `Continue` (a process-level `Stop`
+makes every mutation that deletes an `-ErrorAction Stop` unkillable, so they report as
+survivors — and it can fake a *kill* just as easily, which voids the whole run), if Git
+Bash is missing, if it is running under pwsh 7, or if any anchor does not match exactly
+once. It also checks the tree on the way out, because a run that is **killed** skips the
+restore `finally` and leaves mutated source on disk.
+
 **A green test that has never been red is an assertion about nothing.** Several of the
 2.29.0 tests were written alongside their implementation and passed on the first run, so
 they had never been observed to fail. This breaks one specific behaviour at a time, runs
