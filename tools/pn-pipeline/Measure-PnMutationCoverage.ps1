@@ -13,8 +13,9 @@
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
         "231 across 22", then "239 across 24" -- each figure true when written and stale
         within a day. **`-CheckAnchors` prints the real total in about a second and runs on
-        a dirty tree; count files by RESOLVED PATH.** An audit script that does both lives
-        in the session notes for 2026-09-22 (§14o of the handoff).
+        a dirty tree; count files by RESOLVED PATH.** `.\Measure-PnMutationAudit.ps1` does
+        both and eight other checks, read-only, in about a second -- run it whenever you
+        add mutations and always before quoting a count. It fails the run on drift.
 
         The count drifts because the natural moment to update it -- adding a mutation -- is
         not the moment anyone reads it. If you add mutations for another file, say so here
