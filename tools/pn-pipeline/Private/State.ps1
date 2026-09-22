@@ -166,14 +166,12 @@ function Add-PnAttempt {
     $n++
     $t[$Phase] = $n
     if (-not [string]::IsNullOrEmpty($Release)) { $t['Release'] = $Release }
-    # THE PREVIOUS REASON, so a repeat can be recognised as one (Test-PnAttemptReasonRepeated).
-    # Out-parameter style rather than a return value: every existing caller reads the count.
-    if ($PSBoundParameters.ContainsKey('Reason')) {
-        $script:PnLastAttemptReasonRepeated =
-            ($n -gt 1 -and $t.ContainsKey('Reason') -and [string]$t['Reason'] -ceq [string]$Reason)
-        $t['Reason'] = [string]$Reason
-    }
-    else { $script:PnLastAttemptReasonRepeated = $false }
+    # THE REASON IS RECORDED, and nothing is inferred here. Recognising a repeat is
+    # Test-PnAttemptReasonRepeated's job and it takes both reasons as arguments; the
+    # caller reads the previous one with Get-PnAttemptReason BEFORE calling this, which
+    # is the only moment both exist. This used to set a module-script flag that
+    # Test-PnAttemptReasonRepeated read with no arguments -- see that function's note.
+    if ($PSBoundParameters.ContainsKey('Reason')) { $t['Reason'] = [string]$Reason }
     # The key itself, because the file name only carries a flattened, truncated copy of it.
     # Clear-PnPullAttempt finds an album's per-stack counters by this field.
     $t['Key'] = $Key
@@ -239,10 +237,40 @@ function Clear-PnAttempt {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 
+function Get-PnAttemptReason {
+    <#
+        The reason stored against this counter by the LAST Add-PnAttempt -Reason, or ''.
+
+        Read it BEFORE recording the new attempt -- that call overwrites it, and the
+        instant before is the only moment both reasons exist.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
+    )
+    $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Kind $Kind -Release $Release
+    if ($null -eq $t -or -not $t.ContainsKey('Reason')) { return '' }
+    return [string]$t['Reason']
+}
+
 function Test-PnAttemptReasonRepeated {
     <#
-        Did the attempt just recorded by Add-PnAttempt -Reason fail for the BYTE-IDENTICAL
-        reason as the one before it?
+        Did this failure happen for the BYTE-IDENTICAL reason as the one before it?
+
+        BOTH REASONS ARE ARGUMENTS, and that is the point. This used to take no parameters
+        and return a module-script flag that Add-PnAttempt set as a side effect one line
+        earlier. It was correct, and it decided whether an album is marked permanent and
+        DESTROYED from state that was invisible at the call site: anyone inserting an
+        Add-PnAttempt between the two lines would have silently changed a deleting
+        decision, and no test would have failed. A comment warned about it, and a comment
+        cannot fail. Now the caller reads the previous reason with Get-PnAttemptReason and
+        passes both, so the decision is a pure function of its inputs.
+
+        An EMPTY previous reason is never a repeat: no evidence is not evidence of
+        sameness, and the first failure of an album has nothing to compare against.
 
         THE GENERAL FORM OF THE MAX_PATH RULE. Stage already refuses to retry an album
         whose mastered path is too long, because "the path length is the same every run"
@@ -264,8 +292,12 @@ function Test-PnAttemptReasonRepeated {
         either way; what this removes is the second, provably-futile pass.
     #>
     [CmdletBinding()]
-    param()
-    return [bool]$script:PnLastAttemptReasonRepeated
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Previous,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Current
+    )
+    if ([string]::IsNullOrEmpty($Previous)) { return $false }
+    return ($Previous -ceq $Current)
 }
 
 function Invoke-PnStaleAttemptSweep {

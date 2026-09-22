@@ -377,11 +377,25 @@ Describe 'A4: the same failure twice is permanent' {
         New-Item -ItemType Directory -Path $script:cfg.StateDir -Force | Out-Null
     }
 
-    It 'a first failure is not a repeat' {
+    # THE COMPARISON IS NOW A PURE FUNCTION of two arguments. It used to take none and read
+    # a module-script flag Add-PnAttempt set as a side effect, so these tests had to record
+    # attempts in the right order and trust invisible state to assert anything. Both halves
+    # are tested separately: that the reason round-trips through the counter file
+    # (Get-PnAttemptReason), and that the comparison decides correctly.
+    It 'a first failure is not a repeat: there is nothing to compare against' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $prev = Get-PnAttemptReason -Config $c -Key 'q|A\B'
+            $prev | Should -Be '' -Because 'no attempt has been recorded yet'
+            Test-PnAttemptReasonRepeated -Previous $prev -Current 'expected 12, found 11' | Should -BeFalse
+        }
+    }
+
+    It 'the reason round-trips through the counter file, so a later call can compare it' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'expected 12, found 11' | Out-Null
-            Test-PnAttemptReasonRepeated | Should -BeFalse
+            Get-PnAttemptReason -Config $c -Key 'q|A\B' | Should -Be 'expected 12, found 11'
         }
     }
 
@@ -389,8 +403,8 @@ Describe 'A4: the same failure twice is permanent' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'expected 12, found 11' | Out-Null
-            Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'expected 12, found 11' | Out-Null
-            Test-PnAttemptReasonRepeated | Should -BeTrue
+            $prev = Get-PnAttemptReason -Config $c -Key 'q|A\B'
+            Test-PnAttemptReasonRepeated -Previous $prev -Current 'expected 12, found 11' | Should -BeTrue
         }
     }
 
@@ -398,26 +412,27 @@ Describe 'A4: the same failure twice is permanent' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
             Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'expected 12, found 11' | Out-Null
-            Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'expected 12, found 4'  | Out-Null
-            Test-PnAttemptReasonRepeated | Should -BeFalse
+            $prev = Get-PnAttemptReason -Config $c -Key 'q|A\B'
+            Test-PnAttemptReasonRepeated -Previous $prev -Current 'expected 12, found 4' | Should -BeFalse
         }
     }
 
     It 'the match is case-SENSITIVE, because a reason is machine-generated text' {
-        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
-            param($c)
-            Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'Ship failed' | Out-Null
-            Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'ship failed' | Out-Null
-            Test-PnAttemptReasonRepeated | Should -BeFalse
+        InModuleScope PnPipeline {
+            Test-PnAttemptReasonRepeated -Previous 'Ship failed' -Current 'ship failed' | Should -BeFalse
         }
     }
 
-    It 'a caller that passes no reason never reports a repeat' {
+    It 'an EMPTY previous reason is never a repeat, whatever the current one says' {
+        # Covers the caller that recorded an attempt without a reason: the counter carries
+        # no text, and no evidence is not evidence of sameness.
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
-            Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' -Reason 'same' | Out-Null
             Add-PnAttempt -Config $c -Key 'q|A\B' -Phase 'quarantine' | Out-Null
-            Test-PnAttemptReasonRepeated | Should -BeFalse -Because 'no evidence is not evidence of sameness'
+            $prev = Get-PnAttemptReason -Config $c -Key 'q|A\B'
+            $prev | Should -Be ''
+            Test-PnAttemptReasonRepeated -Previous $prev -Current '' | Should -BeFalse
+            Test-PnAttemptReasonRepeated -Previous '' -Current 'anything' | Should -BeFalse
         }
     }
 
@@ -440,6 +455,62 @@ Describe 'A4: the same failure twice is permanent' {
             $c3 = $c.Clone(); $c3['MaxQuarantineAttempts'] = 3
             (2 -lt (Get-PnMaxQuarantineAttempts -Config $c3)) | Should -BeTrue
         }
+    }
+}
+
+Describe 'A4b: one manifest-timestamp parse, and it survives a hostile culture' {
+    <#
+        Collect and Housekeep read the SAME field to bound two different destructive
+        windows -- one marks albums permanent, the other deletes files -- and until
+        2026-09-22 they parsed it differently: Collect invariant and round-tripped,
+        Housekeep with a bare [datetime]::Parse.
+
+        The bare form is wrong in a way its own catch cannot see. A non-Gregorian culture
+        parses a Gregorian ISO-8601 string WITHOUT throwing and returns a different date,
+        so the caller gets a WRONG window rather than no window. That is §1a's lesson --
+        the reason this deployment is pinned to 5.1 -- arriving by a different door.
+    #>
+
+    It 'reads an ISO-8601 UTC stamp as that instant' {
+        InModuleScope PnPipeline {
+            $t = ConvertFrom-PnManifestTime -Text '2026-09-22T08:30:00.0000000Z'
+            $t.Kind        | Should -Be 'Utc'
+            $t.ToString('yyyy-MM-ddTHH:mm:ss') | Should -Be '2026-09-22T08:30:00'
+        }
+    }
+
+    It 'gives the SAME answer under ar-SA, whose calendar is not Gregorian' {
+        # The whole point. [datetime]::Parse without InvariantCulture returns a different
+        # date here and does not throw, which is why the old catch was no protection.
+        InModuleScope PnPipeline {
+            $prev = [Threading.Thread]::CurrentThread.CurrentCulture
+            try {
+                [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('ar-SA')
+                $t = ConvertFrom-PnManifestTime -Text '2026-09-22T08:30:00.0000000Z'
+                $t | Should -Not -BeNullOrEmpty
+                $t.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) |
+                    Should -Be '2026-09-22T08:30:00'
+            }
+            finally { [Threading.Thread]::CurrentThread.CurrentCulture = $prev }
+        }
+    }
+
+    It 'answers $null for a stamp it cannot read, rather than guessing' {
+        InModuleScope PnPipeline {
+            ConvertFrom-PnManifestTime -Text 'not-a-date' | Should -BeNullOrEmpty
+            ConvertFrom-PnManifestTime -Text ''           | Should -BeNullOrEmpty
+            ConvertFrom-PnManifestTime -Text $null        | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'is what BOTH destructive windows now use, so they cannot drift apart again' {
+        # A structural assertion, deliberately: the defect was two call sites disagreeing,
+        # and nothing else would notice a third appearing.
+        $src = Get-Content "$PSScriptRoot\..\Private\Phases.ps1" -Raw
+        @([regex]::Matches($src, 'ConvertFrom-PnManifestTime')).Count |
+            Should -BeGreaterOrEqual 2 -Because 'Collect and Housekeep both bound a window from CreatedUtc'
+        $src | Should -Not -Match '\[datetime\]::Parse\(\[string\]\$Manifest\.CreatedUtc' `
+            -Because 'a raw parse of that field is the defect this replaced'
     }
 }
 

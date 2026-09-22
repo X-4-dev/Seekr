@@ -792,6 +792,38 @@ function Save-PnManifest {
         -Content ($shaped | ConvertTo-Json -Depth 5)
 }
 
+function ConvertFrom-PnManifestTime {
+    <#
+        A manifest timestamp (CreatedUtc and friends) as a UTC [datetime], or $null.
+
+        ONE PARSE, BECAUSE THERE WERE TWO AND THEY DISAGREED. Collect read CreatedUtc with
+        InvariantCulture + RoundtripKind to bound PN's error log; Housekeep, twelve hundred
+        lines away, read the SAME FIELD with a bare [datetime]::Parse to bound the temp
+        sweep. Both windows gate destructive work -- one marks albums permanent, the other
+        deletes files.
+
+        WHY THE BARE PARSE IS WRONG IN A WAY THE CATCH CANNOT SEE. [datetime]::Parse reads
+        through the machine's culture, and a non-Gregorian one (ar-SA uses UmAlQura) parses
+        a Gregorian ISO-8601 string WITHOUT THROWING and returns a different date. So the
+        catch never fires and the caller gets a wrong window rather than no window -- which
+        is the failure mode this codebase already paid for once in §1a, where PowerShell 7
+        coercing every ISO-ish string to [DateTime] in current culture was the reason the
+        deployment stayed pinned to 5.1.
+
+        TryParse rather than try/catch: a timestamp that cannot be read is a $null answer,
+        not an exception, and every caller already treats $null as "I do not know when this
+        batch started" and declines to do the destructive thing.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowNull()][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $out = [datetime]::MinValue
+    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { return $null }
+    return $out.ToUniversalTime()
+}
+
 function Get-PnManifest {
     [CmdletBinding()]
     param(

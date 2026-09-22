@@ -1215,11 +1215,7 @@ function Invoke-PnCollectPhase {
     # Private/PnErrors.ps1.
     $pnFailures = $null
     try {
-        $since = $null
-        if ($Manifest.CreatedUtc) {
-            try { $since = [datetime]::Parse([string]$Manifest.CreatedUtc, [Globalization.CultureInfo]::InvariantCulture,
-                                             [Globalization.DateTimeStyles]::RoundtripKind) } catch { $since = $null }
-        }
+        $since = ConvertFrom-PnManifestTime -Text ([string]$Manifest.CreatedUtc)
         # NO BATCH START TIME, NO EVIDENCE. Without a window every event in the log tail --
         # including a decode failure from a batch months ago, against an album since
         # re-downloaded and staged to the same path -- could mark an album permanent, which
@@ -1739,20 +1735,11 @@ function Invoke-PnHousekeepPhase {
     # during this batch is touched. See Private/PnTemp.ps1 for why this is the pipeline's
     # problem: the leak lands on the volume Test-PnDiskHeadroom measures.
     try {
-        $since = $null
-        if ($Manifest.CreatedUtc) {
-            # INVARIANT AND ROUND-TRIPPED, exactly as Collect reads the same field. A plain
-            # [datetime]::Parse reads an ISO-8601 string through the machine's culture, and a
-            # non-Gregorian culture converts it without throwing -- so the catch never fires
-            # and the sweep gets a WRONG window rather than no window. Compared against
-            # $f.LastWriteTime, which is local, so the result is converted rather than
-            # assumed. §1a is this codebase's own lesson on reading timestamps by type.
-            try {
-                $since = ([datetime]::Parse([string]$Manifest.CreatedUtc,
-                                            [Globalization.CultureInfo]::InvariantCulture,
-                                            [Globalization.DateTimeStyles]::RoundtripKind)).ToLocalTime()
-            } catch { $since = $null }
-        }
+        # ToLocalTime is NOT decoration: Invoke-PnAppTempSweep compares this against
+        # $f.LastWriteTime, and .NET compares two DateTimes by raw ticks without regard to
+        # Kind -- so a UTC value would silently shift the window by the box's offset.
+        $since = ConvertFrom-PnManifestTime -Text ([string]$Manifest.CreatedUtc)
+        if ($null -ne $since) { $since = $since.ToLocalTime() }
         $t = Invoke-PnAppTempSweep -Config $Config -OlderThan $since
         if ($t.Swept -gt 0) {
             Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId -Message (
@@ -1893,13 +1880,13 @@ function Move-PnAlbumToFailed {
             (Get-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease) -lt 1) {
             Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease | Out-Null
         }
-        # THESE TWO LINES ARE ADJACENT ON PURPOSE, and the gap between them is load-bearing.
-        # Test-PnAttemptReasonRepeated takes no arguments: it reports on the attempt THIS
-        # call just recorded, through $script:PnLastAttemptReasonRepeated. Any Add-PnAttempt
-        # inserted between here and the check below silently rewrites the answer -- and the
-        # answer decides whether an album is marked permanent and destroyed. Keep them
-        # together, or give Test-PnAttemptReasonRepeated the key and reason explicitly.
-        $attempts = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease -Reason $Reason
+        # READ THE PREVIOUS REASON FIRST. Add-PnAttempt overwrites it, so the line before
+        # is the only moment both exist. Passing both to Test-PnAttemptReasonRepeated makes
+        # the promotion a pure function of its inputs -- it used to read a module-script
+        # flag that Add-PnAttempt set as a side effect, which meant a deleting decision
+        # depended on these two calls staying adjacent, enforced by nothing but a comment.
+        $prevReason = Get-PnAttemptReason -Config $Config -Key $qKey -Release $qRelease
+        $attempts   = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease -Reason $Reason
 
         # AN IDENTICAL REASON TWICE IS EVIDENCE, and acting on it is the general form of the
         # MAX_PATH rule two hundred lines above: "retrying it could only fail identically".
@@ -1917,7 +1904,7 @@ function Move-PnAlbumToFailed {
         # because PN named the file. This rule is the backstop for the classes that log
         # names nothing about, and for deployments running a budget of three or more.
         $qMax = Get-PnMaxQuarantineAttempts -Config $Config
-        if ((Test-PnAttemptReasonRepeated) -and $attempts -lt $qMax) {
+        if ((Test-PnAttemptReasonRepeated -Previous $prevReason -Current $Reason) -and $attempts -lt $qMax) {
             $isPermanent = $true
             Write-PnLog -Config $Config -Level 'WARN' -Event 'quarantine' -Batch $Manifest.BatchId `
                 -Album $RelPath -Message (

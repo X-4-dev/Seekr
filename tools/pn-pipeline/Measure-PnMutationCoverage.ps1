@@ -2,8 +2,8 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **234 mutations across 24 files** at 2.45.0, heaviest first --
-        Quarantine 32, Phases 28, Transfer 25, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
+        SCOPE, kept honest: **239 mutations across 24 files** at 2.45.0, heaviest first --
+        Quarantine 32, Transfer 30, Phases 28, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
         Batch 11, Reconnect-PnConsole 10, Claims 9, Config 7, Budget 7, pn-control 7,
         Invoke-PnCommand 6, ConfigReload 6, PnErrors 5, State 5, Albums 5, AssembleState 4,
         ClaimsLocal 4, PnTemp 4, ClaimsRemote 3, Verify 2, Progress 1,
@@ -167,6 +167,10 @@ $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 # The long-path preflight (2.33.0).
 $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
+# Pull's verification half, driven against a fake session (2026-09-22).
+$tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
+# The singular WinSCP PullAlbum/PushAlbum, same day, same reason.
+$tWinScpVerify = @(Join-Path $mod 'tests\WinScpAlbumVerify.Tests.ps1')
 # One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
 $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
                 (Join-Path $mod 'tests\Batch.Tests.ps1'),
@@ -314,13 +318,86 @@ $mutations = @(
         }'
        To  ='        $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since'; Tests=$tNew }
 
+    # ---------------------------------------------------------- Transfer.ps1: Get-PnPullWork
+    # Pull's VERIFICATION half. Its docstring always said it existed to be driven against a
+    # fake session; nothing ever did, so the code deciding whether an album arrived intact
+    # had no test and no mutation. Killed by tests\PullWork.Tests.ps1.
+    # ANCHORED WITH ITS MESSAGE. The bare count check appears THREE times in this file --
+    # here, and twice in New-PnWinScpTransfer's own PullAlbum/PushAlbum, which are
+    # near-duplicates of this logic that still refuse with a bare `return $false`.
+    @{ F=$T; N='pull accepts a short album (the file-count check is gone)'
+       From='            if ($remoteFiles.Count -ne $localFiles.Count) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")'
+       To  ='            if ($false) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")'; Tests=$tPullWork }
+    @{ F=$T; N='pull accepts a file that never arrived (the name check is gone)'
+       From='                if (-not $byName.ContainsKey($f.Name)) {'
+       To  ='                if ($false) {'; Tests=$tPullWork }
+    # The one that matters most: a short audio file is a silently corrupt album, and it is
+    # invisible to both the count and the name checks.
+    @{ F=$T; N='pull accepts a TRUNCATED file (the size check is gone)'
+       From='                if ($byName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tPullWork }
+    @{ F=$T; N='pull counts remote DIRECTORIES as files that failed to arrive'
+       From='            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })'
+       To  ='            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files)'; Tests=$tPullWork }
+    @{ F=$T; N='a GetFiles failure comes home with no explanation'
+       From="                if ([string]::IsNullOrWhiteSpace(`$detail)) { `$detail = 'no detail reported' }
+                return (& `$no `"GetFiles failed: `$detail`")"
+       To  ="                `$detail = ''
+                return (& `$no `"GetFiles failed: `$detail`")"; Tests=$tPullWork }
+
+    # ------------------------------------ Transfer.ps1: the singular WinSCP PullAlbum/PushAlbum
+    # The THIRD copy of "same names, same sizes", off the batch path (PullAlbums/PushAlbums
+    # go parallel through the work functions) and reachable from the verify-* scripts. It
+    # was the last place refusing with a bare `return $false` -- eight of them. Killed by
+    # tests\WinScpAlbumVerify.Tests.ps1.
+    @{ F=$T; N='winscp pull accepts a truncated file'
+       From='                if ($localByName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp pull keeps a STALE refusal across calls'
+       From='        param([string]$RelPath, [string]$LocalDir)
+        $this.LastRefusal = ''''
+        $s = $this.OpenSession()'
+       To  ='        param([string]$RelPath, [string]$LocalDir)
+        $s = $this.OpenSession()'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp push accepts a file that landed truncated'
+       From='                if ($remoteByName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp push does not create missing ancestor directories'
+       From='            foreach ($level in $this.RemoteAncestors($this.Config.MusicDownloadPath, $RelPath)) {
+                if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
+            }'
+       To  ='            foreach ($level in @()) {
+                if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
+            }'; Tests=$tWinScpVerify }
+
     # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ---------------------------------------------------------- Batch.ps1: the shared timestamp parse
+    # Both destructive windows (Collect's permanence evidence, Housekeep's temp sweep) are
+    # bounded by this one function since 2026-09-22. The culture argument is the whole
+    # defect: without it a non-Gregorian culture returns a WRONG date and never throws.
+    @{ F=$BT; N='the manifest timestamp is parsed through the machine''s culture'
+       From='    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture,'
+       To  ='    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tNew }
+    @{ F=$BT; N='an unreadable manifest timestamp becomes a real date instead of $null'
+       From='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { return $null }'
+       To  ='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { }'; Tests=$tNew }
+
+    # The comparison became a pure function of two arguments on 2026-09-22, so these three
+    # mutate the decision itself rather than a module-script flag set elsewhere.
     @{ F=$ST; N='repeat-reason detection ignores the previous reason'
-       From="            (`$n -gt 1 -and `$t.ContainsKey('Reason') -and [string]`$t['Reason'] -ceq [string]`$Reason)"
-       To  ='            $false'; Tests=$tNew }
+       From='    return ($Previous -ceq $Current)'
+       To  ='    return $false'; Tests=$tNew }
     @{ F=$ST; N='repeat-reason match is case-insensitive'
-       From="[string]`$t['Reason'] -ceq [string]`$Reason)"
-       To  ="[string]`$t['Reason'] -eq [string]`$Reason)"; Tests=$tNew }
+       From='    return ($Previous -ceq $Current)'
+       To  ='    return ($Previous -eq $Current)'; Tests=$tNew }
+    @{ F=$ST; N='an EMPTY previous reason counts as a repeat'
+       From='    if ([string]::IsNullOrEmpty($Previous)) { return $false }'
+       To  ='    if ($false) { return $false }'; Tests=$tNew }
+    @{ F=$ST; N='the reason is never written to the counter, so nothing can compare it'
+       From="    if (`$PSBoundParameters.ContainsKey('Reason')) { `$t['Reason'] = [string]`$Reason }"
+       To  ="    if (`$false) { `$t['Reason'] = [string]`$Reason }"; Tests=$tNew }
     @{ F=$ST; N='stale counter sweep has no age window'
        From='        if ($f.LastWriteTime -ge $cut) { $result.Kept++; continue }'
        To  ='        if ($false) { $result.Kept++; continue }'; Tests=$tNew }
