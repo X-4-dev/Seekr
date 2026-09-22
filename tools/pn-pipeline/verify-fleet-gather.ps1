@@ -59,11 +59,31 @@ function Get-AlbumLeaves {
     param([string]$Root)
     $out = New-Object System.Collections.ArrayList
     foreach ($artist in @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue)) {
+        # `.pn-*` IS CONTROL STATE, NOT AN ARTIST. Pull leaves `.pn-claim/<host>/<batch>/
+        # .committed/aNNNN` tombstones behind on purpose -- verify-claims asserts the sweep
+        # keeps them -- so counting them made 'both stacks emptied their completed trees'
+        # fail on a stack that committed every album it held. It could not pass at all once
+        # Pull began claiming. The three enumeration paths in the module all prune this;
+        # this script's own helper was the one place that did not (handoff §14s).
+        if ($artist.Name.StartsWith('.pn-')) { continue }
         foreach ($alb in @(Get-ChildItem -LiteralPath $artist.FullName -Directory -ErrorAction SilentlyContinue)) {
             [void]$out.Add("$($artist.Name)\$($alb.Name)")
         }
     }
     return @($out)
+}
+
+# What is still sitting in a claim slot, which the prune above deliberately stops
+# Get-AlbumLeaves from seeing. Tombstones under `.committed` are EMPTY directories and the
+# two markers (`.owner-<hash>`, `<slot>.rel`) are bookkeeping; anything else under
+# `.pn-claim` is an album's audio that was claimed and never committed.
+function Get-ClaimedAudio {
+    param([string]$Root)
+    $c = Join-Path $Root '.pn-claim'
+    if (-not (Test-Path -LiteralPath $c)) { return @() }
+    return @(Get-ChildItem -LiteralPath $c -File -Recurse -Force -ErrorAction SilentlyContinue |
+             Where-Object { $_.Name -notlike '.owner-*' -and $_.Extension -ne '.rel' } |
+             ForEach-Object { $_.FullName })
 }
 
 $before1 = Get-AlbumLeaves -Root $src1
@@ -118,7 +138,19 @@ $m = InModuleScope PnPipeline -Parameters @{ c = $cfg; u = @($sel.Units) } {
     Save-PnManifest -Config $c -Manifest $mm
     $set = New-PnTransferSet -Config $c -Kind 'Local'
     try {
-        $null = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $mm
+        # PULL IS RE-DRIVEN, because that is what the watcher does. A commit that answers
+        # FAILED is a MODELLED TRANSIENT: the album stays pending, its attempt counter goes
+        # up, and the next pass retries it. On the first real run of this script one album
+        # of 45 hit exactly that -- an open read handle on one track blocked the rename of
+        # its claim slot, and the same move succeeded by hand a minute later -- so driving
+        # the phase once reported an album the gather had "left behind" when the pipeline
+        # was behaving exactly as designed. Bounded by the same counter the phase is.
+        $tries = [Math]::Max([int]$c.MaxTransientAttempts, 1)
+        for ($attempt = 1; $attempt -le $tries; $attempt++) {
+            $pr = Invoke-PnPullPhase -Config $c -TransferSet $set -Manifest $mm
+            if ([string]$pr.Outcome -ne 'transient') { break }
+            Write-Host "        pull is transient (attempt $attempt of $tries): $($pr.Message)" -ForegroundColor Yellow
+        }
         # Platinum Notes is not available here, so the mastering step is skipped
         # and the STAGED copies are shipped. The gather -- which stack an album
         # came from, where it staged, and where it lands -- is what this
@@ -152,7 +184,20 @@ Check 'no stack name reached the destination' {
       Where-Object { $_.Name -like '_src_*' }).Count -eq 0
 }
 Check 'both stacks emptied their completed trees' {
-    ((Get-AlbumLeaves -Root $src1).Count -eq 0) -and ((Get-AlbumLeaves -Root $src2).Count -eq 0)
+    $r1 = @(Get-AlbumLeaves -Root $src1); $r2 = @(Get-AlbumLeaves -Root $src2)
+    foreach ($l in @($r1 + $r2)) { Write-Host "        left behind: $l" -ForegroundColor Red }
+    ($r1.Count -eq 0) -and ($r2.Count -eq 0)
+}
+Check 'neither claim tree still holds an album' {
+    # @(a + b), NOT this: `return @()` from a function emits NOTHING, so with both trees
+    # clean the addition is $null + $null and @() around THAT is an array of one $null --
+    # a FAIL reporting an empty path. Same family as the `@()` rule in the handoff's §15e.
+    # Wrap each call, then add.
+    $held = @()
+    $held += @(Get-ClaimedAudio -Root $src1)
+    $held += @(Get-ClaimedAudio -Root $src2)
+    foreach ($f in $held) { Write-Host "        still claimed: $f" -ForegroundColor Red }
+    $held.Count -eq 0
 }
 Check 'where two albums shared a destination, they are the SAME release' {
     # NOT "landed.Count >= before1 + before2". Two sources delivering the same

@@ -804,6 +804,14 @@ function Invoke-PnCommitChunk {
         }
         Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Message (
             "committed $done of $(@($grp.Group).Count) album(s) on '$src'; their space on the stack is free")
+        # WHAT THE SEAM SAID, when it did not commit everything. The per-album line below
+        # this reports the VERDICT ('answered FAILED'), which names the outcome and not the
+        # cause; a seam that knows the cause has nowhere else to put it. Gated on an actual
+        # shortfall so a clean chunk stays one line.
+        if ($null -ne $r -and $done -lt @($grp.Group).Count -and -not [string]::IsNullOrWhiteSpace([string]$r.Detail)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                "the commit on '$src' reported: $([string]$r.Detail)")
+        }
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
     return $out

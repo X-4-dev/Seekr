@@ -2,20 +2,21 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **266 mutations across 27 files** at 2.45.0, heaviest first --
-        Transfer 34, Quarantine 32, Phases 28, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
+        SCOPE, kept honest: **270 mutations across 27 files** at 2.45.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17, Disk 13,
         Batch 13, Reconnect-PnConsole 10, StatusVerdict 9, Claims 9, Invoke-PnCommand 8,
-        Budget 7, Config 7, State 7, Logging 6, ConfigReload 6, PnErrors 5, WatcherProcess 5,
-        Albums 5, pn-control 4, PnTemp 4, AssembleState 4, ClaimsLocal 4, ClaimsRemote 3,
-        Verify 2, Progress 1, Register-PnReconnectTask 1.
+        Budget 7, Config 7, State 7, Albums 6, Logging 6, ConfigReload 6, PnErrors 5,
+        WatcherProcess 5, ClaimsLocal 5, pn-control 4, PnTemp 4, AssembleState 4,
+        ClaimsRemote 3, Verify 2, Progress 1, Register-PnReconnectTask 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
-        "231 across 22", then "239 across 24" -- each figure true when written and stale
-        within a day. **`-CheckAnchors` prints the real total in about a second and runs on
-        a dirty tree; count files by RESOLVED PATH.** `.\Measure-PnMutationAudit.ps1` does
-        both and eight other checks, read-only, in about a second -- run it whenever you
-        add mutations and always before quoting a count. It fails the run on drift.
+        "231 across 22", then "239 across 24", then "266 across 27" -- each figure true
+        when written and stale within a day. **`-CheckAnchors` prints the real total in
+        about a second and runs on a dirty tree; count files by RESOLVED PATH.**
+        `.\Measure-PnMutationAudit.ps1` does both and eight other checks, read-only, in
+        about a second -- run it whenever you add mutations and always before quoting a
+        count. It fails the run on drift.
 
         The count drifts because the natural moment to update it -- adding a mutation -- is
         not the moment anyone reads it. If you add mutations for another file, say so here
@@ -161,6 +162,9 @@ $LG = Join-Path $mod 'Private\Logging.ps1'
 # ClaimsRemote mutations -- the pair that had no mutations at all before this version.
 $tParity = @((Join-Path $mod 'tests\ClaimSeamParity.Tests.ps1'))
 $tNew    = @((Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
+# What the first real fleet gather found, on 2026-09-22 (handoff §14s): the claim tree was
+# pruned by two of the three enumeration paths, and a failed commit named no cause.
+$tClaimTree = @(Join-Path $mod 'tests\ClaimTreeEnumeration.Tests.ps1')
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -871,6 +875,29 @@ $mutations = @(
     @{ F=$AS; N='view: an active batch shows an old idle record'; From='if ($Status.BatchId) { return $null }'; To='if ($false) { return $null }'; Tests=$tView }
 
     @{ F=$BT; N='union: listing stops once a source has offered anything'; From="        `$before = `$candidates.Count"; To="        if (`$candidates.Count -gt 0) { break }`n        `$before = `$candidates.Count"; Tests=$tOvershoot }
+
+    # -------- the claim tree is not an album, and a failed commit says why (§14s)
+    # Found by RUNNING verify-fleet-gather against the two test-environment stacks, which
+    # is the fifth entry in this codebase's ledger of defects that reading and unit tests
+    # could not see. The first two mutations restore the exact prior state of each
+    # enumeration path: a walk with no prune, which lists a slot another pipeline is
+    # holding as a free album.
+    @{ F=$AL; N='claim tree: the local walk lists claimed slots as albums'
+       From="              Where-Object { -not `$_.Name.StartsWith('.pn-') })"
+       To  ="              Where-Object { `$true })"; Tests=$tClaimTree }
+    @{ F=$T;  N='claim tree: the WinSCP walk descends into it'
+       From="                        if (`$dir -eq `$root -and `$f.Name.StartsWith('.pn-')) { continue }"
+       To  ="                        if (`$false) { continue }"; Tests=$tClaimTree }
+    # The reason, not just the verdict. Two mutations because two things have to hold: the
+    # seam must CAPTURE the cause, and the caller must PRINT it -- and the run that found
+    # this had the second half missing while the first would have been enough to satisfy a
+    # test asserting only on the result object.
+    @{ F=$LO; N='claim tree: a failed local commit captures no reason'
+       From='                if ($why -and -not $res.Detail) { $res.Detail = "${slot}: $why" }'
+       To  ='                if ($false) { $res.Detail = "${slot}: $why" }'; Tests=$tClaimTree }
+    @{ F=$CF; N='claim tree: the commit shortfall is logged without the seam detail'
+       From="        if (`$null -ne `$r -and `$done -lt @(`$grp.Group).Count -and -not [string]::IsNullOrWhiteSpace([string]`$r.Detail)) {"
+       To  ="        if (`$false) {"; Tests=$tClaimTree }
 )
 
 if ($Only) {

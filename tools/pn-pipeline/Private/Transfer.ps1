@@ -1597,7 +1597,16 @@ function New-PnWinScpTransfer {
                 $newest  = [datetime]::MinValue
                 foreach ($f in $listing.Files) {
                     if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
-                    if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                    if ($f.IsDirectory) {
+                        # `.pn-*` directly under the root is claim state, never an album --
+                        # the same rule, at the same depth, as this seam's own
+                        # TryGetSourceInventory (`-path "$root/.pn-*" -prune`) and
+                        # ListUnitNames (claims spec I3). Without it this walk hands a slot
+                        # another pipeline is holding back as a free album, and spends a
+                        # round trip per slot doing it. Third copy: Get-PnAlbumDirectory.
+                        if ($dir -eq $root -and $f.Name.StartsWith('.pn-')) { continue }
+                        $stack.Push("$dir/$($f.Name)"); continue
+                    }
                     $bytes += [long]$f.Length
                     if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
 
