@@ -2,19 +2,23 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **239 mutations across 24 files** at 2.45.0, heaviest first --
-        Quarantine 32, Transfer 30, Phases 28, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
-        Batch 11, Reconnect-PnConsole 10, Claims 9, Config 7, Budget 7, pn-control 7,
-        Invoke-PnCommand 6, ConfigReload 6, PnErrors 5, State 5, Albums 5, AssembleState 4,
-        ClaimsLocal 4, PnTemp 4, ClaimsRemote 3, Verify 2, Progress 1,
-        Register-PnReconnectTask 1.
+        SCOPE, kept honest: **266 mutations across 27 files** at 2.45.0, heaviest first --
+        Transfer 34, Quarantine 32, Phases 28, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
+        Batch 13, Reconnect-PnConsole 10, StatusVerdict 9, Claims 9, Invoke-PnCommand 8,
+        Budget 7, Config 7, State 7, Logging 6, ConfigReload 6, PnErrors 5, WatcherProcess 5,
+        Albums 5, pn-control 4, PnTemp 4, AssembleState 4, ClaimsLocal 4, ClaimsRemote 3,
+        Verify 2, Progress 1, Register-PnReconnectTask 1.
 
-        It began as disk-headroom, quarantine-retry and condemned-sweep only, and that
-        description outlived the truth by some margin; the replacement then said "213
-        across 18" and later "231 across 22", and both were also wrong. DO NOT TRUST THIS
-        PARAGRAPH -- `-CheckAnchors` prints the true total in a second, and counting by
-        RESOLVED PATH (not by variable, see the aliases below) gives the file count. If you
-        add mutations for another file, say so here.
+        DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
+        disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
+        "231 across 22", then "239 across 24" -- each figure true when written and stale
+        within a day. **`-CheckAnchors` prints the real total in about a second and runs on
+        a dirty tree; count files by RESOLVED PATH.** An audit script that does both lives
+        in the session notes for 2026-09-22 (§14o of the handoff).
+
+        The count drifts because the natural moment to update it -- adding a mutation -- is
+        not the moment anyone reads it. If you add mutations for another file, say so here
+        anyway.
 
         THE CLAIM SEAMS, and a correction. `Private\ClaimsLocal.ps1` and
         `Private\ClaimsRemote.ps1` are the two hand-kept parallel implementations of the
@@ -24,12 +28,14 @@
         each already had exactly one, under $LO and $CR. 2.45.0 added three more to
         ClaimsLocal and two to ClaimsRemote, so the real figures are FOUR and THREE.
 
-        WATCH THE ALIASES -- they are why the false claim survived. $LO and $CLO are both
-        `Private\ClaimsLocal.ps1`; $CR and $CRE are both `Private\ClaimsRemote.ps1`.
-        Grepping for one name finds half the mutations for that file. Count by resolved
-        PATH, not by variable, or better: collapse the pairs next time this file is
-        touched. The new ones are killed by `tests\ClaimSeamParity.Tests.ps1`, which
-        asserts the two seams AGREE rather than merely both having the methods
+        THE ALIASES ARE WHY THE FALSE CLAIM SURVIVED, and they are now GONE. 2.45.0 added
+        a SECOND variable for each of those two files -- $CLO beside the existing $LO, and
+        $CRE beside $CR -- so a grep for either name found half that file's mutations and
+        confirmed whatever the reader already believed. **Collapsed 2026-09-22: one
+        variable per file. Count by resolved PATH, never by variable name.**
+
+        The 2.45.0 mutations are killed by `tests\ClaimSeamParity.Tests.ps1`, which asserts
+        the two seams AGREE rather than merely both having the methods
         (`ClaimContract.Tests.ps1` checks only existence, and is kept for that).
 
         REMAINING BLIND SPOTS -- module files with ZERO mutations, listed so they are not
@@ -135,8 +141,6 @@ $RC = Join-Path $mod 'Reconnect-PnConsole.ps1'
 # The two hand-kept parallel claim seams. They had NO mutations until 2.45.0, which made
 # them the one place a divergence between the seams could hide from both this harness and
 # the suite -- see tests\ClaimSeamParity.Tests.ps1, which is what kills most of these.
-$CLO = Join-Path $mod 'Private\ClaimsLocal.ps1'
-$CRE = Join-Path $mod 'Private\ClaimsRemote.ps1'
 $PT  = Join-Path $mod 'Private\PnTemp.ps1'
 $PE  = Join-Path $mod 'Private\PnErrors.ps1'
 $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
@@ -183,6 +187,8 @@ $tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
 $tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
 # Phase D: the whole verdict matrix, in-process.
 $tVerdict = @(Join-Path $mod 'tests\StatusVerdict.Tests.ps1')
+# §4f / Phase F: the operator-output seam.
+$tOperator = @(Join-Path $mod 'tests\OperatorOutput.Tests.ps1')
 # Phase E: the log line's contract, both halves. Notify is included because the daily
 # summary is the reader that has already been bitten by getting a column wrong.
 $tLogLine = @((Join-Path $mod 'tests\LogLine.Tests.ps1'),
@@ -247,7 +253,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP, $SV, $LG)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -255,21 +261,21 @@ $mutations = @(
     # ---------------------------------------------------------- ClaimsLocal.ps1 / ClaimsRemote.ps1
     # The seam pair. Killed by ClaimSeamParity.Tests.ps1, which asserts the two
     # implementations return the SAME answers rather than merely both having the methods.
-    @{ F=$CLO; N='local commit verdict renamed'
+    @{ F=$LO; N='local commit verdict renamed'
        From="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'COMMITTED' }"
        To  ="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'DONE' }"; Tests=$tParity }
-    @{ F=$CLO; N='local owner check never finds a foreign marker'
+    @{ F=$LO; N='local owner check never finds a foreign marker'
        From='    $foreign = @($markers | Where-Object { $_ -cne $mine })'
        To  ='    $foreign = @()'; Tests=$tParity }
-    @{ F=$CLO; N='local owner marker match is case-insensitive'
+    @{ F=$LO; N='local owner marker match is case-insensitive'
        From='$markers | Where-Object { $_ -cne $mine }'
        To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tLocal }
-    @{ F=$CRE; N='remote uncovered slot reads as claimed, not UNKNOWN'
+    @{ F=$CR; N='remote uncovered slot reads as claimed, not UNKNOWN'
        From="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'UNKNOWN' }"
        To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tRemote }
     # Anchored through the NEXT TWO LINES: `-Size 40` appears twice in this file (SlotStates
     # and ClaimAlbums), and the pair below is what makes this one the SlotStates chunker.
-    @{ F=$CRE; N='remote sends every slot in one command'
+    @{ F=$CR; N='remote sends every slot in one command'
        From="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 40)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"
        To  ="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 100000)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"; Tests=$tRemote }
 
@@ -397,6 +403,16 @@ $mutations = @(
             }'; Tests=$tWinScpVerify }
 
     # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ------------------------------------------- Logging.ps1: the operator seam (§4f, Phase F)
+    @{ F=$LG; N='-Quiet is ignored, so the operator lines cannot be silenced'
+       From='    if ($script:PnQuiet) { return }'
+       To  ='    if ($false) { return }'; Tests=$tOperator }
+    # The restore is what stops one -Quiet call silencing the NEXT caller -- module-scoped
+    # state leaking across calls, the same shape Phase D took out of the verdict.
+    @{ F=$I; N='-Quiet leaks into every later call because the flag is never restored'
+       From='    finally { $null = Set-PnQuiet -Quiet $wasQuiet }'
+       To  ='    finally { }'; Tests=$tOperator }
+
     # ----------------------------------------------------- Logging.ps1 (Phase E, 2026-09-22)
     # The six-field layout used to be restated at NINE call sites across four files. These
     # mutate the ONE place that knows it now, which is the whole point of the phase: a
@@ -693,9 +709,12 @@ $mutations = @(
     @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
     @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
     @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
+    # Anchor follows §4f's rename: the twenty Write-Host calls became Write-PnOperatorLine,
+    # and this mutation's anchor spanned one of them. -CheckAnchors caught it before the
+    # run -- an unapplied mutation "looks exactly like a behaviour nobody broke" (§12e).
     @{ F=$I;  N='budget: enable wipes it'
-       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-Host 'Pipeline enabled.'"
-       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
+       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-PnOperatorLine 'Pipeline enabled.'"
+       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-PnOperatorLine 'Pipeline enabled.'"
        Tests=$tBudget }
     @{ F=$CT; N='budget: start leaves a spent budget in place';       From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
 

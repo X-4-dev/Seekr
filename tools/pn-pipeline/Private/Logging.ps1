@@ -8,6 +8,51 @@ function ConvertTo-PnLogField {
     return ($Value -replace "`r`n", ' ' -replace "`r", ' ' -replace "`n", ' ' -replace "`t", ' ')
 }
 
+# Suppresses the operator lines below. Module-scoped so a caller that wants the RESULT
+# without the narration can ask for it (Invoke-PnCommand -Quiet) without every call site
+# growing a parameter.
+$script:PnQuiet = $false
+
+function Write-PnOperatorLine {
+    <#
+        A line addressed to the OPERATOR, not to the log and not to the pipeline.
+
+        §4f of the 2026-09-21 review: `Write-Host` appeared 20 times in the module, ALL in
+        Public/Invoke-PnCommand.ps1 and none under Private/ -- presentation leaking into
+        the public API, with the observable cost being stray `Pipeline enabled.` lines in
+        Pester output. (Several hundred of them in every mutation-harness log, all day.)
+
+        THE SETTLEMENT, stated rather than left implicit:
+
+          * `status` RETURNS DATA and must never print. It is the one command with a
+            caller -- pn-control.ps1, `watch`, the tests -- that consumes its result.
+          * `enable`, `disable`, `drain`, `retry` and `scan-hostkey` are OPERATOR COMMANDS
+            typed at a prompt. Printing IS their output; making them return strings would
+            just move the formatting to every front door and give `retry` two contracts.
+
+        So the hybrid stays, deliberately -- but it goes through ONE function, so it can be
+        silenced, redirected or tested in one place instead of twenty. That is the part
+        that was actually wrong: not that they print, but that each decided so for itself.
+
+        Write-Host and not Write-Output: these must not join a result on the pipeline,
+        which is exactly the confusion `status` would suffer if they did.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowEmptyString()][string]$Message = '')
+    if ($script:PnQuiet) { return }
+    Write-Host $Message
+}
+
+function Set-PnQuiet {
+    <# Silence (or restore) the operator lines. Returns the PREVIOUS value, so a caller
+       can put it back the way it found it. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][bool]$Quiet)
+    $was = [bool]$script:PnQuiet
+    $script:PnQuiet = $Quiet
+    return $was
+}
+
 function ConvertFrom-PnLogLine {
     <#
         One log line, read back. $null when it is not the six-field shape.
