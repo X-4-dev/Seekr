@@ -2,12 +2,12 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **283 mutations across 28 files** at 2.45.0, heaviest first --
+        SCOPE, kept honest: **308 mutations across 30 files** at 2.45.0, heaviest first --
         Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17,
-        Atomic 13, Disk 13, Batch 13, Reconnect-PnConsole 10, StatusVerdict 9, Claims 9,
-        Invoke-PnCommand 8, Budget 7, Config 7, State 7, Albums 6, Logging 6,
-        ConfigReload 6, PnErrors 5, WatcherProcess 5, ClaimsLocal 5, pn-control 4,
-        PnTemp 4, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
+        Atomic 13, PnWorker 13, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
+        StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
+        Albums 6, Logging 6, ConfigReload 6, PnErrors 5, WatcherProcess 5, ClaimsLocal 5,
+        pn-control 4, PnTemp 4, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
         Register-PnReconnectTask 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
@@ -42,17 +42,32 @@
         (`ClaimContract.Tests.ps1` checks only existence, and is kept for that).
 
         REMAINING BLIND SPOTS -- module files with ZERO mutations, listed so they are not
-        rediscovered one at a time: **Fleet, PnWorker, PnUi, Atomic (CLEARED 2026-09-22),
-        Heartbeat, Prune, Notify, PnAppConfig, CollisionRate and VerifyTransfer.**
-        Progress has exactly one, covering its idle view and nothing else.
+        rediscovered one at a time, with what their tests actually name:
 
-        RANKED, because they are not equivalent. **Atomic was the worst of them and is
-        now done** -- 273 lines with no dedicated tests, and `Write-PnFileAtomic` is called
-        from twelve files while `Read-PnFileWithRetry` is called from ten, so every piece of
-        pipeline state passed through code nothing was watching. The review missed it by
-        ranking on lines READ rather than on CALLERS. By that measure the next two are
-        **PnWorker** (700 lines, 20 tests, the most timing-dependent code here) and
-        **Fleet** (552 lines but 83 tests already written, so mutations are cheap there).
+            PnUi           328 lines, 3 of 7 functions named in tests
+            Heartbeat      231 lines, 6 of 7
+            Prune          218 lines, 1 of 4   <-- thinnest real gap left
+            Notify         149 lines, 6 of 6
+            PnAppConfig    137 lines, 3 of 4
+            CollisionRate  111 lines, 1 of 1
+            VerifyTransfer  39 lines, 1 of 1
+
+        CLEARED 2026-09-22: **Atomic (13), PnWorker (13), Fleet (12).** Progress still has
+        exactly one, covering its idle view and nothing else.
+
+        RANK BY CALLERS, NOT BY LINES READ. That is how Atomic was missed for so long:
+        273 lines with no dedicated tests, while `Write-PnFileAtomic` is called from twelve
+        files and `Read-PnFileWithRetry` from ten, so every piece of pipeline state passed
+        through code nothing was watching. By the same lens the next work is NOT in this
+        list at all -- it is `Transfer.ps1`, which has 35 mutations but is still §11e's
+        first entry, with `New-PnWinScpTransfer` (432 missed commands) and
+        `Get-PnPushWork` (160) uncovered.
+
+        Of what is left here, **Prune** and **Heartbeat** are the only two worth a session:
+        Prune names one function of four, and Heartbeat is what the watchdog reads. PnUi's
+        four uncovered functions are Win32 interop, and two of them click -- a test that
+        reached them would move the real mouse, which is why diagnose-clicks.ps1 exists and
+        is read-only.
 
         Fleet is the one worth doing next: it is 552 lines, wholly unreviewed as of the
         2026-09-21 review, and every fleet phase has shipped a defect. PnUi and PnWorker are
@@ -169,6 +184,12 @@ $LG = Join-Path $mod 'Private\Logging.ps1'
 # from TWELVE files and Read-PnFileWithRetry from TEN -- and it had no dedicated tests and no
 # mutations until 2026-09-22. Its docstrings are a list of measured claims; these watch them.
 $AT = Join-Path $mod 'Private\Atomic.ps1'
+# The two files §11e ranked second and third for "where the next defect is", both with
+# substantial tests already written and NO mutations until 2026-09-22 -- so nothing said
+# whether those tests were watching anything. PnWorker is the most timing-dependent code
+# here; Fleet is wholly unreviewed and memory records a defect in every fleet phase.
+$PWK = Join-Path $mod 'Private\PnWorker.ps1'
+$FL  = Join-Path $mod 'Private\Fleet.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -181,6 +202,25 @@ $tClaimTree = @(Join-Path $mod 'tests\ClaimTreeEnumeration.Tests.ps1')
 # Atomic.ps1's contract (2026-09-22). Its own file, because these run in ~4s and there is
 # no reason for a mutation over the state-file primitives to wait on the whole set.
 $tAtomic = @(Join-Path $mod 'tests\Atomic.Tests.ps1')
+# PnWorker.ps1 is exercised from four files, not one: the review's "20 tests" counted only
+# PnWorker.Tests.ps1 and understated it. The recovery decision lives in PnAppRestart.
+#
+# SPLIT IN TWO ON PURPOSE. PnAppRestart and ProcessRecovery are wait-timed, so they pay
+# real sleeps on every run; pointing all 13 mutations at all four files made the targeted
+# run cost ~32 minutes instead of ~9, for no extra killing power. The wait-loop mutations
+# cannot be killed by the recovery tests and the recovery mutations cannot be killed by
+# the wait-loop tests, so each group names only the files that can see it.
+$tWorkerWait = @((Join-Path $mod 'tests\PnWorker.Tests.ps1'),
+                 (Join-Path $mod 'tests\ProcessBeat.Tests.ps1'))
+$tWorkerApp  = @((Join-Path $mod 'tests\PnAppRestart.Tests.ps1'),
+                 (Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'))
+# Fleet.ps1: 83 tests across four files, plus the two that read its output.
+$tFleet = @((Join-Path $mod 'tests\Fleet.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetRebuild.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetPipeline.Tests.ps1'),
+            (Join-Path $mod 'tests\MultiSource.Tests.ps1'),
+            (Join-Path $mod 'tests\Aggregate.Tests.ps1'))
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -259,7 +299,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -274,7 +314,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -996,6 +1036,144 @@ $mutations = @(
                 $e = $e.InnerException
             }'
        To  ='            $e = $e'; Tests=$tAtomic }
+
+    # ---------------------------- PnWorker.ps1: the Platinum Notes boundary (2026-09-22)
+    # §11e ranks this second for "where the next defect is": the most timing-dependent
+    # code in the system, and it had 63 tests across four files with NO mutations.
+    #
+    # NOT MUTATED, on purpose: the click GEOMETRY constants (146.7 / 195.0 / 137.3 DIP).
+    # Invoke-PnAddFolder and Invoke-PnStartButton call [PnUi]::ClickAt directly, so a test
+    # that reached them would move the real mouse on the real desktop. diagnose-clicks.ps1
+    # is the instrument for those, and it is read-only by design.
+    @{ F=$PWK; N='worker: the output signature ignores file SIZE, so a growing file reads as stable'
+       From='        $signature = (($files | Sort-Object Name | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ''|'')'
+       To  ='        $signature = (($files | Sort-Object Name | ForEach-Object { "$($_.Name)" }) -join ''|'')'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: the settle window is skipped, so Ship runs against a half-written track'
+       From='            if ($null -ne $stableSince -and ($now - $stableSince).TotalSeconds -ge $SettleSeconds) {'
+       To  ='            if ($true) {'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: progress never resets the stall clock'
+       From='            $lastProgress  = $now'
+       To  ='            $lastProgress  = $lastProgress'; Tests=$tWorkerWait }
+    # THE CEILING FIRES IMMEDIATELY, rather than never. `-ge 0` and not `if ($false)`, and
+    # the difference cost 32 minutes of spinning CPU on 2026-09-22.
+    #
+    # A MUTATION CAN HANG THE HARNESS, and this is the one place in the module where that
+    # is easy. Wait-PnOutput's loop has exactly ONE guaranteed exit for the
+    # progressing-but-not-yet-complete case -- the ceiling -- and its tests inject
+    # -GetNow, so there are no real sleeps to slow a runaway down. Disabling the ceiling
+    # therefore does not produce a SURVIVOR, it produces an infinite loop that burns a
+    # core until somebody notices and has to be recovered with
+    # `git checkout -- tools/pn-pipeline`. Firing it early is the faithful defect anyway:
+    # PnBatchCeilingHours read as 0 aborts every batch on its first poll.
+    #
+    # When adding a mutation to a bounded wait, ask which exit it removes.
+    @{ F=$PWK; N='worker: the absolute ceiling fires on the first poll, aborting every batch'
+       From='        if (($now - $start).TotalMinutes -ge $CeilingMinutes) {'
+       To  ='        if (($now - $start).TotalMinutes -ge 0) {'; Tests=$tWorkerWait }
+    # The first poll is deliberately UNGUARDED so a structurally broken heartbeat closure
+    # fails loudly at startup instead of silently never beating for the whole batch.
+    @{ F=$PWK; N='worker: the first poll is swallowed like the rest, hiding a broken heartbeat'
+       From='            if ($polls -eq 1) { & $OnPoll }'
+       To  ='            if ($false) { & $OnPoll }'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: a file still open for writing reads as ready'
+       From='                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)'
+       To  ='                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: START is never re-clicked after the first attempt produced nothing'
+       From='        if ($attempt -eq 1 -and $null -ne $Retry) { & $Retry }'
+       To  ='        if ($false) { & $Retry }'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: output already present before the click counts as having started'
+       From='    $baseline = [int](& $CountOutputs)'
+       To  ='    $baseline = 0'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: a wedged Platinum Notes reads as healthy and vice versa'
+       From='    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {'
+       To  ='    if ($proc.MainWindowHandle -eq [IntPtr]::Zero) {'; Tests=$tWorkerApp }
+    # Without the grace period an operator launching PN by hand while the watcher enters
+    # its process phase has it killed a second later.
+    @{ F=$PWK; N='worker: a process too young to judge is judged anyway'
+       From='        if (($Now - $proc.StartTime).TotalSeconds -lt $MinAgeSeconds) {'
+       To  ='        if ($false) {'; Tests=$tWorkerApp }
+    @{ F=$PWK; N='worker: output activity ignores its window, so a batch that died hours ago still vetoes'
+       From='        if ($f.LastWriteTime -gt $cutoff) { return $true }'
+       To  ='        if ($true) { return $true }'; Tests=$tWorkerApp }
+    # THE SAFETY CONSTRAINT of the whole recovery design: fresh output that Platinum Notes
+    # wrote itself vetoes the kill, because a missing main window is evidence and not proof
+    # and the cost of being wrong is destroying a batch of in-flight mastering.
+    @{ F=$PWK; N='worker: Platinum Notes is killed without the fresh-output veto'
+       From='    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now $Now) {'
+       To  ='    if ($false) {'; Tests=$tWorkerApp }
+    @{ F=$PWK; N='worker: a starting Platinum Notes is restarted instead of left alone'
+       From="        'starting' { return [PSCustomObject]@{ Action = 'none'; State = 'starting'"
+       To  ="        'starting' { return [PSCustomObject]@{ Action = 'restart'; State = 'starting'"; Tests=$tWorkerApp }
+
+    # -------------------------------- Fleet.ps1: the registry and fan-out (2026-09-22)
+    # §11e ranks this third, and memory records a defect in EVERY fleet phase. 83 tests
+    # were already written across four files; these are what say whether they watch.
+    @{ F=$FL; N='fleet: the cache parse is re-wrapped inline, which breaks at TWO workers'
+       From='                $parsed  = ConvertFrom-Json -InputObject $raw
+                $workers = @($parsed)'
+       To  ='                $workers = @(ConvertFrom-Json -InputObject $raw)'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a cache-fallback tick claims Ok, so departed hosts are acted on from stale facts'
+       From='        return (New-PnFleetResult -Config $Config -Workers $workers `
+                                  -Ok $false -FromCache $true -FailureReason $err)'
+       To  ='        return (New-PnFleetResult -Config $Config -Workers $workers `
+                                  -Ok $true -FromCache $true -FailureReason $err)'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an empty fleet no longer round-trips through the cache'
+       From="    `$json = '[]'"
+       To  ="    `$json = `$null"; Tests=$tFleet }
+    @{ F=$FL; N='fleet: departed_at is ignored, so a departed stack still reads as present'
+       From='        if ([string]::IsNullOrWhiteSpace([string]$w.departed_at)) {'
+       To  ='        if ($true) {'; Tests=$tFleet }
+    # `enabled` is NEVER a gather filter: a disabled, paused or disk-gated stack still
+    # holds completed albums only PN can move.
+    @{ F=$FL; N='fleet: disabled becomes a gather filter, abandoning a paused stack''s albums'
+       From='        if (-not [bool][int]$w.enabled) { [void]$disabled.Add($name) }'
+       To  ='        if (-not [bool][int]$w.enabled) { [void]$disabled.Add($name); continue }'; Tests=$tFleet }
+    # BOTH base_url GUARDS AT ONCE, and that is the point. Mutating either alone SURVIVED
+    # on 2026-09-22 because they are individually redundant for an EMPTY base_url: disable
+    # the `$baseUrl` check and the derived-`$sshHost` check still catches '', and disable
+    # the `$sshHost` check and the `$baseUrl` check still catches it. Each being redundant
+    # is a VIRTUE on the path that decides where PN opens an SSH session, and a single-line
+    # mutation of a redundant guard can never be killed -- the same lesson as the -Since
+    # window in §14j. So this models the real defect SHAPE: no base_url validation at all,
+    # which builds a source with an empty SshHost.
+    #
+    # The `$sshHost` guard keeps its OWN mutation below, because a non-empty unparseable
+    # base_url ('not a url' -> Host '') reaches it alone.
+    @{ F=$FL; N='fleet: base_url is not validated at all, so a source is built with no host'
+       From='        if ([string]::IsNullOrWhiteSpace($baseUrl)) { continue }
+
+        $sshHost = $null
+        try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
+        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
+       To  ='        if ($false) { continue }
+
+        $sshHost = $null
+        try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
+        if ($false) {'; Tests=$tFleet }
+    # NO HOST KEY, NO GATHER: connecting unpinned defeats the fingerprint check that stops
+    # the gather being redirected to a machine of someone else's choosing.
+    @{ F=$FL; N='fleet: a stack with no declared host key is gathered from anyway'
+       From='        $hostKey = [string]$w.host_key
+        if ([string]::IsNullOrWhiteSpace($hostKey)) {'
+       To  ='        $hostKey = [string]$w.host_key
+        if ($false) {'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: AcceptAnySshHostKey is inherited, which makes every rebuild throw'
+       From='            AcceptAnySshHostKey   = $false'
+       To  ='            AcceptAnySshHostKey   = $true'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a source with no CompletedPath enumerates whatever the transfer defaults to'
+       From="        if ([string]::IsNullOrWhiteSpace([string]`$source['CompletedPath'])) {"
+       To  ="        if (`$false) {"; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a worker_name that cannot be a directory name is used regardless'
+       From='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if (-not [string]::IsNullOrWhiteSpace($problem)) {'
+       To  ='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if ($false) {'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: the seen set is never updated, so two rows of one name both produce sources'
+       From='        $seen[$name.ToLowerInvariant()] = $true'
+       To  ='        $null = $name'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an unparseable base_url yields a source with no host'
+       From='        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
+       To  ='        if ($false) {'; Tests=$tFleet }
 )
 
 if ($Only) {
