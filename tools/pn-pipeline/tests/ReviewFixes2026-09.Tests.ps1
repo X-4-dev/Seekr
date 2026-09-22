@@ -335,7 +335,7 @@ Describe 'A3: Platinum Notes leaves temp files, and Housekeep sweeps them' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:temp; r = $script:recent } {
             param($c, $t, $r)
             $res = Invoke-PnAppTempSweep -Config $c -OlderThan (Get-Date).AddDays(-1) `
-                       -GetRoots { @($t) } -AnyAppRunning { $false }
+                       -GetRoots { @($t) }
             $res.Swept   | Should -Be 2
             $res.Skipped | Should -Be 1
             $res.Bytes   | Should -BeGreaterThan 0
@@ -352,7 +352,7 @@ Describe 'A3: Platinum Notes leaves temp files, and Housekeep sweeps them' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:temp; b = $script:bystander } {
             param($c, $t, $b)
             $res = Invoke-PnAppTempSweep -Config $c -OlderThan (Get-Date) `
-                       -GetRoots { @($t) } -AnyAppRunning { $false }
+                       -GetRoots { @($t) }
             (Test-Path (Join-Path $t $b)) | Should -BeTrue -Because 'it is old, but it is not PN''s'
             $res.Swept | Should -Be 3 -Because 'all three PN-shaped files are older than now'
         }
@@ -391,20 +391,24 @@ Describe 'A3: Platinum Notes leaves temp files, and Housekeep sweeps them' {
         }
     }
 
-    It 'REFUSES while Platinum Notes is running' {
+    # WAS: 'REFUSES while Platinum Notes is running', asserting the -AnyAppRunning gate.
+    # That gate was removed on 2026-09-23 because it made the whole feature dead code --
+    # Housekeep is its only caller and it always runs with PN alive. The test asserted
+    # the defect, and a mutation over the gate was killed by it. See
+    # tests\PnTempSweepLive.Tests.ps1 for the measurement and the replacement coverage.
+    It 'does not refuse merely because Platinum Notes is running' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:temp } {
             param($c, $t)
-            $r = Invoke-PnAppTempSweep -Config $c -OlderThan (Get-Date).AddDays(-1) `
-                     -GetRoots { @($t) } -AnyAppRunning { $true }
-            $r.Swept  | Should -Be 0
-            $r.Reason | Should -Match 'running'
+            $r = Invoke-PnAppTempSweep -Config $c -OlderThan (Get-Date).AddDays(-1) -GetRoots { @($t) }
+            $r.Swept  | Should -Be 2
+            $r.Reason | Should -Be ''
         }
     }
 
     It 'sweeps nothing without a batch start time' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg; t = $script:temp } {
             param($c, $t)
-            (Invoke-PnAppTempSweep -Config $c -OlderThan $null -GetRoots { @($t) } -AnyAppRunning { $false }).Swept |
+            (Invoke-PnAppTempSweep -Config $c -OlderThan $null -GetRoots { @($t) }).Swept |
                 Should -Be 0
         }
     }
@@ -414,7 +418,7 @@ Describe 'A3: Platinum Notes leaves temp files, and Housekeep sweeps them' {
             param($c, $t)
             $c2 = $c.Clone(); $c2['PnTempSweep'] = $false
             $r = Invoke-PnAppTempSweep -Config $c2 -OlderThan (Get-Date).AddDays(-1) `
-                     -GetRoots { @($t) } -AnyAppRunning { $false }
+                     -GetRoots { @($t) }
             $r.Swept  | Should -Be 0
             $r.Reason | Should -Match 'disabled'
         }

@@ -1,6 +1,6 @@
 @{
     RootModule        = 'PnPipeline.psm1'
-    ModuleVersion     = '2.45.0'
+    ModuleVersion     = '2.46.0'
     GUID              = 'f4a1c2e8-9b3d-4f6a-8c1e-2d7b5a9e0c34'
     Author            = 'X-4-dev'
     Description       = 'Batch pipeline: Download Server -> Platinum Notes -> Download Server'

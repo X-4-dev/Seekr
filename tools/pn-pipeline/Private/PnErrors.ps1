@@ -33,6 +33,22 @@ function Get-PnAppErrorLogPath {
         documented default beside the executable, then the per-user data directory.
 
         Returns '' when there is none, which every caller reads as "no evidence".
+
+        MEASURED 2026-09-23, the first time this ran against a real install (§13 item 1,
+        open since the feature was written). Platinum Notes 10.5.395.0 writes to
+
+            %LOCALAPPDATA%\Mixed In Key\PlatinumNotes\10.0\PlatinumNotesErrorLog.xml
+
+        and every candidate this function had missed it, for two reasons at once:
+        `PlatinumNotes` has NO SPACE, and there is a VERSION DIRECTORY beneath it. The
+        version is not the file version -- `10.0` for a 10.5.395.0 build -- so it cannot
+        be composed from anything the pipeline knows and has to be enumerated. The
+        FILENAME was right, which settles the standing doubt about whether
+        `PlatinumNotesErrorLog.xml` was an artifact of the hand-copy into the repo.
+
+        The old candidates are all kept. None of them was observed anywhere, but none
+        costs more than a Test-Path either, and a build that uses one is exactly the case
+        this cannot afford to be narrow about.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
@@ -53,6 +69,21 @@ function Get-PnAppErrorLogPath {
         if ([string]::IsNullOrWhiteSpace($base)) { continue }
         [void]$candidates.Add([System.IO.Path]::Combine($base, 'Platinum Notes\PlatinumNotesErrorLog.xml'))
         [void]$candidates.Add([System.IO.Path]::Combine($base, 'Mixed In Key\Platinum Notes\PlatinumNotesErrorLog.xml'))
+
+        # THE SHAPE A REAL INSTALL USES -- see the header. Recursive because the version
+        # directory cannot be composed, and NEWEST WRITE FIRST because an upgrade leaves
+        # the old one behind: version order is not install order, and the live file is
+        # the one being appended to. Bounded in practice to a handful of directories.
+        foreach ($product in @('PlatinumNotes', 'Platinum Notes')) {
+            foreach ($root in @([System.IO.Path]::Combine($base, 'Mixed In Key', $product),
+                                [System.IO.Path]::Combine($base, $product))) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $root -Filter 'PlatinumNotesErrorLog.xml' `
+                                     -File -Recurse -ErrorAction SilentlyContinue |
+                                 Sort-Object LastWriteTimeUtc -Descending)) {
+                    [void]$candidates.Add($f.FullName)
+                }
+            }
+        }
     }
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) { return $c }

@@ -218,6 +218,19 @@ Read docs/handoff-2026-09-22-pn-live-drive.md, then:
     }
     Write-Ok 'application preflight passes'
 
+    # ENABLE THE FIXTURE'S PIPELINE. `pn-control.ps1 start` writes the `enabled` marker;
+    # Start-PnPipeline does not, and a disabled tick is SILENT BY DESIGN -- "disabled
+    # means silent: no SSH, no polling, no traffic" -- so it assembles nothing, logs
+    # nothing and returns 0. MEASURED 2026-09-23, the first -Drive ever run: it printed
+    # `batch returned after 00:00:00.6842642`, exited 0, and left an empty logs\ and an
+    # empty batches\. A fixture built from scratch has never been enabled, so this was
+    # every run this script could ever have had.
+    & $mod { param($p) Set-PnEnabled -Config (Get-PnConfig -Path $p) -Enabled $true } $paths.Config
+    Write-Ok 'fixture pipeline enabled (a disabled tick assembles nothing and says nothing)'
+
+    $batchDir = Join-Path $paths.Root 'batches'
+    $before = @(Get-ChildItem -LiteralPath $batchDir -Directory -ErrorAction SilentlyContinue).Count
+
     Write-Host ''
     Write-Host '  Platinum Notes is about to take over the screen. Do not move the mouse,' -ForegroundColor Yellow
     Write-Host '  do not move or resize its window, and do not reconnect an RDP session.' -ForegroundColor Yellow
@@ -227,6 +240,23 @@ Read docs/handoff-2026-09-22-pn-live-drive.md, then:
     # transfer, so no SSH; Real worker, which is the entire point.
     Start-PnPipeline -ConfigPath $paths.Config -TransferKind Local -WorkerKind Real -MaxTicks 1
     Write-Host "`nbatch returned after $($sw.Elapsed)" -ForegroundColor Cyan
+
+    # DID ANYTHING ACTUALLY HAPPEN? An elapsed time is not a result. Every way this tick
+    # can decline to work -- disabled, drained, no stageable album, a preflight that
+    # returns rather than throws -- returns 0 and looks exactly like a clean run from out
+    # here. A batch directory and a log file are the cheapest evidence that it did not.
+    $after = @(Get-ChildItem -LiteralPath $batchDir -Directory -ErrorAction SilentlyContinue).Count
+    $logs  = @(Get-ChildItem -LiteralPath (Join-Path $paths.Root 'logs') -Filter '*.log' -ErrorAction SilentlyContinue)
+    if ($after -le $before -and $logs.Count -eq 0) {
+        Write-Bad 'the tick assembled NO batch and wrote NO log. It declined to work; it did not succeed.'
+        Write-Note 'Check: is the fixture completed tree populated, is `enabled` in state\, is there a drain flag?'
+        exit 1
+    }
+    if ($after -le $before) {
+        Write-Bad "no new batch directory under $batchDir -- read the log before reading anything else."
+    }
+    else { Write-Ok "batch directory created ($before -> $after)" }
+
     Write-Host "Now run:  .\drive-pn-live.ps1 -Report" -ForegroundColor Cyan
     exit 0
 }
@@ -274,10 +304,33 @@ if ($Report) {
         else {
             $n = @($idx.Files.Keys).Count
             if ($n -gt 0) { Write-Ok "Read=True, and the parser recognised $n file(s) in permanent-failure classes" }
-            else {
-                Write-Ok 'Read=True -- the log parsed'
-                Write-Note "0 permanent-class files. Legitimate if PN logged nothing reproducible; but if the log is"
-                Write-Note "non-empty and this is 0, compare its event shape against PlatinumNotesErrorLog.xml in the repo."
+            else { Write-Ok 'Read=True -- the log parsed' }
+
+            # SHOW THE EVIDENCE, DO NOT ASK THE READER TO GO AND GET IT. "0 permanent-class
+            # files" means two completely different things -- the log holds none of the two
+            # permanent classes (fine), or the event shape changed and the parser reads
+            # everything as nothing (worthless but silent) -- and the old text told whoever
+            # was reading to go and diff the XML by hand. On 2026-09-23 that hand analysis
+            # was the only way to close item 2, and it took a regex over 216 KB to learn
+            # that 93 events were FileNotFound/COM/IO, none of them permanent classes.
+            # Counting the events and their classes answers it here, in both directions:
+            # events > 0 with 0 permanent is an ANSWER; events = 0 on a non-empty file is
+            # the shape change.
+            $logPath = & $mod { param($c) Get-PnAppErrorLogPath -Config $c } $cfg
+            if ($logPath) {
+                $raw = & $mod { param($p) Read-PnAppErrorTail -Path $p } $logPath
+                $events = [regex]::Matches($raw, '<E2ETraceEvent').Count
+                Write-Note "events in the tail: $events"
+                if ($events -eq 0 -and $raw.Length -gt 0) {
+                    Write-Bad 'the file is not empty but holds NO E2ETraceEvent -- the shape HAS changed. Diff it'
+                    Write-Bad 'against tools/pn-pipeline/PlatinumNotesErrorLog.xml and widen the parser, with a test.'
+                }
+                $classes = @([regex]::Matches($raw, '<DataItem>([A-Za-z0-9_\.]+(?:Exception|Error))') |
+                             ForEach-Object { $_.Groups[1].Value }) | Group-Object | Sort-Object Count -Descending
+                foreach ($c in $classes) { Write-Note ("  {0,5}  {1}" -f $c.Count, $c.Name) }
+                Write-Note 'PERMANENT CLASSES ARE ONLY: MixedInKey "Unable to decode audio file" and'
+                Write-Note 'TagLib CorruptFileException. FileNotFound is the MAX_PATH skip and COMException is'
+                Write-Note 'DirectShow, both deliberately transient -- so 0 permanent is CORRECT without them.'
             }
             Write-Note "Licensing = $($idx.Licensing)  (item 5: False is correct on a licensed box)"
         }
@@ -285,11 +338,24 @@ if ($Report) {
     catch { Write-Bad "Get-PnAppFailureIndex THREW: $($_.Exception.Message)" }
 
     Write-Head 'Item 3 -- did the temp sweep find PN''s intermediates?'
-    $swept = @($log | Where-Object { $_ -match 'swept \d+ abandoned' })
+    # "FOUND NOTHING" AND "NEVER RAN" ARE NOT THE SAME ANSWER, and until 2026-09-23 this
+    # could not tell them apart -- which is why the sweep being dead code in production
+    # needed a filesystem probe to discover rather than a glance at the log. Housekeep now
+    # logs a reason whenever the sweep declines, so a `temp sweep skipped:` line means it
+    # never ran and its absence means it did.
+    $swept   = @($log | Where-Object { $_ -match 'swept \d+ abandoned' })
+    $skipped = @($log | Where-Object { $_ -match 'temp sweep skipped:' })
+    $left    = @($log | Where-Object { $_ -match 'temp file\(s\) left in place' })
     if ($swept.Count -gt 0) { $swept | ForEach-Object { Write-Ok $_.Trim() } }
+    elseif ($skipped.Count -gt 0) {
+        Write-Bad 'the sweep DECLINED TO RUN. This is not "nothing to sweep":'
+        $skipped | ForEach-Object { Write-Bad $_.Trim() }
+    }
     else {
-        Write-Bad 'no `swept N abandoned Platinum Notes temp file(s)` line -- the sweep found nothing or never ran.'
-        Write-Note 'Zero is a legitimate answer for a 2-album batch. If PN''s temp dir is elsewhere, set PnTempRoot.'
+        $left | ForEach-Object { Write-Note $_.Trim() }
+        Write-Ok 'the sweep RAN and swept nothing -- no `temp sweep skipped` line means it was not declined.'
+        Write-Note 'Zero is the expected answer for a 2-album batch whose own intermediates PN tidied up.'
+        Write-Note 'It confirms the sweep EXECUTES; it does not confirm it can reclaim a real leak.'
     }
 
     Write-Head 'Item 5 -- what the LOG said about licensing (the index answered above)'
@@ -317,7 +383,15 @@ if ($Report) {
         Write-Note "batch $($j.BatchId): phase=$($j.Phase) abandoned=$($j.Abandoned)"
         @($j.Albums) | Group-Object Status | ForEach-Object { Write-Note "  $($_.Count) x $($_.Name)" }
         foreach ($a in @($j.Albums)) {
-            Write-Note ("  {0,-45} tracks={1} shipped={2}" -f $a.RelPath, $a.TrackCount, [bool]$a.ShippedTo)
+            # STATUS, NOT ShippedTo. This used to print `shipped=$([bool]$a.ShippedTo)`,
+            # and ShippedTo is set ONLY on a destination COLLISION -- Phases.ps1 adds it
+            # when the album landed under a disambiguated name. So a perfectly shipped
+            # album printed `shipped=False` and the only way to get True was for something
+            # to have gone wrong. MEASURED 2026-09-23: the first clean live batch reported
+            # `2 x shipped` and then `shipped=False` twice, in the same block.
+            $where = [string]$a.ShippedTo
+            Write-Note ("  {0,-45} tracks={1} status={2}" -f $a.RelPath, $a.TrackCount, $a.Status)
+            if ($where) { Write-Bad ("    landed at '$where' -- a destination collision renamed it") }
         }
     }
     Write-Head 'Trees'
@@ -366,8 +440,37 @@ $take = @($leaves | Select-Object -First $Albums)
 foreach ($a in $take) {
     $dst = Join-Path $paths.Completed $a.Rel
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $a.Dir '*') -Destination $dst -Force
-    Write-Ok ("copied {0}  ({1} tracks, {2} MB)" -f $a.Rel, $a.Tracks, [math]::Round($a.Bytes / 1MB, 1))
+
+    # NEVER `Copy-Item -LiteralPath "<dir>\*"`. -LiteralPath means "this is a filename,
+    # not a pattern", so the `*` is looked up as a literal name -- and under Windows
+    # PowerShell 5.1, THE ONLY SHELL THIS PROJECT SUPPORTS, the FileSystem provider
+    # swallows the resulting not-found: it copies nothing, returns no error, and does not
+    # terminate even under $ErrorActionPreference = 'Stop'. pwsh 7 throws
+    # ItemNotFoundException on the identical call, so the bug is invisible in every shell
+    # except the one it runs in. MEASURED 2026-09-23: this script had never once put a
+    # file in the fixture it reports building, on any run, since it was written.
+    #
+    # `-Path "<dir>\*"` would expand correctly, but album directories carry [brackets]
+    # and -Path reads those as a character class. Enumerate, then copy each file by its
+    # own literal path.
+    $srcFiles = @(Get-ChildItem -LiteralPath $a.Dir -File)
+    foreach ($f in $srcFiles) {
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dst $f.Name) -Force
+    }
+
+    # THE REPORT LINE HAS TO BE EVIDENCE, NOT A RESTATEMENT OF INTENT. The old one
+    # printed $a.Tracks and $a.Bytes, both read from the SOURCE while enumerating it, so
+    # it said "copied 8 tracks, 102.3 MB" with equal confidence whether or not a single
+    # byte arrived -- which is exactly how this went unnoticed. Check the destination.
+    $missing = @($srcFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dst $_.Name)) })
+    if ($missing.Count -gt 0) {
+        throw ("copy of '{0}' landed {1} of {2} file(s) in {3}; first missing: {4}" -f
+               $a.Rel, ($srcFiles.Count - $missing.Count), $srcFiles.Count, $dst, $missing[0].Name)
+    }
+    $landedBytes = [long](@($srcFiles | ForEach-Object { (Get-Item -LiteralPath (Join-Path $dst $_.Name)).Length } ) |
+                          Measure-Object -Sum).Sum
+    Write-Ok ("copied {0}  ({1} tracks, {2} file(s), {3} MB -- verified in the fixture)" -f
+              $a.Rel, $a.Tracks, $srcFiles.Count, [math]::Round($landedBytes / 1MB, 1))
 }
 
 # --- the config ------------------------------------------------------------------

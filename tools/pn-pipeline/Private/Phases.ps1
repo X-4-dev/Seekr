@@ -1749,6 +1749,15 @@ function Invoke-PnHousekeepPhase {
             Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId -Message (
                 "$($t.Skipped) Platinum Notes temp file(s) left in place (too recent, or still held)")
         }
+        # A SWEEP THAT DECLINED MUST SAY SO. Until 2026-09-23 the only silent outcome was
+        # also the only outcome that ever happened -- the sweep refused because PN was
+        # running, logged nothing, and read from outside as "there was nothing to sweep".
+        # It took a filesystem probe to tell those two apart. An empty Reason now means
+        # the sweep RAN, and that distinction is what makes the log answer §13 item 3.
+        elseif ($t.Reason -ne '') {
+            Write-PnLog -Config $Config -Level 'INFO' -Event 'cleanup' -Batch $Manifest.BatchId `
+                -Message "temp sweep skipped: $($t.Reason)"
+        }
     }
     catch {
         Write-PnLog -Config $Config -Level 'WARN' -Event 'cleanup' -Batch $Manifest.BatchId `

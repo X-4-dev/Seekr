@@ -20,9 +20,24 @@
     Windows' own temp cleanup does not reliably reclaim these either: it is opt-in per
     machine, age-gated in days, and skips directories it does not own.
 
-    NEVER RUNS WHILE PLATINUM NOTES IS WORKING. This sweeps only what is older than the
-    batch that just finished, and only when no PN process is running, because a file being
-    written right now looks exactly like one abandoned an hour ago.
+    NEVER TOUCHES A FILE THIS BATCH MIGHT STILL NEED. It sweeps only what was last
+    written BEFORE the batch that just finished began, and only files matching PN's own
+    intermediate naming.
+
+    IT USED TO REFUSE OUTRIGHT WHILE ANY PLATINUM NOTES PROCESS WAS ALIVE, and that made
+    it dead code. MEASURED 2026-09-23, first live drive: Housekeep is the only caller,
+    and it runs while PN is alive -- the worker launches PN and leaves it running between
+    batches, killing it only when it is wedged. So every call returned
+    'Platinum Notes is running' and swept nothing, on every batch, for ever.
+
+    The gate's stated reason -- "a file being written right now looks exactly like one
+    abandoned an hour ago" -- is not true here, and that is why removing it is safe
+    rather than merely convenient. A file PN is writing right now has a LastWriteTime at
+    or after the batch start, so the -OlderThan window already excludes it, exactly and
+    without a margin. A file PN holds open but has not written since before the batch
+    began fails Remove-Item with a sharing violation and is counted Skipped, to be
+    retried next batch. Those two guards were always the real ones; the process check
+    added nothing to either.
 #>
 
 function Get-PnAppTempRoot {
@@ -100,16 +115,20 @@ function Invoke-PnAppTempSweep {
         batch began can possibly be leftovers of an earlier one. Passing $null sweeps
         nothing, which is the safe reading of "I do not know when this batch started".
 
-        Refuses outright while any Platinum Notes process is alive, so a sweep can never
-        race the thing it is cleaning up after.
+        It does NOT refuse while Platinum Notes is running -- see the file header. That
+        refusal was the whole feature's off switch, because running is the only state
+        Housekeep ever calls this in.
+
+        `Reason` is set on every path that declines to sweep and left empty when the
+        sweep ran. Housekeep logs it. A no-op that says nothing is how this went
+        unnoticed from the day it was written until the day someone watched a real batch.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter()][AllowNull()][Nullable[datetime]]$OlderThan = $null,
-        # Injected so the tests can drive both halves without a real PN or a real temp dir.
-        [Parameter()][AllowNull()][scriptblock]$GetRoots = $null,
-        [Parameter()][AllowNull()][scriptblock]$AnyAppRunning = $null
+        # Injected so the tests can drive this without a real temp directory.
+        [Parameter()][AllowNull()][scriptblock]$GetRoots = $null
     )
 
     $result = [PSCustomObject]@{ Swept = 0; Bytes = [long]0; Skipped = 0; Reason = '' }
@@ -120,13 +139,6 @@ function Invoke-PnAppTempSweep {
     }
     if ($null -eq $OlderThan) {
         $result.Reason = 'no batch start time, so nothing is provably stale'
-        return $result
-    }
-
-    $running = if ($AnyAppRunning) { [bool](& $AnyAppRunning) }
-               else { @(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue).Count -gt 0 }
-    if ($running) {
-        $result.Reason = 'Platinum Notes is running'
         return $result
     }
 

@@ -2,13 +2,13 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **309 mutations across 30 files** at 2.45.0, heaviest first --
-        Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17,
+        SCOPE, kept honest: **312 mutations across 31 files** at 2.46.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 17,
         Atomic 13, PnWorker 13, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
         StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
-        Albums 6, Logging 6, ConfigReload 6, PnErrors 5, WatcherProcess 5, ClaimsLocal 5,
-        pn-control 4, PnTemp 4, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
-        Register-PnReconnectTask 1.
+        Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5, ClaimsLocal 5,
+        pn-control 4, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
+        Register-PnReconnectTask 1, drive-pn-live 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
@@ -170,6 +170,9 @@ $RC = Join-Path $mod 'Reconnect-PnConsole.ps1'
 $PT  = Join-Path $mod 'Private\PnTemp.ps1'
 $PE  = Join-Path $mod 'Private\PnErrors.ps1'
 $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
+# The live-drive harness. It had no tests and no mutations until 2026-09-23, and its
+# fixture copy had never once put a file on disk -- see tests\DriveLiveFixture.Tests.ps1.
+$DL = Join-Path $mod 'drive-pn-live.ps1'
 # The module's model of the watcher PROCESS (Phase C, 2026-09-22). The shape rule, the
 # $PID exclusion and the array-unroll trap all moved here out of pn-control.ps1, where
 # they were learned from measured defects and covered by nothing.
@@ -271,6 +274,12 @@ $tLadder = @((Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'),
              (Join-Path $mod 'tests\PnAppRestart.Tests.ps1'))
 # The RDP reconnect task settles before moving a session (2.42.0).
 $tRdp = @(Join-Path $mod 'tests\ReconnectConsole.Tests.ps1')
+$tDriveLive = @(Join-Path $mod 'tests\DriveLiveFixture.Tests.ps1')
+# The two findings the first live Platinum Notes drive produced (2026-09-23): where PN
+# really writes its error log, and a temp sweep that could not execute in production.
+$tErrLog    = @(Join-Path $mod 'tests\PnAppErrorLog.Tests.ps1')
+$tTempLive  = @((Join-Path $mod 'tests\PnTempSweepLive.Tests.ps1'),
+                (Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
 # `stop` finishes the batch; `stop -Phase` stops at a phase boundary (2.44.0).
 $tDrainMode = @((Join-Path $mod 'tests\DrainMode.Tests.ps1'),
                 (Join-Path $mod 'tests\DrainMidBatch.Tests.ps1'))
@@ -299,7 +308,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -314,7 +323,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -347,9 +356,16 @@ $mutations = @(
     @{ F=$PT; N='temp sweep ignores the batch start time'
        From='            if ($f.LastWriteTime -ge $OlderThan) { $result.Skipped++; continue }'
        To  ='            if ($false) { $result.Skipped++; continue }'; Tests=$tNew }
-    @{ F=$PT; N='temp sweep runs while Platinum Notes is alive'
-       From='    if ($running) {'
-       To  ='    if ($false) {'; Tests=$tNew }
+    # WAS: 'temp sweep runs while Platinum Notes is alive', over the `if ($running)` gate.
+    # REMOVED 2026-09-23 with the gate itself. Housekeep is the sweep's only caller and it
+    # always runs with PN alive, so that gate WAS the feature's off switch -- and this
+    # mutation was killed, every run, by a test asserting the defect. A mutation proves a
+    # test can fail; it never proves the test fails for the right reason. See
+    # tests\PnTempSweepLive.Tests.ps1. The replacement below watches the thing that
+    # actually needed watching: whether a sweep that declines is audible.
+    @{ F=$P;  N='temp sweep: a declined sweep goes back to being silent'
+       From="        elseif (`$t.Reason -ne '') {"
+       To  ='        elseif ($false) {'; Tests=$tTempLive }
     @{ F=$PT; N='temp roots enumerated rather than probed'
        From='    foreach ($n in 0..127) {'
        To  ='    foreach ($n in 0..0) {'; Tests=$tNew }
@@ -1182,6 +1198,29 @@ $mutations = @(
     @{ F=$FL; N='fleet: an unparseable base_url yields a source with no host'
        From='        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
        To  ='        if ($false) {'; Tests=$tFleet }
+
+    # --------------------- PnErrors.ps1: where PN really writes its log (2026-09-23)
+    # ANSWERED by the first live drive: %LOCALAPPDATA%\Mixed In Key\PlatinumNotes\10.0\.
+    # `PlatinumNotes` has no space and there is a version directory, so the path can only
+    # be found by enumerating -- and the version is not the file version, so the newest
+    # write is the only thing that identifies the live one after an upgrade.
+    @{ F=$PE; N='error log: the version directory under the product folder is not searched'
+       From='-File -Recurse -ErrorAction SilentlyContinue |'
+       To  ='-File -ErrorAction SilentlyContinue |'; Tests=$tErrLog }
+    @{ F=$PE; N='error log: an upgraded box reads the abandoned version directory'
+       From='Sort-Object LastWriteTimeUtc -Descending)) {'
+       To  ='Sort-Object LastWriteTimeUtc)) {'; Tests=$tErrLog }
+
+    # ------------------------------- drive-pn-live.ps1: the fixture copy (2026-09-23)
+    # MODELLED ON THE DEFECT'S OWN SHAPE. The original copied through
+    # `Copy-Item -LiteralPath "<dir>\*"`, which under Windows PowerShell 5.1 copies
+    # nothing and raises nothing -- so the loop ran, the report printed source-derived
+    # numbers, and the fixture stayed empty. Emptying the enumeration reproduces exactly
+    # that: every statement still executes, nothing lands, and only an assertion that
+    # looks at the DESTINATION can tell. That is what the new tests do.
+    @{ F=$DL; N='drive: the fixture copy moves no files and still reports success'
+       From='    $srcFiles = @(Get-ChildItem -LiteralPath $a.Dir -File)'
+       To  ='    $srcFiles = @()'; Tests=$tDriveLive }
 )
 
 if ($Only) {
