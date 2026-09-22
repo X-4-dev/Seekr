@@ -2,12 +2,13 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **270 mutations across 27 files** at 2.45.0, heaviest first --
-        Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17, Disk 13,
-        Batch 13, Reconnect-PnConsole 10, StatusVerdict 9, Claims 9, Invoke-PnCommand 8,
-        Budget 7, Config 7, State 7, Albums 6, Logging 6, ConfigReload 6, PnErrors 5,
-        WatcherProcess 5, ClaimsLocal 5, pn-control 4, PnTemp 4, AssembleState 4,
-        ClaimsRemote 3, Verify 2, Progress 1, Register-PnReconnectTask 1.
+        SCOPE, kept honest: **283 mutations across 28 files** at 2.45.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17,
+        Atomic 13, Disk 13, Batch 13, Reconnect-PnConsole 10, StatusVerdict 9, Claims 9,
+        Invoke-PnCommand 8, Budget 7, Config 7, State 7, Albums 6, Logging 6,
+        ConfigReload 6, PnErrors 5, WatcherProcess 5, ClaimsLocal 5, pn-control 4,
+        PnTemp 4, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
+        Register-PnReconnectTask 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
@@ -41,9 +42,17 @@
         (`ClaimContract.Tests.ps1` checks only existence, and is kept for that).
 
         REMAINING BLIND SPOTS -- module files with ZERO mutations, listed so they are not
-        rediscovered one at a time: Fleet, Notify, PnUi, PnWorker, Atomic, CollisionRate,
-        Heartbeat, Logging, PnAppConfig, Prune and VerifyTransfer. Progress has exactly one,
-        covering its idle view and nothing else.
+        rediscovered one at a time: **Fleet, PnWorker, PnUi, Atomic (CLEARED 2026-09-22),
+        Heartbeat, Prune, Notify, PnAppConfig, CollisionRate and VerifyTransfer.**
+        Progress has exactly one, covering its idle view and nothing else.
+
+        RANKED, because they are not equivalent. **Atomic was the worst of them and is
+        now done** -- 273 lines with no dedicated tests, and `Write-PnFileAtomic` is called
+        from twelve files while `Read-PnFileWithRetry` is called from ten, so every piece of
+        pipeline state passed through code nothing was watching. The review missed it by
+        ranking on lines READ rather than on CALLERS. By that measure the next two are
+        **PnWorker** (700 lines, 20 tests, the most timing-dependent code here) and
+        **Fleet** (552 lines but 83 tests already written, so mutations are cheap there).
 
         Fleet is the one worth doing next: it is 552 lines, wholly unreviewed as of the
         2026-09-21 review, and every fleet phase has shipped a defect. PnUi and PnWorker are
@@ -156,6 +165,10 @@ $SV = Join-Path $mod 'Private\StatusVerdict.ps1'
 # The log line's contract, both halves (Phase E, 2026-09-22). Logging.ps1 had no mutations
 # at all before this -- it was on the blind-spot list in the SCOPE note above.
 $LG = Join-Path $mod 'Private\Logging.ps1'
+# Every state file this pipeline keeps is written and read through here -- Write-PnFileAtomic
+# from TWELVE files and Read-PnFileWithRetry from TEN -- and it had no dedicated tests and no
+# mutations until 2026-09-22. Its docstrings are a list of measured claims; these watch them.
+$AT = Join-Path $mod 'Private\Atomic.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -165,6 +178,9 @@ $tNew    = @((Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
 # What the first real fleet gather found, on 2026-09-22 (handoff §14s): the claim tree was
 # pruned by two of the three enumeration paths, and a failed commit named no cause.
 $tClaimTree = @(Join-Path $mod 'tests\ClaimTreeEnumeration.Tests.ps1')
+# Atomic.ps1's contract (2026-09-22). Its own file, because these run in ~4s and there is
+# no reason for a mutation over the state-file primitives to wait on the whole set.
+$tAtomic = @(Join-Path $mod 'tests\Atomic.Tests.ps1')
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -243,7 +259,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -258,7 +274,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -898,6 +914,88 @@ $mutations = @(
     @{ F=$CF; N='claim tree: the commit shortfall is logged without the seam detail'
        From="        if (`$null -ne `$r -and `$done -lt @(`$grp.Group).Count -and -not [string]::IsNullOrWhiteSpace([string]`$r.Detail)) {"
        To  ="        if (`$false) {"; Tests=$tClaimTree }
+
+    # ------------------------- Atomic.ps1: the state-file primitives (2026-09-22)
+    # The most depended-on file in the module and it had nothing watching it. Each of
+    # these models a defect the docstrings say was MEASURED, so a survivor here means the
+    # measurement is no longer protected.
+    #
+    # TWO DELIBERATELY NOT ADDED, because they cannot be killed in one process and an
+    # unkillable mutation is noise in the report rather than a gap:
+    #   * `if (Initialize-PnNativeMove)` -> `if ($false)`, i.e. never try MoveFileEx and
+    #     let File.Replace/File.Move do everything. Every single-process assertion still
+    #     passes, because what MoveFileEx buys is GAPLESSNESS -- the destination name
+    #     never ceasing to resolve -- and only a concurrent reader can observe that.
+    #   * dropping `-bor [FileShare]::Delete` from Open-PnSharedText. Same reason: the
+    #     share flag matters to the WRITER's replace, not to this read, so nothing in one
+    #     process notices. StateFileTorn/Concurrency are where that lives.
+    @{ F=$AT; N='atomic: the cached native-move verdict is re-probed instead of trusted'
+       From='    if ($null -ne $script:PnNativeMoveReady) { return $script:PnNativeMoveReady }'
+       To  ='    if ($false) { return $script:PnNativeMoveReady }'; Tests=$tAtomic }
+    # The fallback File.Replace is the ONLY primitive that can replace a destination an
+    # open reader is holding, which is precisely what Read-PnFileWithRetry's handle makes.
+    @{ F=$AT; N='atomic: the replace fallback is skipped, so a held destination cannot be replaced'
+       From='    if ([System.IO.File]::Exists($Destination)) {'
+       To  ='    if ($false) {'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: state files are written WITHOUT the BOM that every existing reader expects'
+       From='(New-Object System.Text.UTF8Encoding($true)))'
+       To  ='(New-Object System.Text.UTF8Encoding($false)))'; Tests=$tAtomic }
+    # A temp file outside the destination's directory makes the replace a cross-volume
+    # copy, which is not atomic -- the whole point of the function.
+    @{ F=$AT; N='atomic: the temp file is staged outside the destination directory'
+       From="    `$tmp = `"`$Path.tmp`""
+       To  ="    `$tmp = [System.IO.Path]::Combine(`$env:TEMP, [System.IO.Path]::GetFileName(`$Path) + '.tmp')"; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the write gives up after one attempt instead of retrying'
+       From='    for ($i = 1; $i -le $Attempts; $i++) {
+        try {
+            Move-PnFileOverwrite -Source $tmp -Destination $Path'
+       To  ='    for ($i = 1; $i -le 1; $i++) {
+        try {
+            Move-PnFileOverwrite -Source $tmp -Destination $Path'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: a write that never succeeded returns quietly instead of throwing'
+       From='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+                throw'
+       To  ='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+                return'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the stale temp file is left behind when the write fails'
+       From='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }'
+       To  ='                if ($false) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: Write-PnFileAtomic no longer creates a missing directory'
+       From='    if ($dir -and -not (Test-Path -LiteralPath $dir)) {'
+       To  ='    if ($false) {'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the reader keeps the byte-order mark in the returned text'
+       From='        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)'
+       To  ='        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $false)'; Tests=$tAtomic }
+    # THE 48-IN-4950 DEFECT: a file mid-replace fails to open with a not-found, so one
+    # such answer must never be believed.
+    @{ F=$AT; N='atomic: ONE not-found probe is believed, so a file mid-replace reads as absent'
+       From='        if ($missing -ge $MissingProbes) { return $null }'
+       To  ='        if ($missing -ge 1) { return $null }'; Tests=$tAtomic }
+    # THE CONTRACT'S WHOLE POINT. $null means "no batch is running" to Get-PnActiveManifest,
+    # so a present-but-unreadable file answering $null has the watcher assemble a second
+    # batch over a live one.
+    @{ F=$AT; N='atomic: an unreadable file returns null instead of throwing'
+       From='                if ($i -eq $Attempts) { throw }'
+       To  ='                if ($i -eq $Attempts) { return $null }'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the missing counter is not reset, so non-consecutive misses conclude absence'
+       From='                $missing = 0
+                if ($i -eq $Attempts) { throw }'
+       To  ='                if ($i -eq $Attempts) { throw }'; Tests=$tAtomic }
+    # Unwrapping is what makes the hand classification immune to the Pester-composition
+    # artefact that made a typed catch match the wrong exception.
+    @{ F=$AT; N='atomic: the exception is classified without unwrapping MethodInvocationException'
+       From='            while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) {
+                $e = $e.InnerException
+            }'
+       To  ='            $e = $e'; Tests=$tAtomic }
 )
 
 if ($Only) {
