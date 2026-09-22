@@ -194,7 +194,7 @@ Describe 'Get-PnConfig connection defaults' {
     PnExePath             = 'C:\PN\Platinum Notes.exe'
     PnInputDir            = 'C:\2process'
     PnOutputDir           = 'C:\processed'
-    NtfyUrl               = 'https://ntfy.sh/x'
+    NtfyUrl               = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -LiteralPath $p -Encoding UTF8
 

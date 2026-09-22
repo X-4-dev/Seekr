@@ -46,7 +46,7 @@ Describe 'Get-PnBatchOutputCount' {
             LogDir      = (Join-Path $script:root 'logs')
             PnInputDir  = (Join-Path $script:root '2process')
             PnOutputDir = (Join-Path $script:root 'processed')
-            NtfyUrl     = 'https://ntfy.sh/x'
+            NtfyUrl     = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null
@@ -106,7 +106,7 @@ Describe 'A failed handover is bounded and recovers' {
             LogDir               = (Join-Path $script:root2 'logs')
             PnInputDir           = (Join-Path $script:root2 '2process')
             PnOutputDir          = (Join-Path $script:root2 'processed')
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
             MaxTransientAttempts = 3
             # ONE attempt, no waiting: these tests are about what happens when the ladder is
             # spent. The ladder itself is covered in its own Describe below. Without these,
@@ -262,7 +262,7 @@ Describe 'The handover retry ladder' {
             BatchesDir = (Join-Path $script:lroot 'batches'); FailedDir = (Join-Path $script:lroot 'failed')
             StateDir = (Join-Path $script:lroot 'state');     LogDir    = (Join-Path $script:lroot 'logs')
             PnInputDir = (Join-Path $script:lroot '2process'); PnOutputDir = (Join-Path $script:lroot 'processed')
-            NtfyUrl = 'https://ntfy.sh/x'; MaxTransientAttempts = 3
+            NtfyUrl = 'http://127.0.0.1:9/x'; MaxTransientAttempts = 3
             HandoverRetrySeconds = 1; HandoverRetryMinutes = 0.05      # 3 attempts, 1s apart
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

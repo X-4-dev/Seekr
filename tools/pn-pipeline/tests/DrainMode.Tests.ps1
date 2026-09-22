@@ -131,7 +131,7 @@ Describe 'A batch-level stop finishes the batch it is in' {
             LogRetentionDays       = 30
             SummaryTime            = '08:00'
             PollIntervalSeconds    = 1
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -151,7 +151,7 @@ Describe 'A batch-level stop finishes the batch it is in' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $script:root '2process')'
     PnOutputDir       = '$(Join-Path $script:root 'processed')'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
     PollIntervalSeconds = 1
     LocalCompletedRoot     = '$script:completed'
     LocalMusicDownloadRoot = '$script:musicDl'
@@ -250,7 +250,7 @@ Describe 'The handover ladder tells the two stops apart' {
             BatchesDir = (Join-Path $script:lroot 'batches'); FailedDir = (Join-Path $script:lroot 'failed')
             StateDir = (Join-Path $script:lroot 'state');     LogDir    = (Join-Path $script:lroot 'logs')
             PnInputDir = (Join-Path $script:lroot '2process'); PnOutputDir = (Join-Path $script:lroot 'processed')
-            NtfyUrl = 'https://ntfy.sh/x'; MaxTransientAttempts = 3
+            NtfyUrl = 'http://127.0.0.1:9/x'; MaxTransientAttempts = 3
             HandoverRetrySeconds = 1; HandoverRetryMinutes = 0.05      # 3 attempts, 1s apart
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -299,7 +299,7 @@ Describe 'Both front doors name the same two stops' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $script:croot '2process')'
     PnOutputDir       = '$(Join-Path $script:croot 'processed')'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -Path $script:cpath -Encoding UTF8
     }
@@ -408,7 +408,7 @@ Describe 'pn-control.ps1 stop through powershell.exe -File' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $script:sroot '2process')'
     PnOutputDir       = '$(Join-Path $script:sroot 'processed')'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -Path $script:spath -Encoding UTF8
         Invoke-PnCommand -ConfigPath $script:spath -Command 'enable' | Out-Null

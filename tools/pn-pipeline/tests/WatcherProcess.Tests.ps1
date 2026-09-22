@@ -184,7 +184,7 @@ Describe 'status reports the process only when asked' {
     PnExePath         = '$exe'
     PnInputDir        = '$r\in'
     PnOutputDir       = '$r\out'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
     DownloadSession   = 'x'
     CompletedPath     = '/completed'
     MusicDownloadPath = '/music_download'

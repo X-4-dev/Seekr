@@ -404,7 +404,7 @@ Describe 'Ship reports a collision instead of absorbing it' {
             LocalCompletedRoot = $script:completed; LocalMusicDownloadRoot = $script:musicDl
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5
             DiskMarginGB = 0; StallTimeoutSeconds = 5; PnBatchCeilingHours = 1
-            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'https://ntfy.sh/x'
+            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $true; OutputRecheckMs = 50; PollIntervalSeconds = 1
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

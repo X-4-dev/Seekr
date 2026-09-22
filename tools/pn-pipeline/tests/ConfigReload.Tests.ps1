@@ -40,7 +40,7 @@ BeforeAll {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $Root 'in')'
     PnOutputDir       = '$(Join-Path $Root 'out')'
-    NtfyUrl           = 'https://ntfy.sh/secret-topic'
+    NtfyUrl           = 'http://127.0.0.1:9/secret-topic'
 $Extra
 }
 "@

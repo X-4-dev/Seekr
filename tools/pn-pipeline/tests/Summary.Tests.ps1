@@ -8,7 +8,7 @@ Describe 'Invoke-PnDailySummaryCheck' {
             StateDir    = (Join-Path $TestDrive 'state')
             LogDir      = (Join-Path $TestDrive 'logs')
             SummaryTime = '08:00'
-            NtfyUrl     = 'https://ntfy.sh/x'
+            NtfyUrl     = 'http://127.0.0.1:9/x'
         }
         # Each case needs a fresh stamp file and log: TestDrive is per-Describe.
         foreach ($d in @($script:cfg.StateDir, $script:cfg.LogDir)) {

@@ -54,7 +54,7 @@ Describe 'Ship refuses to drop an album it cannot find the output for' {
             PnBatchCeilingHours    = 1
             LogRetentionDays       = 30
             SummaryTime            = '08:00'
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -168,7 +168,7 @@ Describe 'Ship refuses to send a PARTIAL album' {
             LocalCompletedRoot = $script:completed; LocalMusicDownloadRoot = $script:musicDl
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5
             DiskMarginGB = 0; StallTimeoutSeconds = 5; PnBatchCeilingHours = 1
-            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'https://ntfy.sh/x'
+            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $true; OutputRecheckMs = 20
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -260,7 +260,7 @@ Describe 'Collect quarantines an album Platinum Notes has not let go of' {
             LocalCompletedRoot = $script:completed; LocalMusicDownloadRoot = $script:musicDl
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5
             DiskMarginGB = 0; StallTimeoutSeconds = 5; PnBatchCeilingHours = 1
-            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'https://ntfy.sh/x'
+            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $true; OutputRecheckMs = 20
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

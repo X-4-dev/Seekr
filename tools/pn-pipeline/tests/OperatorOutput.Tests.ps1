@@ -33,7 +33,7 @@ BeforeAll {
     PnExePath         = '$exe'
     PnInputDir        = '$root\in'
     PnOutputDir       = '$root\out'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
     DownloadSession   = 'x'
     CompletedPath     = '/srv/done'
     MusicDownloadPath = '/srv/music'

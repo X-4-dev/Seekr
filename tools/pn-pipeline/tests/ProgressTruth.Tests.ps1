@@ -42,7 +42,7 @@ Describe 'Progress counts only what actually moved' {
             PnBatchCeilingHours    = 1
             LogRetentionDays       = 30
             SummaryTime            = '08:00'
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

@@ -79,7 +79,7 @@ Describe 'Stage refuses an album Platinum Notes could never finish' {
             LocalMusicDownloadRoot = (Join-Path $script:root 'music_download')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5
             DiskMarginGB = 0; StallTimeoutSeconds = 5; PnBatchCeilingHours = 1
-            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'https://ntfy.sh/x'
+            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $true; OutputRecheckMs = 20
             # A small limit keeps the fixture off the real filesystem's own MAX_PATH,
             # which would stop the test creating its own files.

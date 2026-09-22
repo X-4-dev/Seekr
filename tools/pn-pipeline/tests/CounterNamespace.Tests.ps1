@@ -33,7 +33,7 @@ Describe 'Fault counters stay out of the album retry namespace' {
             LogDir               = (Join-Path $script:root 'logs')
             BatchesDir           = (Join-Path $script:root 'batches')
             MaxTransientAttempts = 3
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('StateDir','LogDir','BatchesDir')) {
             New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null

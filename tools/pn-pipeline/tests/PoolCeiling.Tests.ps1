@@ -40,7 +40,7 @@ Describe 'The transfer pool cannot spin for ever' {
             PnBatchCeilingHours     = 12
             TransferCeilingMinutes  = 0.05      # 3 seconds, for the test only
             LogRetentionDays        = 30
-            NtfyUrl                 = 'https://ntfy.sh/x'
+            NtfyUrl                 = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('StateDir','LogDir')) {
             New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null

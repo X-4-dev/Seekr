@@ -29,7 +29,7 @@ BeforeAll {
     PnExePath            = 'C:\nope.exe'
     PnInputDir           = '$(Join-Path $root '2process')'
     PnOutputDir          = '$(Join-Path $root 'processed')'
-    NtfyUrl              = 'https://ntfy.sh/x'
+    NtfyUrl              = 'http://127.0.0.1:9/x'
     PollIntervalSeconds  = 1
     MaxTransientAttempts = 3
 }

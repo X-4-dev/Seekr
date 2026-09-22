@@ -31,7 +31,7 @@ Describe 'Invoke-PnBatchCycle' {
             PnBatchCeilingHours    = 1
             LogRetentionDays       = 30
             SummaryTime            = '08:00'
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null
@@ -119,7 +119,7 @@ Describe 'Start-PnPipeline' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $script:root '2process')'
     PnOutputDir       = '$(Join-Path $script:root 'processed')'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -Path $script:cfgPath -Encoding UTF8
     }

@@ -153,7 +153,7 @@ Describe 'Assemble stops ignoring an album that merely shares a name' {
             LocalMusicDownloadRoot = (Join-Path $script:root 'music_download')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 3
             DiskMarginGB = 0; StallTimeoutSeconds = 5; PnBatchCeilingHours = 1
-            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'https://ntfy.sh/x'
+            LogRetentionDays = 30; SummaryTime = '08:00'; NtfyUrl = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir','LocalCompletedRoot','LocalMusicDownloadRoot')) {

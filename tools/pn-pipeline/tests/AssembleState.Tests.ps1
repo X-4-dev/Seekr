@@ -61,7 +61,7 @@ Describe 'The assemble state file' {
 @{
     Root = '$root'; DownloadSession = 'x'; CompletedPath = '/completed'; MusicDownloadPath = '/music_download'
     PnExePath = 'C:\nope.exe'; PnInputDir = '$(Join-Path $root 'in')'; PnOutputDir = '$(Join-Path $root 'out')'
-    NtfyUrl = 'https://ntfy.sh/x'
+    NtfyUrl = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -Path $cfgPath -Encoding UTF8
         $st = InModuleScope PnPipeline -Parameters @{ p = $cfgPath } {
