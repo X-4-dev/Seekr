@@ -802,13 +802,22 @@ function ConvertFrom-PnManifestTime {
         sweep. Both windows gate destructive work -- one marks albums permanent, the other
         deletes files.
 
-        WHY THE BARE PARSE IS WRONG IN A WAY THE CATCH CANNOT SEE. [datetime]::Parse reads
-        through the machine's culture, and a non-Gregorian one (ar-SA uses UmAlQura) parses
-        a Gregorian ISO-8601 string WITHOUT THROWING and returns a different date. So the
-        catch never fires and the caller gets a wrong window rather than no window -- which
-        is the failure mode this codebase already paid for once in §1a, where PowerShell 7
-        coercing every ISO-ish string to [DateTime] in current culture was the reason the
-        deployment stayed pinned to 5.1.
+        WHY ONE PARSE, HONESTLY. An earlier version of this note claimed the bare
+        [datetime]::Parse was a live culture defect -- that a non-Gregorian culture would
+        return a WRONG date without throwing. MEASURED 2026-09-22 and THAT IS NOT TRUE of
+        this field: CreatedUtc is ISO-8601 with a Z, and .NET's round-trip path parses it
+        identically under ar-SA (whose default calendar IS UmAlQura) as under invariant.
+        Culture never mattered here.
+
+        What was actually wrong was having TWO parses of one field, twelve hundred lines
+        apart, both gating destructive work -- one marking albums permanent, the other
+        deleting files -- and no reason for them to agree beyond someone noticing. That is
+        reason enough; it does not need a defect that is not there.
+
+        The invariant + round-trip form is kept because it is the correct way to read an
+        'o' string and says so at a glance, not because the alternative was breaking.
+        Contrast ConvertFrom-PnLogLine in Logging.ps1, where the stamp is a PLAIN
+        'yyyy-MM-dd HH:mm:ss' and culture genuinely does bite.
 
         TryParse rather than try/catch: a timestamp that cannot be read is a $null answer,
         not an exception, and every caller already treats $null as "I do not know when this

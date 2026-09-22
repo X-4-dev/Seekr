@@ -479,9 +479,16 @@ Describe 'A4b: one manifest-timestamp parse, and it survives a hostile culture' 
         }
     }
 
-    It 'gives the SAME answer under ar-SA, whose calendar is not Gregorian' {
-        # The whole point. [datetime]::Parse without InvariantCulture returns a different
-        # date here and does not throw, which is why the old catch was no protection.
+    It 'gives the same answer under ar-SA, though for this field culture never mattered' {
+        # HONEST ABOUT WHAT THIS PROVES. An earlier version of this test claimed to catch a
+        # live culture defect. MEASURED 2026-09-22: it does not, and CANNOT. CreatedUtc is
+        # ISO-8601 with a Z, and .NET's round-trip path parses it identically under ar-SA
+        # (default calendar UmAlQura) as under invariant -- the mutation that swapped the
+        # culture SURVIVED the full run, correctly, because there is nothing to observe.
+        #
+        # It is kept as a REGRESSION GUARD, not as proof of a fix: if this function is ever
+        # changed to a format-sensitive parse, this is what notices. The real culture
+        # exposure is the plain 'yyyy-MM-dd HH:mm:ss' log stamp -- see LogLine.Tests.ps1.
         InModuleScope PnPipeline {
             $prev = [Threading.Thread]::CurrentThread.CurrentCulture
             try {

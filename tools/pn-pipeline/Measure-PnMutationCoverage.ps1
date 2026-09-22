@@ -505,9 +505,18 @@ $mutations = @(
     # Both destructive windows (Collect's permanence evidence, Housekeep's temp sweep) are
     # bounded by this one function since 2026-09-22. The culture argument is the whole
     # defect: without it a non-Gregorian culture returns a WRONG date and never throws.
-    @{ F=$BT; N='the manifest timestamp is parsed through the machine''s culture'
-       From='    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture,'
-       To  ='    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tNew }
+    # NOT "parsed through the machine's culture" -- that mutation SURVIVED the 266-run and
+    # was right to. MEASURED 2026-09-22: CreatedUtc is ISO-8601 with a Z, and .NET's
+    # round-trip path parses it identically under ar-SA (default calendar UmAlQura) as
+    # under invariant. There is nothing to observe, so no test could ever kill it.
+    # The real culture exposure is the plain log stamp; see the Logging.ps1 mutation.
+    #
+    # What IS load-bearing here is the Kind conversion: Housekeep compares the result
+    # against $f.LastWriteTime, and .NET compares DateTimes by raw ticks REGARDLESS of
+    # Kind, so returning an unconverted value shifts the sweep window by the box's offset.
+    @{ F=$BT; N='the manifest timestamp is returned without normalising its Kind'
+       From='    return $out.ToUniversalTime()'
+       To  ='    return $out'; Tests=$tNew }
     @{ F=$BT; N='an unreadable manifest timestamp becomes a real date instead of $null'
        From='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { return $null }'
        To  ='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { }'; Tests=$tNew }

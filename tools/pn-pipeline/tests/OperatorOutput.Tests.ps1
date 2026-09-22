@@ -91,10 +91,29 @@ Describe 'The operator lines go through one seam' {
         $out | Should -Be ''
     }
 
+    It 'leaves the module flag FALSE after a -Quiet call' {
+        # THE RESTORE, OBSERVED DIRECTLY. The end-to-end test below cannot see it: every
+        # Invoke-PnCommand re-sets the flag on entry, so a leak is invisible through that
+        # door however many calls you make. The mutation that empties the finally SURVIVED
+        # the 266-run for exactly that reason, and §12e's rule applies -- when a mutation
+        # survives an end-to-end test, the answer is usually a unit test.
+        #
+        # It still matters: anything else in the module that ever calls
+        # Write-PnOperatorLine outside Invoke-PnCommand would be silenced for the life of
+        # the process.
+        $cfg = New-PnQuietFixture
+        $flag = InModuleScope PnPipeline -Parameters @{ p = $cfg } {
+            param($p)
+            Invoke-PnCommand -Command 'enable' -ConfigPath $p -Quiet | Out-Null
+            $script:PnQuiet
+        }
+        $flag | Should -BeFalse -Because 'the finally puts it back the way it found it'
+    }
+
     It '-Quiet does not leak into the NEXT call' {
-        # Module-scoped state restored in a finally. Leaving it set would silence an
-        # unrelated later caller -- the invisible cross-call coupling Phase D removed from
-        # the verdict, reintroduced at a different level.
+        # Weaker than it looks, and kept for the contract rather than the mechanism: each
+        # Invoke-PnCommand sets the flag from its own -Quiet on entry, so this would pass
+        # even with no restore at all. The test above is the one that holds the restore.
         $cfg = New-PnQuietFixture
         $out = InModuleScope PnPipeline -Parameters @{ p = $cfg } {
             param($p)

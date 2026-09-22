@@ -122,10 +122,17 @@ Describe 'The timestamp is read invariant, not through the machine culture' {
         $r.Stamp.Minute | Should -Be 30
     }
 
-    It 'gives the SAME answer under ar-SA, whose calendar is not Gregorian' {
-        # The call sites used `[datetime]$f[0]`, which reads through the machine's culture.
-        # Same class as the two CreatedUtc parses (§14k): a non-Gregorian culture converts
-        # a Gregorian string WITHOUT throwing and yields a wrong date, so no catch fires.
+    It 'gives the SAME answer under ar-SA, where this format genuinely does bite' {
+        # MEASURED 2026-09-22: under ar-SA (default calendar UmAlQura) a culture-sensitive
+        # parse of 'yyyy-MM-dd HH:mm:ss' FAILS -- 2026 is outside UmAlQura's range. It does
+        # NOT return a wrong date, which is what an earlier version of this comment claimed.
+        #
+        # Failure is the point, because of HOW the old readers parsed: `[datetime]$f[0]` is
+        # a CAST, not a TryParse, so it THROWS -- and pn-control.ps1 did it unguarded inside
+        # the status renderer, where one unreadable stamp took the whole render down.
+        #
+        # Unlike the CreatedUtc field (ReviewFixes A4b), this exposure is real: an ISO-8601
+        # string with a Z parses culture-independently, a plain stamp does not.
         $r = InModuleScope PnPipeline {
             $prev = [Threading.Thread]::CurrentThread.CurrentCulture
             try {

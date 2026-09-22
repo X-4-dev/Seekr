@@ -64,10 +64,21 @@ function ConvertFrom-PnLogLine {
         to do with a line that does not fit. A seventh field would have meant finding all
         six; a reordering would have been silent at every one of them.
 
-        THE STAMP IS PARSED INVARIANT AND EXACT, which the call sites were not. They used
-        `[datetime]$f[0]`, which reads through the machine's culture: the same class of
-        defect as the two CreatedUtc parses (§14k), where a non-Gregorian culture converts a
-        Gregorian string without throwing and yields a WRONG date rather than an error.
+        THE STAMP IS PARSED INVARIANT AND EXACT, which the call sites were not -- and here,
+        unlike the CreatedUtc field, culture GENUINELY BITES.
+
+        MEASURED 2026-09-22 under ar-SA, whose default calendar is UmAlQura: a
+        culture-sensitive parse of 'yyyy-MM-dd HH:mm:ss' FAILS outright (2026 is outside
+        UmAlQura's range), while the same parse of an ISO-8601 'o' string with a Z succeeds
+        normally. So this format is exposed and CreatedUtc never was.
+
+        Failure, NOT a wrong date -- a claim this file previously made and that does not
+        hold. It matters because of HOW the old readers parsed: `[datetime]$f[0]` is a CAST,
+        not a TryParse, so on such a box it THROWS. pn-control.ps1 did that unguarded
+        inside the status renderer, where one unreadable stamp would have taken the whole
+        render down with it. That is the defect this closes; a returned $null the callers
+        already handle is the improvement.
+
         Write-PnLog writes 'yyyy-MM-dd HH:mm:ss' and nothing else, so an exact parse is both
         stricter and correct; a plain invariant TryParse is kept as a fallback so a line
         from some older writer is still read rather than dropped.
