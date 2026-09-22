@@ -1220,7 +1220,16 @@ function Invoke-PnCollectPhase {
             try { $since = [datetime]::Parse([string]$Manifest.CreatedUtc, [Globalization.CultureInfo]::InvariantCulture,
                                              [Globalization.DateTimeStyles]::RoundtripKind) } catch { $since = $null }
         }
-        $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since
+        # NO BATCH START TIME, NO EVIDENCE. Without a window every event in the log tail --
+        # including a decode failure from a batch months ago, against an album since
+        # re-downloaded and staged to the same path -- could mark an album permanent, which
+        # deletes it. Get-PnAppFailureIndex with no -Since is for unit callers supplying
+        # their own text; the deleting path does not get to guess. Same rule, and the same
+        # words, as Invoke-PnAppTempSweep's "no batch start time, so nothing is provably
+        # stale": Collect simply behaves as it did before this feature existed.
+        if ($null -ne $since) {
+            $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since
+        }
     }
     catch { $pnFailures = $null }
 
@@ -1732,7 +1741,17 @@ function Invoke-PnHousekeepPhase {
     try {
         $since = $null
         if ($Manifest.CreatedUtc) {
-            try { $since = ([datetime]::Parse([string]$Manifest.CreatedUtc)).ToLocalTime() } catch { $since = $null }
+            # INVARIANT AND ROUND-TRIPPED, exactly as Collect reads the same field. A plain
+            # [datetime]::Parse reads an ISO-8601 string through the machine's culture, and a
+            # non-Gregorian culture converts it without throwing -- so the catch never fires
+            # and the sweep gets a WRONG window rather than no window. Compared against
+            # $f.LastWriteTime, which is local, so the result is converted rather than
+            # assumed. §1a is this codebase's own lesson on reading timestamps by type.
+            try {
+                $since = ([datetime]::Parse([string]$Manifest.CreatedUtc,
+                                            [Globalization.CultureInfo]::InvariantCulture,
+                                            [Globalization.DateTimeStyles]::RoundtripKind)).ToLocalTime()
+            } catch { $since = $null }
         }
         $t = Invoke-PnAppTempSweep -Config $Config -OlderThan $since
         if ($t.Swept -gt 0) {
@@ -1874,6 +1893,12 @@ function Move-PnAlbumToFailed {
             (Get-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease) -lt 1) {
             Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease | Out-Null
         }
+        # THESE TWO LINES ARE ADJACENT ON PURPOSE, and the gap between them is load-bearing.
+        # Test-PnAttemptReasonRepeated takes no arguments: it reports on the attempt THIS
+        # call just recorded, through $script:PnLastAttemptReasonRepeated. Any Add-PnAttempt
+        # inserted between here and the check below silently rewrites the answer -- and the
+        # answer decides whether an album is marked permanent and destroyed. Keep them
+        # together, or give Test-PnAttemptReasonRepeated the key and reason explicitly.
         $attempts = Add-PnAttempt -Config $Config -Key $qKey -Phase 'quarantine' -Release $qRelease -Reason $Reason
 
         # AN IDENTICAL REASON TWICE IS EVIDENCE, and acting on it is the general form of the

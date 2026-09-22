@@ -104,7 +104,16 @@ function Get-PnAppFailureIndex {
           Read       whether a log was found and parsed at all
 
         -Since bounds it to this batch. An event older than the batch describes a previous
-        run and must not condemn an album this one merely failed to master.
+        run and must not condemn an album this one merely failed to master. An event whose
+        SystemTime is missing or unparseable is treated as OUT of window for the same
+        reason: its time cannot be established, so it cannot be shown to belong to this
+        batch, and the burden of proof sits on the side that deletes.
+
+        PASSING NO -Since MEANS NO WINDOW, so every event in the log is eligible. That is
+        for unit callers that supply their own -Text. The production caller
+        (Invoke-PnCollectPhase) does NOT consult this index at all when it cannot establish
+        the batch's start time -- the same rule Invoke-PnAppTempSweep states as "no batch
+        start time, so nothing is provably stale".
 
         ONLY THE CLASSES THAT REPRODUCE. MixedInKey "unable to decode" and TagLib's corrupt
         file are properties of the file. DirectShow COMExceptions are NOT included: graph
@@ -121,8 +130,16 @@ function Get-PnAppFailureIndex {
 
     $index = [PSCustomObject]@{ Files = @{}; Licensing = $false; Read = $false }
 
+    # $PSBoundParameters, NOT a $null test on $Text. A [string]-typed parameter COERCES
+    # $null to the empty string -- at the default, and even when $null is passed explicitly,
+    # and [AllowNull()] does not change it. So `if ($null -eq $Text)` is never true, and
+    # this function silently never opened the log: every caller but a test got an empty
+    # index, the feature was inert in production, and the whole suite passed because every
+    # test injects -Text. MEASURED 2026-09-22 by running Collect end to end and finding
+    # Read=False with the log present and PnErrorLogPath set.
+    # Add-PnAttempt -Reason uses this same idiom, for this same reason.
     $raw = $Text
-    if ($null -eq $raw) {
+    if (-not $PSBoundParameters.ContainsKey('Text')) {
         $p = Get-PnAppErrorLogPath -Config $Config
         if ([string]::IsNullOrWhiteSpace($p)) { return $index }
         $raw = Read-PnAppErrorTail -Path $p
@@ -133,17 +150,28 @@ function Get-PnAppFailureIndex {
     foreach ($m in [regex]::Matches($raw, '<E2ETraceEvent.*?</E2ETraceEvent>', 'Singleline')) {
         $t = $m.Value
 
+        # AN EVENT WHOSE TIME CANNOT BE ESTABLISHED IS OUT OF WINDOW, never in it.
+        #
+        # Both failure branches below USED to fall through to keeping the event, which is
+        # the wrong way round for a path that ends in `-Permanent` and a deleted album. An
+        # unreadable timestamp is absence of evidence, and absence of evidence must not
+        # condemn: the file's own contract is that the log only ever ADDS a permanent
+        # verdict, and adding one on an event that might predate the batch breaks the very
+        # thing -Since exists for -- "an event older than the batch describes a previous
+        # run and must not condemn an album this one merely failed to master."
+        #
+        # It is not academic, because the STAGED PATH is the join key. An album that failed
+        # to decode in an earlier batch, was re-downloaded, and is staged to the same path
+        # would be condemned on its first attempt on the strength of the old run's event.
         if ($null -ne $Since) {
             $ts = [regex]::Match($t, 'SystemTime="([^"]+)"')
-            if ($ts.Success) {
-                $when = [datetime]::MinValue
-                # Round-trip, invariant: the attribute is ISO-8601 UTC and must not be read
-                # through the machine's culture. See the ConvertFrom-Json datetime note.
-                if ([datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
-                                         [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) {
-                    if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
-                }
-            }
+            if (-not $ts.Success) { continue }
+            $when = [datetime]::MinValue
+            # Round-trip, invariant: the attribute is ISO-8601 UTC and must not be read
+            # through the machine's culture. See the ConvertFrom-Json datetime note.
+            if (-not [datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }
+            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
         }
 
         if ($t -match 'LicensingService|CheckLicense') { $index.Licensing = $true }

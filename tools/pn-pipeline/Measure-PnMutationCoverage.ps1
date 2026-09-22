@@ -2,17 +2,46 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **213 mutations across 18 files** at 2.45.0 -- Quarantine,
-        Phases, Transfer, ClaimFlow, Start-PnPipeline, Disk, Claims, Batch, Config,
-        Invoke-PnCommand, Albums, Budget, Verify, State, AssembleState, ConfigReload,
-        pn-control.ps1 and Reconnect-PnConsole.ps1. It began as disk-headroom,
-        quarantine-retry and condemned-sweep only, and that description outlived the truth
-        by some margin; if you add mutations for another file, say so here.
+        SCOPE, kept honest: **235 mutations across 24 files** at 2.45.0, heaviest first --
+        Quarantine 32, Phases 28, Transfer 25, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
+        Batch 11, Reconnect-PnConsole 10, Claims 9, Config 7, Budget 7, pn-control 7,
+        Invoke-PnCommand 6, PnErrors 6, ConfigReload 6, State 5, Albums 5, AssembleState 4,
+        ClaimsLocal 4, PnTemp 4, ClaimsRemote 3, Verify 2, Progress 1,
+        Register-PnReconnectTask 1.
 
-        KNOWN BLIND SPOT: `Private\ClaimsLocal.ps1` and `Private\ClaimsRemote.ps1` have no
-        mutations at all. They are the two hand-kept parallel implementations of the same
-        13 claim methods, so a divergence between them is exactly what nothing here would
-        catch -- and `ClaimContract.Tests.ps1` checks only that the methods EXIST on both.
+        It began as disk-headroom, quarantine-retry and condemned-sweep only, and that
+        description outlived the truth by some margin; the replacement then said "213
+        across 18" and later "231 across 22", and both were also wrong. DO NOT TRUST THIS
+        PARAGRAPH -- `-CheckAnchors` prints the true total in a second, and counting by
+        RESOLVED PATH (not by variable, see the aliases below) gives the file count. If you
+        add mutations for another file, say so here.
+
+        THE CLAIM SEAMS, and a correction. `Private\ClaimsLocal.ps1` and
+        `Private\ClaimsRemote.ps1` are the two hand-kept parallel implementations of the
+        same 13 claim methods, so a divergence between them is the one thing a
+        presence-only contract test cannot catch. This docstring, and the 2026-09-21
+        review that quoted it, both said they had "zero mutations". THAT WAS NEVER TRUE:
+        each already had exactly one, under $LO and $CR. 2.45.0 added three more to
+        ClaimsLocal and two to ClaimsRemote, so the real figures are FOUR and THREE.
+
+        WATCH THE ALIASES -- they are why the false claim survived. $LO and $CLO are both
+        `Private\ClaimsLocal.ps1`; $CR and $CRE are both `Private\ClaimsRemote.ps1`.
+        Grepping for one name finds half the mutations for that file. Count by resolved
+        PATH, not by variable, or better: collapse the pairs next time this file is
+        touched. The new ones are killed by `tests\ClaimSeamParity.Tests.ps1`, which
+        asserts the two seams AGREE rather than merely both having the methods
+        (`ClaimContract.Tests.ps1` checks only existence, and is kept for that).
+
+        REMAINING BLIND SPOTS -- module files with ZERO mutations, listed so they are not
+        rediscovered one at a time: Fleet, Notify, PnUi, PnWorker, Atomic, CollisionRate,
+        Heartbeat, Logging, PnAppConfig, Prune and VerifyTransfer. Progress has exactly one,
+        covering its idle view and nothing else.
+
+        Fleet is the one worth doing next: it is 552 lines, wholly unreviewed as of the
+        2026-09-21 review, and every fleet phase has shipped a defect. PnUi and PnWorker are
+        NOT worth chasing -- they are the Windows-bound interop that cannot be unit-tested
+        (6.8% and 65.6% line coverage), and their safety net is the operator-run probes
+        (`diagnose-clicks.ps1`, `Test-PnUnattendedDesktop.ps1`), not this harness.
 
     .DESCRIPTION
         A GREEN TEST THAT HAS NEVER BEEN RED IS AN ASSERTION ABOUT NOTHING.
@@ -232,14 +261,38 @@ $mutations = @(
 
     # ---------------------------------------------------------- PnErrors.ps1 (2.45.0)
     @{ F=$PE; N='PN error index ignores the batch window'
-       From='                    if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
-       To  ='                    if ($false) { continue }'; Tests=$tNew }
+       From='            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
+       To  ='            if ($false) { continue }'; Tests=$tNew }
+    # The two branches that used to fall through to KEEPING the event. Each is the whole
+    # defect found reviewing this branch on 2026-09-22: on a path that ends in -Permanent
+    # and a deleted album, an unreadable time must read as "not in this batch".
+    @{ F=$PE; N='an event with no SystemTime is kept rather than skipped'
+       From='            if (-not $ts.Success) { continue }'
+       To  ='            if (-not $ts.Success) { $null = $ts }'; Tests=$tNew }
+    @{ F=$PE; N='an event whose SystemTime will not parse is kept rather than skipped'
+       From='                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }'
+       To  ='                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { $null = $when }'; Tests=$tNew }
+    # THE ONE THAT MADE THE WHOLE FEATURE INERT. `if ($null -eq $Text)` is never true,
+    # because a [string]-typed parameter coerces $null to '' -- so the log was never opened
+    # outside a test that injected -Text, and the entire suite passed. Killed by the
+    # end-to-end Collect cases, which are the only ones that do NOT inject it.
+    @{ F=$PE; N='PN error index never opens the log (the $null-vs-bound-parameter trap)'
+       From="    if (-not `$PSBoundParameters.ContainsKey('Text')) {"
+       To  ="    if (`$null -eq `$raw) {"; Tests=$tNew }
     @{ F=$PE; N='PN failures not scoped to the album that owns them'
        From='        if ($k.StartsWith($prefix)) {'
        To  ='        if ($true) {'; Tests=$tNew }
     @{ F=$PE; N='DirectShow COMException treated as a permanent file fault'
        From="        if (`$t -match 'CorruptFileException') {"
        To  ="        if (`$t -match 'CorruptFileException|COMException') {"; Tests=$tNew }
+
+    # The caller-side half of the same defect: Collect passing a $null window, which means
+    # no window at all, so an event of any age could condemn.
+    @{ F=$P; N='Collect consults PN''s log even with no batch window'
+       From='        if ($null -ne $since) {
+            $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since
+        }'
+       To  ='        $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since'; Tests=$tNew }
 
     # ---------------------------------------------------------- State.ps1 (2.45.0)
     @{ F=$ST; N='repeat-reason detection ignores the previous reason'
@@ -660,7 +713,14 @@ if ($Only) {
     Write-Host ("== {0} test(s) killed by at least one mutation; the unkillable-tests report is skipped under -Only ==" -f $killed.Count)
 }
 else {
-    Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
+    # TWO POPULATIONS, SO SAY WHICH. $all is discovered from $tests alone; $killed
+    # accumulates across EVERY mutation, including the dozen per-mutation suites ($tShell,
+    # $tRemote, $tBudget, $tParity, $tNew ...) that deliberately do not join $tests. Printed
+    # as one ratio these read as "286 of 99", which is impossible and makes a reader
+    # distrust the tool. The unkillable report below is scoped to $all and is unaffected.
+    $inAll = @($all | Where-Object { $killed.ContainsKey($_) }).Count
+    Write-Host ("== tests in `$tests: {0}, of which killed by at least one mutation: {1} ==" -f $all.Count, $inAll)
+    Write-Host ("== distinct tests killed across ALL suites, including the per-mutation ones: {0} ==" -f $killed.Count)
     Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
     if ($never.Count -eq 0) { Write-Host '  (none)' }
     else { $never | ForEach-Object { Write-Host "  - $_" } }

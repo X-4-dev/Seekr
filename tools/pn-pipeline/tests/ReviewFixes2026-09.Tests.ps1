@@ -482,11 +482,167 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
         }
     }
 
+    # THE WINDOW MUST FAIL TOWARDS SAFETY, and until 2026-09-22 it did not: both branches
+    # of the -Since guard fell through to KEEPING the event, so an unreadable timestamp was
+    # treated as evidence that happened to be in window. On a path that marks albums
+    # -Permanent -- and deletes them -- that is the wrong way round. The pre-existing case
+    # above only ever fed a well-formed timestamp, so the working branch satisfied both the
+    # test and its mutation, and the broken branches were never executed.
+    It 'treats an event with an UNPARSEABLE timestamp as OUT of window' {
+        InModuleScope PnPipeline {
+            $t = "<E2ETraceEvent><System><TimeCreated SystemTime=`"not-a-date`" /></System>" +
+                 "<ApplicationData><TraceData><DataItem>Platinum_Notes.Audio.MixedInKeyException: " +
+                 "Unable to decode audio file: C:\pn\in\_src_s\Artist\Album\09 - Immerse.flac" +
+                 "</DataItem></TraceData></ApplicationData></E2ETraceEvent>"
+            $ix = Get-PnAppFailureIndex -Config @{} -Text $t -Since ([datetime]'2026-09-01T00:00:00Z')
+            @($ix.Files.Keys).Count |
+                Should -Be 0 -Because 'a time that cannot be established cannot place the event in this batch'
+        }
+    }
+
+    It 'treats an event with NO SystemTime at all as OUT of window' {
+        InModuleScope PnPipeline {
+            $t = "<E2ETraceEvent><System></System><ApplicationData><TraceData><DataItem>" +
+                 "Platinum_Notes.Audio.MixedInKeyException: Unable to decode audio file: " +
+                 "C:\pn\in\_src_s\Artist\Album\09 - Immerse.flac" +
+                 "</DataItem></TraceData></ApplicationData></E2ETraceEvent>"
+            $ix = Get-PnAppFailureIndex -Config @{} -Text $t -Since ([datetime]'2026-09-01T00:00:00Z')
+            @($ix.Files.Keys).Count | Should -Be 0 -Because 'absence of evidence must not condemn'
+        }
+    }
+
+    It 'still indexes a well-formed event inside the window, so the guard is not just OFF' {
+        InModuleScope PnPipeline -Parameters @{ t = $script:decode } {
+            param($t)
+            $ix = Get-PnAppFailureIndex -Config @{} -Text $t -Since ([datetime]'2026-09-01T00:00:00Z')
+            @($ix.Files.Keys).Count |
+                Should -Be 1 -Because 'the two tests above must not be passing because nothing is ever indexed'
+        }
+    }
+
     It 'does NOT treat a DirectShow COMException as permanent' {
         InModuleScope PnPipeline -Parameters @{ t = $script:dshow } {
             param($t)
             @((Get-PnAppFailureIndex -Config @{} -Text $t).Files.Keys).Count |
                 Should -Be 0 -Because 'graph construction fails transiently, and this path deletes albums'
+        }
+    }
+
+    # THE SAME FAILURE ONE LEVEL UP. Collect resolves the window from $Manifest.CreatedUtc
+    # and used to call the index with whatever came out -- including $null, which means NO
+    # window, so every event in the 4MB tail became eligible to mark an album permanent.
+    # The unit guard above cannot see this: it is the CALLER that decides there is no window.
+    Context 'Collect will not consult the log without a batch window' {
+        BeforeEach {
+            $script:root = Join-Path $TestDrive ('w' + [guid]::NewGuid().ToString('N').Substring(0,8))
+            $script:comp = Join-Path $script:root 'completed'
+            $script:cfg = @{
+                Root                   = $script:root
+                BatchesDir             = (Join-Path $script:root 'batches')
+                FailedDir              = (Join-Path $script:root 'failed')
+                StateDir               = (Join-Path $script:root 'state')
+                LogDir                 = (Join-Path $script:root 'logs')
+                PnInputDir             = (Join-Path $script:root '2process')
+                PnOutputDir            = (Join-Path $script:root 'processed')
+                LocalCompletedRoot     = $script:comp
+                LocalMusicDownloadRoot = (Join-Path $script:root 'music_download')
+                PnErrorLogPath         = (Join-Path $script:root 'pnlog.xml')
+                BatchTargetTracks      = 500
+                BatchMaxGB             = 60
+                MaxTransientAttempts   = 5
+                DiskMarginGB           = 0
+                StallTimeoutSeconds    = 5
+                PnBatchCeilingHours    = 1
+                LogRetentionDays       = 30
+                SummaryTime            = '08:00'
+                NtfyUrl                = 'https://ntfy.sh/x'
+            }
+            foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir','LocalMusicDownloadRoot')) {
+                New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null
+            }
+            # TWO albums, and the second one is not decoration. Collect returns 'systemic'
+            # -- "no outputs found under ..." -- as soon as the WHOLE batch produced
+            # nothing, and returns before it reaches the per-album diagnosis. A one-album
+            # fixture therefore never executes the code under test here, and a Permanent
+            # assertion against it passes on a $null entry. 'Good' keeps its output so the
+            # batch is not empty; 'Bad' is the one that goes short.
+            foreach ($n in @('Good','Bad')) {
+                $d = Join-Path $script:comp "Artist\$n"
+                New-Item -ItemType Directory -Path $d -Force | Out-Null
+                'a' | Set-Content (Join-Path $d '01.flac') -NoNewline
+            }
+        }
+
+        # Both cases drive Assemble..Collect and write a decode-failure log naming this
+        # album's REAL staged file, discovered after Stage rather than hard-coded: the
+        # staging path is source-scoped, and a literal would test the fixture instead of
+        # the code.
+
+        BeforeAll {
+            # Drives Assemble..Collect against the fixture and returns what Collect decided.
+            # $Stamp '' blanks CreatedUtc to simulate a manifest whose start time cannot be
+            # established; $Age sets the log event's timestamp.
+            #
+            # HELD AS TEXT AND REBUILT INSIDE THE MODULE, not passed in as a scriptblock. A
+            # scriptblock carries the session state it was DEFINED in, so one created out
+            # here cannot see New-PnTransfer or any other module-private function, however
+            # it is invoked. [scriptblock]::Create inside InModuleScope binds it to the
+            # module instead.
+            $script:DriveText = @'
+                param($c, $Stamp, $Age)
+                Mock Invoke-RestMethod { }
+                $t = New-PnTransfer -Config $c -Kind 'Local'
+                $w = New-PnWorker   -Config $c -Kind 'Mock'
+                $a = Invoke-PnAssemblePhase -Config $c -Transfer $t -Now (Get-Date)
+                Invoke-PnPullPhase  -Config $c -Transfer $t -Manifest $a.Manifest | Out-Null
+                Invoke-PnStagePhase -Config $c -Manifest $a.Manifest              | Out-Null
+
+                # The staged file belonging to BAD, by path, not by position.
+                $staged = @(Get-ChildItem -LiteralPath $c.PnInputDir -File -Recurse |
+                            Where-Object { $_.FullName -like '*\Bad\*' })[0].FullName
+                Set-Content -LiteralPath $c.PnErrorLogPath -Value (
+                    "<E2ETraceEvent><System><TimeCreated SystemTime=`"$Age`" /></System>" +
+                    "<ApplicationData><TraceData><DataItem>Platinum_Notes.Audio.MixedInKeyException: " +
+                    "Unable to decode audio file: $staged</DataItem></TraceData></ApplicationData></E2ETraceEvent>")
+
+                Invoke-PnProcessPhase -Config $c -Worker $w -Manifest $a.Manifest | Out-Null
+                # Only BAD goes short. GOOD keeps its output, so the batch as a whole
+                # produced something and Collect does not short-circuit to 'systemic'.
+                Get-ChildItem -LiteralPath $c.PnOutputDir -File -Recurse |
+                    Where-Object { $_.FullName -like '*\Bad\*' } | Remove-Item -Force
+
+                if ($null -ne $Stamp) { $a.Manifest.CreatedUtc = $Stamp }
+                $r = Invoke-PnCollectPhase -Config $c -Manifest $a.Manifest
+                $e = @(Get-PnQuarantineEntry -Config $c)
+                [PSCustomObject]@{
+                    Outcome   = [string]$r.Outcome
+                    Count     = $e.Count
+                    Permanent = $(if ($e.Count -gt 0) { [bool]$e[0].Permanent } else { $null })
+                    Reason    = $(if ($e.Count -gt 0) { [string]$e[0].Reason } else { '' })
+                }
+'@
+        }
+
+        It 'a manifest with NO CreatedUtc quarantines, but NOT permanently' {
+            $v = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; d = $script:DriveText } {
+                param($c, $d)
+                & ([scriptblock]::Create($d)) $c '' '2026-01-01T00:00:00.0000000Z'
+            }
+            # ASSERT THE ENTRY EXISTS FIRST. Without this the Permanent check passes on a
+            # $null from an empty collection, which is how the first draft of this test
+            # "passed" while Collect was returning 'systemic' and quarantining nothing.
+            $v.Count     | Should -Be 1 -Because 'Bad went short, so Collect must have quarantined exactly it'
+            $v.Permanent | Should -BeFalse -Because 'with no window, an event of any age could condemn'
+        }
+
+        It 'but WITH a CreatedUtc it still condemns on an in-window event, so the guard is not just OFF' {
+            $v = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; d = $script:DriveText } {
+                param($c, $d)
+                & ([scriptblock]::Create($d)) $c $null ((Get-Date).ToUniversalTime().AddMinutes(1).ToString('o'))
+            }
+            $v.Count     | Should -Be 1
+            $v.Permanent | Should -BeTrue -Because 'PN named a file of this album inside this batch'
+            $v.Reason    | Should -Match 'Platinum Notes reported'
         }
     }
 
