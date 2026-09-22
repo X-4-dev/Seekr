@@ -321,32 +321,24 @@ function Format-PnBudgetText {
     return ("{0} of {1} batch(es) remaining" -f $Remaining, $Allotted)
 }
 
+# THE PROCESS MODEL NOW LIVES IN THE MODULE (Private/WatcherProcess.ps1, Phase C of the
+# 2026-09-21 review). These two are thin shims over it, kept so the ~10 call sites below
+# read unchanged.
+#
+# The command-line SHAPE rule, the $PID exclusion and the `return ,$found` array-unroll
+# trap all moved with it, and are now asserted by tests\WatcherProcess.Tests.ps1 -- they
+# were learned here from measured defects and, while they lived here, were covered by
+# nothing.
+#
+# VERIFIED that the comma-return survives `& $module { ... }`: an empty result still
+# reports .Count 0 and a single watcher still reports 1, which is the whole reason the
+# comma is there. Do NOT wrap either call in @() -- see the note in Get-PnProcessView.
 function Get-PnWatcherProcess {
-    # The watcher is `powershell.exe ... -File "...\pn-pipeline.ps1" run`, so match that
-    # SHAPE, not the bare string.
-    #
-    # MEASURED: a loose `-like '*pn-pipeline.ps1*'` also matches any shell whose own
-    # command line merely mentions the script -- including the one running THIS script,
-    # which reported a watcher that did not exist. Hence both guards:
-    #   - $PID excluded, because `.\pn-control.ps1` runs inside the caller's shell
-    #   - `-File <path> run` adjacency, so a -Command block quoting the name does not match
-    #
-    # A watcher started by calling Start-PnPipeline directly will NOT match; that is a
-    # deliberate manual mode, not something this script manages.
-    $shape = '-File\s+"?[^"]*pn-pipeline\.ps1"?\s+run(\s|$)'
-    $found = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $shape })
-
-    # `return ,@(...)`, NOT `return @(...)`. MEASURED: returning a one-element array
-    # unrolls it to a bare CimInstance, and `.Count` on a CimInstance is $null -- the CIM
-    # property adapter answers for unknown names -- not 1. So `(Get-PnWatcherProcess).Count
-    # -gt 0` was FALSE with exactly one watcher running, and `start` could never see it.
-    # Same trap the pipeline itself hit with Get-PnAlbumChunk.
-    return ,$found
+    & $script:pnModule { param($selfPid) Get-PnWatcherProcess -SelfPid $selfPid } $PID
 }
 
 function Get-PnTaskInfo {
-    try { Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop } catch { $null }
+    & $script:pnModule { param($n) Get-PnWatcherTaskInfo -TaskName $n } $TaskName
 }
 
 function Get-PnLogPath {

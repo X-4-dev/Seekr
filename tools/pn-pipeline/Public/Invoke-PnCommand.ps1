@@ -22,7 +22,24 @@ function Invoke-PnCommand {
         # pn-control.ps1 stop -- mean the same thing by an unqualified stop.
         [ValidateSet('batch', 'phase')][string]$DrainMode = 'batch',
         # The tests drive these commands through the Local seam; production is WinScp.
-        [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp'
+        [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp',
+        # status only: also look at the watcher PROCESS and the scheduled task.
+        #
+        # OPT-IN, DELIBERATELY, for a correctness reason before a cost one.
+        # Get-ScheduledTaskInfo reads the machine's real task store, so a status call would
+        # answer differently on a box where 'PnPipeline' happens to be registered -- which
+        # is every developer box that has ever run Register-PnScheduledTask.ps1. Folding it
+        # into every call would make ~95 test files environment-dependent.
+        # The cost is the smaller reason: MEASURED 32ms for the process query and 106ms for
+        # the task lookup, the ABSENT case being the slow one because it throws.
+        # Without this switch the Watcher* fields are $null, meaning NOBODY LOOKED -- never
+        # $false, which would mean "looked, and it is dead".
+        [switch]$IncludeProcess,
+        # status -IncludeProcess only: the seams, so the process model can be driven
+        # without a real watcher or a real scheduled task. See Private/WatcherProcess.ps1.
+        [string]$TaskName = 'PnPipeline',
+        [Parameter()][AllowNull()][scriptblock]$ListProcesses = $null,
+        [Parameter()][AllowNull()][scriptblock]$GetTask = $null
     )
 
     $Config = Get-PnConfig -Path $ConfigPath
@@ -328,6 +345,16 @@ function Invoke-PnCommand {
             # with no batch is idle, and they must say the same thing.
             $asm = Read-PnAssembleState -Config $Config
 
+            # THE PROCESS, when asked for. Every field stays $null when it was not asked,
+            # because "nobody looked" and "looked, and the watcher is dead" are different
+            # answers and collapsing them is the blind spot this whole phase exists to
+            # close: Enabled = True with a dead watcher looks exactly like a healthy idle
+            # pipeline.
+            $pv = $null
+            if ($IncludeProcess) {
+                $pv = Get-PnProcessView -TaskName $TaskName -ListProcesses $ListProcesses -GetTask $GetTask
+            }
+
             return [PSCustomObject]@{
                 AssembleOutcome    = $(if ($asm) { [string]$asm.Outcome } else { '' })
                 AssembleKey        = $(if ($asm) { [string]$asm.Key } else { '' })
@@ -350,6 +377,13 @@ function Invoke-PnCommand {
                 Failed      = $failed.Count
                 Abandoned   = $abandoned.Count
                 AbandonedBatches = $abandoned
+                # $null here means NOT ASKED (see -IncludeProcess), not "no watcher".
+                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $null })
+                WatcherCount   = $(if ($pv) { $pv.WatcherCount }   else { $null })
+                WatcherPid     = $(if ($pv) { $pv.WatcherPid }     else { $null })
+                TaskRegistered = $(if ($pv) { $pv.TaskRegistered } else { $null })
+                TaskLastResult = $(if ($pv) { $pv.TaskLastResult } else { $null })
+                TaskLastRunUtc = $(if ($pv) { $pv.TaskLastRunUtc } else { $null })
             }
         }
     }

@@ -140,6 +140,10 @@ $CRE = Join-Path $mod 'Private\ClaimsRemote.ps1'
 $PT  = Join-Path $mod 'Private\PnTemp.ps1'
 $PE  = Join-Path $mod 'Private\PnErrors.ps1'
 $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
+# The module's model of the watcher PROCESS (Phase C, 2026-09-22). The shape rule, the
+# $PID exclusion and the array-unroll trap all moved here out of pn-control.ps1, where
+# they were learned from measured defects and covered by nothing.
+$WP = Join-Path $mod 'Private\WatcherProcess.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -169,6 +173,8 @@ $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
 $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
 # Pull's verification half, driven against a fake session (2026-09-22).
 $tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
+# Phase C: the module's watcher-process model.
+$tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
 # The singular WinSCP PullAlbum/PushAlbum, same day, same reason.
 $tWinScpVerify = @(Join-Path $mod 'tests\WinScpAlbumVerify.Tests.ps1')
 # One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
@@ -208,7 +214,13 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG 2>$null)
+# EVERY MUTATED FILE BELONGS HERE. $PT and $PE were mutated but not dirty-checked from
+# 2.45.0 until 2026-09-22, which quietly voided this guard's promise for them: an
+# uncommitted change to PnErrors.ps1 did not block a run, and a crash mid-run could not be
+# undone with git. Keep this list and the $orig list below in step -- an omission from
+# EITHER is silent, and from $orig it also makes every anchor in that file report 0
+# matches, which reads exactly like a mutation that cannot be expressed.
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -223,7 +235,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -373,6 +385,29 @@ $mutations = @(
             }'; Tests=$tWinScpVerify }
 
     # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ------------------------------------------------ WatcherProcess.ps1 (Phase C, 2026-09-22)
+    # Three of these reproduce defects MEASURED in pn-control.ps1 before the model moved.
+    @{ F=$WP; N='the watcher shape matches any command line MENTIONING the script'
+       From="`$script:PnWatcherCommandShape = '-File\s+`"?[^`"]*pn-pipeline\.ps1`"?\s+run(\s|`$)'"
+       To  ="`$script:PnWatcherCommandShape = 'pn-pipeline\.ps1'"; Tests=$tWatcherProc }
+    @{ F=$WP; N='the watcher search does not exclude the calling process'
+       From='        $_.ProcessId -ne $SelfPid -and [string]$_.CommandLine -match $shape'
+       To  ='        [string]$_.CommandLine -match $shape'; Tests=$tWatcherProc }
+    @{ F=$WP; N='one watcher unrolls to a bare object whose .Count is $null'
+       From='    return ,$found'
+       To  ='    return $found'; Tests=$tWatcherProc }
+    @{ F=$WP; N='the process view wraps the comma-return in @(), so NO watcher reads as one'
+       From='    $procs = Get-PnWatcherProcess -SelfPid $SelfPid -ListProcesses $ListProcesses'
+       To  ='    $procs = @(Get-PnWatcherProcess -SelfPid $SelfPid -ListProcesses $ListProcesses)'; Tests=$tWatcherProc }
+    @{ F=$WP; N='an unregistered task reports as registered'
+       From='        TaskRegistered = ($null -ne $ti)'
+       To  ='        TaskRegistered = $true'; Tests=$tWatcherProc }
+    # "nobody looked" must not read as "looked, and it is dead" -- the blind spot Phase C
+    # exists to close, stated at the one place a renderer would consume it.
+    @{ F=$I; N='status reports a DEAD watcher when it was never asked to look'
+       From='                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $null })'
+       To  ='                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $false })'; Tests=$tWatcherProc }
+
     # ---------------------------------------------------------- Batch.ps1: the shared timestamp parse
     # Both destructive windows (Collect's permanence evidence, Housekeep's temp sweep) are
     # bounded by this one function since 2026-09-22. The culture argument is the whole
