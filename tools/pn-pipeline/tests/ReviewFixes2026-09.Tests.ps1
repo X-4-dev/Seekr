@@ -76,14 +76,16 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
         }
     }
 
-    It 'Invoke-PnPullFailure CLEARS the counter when it gives up on the album' {
+    It 'Invoke-PnPullFailure CLEARS the counter when the album is MOVED OFF the source' {
         <#
             The fix itself, not the mechanism it uses. Written after a mutation that deleted
             the Clear-PnAttempt from the give-up path SURVIVED the first version of these
             tests, which only ever exercised Clear-PnAttempt directly.
 
-            Driven down the no-claiming-transfer branch ("Album unpullable, skipping"),
-            which needs no claim seam at all.
+            Driven down the .pn-failed branch -- a claiming seam, plus evidence that the
+            link works (another album from this source committed in the batch) -- because
+            that is the ONLY branch on which the album actually leaves CompletedPath. See
+            the sibling test below for why the other two must keep their counter.
         #>
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)
@@ -91,13 +93,26 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
             New-Item -ItemType Directory -Path $c.BatchesDir -Force | Out-Null
 
             $album = [PSCustomObject]@{ RelPath = 'Artist\Album'; Source = 'stack1'
-                                        TrackCount = 12; Bytes = 1234; Status = 'pending' }
-            $man   = [PSCustomObject]@{ BatchId = '2026-09-21T0001'; Phase = 'assembled'; Albums = @($album) }
+                                        TrackCount = 12; Bytes = 1234; Status = 'pending'
+                                        ClaimSlot = 'a0001' }
+            # The evidence that makes this a FailAlbums (move) rather than a ReleaseAlbums.
+            $ok    = [PSCustomObject]@{ RelPath = 'Artist\Other'; Source = 'stack1'
+                                        TrackCount = 2; Bytes = 9; Status = 'pending'; Committed = $true }
+            $man   = [PSCustomObject]@{ BatchId = '2026-09-21T0001'; Phase = 'assembled'; Albums = @($album, $ok) }
             New-Item -ItemType Directory -Path (Join-Path $c.BatchesDir $man.BatchId) -Force | Out-Null
 
-            # A TransferSet whose Source() throws => Get-PnClaimingTransfer returns $null.
+            $t = [PSCustomObject]@{}
+            $t | Add-Member ScriptMethod SupportsClaims { $true } -Force
+            $t | Add-Member ScriptMethod FailAlbums {
+                param($n, $b, $slots)
+                $v = @{}
+                foreach ($s in @($slots)) { $v[$s] = [PSCustomObject]@{ Verdict = 'MOVED'; Extra = 'a0001' } }
+                return [PSCustomObject]@{ Status = 'ok'; Detail = ''; Verdicts = $v }
+            } -Force
+            # GetNewClosure, so the method carries $t rather than reaching for a variable
+            # in whatever scope it happens to run in.
             $ts = [PSCustomObject]@{}
-            $ts | Add-Member ScriptMethod Source { param($n) throw 'no such source' } -Force
+            $ts | Add-Member ScriptMethod Source ({ param($n) $t }.GetNewClosure()) -Force
 
             $key = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Album'
 
@@ -107,10 +122,51 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
                 Invoke-PnPullFailure -Config $c -TransferSet $ts -Manifest $man -Album $album -Cache @{} | Out-Null
             }
 
-            Test-PnAnyAttemptRecorded -Config $c | Should -BeFalse `
-                -Because 'the album has left CompletedPath, so its counter guards nothing and must not strand'
-            (Test-Path (Get-PnAttemptPath -Config $c -Key $key)) | Should -BeFalse
+            (Test-Path (Get-PnAttemptPath -Config $c -Key $key)) | Should -BeFalse `
+                -Because 'the album is in .pn-failed now, so its counter guards nothing and must not strand'
+            Test-PnAnyAttemptRecorded -Config $c | Should -BeFalse
             $album.Status | Should -Be 'quarantined' -Because 'giving up must still retire it'
+        }
+    }
+
+    It 'but KEEPS the counter when the album is still sitting at the source' {
+        <#
+            THE OTHER HALF, and the one that was wrong. The no-claiming-transfer branch
+            ("Album unpullable, skipping" -- the retry source, or a stack whose seam does
+            not claim) moves NOTHING: the album is exactly where it was. Clearing its
+            counter there deletes the only thing that keeps it out of the next selection
+            (Batch.ps1's Test-PnAttemptExceeded filter), so a permanently unpullable album
+            is re-picked every batch, burns MaxTransientAttempts pulls each time, and
+            pushes one "Album unpullable, skipping" alert per batch for ever.
+
+            Invoke-PnStaleAttemptSweep is what stops the kept counter living for ever.
+        #>
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            New-Item -ItemType Directory -Path $c.LogDir     -Force | Out-Null
+            New-Item -ItemType Directory -Path $c.BatchesDir -Force | Out-Null
+
+            $album = [PSCustomObject]@{ RelPath = 'Artist\Stuck'; Source = 'stack1'
+                                        TrackCount = 12; Bytes = 1234; Status = 'pending' }
+            $man   = [PSCustomObject]@{ BatchId = '2026-09-21T0003'; Phase = 'assembled'; Albums = @($album) }
+            New-Item -ItemType Directory -Path (Join-Path $c.BatchesDir $man.BatchId) -Force | Out-Null
+
+            # A TransferSet whose Source() throws => Get-PnClaimingTransfer returns $null.
+            $ts = [PSCustomObject]@{}
+            $ts | Add-Member ScriptMethod Source { param($n) throw 'no such source' } -Force
+
+            $key = Get-PnPullAttemptKey -Source 'stack1' -RelPath 'Artist\Stuck'
+            $rel = Get-PnAlbumRelease -TrackCount 12 -Bytes 1234
+
+            $max = [int]$c.MaxTransientAttempts
+            foreach ($i in 1..$max) {
+                Invoke-PnPullFailure -Config $c -TransferSet $ts -Manifest $man -Album $album -Cache @{} | Out-Null
+            }
+
+            (Test-Path (Get-PnAttemptPath -Config $c -Key $key)) | Should -BeTrue `
+                -Because 'nothing moved the album, so the counter is the only thing keeping it out of the next batch'
+            Test-PnAttemptExceeded -Config $c -Key $key -Phase 'pull' -Release $rel | Should -BeTrue
+            $album.Status | Should -Be 'quarantined'
         }
     }
 
@@ -651,7 +707,7 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
                 PnBatchCeilingHours    = 1
                 LogRetentionDays       = 30
                 SummaryTime            = '08:00'
-                NtfyUrl                = 'https://ntfy.sh/x'
+                NtfyUrl                = 'http://127.0.0.1:9/x'
             }
             foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir','LocalMusicDownloadRoot')) {
                 New-Item -ItemType Directory -Path $script:cfg[$k] -Force | Out-Null

@@ -40,8 +40,16 @@ function Get-PnAppTempRoot {
         A long-lived production box accumulates temp directories the same way.
 
         Session ids are small integers, so the candidate set is tiny and fixed: the base
-        itself, plus 0..16. Eighteen Test-Path calls, bounded whatever Temp has grown to.
-        `PnTempRoot` overrides the base for a deployment that puts it elsewhere.
+        itself, plus 0..127. A hundred-odd Directory.Exists calls cost under a millisecond
+        and are bounded whatever Temp has grown to.
+
+        NOT 0..16, WHICH WAS TOO TIGHT TO BE SAFE. Session ids are not recycled promptly:
+        a box that is RDP'd into and disconnected daily -- which is exactly how this
+        pipeline is operated (see the reconnect task) -- climbs past 16 within weeks, and
+        the moment it does this returns NOTHING and the sweep silently no-ops, which reads
+        as "PN stopped leaking" and is the symptom this whole file exists to fix. The
+        ceiling is a guess either way, so it is set where the cost of being wrong is still
+        nil. `PnTempRoot` overrides the base for a deployment that puts it elsewhere.
     #>
     [CmdletBinding()]
     param([Parameter()][AllowEmptyString()][string]$TempRoot = '')
@@ -56,7 +64,7 @@ function Get-PnAppTempRoot {
     $direct = [System.IO.Path]::Combine($base, 'Platinum Notes')
     if ([System.IO.Directory]::Exists($direct)) { [void]$out.Add($direct) }
 
-    foreach ($n in 0..16) {
+    foreach ($n in 0..127) {
         $p = [System.IO.Path]::Combine($base, [string]$n, 'Platinum Notes')
         if ([System.IO.Directory]::Exists($p)) { [void]$out.Add($p) }
     }

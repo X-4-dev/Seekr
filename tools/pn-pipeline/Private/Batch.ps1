@@ -921,27 +921,39 @@ function Initialize-PnAbandonedIndex {
         to have been forgotten.
 
         A wiped StateDir re-runs it, which costs one scan and is harmless.
+
+        THE SENTINEL IS ONLY WRITTEN AFTER A COMPLETE PASS. A manifest that could not be
+        read this time -- locked mid-write, or torn -- yields $null, so that batch gets no
+        marker; stamping the sentinel anyway would make an abandoned batch invisible to
+        `status` FOR EVER, which is precisely the blind spot this exists to close. An
+        incomplete pass simply runs again on the next call.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
-    $sentinel = Get-PnAbandonedIndexSentinelPath -Config $Config
     if ([string]::IsNullOrWhiteSpace([string]$Config.StateDir)) { return }
+    $sentinel = Get-PnAbandonedIndexSentinelPath -Config $Config
     if (Test-Path -LiteralPath $sentinel) { return }
 
+    $complete = $true
     foreach ($d in @(Get-ChildItem -LiteralPath $Config.BatchesDir -Directory -ErrorAction SilentlyContinue)) {
         $m = Get-PnManifest -Config $Config -BatchId $d.Name
-        if ($null -ne $m -and $m.Abandoned) {
-            try { Set-PnAbandonedMarker -Config $Config -BatchId $d.Name } catch { }
+        if ($null -eq $m) { $complete = $false; continue }
+        if ($m.Abandoned) {
+            try { Set-PnAbandonedMarker -Config $Config -BatchId $d.Name } catch { $complete = $false }
         }
     }
+    if (-not $complete) { return }
     try {
         if (-not (Test-Path -LiteralPath $Config.StateDir)) {
             New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
         }
         [System.IO.File]::WriteAllText($sentinel, (Get-Date).ToUniversalTime().ToString('o'))
     }
-    catch { }   # A sentinel that cannot be written costs one extra scan, never a wrong answer.
+    # A sentinel that cannot be written never gives a WRONG answer, but it is not free
+    # either: the full pass then runs on EVERY `status`, and `watch` calls status every
+    # two seconds. If it persists, StateDir is not writable and that is the real fault.
+    catch { }
 }
 
 function Set-PnAbandonedMarker {
@@ -1042,7 +1054,20 @@ function Set-PnManifestAbandoned {
     Save-PnManifest -Config $Config -Manifest $Manifest
     # The index Get-PnAbandonedBatch reads. AFTER the manifest, never before: a marker
     # without the manifest behind it would be read once, found stale, and removed.
-    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) } catch { }
+    #
+    # A MARKER THAT CANNOT BE WRITTEN MUST NOT LOSE THE BATCH. Get-PnAbandonedBatch skips
+    # every unmarked directory, so swallowing this failure on its own would hide exactly
+    # the batch this function is recording -- "a batch that silently stops existing".
+    # Dropping the backfill sentinel makes the next `status` re-scan the manifests and
+    # mark it, at the cost of one pass.
+    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) }
+    catch {
+        try {
+            $s = Get-PnAbandonedIndexSentinelPath -Config $Config
+            if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue }
+        }
+        catch { }
+    }
 }
 
 function Clear-PnManifestAbandoned {

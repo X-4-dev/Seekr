@@ -105,11 +105,31 @@ function Write-Note { param([string]$T) Write-Host "  note  $T" }
 # --- guard rails -----------------------------------------------------------------
 # A fixture root that IS a live tree would hand 17.6GB of real downloads to a phase
 # that deletes. Refuse before anything is created.
-$fx = $FixtureRoot.TrimEnd('\')
-if ($fx -match '(^|\\)(completed|music_download|processed|to_review)$') {
-    throw "FixtureRoot '$FixtureRoot' looks like a live pipeline tree. Pick a disposable directory such as C:\pn-live."
+#
+# EVERY PATH -TearDown DELETES GETS THE SAME GUARD, not just FixtureRoot. -PnInputDir and
+# -PnOutputDir sit outside the parameter sets, so they bind on a -TearDown run too, and
+# that branch does a `Remove-Item -Recurse -Force` on all three. Guarding only the first
+# one meant `-TearDown -PnOutputDir <the real staging tree>` -- a plausible copy-paste
+# from a production config -- erased it without a word.
+function Test-PnDisposableRoot {
+    param([string]$Path, [string]$Label)
+    $p = ([string]$Path).TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($p)) { throw "$Label is empty." }
+    if ($p -match '(^|\\)(completed|music_download|processed|to_review)$') {
+        throw "$Label '$Path' looks like a live pipeline tree. Pick a disposable directory such as C:\pn-live."
+    }
+    if ($p -match '^[A-Za-z]:\\?$') { throw "$Label '$Path' is a drive root." }
+    if ($p -ieq ([string]$env:USERPROFILE).TrimEnd('\') -or
+        $p -ieq ([string]$env:LOCALAPPDATA).TrimEnd('\') -or
+        $p -ieq ([string]$env:TEMP).TrimEnd('\')) {
+        throw "$Label '$Path' is a well-known user directory; this script deletes it wholesale."
+    }
+    return $p
 }
-if ($fx -match '^[A-Za-z]:\\?$') { throw "FixtureRoot '$FixtureRoot' is a drive root." }
+
+$fx = Test-PnDisposableRoot -Path $FixtureRoot -Label 'FixtureRoot'
+$null = Test-PnDisposableRoot -Path $PnInputDir  -Label 'PnInputDir'
+$null = Test-PnDisposableRoot -Path $PnOutputDir -Label 'PnOutputDir'
 
 $paths = @{
     Completed = Join-Path $fx 'completed'
@@ -128,23 +148,28 @@ $mod = Get-Module PnPipeline
 # --- tear down -------------------------------------------------------------------
 if ($TearDown) {
     Write-Head 'Tear down'
-    if (Test-Path -LiteralPath $paths.Original) {
-        $orig = ([IO.File]::ReadAllText($paths.Original)).Trim()
-        if ($orig) {
-            if (@(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue).Count -gt 0) {
-                Write-Bad "Platinum Notes is running; close it, then re-run -TearDown to restore OutputFolder to '$orig'."
-                Write-Note 'The fixture is left in place so nothing is lost; re-run when PN is closed.'
-                exit 1
-            }
-            # `& $mod { ... }` runs in the module's scope, so module-private functions
-            # resolve. InModuleScope is Pester's and is not available here.
-            $ucPath = & $mod { Get-PnUserConfigPath }
-            if ($ucPath -and (Test-Path -LiteralPath $paths.PnBackup)) {
-                Copy-Item -LiteralPath $paths.PnBackup -Destination $ucPath -Force
-                Write-Ok "restored Platinum Notes' user.config (OutputFolder back to '$orig')"
-            }
-            else { Write-Bad "no backup to restore; set OutputFolder back to '$orig' by hand in the Personalize tab." }
+    # THE BACKUP DECIDES, NOT THE RECORDED STRING. This used to restore only `if ($orig)`
+    # -- but an EMPTY original is a real state (PN in SameFolder mode, or a fresh install
+    # with no OutputFolder set), and on that box the restore was skipped while the fixture,
+    # which holds the one copy of user.config, was deleted two lines below. PN was left
+    # pointed at a directory this script had just removed, with nothing to put back.
+    if (Test-Path -LiteralPath $paths.PnBackup) {
+        $orig = ''
+        if (Test-Path -LiteralPath $paths.Original) { $orig = ([IO.File]::ReadAllText($paths.Original)).Trim() }
+        $shown = $(if ($orig) { "'$orig'" } else { 'its original (empty) value' })
+        if (@(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue).Count -gt 0) {
+            Write-Bad "Platinum Notes is running; close it, then re-run -TearDown to restore OutputFolder to $shown."
+            Write-Note 'The fixture is left in place so nothing is lost; re-run when PN is closed.'
+            exit 1
         }
+        # `& $mod { ... }` runs in the module's scope, so module-private functions
+        # resolve. InModuleScope is Pester's and is not available here.
+        $ucPath = & $mod { Get-PnUserConfigPath }
+        if ($ucPath) {
+            Copy-Item -LiteralPath $paths.PnBackup -Destination $ucPath -Force
+            Write-Ok "restored Platinum Notes' user.config (OutputFolder back to $shown)"
+        }
+        else { Write-Bad "no user.config found to restore into; set OutputFolder back to $shown by hand in the Personalize tab." }
     }
     foreach ($d in @($fx, $PnInputDir, $PnOutputDir)) {
         if (Test-Path -LiteralPath $d) {

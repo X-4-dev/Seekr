@@ -183,7 +183,17 @@ function Get-PnAppFailureIndex {
             continue
         }
         if ($t -match 'CorruptFileException') {
-            $c = [regex]::Match($t, '([A-Za-z]:\\[^&<\r\n"]+\.[A-Za-z0-9]{2,5})')
+            # AN AUDIO EXTENSION, NOT "the first drive-letter path in the event". A TagLib
+            # CorruptFileException arrives with a .NET stack trace, and a trace built from a
+            # PDB carries the SOURCE file of every frame -- `c:\...\TagLib\File.cs:line 214`
+            # sorts ahead of the audio path in the XML and matched the old pattern, so the
+            # index was keyed on a path no staged album could ever prefix-match and this
+            # whole class quietly never fired. Matching the extensions the pipeline actually
+            # stages makes the key the track, and anything else is simply not indexed --
+            # which is this file's contract: it only ever ADDS a permanent verdict.
+            $c = [regex]::Match($t,
+                '([A-Za-z]:\\[^&<\r\n"]+\.(?:flac|mp3|m4a|aac|ogg|opus|wma|wav|aif|aiff|alac|ape))(?![A-Za-z0-9])',
+                'IgnoreCase')
             if ($c.Success) {
                 $index.Files[$c.Groups[1].Value.Trim().ToLowerInvariant()] =
                     'its tags are unreadable (corrupt file)'

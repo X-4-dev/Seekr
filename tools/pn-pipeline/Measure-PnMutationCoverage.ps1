@@ -2,7 +2,7 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **308 mutations across 30 files** at 2.45.0, heaviest first --
+        SCOPE, kept honest: **309 mutations across 30 files** at 2.45.0, heaviest first --
         Transfer 35, Quarantine 32, Phases 28, ClaimFlow 23, Start-PnPipeline 17,
         Atomic 13, PnWorker 13, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
         StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
@@ -351,8 +351,16 @@ $mutations = @(
        From='    if ($running) {'
        To  ='    if ($false) {'; Tests=$tNew }
     @{ F=$PT; N='temp roots enumerated rather than probed'
-       From='    foreach ($n in 0..16) {'
+       From='    foreach ($n in 0..127) {'
        To  ='    foreach ($n in 0..0) {'; Tests=$tNew }
+
+    # -------------------------------------------------------- ClaimFlow.ps1 (2.45.0)
+    # The give-up path clears its pull counter ONLY when the album was moved off the
+    # source. Unconditional clearing re-offers a permanently unpullable album in every
+    # future batch, because the counter is Batch.ps1's only filter for it.
+    @{ F=$CF; N='the pull counter is cleared even when the album never left the source'
+       From='    if ($excludedAtSource) { Clear-PnAttempt -Config $Config -Key $pullKey }'
+       To  ='    Clear-PnAttempt -Config $Config -Key $pullKey'; Tests=$tNew }
 
     # ---------------------------------------------------------- PnErrors.ps1 (2.45.0)
     @{ F=$PE; N='PN error index ignores the batch window'
@@ -602,8 +610,8 @@ $mutations = @(
 
     # ---------------------------------------------------------- Batch.ps1 (2.45.0)
     @{ F=$BT; N='abandoned marker never written'
-       From='    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) } catch { }'
-       To  =''; Tests=$tNew }
+       From='    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) }'
+       To  ='    try { }'; Tests=$tNew }
     @{ F=$BT; N='abandoned backfill never runs, losing legacy abandonments'
        From='    Initialize-PnAbandonedIndex -Config $Config'
        To  =''; Tests=$tNew }
