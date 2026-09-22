@@ -147,6 +147,9 @@ $WP = Join-Path $mod 'Private\WatcherProcess.ps1'
 # The status verdict tree (Phase D, 2026-09-22), moved out of Show-PnState so its ~12
 # outcomes cost ~0.12s each in-process instead of ~2.23s in a child powershell.exe.
 $SV = Join-Path $mod 'Private\StatusVerdict.ps1'
+# The log line's contract, both halves (Phase E, 2026-09-22). Logging.ps1 had no mutations
+# at all before this -- it was on the blind-spot list in the SCOPE note above.
+$LG = Join-Path $mod 'Private\Logging.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -180,6 +183,10 @@ $tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
 $tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
 # Phase D: the whole verdict matrix, in-process.
 $tVerdict = @(Join-Path $mod 'tests\StatusVerdict.Tests.ps1')
+# Phase E: the log line's contract, both halves. Notify is included because the daily
+# summary is the reader that has already been bitten by getting a column wrong.
+$tLogLine = @((Join-Path $mod 'tests\LogLine.Tests.ps1'),
+              (Join-Path $mod 'tests\Notify.Tests.ps1'))
 # The singular WinSCP PullAlbum/PushAlbum, same day, same reason.
 $tWinScpVerify = @(Join-Path $mod 'tests\WinScpAlbumVerify.Tests.ps1')
 # One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
@@ -225,7 +232,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -240,7 +247,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP, $SV)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP, $SV, $LG)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -390,6 +397,30 @@ $mutations = @(
             }'; Tests=$tWinScpVerify }
 
     # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ----------------------------------------------------- Logging.ps1 (Phase E, 2026-09-22)
+    # The six-field layout used to be restated at NINE call sites across four files. These
+    # mutate the ONE place that knows it now, which is the whole point of the phase: a
+    # field shift used to be nine separate defects and is now one.
+    @{ F=$LG; N='the log parser reads the message from the ALBUM column'
+       From='        Message = [string]$f[5]'
+       To  ='        Message = [string]$f[4]'; Tests=$tLogLine }
+    @{ F=$LG; N='the log parser reads the album from the BATCH column'
+       From='        Album   = [string]$f[4]'
+       To  ='        Album   = [string]$f[3]'; Tests=$tLogLine }
+    @{ F=$LG; N='a truncated line is parsed as if it were whole'
+       From='    if ($f.Count -lt 6) { return $null }'
+       To  ='    if ($f.Count -lt 1) { return $null }'; Tests=$tLogLine }
+    @{ F=$LG; N='the log timestamp is read through the machine''s culture'
+       From='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
+                                  [Globalization.CultureInfo]::InvariantCulture,'
+       To  ='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
+                                  [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tLogLine }
+    # A newline in a WinSCP or .NET error would break the one-event-per-line contract at
+    # every reader; the flattening is what stops it.
+    @{ F=$LG; N='a free-text field is written without flattening its newlines and tabs'
+       From='    return ($Value -replace "`r`n", '' '' -replace "`r", '' '' -replace "`n", '' '' -replace "`t", '' '')'
+       To  ='    return $Value'; Tests=$tLogLine }
+
     # ------------------------------------------------- StatusVerdict.ps1 (Phase D, 2026-09-22)
     # §4d names two rules as the ones most worth covering, and both are here. Neither could
     # be mutated at all while the tree lived in Show-PnState.

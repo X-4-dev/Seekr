@@ -122,12 +122,18 @@ function Invoke-PnDailySummaryCheck {
     # `ship` line therefore over-reported albums by exactly one per batch. Require a
     # non-empty album field so only the per-album lines count. Housekeep and quarantine
     # write one line each, so they need no such guard.
-    $batches     = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'housekeep'  }).Count
-    $albums      = @($lines | Where-Object {
-                        $f = $_ -split "`t"
-                        $f[2] -eq 'ship' -and -not [string]::IsNullOrWhiteSpace($f[4])
+    # Parsed ONCE, by the one function that knows the format (ConvertFrom-PnLogLine in
+    # Logging.ps1, beside the writer). These three filters each used to split the line and
+    # index it by hand, so the field layout was restated three times in four lines.
+    # A malformed line yields $null and is simply not counted, which is what the old
+    # indexing did by accident -- `$f[2]` on a short line returns $null and matches nothing.
+    $parsed = @($lines | ForEach-Object { ConvertFrom-PnLogLine -Line $_ } | Where-Object { $null -ne $_ })
+
+    $batches     = @($parsed | Where-Object { $_.Event -eq 'housekeep'  }).Count
+    $albums      = @($parsed | Where-Object {
+                        $_.Event -eq 'ship' -and -not [string]::IsNullOrWhiteSpace($_.Album)
                     }).Count
-    $quarantined = @($lines | Where-Object { ($_ -split "`t")[2] -eq 'quarantine' }).Count
+    $quarantined = @($parsed | Where-Object { $_.Event -eq 'quarantine' }).Count
 
     $gb = 0.0
     foreach ($l in $lines) {

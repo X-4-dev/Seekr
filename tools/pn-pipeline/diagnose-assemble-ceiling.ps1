@@ -148,17 +148,23 @@ $pnModule = Get-Module PnPipeline
     if ($files.Count -eq 0) { Write-Host '  no log files in range' }
     $sizes = New-Object System.Collections.ArrayList
     foreach ($f in $files) {
+        # This whole block already runs INSIDE `& $pnModule { ... }`, so the parser is in
+        # scope directly -- the field layout is ConvertFrom-PnLogLine's business now
+        # (§4g / Phase E), not every reader's.
         foreach ($line in @(Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue)) {
-            $parts = $line -split "`t"
-            if ($parts.Count -lt 6) { continue }
-            if ($parts[2] -ne 'assemble') { continue }
+            $parts = ConvertFrom-PnLogLine -Line $line
+            if ($null -eq $parts) { continue }
+            if ($parts.Event -ne 'assemble') { continue }
             # Only the outcome lines and the loud ones; skip 'scanning:' progress and the
             # per-tick 'enumerating' entry line, which on an idle fleet is most of the file.
-            if ($parts[5] -like 'scanning:*')    { continue }
-            if ($parts[5] -like 'enumerating *') { continue }
-            Write-Host ("  {0}  {1,-5} {2}  {3}" -f $parts[0], $parts[1], $parts[3], $parts[5])
+            if ($parts.Message -like 'scanning:*')    { continue }
+            if ($parts.Message -like 'enumerating *') { continue }
+            # Stamp can be $null on a line whose clock will not parse; the rest of the line
+            # is still worth printing, so fall back to the raw first field rather than throw.
+            $when = $(if ($null -ne $parts.Stamp) { $parts.Stamp.ToString('yyyy-MM-dd HH:mm:ss') } else { ($parts.Raw -split "`t")[0] })
+            Write-Host ("  {0}  {1,-5} {2}  {3}" -f $when, $parts.Level, $parts.Batch, $parts.Message)
 
-            $m = [regex]::Match([string]$parts[5], '^(\d+) album\(s\), (\d+) track\(s\), ([\d.]+)GB$')
+            $m = [regex]::Match([string]$parts.Message, '^(\d+) album\(s\), (\d+) track\(s\), ([\d.]+)GB$')
             if ($m.Success) { [void]$sizes.Add([double]$m.Groups[3].Value) }
         }
     }

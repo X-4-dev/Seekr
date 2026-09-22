@@ -71,22 +71,26 @@ $pnModule = Get-Module PnPipeline
         $logs = @(Get-ChildItem -LiteralPath $cfg.LogDir -Filter 'pipeline-*.log' -File |
                   Sort-Object Name | Select-Object -Last 2)
     }
+    # PARSED ONCE, and the parsed records are what is kept. This used to split each line
+    # here and split the survivors AGAIN in the render loop below, so the field layout was
+    # written out twice in fifteen lines. It is ConvertFrom-PnLogLine's business now
+    # (§4g / Phase E), and this block already runs inside `& $pnModule { ... }`.
     $lines = New-Object System.Collections.ArrayList
     foreach ($f in $logs) {
         foreach ($l in @(Get-Content -LiteralPath $f.FullName)) {
-            $p = $l -split "`t"
-            if ($p.Count -lt 6) { continue }
-            if ($p[2] -notin @('assemble', 'claim', 'fleet', 'loop')) { continue }
-            if ($p[5] -like 'scanning:*') { continue }
-            [void]$lines.Add($l)
+            $p = ConvertFrom-PnLogLine -Line $l
+            if ($null -eq $p) { continue }
+            if ($p.Event -notin @('assemble', 'claim', 'fleet', 'loop')) { continue }
+            if ($p.Message -like 'scanning:*') { continue }
+            [void]$lines.Add($p)
         }
     }
     if ($lines.Count -eq 0) { Write-Host '  (none)' }
-    foreach ($l in @($lines | Select-Object -Last $LogLines)) {
-        $p = $l -split "`t"
+    foreach ($p in @($lines | Select-Object -Last $LogLines)) {
         $album = ''
-        if (-not [string]::IsNullOrWhiteSpace($p[4])) { $album = " [$($p[4])]" }
-        Write-Host ("  {0} {1,-5} {2,-8} {3}{4} {5}" -f $p[0], $p[1], $p[2], $p[3], $album, $p[5])
+        if (-not [string]::IsNullOrWhiteSpace($p.Album)) { $album = " [$($p.Album)]" }
+        $when = $(if ($null -ne $p.Stamp) { $p.Stamp.ToString('yyyy-MM-dd HH:mm:ss') } else { ($p.Raw -split "`t")[0] })
+        Write-Host ("  {0} {1,-5} {2,-8} {3}{4} {5}" -f $when, $p.Level, $p.Event, $p.Batch, $album, $p.Message)
     }
 
     # --- 2. the active batch -----------------------------------------------------

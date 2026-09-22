@@ -361,6 +361,18 @@ function Format-PnAge {
     & $script:pnModule { param($s) Format-PnAgeText -Span $s } $Span
 }
 
+# The log line's six-field layout is ConvertFrom-PnLogLine's business (Private/Logging.ps1,
+# Phase E), not this script's. Shimmed per line rather than per tail on purpose: the first
+# version passed the whole array as `(,$tail)`, which DOUBLE-WRAPS it -- the parameter
+# arrives as an array containing the array, ForEach-Object then yields one element that is
+# itself an array, and binding it to [string]$Line throws. That form would have failed on
+# every `status` with a non-empty log, and the suite did not catch it (see LogTail tests).
+# A tail is six lines by default; six invocations cost nothing and cannot be got wrong.
+function ConvertFrom-PnLogText {
+    param([string]$Line)
+    & $script:pnModule { param($l) ConvertFrom-PnLogLine -Line $l } $Line
+}
+
 function Show-PnState {
     param([int]$Lines = 6)
 
@@ -492,19 +504,21 @@ function Show-PnState {
             Write-Host "  log is empty: $log"
         } else {
             $lastStamp = $null
-            $f = $tail[-1] -split "`t"
-            if ($f.Count -ge 1) { try { $lastStamp = [datetime]$f[0] } catch { } }
-            if ($f.Count -ge 6) { $lastLevel = $f[1]; $lastMsg = $f[5]; $lastEvent = $f[2] }
+            $f = ConvertFrom-PnLogText -Line $tail[-1]
+            if ($null -ne $f) {
+                $lastStamp = $f.Stamp
+                $lastLevel = $f.Level; $lastMsg = $f.Message; $lastEvent = $f.Event
+            }
             if ($lastStamp) {
                 $lastAge = (Get-Date) - $lastStamp
                 Write-Host ("  last event   {0}  ({1})" -f $lastStamp.ToString('HH:mm:ss'), (Format-PnAge -Span $lastAge))
             }
             Write-Host ("  last {0} line(s) of {1}:" -f $tail.Count, (Split-Path -Leaf $log))
             foreach ($l in $tail) {
-                $p2 = $l -split "`t"
-                if ($p2.Count -ge 6) {
+                $p2 = ConvertFrom-PnLogText -Line $l
+                if ($null -ne $p2 -and $null -ne $p2.Stamp) {
                     Write-Host ("    {0}  {1,-5} {2,-10} {3} {4}" -f `
-                        ([datetime]$p2[0]).ToString('HH:mm:ss'), $p2[1], $p2[2], $p2[4], $p2[5])
+                        $p2.Stamp.ToString('HH:mm:ss'), $p2.Level, $p2.Event, $p2.Album, $p2.Message)
                 } else { Write-Host "    $l" }
             }
         }
@@ -589,9 +603,9 @@ switch ($Action) {
             if ($lp) {
                 $tailLine = @(Get-Content -LiteralPath $lp -Tail 1 -ErrorAction SilentlyContinue)
                 if ($tailLine.Count -gt 0) {
-                    $lf = $tailLine[0] -split "`t"
-                    if ($lf.Count -ge 6) {
-                        $last = ('{0}  {1} {2} {3}' -f ([datetime]$lf[0]).ToString('HH:mm:ss'), $lf[2], $lf[4], $lf[5])
+                    $lf = ConvertFrom-PnLogText -Line $tailLine[0]
+                    if ($null -ne $lf -and $null -ne $lf.Stamp) {
+                        $last = ('{0}  {1} {2} {3}' -f $lf.Stamp.ToString('HH:mm:ss'), $lf.Event, $lf.Album, $lf.Message)
                     } else { $last = $tailLine[0] }
                 }
             }

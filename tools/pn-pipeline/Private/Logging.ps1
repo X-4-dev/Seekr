@@ -8,6 +8,62 @@ function ConvertTo-PnLogField {
     return ($Value -replace "`r`n", ' ' -replace "`r", ' ' -replace "`n", ' ' -replace "`t", ' ')
 }
 
+function ConvertFrom-PnLogLine {
+    <#
+        One log line, read back. $null when it is not the six-field shape.
+
+        THE OTHER HALF OF ConvertTo-PnLogField's CONTRACT, and it lives here for that
+        reason. §4g of the 2026-09-21 review found the contract restated at SIX call sites
+        in two files, each with its own hand-written field indices -- `$f[2]` for the event,
+        `$f[4]` for the album, `$f[5]` for the message -- and each with its own idea of what
+        to do with a line that does not fit. A seventh field would have meant finding all
+        six; a reordering would have been silent at every one of them.
+
+        THE STAMP IS PARSED INVARIANT AND EXACT, which the call sites were not. They used
+        `[datetime]$f[0]`, which reads through the machine's culture: the same class of
+        defect as the two CreatedUtc parses (§14k), where a non-Gregorian culture converts a
+        Gregorian string without throwing and yields a WRONG date rather than an error.
+        Write-PnLog writes 'yyyy-MM-dd HH:mm:ss' and nothing else, so an exact parse is both
+        stricter and correct; a plain invariant TryParse is kept as a fallback so a line
+        from some older writer is still read rather than dropped.
+
+        Stamp is $null when the timestamp will not parse, and the record is still returned:
+        every caller that wants the time already guards for its absence, and a line whose
+        clock is unreadable still has a level, an event and a message worth having.
+
+        Raw carries the original, because two callers print it verbatim when the shape is
+        wrong and would otherwise have to keep their own copy.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowNull()][AllowEmptyString()][string]$Line)
+
+    if ([string]::IsNullOrEmpty($Line)) { return $null }
+    $f = $Line -split "`t"
+    if ($f.Count -lt 6) { return $null }
+
+    $stamp = $null
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParseExact($f[0], 'yyyy-MM-dd HH:mm:ss',
+                                  [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::InvariantCulture,
+                                 [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+
+    return [PSCustomObject]@{
+        Stamp   = $stamp
+        Level   = [string]$f[1]
+        Event   = [string]$f[2]
+        Batch   = [string]$f[3]
+        Album   = [string]$f[4]
+        Message = [string]$f[5]
+        Raw     = $Line
+    }
+}
+
 function Write-PnLog {
     [CmdletBinding()]
     param(
