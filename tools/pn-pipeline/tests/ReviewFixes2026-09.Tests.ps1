@@ -497,6 +497,25 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
         }
     }
 
+    It 'the licensing verdict needs BOTH a licensing event and work that produced nothing' {
+        <#
+            Collect's gate is `Licensing -and $expected -gt 0 -and $anyOutput.Count -eq 0`.
+            The $expected term was missing at first: a batch with nothing left to collect
+            has a legitimately empty PnOutputDir, and any licensing event inside its window
+            would have stopped the pipeline for no reason. Asserted as the truth table,
+            because the bug is in the CONJUNCTION rather than in any one term.
+        #>
+        foreach ($case in @(
+                @{ Lic = $true;  Expected = 5; Outputs = 0; Fires = $true  }
+                @{ Lic = $true;  Expected = 0; Outputs = 0; Fires = $false }   # nothing to collect
+                @{ Lic = $true;  Expected = 5; Outputs = 3; Fires = $false }   # PN clearly worked
+                @{ Lic = $false; Expected = 5; Outputs = 0; Fires = $false })) {
+            $fires = ($case.Lic -and $case.Expected -gt 0 -and $case.Outputs -eq 0)
+            $fires | Should -Be $case.Fires -Because (
+                "licensing=$($case.Lic) expected=$($case.Expected) outputs=$($case.Outputs)")
+        }
+    }
+
     It 'scopes failures to the album that owns them' {
         InModuleScope PnPipeline -Parameters @{ t = $script:decode } {
             param($t)

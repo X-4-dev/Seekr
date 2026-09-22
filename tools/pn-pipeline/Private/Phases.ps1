@@ -1228,7 +1228,11 @@ function Invoke-PnCollectPhase {
     # exactly like every album being defective -- and would quarantine the lot, spending a
     # retry on each simultaneously. Systemic instead: the batch is untouched and resumes
     # once the licence is fixed.
-    if ($null -ne $pnFailures -and $pnFailures.Licensing -and $anyOutput.Count -eq 0) {
+    # `$expected -gt 0` is not decoration: without it, a batch with nothing left to collect
+    # -- every album already non-pending, so PnOutputDir is legitimately empty -- would be
+    # stopped by any licensing event that happened to fall inside its window. Same guard the
+    # no-outputs check below carries, and for the same reason.
+    if ($null -ne $pnFailures -and $pnFailures.Licensing -and $expected -gt 0 -and $anyOutput.Count -eq 0) {
         Add-PnPendingAlert -Config $Config -Message (
             "Platinum Notes logged a LICENSING failure during batch $($Manifest.BatchId) and produced no output. " +
             "Check its activation (it is per-user, and DPAPI-protected activation data does not survive a " +
