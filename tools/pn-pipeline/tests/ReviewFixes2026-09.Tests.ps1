@@ -502,6 +502,24 @@ Describe 'A4b: one manifest-timestamp parse, and it survives a hostile culture' 
         }
     }
 
+    It 'normalises an OFFSET form to UTC, which is where the conversion earns its place' {
+        # A 'Z' stamp already comes back Kind=Utc from RoundtripKind, so ToUniversalTime is
+        # a no-op for it -- which is why the mutation that removed the conversion survived
+        # twice. An OFFSET form is where it does real work: RoundtripKind yields Kind=Local
+        # and the value must be converted, or Housekeep's sweep window shifts by the box's
+        # offset (it compares against LastWriteTime, and .NET compares DateTimes by raw
+        # ticks REGARDLESS of Kind).
+        #
+        # Kind is the assertion, not the rendered hour: the hour depends on this machine's
+        # time zone, and a test that only passes in one zone is worse than no test.
+        InModuleScope PnPipeline {
+            $t = ConvertFrom-PnManifestTime -Text '2026-09-22T10:30:00.0000000+02:00'
+            $t      | Should -Not -BeNullOrEmpty
+            $t.Kind | Should -Be 'Utc' -Because 'the contract is "a UTC [datetime], or $null"'
+            $t.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') | Should -Be '2026-09-22T08:30:00'
+        }
+    }
+
     It 'answers $null for a stamp it cannot read, rather than guessing' {
         InModuleScope PnPipeline {
             ConvertFrom-PnManifestTime -Text 'not-a-date' | Should -BeNullOrEmpty
