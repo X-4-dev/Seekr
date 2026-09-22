@@ -353,11 +353,12 @@ function Get-PnLogPath {
     return $null
 }
 
+# Moved into the module with the verdict tree (Private/StatusVerdict.ps1, Phase D): two
+# verdicts embed this text, so it had to go where they went. Shimmed here so the ~6 render
+# sites below read unchanged.
 function Format-PnAge {
     param([TimeSpan]$Span)
-    if ($Span.TotalSeconds -lt 90)   { return ('{0:n0}s ago'  -f $Span.TotalSeconds) }
-    if ($Span.TotalMinutes -lt 90)   { return ('{0:n1} min ago' -f $Span.TotalMinutes) }
-    return ('{0:n1} h ago' -f $Span.TotalHours)
+    & $script:pnModule { param($s) Format-PnAgeText -Span $s } $Span
 }
 
 function Show-PnState {
@@ -476,7 +477,12 @@ function Show-PnState {
     # ---- activity: the part that actually says whether anything is happening ----
     $log     = Get-PnLogPath -Config $cfg
     $lastAge = $null
-    $script:lastLevel = ''; $script:lastMsg = ''; $script:lastEvent = ''
+    # PLAIN LOCALS since Phase D. These were $script:-scoped, which §4b of the 2026-09-21
+    # review named as hidden intra-function coupling: set here in the log-tail block and
+    # read in the verdict block eighty lines below, with the scope leak as the only thing
+    # joining them. The verdict is now a pure function that takes them as arguments, so
+    # nothing outside this function needs to see them and nothing should.
+    $lastLevel = ''; $lastMsg = ''; $lastEvent = ''
     Write-Host 'activity:'
     if (-not $log) {
         Write-Host '  no log file at all -- nothing has ever run against this Root'
@@ -488,7 +494,7 @@ function Show-PnState {
             $lastStamp = $null
             $f = $tail[-1] -split "`t"
             if ($f.Count -ge 1) { try { $lastStamp = [datetime]$f[0] } catch { } }
-            if ($f.Count -ge 6) { $script:lastLevel = $f[1]; $script:lastMsg = $f[5]; $script:lastEvent = $f[2] }
+            if ($f.Count -ge 6) { $lastLevel = $f[1]; $lastMsg = $f[5]; $lastEvent = $f[2] }
             if ($lastStamp) {
                 $lastAge = (Get-Date) - $lastStamp
                 Write-Host ("  last event   {0}  ({1})" -f $lastStamp.ToString('HH:mm:ss'), (Format-PnAge -Span $lastAge))
@@ -505,106 +511,32 @@ function Show-PnState {
     }
 
     # ---- verdict: one line an operator can act on ----
+    #
+    # A RENDERER NOW, nothing more. The ~105-line decision tree that used to live here is
+    # Get-PnStatusVerdict (Private/StatusVerdict.ps1, Phase D). It could not move before
+    # the module had a process model (§4c), and moving it is what makes all ~12 outcomes
+    # assertable in-process at ~0.12s instead of ~2.23s in a child powershell.exe (§4d).
+    #
+    # Every string is produced there, byte-identical, including its leading spaces -- so
+    # this loop is a severity switch and nothing else, and the prose DrainMode.Tests.ps1
+    # matches on is unchanged.
     Write-Host 'verdict:'
 
-    # A STOP ALREADY ASKED FOR, said before anything else, because a watcher on its way out
-    # looks exactly like one that is not: same pid, same phase, same progress. Which stop it
-    # is decides how long the rest of the line stays true -- a phase stop lands at the end of
-    # the phase named below, a batch stop after the ship. An extra line rather than a branch,
-    # so the WORKING/IDLE verdict underneath still says what it is doing meanwhile.
-    if ($proc.Count -gt 0 -and $st.Draining) {
-        if (-not $st.Enabled) {
-            # DISABLED + a pending stop NEVER exits -- the loop tests the enabled flag at
-            # the top of the tick and never reaches the stop check. This line said STOPPING
-            # regardless, which was a confident falsehood about a watcher that was going to
-            # sleep there for ever, and it contradicted the IDLE verdict below it.
-            #
-            # Re-enabling is NOT offered as the way out, however much it reads like one:
-            # `enable` CLEARS the flag, so it ends the stop instead of letting it complete.
-            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)
-            Write-Warning '    Kill it:  .\pn-control.ps1 stop -Now      Or: start (which CLEARS the stop), then stop again.'
-        }
-        else {
-            $when = if ($st.DrainMode -eq 'phase') { 'when the current phase returns' } else { 'at the end of the batch in flight' }
-            Write-Host ("  STOPPING - a {0} stop is pending; the watcher exits {1}." -f $st.DrainMode, $when)
-            # SOONER, not just cancel: after a plain `stop` turns out to mean another four
-            # hours of mastering, that is the likelier question.
-            if ($st.DrainMode -eq 'batch') {
-                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'
+    $verdicts = & $script:pnModule {
+        param($s, $wc, $up, $la, $lvl, $ev, $msg, $act, $oa, $poll, $stall, $now)
+        Get-PnStatusVerdict -Status $s -WatcherCount $wc -UpFor $up -LastLogAge $la `
+            -LastLevel $lvl -LastEvent $ev -LastMessage $msg -Activity $act `
+            -LastOutputAge $oa -PollIntervalSeconds $poll -StallTimeoutSeconds $stall -Now $now
+    } $st $proc.Count $upFor $lastAge $lastLevel $lastEvent $lastMsg `
+      $activity $outAge ([int]$cfg.PollIntervalSeconds) ([int]$cfg.StallTimeoutSeconds) (Get-Date)
+
+    foreach ($v in @($verdicts)) {
+        foreach ($line in @(@($v.Message) + @($v.Detail))) {
+            switch ($v.Severity) {
+                'warn'  { Write-Warning $line }
+                'note'  { Write-Host $line -ForegroundColor DarkGray }
+                default { Write-Host $line }
             }
-            else {
-                Write-Host '    Sooner:  stop -Now (at once)   Cancel:  start'
-            }
-        }
-    }
-
-    $budgetSpent = ($st.BudgetActive -and [int]$st.BudgetRemaining -le 0)
-    if ($proc.Count -eq 0 -and $budgetSpent) {
-        Write-Host '  STOPPED - batch budget spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N, or budget -Add N)'
-    }
-    elseif ($proc.Count -gt 0 -and $st.Enabled -and -not $st.BatchId -and $budgetSpent) {
-        # Also exactly what a watchdog restart looks like in the second before it exits again.
-        Write-Host '  STOPPING - batch budget spent; the watcher exits on its next tick'
-    }
-    elseif ($proc.Count -eq 0 -and $st.Enabled) {
-        Write-Host '  STOPPED - enabled but no watcher. Run: .\pn-control.ps1 start'
-    }
-    elseif ($proc.Count -eq 0) {
-        Write-Host '  STOPPED - disabled and no watcher.'
-    }
-    elseif (-not $st.Enabled) {
-        Write-Host '  IDLE - watcher up but disabled; it is sleeping and doing nothing.'
-    }
-    elseif ($st.BatchId) {
-        # A manifest Phase names what COMPLETED, so say what is happening too -- 'staged'
-        # on its own reads as "PN is finished" at the moment PN is being driven.
-        Write-Host ("  WORKING - batch {0} at phase '{1}' ({2} running)." -f $st.BatchId, $st.Phase, $activity)
-
-        $live = & $script:pnModule {
-            param($a, $l, $o, $s)
-            Get-PnLivenessVerdict -Activity $a -LastLogAge $l -LastOutputAge $o -StallTimeoutSeconds $s
-        } $activity $lastAge $outAge ([int]$cfg.StallTimeoutSeconds)
-
-        if ($live.Stalled)  { Write-Warning ('  ' + $live.Reason) }
-        elseif ($live.Note) { Write-Host    ('  ' + $live.Note) -ForegroundColor DarkGray }
-    }
-    else {
-        # Enabled, watcher up, no batch. Either idle-with-no-work, or not ticking.
-        $grace = [int]$cfg.PollIntervalSeconds * 2
-        # WHY it is idle comes from the last Assemble's recorded outcome, not the newest log
-        # line -- which is `enumerating` on almost every look (see AssembleState.ps1). Unless
-        # a WARN/ERROR was logged AFTER that check: then something went wrong since, and the
-        # log line below says what.
-        $idle = & $script:pnModule { param($s, $n) Get-PnIdleView -Status $s -Now $n } $st (Get-Date)
-        $logNewer = ($null -ne $idle -and $null -ne $lastAge -and $null -ne $idle.AgeSeconds -and
-                     $lastAge.TotalSeconds -lt $idle.AgeSeconds -and
-                     ($script:lastLevel -eq 'WARN' -or $script:lastLevel -eq 'ERROR'))
-        if ($null -ne $upFor -and $upFor.TotalSeconds -gt $grace -and
-            ($null -eq $lastAge -or $lastAge.TotalSeconds -gt $grace)) {
-            Write-Warning ("  NO ACTIVITY - watcher has been up {0} with no batch and no log line" -f ((Format-PnAge -Span $upFor) -replace ' ago', ''))
-            Write-Warning ("  in over {0}s (two poll intervals). Either /completed is empty, or Assemble" -f $grace)
-            Write-Warning '  is failing silently. Check the log above and the source path.'
-        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'claimed') {
-            # Not "nothing at the source": the stacks hold albums another box has claimed.
-            Write-Host ("  IDLE - everything left is claimed by another pipeline (checked {0} ago):" -f $idle.Age)
-            Write-Host ("         {0}" -f $idle.Holders)
-        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'empty') {
-            Write-Host ("  IDLE - nothing to assemble at the source (checked {0} ago). Waiting." -f $idle.Age)
-        } elseif ($null -ne $idle -and -not $logNewer -and $idle.Kind -eq 'failing') {
-            Write-Warning ("  FAILING - the last Assemble (checked {0} ago): {1}" -f $idle.Age, $idle.Message)
-            Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
-        } elseif ($script:lastLevel -eq 'WARN' -or $script:lastLevel -eq 'ERROR') {
-            # Recent log activity is not the same as progress. A watcher retrying a failing
-            # Assemble every tick looks busy in the log and achieves nothing.
-            Write-Warning ("  FAILING - newest log line is {0} ({1}): {2}" -f `
-                $script:lastLevel, $script:lastEvent, $script:lastMsg)
-            Write-Warning '  It is retrying, not resting. Fix the cause above; no batch will start until it clears.'
-        } elseif ($script:lastEvent -eq 'assemble' -and $script:lastMsg -match 'nothing to assemble') {
-            # A watcher older than 2.37.0 records no Assemble outcome; the log is all there is.
-            Write-Host ("  IDLE - nothing to assemble at the source as of {0}. Waiting." -f `
-                $(if ($lastAge) { (Format-PnAge -Span $lastAge) } else { 'the last check' }))
-        } else {
-            Write-Host ("  ENABLED, no batch yet - next tick within {0}s." -f $cfg.PollIntervalSeconds)
         }
     }
     Write-Host ''

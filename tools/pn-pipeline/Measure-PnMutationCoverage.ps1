@@ -144,6 +144,9 @@ $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
 # $PID exclusion and the array-unroll trap all moved here out of pn-control.ps1, where
 # they were learned from measured defects and covered by nothing.
 $WP = Join-Path $mod 'Private\WatcherProcess.ps1'
+# The status verdict tree (Phase D, 2026-09-22), moved out of Show-PnState so its ~12
+# outcomes cost ~0.12s each in-process instead of ~2.23s in a child powershell.exe.
+$SV = Join-Path $mod 'Private\StatusVerdict.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
 # The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
@@ -175,6 +178,8 @@ $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
 $tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
 # Phase C: the module's watcher-process model.
 $tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
+# Phase D: the whole verdict matrix, in-process.
+$tVerdict = @(Join-Path $mod 'tests\StatusVerdict.Tests.ps1')
 # The singular WinSCP PullAlbum/PushAlbum, same day, same reason.
 $tWinScpVerify = @(Join-Path $mod 'tests\WinScpAlbumVerify.Tests.ps1')
 # One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
@@ -220,7 +225,7 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 # undone with git. Keep this list and the $orig list below in step -- an omission from
 # EITHER is silent, and from $orig it also makes every anchor in that file report 0
 # matches, which reads exactly like a mutation that cannot be expressed.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP 2>$null)
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -235,7 +240,7 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $CLO, $CRE, $PT, $PE, $WP, $SV)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
@@ -385,6 +390,32 @@ $mutations = @(
             }'; Tests=$tWinScpVerify }
 
     # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ------------------------------------------------- StatusVerdict.ps1 (Phase D, 2026-09-22)
+    # §4d names two rules as the ones most worth covering, and both are here. Neither could
+    # be mutated at all while the tree lived in Show-PnState.
+    # NOTE: the two obvious ones -- "a pending stop is never stated" and "DISABLED says
+    # STOPPING" -- are NOT here. They already existed as pn-control mutations and were
+    # retargeted at this file below, keeping their original names and history rather than
+    # being written afresh under new ones.
+    @{ F=$SV; N='the $logNewer precedence is gone: a stale Assemble outcome beats a fresh ERROR'
+       From='        $logNewer = ($null -ne $idle -and $null -ne $LastLogAge -and $null -ne $idle.AgeSeconds -and'
+       To  ='        $logNewer = ($false -and $null -ne $LastLogAge -and $null -ne $idle.AgeSeconds -and'; Tests=$tVerdict }
+    @{ F=$SV; N='$logNewer ignores the ORDER, so any WARN beats the Assemble outcome'
+       From='                     $LastLogAge.TotalSeconds -lt $idle.AgeSeconds -and'
+       To  ='                     $true -and'; Tests=$tVerdict }
+    @{ F=$SV; N='an INFO log line counts as a failure for the $logNewer rule'
+       From="                     (`$LastLevel -eq 'WARN' -or `$LastLevel -eq 'ERROR'))"
+       To  ='                     $true)'; Tests=$tVerdict }
+    @{ F=$SV; N='a spent budget no longer outranks "no watcher", so a deliberate stop reads as neglect'
+       From='    if ($WatcherCount -eq 0 -and $budgetSpent) {'
+       To  ='    if ($false) {'; Tests=$tVerdict }
+    @{ F=$SV; N='NO ACTIVITY fires inside the grace window, alarming about a watcher that just started'
+       From='        if ($null -ne $UpFor -and $UpFor.TotalSeconds -gt $grace -and'
+       To  ='        if ($null -ne $UpFor -and $true -and'; Tests=$tVerdict }
+    @{ F=$SV; N='the liveness aside is raised to a warning, so a healthy batch looks stalled'
+       From="        if (`$live.Stalled)  { [void]`$out.Add((New-PnVerdict -Kind 'STALLED' -Severity 'warn' -Message ('  ' + `$live.Reason))) }"
+       To  ="        if (`$false)  { [void]`$out.Add((New-PnVerdict -Kind 'STALLED' -Severity 'warn' -Message ('  ' + `$live.Reason))) }"; Tests=$tVerdict }
+
     # ------------------------------------------------ WatcherProcess.ps1 (Phase C, 2026-09-22)
     # Three of these reproduce defects MEASURED in pn-control.ps1 before the model moved.
     @{ F=$WP; N='the watcher shape matches any command line MENTIONING the script'
@@ -709,9 +740,25 @@ $mutations = @(
     @{ F=$I;  N='stop: the drain command ignores the mode it was given'; From='Set-PnDrainRequested -Config $Config -Requested $true -Mode $DrainMode'; To="Set-PnDrainRequested -Config `$Config -Requested `$true -Mode 'phase'"; Tests=$tDrainMode }
     @{ F=$I;  N='stop: an unqualified drain command means a phase stop'; From="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'batch',"; To="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'phase',"; Tests=$tDrainMode }
     @{ F=$CT; N='stop: -Phase is ignored and every stop is a batch stop'; From="`$drainMode = if (`$Phase) { 'phase' } else { 'batch' }"; To="`$drainMode = 'batch'"; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status never says a stop is pending'; From='if ($proc.Count -gt 0 -and $st.Draining) {'; To='if ($false) {'; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status promises a DISABLED pipeline will stop'; From='            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)'; To='            Write-Host ("  STOPPING - a {0} stop is pending" -f $st.DrainMode)'; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status says only how to cancel, never how to land it sooner'; From="                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'"; To="                Write-Host '    Cancel:  start'"; Tests=$tDrainMode }
+    # THESE THREE FOLLOWED THEIR CODE INTO THE MODULE (Phase D, 2026-09-22). They anchored
+    # on verdict text that lived in Show-PnState; the tree is now Private/StatusVerdict.ps1,
+    # so each would otherwise have matched NOTHING -- and §12e's warning is that an
+    # unapplied mutation "looks exactly like a behaviour nobody broke". -CheckAnchors is
+    # what caught it, before the run rather than after.
+    #
+    # Retargeted at $tVerdict rather than $tDrainMode: the rule is the same, the assertion
+    # is the same, and it now costs ~2.4s instead of ~82s. The end-to-end DrainMode tests
+    # are KEPT (§9) and still pass -- they prove the CLI wires up, which is a different
+    # claim from "the rule is correct".
+    @{ F=$SV; N='stop: status never says a stop is pending'
+       From='    if ($WatcherCount -gt 0 -and $Status.Draining) {'
+       To  ='    if ($false) {'; Tests=$tVerdict }
+    @{ F=$SV; N='stop: status promises a DISABLED pipeline will stop'
+       From="                -Message (`"  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit.`" -f `$Status.DrainMode) ``"
+       To  ="                -Message (`"  STOPPING - a {0} stop is pending`" -f `$Status.DrainMode) ``"; Tests=$tVerdict }
+    @{ F=$SV; N='stop: status says only how to cancel, never how to land it sooner'
+       From="                '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'"
+       To  ="                '    Cancel:  start'"; Tests=$tVerdict }
     @{ F=$CT; N='stop: a disabled pipeline is told re-enabling is enough'; From="            Write-Warning '    .\pn-control.ps1 start   and then stop again  (start clears any pending stop)'"; To="            Write-Warning '    re-enable it so the drain can run'"; Tests=$tDrainMode }
     @{ F=$CT; N='stop: a batch stop waits only the phase wait'; From="                    `$waitMin = [int]([double]`$cfgForWait.PnBatchCeilingHours * 60)`n                    `$waitSrc = 'PnBatchCeilingHours'"; To="                    `$waitMin = [int]`$cfgForWait.DrainWaitMinutes`n                    `$waitSrc = 'DrainWaitMinutes'"; Tests=$tDrainMode }
     @{ F=$P; N='handover: a spent batch gets a full ladder again'; From='    if ($plan.MaxAttempts -gt 1 -and'; To='    if ($false -and'; Tests=$tLadder }
