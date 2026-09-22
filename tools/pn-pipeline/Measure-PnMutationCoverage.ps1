@@ -2,10 +2,10 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **235 mutations across 24 files** at 2.45.0, heaviest first --
+        SCOPE, kept honest: **234 mutations across 24 files** at 2.45.0, heaviest first --
         Quarantine 32, Phases 28, Transfer 25, ClaimFlow 22, Start-PnPipeline 17, Disk 13,
         Batch 11, Reconnect-PnConsole 10, Claims 9, Config 7, Budget 7, pn-control 7,
-        Invoke-PnCommand 6, PnErrors 6, ConfigReload 6, State 5, Albums 5, AssembleState 4,
+        Invoke-PnCommand 6, ConfigReload 6, PnErrors 5, State 5, Albums 5, AssembleState 4,
         ClaimsLocal 4, PnTemp 4, ClaimsRemote 3, Verify 2, Progress 1,
         Register-PnReconnectTask 1.
 
@@ -263,15 +263,35 @@ $mutations = @(
     @{ F=$PE; N='PN error index ignores the batch window'
        From='            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
        To  ='            if ($false) { continue }'; Tests=$tNew }
-    # The two branches that used to fall through to KEEPING the event. Each is the whole
-    # defect found reviewing this branch on 2026-09-22: on a path that ends in -Permanent
-    # and a deleted album, an unreadable time must read as "not in this batch".
-    @{ F=$PE; N='an event with no SystemTime is kept rather than skipped'
-       From='            if (-not $ts.Success) { continue }'
-       To  ='            if (-not $ts.Success) { $null = $ts }'; Tests=$tNew }
-    @{ F=$PE; N='an event whose SystemTime will not parse is kept rather than skipped'
-       From='                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }'
-       To  ='                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { $null = $when }'; Tests=$tNew }
+    # THE WINDOW DEFECT, restored in its original SHAPE rather than by deleting one guard.
+    #
+    # The first attempt mutated each `continue` separately and BOTH SURVIVED the full run
+    # on 2026-09-22 -- correctly, and the reason is worth keeping. $when is initialised to
+    # [datetime]::MinValue before the parse, and the final comparison runs unconditionally,
+    # so the three guards over-determine the outcome: drop the $ts.Success one and the
+    # empty capture fails TryParse; drop the TryParse one and MinValue loses the comparison.
+    # Each is individually redundant, which is a VIRTUE on a path that deletes albums, and
+    # a single-line mutation of a redundant guard can never be killed.
+    #
+    # What was actually wrong was the NESTING: the comparison used to sit inside the
+    # TryParse success branch, inside the $ts.Success branch, so an event with no timestamp
+    # or an unreadable one fell out of the whole block and was KEPT -- treated as evidence
+    # in window on the path that marks an album -Permanent. This restores exactly that.
+    @{ F=$PE; N='the batch window is nested back inside the parse, so an unreadable time is KEPT'
+       From='            if (-not $ts.Success) { continue }
+            $when = [datetime]::MinValue
+            # Round-trip, invariant: the attribute is ISO-8601 UTC and must not be read
+            # through the machine''s culture. See the ConvertFrom-Json datetime note.
+            if (-not [datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }
+            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
+       To  ='            if ($ts.Success) {
+                $when = [datetime]::MinValue
+                if ([datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                         [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) {
+                    if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
+                }
+            }'; Tests=$tNew }
     # THE ONE THAT MADE THE WHOLE FEATURE INERT. `if ($null -eq $Text)` is never true,
     # because a [string]-typed parameter coerces $null to '' -- so the log was never opened
     # outside a test that injected -Text, and the entire suite passed. Killed by the
