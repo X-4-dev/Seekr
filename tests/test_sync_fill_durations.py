@@ -101,9 +101,11 @@ class SyncArtistTest(_Artist):
 
     def test_one_album_failing_does_not_fail_the_artist(self):
         aid, _ = self._seed()
-        with patch.object(sync, "backfill_album_durations", side_effect=RuntimeError("boom")):
+        with patch.object(sync, "_backfill_album", side_effect=RuntimeError("boom")):
             report = sync.sync_artist(self._registry(), self.db, aid, fill_durations=True)
         self.assertEqual(report.durations_filled, 0)
+        # Counted, not hidden: the album was left for the next run.
+        self.assertEqual(report.durations_unreachable, 1)
         self.assertEqual(report.errors, [])
 
 

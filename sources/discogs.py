@@ -513,12 +513,14 @@ class DiscogsClient(BaseClient):
     # Track fetching
     # ------------------------------------------------------------------
 
-    def fetch_tracks(self, master_id: int) -> Optional[list[RemoteTrack]]:
-        """Tracks from a master's canonical, de-duplicated tracklist."""
-        return self._tracks_from(f"/masters/{master_id}")
+    def fetch_tracks(self, master_id: int,
+                     strict: bool = False) -> Optional[list[RemoteTrack]]:
+        """Tracks from a master's canonical, de-duplicated tracklist.
+        `strict`: see _tracks_from."""
+        return self._tracks_from(f"/masters/{master_id}", strict)
 
     def fetch_tracks_for_release(
-        self, release_id: int,
+        self, release_id: int, strict: bool = False,
     ) -> Optional[list[RemoteTrack]]:
         """Tracks from a single release page.
 
@@ -531,10 +533,14 @@ class DiscogsClient(BaseClient):
         regional bonus tracks). That is why the master is still preferred
         wherever one exists; this is what the album has instead of nothing.
         """
-        return self._tracks_from(f"/releases/{release_id}")
+        return self._tracks_from(f"/releases/{release_id}", strict)
 
-    def _tracks_from(self, path: str) -> Optional[list[RemoteTrack]]:
-        data = self.get(path)
+    def _tracks_from(self, path: str,
+                     strict: bool = False) -> Optional[list[RemoteTrack]]:
+        """`strict=True` (the duration fill) raises SourceUnavailable when
+        Discogs did not answer, instead of returning None as for a 404 -- an
+        outage must not be recorded as a verdict."""
+        data = (self.get_strict if strict else self.get)(path)
         if not data:
             return None
 

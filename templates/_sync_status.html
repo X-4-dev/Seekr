@@ -21,6 +21,9 @@
         <li class="result"><span class="rname">Track listings fetched</span><strong>{{ summary.tracks }}</strong></li>
         {% if params and params.fill_durations %}
         <li class="result"><span class="rname">Track durations filled</span><strong>{{ summary.durations or 0 }}</strong></li>
+        {% if summary.durations_unreachable %}
+        <li class="result"><span class="rname" title="Left unchecked because a source did not answer; retried on the next run">Albums skipped (source unavailable)</span><strong>{{ summary.durations_unreachable }}</strong></li>
+        {% endif %}
         {% endif %}
         {% if summary.errors %}
         <li class="result"><span class="rname">Errors</span><strong>{{ summary.errors|length }}</strong></li>

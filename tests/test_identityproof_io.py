@@ -759,7 +759,7 @@ class _DeezerWithCatalogue(_Deezer, _Catalogue):
                 title=t, year=None, release_type="Album", thumb=None,
                 source_album_id=f"{deezer_artist_id}:{t}")
 
-    def fetch_tracks(self, album_id):
+    def fetch_tracks(self, album_id, strict=False):
         self.calls.append(("fetch_tracks", album_id))
         if self.tracks_raises:
             raise self.tracks_raises

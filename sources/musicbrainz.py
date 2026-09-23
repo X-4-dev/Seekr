@@ -889,7 +889,8 @@ class MusicBrainzClient(BaseClient):
     # Track fetching
     # ------------------------------------------------------------------
 
-    def fetch_tracks(self, release_group_id: str) -> Optional[list[RemoteTrack]]:
+    def fetch_tracks(self, release_group_id: str,
+                     strict: bool = False) -> Optional[list[RemoteTrack]]:
         """
         Fetch tracks for a release group, preferring the earliest Official
         release (which avoids reissue bonus tracks).
@@ -908,8 +909,13 @@ class MusicBrainzClient(BaseClient):
         costs exactly two requests. Attempts are capped: a group can carry
         dozens of empty releases, and at MB's 1 req/s floor walking all of
         them would stall the sync on a single album.
+
+        `strict=True` (the duration fill) raises SourceUnavailable when the
+        source did not answer, instead of returning None as for "no such
+        tracklist" -- an outage must not be recorded as a verdict.
         """
-        rg = self.get(
+        get = self.get_strict if strict else self.get
+        rg = get(
             f"/release-group/{release_group_id}",
             params={"inc": "releases"},
         )
@@ -934,16 +940,16 @@ class MusicBrainzClient(BaseClient):
             if attempted >= _MAX_RELEASE_ATTEMPTS:
                 break
             attempted += 1
-            tracks = self._tracks_from_release(release_id)
+            tracks = self._tracks_from_release(release_id, strict=strict)
             if tracks:
                 return tracks
 
         return None
 
     def _tracks_from_release(
-        self, release_id: str,
+        self, release_id: str, strict: bool = False,
     ) -> Optional[list[RemoteTrack]]:
-        rel = self.get(
+        rel = (self.get_strict if strict else self.get)(
             f"/release/{release_id}",
             params={"inc": "recordings+media"},
         )

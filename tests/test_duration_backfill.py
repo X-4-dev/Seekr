@@ -152,7 +152,7 @@ class BackfillAlbumTest(_Fixture):
         aid = self._album(tracks=self._rows(("Airbag", None)))
 
         class _BoomDiscogs(_FakeDiscogs):
-            def fetch_tracks(self, master_id):
+            def fetch_tracks(self, master_id, strict=False):
                 raise RuntimeError("discogs down")
 
         reg = _FakeRegistry(discogs=_BoomDiscogs(),
@@ -174,7 +174,7 @@ class BackfillBatchTest(_Fixture):
         b = self._album("B", tracks=self._rows(("Two", None)), mb="rg-b")
 
         class _PickyMB(_FakeMB):
-            def fetch_tracks(self, rg_id):
+            def fetch_tracks(self, rg_id, strict=False):
                 if rg_id == "rg-a":
                     raise RuntimeError("boom")
                 return super().fetch_tracks(rg_id)

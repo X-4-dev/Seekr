@@ -485,7 +485,8 @@ class DeezerClient(BaseClient):
     # Track fetching
     # ------------------------------------------------------------------
 
-    def fetch_tracks(self, deezer_album_id: int) -> Optional[list[RemoteTrack]]:
+    def fetch_tracks(self, deezer_album_id: int,
+                     strict: bool = False) -> Optional[list[RemoteTrack]]:
         """Fetch an album's full tracklist, following the `next` cursor.
 
         Deezer pages this endpoint like the album list, so a long album
@@ -500,27 +501,34 @@ class DeezerClient(BaseClient):
         whole tracklist. Unlike list_albums_with_catalog there is no code-800
         special case: for a tracklist "unknown album" and "request failed"
         are both just "no tracks", which is what None already means.
+
+        `strict=True` (the duration fill) goes through get_strict: an error
+        envelope other than code 800, or no answer at all, raises
+        SourceUnavailable instead -- an outage must not be recorded as a
+        verdict. Code 800 still reads as "no tracks" and takes the inline
+        fallback, strictly too.
         """
+        get = self.get_strict if strict else self.get
         url: Optional[str] = f"/album/{deezer_album_id}/tracks"
         params: Optional[dict] = {"limit": 200}
         tracks: list[RemoteTrack] = []
 
         first_page = True
         while url:
-            data = self.get(url, params=params)
+            data = get(url, params=params)
             if not data:
                 # A failure on page 1 has collected nothing, so the album
                 # payload's capped tracklist cannot truncate anything. Later
                 # pages already hold a partial list — see the fallback's own
                 # docstring for why it must not be used there.
-                return self._inline_tracks(deezer_album_id) if first_page else None
+                return self._inline_tracks(deezer_album_id, strict) if first_page else None
             err = data.get("error")
             if isinstance(err, dict):
                 log.warning(
                     "Deezer /album/%s/tracks returned an error: %s",
                     deezer_album_id, err.get("message") or err,
                 )
-                return self._inline_tracks(deezer_album_id) if first_page else None
+                return self._inline_tracks(deezer_album_id, strict) if first_page else None
             first_page = False
             for item in data.get("data") or []:
                 tracks.append(RemoteTrack(
@@ -534,10 +542,10 @@ class DeezerClient(BaseClient):
 
         # A well-formed but empty page is the other way Deezer withholds a
         # tracklist it will still serve inline.
-        return tracks if tracks else self._inline_tracks(deezer_album_id)
+        return tracks if tracks else self._inline_tracks(deezer_album_id, strict)
 
     def _inline_tracks(
-        self, deezer_album_id: int,
+        self, deezer_album_id: int, strict: bool = False,
     ) -> Optional[list[RemoteTrack]]:
         """Tracks from the album payload, when /album/{id}/tracks gave none.
 
@@ -556,7 +564,7 @@ class DeezerClient(BaseClient):
         are numbered sequentially on one medium. `db.save_tracks` renumbers
         anyway; doing it here keeps the source data honest.
         """
-        album = self.get(f"/album/{deezer_album_id}")
+        album = (self.get_strict if strict else self.get)(f"/album/{deezer_album_id}")
         if not album:
             return None
         err = album.get("error")
