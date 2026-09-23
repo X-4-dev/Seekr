@@ -753,6 +753,22 @@ class ScanResultRenderingTest(unittest.TestCase):
     def test_a_clean_run_says_what_it_walked(self):
         self.assertIn("Walked 30 artist folders", self._render())
 
+    def test_twin_merges_and_refusals_are_listed_for_review(self):
+        out = self._render(
+            auto_merged=[("$uicideboy$", "27301 into 7: 2 album(s) moved, 1 folded")],
+            auto_merged_total=1,
+            auto_merge_refused=[("Prometheus", "kept 4 apart from 3: different ids")],
+            auto_merge_refused_total=1)
+        self.assertIn("1 duplicate artist row(s) merged", out)
+        self.assertIn("27301 into 7", out)
+        self.assertIn("1 same-named artist row(s) not merged", out)
+        self.assertIn('href="/ui/merge-split-artists"', out)
+
+    def test_a_dry_run_says_the_twins_would_be_merged(self):
+        out = self._render(dry_run=True, auto_merged_total=1,
+                           auto_merged=[("X", "2 into 1: 0 album(s) moved")])
+        self.assertIn("1 duplicate artist row(s) would be merged", out)
+
     def test_a_cancelled_run_says_stopped_early(self):
         out = self._render(cancelled=True,
                            stats={"artist_dirs_cancelled": 4})

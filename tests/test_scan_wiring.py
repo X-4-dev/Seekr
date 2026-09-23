@@ -16,6 +16,8 @@ production really supplies — and let `run_scan` build everything else.
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -520,7 +522,7 @@ class SameNamedAutoMergeTest(_ScanTestCase):
         with self.db._tx() as conn:
             conn.execute("DELETE FROM artists WHERE id = ?", (twin,))
         collectionscan._merge_same_named_twins(
-            self.db, [("$uicideboy$", keep, (twin,))], stats=stats)
+            self.db, [("$uicideboy$", keep, (twin,), True)], stats=stats)
         self.assertEqual(stats, {})
         self.assertIsNotNone(self.db.get_artist(keep))
 
@@ -534,6 +536,227 @@ class SameNamedAutoMergeTest(_ScanTestCase):
         self.assertEqual(summary["stats"].get("artists_auto_merge_failed"), 1)
         self.assertIsNotNone(self.db.get_artist(twin))
         self.assertIsNotNone(self.db.get_artist(keep))
+
+    def test_the_summary_lists_merges_and_refusals_with_reasons(self):
+        self._established()
+        twin, _ = self.db.add_local_artist("$uicideboy$")
+        third = "33333333-4444-5555-6666-777777777777"
+        self._artist("Prometheus", source="musicbrainz", source_id=third,
+                     mb_id=third)
+        self._artist("Prometheus", source="musicbrainz",
+                     source_id=self.OTHER, mb_id=self.OTHER)
+        summary = self._scan({
+            "$uicideboy$": [("Album", {"artist_ids": [_MBID]})],
+            "Prometheus": [("Album", {"artist_ids": [third]})],
+        })
+        self.assertEqual(summary["auto_merged_total"], 1)
+        self.assertEqual(summary["auto_merged"][0][0], "$uicideboy$")
+        self.assertIn(f"{twin} into", summary["auto_merged"][0][1])
+        self.assertEqual(summary["auto_merge_refused_total"], 1)
+        self.assertEqual(summary["auto_merge_refused"][0][0], "Prometheus")
+        self.assertIn("mb_id", summary["auto_merge_refused"][0][1])
+
+
+class SameNamedAutoMergeGuardsTest(_ScanTestCase):
+    """The conservative edges of the twin merge: MusicBrainz's own record, the
+    anchor, the tag's namespace, monitoring, and the sync locks."""
+
+    OTHER = SameNamedAutoMergeTest.OTHER
+
+    def _scan(self, tree, registry=None, **kw):
+        kw.setdefault("add_artists", False)
+        return collectionscan.run_scan(
+            registry or _FakeRegistry(), self.db, _FakeStorage(tree), **kw)
+
+    def _mb(self, answers):
+        """A MusicBrainz that answers /artist/<mbid> with the id it maps to."""
+        return _FakeRegistry(musicbrainz=_FakeClient({
+            f"/artist/{asked}": {"id": answer, "name": "X"}
+            for asked, answer in answers.items()}))
+
+    def _pair(self, name="Culture Shock"):
+        keep = self._artist(name, source="musicbrainz", source_id=_MBID,
+                            mb_id=_MBID)
+        twin = self._artist(name, source="musicbrainz", source_id=self.OTHER,
+                            mb_id=self.OTHER)
+        return keep, twin
+
+    def _tree(self, name="Culture Shock", tag=_MBID):
+        return {name: [("Album", {"artist_ids": [tag]})]}
+
+    # -- MusicBrainz redirects ---------------------------------------------
+
+    def test_a_twin_whose_mbid_mb_merged_into_the_survivors_is_merged(self):
+        keep, twin = self._pair()
+        summary = self._scan(self._tree(), self._mb(
+            {_MBID: _MBID, self.OTHER: _MBID}))
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertEqual(
+            summary["stats"].get("artists_auto_merged_via_mb_redirect"), 1)
+        self.assertIsNone(self.db.get_artist(twin))
+        self.assertEqual(self.db.get_artist(keep)["mb_id"], _MBID)
+
+    def test_a_survivor_whose_mbid_was_merged_away_takes_the_current_one(self):
+        """The tags carry the OLD id (beets wrote them before MB merged), so
+        the survivor is the stale row; it ends up holding MB's current id."""
+        keep, twin = self._pair()
+        summary = self._scan(self._tree(), self._mb(
+            {_MBID: self.OTHER, self.OTHER: self.OTHER}))
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertIsNone(self.db.get_artist(twin))
+        row = self.db.get_artist(keep)
+        self.assertEqual(row["mb_id"], self.OTHER)
+        self.assertEqual(row["source_artist_id"], self.OTHER)
+
+    def test_mbids_mb_keeps_apart_are_refused(self):
+        keep, twin = self._pair()
+        summary = self._scan(self._tree(), self._mb(
+            {_MBID: _MBID, self.OTHER: self.OTHER}))
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertEqual(summary["stats"].get(
+            "artists_auto_merge_refused_conflicting_ids"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_an_mbid_mb_does_not_know_proves_nothing(self):
+        keep, twin = self._pair()
+        summary = self._scan(self._tree(), self._mb({_MBID: _MBID}))
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_mb_unreachable_refuses_rather_than_guesses(self):
+        keep, twin = self._pair()
+        registry = self._mb({_MBID: _MBID, self.OTHER: _MBID})
+        registry.musicbrainz.fail = True
+        summary = self._scan(self._tree(), registry)
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertGreaterEqual(
+            summary["stats"].get("artists_auto_merge_mb_unavailable"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_an_mb_redirect_does_not_excuse_a_second_conflicting_id(self):
+        self._artist("Culture Shock", source="musicbrainz",
+                     source_id=_MBID, mb_id=_MBID, deezer_id=1)
+        twin = self._artist("Culture Shock", source="musicbrainz",
+                            source_id=self.OTHER, mb_id=self.OTHER,
+                            deezer_id=2)
+        summary = self._scan(self._tree(), self._mb(
+            {_MBID: _MBID, self.OTHER: _MBID}))
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_mb_is_asked_before_the_sync_locks_are_taken(self):
+        """A lookup costs a rate-limited second or two; holding the sync
+        locks across a few hundred of them would block the sync button."""
+        self._pair()
+        registry = self._mb({_MBID: _MBID, self.OTHER: _MBID})
+        seen = []
+
+        @contextlib.contextmanager
+        def guard():
+            seen.append(len(registry.musicbrainz.calls))
+            yield True
+        self._scan(self._tree(), registry, merge_guard=guard)
+        self.assertEqual(len(seen), 1)
+        self.assertGreaterEqual(seen[0], 2)
+
+    # -- the anchor ---------------------------------------------------------
+
+    def test_an_anchor_on_another_mbid_counts_as_carrying_it(self):
+        """migration 002 cleared the column and left the anchor: the row IS
+        that other artist, even with mb_id empty."""
+        self._artist("Culture Shock", source="musicbrainz", source_id=_MBID,
+                     mb_id=_MBID)
+        twin = self._artist("Culture Shock", source="musicbrainz",
+                            source_id=self.OTHER)
+        summary = self._scan(self._tree(), self._mb(
+            {_MBID: _MBID, self.OTHER: self.OTHER}))
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    # -- the tag's namespace ------------------------------------------------
+
+    def test_a_numeric_tag_alone_never_authorises_a_merge(self):
+        keep = self._artist("Culture Shock", source_id="77", discogs_id=77)
+        twin, _ = self.db.add_local_artist("Culture Shock")
+        summary = self._scan(self._tree(tag="77"))
+        self.assertEqual(
+            summary["stats"].get("artists_same_named_narrowed_by_tag"), 1)
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertEqual(summary["stats"].get(
+            "artists_auto_merge_refused_numeric_tag_only"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+        self.assertIsNotNone(self.db.get_artist(keep))
+
+    # -- monitoring -----------------------------------------------------------
+
+    def test_a_merge_that_would_widen_monitoring_is_refused(self):
+        keep = self._artist("Culture Shock", source="musicbrainz",
+                            source_id=_MBID, mb_id=_MBID,
+                            monitor_mode="selected")
+        twin = self._artist("Culture Shock", source_id="9", discogs_id=9,
+                            monitor_mode="all")
+        summary = self._scan(self._tree())
+        self.assertEqual(summary["stats"].get(
+            "artists_auto_merge_refused_monitor_widening"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+        self.assertEqual(self.db.get_artist(keep)["monitor_mode"], "selected")
+
+    def test_a_narrower_twin_merges_and_the_survivor_keeps_its_mode(self):
+        keep = self._artist("Culture Shock", source="musicbrainz",
+                            source_id=_MBID, mb_id=_MBID,
+                            monitor_mode="selected")
+        self.db.add_local_artist("Culture Shock")   # monitor_mode 'none'
+        summary = self._scan(self._tree())
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertEqual(self.db.get_artist(keep)["monitor_mode"], "selected")
+
+    # -- the sync locks -------------------------------------------------------
+
+    def test_nothing_merges_when_the_sync_locks_are_busy(self):
+        self._artist("Culture Shock", source="musicbrainz", source_id=_MBID,
+                     mb_id=_MBID)
+        twin, _ = self.db.add_local_artist("Culture Shock")
+
+        @contextlib.contextmanager
+        def busy():
+            yield False
+        summary = self._scan(self._tree(), merge_guard=busy)
+        self.assertEqual(summary["stats"].get(
+            "artists_auto_merge_skipped_sync_running"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_merges_run_inside_the_guard(self):
+        self._artist("Culture Shock", source="musicbrainz", source_id=_MBID,
+                     mb_id=_MBID)
+        twin, _ = self.db.add_local_artist("Culture Shock")
+        inside = []
+        real = self.db.merge_artists
+
+        @contextlib.contextmanager
+        def guard():
+            inside.append(True)
+            try:
+                yield True
+            finally:
+                inside.append(False)
+
+        def spy(*a, **kw):
+            self.assertEqual(inside, [True])
+            return real(*a, **kw)
+        with patch.object(self.db, "merge_artists", side_effect=spy):
+            summary = self._scan(self._tree(), merge_guard=guard)
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertIsNone(self.db.get_artist(twin))
+
+    def test_an_integrity_error_is_a_failed_merge_not_a_failed_scan(self):
+        self._artist("Culture Shock", source="musicbrainz", source_id=_MBID,
+                     mb_id=_MBID)
+        twin, _ = self.db.add_local_artist("Culture Shock")
+        with patch.object(self.db, "merge_artists",
+                          side_effect=sqlite3.IntegrityError("UNIQUE")):
+            summary = self._scan(self._tree())
+        self.assertEqual(summary["stats"].get("artists_auto_merge_failed"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
 
 
 class TagIdentityOverrideTest(_ScanTestCase):

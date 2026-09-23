@@ -41,7 +41,7 @@ import sourcelookup
 import storage
 from db import Database, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
-from web import router as web_router
+from web import artist_rewrite_guard, router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
     NAME_RULE,
@@ -2848,6 +2848,7 @@ def _run_scan_job(options: ScanRequest) -> None:
             tag_first=options.tag_first,
             album_id_tier=options.album_id_tier,
             progress=_progress,
+            merge_guard=lambda: artist_rewrite_guard(app.state),
             should_stop=SCAN_RUN.cancelled.is_set,
         )
         SCAN_RUN.state = {"progress": None, "summary": summary,
