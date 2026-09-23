@@ -257,6 +257,8 @@ class TestSlimDirectory:
             "bitRate": 1411,
             "sampleRate": 44100,
             "bitDepth": 16,
+            # Kept since matcher v2: the duration gate reads it.
+            "length": 240,
         }]
 
     def test_missing_optional_fields_skipped(self, s):

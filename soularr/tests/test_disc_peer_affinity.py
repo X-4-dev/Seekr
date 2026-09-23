@@ -31,7 +31,7 @@ class TestDiscPeerAffinity:
         directory = {"files": [{"filename": "song.flac"}]}
 
         def fake_match(tracks, filetype, file_dirs, username, title,
-                       prefilter=False, match_out=None):
+                       prefilter=False, match_out=None, known_lengths=None):
             # Track titles are "d<disc>t1"; the folder is that disc's name unless
             # the test maps every disc onto one shared folder.
             disc = tracks[0]["title"].split("t")[0]

@@ -322,6 +322,9 @@ max_concurrent_fetches = 8
 # When album_prepend_artist is true, the SLSKD search query is
 # "Artist Title" instead of just "Title".
 minimum_filename_match_ratio = 0.50
+# track_duration_tolerance: seconds a peer file's length may differ from the
+# wanted track's duration (0 = off); skipped when either side is unknown.
+track_duration_tolerance = 10
 album_prepend_artist = false
 
 # search_timeout: how long (ms) slskd waits for Soulseek search responses.

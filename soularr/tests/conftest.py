@@ -87,6 +87,7 @@ _DEFAULT_GLOBALS = {
     "use_extension_whitelist": False,
     "extensions_whitelist": ["txt", "jpg"],
     "minimum_match_ratio": 0.5,
+    "track_duration_tolerance": 10,
     "max_albums_per_run": 0,
     # Phase 1 windowed-download settings. Default off (max_active_albums 0) so the
     # existing suite exercises the original batch path byte-for-byte.
