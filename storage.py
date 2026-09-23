@@ -105,6 +105,26 @@ class CollectionUnavailable(OSError):
     """
 
 
+class CollectionReadTimeout(OSError):
+    """The agent took the request and did not finish answering in time.
+
+    Deliberately NOT a CollectionUnavailable, which is the retryable case.
+    Nothing was refused here -- the connection was made and the agent is
+    working -- so the failure is about the SIZE of what was asked for, and
+    asking again identically produces the same answer at the same cost.
+
+    Retrying it is worse than useless. Abandoning the request does not stop
+    the agent walking the folder (a sync endpoint is not cancelled when the
+    client hangs up), so each retry piles another concurrent full walk of the
+    same folder onto its threadpool, and the folders around it start timing
+    out too. Measured on the 2026-09-23 --index-tracks run: five attempts of
+    exactly 60s each, 316s with the backoff, then the whole scan stopped.
+
+    A plain OSError, so `_scan_one_dir` records one unreadable folder and the
+    run carries on. It is not signature-cached, so the next run retries it.
+    """
+
+
 class Storage(Protocol):
     """Read access to the owned collection, backend-agnostic."""
 
@@ -320,11 +340,43 @@ _health: dict[str, tuple[float, bool]] = {}
 _health_lock = threading.Lock()
 _HEALTH_TTL = 15.0  # seconds a reachability result is trusted
 
+#: Seconds to wait for the TCP connection itself. A host that is not there
+#: answers in milliseconds, so this never needs to move with the read budget
+#: below -- and must not: it is what makes a genuinely dead agent fail fast.
+CONNECT_TIMEOUT_S = 5.0
+
+#: Seconds to wait for an ordinary agent response. The scan's main pass reads
+#: a folder lean (no track signal) at ~0.2s measured on the production
+#: collection, so 60s is already two orders of magnitude of headroom.
+READ_TIMEOUT_S = 60.0
+
+#: Seconds to wait for an inventory read that is also building the track
+#: index. A different order of work, not a slower version of the same one:
+#: `track_tags` parses EVERY file in every album of the folder, where the
+#: track signal it replaces stops at collectioninv.TRACK_SIGNAL_FILE_CAP (24)
+#: files per album. A mega-folder -- "Compilations", a prolific artist -- is
+#: thousands of files behind one request, and on 2026-09-23 it blew the 60s
+#: budget on every attempt and stopped a production scan.
+#:
+#: Sized to be survivable rather than tight: the cost of being generous is a
+#: stall on a folder that was never going to be read, and that folder alone.
+#: Bounding the work per request instead -- one call per album -- is the
+#: durable fix, and it needs the agent's API to change in step, so it is not
+#: this one.
+INDEXING_READ_TIMEOUT_S = 600.0
+
 
 def _describe(exc: Exception) -> str:
     """A short, leak-free reason for a failed agent request. Mirrors
     downloader._describe: never echoes the exception text, which can carry the
     agent's tailnet URL into logs."""
+    # ReadTimeout first: ConnectTimeout is BOTH a Timeout and a
+    # ConnectionError, and the two say opposite things about the agent.
+    if isinstance(exc, requests.ReadTimeout):
+        return ("timed out waiting for the agent to answer; it accepted "
+                "the connection")
+    if isinstance(exc, requests.ConnectTimeout):
+        return "timed out connecting"
     if isinstance(exc, requests.Timeout):
         return "timed out"
     if isinstance(exc, requests.ConnectionError):
@@ -335,13 +387,20 @@ def _describe(exc: Exception) -> str:
 def _get_session(base_url: str) -> requests.Session:
     """A keep-alive session for one agent, built once and reused. Pools a few
     connections for the handful of concurrent users; retries connects only —
-    a mid-stream read can't be safely replayed, and status handling is ours."""
+    a mid-stream read can't be safely replayed, and status handling is ours.
+
+    `read=False`, not `read=0`. They look synonymous and are not: urllib3
+    reads 0 as "the read-retry budget is exhausted" and raises MaxRetryError,
+    which requests converts into ConnectionError — so every read timeout
+    arrived dressed as a refused connection and _describe had no way to tell.
+    `False` means "never retry a read, reraise it", which is what "can't be
+    safely replayed" meant all along. See AgentReadTimeoutTransportTest."""
     with _sessions_lock:
         session = _sessions.get(base_url)
         if session is None:
             session = requests.Session()
             retry = Retry(
-                total=2, connect=2, read=0, status=0,
+                total=2, connect=2, read=False, status=0,
                 backoff_factor=0.3, raise_on_status=False,
                 allowed_methods=frozenset(["GET"]),
             )
@@ -406,7 +465,8 @@ class RemoteStorage:
             _health[self._base] = (now, ok)
         return ok
 
-    def _get_json(self, path: str, params: Optional[dict] = None) -> dict:
+    def _get_json(self, path: str, params: Optional[dict] = None,
+                  *, read_timeout: Optional[float] = None) -> dict:
         """One authenticated GET to the agent, returning parsed JSON.
 
         Every failure becomes OSError -- transport, non-200, unparseable body,
@@ -415,6 +475,10 @@ class RemoteStorage:
         the scan would then record signatures for folders it never looked at,
         poisoning --incremental for every run after.
 
+        `read_timeout` lets one caller buy a bigger budget for work that is
+        genuinely bigger (the indexing inventory read). It does not move the
+        CONNECT budget, which is what keeps a dead agent failing fast.
+
         The version check is not defensive padding: the server and the agent
         are separately deployed containers on different boxes, and they WILL be
         different versions in practice. A payload shaped differently from what
@@ -422,10 +486,18 @@ class RemoteStorage:
         which reads exactly like a collection that shrank.
         """
         headers = {"X-API-Key": self._key} if self._key else {}
+        read = READ_TIMEOUT_S if read_timeout is None else read_timeout
         try:
             resp = _get_session(self._base).get(
                 f"{self._base}{path}", params=params,
-                headers=headers, timeout=(5, 60))
+                headers=headers, timeout=(CONNECT_TIMEOUT_S, read))
+        except requests.ReadTimeout as exc:
+            # Connected and then ran out of patience. Not the same event as an
+            # agent that is gone, and retried on the same budget it would take
+            # the scan down. See CollectionReadTimeout.
+            raise CollectionReadTimeout(
+                f"collection agent too slow for {path} after {read:.0f}s: "
+                f"{_describe(exc)}")
         except Exception as exc:
             raise CollectionUnavailable(
                 f"collection agent unreachable: {_describe(exc)}")
@@ -468,6 +540,10 @@ class RemoteStorage:
         # and merely slow, while an older server never sends it and a newer
         # agent defaults to including it. The two containers are deployed
         # separately and this has to survive them being out of step.
+        # Indexing parses every file in the folder rather than 24 per album,
+        # which is what put a production scan past the 60s default on its
+        # mega-folders.
+        read_timeout = INDEXING_READ_TIMEOUT_S if with_track_tags else None
         return collectioninv.inventory_from_json(
             self._get_json("/inventory", {
                 "path": artist_reldir,
@@ -479,7 +555,7 @@ class RemoteStorage:
                 # old agent silently returning an empty index that the scan
                 # would then treat as "read, and there is nothing there".
                 "track_tags": "1" if with_track_tags else "0",
-            }))
+            }, read_timeout=read_timeout))
 
     def _owned_rel(self, album: dict) -> Optional[str]:
         rel = album.get("path")
@@ -538,7 +614,8 @@ class RemoteStorage:
             resp = self._session.get(
                 f"{self._base}/read",
                 params={"path": relpath},
-                headers=headers, stream=True, timeout=(5, 60),
+                headers=headers, stream=True,
+                timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
             )
         except requests.RequestException as exc:
             raise OSError(_describe(exc)) from exc

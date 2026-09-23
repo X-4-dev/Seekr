@@ -5,11 +5,16 @@ mode. LocalStorage is exercised end-to-end by the web route tests."""
 
 from __future__ import annotations
 
+import http.server
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import requests
 
 import collectioninv
 import storage
@@ -40,7 +45,7 @@ class _FakeSession:
 
     def get(self, url, params=None, headers=None, stream=False, timeout=None):
         self.calls.append({"url": url, "params": params, "headers": headers,
-                           "stream": stream})
+                           "stream": stream, "timeout": timeout})
         if self.raise_exc is not None:
             raise self.raise_exc
         return self.next_response
@@ -452,6 +457,52 @@ class RemoteInventoryTest(unittest.TestCase):
             self.storage.list_artist_dirs()
         self.assertNotIn("agent:8266", str(ctx.exception))
 
+    # --- a slow read is not an unreachable agent ----------------------------
+    #
+    # Measured 2026-09-23 from a production --index-tracks run: every "agent
+    # unreachable" attempt took EXACTLY 60s, the read timeout, five of them
+    # plus the 1+2+4+8s backoff giving the 316s the scan logged before it
+    # stopped. A refused connection cannot take 60s -- the connect timeout is
+    # 5s. The agent was up the whole time; it was parsing every file's tags in
+    # a mega-folder and had not finished answering.
+
+    def test_a_read_timeout_is_not_a_transient_unreachable_agent(self):
+        """Retrying it is guaranteed to fail again AND makes it worse.
+
+        The call is deterministically too slow, not unlucky. Worse: the agent
+        does not stop walking the folder when we hang up, so five retries pile
+        five concurrent full walks of the same mega-folder onto its threadpool
+        and start timing out the folders around it. One unreadable folder is
+        the right verdict, and the next run retries it.
+        """
+        self.session.raise_exc = requests.ReadTimeout("read timed out")
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIsInstance(ctx.exception, storage.CollectionUnavailable)
+
+    def test_a_connect_timeout_is_still_transient(self):
+        # Nothing answered at all: that IS the blip the budget exists for.
+        self.session.raise_exc = requests.ConnectTimeout("connect timed out")
+        with self.assertRaises(storage.CollectionUnavailable):
+            self.storage.list_artist_dirs()
+
+    def test_a_refused_connection_is_still_transient(self):
+        self.session.raise_exc = requests.ConnectionError("refused")
+        with self.assertRaises(storage.CollectionUnavailable):
+            self.storage.list_artist_dirs()
+
+    def test_a_read_timeout_says_it_timed_out(self):
+        """The operator's first move is decided by this string.
+
+        "connection refused or host unreachable" sends them to check the
+        tailnet and the container; the agent is fine and they find nothing.
+        """
+        self.session.raise_exc = requests.ReadTimeout("read timed out")
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertNotIn("refused", str(ctx.exception))
+
     # --- inventory ----------------------------------------------------------
 
     def _inv_payload(self):
@@ -531,6 +582,35 @@ class RemoteInventoryTest(unittest.TestCase):
         inv = self.storage.inventory("Artist")
         self.assertIsInstance(inv.albums[0].files[0], tuple)
 
+    def test_indexing_gets_a_read_budget_the_work_can_actually_fit_in(self):
+        """`track_tags` parses EVERY file in every album of the folder.
+
+        The track *signal* it replaces is capped at 24 files per album
+        (collectioninv.TRACK_SIGNAL_FILE_CAP), so an indexing read of a
+        mega-folder is a different order of work from anything the 60s
+        default was sized for.
+        """
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_tags=True)
+        _connect, read = self.session.calls[-1]["timeout"]
+        self.assertEqual(read, storage.INDEXING_READ_TIMEOUT_S)
+        self.assertGreater(read, storage.READ_TIMEOUT_S)
+
+    def test_a_non_indexing_read_keeps_the_ordinary_budget(self):
+        # The lean pass is ~0.2s per folder measured; handing it ten minutes
+        # would turn a genuinely wedged agent into a ten-minute stall.
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_tags=False)
+        _connect, read = self.session.calls[-1]["timeout"]
+        self.assertEqual(read, storage.READ_TIMEOUT_S)
+
+    def test_the_connect_budget_does_not_move_with_the_read_budget(self):
+        # A host that is not there answers in milliseconds either way.
+        self._serve(self._inv_payload())
+        self.storage.inventory("Artist", with_track_tags=True)
+        connect, _read = self.session.calls[-1]["timeout"]
+        self.assertEqual(connect, storage.CONNECT_TIMEOUT_S)
+
     def test_a_404_inventory_raises(self):
         """The agent 404s a directory that is not there. That is a real answer
         about a folder the listing named, so it is an error, not emptiness."""
@@ -598,3 +678,63 @@ class BothBackendsAgreeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentReadTimeoutTransportTest(unittest.TestCase):
+    """The one test that would have caught the misdiagnosis in the first
+    place: a REAL slow server behind the REAL session.
+
+    Every fake in this file hands `_get_json` the exception it decided to
+    raise, so every fake agreed a read timeout was a `requests.Timeout`. The
+    shipped adapter made it something else entirely, and no fake could see
+    that. Measured 2026-09-23:
+
+        with the shipped Retry(read=0):  ConnectionError -> "refused"
+        with no Retry adapter:           ReadTimeout     -> "timed out"
+
+    urllib3 reads `read=0` as "the read-retry budget is EXHAUSTED", raises
+    MaxRetryError, and requests turns that into ConnectionError. `read=False`
+    means "never retry a read, reraise it" -- which is what this always
+    intended, a read being the one thing that cannot be safely replayed.
+    """
+
+    def setUp(self):
+        class _Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(inner):
+                time.sleep(5)  # comfortably past the patched read timeout
+                inner.send_response(200)
+                inner.end_headers()
+                inner.wfile.write(b"{}")
+
+            def log_message(inner, *a):
+                pass
+
+        # Threading, so shutdown() does not block behind the sleeping
+        # handler the client has already abandoned.
+        _Srv = http.server.ThreadingHTTPServer
+        _Srv.daemon_threads = True
+        self.srv = _Srv(("127.0.0.1", 0), _Slow)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        # A fresh session per test: _sessions is keyed by base URL and pooled
+        # for the process, so a leftover one would carry the old adapter.
+        patcher = patch.dict(storage._sessions, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        timeout = patch.object(storage, "READ_TIMEOUT_S", 1.0)
+        timeout.start()
+        self.addCleanup(timeout.stop)
+        self.storage = storage.RemoteStorage(
+            db=None, base_url=self.base, key="k")
+
+    def test_a_slow_agent_reads_as_slow_not_as_refused(self):
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertNotIn("refused", str(ctx.exception))
+
+    def test_a_slow_agent_is_not_retried_for_the_whole_budget(self):
+        with self.assertRaises(OSError) as ctx:
+            self.storage.list_artist_dirs()
+        self.assertNotIsInstance(ctx.exception, storage.CollectionUnavailable)

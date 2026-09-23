@@ -534,6 +534,33 @@ class AgentBlipDuringScanTest(unittest.TestCase):
         self.assertEqual(summary["stats"].get("artist_dirs_failed", 0), 0)
         self.assertNotIn("inventory_failed", summary["degraded"])
 
+    def test_a_slow_folder_fails_only_that_folder(self):
+        """The 2026-09-23 production regression, in one test.
+
+        An --index-tracks run met two mega-folders whose inventory read could
+        not finish inside the read timeout. Because that arrived as
+        CollectionUnavailable, the scan spent the whole 300s budget retrying a
+        call that could never succeed and then stopped the entire run. The
+        agent was up throughout.
+        """
+        backend = _FakeStorage({
+            "A": [("One", {})], "B": [("Two", {})], "C": [("Three", {})],
+        })
+        backend.raise_on_inventory = storage.CollectionReadTimeout(
+            "collection agent too slow for /inventory after 600s")
+        summary = self._run(backend, workers=1)
+        self.assertFalse(summary["agent_lost"])
+        self.assertNotIn("agent_unreachable", summary["degraded"])
+        self.assertEqual(summary["stats"].get("artist_dirs_failed"), 3)
+
+    def test_a_slow_folder_is_not_retried_on_the_unreachable_budget(self):
+        # Retrying makes it worse: the agent keeps walking the folder after we
+        # hang up, so each attempt adds a concurrent walk of the same folder.
+        backend = _FakeStorage({"A": [("One", {})]})
+        backend.raise_on_inventory = storage.CollectionReadTimeout("too slow")
+        self._run(backend, workers=1)
+        self.assertEqual(backend.inventory_calls.count("A"), 1)
+
     def test_a_sustained_outage_stops_the_run_and_says_so(self):
         backend = _FakeStorage({
             "A": [("One", {})], "B": [("Two", {})], "C": [("Three", {})],

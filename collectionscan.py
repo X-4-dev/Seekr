@@ -34,7 +34,7 @@ import collectioninv
 import db as db_module
 import referenceset
 import sourcelookup
-from storage import CollectionUnavailable
+from storage import CollectionReadTimeout, CollectionUnavailable
 from sources import SourceUnavailable
 from matching import (
     _classify_no_match,
@@ -2024,7 +2024,10 @@ def run_scan(
             what="listing the collection",
             should_stop=should_stop,
         )
-    except CollectionUnavailable as exc:
+    except (CollectionUnavailable, CollectionReadTimeout) as exc:
+        # A slow listing is not retried (see CollectionReadTimeout) but it
+        # aborts the run just the same: there is nothing to scan without it.
+        #
         # The listing can now wait minutes before failing, which is exactly
         # when an operator watching a stalled panel presses Cancel. Reporting
         # that as ScanAborted would put "check the collection agent or the
