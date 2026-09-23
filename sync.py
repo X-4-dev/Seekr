@@ -30,8 +30,9 @@ import artistresolve
 import identityproof
 import referenceset
 import settings
+import sourcelookup
 import trackbridge
-from db import Database
+from db import LOCAL_SOURCE, Database
 from matching import normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
 from sources import (
@@ -1683,6 +1684,105 @@ def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
         or "nothing",
     )
     return None, report, None
+
+
+def _supplied_mbid_namesake_check(sources, db, name: str,
+                                  mb_id: str) -> Optional[dict]:
+    """Is a FEED-supplied MBID the artist we already hold under this name?
+
+    The name-only importer path refuses an ambiguous name (see
+    `_resolve_mb_anchor`), but an MBID the feed hands us skipped every guard:
+    `add_and_sync_artist` dedups on ids alone, so an MBID pointing at an
+    obscure namesake minted a second row beside the artist the library held.
+    Measured on 2026-09-22: one run created 48 such rows, nearly all the
+    WRONG artist -- "Bob Marley" the comedian, "Offset" = Luke Slater,
+    "Yung Lean" a parody entity -- with 520 albums, 63 of them wanted. Feeds
+    map names to MBIDs themselves, and for a shared name they pick wrongly.
+
+    Returns None to add as before: nothing of this name is held (the common
+    case, and no request is made), a held row already carries the MBID, or
+    the only same-named rows are local placeholders (a folder, not an
+    identity). A blocked name or MBID never reaches here: the importer's
+    pre-pool gate holds it first, from one blocklist read per run.
+
+    Otherwise MusicBrainz is asked once, and only proof lands the import on
+    the held row: the MBID answers with the held row's MBID (merged away
+    into it), or its url-rels link a Deezer/Discogs id the held row carries
+    with none contradicting. Then `{"reuse": {mb_id, discogs_id?,
+    deezer_id?}}` -- ids add_and_sync_artist's own dedup finds the held row
+    by, backfilling the MBID onto it.
+
+    Anything else is `{"refuse": report}` in `_resolve_mb_anchor`'s refusal
+    shape, so the import result's ambiguity list shows the feed's MBID with
+    MusicBrainz's disambiguation beside the held rows, and one-click add is
+    there for an operator who does want the namesake. Raises
+    SourceUnavailable when MusicBrainz does not answer: an outage is a retry,
+    never an add.
+    """
+    norm = normalize_title(name or "")
+    held = [r for r in db.artists_by_normalized_name(norm)
+            if r.get("source") != LOCAL_SOURCE]
+    if not held:
+        return None
+    if any(r.get("mb_id") == mb_id for r in held):
+        return None
+
+    try:
+        links = sourcelookup.musicbrainz_artist_links(sources, mb_id)
+    except sourcelookup.InvalidSourceId:
+        links = None
+
+    if links:
+        canonical = links["id"]
+        matches: list = []
+        for row in held:
+            if row.get("mb_id"):
+                # MusicBrainz answered the feed's MBID with its current id,
+                # so a merged-away duplicate of the held artist matches here
+                # and a different artist of the same name cannot.
+                if row["mb_id"] == canonical:
+                    matches.append({"mb_id": canonical})
+                continue
+            linked, contradicted = {}, False
+            for col, key in (("discogs_id", "discogs_ids"),
+                             ("deezer_id", "deezer_ids")):
+                value = row.get(col)
+                if value is None or not links[key]:
+                    continue
+                if value in links[key]:
+                    linked[col] = value
+                else:
+                    contradicted = True
+            if linked and not contradicted:
+                matches.append({"mb_id": canonical, **linked})
+        if len(matches) == 1:
+            log.info("feed MBID %s for %r is the artist already held "
+                     "(MusicBrainz: %s); importing onto it", mb_id, name,
+                     ", ".join(f"{k}={v}" for k, v in matches[0].items()))
+            return {"reuse": matches[0]}
+
+    report = {
+        "name": name,
+        "candidates": [{
+            "mb_id": mb_id,
+            "name": (links or {}).get("name") or name,
+            "disambiguation": (links or {}).get("disambiguation") or "",
+            "exact": True,
+            "release_groups": None,
+        }],
+        "existing": held,
+    }
+    log.warning(
+        "feed MBID %s for %r refused: %s, and the library already holds %s. "
+        "Add it from the import result if it is the artist you want.",
+        mb_id, name,
+        (f"MusicBrainz's {links.get('name')!r}"
+         + (f" ({links['disambiguation']})" if links.get("disambiguation")
+            else "")
+         + " is not proven to be it") if links
+        else "MusicBrainz holds no such artist",
+        ", ".join(f"artist {r['id']} ({r['source']})" for r in held))
+    return {"refuse": report}
 
 
 def _backfill_cross_refs(
@@ -5427,16 +5527,34 @@ def _import_artist_list(
         # name, so nothing knows whether anyone shares it.
         namesakes = None
         if artist.get("mbid"):
+            # The feed's MBID is its OWN name->id mapping, and for a shared
+            # name it picks wrongly often enough to have minted 48 namesake
+            # rows in one run. Checked against what we already hold under
+            # this name before anything is added.
+            try:
+                clash = _supplied_mbid_namesake_check(
+                    sources, db, artist["name"], artist["mbid"])
+            except SourceUnavailable as exc:
+                log.warning("namesake check unavailable for %s: %s",
+                            artist["name"], exc)
+                return {"status": "source_unavailable"}
+            if clash and "refuse" in clash:
+                return {"status": "ambiguous", "ambiguous": clash["refuse"]}
+            ids = (clash or {}).get("reuse") or {"mb_id": artist["mbid"]}
             # No origins override: the feed handed us this MBID, so it is
             # 'supplied' in the only sense the column claims — we did not
             # guess it. Whether Last.fm guessed it is Last.fm's business and
-            # not something this row can honestly assert either way.
+            # not something this row can honestly assert either way. A reuse
+            # carries the held row's own Deezer/Discogs id, which is how
+            # add_and_sync_artist's dedup finds that row.
             result = add_and_sync_artist(
                 sources, db,
                 source="musicbrainz",
-                source_artist_id=artist["mbid"],
+                source_artist_id=ids["mb_id"],
                 name=artist["name"],
-                mb_id=artist["mbid"],
+                mb_id=ids["mb_id"],
+                discogs_id=ids.get("discogs_id"),
+                deezer_id=ids.get("deezer_id"),
                 monitor_mode=monitor_mode,
                 drop_if_empty=True,
                 album_executor=album_ex,

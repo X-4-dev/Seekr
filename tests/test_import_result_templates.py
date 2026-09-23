@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import unittest
+from types import SimpleNamespace
 
 import jinja2
 
@@ -521,6 +522,36 @@ class AmbiguityRowTest(unittest.TestCase):
         summary["ambiguous_details"][0]["candidates"][0]["release_groups"] = 1
         html = self._render(RESULT_TEMPLATES[0], summary)
         self.assertIn("1 release<", html)
+
+    def test_a_refused_feed_mbid_renders_on_every_panel(self):
+        """The importer's namesake guard emits its OWN refusal: one
+        candidate, no release count, and held rows straight from
+        artists_by_normalized_name. Built by the real producer rather than
+        by hand, so a shape drift between it and the page fails here."""
+        class _Db:
+            def artists_by_normalized_name(self, norm):
+                return [{"id": 1866, "name": "Bob Marley",
+                         "source": "musicbrainz", "source_artist_id": DNB,
+                         "mb_id": DNB, "discogs_id": None, "deezer_id": None,
+                         "monitor_mode": "all"}]
+
+        class _MB:
+            def get_strict(self, path, params=None):
+                return {"id": PUNK, "name": "Bob Marley",
+                        "disambiguation": "comedian", "relations": []}
+
+        got = sync._supplied_mbid_namesake_check(
+            SimpleNamespace(musicbrainz=_MB()), _Db(), "Bob Marley", PUNK)
+        summary = _summary(added=0, ambiguous=1,
+                           ambiguous_names=["Bob Marley"],
+                           ambiguous_details=[got["refuse"]])
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, summary)
+                self.assertIn(PUNK, html)
+                self.assertIn("comedian", html)
+                self.assertIn("/ui/artists/1866", html)
+                self.assertIn("candidate-add", html)
 
     def test_same_named_rows_already_held_are_linked(self):
         for name in RESULT_TEMPLATES:

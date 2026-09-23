@@ -202,6 +202,11 @@ class _GateDb:
         self._blocks = blocks
         self.held: list[str] = []
 
+    def artists_by_normalized_name(self, normalized_name):
+        # Nothing held under the name, so the importer's namesake
+        # check for a feed-supplied MBID has nothing to clash with.
+        return []
+
     def blocked_artist_keys(self):
         return self._blocks
 
