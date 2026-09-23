@@ -611,6 +611,9 @@ def load_settings(cfg):
     soularr.use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
     soularr.extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
     soularr.minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
+    # Duration gate (matching._durations_disagree): refuse a track/file pairing whose
+    # known durations differ by more than this many seconds. 0 disables it.
+    soularr.track_duration_tolerance = max(0, cfg.getint("Search Settings", "track_duration_tolerance", fallback=10))
     # Cap on how many wanted records we'll process per run (0 = unlimited).
     # Seekr returns the full list in one response, so this just caps locally.
     soularr.max_albums_per_run = cfg.getint("Search Settings", "max_albums_per_run", fallback=0)

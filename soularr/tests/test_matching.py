@@ -1,13 +1,10 @@
 """Tests for matching, ratio checking, track counting and filetype verification."""
-import difflib
 
 import pytest
 
 
-def _matcher(slskd_filename):
-    m = difflib.SequenceMatcher()
-    m.set_seq2(slskd_filename)
-    return m
+def _ratio(s, title, candidate, album="Album"):
+    return s._match_ratio(s._wanted_keys(title, album), s._file_matchers(candidate))
 
 
 # --------------------------------------------------------------------------- #
@@ -15,30 +12,23 @@ def _matcher(slskd_filename):
 # --------------------------------------------------------------------------- #
 class TestMatchRatio:
     def test_exact_name_matches(self, s):
-        s.minimum_match_ratio = 0.9
-        name = "Song.flac"
-        ratio = s._match_ratio(name, "Album " + name, name, _matcher(name))
-        assert ratio == pytest.approx(1.0)
+        assert _ratio(s, "Song", "Song.flac") == pytest.approx(1.0)
 
     def test_junk_prefix_recovered_with_space_separator(self, s):
-        s.minimum_match_ratio = 0.9
-        # Leading track-number junk drags the raw ratio down; truncating the
-        # candidate on spaces recovers a perfect match.
-        candidate = "01 - Song.flac"
-        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
-        assert ratio >= 0.9
+        # Leading track-number junk drags the raw ratio down; stripping it
+        # recovers a perfect match.
+        assert _ratio(s, "Song", "01 - Song.flac") == pytest.approx(1.0)
 
     def test_junk_prefix_recovered_with_underscore_separator(self, s):
-        s.minimum_match_ratio = 0.9
-        candidate = "01_Song.flac"
-        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
-        assert ratio >= 0.9
+        assert _ratio(s, "Song", "01_Song.flac") == pytest.approx(1.0)
 
     def test_unrelated_name_stays_below_minimum(self, s):
-        s.minimum_match_ratio = 0.8
-        candidate = "Completely Unrelated Recording.mp3"
-        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
-        assert ratio < 0.8
+        assert _ratio(s, "Song", "Completely Unrelated Recording.mp3") < 0.8
+
+    def test_blood_money_is_not_reduced_to_money(self, s):
+        # v1 kept the last N space-separated words, so "Money" scored 1.0 against
+        # "Blood Money". Only " - " segments are peeled off now.
+        assert _ratio(s, "Money", "04 - Blood Money.flac") < 0.95
 
 
 # --------------------------------------------------------------------------- #

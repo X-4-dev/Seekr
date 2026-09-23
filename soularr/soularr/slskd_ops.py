@@ -524,20 +524,37 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
     prefilter_dirs (per-artist broad path only): skip folders whose name can't be
     this album before fetching them, to bound the directory-fetch fan-out.
 
-    match_out (optional dict): forwarded to album_match, which writes the average
-    match ratio into it on a successful match so callers can record match quality.
+    match_out (optional dict): receives the average match ratio of the folder
+    returned, on a successful match, so callers can rank and record match quality.
+
+    Returns the peer's BEST matching folder, not its first: a peer holding the
+    album twice -- a mislabelled folder listed first, the clean rip second -- was
+    otherwise represented by the worse one. The scan stops at the first STRONG
+    match (matching.STRONG_MATCH_RATIO), because every further folder is a network
+    browse and nothing can beat strong by enough to matter to the ranking.
     """
     logger.debug(f"Current broken users {soularr.broken_user}")
     with soularr.folder_cache_lock:
         if username in soularr.broken_user:
             return False, {}, ""
+    best = None  # (ratio, directory, file_dir)
+
+    def _result():
+        if best is None:
+            return False, {}, ""
+        if match_out is not None and best[0] is not None:
+            match_out["ratio"] = best[0]
+        return True, best[1], best[2]
+
     for file_dir in file_dirs:
         if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
             logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
             continue
         status, directory = soularr.get_or_fetch_directory(username, file_dir)
         if status == "broken":
-            return False, {}, ""
+            # The peer is sidelined from here on, but a folder already matched was
+            # fetched and scored before that; it is still a real candidate.
+            return _result()
         if status == "skip":
             # Folder already known-bad (500) or otherwise unusable; move on.
             continue
@@ -549,11 +566,14 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
         track_num = len(tracks)
         tracks_info = soularr.album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
-            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title, match_out=match_out):
-                return True, directory, file_dir
-            else:
-                continue
-    return False, {}, ""
+            folder_out = {}
+            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title, match_out=folder_out):
+                ratio = folder_out.get("ratio")
+                if best is None or (ratio or 0) > (best[0] or 0):
+                    best = (ratio, directory, file_dir)
+                if ratio is not None and ratio >= soularr.STRONG_MATCH_RATIO:
+                    break
+    return _result()
 
 
 def _cancel_slskd_file(username, slskd_file, why):

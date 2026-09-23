@@ -199,6 +199,9 @@ download_filtering = None
 use_extension_whitelist = None
 extensions_whitelist = []
 minimum_match_ratio = None
+# Seconds a peer file's length may differ from the wanted track's duration before
+# the pairing is refused (matching._durations_disagree). 0 = off.
+track_duration_tolerance = 10
 max_albums_per_run = None
 # === Phase 1: demand-driven download window ===
 # Max albums admitted to slskd at once (downloading OR slskd-queued). 0 =
@@ -602,7 +605,7 @@ from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_
 from soularr.backlog import _claim_loop, _claim_tracked, _merge_claimed  # noqa: E402,F401
 from soularr.backlog import _release_orphaned_claims  # noqa: E402,F401
 from soularr.cli import _claim_limit  # noqa: E402,F401
-from soularr.matching import _match_ratio  # noqa: E402,F401
+from soularr.matching import _match_ratio, _wanted_keys, _file_keys, _file_matchers, _recording_markers, _is_other_recording, _durations_disagree, STRONG_MATCH_RATIO  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
 from soularr.slskd_ops import _expected_local_size  # noqa: E402,F401
 from soularr.importer import (  # noqa: E402,F401

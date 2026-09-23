@@ -519,6 +519,19 @@ def rebuild_folder_claims(grab_list):
         soularr.folder_claims.update(claims)
 
 
+def _match_band(ratio):
+    """Coarse match quality for candidate ranking: 0 = strong, 1 = anything else.
+
+    Sorted AHEAD of load in every enqueue path, so a folder that matches the
+    release (>= STRONG_MATCH_RATIO, i.e. the same titles give or take typography)
+    beats a lighter-loaded peer whose folder only cleared the threshold -- v1
+    ranked on load alone and took a 0.76 over a 1.0 whenever its peer was less
+    busy. Coarse on purpose: within a band, load balancing across albums still
+    decides. An unknown ratio (None) is not evidence of a strong match.
+    """
+    return 0 if ratio is not None and ratio >= soularr.STRONG_MATCH_RATIO else 1
+
+
 def _release_reservations(usernames):
     """
     Release user_load slots that were reserved during candidate selection but
@@ -609,11 +622,13 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
     # concurrent albums don't all select the same peer. The slow enqueue itself
     # runs outside the lock; a failed enqueue releases the reservation and the
     # next-best candidate is tried.
-    # Sort key: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
+    # Sort key: match band (strong first, see _match_band), current load (asc),
+    # free slot (free first), upload speed (fastest first), username (stable)
     remaining = list(candidates)
     while remaining:
         with soularr.enqueue_lock:
             remaining.sort(key=lambda c: (
+                _match_band(c[3]),
                 soularr.user_load.get(c[0], 0),
                 not results[c[0]].get("hasFreeUploadSlot", False),
                 -results[c[0]].get("uploadSpeed", 0),
@@ -731,6 +746,9 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         with soularr.enqueue_lock:
             # Ordering, highest priority first:
             #
+            #   0. a strong match (_match_band) -- which disc a folder holds is
+            #      the whole point; a free slot on a weak match only fetches the
+            #      wrong thing sooner;
             #   1. a free upload slot — a peer that can start now beats one that
             #      would only queue, whatever else is true of it;
             #   2. peers already serving a disc of THIS release — one peer's discs
@@ -751,6 +769,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             # simply has no candidate here, and the sort falls through.
             album_peers = {user for user, _ in claimed_sources}
             disk_candidates.sort(key=lambda c: (
+                _match_band(c[3]),
                 not results[c[0]].get("hasFreeUploadSlot", False),
                 c[0] not in album_peers,
                 soularr.user_load.get(c[0], 0),
@@ -1028,6 +1047,7 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
     while remaining:
         with soularr.enqueue_lock:
             remaining.sort(key=lambda c: (
+                _match_band(c[3]),  # strong match first
                 soularr.user_load.get(c[0], 0),
                 not c[5],          # hasFreeUploadSlot (free first)
                 -c[4],             # uploadSpeed (fastest first)
@@ -1103,11 +1123,13 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
             soularr._release_reservations(reserved_users)
             return False, None, []
         with soularr.enqueue_lock:
-            # Free slot, then a peer already serving a disc of this release, then
-            # least-loaded — see the matching comment in try_multi_enqueue for why
-            # the release-affinity term has to outrank the load term.
+            # Strong match, free slot, then a peer already serving a disc of this
+            # release, then least-loaded — see the matching comment in
+            # try_multi_enqueue for why the release-affinity term has to outrank
+            # the load term.
             album_peers = {user for user, _ in claimed_sources}
             disk_candidates.sort(key=lambda c: (
+                _match_band(c[3]),
                 not c[5],
                 c[0] not in album_peers,
                 soularr.user_load.get(c[0], 0),
