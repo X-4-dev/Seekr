@@ -1605,6 +1605,118 @@ class FetchTracksForAlbumFallbackTest(_SyncDBFixture):
         )
 
 
+class FetchTracksDurationFillTest(_SyncDBFixture):
+    """A tracklist without durations borrows them from another source that
+    lines up with it.
+
+    MEASURED 2026-09-23 on the test stack: with source order discogs ->
+    musicbrainz -> deezer, OK Computer's Discogs master (a vinyl pressing, split
+    into sides) came back with 0 of 12 durations while MusicBrainz and Deezer
+    had all 12. The first source that returns tracks wins, so the album was
+    stored with none -- and Soularr's duration gate had nothing to check.
+
+    The winning source keeps its structure and titles; only missing durations
+    are filled, and only from a tracklist with the same length whose titles
+    match in order. A tracklist that does not line up lends nothing.
+    """
+
+    def _album(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Radiohead",
+            discogs_id=10, monitor_mode="all",
+        )
+        self.db.upsert_albums(aid, [{
+            "title": "OK Computer", "year": 1997, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 100,
+            "discogs_release_id": None, "mb_release_group_id": "rg-1",
+            "deezer_album_id": 55,
+        }])
+        return self.db.get_albums_for_artist(aid)[0], self.db.get_artist(aid)
+
+    def _vinyl(self):
+        return [RemoteTrack(1, 1, "Airbag"), RemoteTrack(1, 2, "Paranoid Android"),
+                RemoteTrack(2, 3, "Fitter Happier")]
+
+    def _cd(self, durations=(284, 383, 117), titles=("Airbag", "Paranoid Android", "Fitter Happier")):
+        return [RemoteTrack(1, i + 1, t, d) for i, (t, d) in enumerate(zip(titles, durations))]
+
+    def test_durations_are_filled_from_a_source_that_lines_up(self):
+        album, artist = self._album()
+        reg = _FakeRegistry(discogs=_FakeDiscogs(tracks={100: self._vinyl()}),
+                            musicbrainz=_FakeMB(tracks={"rg-1": self._cd()}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([(t.medium_number, t.title, t.duration_s) for t in tracks],
+                         [(1, "Airbag", 284), (1, "Paranoid Android", 383),
+                          (2, "Fitter Happier", 117)])
+
+    def test_a_tracklist_of_another_length_lends_nothing(self):
+        album, artist = self._album()
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(tracks={100: self._vinyl()}),
+            musicbrainz=_FakeMB(tracks={"rg-1": self._cd()[:2]}),
+            deezer=_FakeDeezer(tracks={55: self._cd(durations=(285, 384, 118))}),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        # MusicBrainz is two tracks short; Deezer lines up and fills.
+        self.assertEqual([t.duration_s for t in tracks], [285, 384, 118])
+
+    def test_titles_that_disagree_lend_nothing(self):
+        album, artist = self._album()
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(tracks={100: self._vinyl()}),
+            musicbrainz=_FakeMB(tracks={"rg-1": self._cd(titles=("Airbag", "Lucky", "Fitter Happier"))}),
+            deezer=_FakeDeezer(tracks={}),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [None, None, None])
+
+    def test_typography_does_not_stop_the_alignment(self):
+        album, artist = self._album()
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(tracks={100: [RemoteTrack(1, 1, "Exit Music (For A Film)")]}),
+            musicbrainz=_FakeMB(tracks={"rg-1": [RemoteTrack(1, 1, "Exit Music (for a film)", 264)]}),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual(tracks[0].duration_s, 264)
+
+    def test_durations_already_present_are_kept_and_others_not_asked(self):
+        album, artist = self._album()
+        asked = []
+
+        class _CountingMB(_FakeMB):
+            def fetch_tracks(self, rg_id):
+                asked.append(rg_id)
+                return super().fetch_tracks(rg_id)
+
+        complete = self._cd(durations=(280, 380, 110))
+        reg = _FakeRegistry(discogs=_FakeDiscogs(tracks={100: complete}),
+                            musicbrainz=_CountingMB(tracks={"rg-1": self._cd()}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [280, 380, 110])
+        self.assertEqual(asked, [], "a complete tracklist must not cost another source call")
+
+    def test_only_the_missing_durations_are_filled(self):
+        album, artist = self._album()
+        partial = [RemoteTrack(1, 1, "Airbag", 290), RemoteTrack(1, 2, "Paranoid Android"),
+                   RemoteTrack(2, 3, "Fitter Happier")]
+        reg = _FakeRegistry(discogs=_FakeDiscogs(tracks={100: partial}),
+                            musicbrainz=_FakeMB(tracks={"rg-1": self._cd()}))
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.duration_s for t in tracks], [290, 383, 117])
+
+    def test_a_failing_second_source_does_not_lose_the_first_tracklist(self):
+        album, artist = self._album()
+
+        class _BoomMB(_FakeMB):
+            def fetch_tracks(self, rg_id):
+                raise RuntimeError("mb down")
+
+        reg = _FakeRegistry(discogs=_FakeDiscogs(tracks={100: self._vinyl()}),
+                            musicbrainz=_BoomMB())
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["Airbag", "Paranoid Android", "Fitter Happier"])
+
+
 class FetchTracksScopeTest(unittest.TestCase):
     """track_scope selects which albums fetch_tracks_only_for_artist feeds
     into the track fetcher. We patch the fetcher itself and assert on the

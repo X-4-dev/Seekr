@@ -464,52 +464,184 @@ def _fetch_tracks_for_album(
     deezer_catalog: Optional[dict[str, int]],
 ) -> Optional[list[RemoteTrack]]:
     """
-    Try each source in priority order until one returns tracks.
+    Try each source in priority order until one returns tracks. If that
+    tracklist lacks durations, fill them from the later sources whose
+    tracklist lines up with it (_borrow_durations).
 
     Side effects: stores any newly resolved source IDs (deezer_album_id,
     mb_release_group_id) on the album row.
     """
-    album_id = album["id"]
-
-    for source_name in sources.ordered_sources():
-        tracks: Optional[list[RemoteTrack]] = None
-
-        if source_name == "deezer":
-            deezer_album_id = album.get("deezer_album_id")
-            if not deezer_album_id and deezer_catalog is not None:
-                normalized = normalize_title(album["title"])
-                deezer_album_id = deezer_catalog.get(normalized)
-                if deezer_album_id:
-                    db.update_album_source_id(
-                        album_id, "deezer_album_id", deezer_album_id,
-                    )
-            if deezer_album_id:
-                tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
-
-        elif source_name == "discogs":
-            # The master's merged tracklist is preferred. A standalone
-            # release has no master at all, and a master can still come back
-            # empty, so the release page is the fallback in both cases —
-            # without it those albums produced no tracks and, because no
-            # request was ever made, no failure to log either.
-            master_id = album.get("discogs_master_id")
-            if master_id:
-                tracks = sources.discogs.fetch_tracks(int(master_id))
-            release_id = album.get("discogs_release_id")
-            if not tracks and release_id:
-                tracks = sources.discogs.fetch_tracks_for_release(
-                    int(release_id),
-                )
-
-        elif source_name == "musicbrainz":
-            mb_rg_id = album.get("mb_release_group_id")
-            if mb_rg_id:
-                tracks = sources.musicbrainz.fetch_tracks(mb_rg_id)
-
+    order = list(sources.ordered_sources())
+    for index, source_name in enumerate(order):
+        tracks = _fetch_tracks_from_source(
+            sources, db, album, source_name, deezer_catalog)
         if tracks:
+            if any(t.duration_s is None for t in tracks):
+                tracks = _borrow_durations(
+                    sources, db, album, tracks, order[index + 1:], deezer_catalog)
             return tracks
 
     return None
+
+
+def _aligned(ours: list[RemoteTrack], theirs: list[RemoteTrack]) -> bool:
+    """Do two tracklists describe the same sequence of tracks?
+
+    Same length, and every title equal to its counterpart in order after
+    normalize_title (case, accents, typography). Media and positions are NOT
+    compared: a Discogs master split into vinyl sides and a MusicBrainz CD are
+    the same twelve tracks in the same order.
+    """
+    if len(ours) != len(theirs):
+        return False
+    return all(normalize_title(a.title) == normalize_title(b.title)
+               for a, b in zip(ours, theirs))
+
+
+def _in_order(tracks: list[RemoteTrack]) -> list[RemoteTrack]:
+    return sorted(tracks, key=lambda t: (t.medium_number, t.position))
+
+
+def _borrow_durations(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    tracks: list[RemoteTrack],
+    donors: list[str],
+    deezer_catalog: Optional[dict[str, int]],
+) -> list[RemoteTrack]:
+    """Fill `tracks`' missing durations from the next sources that line up.
+
+    MEASURED 2026-09-23: with discogs first in source order, OK Computer's
+    Discogs master came back with 0 of 12 durations while MusicBrainz and
+    Deezer had all 12. The first source to return tracks wins, so the album
+    was stored with none -- and durations are what identity proof and
+    Soularr's duration gate compare on.
+
+    The winning tracklist keeps its structure and titles; only durations it
+    lacks are filled, and only from a tracklist that `_aligned` accepts. A
+    donor that fails is logged and skipped: it can only ever add information,
+    never cost the tracklist already in hand. Returns new RemoteTrack objects;
+    the inputs, which a source client may cache, are never modified.
+    """
+    ordered = _in_order(tracks)
+    filled = [RemoteTrack(t.medium_number, t.position, t.title, t.duration_s)
+              for t in ordered]
+    for donor in donors:
+        if all(t.duration_s is not None for t in filled):
+            break
+        try:
+            theirs = _fetch_tracks_from_source(
+                sources, db, album, donor, deezer_catalog)
+        except Exception:
+            log.warning("duration fill: %s failed for album %s; skipping it",
+                        donor, album.get("id"), exc_info=True)
+            continue
+        if not theirs:
+            continue
+        theirs = _in_order(theirs)
+        if not _aligned(filled, theirs):
+            continue
+        for ours, other in zip(filled, theirs):
+            if ours.duration_s is None and other.duration_s is not None:
+                ours.duration_s = other.duration_s
+    return filled
+
+
+def backfill_album_durations(
+    sources: SourceRegistry, db: Database, album: dict,
+) -> int:
+    """Fill one album's missing track durations in place. Returns how many.
+
+    Uses exactly the alignment rule new syncs use (_borrow_durations over
+    every source, in order), against the tracklist ALREADY stored -- which is
+    never replaced: a backfill that re-synced would swap a wanted album's
+    tracklist out from under the downloader. Stamps durations_checked_at
+    whatever the outcome, so an album no source can help waits
+    DURATION_RECHECK_DAYS before it is asked about again.
+    """
+    stored = db.get_album_track_rows(album["id"])
+    ours = [RemoteTrack(r["medium_number"], r["position"], r["title"], r["duration_s"])
+            for r in stored]
+    filled = 0
+    if ours and any(t.duration_s is None for t in ours):
+        borrowed = _borrow_durations(
+            sources, db, album, ours, list(sources.ordered_sources()), None)
+        fills = [(b.medium_number, b.position, b.duration_s)
+                 for o, b in zip(_in_order(ours), borrowed)
+                 if o.duration_s is None and b.duration_s is not None]
+        filled = db.fill_track_durations(album["id"], fills)
+    db.mark_durations_checked(album["id"])
+    return filled
+
+
+def backfill_wanted_durations(
+    sources: SourceRegistry, db: Database, batch: int,
+) -> tuple[int, int]:
+    """One pass of the duration backfill over up to `batch` wanted albums.
+
+    Returns (albums looked at, tracks filled). One album's failure is logged
+    and the pass goes on; the album is left unstamped, so it is retried next
+    pass rather than parked for DURATION_RECHECK_DAYS on an error that said
+    nothing about it.
+    """
+    albums_seen = tracks_filled = 0
+    for album in db.albums_needing_durations(batch):
+        albums_seen += 1
+        try:
+            tracks_filled += backfill_album_durations(sources, db, album)
+        except Exception:
+            log.exception("duration backfill failed for album %s", album.get("id"))
+    if albums_seen:
+        log.info("duration backfill: %d album(s) checked, %d track duration(s) filled",
+                 albums_seen, tracks_filled)
+    return albums_seen, tracks_filled
+
+
+def _fetch_tracks_from_source(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    source_name: str,
+    deezer_catalog: Optional[dict[str, int]],
+) -> Optional[list[RemoteTrack]]:
+    """One source's tracklist for `album`, or None. Stores any newly resolved
+    deezer_album_id on the album row (see _fetch_tracks_for_album)."""
+    album_id = album["id"]
+    tracks: Optional[list[RemoteTrack]] = None
+    if source_name == "deezer":
+        deezer_album_id = album.get("deezer_album_id")
+        if not deezer_album_id and deezer_catalog is not None:
+            normalized = normalize_title(album["title"])
+            deezer_album_id = deezer_catalog.get(normalized)
+            if deezer_album_id:
+                db.update_album_source_id(
+                    album_id, "deezer_album_id", deezer_album_id,
+                )
+        if deezer_album_id:
+            tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
+
+    elif source_name == "discogs":
+        # The master's merged tracklist is preferred. A standalone
+        # release has no master at all, and a master can still come back
+        # empty, so the release page is the fallback in both cases —
+        # without it those albums produced no tracks and, because no
+        # request was ever made, no failure to log either.
+        master_id = album.get("discogs_master_id")
+        if master_id:
+            tracks = sources.discogs.fetch_tracks(int(master_id))
+        release_id = album.get("discogs_release_id")
+        if not tracks and release_id:
+            tracks = sources.discogs.fetch_tracks_for_release(
+                int(release_id),
+            )
+
+    elif source_name == "musicbrainz":
+        mb_rg_id = album.get("mb_release_group_id")
+        if mb_rg_id:
+            tracks = sources.musicbrainz.fetch_tracks(mb_rg_id)
+
+    return tracks or None
 
 
 def _fetch_one_album_tracks(

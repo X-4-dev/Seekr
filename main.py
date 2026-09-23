@@ -67,6 +67,7 @@ from sync import (
     add_and_sync_artist,
     backfill_discogs_ids,
     backfill_similar_graph,
+    backfill_wanted_durations,
     build_sources_from_env,
     default_parallel_artists,
     enrich_library_genres,
@@ -867,11 +868,18 @@ async def lifespan(app: FastAPI):
     _fleet_alert_stop.clear()
     threading.Thread(target=_fleet_alert_loop, name="fleet-alert",
                      daemon=True).start()
+
+    # Fill missing track durations for wanted albums, in place, a batch at a
+    # time -- what the downloader's duration gate compares against.
+    _duration_backfill_stop.clear()
+    threading.Thread(target=_duration_backfill_loop, args=(sources,),
+                     name="duration-backfill", daemon=True).start()
     try:
         yield
     finally:
         _claim_reaper_stop.set()
         _fleet_alert_stop.set()
+        _duration_backfill_stop.set()
         sources.close()
 
 
@@ -2247,6 +2255,34 @@ def _fleet_alert_loop() -> None:
     # process does not wait out a full interval before exiting.
     while not _fleet_alert_stop.wait(FLEET_ALERT_INTERVAL_SECONDS):
         _fleet_alert_once()
+
+
+# Track-duration backfill for wanted albums (sync.backfill_wanted_durations,
+# m043). Albums synced before m029 have no durations and are never re-synced,
+# so without this the downloader's duration gate has nothing to compare for
+# almost every album it is asked to fetch. 20 albums per 5 minutes is at most
+# ~60 source calls per pass, well inside the per-IP Discogs budget a full sync
+# also draws on, and walks a wanted list of thousands in a few days.
+DURATION_BACKFILL_INTERVAL_SECONDS = 300
+DURATION_BACKFILL_BATCH = 20
+_duration_backfill_stop = threading.Event()
+
+
+def _duration_backfill_once(sources_registry) -> int:
+    """One backfill pass. Never raises (same rule as _reap_claims_once).
+    Returns the number of track durations filled."""
+    try:
+        _albums, filled = backfill_wanted_durations(
+            sources_registry, db, DURATION_BACKFILL_BATCH)
+    except Exception:
+        log.exception("duration backfill pass failed")
+        return 0
+    return filled
+
+
+def _duration_backfill_loop(sources_registry) -> None:
+    while not _duration_backfill_stop.wait(DURATION_BACKFILL_INTERVAL_SECONDS):
+        _duration_backfill_once(sources_registry)
 
 
 # ---------------------------------------------------------------------------

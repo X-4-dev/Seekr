@@ -236,6 +236,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# How long the duration backfill leaves an album it has already asked the
+# sources about (albums.durations_checked_at, m043) before asking again.
+DURATION_RECHECK_DAYS = 30
+
+
 def _epoch_now() -> int:
     """Whole seconds since the epoch, UTC. The claim-expiry clock.
 
@@ -3089,6 +3094,79 @@ class Database:
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def albums_needing_durations(
+        self, limit: int, *, recheck_days: int = DURATION_RECHECK_DAYS,
+    ) -> list[dict]:
+        """Wanted albums with a track lacking a duration, for the backfill.
+
+        Same eligibility as /wanted (wanted, monitored, not owned, artist not
+        blocked -- no source may be asked about a blocked artist), plus: at
+        least one stored track with NULL duration_s, and not checked within
+        `recheck_days` (m043). Id-ordered, so successive batches move through
+        the list rather than re-reading its head. Full album rows: the caller
+        fetches from the sources by the ids on them.
+        """
+        cutoff = _epoch_now() - recheck_days * 86400
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT al.* FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
+                  AND NOT {_blocked_predicate('ar')}
+                  AND EXISTS (SELECT 1 FROM tracks t
+                              WHERE t.album_id = al.id AND t.duration_s IS NULL)
+                  AND (al.durations_checked_at IS NULL
+                       OR al.durations_checked_at < ?)
+                ORDER BY al.id
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_album_track_rows(self, album_id: int) -> list[dict]:
+        """One album's stored tracks, flat, in (medium, position) order, with
+        durations -- the shape the duration backfill aligns against."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT medium_number, position, title, duration_s
+                FROM tracks WHERE album_id = ?
+                ORDER BY medium_number, position
+                """,
+                (album_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def fill_track_durations(
+        self, album_id: int, fills: list[tuple[int, int, int]],
+    ) -> int:
+        """Write (medium_number, position, duration_s) into tracks that have
+        no duration yet. Never overwrites one, never touches titles or the
+        tracklist's shape. Returns how many tracks were filled."""
+        if not fills:
+            return 0
+        filled = 0
+        with self._tx() as conn:
+            for medium, position, duration in fills:
+                filled += conn.execute(
+                    """
+                    UPDATE tracks SET duration_s = ?
+                    WHERE album_id = ? AND medium_number = ? AND position = ?
+                      AND duration_s IS NULL
+                    """,
+                    (duration, album_id, medium, position),
+                ).rowcount
+        return filled
+
+    def mark_durations_checked(self, album_id: int) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET durations_checked_at = ? WHERE id = ?",
+                (_epoch_now(), album_id),
+            )
 
     def albums_needing_genres(
         self, limit: Optional[int] = None, *, include_owned: bool = False,
