@@ -80,6 +80,7 @@ from sync import (
     import_listenbrainz_similar_from_library,
     parse_duration,
     summarize_sync_reports,
+    supplied_mbid_namesake_check,
     sync_all_artists,
     sync_artist,
     want_popular_for_artist,
@@ -395,6 +396,18 @@ class ArtistAddRequest(BaseModel):
     # created are shells); the Add page was handed an artist a human picked,
     # and refusing that is a separate decision.
     drop_if_empty: bool = False
+    # Opt-in, for a caller whose `mb_id` came from a FEED rather than a
+    # person: run the server importers' namesake check
+    # (sync.supplied_mbid_namesake_check) before adding. A feed maps names to
+    # MBIDs itself and, for a shared name, picks an obscure namesake often
+    # enough to have minted 48 wrong-artist rows in one importer run. When
+    # the library already holds a same-named artist and MusicBrainz does not
+    # prove the MBID is it, nothing is added and the answer is 200
+    # {"status": "namesake_refused", "artist_id": null, "namesake": report};
+    # when MusicBrainz proves it IS the held artist, the add lands on that
+    # row. MusicBrainz unreachable is a 503. Off by default: the Add page and
+    # every other client hand over an MBID a human chose.
+    namesake_check: bool = False
 
 
 class LocalAlbumFile(BaseModel):
@@ -1206,17 +1219,55 @@ def add_artist(body: ArtistAddRequest):
     # translate its "exists" result into the API's 409 contract. Note it
     # reports "exists" both for a cross-ref match AND for a re-add by the exact
     # (source, source_artist_id) with no cross-refs — both mean "already known".
+    source_artist_id = body.source_artist_id
+    mb_id, discogs_id, deezer_id = body.mb_id, body.discogs_id, body.deezer_id
+    if body.namesake_check and mb_id:
+        blocked_keys, blocked_mb_ids = db.blocked_artist_keys()
+        blocked = (normalize_title(body.name or "") in blocked_keys
+                   or mb_id.strip().lower() in blocked_mb_ids)
+        # A blocked name is add_and_sync_artist's to hold as a placeholder;
+        # a namesake report would pre-empt that.
+        if not blocked:
+            try:
+                clash = supplied_mbid_namesake_check(
+                    sources, db, body.name, mb_id)
+            except SourceUnavailable:
+                raise HTTPException(
+                    503, "MusicBrainz is unavailable, so the namesake check "
+                         "could not run. Nothing was added; retry later.")
+            if clash and "refuse" in clash:
+                # Returned before _apply_want_scope: there is no row to want
+                # albums on. 200 like `empty` -- nothing failed, the check
+                # did what the caller asked -- and only a caller that opted
+                # in can see this shape.
+                return {
+                    "status": "namesake_refused",
+                    "artist_id": None,
+                    "albums_synced": 0,
+                    "tracks_fetched": 0,
+                    "namesake": clash["refuse"],
+                }
+            if clash and "reuse" in clash:
+                # MusicBrainz proved this MBID is the artist already held.
+                # These ids are the ones add_and_sync_artist's own dedup finds
+                # that row by, so the add becomes the usual 409 onto it.
+                reuse = clash["reuse"]
+                if body.source == "musicbrainz" and source_artist_id == mb_id:
+                    source_artist_id = reuse["mb_id"]
+                mb_id = reuse["mb_id"]
+                discogs_id = reuse.get("discogs_id", discogs_id)
+                deezer_id = reuse.get("deezer_id", deezer_id)
     try:
         result = add_and_sync_artist(
             sources, db,
             source=body.source,
-            source_artist_id=body.source_artist_id,
+            source_artist_id=source_artist_id,
             name=body.name,
             profile=body.profile,
             thumb=body.thumb,
-            discogs_id=body.discogs_id,
-            mb_id=body.mb_id,
-            deezer_id=body.deezer_id,
+            discogs_id=discogs_id,
+            mb_id=mb_id,
+            deezer_id=deezer_id,
             monitor_mode=body.monitor_mode,
             origins=dict(body.origins) if body.origins else None,
             # exclude_none keeps the payload the shape referenceset.normalize

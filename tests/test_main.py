@@ -1562,6 +1562,114 @@ class DropIfEmptyAcceptanceTest(_MainFixture):
         want.assert_not_called()
 
 
+class NamesakeCheckAcceptanceTest(_MainFixture):
+    """`namesake_check`: POST /artists runs the importers' feed-MBID guard.
+
+    tools/import_listenbrainz.py reaches Seekr through this door with the
+    MBID ListenBrainz's chart credited, which is ListenBrainz's own
+    name->id mapping -- the same feed-supplied identity that minted 48
+    wrong-artist rows through the server importers on 2026-09-22. Opt-in,
+    because this is also the operator's door: an MBID a human picked is
+    added as told. The check itself is tested in
+    test_import_namesake_guard.py; these cover the door.
+    """
+
+    FEED = "11111111-1111-1111-1111-111111111111"
+
+    def _post(self, *, check=None, result=None, **body):
+        payload = {"source": "musicbrainz", "source_artist_id": self.FEED,
+                   "mb_id": self.FEED, "name": "Bob Marley"}
+        payload.update(body)
+        with patch.object(main, "add_and_sync_artist") as add, \
+                patch.object(main, "supplied_mbid_namesake_check") as guard:
+            add.return_value = result or {
+                "status": "ok", "existed_by": None, "artist_id": 7,
+                "albums_synced": 3, "tracks_fetched": 0,
+            }
+            if isinstance(check, Exception):
+                guard.side_effect = check
+            else:
+                guard.return_value = check
+            response = main.add_artist(main.ArtistAddRequest(**payload))
+        return add, guard, response
+
+    def test_absent_the_flag_nothing_is_checked(self):
+        """The operator's door adds what it is told."""
+        add, guard, _ = self._post(check={"refuse": {}})
+        guard.assert_not_called()
+        add.assert_called_once()
+
+    def test_a_refusal_adds_nothing_and_reports_the_namesake(self):
+        report = {"name": "Bob Marley", "existing": [{"id": 1866}],
+                  "candidates": [{"mb_id": self.FEED,
+                                  "disambiguation": "comedian"}]}
+        add, _, response = self._post(namesake_check=True,
+                                      check={"refuse": report})
+        add.assert_not_called()
+        self.assertEqual(response["status"], "namesake_refused")
+        self.assertIsNone(response["artist_id"])
+        self.assertEqual(response["namesake"], report)
+
+    def test_a_refusal_never_reaches_the_want_scope(self):
+        with patch.object(main, "_apply_want_scope") as want:
+            self._post(namesake_check=True, want="all",
+                       check={"refuse": {"name": "Bob Marley"}})
+        want.assert_not_called()
+
+    def test_a_proven_match_is_added_onto_the_held_row(self):
+        held = "22222222-2222-2222-2222-222222222222"
+        add, _, _ = self._post(namesake_check=True, check={
+            "reuse": {"mb_id": held, "discogs_id": 77}})
+        kw = add.call_args.kwargs
+        self.assertEqual(kw["mb_id"], held)
+        self.assertEqual(kw["source_artist_id"], held)
+        self.assertEqual(kw["discogs_id"], 77)
+
+    def test_no_clash_adds_as_before(self):
+        add, guard, _ = self._post(namesake_check=True, check=None)
+        guard.assert_called_once()
+        self.assertEqual(add.call_args.kwargs["mb_id"], self.FEED)
+
+    def test_musicbrainz_down_is_a_503_not_an_add(self):
+        from fastapi import HTTPException
+        from sources import SourceUnavailable
+        with self.assertRaises(HTTPException) as caught:
+            self._post(namesake_check=True, check=SourceUnavailable("down"))
+        self.assertEqual(caught.exception.status_code, 503)
+
+    def test_a_blocked_name_is_left_to_the_add_path(self):
+        """add_and_sync_artist holds a blocked name as a placeholder; a
+        namesake report must not pre-empt that."""
+        self.db.add_artist_block(name="Bob Marley")
+        add, guard, _ = self._post(namesake_check=True,
+                                   check={"refuse": {}})
+        guard.assert_not_called()
+        add.assert_called_once()
+
+    def test_the_real_check_refuses_end_to_end(self):
+        """Unpatched guard, real database, fake MusicBrainz: a held
+        'Bob Marley' and a feed MBID MB calls the comedian."""
+        held = "22222222-2222-2222-2222-222222222222"
+        self.db.add_artist(source="musicbrainz", source_artist_id=held,
+                           name="Bob Marley", mb_id=held)
+
+        class _MB:
+            def get_strict(self, path, params=None):
+                return {"id": NamesakeCheckAcceptanceTest.FEED,
+                        "name": "Bob Marley", "disambiguation": "comedian",
+                        "relations": []}
+        main.sources.musicbrainz = _MB()
+        with patch.object(main, "add_and_sync_artist") as add:
+            response = main.add_artist(main.ArtistAddRequest(
+                source="musicbrainz", source_artist_id=self.FEED,
+                mb_id=self.FEED, name="Bob Marley", namesake_check=True))
+        add.assert_not_called()
+        self.assertEqual(response["status"], "namesake_refused")
+        self.assertEqual(
+            response["namesake"]["candidates"][0]["disambiguation"],
+            "comedian")
+
+
 class ScanEndpointTest(unittest.TestCase):
     """POST /scan and GET /scan/status.
 

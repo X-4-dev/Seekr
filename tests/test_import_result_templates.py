@@ -540,7 +540,7 @@ class AmbiguityRowTest(unittest.TestCase):
                 return {"id": PUNK, "name": "Bob Marley",
                         "disambiguation": "comedian", "relations": []}
 
-        got = sync._supplied_mbid_namesake_check(
+        got = sync.supplied_mbid_namesake_check(
             SimpleNamespace(musicbrainz=_MB()), _Db(), "Bob Marley", PUNK)
         summary = _summary(added=0, ambiguous=1,
                            ambiguous_names=["Bob Marley"],

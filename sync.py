@@ -1686,7 +1686,7 @@ def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
     return None, report, None
 
 
-def _supplied_mbid_namesake_check(sources, db, name: str,
+def supplied_mbid_namesake_check(sources, db, name: str,
                                   mb_id: str) -> Optional[dict]:
     """Is a FEED-supplied MBID the artist we already hold under this name?
 
@@ -5532,7 +5532,7 @@ def _import_artist_list(
             # rows in one run. Checked against what we already hold under
             # this name before anything is added.
             try:
-                clash = _supplied_mbid_namesake_check(
+                clash = supplied_mbid_namesake_check(
                     sources, db, artist["name"], artist["mbid"])
             except SourceUnavailable as exc:
                 log.warning("namesake check unavailable for %s: %s",
