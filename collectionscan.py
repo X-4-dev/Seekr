@@ -418,6 +418,12 @@ class SourceLookups(Protocol):
 
     def mb_artist(self, mb_id: str) -> Optional[dict]: ...
 
+    def mb_artist_links(self, mb_id: str) -> Optional[dict]:
+        """{id, deezer_ids, discogs_ids}: the MBID MB answers with (a
+        merged-away one answers with its target) and every Deezer/Discogs
+        artist its url-rels link. For the twin-merge pass."""
+        ...
+
     def deezer_artist(self, deezer_id: int) -> Optional[dict]: ...
 
     def discogs_artist(self, discogs_id: int) -> Optional[dict]: ...
@@ -481,6 +487,9 @@ class _SourceLookups:
 
     def mb_artist(self, mb_id):
         return self._call(sourcelookup.musicbrainz_artist, mb_id)
+
+    def mb_artist_links(self, mb_id):
+        return self._call(sourcelookup.musicbrainz_artist_links, mb_id)
 
     def deezer_artist(self, deezer_id):
         return self._call(sourcelookup.deezer_artist, deezer_id)
@@ -1256,6 +1265,7 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
 def _merge_same_named_twins(db, twins: list, *,
                             lookups: Optional["SourceLookups"] = None,
                             guard: Optional[Callable] = None,
+                            blocks: Optional[tuple] = None,
                             stats: Optional[dict] = None,
                             dry_run: bool = False,
                             outcomes: Optional[list] = None) -> None:
@@ -1268,16 +1278,26 @@ def _merge_same_named_twins(db, twins: list, *,
 
     That evidence proves which row the FOLDER belongs to. It does not prove
     the other rows are the same artist -- MusicBrainz holds many distinct acts
-    per name -- so a twin is merged only when nothing it carries contradicts
-    the survivor: in every cross-ref column, anchor included, at least one of
-    the two is empty. The single exception is two MBIDs MusicBrainz ITSELF
-    resolves to one artist (a merged-away duplicate redirects to its target),
-    which is identity evidence rather than a guess. Anything else -- a
-    different MBID MB keeps apart, a different Deezer or Discogs id -- is a
-    namesake until an operator says otherwise, and is left for the merge page.
+    per name -- so a twin is merged only on identity evidence:
 
-    Further refusals, all in the conservative direction:
+    - nothing it carries contradicts the survivor: in every cross-ref column,
+      anchor included, at least one of the two is empty -- except two MBIDs
+      MusicBrainz ITSELF resolves to one artist (a merged-away duplicate
+      answers with its target);
+    - and every Deezer/Discogs id the twin would hand over is one the
+      survivor's MusicBrainz artist LINKS to. "No conflict" alone is not
+      evidence when the two rows simply hold ids in different namespaces:
+      measured on the 2026-09-23 production copy, 3 of 62 such merges were
+      contradicted by MB's own links (Klima, Zoé, OGUZ) and 5 had no link to
+      check. A contradicted or unlinked id refuses.
 
+    Anything else is a namesake until an operator says otherwise, and is left
+    for the merge page. Further refusals, all in the conservative direction:
+
+    - the name, or an MBID either row holds (or MB proves), is on the artist
+      blocklist. The scan never name-binds a blocked folder, so this is a
+      second line; without it a bucket placeholder could fold into a real
+      row, or a merge could quietly make the survivor a blocked artist;
     - the folder's tags named the survivor only by a NUMERIC id. A bare number
       could be a Discogs or a Deezer id (see `_rows_named_by_tag`), and a
       coincidence across those two spaces is harmless when all it does is pick
@@ -1306,6 +1326,10 @@ def _merge_same_named_twins(db, twins: list, *,
         if outcomes is not None:
             outcomes.append((kind, name, text))
 
+    if not twins:
+        return
+    blocked_keys, blocked_mbids = _blocks(db, blocks)
+
     by_name: dict = {}
     for name, survivor_id, others, by_mbid in twins:
         by_name.setdefault(normalize_title(name), []).append(
@@ -1315,6 +1339,15 @@ def _merge_same_named_twins(db, twins: list, *,
     for norm, entries in sorted(by_name.items()):
         name = entries[0][0]
         survivors = sorted({e[1] for e in entries})
+        victim_ids = sorted(
+            {v for e in entries for v in e[2]} - set(survivors))
+        if norm in blocked_keys:
+            _bump(stats, "artists_auto_merge_refused_blocked",
+                  len(victim_ids))
+            text = "kept apart: the name is on the artist blocklist"
+            log.info("not merging same-named rows for %r: %s", name, text)
+            note("refused", name, text)
+            continue
         if len(survivors) > 1:
             # Two folders of this name, tagged for two different rows: the
             # library holds both artists, so neither row is a duplicate.
@@ -1325,8 +1358,6 @@ def _merge_same_named_twins(db, twins: list, *,
             note("refused", name, text)
             continue
         survivor_id = survivors[0]
-        victim_ids = sorted(
-            {v for e in entries for v in e[2]} - {survivor_id})
         if not any(e[3] for e in entries):
             _bump(stats, "artists_auto_merge_refused_numeric_tag_only",
                   len(victim_ids))
@@ -1341,7 +1372,7 @@ def _merge_same_named_twins(db, twins: list, *,
     if not pairs:
         return
 
-    canonical = _canonical_mbids(db, pairs, lookups, stats=stats)
+    evidence = _mb_evidence(db, pairs, lookups, stats=stats)
 
     with (guard() if guard is not None else contextlib.nullcontext(True)) \
             as held:
@@ -1358,8 +1389,13 @@ def _merge_same_named_twins(db, twins: list, *,
             return
         for norm, name, survivor_id, victim_id in pairs:
             _merge_one_twin(db, norm, name, survivor_id, victim_id,
-                            canonical=canonical, stats=stats,
-                            dry_run=dry_run, note=note)
+                            evidence=evidence, blocked_mbids=blocked_mbids,
+                            stats=stats, dry_run=dry_run, note=note)
+
+
+#: The Deezer/Discogs cross-ref columns, and the key each one's linked ids
+#: come back under from `mb_artist_links`.
+_FOREIGN_LINK_KEYS = {"deezer_id": "deezer_ids", "discogs_id": "discogs_ids"}
 
 
 def _effective_ids(row: dict) -> dict:
@@ -1389,46 +1425,54 @@ def _mb_conflict(survivor: dict, victim: dict) -> Optional[tuple]:
     return None
 
 
-def _canonical_mbids(db, pairs: list, lookups, *,
-                     stats: Optional[dict]) -> dict:
-    """MBID -> the MBID MusicBrainz answers it with, for every pair whose
-    only conflict is its MBIDs.
+def _foreign_handover(survivor: dict, victim: dict) -> dict:
+    """The Deezer/Discogs ids the twin carries and the survivor lacks --
+    what a merge would hand over, and so what MusicBrainz must confirm."""
+    s_ids, v_ids = _effective_ids(survivor), _effective_ids(victim)
+    return {col: v_ids[col] for col in _FOREIGN_LINK_KEYS
+            if v_ids[col] and not s_ids[col]}
 
-    A lookup of a merged-away MBID answers with the artist it was merged INTO,
-    so two MBIDs with one answer are one artist by MusicBrainz's own record.
-    A value of None means MB holds no such artist, which proves nothing. A
-    MISSING key means the question was not answered -- no lookups, or the
-    source failed -- and the pair is refused rather than guessed.
+
+def _mb_evidence(db, pairs: list, lookups, *,
+                 stats: Optional[dict]) -> dict:
+    """MBID -> `mb_artist_links` answer, for every MBID a pair needs.
+
+    A pair needs both MBIDs when they are its only conflict (does MB resolve
+    them to one artist?), and the survivor's MBID when the twin would hand
+    over a Deezer/Discogs id (does MB's artist link to it?). A value of None
+    means MB holds no such artist, which proves nothing. A MISSING key means
+    the question was not answered -- no lookups, or the source failed -- and
+    the pair is refused rather than guessed.
     """
-    canonical: dict = {}
+    evidence: dict = {}
     if lookups is None:
-        return canonical
+        return evidence
     failed: set = set()
     for norm, _name, survivor_id, victim_id in pairs:
         current = {r["id"]: r for r in db.artists_by_normalized_name(norm)}
         survivor, victim = current.get(survivor_id), current.get(victim_id)
         if survivor is None or victim is None:
             continue
-        mbids = _mb_conflict(survivor, victim)
-        for mbid in mbids or ():
-            if mbid in canonical or mbid in failed:
+        wanted = list(_mb_conflict(survivor, victim) or ())
+        if _foreign_handover(survivor, victim):
+            wanted.append(_effective_ids(survivor)["mb_id"])
+        for mbid in wanted:
+            if not mbid or mbid in evidence or mbid in failed:
                 continue
             try:
-                body = lookups.mb_artist(mbid)
+                evidence[mbid] = lookups.mb_artist_links(mbid)
             except LookupFailed as exc:
                 failed.add(mbid)
                 _bump(stats, "artists_auto_merge_mb_unavailable")
                 log.warning("could not ask MusicBrainz about %s: %s",
                             mbid, exc)
-                continue
             except sourcelookup.InvalidSourceId:
-                body = None
-            canonical[mbid] = (body or {}).get("id")
-    return canonical
+                evidence[mbid] = None
+    return evidence
 
 
 def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
-                    victim_id: int, *, canonical: dict,
+                    victim_id: int, *, evidence: dict, blocked_mbids,
                     stats: Optional[dict], dry_run: bool,
                     note: Callable) -> None:
     """One step of :func:`_merge_same_named_twins`. See it for the rules."""
@@ -1454,15 +1498,16 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
     mb_proof = None
     mbids = _mb_conflict(survivor, victim)
     if mbids is not None:
-        answers = [canonical.get(m, _UNASKED) for m in mbids]
+        answers = [evidence.get(m, _UNASKED) for m in mbids]
         if _UNASKED in answers:
             refuse("artists_auto_merge_refused_conflicting_ids",
                    f"different MBIDs ({mbids[0]} vs {mbids[1]}) and "
                    "MusicBrainz could not be asked whether they are one "
                    "artist")
             return
-        if answers[0] is not None and answers[0] == answers[1]:
-            mb_proof = answers[0]
+        canon = [(a or {}).get("id") for a in answers]
+        if canon[0] is not None and canon[0] == canon[1]:
+            mb_proof = canon[0]
             conflicts = []
     if conflicts:
         refuse("artists_auto_merge_refused_conflicting_ids",
@@ -1471,6 +1516,40 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
                            for col in conflicts)
                + "), so they may be different artists of one name")
         return
+
+    held_blocked = sorted(
+        m for m in {s_ids["mb_id"], v_ids["mb_id"], mb_proof}
+        if m and m in blocked_mbids)
+    if held_blocked:
+        refuse("artists_auto_merge_refused_blocked",
+               f"MBID {', '.join(held_blocked)} is on the artist blocklist")
+        return
+
+    handover = _foreign_handover(survivor, victim)
+    if handover:
+        links = evidence.get(s_ids["mb_id"], _UNASKED)
+        if links is _UNASKED:
+            refuse("artists_auto_merge_refused_unconfirmed",
+                   f"{victim_id} carries "
+                   + ", ".join(f"{c} {v}" for c, v in handover.items())
+                   + " and MusicBrainz could not be asked whether "
+                   f"{s_ids['mb_id']} links to it")
+            return
+        for col, value in handover.items():
+            linked = (links or {}).get(_FOREIGN_LINK_KEYS[col]) or []
+            if value in {str(x) for x in linked}:
+                continue
+            if linked:
+                why = (f"{victim_id} carries {col} {value}, but MusicBrainz "
+                       f"links {s_ids['mb_id']} to "
+                       + ", ".join(str(x) for x in linked)
+                       + " -- a different artist")
+            else:
+                why = (f"{victim_id} carries {col} {value} and MusicBrainz "
+                       f"has no {col.split('_')[0]} link on "
+                       f"{s_ids['mb_id']} to confirm it")
+            refuse("artists_auto_merge_refused_unconfirmed", why)
+            return
 
     kept_mode = survivor.get("monitor_mode") or "none"
     merged_mode = artistmerge.merged_monitor_mode([survivor, victim])
@@ -1506,10 +1585,15 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
              f"{victim_id} into {survivor_id} failed: {exc}")
         return
 
-    how = " (MusicBrainz resolves both MBIDs to one artist)" \
-        if mb_proof is not None else ""
+    how = []
+    if mb_proof is not None:
+        how.append("MusicBrainz resolves both MBIDs to one artist")
+    if handover:
+        how.append("MusicBrainz links "
+                   + ", ".join(f"{c} {v}" for c, v in handover.items()))
     text = (f"{victim_id} into {survivor_id}: {len(plan['moves'])} album(s) "
-            f"moved, {len(plan['collisions'])} folded{how}")
+            f"moved, {len(plan['collisions'])} folded"
+            + (f" ({'; '.join(how)})" if how else ""))
     if dry_run:
         _bump(stats, "artists_auto_merge_dry_run")
         log.info("[DRY] would merge artist %s (%r)", text, name)
@@ -1525,8 +1609,8 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
                     victim_id, survivor_id, warning)
 
 
-#: A canonical-MBID lookup that was never answered. Distinct from None, which
-#: is MusicBrainz answering that it holds no such artist.
+#: A MusicBrainz lookup that was never answered. Distinct from None, which is
+#: MusicBrainz answering that it holds no such artist.
 _UNASKED = object()
 
 
@@ -2457,7 +2541,8 @@ def run_scan(
     # work it already finished. Run even on a cancelled or agent-lost scan:
     # each twin was proved by a folder that WAS read.
     _merge_same_named_twins(db, report.twins, lookups=lookups,
-                            guard=merge_guard, stats=report.stats,
+                            guard=merge_guard, blocks=blocks,
+                            stats=report.stats,
                             dry_run=dry_run, outcomes=report.auto_merges)
 
     cancelled = should_stop is not None and should_stop()
