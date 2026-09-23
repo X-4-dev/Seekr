@@ -122,10 +122,10 @@ class _FakeDiscogs:
         self.known_types_calls.append(known_types)
         return iter(self._albums)
 
-    def fetch_tracks(self, master_id):
+    def fetch_tracks(self, master_id, strict=False):
         return self._tracks.get(int(master_id))
 
-    def fetch_tracks_for_release(self, release_id):
+    def fetch_tracks_for_release(self, release_id, strict=False):
         return self._release_tracks.get(int(release_id))
 
 
@@ -156,7 +156,7 @@ class _FakeMB:
     def list_albums(self, mb_id):
         return iter(self._albums)
 
-    def fetch_tracks(self, rg_id):
+    def fetch_tracks(self, rg_id, strict=False):
         return self._tracks.get(rg_id)
 
 
@@ -190,7 +190,7 @@ class _FakeDeezer:
             for a, aid in self._albums if aid
         }
 
-    def fetch_tracks(self, album_id):
+    def fetch_tracks(self, album_id, strict=False):
         return self._tracks.get(int(album_id))
 
 
@@ -1595,7 +1595,7 @@ class FetchTracksForAlbumFallbackTest(_SyncDBFixture):
         artist = self.db.get_artist(aid)
 
         class _BoomDiscogs(_FakeDiscogs):
-            def fetch_tracks(self, master_id):
+            def fetch_tracks(self, master_id, strict=False):
                 raise RuntimeError("fetch boom")
 
         reg = _FakeRegistry(order=("discogs",), discogs=_BoomDiscogs())
@@ -1684,7 +1684,7 @@ class FetchTracksDurationFillTest(_SyncDBFixture):
         asked = []
 
         class _CountingMB(_FakeMB):
-            def fetch_tracks(self, rg_id):
+            def fetch_tracks(self, rg_id, strict=False):
                 asked.append(rg_id)
                 return super().fetch_tracks(rg_id)
 
@@ -1708,7 +1708,7 @@ class FetchTracksDurationFillTest(_SyncDBFixture):
         album, artist = self._album()
 
         class _BoomMB(_FakeMB):
-            def fetch_tracks(self, rg_id):
+            def fetch_tracks(self, rg_id, strict=False):
                 raise RuntimeError("mb down")
 
         reg = _FakeRegistry(discogs=_FakeDiscogs(tracks={100: self._vinyl()}),

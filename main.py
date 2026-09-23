@@ -2331,6 +2331,17 @@ def full_sync(
             "one-time backfill of track listings for your owned library."
         ),
     ),
+    fill_durations: bool = Query(
+        False,
+        description=(
+            "Also fill missing track durations, in place, for the synced "
+            "artists' albums in the `tracks` scope that already have a "
+            "tracklist. A sync otherwise fetches tracks only for albums with "
+            "none, so existing tracklists never gain durations. Borrowed only "
+            "from a source tracklist that lines up; never replaces one. Albums "
+            "checked in the last 30 days are skipped."
+        ),
+    ),
 ):
     # Validate and normalise inputs BEFORE taking the lock, so a bad
     # request never has to release it on the error path.
@@ -2366,6 +2377,7 @@ def full_sync(
         "skip": skip_synced_within if skip_within else None,
         "prefix": clean_prefix,
         "tracks": tracks,
+        "fill_durations": fill_durations,
     }
 
     def _run():
@@ -2377,6 +2389,7 @@ def full_sync(
                 name_prefix=clean_prefix,
                 skip_synced_within=skip_within,
                 track_scope=tracks,
+                fill_durations=fill_durations,
             )
             app.state.full_sync_state = {
                 "summary": summarize_sync_reports(
@@ -2402,6 +2415,7 @@ def full_sync(
         "prefix": clean_prefix,
         "skip_synced_within": str(skip_within) if skip_within else None,
         "tracks": tracks,
+        "fill_durations": fill_durations,
     }
 
 

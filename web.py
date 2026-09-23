@@ -5700,6 +5700,9 @@ def sync_start(
     skip: str = Form("7d"),
     prefix: str = Form(""),
     tracks: str = Form("missing"),
+    # A checkbox: sent as "on" when ticked, absent when not. Form(None), not a
+    # string default -- a FastAPI Form default replaces an empty string.
+    fill_durations: Optional[str] = Form(None),
 ):
     """Start a full sync with the form's options. Mirrors main.full_sync's
     normalization: bad values fall back to the safe defaults rather than
@@ -5719,10 +5722,12 @@ def sync_start(
         # Nothing started: a 15k-artist walk is not the right answer to a
         # typo. The message replaces the panel for this response only.
         return _sync_status_response(request, error=skip_error)
+    fill = (fill_durations or "").lower() in ("on", "true", "1", "yes")
     run_params = {
         "skip": skip_label if skip_within else None,
         "prefix": clean_prefix,
         "tracks": tracks,
+        "fill_durations": fill,
     }
 
     # Mirror main.full_sync: acquire non-blocking; if a sync is already
@@ -5737,6 +5742,7 @@ def sync_start(
                     name_prefix=clean_prefix,
                     skip_synced_within=skip_within,
                     track_scope=tracks,
+                    fill_durations=fill,
                 )
                 app_state.full_sync_state = {
                     "summary": summarize_sync_reports(

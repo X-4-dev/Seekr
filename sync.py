@@ -335,6 +335,11 @@ class SyncReport:
     albums_synced: int = 0
     tracks_fetched: int = 0
     albums_deduped: int = 0
+    # Track durations filled in place by the fill_durations option.
+    durations_filled: int = 0
+    # Albums the fill left UNSTAMPED because a source did not answer; they
+    # are retried on the next pass rather than parked for 30 days.
+    durations_unreachable: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -355,6 +360,8 @@ def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict
         "albums": sum(r.albums_synced for r in reports),
         "tracks": sum(r.tracks_fetched for r in reports),
         "deduped": sum(r.albums_deduped for r in reports),
+        "durations": sum(r.durations_filled for r in reports),
+        "durations_unreachable": sum(r.durations_unreachable for r in reports),
         "errors": [f"{r.artist_name}: {e}" for r in reports for e in r.errors],
         "duration_text": duration_text,
         "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -509,6 +516,7 @@ def _borrow_durations(
     tracks: list[RemoteTrack],
     donors: list[str],
     deezer_catalog: Optional[dict[str, int]],
+    outages: Optional[list[str]] = None,
 ) -> list[RemoteTrack]:
     """Fill `tracks`' missing durations from the next sources that line up.
 
@@ -531,11 +539,16 @@ def _borrow_durations(
         if all(t.duration_s is not None for t in filled):
             break
         try:
+            # Strict: a donor that did not answer RAISES, rather than coming
+            # back as None and reading like "no tracklist here". The caller
+            # must be able to tell an outage from a verdict (`outages`).
             theirs = _fetch_tracks_from_source(
-                sources, db, album, donor, deezer_catalog)
+                sources, db, album, donor, deezer_catalog, strict=True)
         except Exception:
             log.warning("duration fill: %s failed for album %s; skipping it",
                         donor, album.get("id"), exc_info=True)
+            if outages is not None:
+                outages.append(donor)
             continue
         if not theirs:
             continue
@@ -552,6 +565,14 @@ def backfill_album_durations(
     sources: SourceRegistry, db: Database, album: dict,
 ) -> int:
     """Fill one album's missing track durations in place. Returns how many.
+    See _backfill_album, which also says whether every source answered."""
+    return _backfill_album(sources, db, album)[0]
+
+
+def _backfill_album(
+    sources: SourceRegistry, db: Database, album: dict,
+) -> tuple[int, bool]:
+    """Fill one album's missing track durations in place. Returns how many.
 
     Uses exactly the alignment rule new syncs use (_borrow_durations over
     every source, in order), against the tracklist ALREADY stored -- which is
@@ -559,20 +580,69 @@ def backfill_album_durations(
     tracklist out from under the downloader. Stamps durations_checked_at
     whatever the outcome, so an album no source can help waits
     DURATION_RECHECK_DAYS before it is asked about again.
+
+    Returns (tracks filled, every source answered). The stamp means "the
+    sources were asked and this is their answer", so it is written ONLY when
+    no source failed: an album seen during an outage stays unstamped and is
+    retried next pass. Otherwise a bad hour at one source, part-way through a
+    days-long full-library fill, would park every album it touched for 30
+    days with nothing filled -- a failure recorded as a verdict.
     """
     stored = db.get_album_track_rows(album["id"])
     ours = [RemoteTrack(r["medium_number"], r["position"], r["title"], r["duration_s"])
             for r in stored]
     filled = 0
+    outages: list[str] = []
     if ours and any(t.duration_s is None for t in ours):
         borrowed = _borrow_durations(
-            sources, db, album, ours, list(sources.ordered_sources()), None)
+            sources, db, album, ours, list(sources.ordered_sources()), None,
+            outages=outages)
         fills = [(b.medium_number, b.position, b.duration_s)
                  for o, b in zip(_in_order(ours), borrowed)
                  if o.duration_s is None and b.duration_s is not None]
         filled = db.fill_track_durations(album["id"], fills)
-    db.mark_durations_checked(album["id"])
-    return filled
+    if not outages:
+        db.mark_durations_checked(album["id"])
+    return filled, not outages
+
+
+def _fill_artist_durations(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    track_scope: str,
+    *,
+    executor: Optional[ThreadPoolExecutor] = None,
+) -> tuple[int, int]:
+    """The full sync's fill_durations step for one artist. Returns (tracks
+    filled, albums left unstamped because a source did not answer).
+
+    A sync fetches tracks only for albums that have none, so it never touches
+    the durations of an existing tracklist -- and most stored tracks have none
+    (rows synced before m029 are never re-synced). This runs the backfill's
+    in-place fill (backfill_album_durations) over the artist's albums in
+    `track_scope` that have gaps and were not checked within
+    DURATION_RECHECK_DAYS. Albums go through the shared album pool when there
+    is one, so the per-source rate limiters bound it like any track fetch. One
+    album's failure is logged and skipped; it never fails the artist.
+    """
+    albums = db.albums_needing_durations_for_artist(artist_id, track_scope)
+    if not albums:
+        return 0, 0
+
+    def _one(album: dict) -> tuple[int, bool]:
+        try:
+            return _backfill_album(sources, db, album)
+        except Exception:
+            log.exception("fill durations failed for album %s", album.get("id"))
+            return 0, False
+
+    if executor is None:
+        results = [_one(album) for album in albums]
+    else:
+        results = [f.result() for f in as_completed([executor.submit(_one, a) for a in albums])]
+    return (sum(n for n, _ in results),
+            sum(1 for _, answered in results if not answered))
 
 
 def backfill_wanted_durations(
@@ -585,16 +655,20 @@ def backfill_wanted_durations(
     pass rather than parked for DURATION_RECHECK_DAYS on an error that said
     nothing about it.
     """
-    albums_seen = tracks_filled = 0
+    albums_seen = tracks_filled = unreachable = 0
     for album in db.albums_needing_durations(batch):
         albums_seen += 1
         try:
-            tracks_filled += backfill_album_durations(sources, db, album)
+            filled, answered = _backfill_album(sources, db, album)
+            tracks_filled += filled
+            unreachable += 0 if answered else 1
         except Exception:
+            unreachable += 1
             log.exception("duration backfill failed for album %s", album.get("id"))
     if albums_seen:
-        log.info("duration backfill: %d album(s) checked, %d track duration(s) filled",
-                 albums_seen, tracks_filled)
+        log.info("duration backfill: %d album(s) checked, %d track duration(s) filled%s",
+                 albums_seen, tracks_filled,
+                 f", {unreachable} left for a source outage" if unreachable else "")
     return albums_seen, tracks_filled
 
 
@@ -604,9 +678,13 @@ def _fetch_tracks_from_source(
     album: dict,
     source_name: str,
     deezer_catalog: Optional[dict[str, int]],
+    strict: bool = False,
 ) -> Optional[list[RemoteTrack]]:
     """One source's tracklist for `album`, or None. Stores any newly resolved
-    deezer_album_id on the album row (see _fetch_tracks_for_album)."""
+    deezer_album_id on the album row (see _fetch_tracks_for_album).
+
+    `strict=True` raises SourceUnavailable when the source did not answer,
+    instead of returning None as for "no such tracklist"."""
     album_id = album["id"]
     tracks: Optional[list[RemoteTrack]] = None
     if source_name == "deezer":
@@ -619,7 +697,7 @@ def _fetch_tracks_from_source(
                     album_id, "deezer_album_id", deezer_album_id,
                 )
         if deezer_album_id:
-            tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
+            tracks = sources.deezer.fetch_tracks(int(deezer_album_id), strict=strict)
 
     elif source_name == "discogs":
         # The master's merged tracklist is preferred. A standalone
@@ -629,17 +707,17 @@ def _fetch_tracks_from_source(
         # request was ever made, no failure to log either.
         master_id = album.get("discogs_master_id")
         if master_id:
-            tracks = sources.discogs.fetch_tracks(int(master_id))
+            tracks = sources.discogs.fetch_tracks(int(master_id), strict=strict)
         release_id = album.get("discogs_release_id")
         if not tracks and release_id:
             tracks = sources.discogs.fetch_tracks_for_release(
-                int(release_id),
+                int(release_id), strict=strict,
             )
 
     elif source_name == "musicbrainz":
         mb_rg_id = album.get("mb_release_group_id")
         if mb_rg_id:
-            tracks = sources.musicbrainz.fetch_tracks(mb_rg_id)
+            tracks = sources.musicbrainz.fetch_tracks(mb_rg_id, strict=strict)
 
     return tracks or None
 
@@ -1064,6 +1142,7 @@ def sync_artist(
     fetch_tracks: bool = True,
     track_scope: str = "missing",
     album_executor: Optional[ThreadPoolExecutor] = None,
+    fill_durations: bool = False,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
@@ -1186,6 +1265,9 @@ def sync_artist(
         # the new tracklists exposed (e.g. a Deezer "...EP" vs a MusicBrainz
         # plain title with an identical tracklist).
         report.albums_deduped = _dedupe_artist_safe(db, artist_id)
+        if fill_durations:
+            report.durations_filled, report.durations_unreachable = _fill_artist_durations(
+                sources, db, artist_id, track_scope, executor=album_executor)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like
@@ -1232,6 +1314,7 @@ def sync_all_artists(
     name_prefix: Optional[str] = None,
     skip_synced_within: Optional[timedelta] = None,
     track_scope: str = "missing",
+    fill_durations: bool = False,
 ) -> list[SyncReport]:
     """
     Sync every artist in parallel, bounded by `max_workers` (None resolves
@@ -1337,6 +1420,7 @@ def sync_all_artists(
                 ex.submit(
                     sync_artist, sources, db, a["id"],
                     track_scope=track_scope, album_executor=album_ex,
+                    fill_durations=fill_durations,
                 ): a
                 for a in artists
             }
@@ -1358,10 +1442,16 @@ def sync_all_artists(
                 try:
                     rep = fut.result()
                     reports.append(rep)
+                    fill = ""
+                    if fill_durations:
+                        fill = f", {rep.durations_filled} durations filled"
+                        if rep.durations_unreachable:
+                            fill += (f" ({rep.durations_unreachable} album(s) "
+                                     f"left for a source outage)")
                     log.info(
-                        "[%d/%d] %s: %d albums, %d tracks%s",
+                        "[%d/%d] %s: %d albums, %d tracks%s%s",
                         i, len(artists), rep.artist_name,
-                        rep.albums_synced, rep.tracks_fetched,
+                        rep.albums_synced, rep.tracks_fetched, fill,
                         f", errors: {len(rep.errors)}" if rep.errors else "",
                     )
                 except Exception:

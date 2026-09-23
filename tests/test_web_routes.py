@@ -70,7 +70,7 @@ class _FakeDiscogs:
     def search_artists(self, q):
         return [{"discogs_id": 1, "name": "Result", "thumb": None}]
 
-    def fetch_tracks(self, _master_id):
+    def fetch_tracks(self, _master_id, strict=False):
         return None
 
 
@@ -81,7 +81,7 @@ class _FakeResolver:
     def search_artists(self, query):
         return []
 
-    def fetch_tracks(self, _album_id):
+    def fetch_tracks(self, _album_id, strict=False):
         return None
 
 

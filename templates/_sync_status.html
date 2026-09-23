@@ -19,6 +19,12 @@
       <ul class="results">
         <li class="result"><span class="rname">Albums synced</span><strong>{{ summary.albums }}</strong></li>
         <li class="result"><span class="rname">Track listings fetched</span><strong>{{ summary.tracks }}</strong></li>
+        {% if params and params.fill_durations %}
+        <li class="result"><span class="rname">Track durations filled</span><strong>{{ summary.durations or 0 }}</strong></li>
+        {% if summary.durations_unreachable %}
+        <li class="result"><span class="rname" title="Left unchecked because a source did not answer; retried on the next run">Albums skipped (source unavailable)</span><strong>{{ summary.durations_unreachable }}</strong></li>
+        {% endif %}
+        {% endif %}
         {% if summary.errors %}
         <li class="result"><span class="rname">Errors</span><strong>{{ summary.errors|length }}</strong></li>
         {% endif %}
@@ -27,7 +33,8 @@
       <p class="muted sync-params">
         {%- if params.skip %}Skipped artists synced within {{ params.skip }}{% else %}No skip window{% endif %}
         {%- if params.prefix %} &middot; prefix &ldquo;{{ params.prefix }}&rdquo;{% endif %}
-        &middot; tracks: {{ params.tracks }}</p>
+        &middot; tracks: {{ params.tracks }}
+        {%- if params.fill_durations %} &middot; fill durations{% endif %}</p>
       {% endif %}
       {% if summary.errors %}
       <details>
