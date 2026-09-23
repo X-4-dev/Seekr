@@ -26,9 +26,13 @@ from tests.test_sync import _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry, _
 class _Fixture(_SyncDBFixture):
     def _album(self, title="OK Computer", *, wanted=True, owned=False, tracks=None,
                mb="rg-1", deezer=55, master=100):
+        # A counter, not hash(title): str hashes are salted per process, so a
+        # hash-derived id could collide on one run in a few million and fail
+        # the test for a reason nobody could reproduce.
+        self._next_discogs_id = getattr(self, "_next_discogs_id", 0) + 1
         aid, _ = self.db.add_artist(
             source="discogs", source_artist_id=title, name=f"Artist {title}",
-            discogs_id=abs(hash(title)) % 10_000_000, monitor_mode="all",
+            discogs_id=self._next_discogs_id, monitor_mode="all",
         )
         self.db.upsert_albums(aid, [{
             "title": title, "year": 1997, "thumb": None, "release_type": "Album",
