@@ -916,6 +916,61 @@ def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     _drop_from_wanted(album_data, "imported")
 
 
+# Album-level facts a track carries from the ALBUM it was taken from. Cleared when
+# the track is retagged as a single (retag_single_from_album): every one of them
+# describes a release that is not the one beets is being asked to find.
+_ALBUM_ONLY_FIELDS = ("mb_albumid", "mb_releasegroupid", "label", "catalognum",
+                      "barcode", "asin", "country", "media", "albumdisambig",
+                      "albumstatus", "script", "language")
+
+
+def retag_single_from_album(folder, album_data):
+    """Retag the audio in `folder` as the single `album_data` describes. Returns
+    how many files were retagged; never raises for one bad file.
+
+    A single taken from an ALBUM folder (slskd_ops.check_for_match) still says
+    "The Next Day, track 3 of 17", and beets will not accept it as a one-track
+    release. MEASURED 2026-09-23 on copies of seven such files: as downloaded,
+    0 of 7 imported; album/albumartist/track+disc 1-of-1 alone, 3 of 7 ("Lazarus"
+    scored 0.24 against the 0.18 threshold on the album's leftover label,
+    catalogue number and year); that plus clearing _ALBUM_ONLY_FIELDS and the
+    single's year, 7 of 7 -- each into exactly the release Seekr wanted.
+
+    Title, artist and the RECORDING id are left alone: they describe the audio,
+    which is the same recording on the single, and are evidence for beets. beets
+    rewrites the tags anyway on import; if it still parks the file, the review
+    queue gets tags that describe what was wanted.
+    """
+    from mediafile import MediaFile
+
+    year = str(album_data.get("year") or "")
+    retagged = 0
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            f = MediaFile(path)
+        except Exception:
+            # Not audio (cover art, a cue sheet) or unreadable: nothing to retag.
+            continue
+        try:
+            f.album = album_data.get("title")
+            f.albumartist = album_data.get("artist")
+            f.track, f.tracktotal, f.disc, f.disctotal = 1, 1, 1, 1
+            f.albumtype = "single"
+            for field in _ALBUM_ONLY_FIELDS:
+                setattr(f, field, None)
+            if year.isdigit():
+                f.year = f.original_year = int(year)
+            f.save()
+            retagged += 1
+        except Exception:
+            logger.warning(f"Could not retag {path} as the single {album_data.get('title')!r}",
+                           exc_info=True)
+    return retagged
+
+
 def _import_with_beets(album_data, import_folder_fullpath, release_type):
     """
     Beets import tail: run `beet import -q` on the staged folder and account the
@@ -965,6 +1020,17 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # Additive by construction: resolve_release_ids returns [] for every failure
     # (no host, empty group, transport error), and [] means the normal search
     # path, unchanged.
+    # A single taken from an album folder carries the album's tags, which beets
+    # will never accept as the single (retag_single_from_album). A failure here
+    # must not cost the import: beets then parks it exactly as it did before.
+    if any(f.get("single_from_album") for f in album_data.get("files") or []):
+        try:
+            n = soularr.retag_single_from_album(import_folder_fullpath, album_data)
+            logger.info(f"Retagged {n} file(s) as the single {album_data.get('title')!r} "
+                        f"before beets (taken from an album folder)")
+        except Exception:
+            logger.warning(f"Retagging the single {album_data.get('title')!r} failed; "
+                           f"importing with its album tags", exc_info=True)
     search_ids = soularr.resolve_release_ids(
         album_data.get("mb_release_group_id")
     )

@@ -556,6 +556,19 @@ def _match_band(ratio):
     return 0 if ratio is not None and ratio >= soularr.STRONG_MATCH_RATIO else 1
 
 
+def _flag_single_from_album(directory, downloads):
+    """Mark each download of a single taken from an ALBUM folder.
+
+    check_for_match marks the trimmed listing it hands back
+    (directory["single_from_album"]); copying that onto the download records puts
+    it in the grab entry's files, which is persisted and is what the importer
+    reads when it decides to retag the file as the single before beets.
+    """
+    if directory.get("single_from_album"):
+        for download in downloads:
+            download["single_from_album"] = True
+
+
 def _release_reservations(usernames):
     """
     Release user_load slots that were reserved during candidate selection but
@@ -740,6 +753,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
                 album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                _flag_single_from_album(directory, downloads)
                 if match_info is not None:
                     if ratio is not None:
                         match_info["ratio"] = ratio
@@ -984,6 +998,10 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # fall back to an empty year rather than crashing the whole run.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
+                # Tier A: the importer resolves this to release ids for
+                # `beet --search-id`. Seekr sends it on every claimed album; until
+                # it was copied here no grab entry carried it, so tier A never ran.
+                "mb_release_group_id": album.get("mb_release_group_id"),
                 # Recorded for the statistics page. track_count is the wanted
                 # track total; match_ratio is the selected peer's average fuzzy
                 # match (None if matching was bypassed/unavailable).
@@ -1167,6 +1185,7 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
                 album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                _flag_single_from_album(directory, downloads)
                 if ratio is not None:
                     match_info["ratio"] = ratio
                 return True, downloads, [username]
@@ -1341,6 +1360,10 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
                 # releaseDate may be absent or null for some Seekr records.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
+                # Tier A: the importer resolves this to release ids for
+                # `beet --search-id`. Seekr sends it on every claimed album; until
+                # it was copied here no grab entry carried it, so tier A never ran.
+                "mb_release_group_id": album.get("mb_release_group_id"),
                 "track_count": plan["track_count"],
                 "match_ratio": match_info.get("ratio"),
                 # Windowed extras (additive; ignored by the importer and the batch path).

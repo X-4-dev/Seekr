@@ -626,7 +626,11 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
                     f"{single_file['filename']!r}, {single_file.get('length')}s against "
                     f"{tracks[0].get('durationSeconds')}s")
                 if best is None or (ratio or 0) > (best[0] or 0):
-                    best = (ratio, {**directory, "files": [single_file]}, file_dir)
+                    # single_from_album rides through to the grab entry's files, so
+                    # the importer knows to retag the file as the single before
+                    # beets (importer.retag_single_from_album).
+                    best = (ratio, {**directory, "files": [single_file],
+                                    "single_from_album": True}, file_dir)
                 if ratio >= soularr.STRONG_MATCH_RATIO:
                     break
     return _result()
