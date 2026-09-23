@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
+import artistmerge
 import collectioninv
 import db as db_module
 import referenceset
@@ -1151,7 +1152,8 @@ def _artist_ids_by_name(db, name: str, tag_ids=(), *,
 
 
 def _name_bound_rows(db, name: str, tag_ids=(), *,
-                     stats: Optional[dict] = None) -> list:
+                     stats: Optional[dict] = None,
+                     twins: Optional[list] = None) -> list:
     """Artist rows a folder name already names.
 
     One row: that row. Several: the folder's own FILES decide, and only if
@@ -1179,6 +1181,11 @@ def _name_bound_rows(db, name: str, tag_ids=(), *,
     by CROSS-REFERENCE, which lands on whichever row actually carries that id.
     That is a narrower and better-evidenced answer than owning albums under
     every twin.
+
+    When the tags name exactly ONE row, `(name, survivor_id, other_ids)` is
+    appended to `twins` for :func:`_merge_same_named_twins` to consider after
+    the walk. Only considered, never decided here: the tags prove which row
+    the folder means, not that the other rows are the same artist.
     """
     rows = db.artists_by_normalized_name(normalize_title(name))
     if len(rows) < 2:
@@ -1197,6 +1204,9 @@ def _name_bound_rows(db, name: str, tag_ids=(), *,
                  "%s", name, len(rows),
                  ", ".join(str(r["id"]) for r in rows),
                  ", ".join(str(r["id"]) for r in named))
+        if twins is not None and len(named) == 1:
+            twins.append((name, named[0]["id"], tuple(
+                r["id"] for r in rows if r["id"] != named[0]["id"])))
         return named
 
     _bump(stats, "artists_same_named_ambiguous")
@@ -1233,6 +1243,110 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
         if row is not None and row.get("id") not in ids:
             ids.append(row["id"])
     return ids
+
+
+def _merge_same_named_twins(db, twins: list, *,
+                            stats: Optional[dict] = None,
+                            dry_run: bool = False) -> None:
+    """Merge the same-named rows a folder's tags did NOT name into the one
+    they did. Runs once, after the walk.
+
+    `twins` is what :func:`_name_bound_rows` recorded: `(name, survivor_id,
+    other_ids)` per folder whose files named exactly one of several rows.
+
+    That evidence proves which row the FOLDER belongs to. It does not prove
+    the other rows are the same artist -- MusicBrainz holds many distinct acts
+    per name -- so a twin is merged only when nothing it carries contradicts
+    the survivor: in every cross-ref column at least one of the two is empty.
+    A different MBID (or Deezer/Discogs id) is a namesake until an operator
+    says otherwise, and is left for the merge page. Each twin is checked
+    against the survivor AS IT NOW IS, so an id one twin just handed over
+    refuses a second twin carrying a different one.
+
+    After the walk, never inside it: workers bind folders concurrently, and
+    deleting a row another worker is about to own albums under is exactly the
+    race merge_artists refuses with RuntimeError. Serially, here, the only
+    concurrent writer left is a sync, and that refusal covers it -- the pair
+    is simply met again by the next scan.
+    """
+    by_name: dict = {}
+    for name, survivor_id, others in twins:
+        by_name.setdefault(normalize_title(name), []).append(
+            (name, survivor_id, others))
+
+    for norm, entries in sorted(by_name.items()):
+        survivors = sorted({s for _, s, _ in entries})
+        if len(survivors) > 1:
+            # Two folders of this name, tagged for two different rows: the
+            # library holds both artists, so neither row is a duplicate.
+            _bump(stats, "artists_auto_merge_refused_disagreeing_folders")
+            log.warning(
+                "not merging same-named rows for %r: its folders' tags name "
+                "different rows (%s)", entries[0][0],
+                ", ".join(str(s) for s in survivors))
+            continue
+        name, survivor_id = entries[0][0], survivors[0]
+        victim_ids = sorted(
+            {v for _, _, others in entries for v in others} - {survivor_id})
+        for victim_id in victim_ids:
+            _merge_one_twin(db, norm, name, survivor_id, victim_id,
+                            stats=stats, dry_run=dry_run)
+
+
+def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
+                    victim_id: int, *, stats: Optional[dict],
+                    dry_run: bool) -> None:
+    """One step of :func:`_merge_same_named_twins`. See it for the rules."""
+    # Re-read by name, not by id: a row renamed since the walk is no longer
+    # a twin, and one deleted is nothing to merge.
+    current = {r["id"]: r for r in db.artists_by_normalized_name(norm)}
+    survivor, victim = current.get(survivor_id), current.get(victim_id)
+    if survivor is None or victim is None:
+        return
+
+    conflicts = [
+        f"{col} {survivor[col]!r} vs {victim[col]!r}"
+        for col in artistmerge.XREF_COLUMNS
+        if survivor.get(col) is not None and victim.get(col) is not None
+    ]
+    if conflicts:
+        _bump(stats, "artists_auto_merge_refused_conflicting_ids")
+        log.warning(
+            "not merging artist %d into %d (%r): they carry different ids "
+            "(%s), so they may be different artists of one name -- merge "
+            "them on the Merge/Split page if they are not",
+            victim_id, survivor_id, name, "; ".join(conflicts))
+        return
+
+    # The survivor takes whatever ids only the twin had. merge_artists keeps
+    # the survivor's value for any column not named, which here is None --
+    # dropping the twin's id would lose the very cross-ref that made it.
+    keep_ids = {
+        col: victim[col] for col in artistmerge.XREF_COLUMNS
+        if victim.get(col) is not None
+    }
+    try:
+        plan = db.merge_artists(survivor_id, [victim_id], keep_ids=keep_ids,
+                                dry_run=dry_run)
+    except (ValueError, RuntimeError) as exc:
+        _bump(stats, "artists_auto_merge_failed")
+        log.warning("could not merge artist %d into %d (%r): %s",
+                    victim_id, survivor_id, name, exc)
+        return
+
+    if dry_run:
+        _bump(stats, "artists_auto_merge_dry_run")
+        log.info("[DRY] would merge artist %d into %d (%r): %d albums moved, "
+                 "%d folded", victim_id, survivor_id, name,
+                 len(plan["moves"]), len(plan["collisions"]))
+        return
+    _bump(stats, "artists_auto_merged")
+    log.info("merged artist %d into %d (%r): %d albums moved, %d folded",
+             victim_id, survivor_id, name,
+             len(plan["moves"]), len(plan["collisions"]))
+    for warning in plan["warnings"]:
+        log.warning("merging artist %d into %d: %s",
+                    victim_id, survivor_id, warning)
 
 
 def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
@@ -1690,6 +1804,9 @@ class _ScanReport:
     #: unwired resolver made this permanently empty and nobody noticed.
     fallback: list = field(default_factory=list)
     fresh_signatures: list = field(default_factory=list)
+    #: Same-named rows a folder's tags narrowed to one, for the merge pass
+    #: after the walk. See _merge_same_named_twins.
+    twins: list = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     signatures_lock: threading.Lock = field(default_factory=threading.Lock)
     #: Set when a worker has waited out the whole retry budget on the
@@ -1829,8 +1946,12 @@ def _scan_one_dir(ctx: _ScanContext, report: _ScanReport,
     # share the name, the folder's own tags decide between them -- also
     # free -- and if they cannot, it refuses and falls through rather than
     # latching onto whichever row came first.
+    twins: list = []
     bound_rows = _name_bound_rows(ctx.db, inv.name, tag_ids,
-                                  stats=report.stats)
+                                  stats=report.stats, twins=twins)
+    if twins:
+        with report.lock:
+            report.twins.extend(twins)
     artist_ids = [row["id"] for row in bound_rows]
 
     # Bound by name, but the files' own MusicBrainz artist id names
@@ -2141,6 +2262,12 @@ def run_scan(
 
     if report.fresh_signatures and not dry_run:
         db.set_scan_signatures(root_key, report.fresh_signatures)
+
+    # After the signatures, so a merge that raises cannot cost the run the
+    # work it already finished. Run even on a cancelled or agent-lost scan:
+    # each twin was proved by a folder that WAS read.
+    _merge_same_named_twins(db, report.twins, stats=report.stats,
+                            dry_run=dry_run)
 
     cancelled = should_stop is not None and should_stop()
     if cancelled:
