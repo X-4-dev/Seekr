@@ -166,6 +166,21 @@ def _durations_disagree(wanted_track, slskd_file):
     return abs(wanted - found) > tolerance
 
 
+def _durations_agree(wanted_track, slskd_file):
+    """True only when BOTH durations are known and within
+    track_duration_tolerance -- positive evidence, unlike _durations_disagree,
+    for which an unknown is merely no objection. The gate switched off (0) gives
+    no evidence either way."""
+    tolerance = soularr.track_duration_tolerance or 0
+    if tolerance <= 0:
+        return False
+    wanted = _positive_seconds(wanted_track.get("durationSeconds"))
+    found = _positive_seconds(slskd_file.get("length"))
+    if wanted is None or found is None:
+        return False
+    return abs(wanted - found) <= tolerance
+
+
 def _match_ratio(wanted_keys, file_matchers):
     """Best ratio of any wanted form against any file form.
 
@@ -244,6 +259,14 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
     # short — bail immediately, exactly as the old per-track early-out did.
     total_match = 0.0
     edges = []
+    # A one-track release has no corroboration. An album must match EVERY title
+    # against a folder of exactly the right file count, so a chance fit is
+    # improbable; a single has one title, and any one-file folder passes the count
+    # gate. The threshold alone let "For All" take "(#20) House for All" (v1 scored
+    # it 1.0; v2 still admits "My Love Story" for "Love Story" at 0.87). A single's
+    # pairing therefore needs a STRONG title match, or a threshold match whose
+    # durations are both known and agree.
+    needs_corroboration = len(wanted_tracks) == 1
     for wanted_track in wanted_tracks:
         wanted_keys = soularr._wanted_keys(wanted_track["title"], album_title)
         best_match = 0.0
@@ -254,6 +277,9 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
             if soularr._durations_disagree(wanted_track, slskd_tracks[file_idx]):
                 continue
             ratio = soularr._match_ratio(wanted_keys, matchers)
+            if (needs_corroboration and ratio < soularr.STRONG_MATCH_RATIO
+                    and not soularr._durations_agree(wanted_track, slskd_tracks[file_idx])):
+                continue
             if ratio > best_match:
                 best_match = ratio
             # `>= minimum` mirrors _match_ratio's own accept test, so a candidate

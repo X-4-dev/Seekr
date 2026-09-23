@@ -302,7 +302,15 @@ class TestRankingPrefersStrongMatches:
 class TestBestFolderPerPeer:
     """check_for_match returned a peer's FIRST matching folder. A peer holding the
     album twice -- a mislabelled folder first, the clean rip second -- was
-    represented by the worse one."""
+    represented by the worse one.
+
+    Two-track albums throughout: a single needs corroboration of its own
+    (TestSingleTrackNeedsCorroboration), which would refuse the weak folder here
+    for a different reason."""
+
+    _TRACKS = [{"title": "Home"}, {"title": "Shape"}]
+    _WEAK = ["01 - Hope.flac", "02 - Shape.flac"]     # (0.75 + 1.0) / 2
+    _STRONG = ["01 - Home.flac", "02 - Shape.flac"]
 
     def _setup(self, s, monkeypatch, folders):
         s.minimum_match_ratio = 0.7
@@ -310,34 +318,87 @@ class TestBestFolderPerPeer:
 
         def fake_fetch(username, file_dir):
             fetched.append(file_dir)
-            return "ok", {"files": [{"filename": folders[file_dir]}]}
+            return "ok", {"files": [{"filename": f} for f in folders[file_dir]]}
 
         monkeypatch.setattr(s, "get_or_fetch_directory", fake_fetch)
         s.broken_user = []
         return fetched
 
     def test_a_later_strong_folder_beats_an_earlier_weak_one(self, s, monkeypatch):
-        folders = {"weak": "01 - Hope.flac", "strong": "01 - Home.flac"}
-        self._setup(s, monkeypatch, folders)
+        self._setup(s, monkeypatch, {"weak": self._WEAK, "strong": self._STRONG})
         out = {}
         found, _d, file_dir = s.check_for_match(
-            [{"title": "Home"}], "flac", ("weak", "strong"), "u", "Album", match_out=out)
+            self._TRACKS, "flac", ("weak", "strong"), "u", "Album", match_out=out)
         assert found is True
         assert file_dir == "strong"
         assert out["ratio"] == pytest.approx(1.0)
 
     def test_a_strong_first_folder_stops_the_scan(self, s, monkeypatch):
         # Every further folder is a network browse; a strong match needs no rival.
-        folders = {"strong": "01 - Home.flac", "other": "01 - Home.flac"}
-        fetched = self._setup(s, monkeypatch, folders)
+        fetched = self._setup(s, monkeypatch, {"strong": self._STRONG, "other": self._STRONG})
         found, _d, file_dir = s.check_for_match(
-            [{"title": "Home"}], "flac", ("strong", "other"), "u", "Album", match_out={})
+            self._TRACKS, "flac", ("strong", "other"), "u", "Album", match_out={})
         assert (found, file_dir, fetched) == (True, "strong", ["strong"])
 
     def test_a_weak_folder_is_still_returned_when_it_is_the_only_one(self, s, monkeypatch):
-        self._setup(s, monkeypatch, {"weak": "01 - Hope.flac", "junk": "zz.flac"})
+        self._setup(s, monkeypatch, {"weak": self._WEAK, "junk": ["zz.flac", "yy.flac"]})
         out = {}
         found, _d, file_dir = s.check_for_match(
-            [{"title": "Home"}], "flac", ("weak", "junk"), "u", "Album", match_out=out)
+            self._TRACKS, "flac", ("weak", "junk"), "u", "Album", match_out=out)
         assert (found, file_dir) == (True, "weak")
-        assert out["ratio"] == pytest.approx(0.75)
+        assert out["ratio"] == pytest.approx(0.875)
+
+
+class TestSingleTrackNeedsCorroboration:
+    """
+    A multi-track album has to match EVERY title against a folder with the exact
+    file count, so an accidental fit is improbable. A single has one title, and any
+    one-file folder passes the count gate -- so the threshold alone admitted a
+    different song containing the title. Reported: Far East Movement "For All"
+    downloaded "(#20) House for All" (1:59 for a 3:42 track); v1's word truncation
+    scored it 1.0. v2's normalised ratio still admits "My Love Story" for
+    "Love Story" (0.87).
+
+    So a one-track release needs corroboration: a STRONG title match, or a
+    threshold match whose durations are both known and agree.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _config(self, s):
+        s.minimum_match_ratio = 0.75
+        s.track_duration_tolerance = 10
+
+    def _single(self, s, title, filename, duration=None, length=None):
+        file = {"filename": filename}
+        if length is not None:
+            file["length"] = length
+        return s.album_match([{"title": title, "durationSeconds": duration}], [file],
+                             "u", "flac", title)
+
+    @pytest.mark.parametrize("title, filename", [
+        ("For All", "20 - House for All.flac"),
+        ("Love Story", "20 - My Love Story.flac"),
+        ("Around the World", "03 - Trip Around the World.flac"),
+    ])
+    def test_a_title_contained_in_another_song_is_refused(self, s, title, filename):
+        assert self._single(s, title, filename) is False
+
+    def test_the_reported_case_with_its_real_durations(self, s):
+        assert self._single(s, "For All", "20 - House for All.flac", 222, 119) is False
+
+    def test_an_exact_single_still_matches(self, s):
+        assert self._single(s, "For All", "01 - Far East Movement - For All.flac") is True
+
+    def test_a_spelling_variant_needs_agreeing_durations(self, s):
+        assert self._single(s, "Colour", "01 - Color.flac") is False
+        assert self._single(s, "Colour", "01 - Color.flac", 200, 203) is True
+
+    def test_duration_gate_off_means_strong_match_required(self, s):
+        s.track_duration_tolerance = 0
+        assert self._single(s, "Colour", "01 - Color.flac", 200, 203) is False
+
+    def test_an_album_keeps_the_ordinary_threshold(self, s):
+        # Corroboration comes from the other titles; nothing changes for albums.
+        wanted = [{"title": "Colour"}, {"title": "Shape"}]
+        files = [{"filename": "01 - Color.flac"}, {"filename": "02 - Shape.flac"}]
+        assert s.album_match(wanted, files, "u", "flac", "Album") is True
