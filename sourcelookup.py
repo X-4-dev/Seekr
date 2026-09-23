@@ -50,7 +50,9 @@ from typing import Optional
 from matching import normalize_title, strip_disambiguation
 from sources.deezer import album_count_parts
 from sources.discogs import primary_image
-from sources.musicbrainz import artist_detail_parts
+from sources.musicbrainz import (
+    _DEEZER_ARTIST_URL_RE, _DISCOGS_ARTIST_URL_RE, artist_detail_parts,
+)
 
 log = logging.getLogger("seekr.sourcelookup")
 
@@ -144,6 +146,38 @@ def musicbrainz_artist(sources, mb_id: str) -> Optional[dict]:
         _shaped_artist(body, id_key="id"), body,
         thumb=None, detail_parts=artist_detail_parts,
     )
+
+
+def musicbrainz_artist_links(sources, mb_id: str) -> Optional[dict]:
+    """`{id, deezer_ids, discogs_ids}` for an MBID, or None if MB holds none.
+
+    `id` is the MBID MusicBrainz ANSWERS with, which for a merged-away MBID is
+    the artist it was merged into -- so one call says both whether two MBIDs
+    are one artist and which Deezer/Discogs artists that artist's editors
+    linked.
+
+    EVERY linked id, not the first: an artist with two Discogs pages (an alias
+    split, a duplicate Discogs merged later) links both, and
+    `MusicBrainzClient.artist_url_rels` keeping only the first would read the
+    second as a contradiction. The expressions are that module's, not a copy:
+    the artist path segment must not be loosened (see their comment).
+    """
+    if not MB_UUID_RE.match(mb_id or ""):
+        raise InvalidSourceId("Invalid MusicBrainz id")
+    body = _mapping(sources.musicbrainz.get_strict(
+        f"/artist/{mb_id}", params={"inc": "url-rels"}))
+    if not body or not body.get("id"):
+        return None
+    deezer: set = set()
+    discogs: set = set()
+    for rel in body.get("relations") or []:
+        url = ((rel or {}).get("url") or {}).get("resource") or ""
+        for m in _DEEZER_ARTIST_URL_RE.finditer(url):
+            deezer.add(int(m.group(1)))
+        for m in _DISCOGS_ARTIST_URL_RE.finditer(url):
+            discogs.add(int(m.group(1)))
+    return {"id": body["id"], "deezer_ids": sorted(deezer),
+            "discogs_ids": sorted(discogs)}
 
 
 def deezer_artist(sources, deezer_id: int) -> Optional[dict]:

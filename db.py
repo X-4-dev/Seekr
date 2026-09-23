@@ -1549,13 +1549,15 @@ class Database:
         means, by intersecting the rows against the artist ids in the folder's
         own files, and a beets tag is as often a numeric Discogs/Deezer id as
         an MBID. Fetching them here keeps that narrowing to one query.
+        `monitor_mode` is for the scan's twin-merge pass, which refuses a
+        merge that would widen the survivor's monitoring.
         """
         if not (normalized_name or "").strip():
             return []
         with self._ro() as conn:
             return [dict(r) for r in conn.execute(
                 "SELECT id, name, source, source_artist_id, mb_id,"
-                "       discogs_id, deezer_id"
+                "       discogs_id, deezer_id, monitor_mode"
                 "  FROM artists WHERE normalized_name = ? ORDER BY id",
                 (normalized_name,),
             )]

@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import signal
+import contextlib
 import sqlite3
 import threading
 import time
@@ -4166,6 +4167,39 @@ _artist_sync_state: dict = {
 }
 
 
+@contextlib.contextmanager
+def artist_rewrite_guard(app_state):
+    """Hold BOTH artist-sync locks for a merge or split. Yields whether it
+    got them; never blocks.
+
+    A merge deletes rows and a split re-homes albums, and a sync writing to
+    one of those rows mid-way can re-create what is being given away or land
+    albums on a row that no longer exists. `_artist_sync_lock` covers the
+    per-artist sync and the empty-artists sweep, but the whole-library sync
+    holds `full_sync_lock` instead -- so guarding with the first alone, as the
+    Merge/Split page did, let a merge run straight through a full sync.
+
+    Both or neither: taking one and failing the other releases the first,
+    so a refused caller never leaves a lock behind. The collection scan's
+    twin-merge pass uses this too, handed in as `merge_guard`.
+    """
+    full = getattr(app_state, "full_sync_lock", None)
+    if not _artist_sync_lock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        if full is not None and not full.acquire(blocking=False):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if full is not None:
+                full.release()
+    finally:
+        _artist_sync_lock.release()
+
+
 def _artist_sync_ctx(artist: dict) -> dict:
     """Template context for the per-artist sync panel. The last run's
     outcome is only surfaced on the page of the artist it belongs to."""
@@ -4811,17 +4845,35 @@ def merge_split_merge(
                 error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
             )
     db = request.app.state.db
-    # The same lock the empty-artists sweep reuses. A sync running for either
-    # row mid-merge could re-create albums under a row being deleted.
-    if not _artist_sync_lock.acquire(blocking=False):
-        return _merge_split_redirect(
-            request,
-            error="An artist sync is running — try the merge again once it finishes.",
-        )
+    # A sync running for either row mid-merge could re-create albums under a
+    # row being deleted -- the per-artist sync AND the whole-library one.
+    with artist_rewrite_guard(request.app.state) as held:
+        if not held:
+            return _merge_split_redirect(
+                request,
+                error="An artist sync is running — try the merge again once "
+                      "it finishes.",
+            )
+        return _merge_artists_held(request, db, survivor_id, victim_ids,
+                                   keep_ids)
+
+
+def _merge_artists_held(request: Request, db, survivor_id: int,
+                        victim_ids: list[int], keep_ids: dict):
+    """The merge itself, with artist_rewrite_guard already held."""
     try:
         plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
     except ValueError as exc:
         return _merge_split_redirect(request, error=f"Merge refused: {exc}")
+    except sqlite3.IntegrityError as exc:
+        # The locks exclude every sync, not every writer: an importer can
+        # still add a colliding album between the plan and the write. The
+        # transaction rolled back whole, so this is the RuntimeError case
+        # below in another shape, not a 500.
+        return _merge_split_redirect(
+            request,
+            error=f"Merge refused: the library changed while it ran ({exc}); "
+                  "nothing was changed — re-run it.")
     except RuntimeError as exc:
         # merge_artists refuses rather than cascade-delete albums that showed
         # up under a victim row after this plan was built (a sync landed
@@ -4830,8 +4882,6 @@ def merge_split_merge(
         # db.py's own message already ends "nothing was changed — re-run it",
         # so nothing more needs appending.
         return _merge_split_redirect(request, error=f"Merge refused: {exc}")
-    finally:
-        _artist_sync_lock.release()
     return _merge_split_redirect(
         request,
         notice=(
@@ -4954,21 +5004,26 @@ def merge_split_split(
         target = {"source": "musicbrainz", "source_artist_id": target_mb_id,
                   "name": target_name}
     db = request.app.state.db
-    # The same lock the merge and empty-artists sweeps hold: a sync running for
-    # this row mid-split could re-create the albums it is giving away.
-    if not _artist_sync_lock.acquire(blocking=False):
-        return _merge_split_redirect(
-            request,
-            error="An artist sync is running — try the split again once it "
-                  "finishes.")
-    try:
-        plan = db.split_artist(
-            artist_id, move_xrefs=move_xrefs, move_album_ids=album_ids,
-            target=target)
-    except ValueError as exc:
-        return _merge_split_redirect(request, error=f"Split refused: {exc}")
-    finally:
-        _artist_sync_lock.release()
+    # The same guard the merge holds: a sync running for this row mid-split
+    # could re-create the albums it is giving away.
+    with artist_rewrite_guard(request.app.state) as held:
+        if not held:
+            return _merge_split_redirect(
+                request,
+                error="An artist sync is running — try the split again once "
+                      "it finishes.")
+        try:
+            plan = db.split_artist(
+                artist_id, move_xrefs=move_xrefs, move_album_ids=album_ids,
+                target=target)
+        except ValueError as exc:
+            return _merge_split_redirect(
+                request, error=f"Split refused: {exc}")
+        except sqlite3.IntegrityError as exc:
+            return _merge_split_redirect(
+                request,
+                error=f"Split refused: the library changed while it ran "
+                      f"({exc}); nothing was changed — re-run it.")
     # len(plan["moves"]) is what was ASKED for. Anything the target already
     # held was collapsed into its own copy instead of arriving as a row, so
     # reporting the request as the outcome would overstate it by exactly the
@@ -7047,6 +7102,8 @@ def scan_start(
     db = request.app.state.db
     sources = request.app.state.sources
     backend = storage.get_storage(db)
+    # Captured now: the job outlives the request it was started from.
+    app_state = request.app.state
 
     return _scan_panel.start(
         background_tasks, request, {},
@@ -7063,6 +7120,7 @@ def scan_start(
             album_id_tier=_checked(album_id_tier),
             progress=progress,
             should_stop=_scan_panel.should_stop,
+            merge_guard=lambda: artist_rewrite_guard(app_state),
         ),
         fail_log="collection scan failed",
         # ScanAborted means nothing was scanned and nothing was written, so the

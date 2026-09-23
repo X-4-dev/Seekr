@@ -124,6 +124,30 @@
     </details>
     {% endif %}
 
+    {# Same-named artist rows the run merged after its walk, and the ones it
+       would not. A merge cannot be undone, so this list is its record; each
+       refusal says why, and is the operator's to-do for the Merge/Split page. #}
+    {% if summary.auto_merged_total %}
+    <details>
+      <summary>{{ summary.auto_merged_total }} duplicate artist row(s) {{ 'would be ' if summary.dry_run else '' }}merged{% if summary.auto_merged_total > summary.auto_merged | length %}, showing {{ summary.auto_merged | length }}{% endif %}</summary>
+      <ul>
+        {% for name, text in summary.auto_merged %}
+        <li>{{ name }} <span class="muted">— {{ text }}</span></li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+    {% if summary.auto_merge_refused_total %}
+    <details>
+      <summary>{{ summary.auto_merge_refused_total }} same-named artist row(s) not merged{% if summary.auto_merge_refused_total > summary.auto_merge_refused | length %}, showing {{ summary.auto_merge_refused | length }}{% endif %} — <a href="/ui/merge-split-artists">Merge/Split</a></summary>
+      <ul>
+        {% for name, text in summary.auto_merge_refused %}
+        <li>{{ name }} <span class="muted">— {{ text }}</span></li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+
     <details>
       <summary>Everything else the run counted</summary>
       <ul class="results">

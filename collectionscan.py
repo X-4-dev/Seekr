@@ -23,7 +23,9 @@ survive it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -416,6 +418,12 @@ class SourceLookups(Protocol):
 
     def mb_artist(self, mb_id: str) -> Optional[dict]: ...
 
+    def mb_artist_links(self, mb_id: str) -> Optional[dict]:
+        """{id, deezer_ids, discogs_ids}: the MBID MB answers with (a
+        merged-away one answers with its target) and every Deezer/Discogs
+        artist its url-rels link. For the twin-merge pass."""
+        ...
+
     def deezer_artist(self, deezer_id: int) -> Optional[dict]: ...
 
     def discogs_artist(self, discogs_id: int) -> Optional[dict]: ...
@@ -479,6 +487,9 @@ class _SourceLookups:
 
     def mb_artist(self, mb_id):
         return self._call(sourcelookup.musicbrainz_artist, mb_id)
+
+    def mb_artist_links(self, mb_id):
+        return self._call(sourcelookup.musicbrainz_artist_links, mb_id)
 
     def deezer_artist(self, deezer_id):
         return self._call(sourcelookup.deezer_artist, deezer_id)
@@ -1182,7 +1193,8 @@ def _name_bound_rows(db, name: str, tag_ids=(), *,
     That is a narrower and better-evidenced answer than owning albums under
     every twin.
 
-    When the tags name exactly ONE row, `(name, survivor_id, other_ids)` is
+    When the tags name exactly ONE row, `(name, survivor_id, other_ids,
+    by_mbid)` is
     appended to `twins` for :func:`_merge_same_named_twins` to consider after
     the walk. Only considered, never decided here: the tags prove which row
     the folder means, not that the other rows are the same artist.
@@ -1205,8 +1217,13 @@ def _name_bound_rows(db, name: str, tag_ids=(), *,
                  ", ".join(str(r["id"]) for r in rows),
                  ", ".join(str(r["id"]) for r in named))
         if twins is not None and len(named) == 1:
+            by_mbid = any(
+                collectioninv.classify_id(t) == "musicbrainz"
+                and named[0] in _rows_named_by_tag(rows, t)
+                for t in tag_ids)
             twins.append((name, named[0]["id"], tuple(
-                r["id"] for r in rows if r["id"] != named[0]["id"])))
+                r["id"] for r in rows if r["id"] != named[0]["id"]),
+                by_mbid))
         return named
 
     _bump(stats, "artists_same_named_ambiguous")
@@ -1246,56 +1263,218 @@ def _existing_artist_ids(db, resolved_list: list) -> list:
 
 
 def _merge_same_named_twins(db, twins: list, *,
+                            lookups: Optional["SourceLookups"] = None,
+                            guard: Optional[Callable] = None,
+                            blocks: Optional[tuple] = None,
                             stats: Optional[dict] = None,
-                            dry_run: bool = False) -> None:
+                            dry_run: bool = False,
+                            outcomes: Optional[list] = None) -> None:
     """Merge the same-named rows a folder's tags did NOT name into the one
     they did. Runs once, after the walk.
 
     `twins` is what :func:`_name_bound_rows` recorded: `(name, survivor_id,
-    other_ids)` per folder whose files named exactly one of several rows.
+    other_ids, by_mbid)` per folder whose files named exactly one of several
+    rows.
 
     That evidence proves which row the FOLDER belongs to. It does not prove
     the other rows are the same artist -- MusicBrainz holds many distinct acts
-    per name -- so a twin is merged only when nothing it carries contradicts
-    the survivor: in every cross-ref column at least one of the two is empty.
-    A different MBID (or Deezer/Discogs id) is a namesake until an operator
-    says otherwise, and is left for the merge page. Each twin is checked
-    against the survivor AS IT NOW IS, so an id one twin just handed over
-    refuses a second twin carrying a different one.
+    per name -- so a twin is merged only on identity evidence:
 
-    After the walk, never inside it: workers bind folders concurrently, and
-    deleting a row another worker is about to own albums under is exactly the
-    race merge_artists refuses with RuntimeError. Serially, here, the only
-    concurrent writer left is a sync, and that refusal covers it -- the pair
-    is simply met again by the next scan.
+    - nothing it carries contradicts the survivor: in every cross-ref column,
+      anchor included, at least one of the two is empty -- except two MBIDs
+      MusicBrainz ITSELF resolves to one artist (a merged-away duplicate
+      answers with its target);
+    - and every Deezer/Discogs id the twin would hand over is one the
+      survivor's MusicBrainz artist LINKS to. "No conflict" alone is not
+      evidence when the two rows simply hold ids in different namespaces:
+      measured on the 2026-09-23 production copy, 3 of 62 such merges were
+      contradicted by MB's own links (Klima, Zoé, OGUZ) and 5 had no link to
+      check. A contradicted or unlinked id refuses.
+
+    Anything else is a namesake until an operator says otherwise, and is left
+    for the merge page. Further refusals, all in the conservative direction:
+
+    - the name, or an MBID either row holds (or MB proves), is on the artist
+      blocklist. The scan never name-binds a blocked folder, so this is a
+      second line; without it a bucket placeholder could fold into a real
+      row, or a merge could quietly make the survivor a blocked artist;
+    - the folder's tags named the survivor only by a NUMERIC id. A bare number
+      could be a Discogs or a Deezer id (see `_rows_named_by_tag`), and a
+      coincidence across those two spaces is harmless when all it does is pick
+      a binding, but not when it deletes a row;
+    - two folders of one folded name named different rows: the library holds
+      both artists;
+    - the merge would WIDEN the survivor's monitoring. merge_artists keeps the
+      most permissive mode of the rows it joins, and an unattended flip from
+      'selected' to 'all' would queue the survivor's whole discography.
+
+    Each twin is checked against the survivor AS IT NOW IS, so an id one twin
+    just handed over refuses a second twin carrying a different one.
+
+    MusicBrainz is asked BEFORE `guard` is entered, because `guard` holds the
+    artist-sync locks and a lookup costs a rate-limited second or two. The
+    merges themselves run under it, serially, after the walk: workers bind
+    folders concurrently, and a sync writing albums to a row being deleted is
+    the race those locks exist to exclude. When `guard` cannot take them this
+    run merges nothing and the pairs are met again by the next scan.
+
+    `outcomes` collects `(kind, name, text)` per considered twin for the
+    scan's summary: an unattended, irreversible action has to be reviewable
+    somewhere other than a log that rotates.
     """
-    by_name: dict = {}
-    for name, survivor_id, others in twins:
-        by_name.setdefault(normalize_title(name), []).append(
-            (name, survivor_id, others))
+    def note(kind: str, name: str, text: str) -> None:
+        if outcomes is not None:
+            outcomes.append((kind, name, text))
 
+    if not twins:
+        return
+    blocked_keys, blocked_mbids = _blocks(db, blocks)
+
+    by_name: dict = {}
+    for name, survivor_id, others, by_mbid in twins:
+        by_name.setdefault(normalize_title(name), []).append(
+            (name, survivor_id, others, by_mbid))
+
+    pairs: list = []
     for norm, entries in sorted(by_name.items()):
-        survivors = sorted({s for _, s, _ in entries})
+        name = entries[0][0]
+        survivors = sorted({e[1] for e in entries})
+        victim_ids = sorted(
+            {v for e in entries for v in e[2]} - set(survivors))
+        if norm in blocked_keys:
+            _bump(stats, "artists_auto_merge_refused_blocked",
+                  len(victim_ids))
+            text = "kept apart: the name is on the artist blocklist"
+            log.info("not merging same-named rows for %r: %s", name, text)
+            note("refused", name, text)
+            continue
         if len(survivors) > 1:
             # Two folders of this name, tagged for two different rows: the
             # library holds both artists, so neither row is a duplicate.
             _bump(stats, "artists_auto_merge_refused_disagreeing_folders")
-            log.warning(
-                "not merging same-named rows for %r: its folders' tags name "
-                "different rows (%s)", entries[0][0],
-                ", ".join(str(s) for s in survivors))
+            text = ("kept apart: its folders' tags name different rows ("
+                    + ", ".join(str(s) for s in survivors) + ")")
+            log.warning("not merging same-named rows for %r: %s", name, text)
+            note("refused", name, text)
             continue
-        name, survivor_id = entries[0][0], survivors[0]
-        victim_ids = sorted(
-            {v for _, _, others in entries for v in others} - {survivor_id})
-        for victim_id in victim_ids:
+        survivor_id = survivors[0]
+        if not any(e[3] for e in entries):
+            _bump(stats, "artists_auto_merge_refused_numeric_tag_only",
+                  len(victim_ids))
+            text = (f"kept {', '.join(map(str, victim_ids))} apart from "
+                    f"{survivor_id}: only a numeric tag id named {survivor_id}, "
+                    "which could be a Discogs or a Deezer id")
+            log.info("not merging same-named rows for %r: %s", name, text)
+            note("refused", name, text)
+            continue
+        pairs.extend((norm, name, survivor_id, v) for v in victim_ids)
+
+    if not pairs:
+        return
+
+    evidence = _mb_evidence(db, pairs, lookups, stats=stats)
+
+    with (guard() if guard is not None else contextlib.nullcontext(True)) \
+            as held:
+        if not held:
+            _bump(stats, "artists_auto_merge_skipped_sync_running", len(pairs))
+            log.warning(
+                "not merging %d same-named artist row(s): an artist sync is "
+                "running, and merging under it could delete a row the sync "
+                "is writing to. The next scan will try again.", len(pairs))
+            for _norm, name, survivor_id, victim_id in pairs:
+                note("refused", name,
+                     f"{victim_id} into {survivor_id} not tried: an artist "
+                     "sync was running")
+            return
+        for norm, name, survivor_id, victim_id in pairs:
             _merge_one_twin(db, norm, name, survivor_id, victim_id,
-                            stats=stats, dry_run=dry_run)
+                            evidence=evidence, blocked_mbids=blocked_mbids,
+                            stats=stats, dry_run=dry_run, note=note)
+
+
+#: The Deezer/Discogs cross-ref columns, and the key each one's linked ids
+#: come back under from `mb_artist_links`.
+_FOREIGN_LINK_KEYS = {"deezer_id": "deezer_ids", "discogs_id": "discogs_ids"}
+
+
+def _effective_ids(row: dict) -> dict:
+    """A row's id per cross-ref column, counting its ANCHOR, as strings.
+
+    `source_artist_id` is an id in its source's namespace even where the
+    matching column is empty -- migration 002 cleared the column on rows that
+    raced each other and left the anchor. Reading the columns alone would let
+    a row anchored on a different artist pass as one carrying no id at all.
+    Strings, because the anchor is TEXT and the Deezer/Discogs columns are
+    INTEGER, and an id is only compared for equality.
+    """
+    ids = {col: row.get(col) for col in artistmerge.XREF_COLUMNS}
+    anchor_col = artistmerge.ANCHOR_COLUMN.get(row.get("source") or "")
+    if anchor_col and ids[anchor_col] is None and row.get("source_artist_id"):
+        ids[anchor_col] = row["source_artist_id"]
+    return {col: None if v is None else str(v) for col, v in ids.items()}
+
+
+def _mb_conflict(survivor: dict, victim: dict) -> Optional[tuple]:
+    """The two MBIDs, when that is a pair's ONLY conflicting column."""
+    s_ids, v_ids = _effective_ids(survivor), _effective_ids(victim)
+    conflicts = [col for col in artistmerge.XREF_COLUMNS
+                 if s_ids[col] and v_ids[col] and s_ids[col] != v_ids[col]]
+    if conflicts == ["mb_id"]:
+        return s_ids["mb_id"], v_ids["mb_id"]
+    return None
+
+
+def _foreign_handover(survivor: dict, victim: dict) -> dict:
+    """The Deezer/Discogs ids the twin carries and the survivor lacks --
+    what a merge would hand over, and so what MusicBrainz must confirm."""
+    s_ids, v_ids = _effective_ids(survivor), _effective_ids(victim)
+    return {col: v_ids[col] for col in _FOREIGN_LINK_KEYS
+            if v_ids[col] and not s_ids[col]}
+
+
+def _mb_evidence(db, pairs: list, lookups, *,
+                 stats: Optional[dict]) -> dict:
+    """MBID -> `mb_artist_links` answer, for every MBID a pair needs.
+
+    A pair needs both MBIDs when they are its only conflict (does MB resolve
+    them to one artist?), and the survivor's MBID when the twin would hand
+    over a Deezer/Discogs id (does MB's artist link to it?). A value of None
+    means MB holds no such artist, which proves nothing. A MISSING key means
+    the question was not answered -- no lookups, or the source failed -- and
+    the pair is refused rather than guessed.
+    """
+    evidence: dict = {}
+    if lookups is None:
+        return evidence
+    failed: set = set()
+    for norm, _name, survivor_id, victim_id in pairs:
+        current = {r["id"]: r for r in db.artists_by_normalized_name(norm)}
+        survivor, victim = current.get(survivor_id), current.get(victim_id)
+        if survivor is None or victim is None:
+            continue
+        wanted = list(_mb_conflict(survivor, victim) or ())
+        if _foreign_handover(survivor, victim):
+            wanted.append(_effective_ids(survivor)["mb_id"])
+        for mbid in wanted:
+            if not mbid or mbid in evidence or mbid in failed:
+                continue
+            try:
+                evidence[mbid] = lookups.mb_artist_links(mbid)
+            except LookupFailed as exc:
+                failed.add(mbid)
+                _bump(stats, "artists_auto_merge_mb_unavailable")
+                log.warning("could not ask MusicBrainz about %s: %s",
+                            mbid, exc)
+            except sourcelookup.InvalidSourceId:
+                evidence[mbid] = None
+    return evidence
 
 
 def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
-                    victim_id: int, *, stats: Optional[dict],
-                    dry_run: bool) -> None:
+                    victim_id: int, *, evidence: dict, blocked_mbids,
+                    stats: Optional[dict], dry_run: bool,
+                    note: Callable) -> None:
     """One step of :func:`_merge_same_named_twins`. See it for the rules."""
     # Re-read by name, not by id: a row renamed since the walk is no longer
     # a twin, and one deleted is nothing to merge.
@@ -1304,18 +1483,80 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
     if survivor is None or victim is None:
         return
 
-    conflicts = [
-        f"{col} {survivor[col]!r} vs {victim[col]!r}"
-        for col in artistmerge.XREF_COLUMNS
-        if survivor.get(col) is not None and victim.get(col) is not None
-    ]
+    def refuse(key: str, why: str) -> None:
+        _bump(stats, key)
+        text = f"kept {victim_id} apart from {survivor_id}: {why}"
+        log.warning("not merging artist %d into %d (%r): %s -- merge them on "
+                    "the Merge/Split page if they are one artist",
+                    victim_id, survivor_id, name, why)
+        note("refused", name, text)
+
+    s_ids, v_ids = _effective_ids(survivor), _effective_ids(victim)
+    conflicts = [col for col in artistmerge.XREF_COLUMNS
+                 if s_ids[col] and v_ids[col] and s_ids[col] != v_ids[col]]
+
+    mb_proof = None
+    mbids = _mb_conflict(survivor, victim)
+    if mbids is not None:
+        answers = [evidence.get(m, _UNASKED) for m in mbids]
+        if _UNASKED in answers:
+            refuse("artists_auto_merge_refused_conflicting_ids",
+                   f"different MBIDs ({mbids[0]} vs {mbids[1]}) and "
+                   "MusicBrainz could not be asked whether they are one "
+                   "artist")
+            return
+        canon = [(a or {}).get("id") for a in answers]
+        if canon[0] is not None and canon[0] == canon[1]:
+            mb_proof = canon[0]
+            conflicts = []
     if conflicts:
-        _bump(stats, "artists_auto_merge_refused_conflicting_ids")
-        log.warning(
-            "not merging artist %d into %d (%r): they carry different ids "
-            "(%s), so they may be different artists of one name -- merge "
-            "them on the Merge/Split page if they are not",
-            victim_id, survivor_id, name, "; ".join(conflicts))
+        refuse("artists_auto_merge_refused_conflicting_ids",
+               "they carry different ids ("
+               + "; ".join(f"{col} {s_ids[col]} vs {v_ids[col]}"
+                           for col in conflicts)
+               + "), so they may be different artists of one name")
+        return
+
+    held_blocked = sorted(
+        m for m in {s_ids["mb_id"], v_ids["mb_id"], mb_proof}
+        if m and m in blocked_mbids)
+    if held_blocked:
+        refuse("artists_auto_merge_refused_blocked",
+               f"MBID {', '.join(held_blocked)} is on the artist blocklist")
+        return
+
+    handover = _foreign_handover(survivor, victim)
+    if handover:
+        links = evidence.get(s_ids["mb_id"], _UNASKED)
+        if links is _UNASKED:
+            refuse("artists_auto_merge_refused_unconfirmed",
+                   f"{victim_id} carries "
+                   + ", ".join(f"{c} {v}" for c, v in handover.items())
+                   + " and MusicBrainz could not be asked whether "
+                   f"{s_ids['mb_id']} links to it")
+            return
+        for col, value in handover.items():
+            linked = (links or {}).get(_FOREIGN_LINK_KEYS[col]) or []
+            if value in {str(x) for x in linked}:
+                continue
+            if linked:
+                why = (f"{victim_id} carries {col} {value}, but MusicBrainz "
+                       f"links {s_ids['mb_id']} to "
+                       + ", ".join(str(x) for x in linked)
+                       + " -- a different artist")
+            else:
+                why = (f"{victim_id} carries {col} {value} and MusicBrainz "
+                       f"has no {col.split('_')[0]} link on "
+                       f"{s_ids['mb_id']} to confirm it")
+            refuse("artists_auto_merge_refused_unconfirmed", why)
+            return
+
+    kept_mode = survivor.get("monitor_mode") or "none"
+    merged_mode = artistmerge.merged_monitor_mode([survivor, victim])
+    if merged_mode != kept_mode:
+        refuse("artists_auto_merge_refused_monitor_widening",
+               f"merging would widen {survivor_id}'s monitoring from "
+               f"{kept_mode!r} to {merged_mode!r}")
         return
 
     # The survivor takes whatever ids only the twin had. merge_artists keeps
@@ -1323,30 +1564,54 @@ def _merge_one_twin(db, norm: str, name: str, survivor_id: int,
     # dropping the twin's id would lose the very cross-ref that made it.
     keep_ids = {
         col: victim[col] for col in artistmerge.XREF_COLUMNS
-        if victim.get(col) is not None
+        if victim.get(col) is not None and survivor.get(col) is None
     }
+    if mb_proof is not None and mb_proof != survivor.get("mb_id"):
+        # MusicBrainz's current id for the artist, whichever row held it --
+        # or neither, when both were merged away into a third.
+        keep_ids["mb_id"] = mb_proof
     try:
         plan = db.merge_artists(survivor_id, [victim_id], keep_ids=keep_ids,
                                 dry_run=dry_run)
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, sqlite3.IntegrityError) as exc:
+        # ValueError: an id belongs to a row outside the merge. RuntimeError:
+        # albums landed under the twin after the plan. IntegrityError: a
+        # writer outside the sync locks (an importer) added a colliding album
+        # between the plan and the write. All roll back whole.
         _bump(stats, "artists_auto_merge_failed")
         log.warning("could not merge artist %d into %d (%r): %s",
                     victim_id, survivor_id, name, exc)
+        note("refused", name,
+             f"{victim_id} into {survivor_id} failed: {exc}")
         return
 
+    how = []
+    if mb_proof is not None:
+        how.append("MusicBrainz resolves both MBIDs to one artist")
+    if handover:
+        how.append("MusicBrainz links "
+                   + ", ".join(f"{c} {v}" for c, v in handover.items()))
+    text = (f"{victim_id} into {survivor_id}: {len(plan['moves'])} album(s) "
+            f"moved, {len(plan['collisions'])} folded"
+            + (f" ({'; '.join(how)})" if how else ""))
     if dry_run:
         _bump(stats, "artists_auto_merge_dry_run")
-        log.info("[DRY] would merge artist %d into %d (%r): %d albums moved, "
-                 "%d folded", victim_id, survivor_id, name,
-                 len(plan["moves"]), len(plan["collisions"]))
+        log.info("[DRY] would merge artist %s (%r)", text, name)
+        note("dry_run", name, text)
         return
     _bump(stats, "artists_auto_merged")
-    log.info("merged artist %d into %d (%r): %d albums moved, %d folded",
-             victim_id, survivor_id, name,
-             len(plan["moves"]), len(plan["collisions"]))
+    if mb_proof is not None:
+        _bump(stats, "artists_auto_merged_via_mb_redirect")
+    log.info("merged artist %s (%r)", text, name)
+    note("merged", name, text)
     for warning in plan["warnings"]:
         log.warning("merging artist %d into %d: %s",
                     victim_id, survivor_id, warning)
+
+
+#: A MusicBrainz lookup that was never answered. Distinct from None, which is
+#: MusicBrainz answering that it holds no such artist.
+_UNASKED = object()
 
 
 def _with_track_signal(ctx: "_ScanContext", report: "_ScanReport",
@@ -1807,6 +2072,8 @@ class _ScanReport:
     #: Same-named rows a folder's tags narrowed to one, for the merge pass
     #: after the walk. See _merge_same_named_twins.
     twins: list = field(default_factory=list)
+    #: `(kind, name, text)` per twin the merge pass considered.
+    auto_merges: list = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     signatures_lock: threading.Lock = field(default_factory=threading.Lock)
     #: Set when a worker has waited out the whole retry budget on the
@@ -2048,6 +2315,7 @@ def run_scan(
     lookups: Optional[SourceLookups] = None,
     progress: Optional[Callable] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    merge_guard: Optional[Callable] = None,
 ) -> dict:
     """Walk the collection through the storage seam and reconcile ownership.
 
@@ -2121,6 +2389,12 @@ def run_scan(
     than mid-flight is what makes it safe: what has been written is a PREFIX
     of what the full run would have written, and the folders never reached
     have no signature, so the next run does them.
+
+    `merge_guard` is a zero-argument callable returning a context manager
+    that yields whether the artist-sync locks were taken; the same-named-row
+    merge pass after the walk runs under it, and merges nothing when it
+    yields False. The web and API doors pass `web.artist_rewrite_guard`.
+    None means no locking, which is right only where nothing else writes.
     """
     if root_key is None:
         root_key = db_module.DEFAULT_SCAN_ROOT_KEY
@@ -2266,8 +2540,10 @@ def run_scan(
     # After the signatures, so a merge that raises cannot cost the run the
     # work it already finished. Run even on a cancelled or agent-lost scan:
     # each twin was proved by a folder that WAS read.
-    _merge_same_named_twins(db, report.twins, stats=report.stats,
-                            dry_run=dry_run)
+    _merge_same_named_twins(db, report.twins, lookups=lookups,
+                            guard=merge_guard, blocks=blocks,
+                            stats=report.stats,
+                            dry_run=dry_run, outcomes=report.auto_merges)
 
     cancelled = should_stop is not None and should_stop()
     if cancelled:
@@ -2282,7 +2558,7 @@ def run_scan(
             stats.get("artist_dirs_skipped_agent_down", 0), total,
         )
     return _summary(report.stats, report.degraded, report.unmatched,
-                    report.fallback, total,
+                    report.fallback, total, auto_merges=report.auto_merges,
                     dry_run=dry_run, lookups_available=lookups is not None,
                     cancelled=cancelled, agent_lost=agent_lost)
 
@@ -2344,7 +2620,8 @@ def _add_resolved(
 
 def _summary(stats, degraded, unmatched, fallback, total, *,
              dry_run: bool, lookups_available: bool = True,
-             cancelled: bool = False, agent_lost: bool = False) -> dict:
+             cancelled: bool = False, agent_lost: bool = False,
+             auto_merges: tuple = ()) -> dict:
     """The run's outcome, capped so a 600k-track scan cannot render a page
     that has to be scrolled past to reach the numbers.
 
@@ -2390,6 +2667,20 @@ def _summary(stats, degraded, unmatched, fallback, total, *,
         # having to know a flag exists.
         "fallback": sorted(fallback)[:MAX_RESULT_NAMES],
         "fallback_total": len(fallback),
+        # Same-named artist rows the run merged, and the ones it refused to.
+        # The refusals are the operator's list for the Merge/Split page; the
+        # merges are the only record of an unattended, irreversible action
+        # that survives the log rotating.
+        **{
+            key: sorted((name, text) for kind, name, text in auto_merges
+                        if kind in kinds)[:MAX_RESULT_NAMES]
+            for key, kinds in (("auto_merged", ("merged", "dry_run")),
+                               ("auto_merge_refused", ("refused",)))
+        },
+        "auto_merged_total": sum(
+            1 for kind, _n, _t in auto_merges if kind in ("merged", "dry_run")),
+        "auto_merge_refused_total": sum(
+            1 for kind, _n, _t in auto_merges if kind == "refused"),
     }
 
 

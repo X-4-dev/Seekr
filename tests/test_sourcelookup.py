@@ -207,6 +207,56 @@ class ReleaseGroupXrefTest(unittest.TestCase):
             sourcelookup.musicbrainz_release_group_xref(_Sources(), _RG))
 
 
+class ArtistLinksTest(unittest.TestCase):
+    """`musicbrainz_artist_links`: the twin-merge pass's identity evidence."""
+
+    def _artist(self, *urls, answer_id=_MBID):
+        return {f"/artist/{_MBID}": {
+            "id": answer_id, "name": "X",
+            "relations": [{"type": "discogs", "url": {"resource": u}}
+                          for u in urls]}}
+
+    def test_every_linked_id_is_kept_not_just_the_first(self):
+        """An artist with two Discogs pages links both; keeping the first
+        would read the second as a contradiction."""
+        got = sourcelookup.musicbrainz_artist_links(_Sources(_Client(
+            self._artist("https://www.discogs.com/artist/393688",
+                         "https://www.discogs.com/artist/1292826-Name",
+                         "https://www.deezer.com/fr/artist/94519"))), _MBID)
+        self.assertEqual(got["discogs_ids"], [393688, 1292826])
+        self.assertEqual(got["deezer_ids"], [94519])
+
+    def test_a_master_or_release_link_is_not_an_artist_link(self):
+        got = sourcelookup.musicbrainz_artist_links(_Sources(_Client(
+            self._artist("https://www.discogs.com/master/21070",
+                         "https://www.discogs.com/release/21070",
+                         "https://www.deezer.com/album/5"))), _MBID)
+        self.assertEqual(got["discogs_ids"], [])
+        self.assertEqual(got["deezer_ids"], [])
+
+    def test_the_id_is_the_one_mb_answers_with(self):
+        """A merged-away MBID answers with the artist it was merged into."""
+        other = "0d23ca32-6136-4522-8cc2-1b624d0ea2d1"
+        got = sourcelookup.musicbrainz_artist_links(
+            _Sources(_Client(self._artist(answer_id=other))), _MBID)
+        self.assertEqual(got["id"], other)
+
+    def test_it_asks_for_url_rels(self):
+        client = _Client(self._artist())
+        sourcelookup.musicbrainz_artist_links(_Sources(client), _MBID)
+        self.assertEqual(client.calls, [(f"/artist/{_MBID}",
+                                         {"inc": "url-rels"})])
+
+    def test_the_three_way_contract(self):
+        self.assertIsNone(sourcelookup.musicbrainz_artist_links(
+            _Sources(), _MBID))
+        with self.assertRaises(SourceUnavailable):
+            sourcelookup.musicbrainz_artist_links(
+                _Sources(_Client(fail=True)), _MBID)
+        with self.assertRaises(sourcelookup.InvalidSourceId):
+            sourcelookup.musicbrainz_artist_links(_Sources(), "4820166")
+
+
 class AlbumLookupTest(unittest.TestCase):
     def test_a_musicbrainz_release_translates_to_its_release_group(self):
         """beets writes a release id; seekr stores release groups."""

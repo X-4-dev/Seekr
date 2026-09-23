@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -6779,6 +6780,49 @@ class MergeSplitArtistsMergeRouteTest(_RouteFixture):
         # the patched call must not leave it held for the next request.
         self.assertFalse(web._artist_sync_lock.locked())
 
+    def test_merge_is_refused_while_a_full_library_sync_runs(self):
+        # The page used to take only _artist_sync_lock, which the whole-library
+        # sync never holds -- so a merge ran straight through one.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        full = main.app.state.full_sync_lock
+        self.assertTrue(full.acquire(blocking=False))
+        try:
+            with self._no_csrf():
+                r = self.client.post(
+                    "/ui/merge-split-artists/merge", headers=_HEADERS,
+                    data={"csrf": "x", "survivor_id": survivor_id,
+                          "victim_ids": [victim_id]},
+                    follow_redirects=False)
+        finally:
+            full.release()
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("An artist sync is running", self._banner("error"))
+        self.assertIsNotNone(self.db.get_artist(victim_id))
+        # Refused on the second lock: the first must not be left behind.
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_merge_integrity_error_redirects_readably(self):
+        # A writer outside the sync locks (an importer) can land a colliding
+        # album between the plan and the write; the transaction rolls back
+        # whole, so this is a refusal to re-run, not a 500.
+        import sqlite3
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf(), patch.object(
+                self.db, "merge_artists",
+                side_effect=sqlite3.IntegrityError("UNIQUE constraint")):
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": survivor_id,
+                      "victim_ids": [victim_id]},
+                follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("Merge refused: the library changed while it ran",
+                      self._banner("error"))
+        self.assertFalse(web._artist_sync_lock.locked())
+        self.assertFalse(main.app.state.full_sync_lock.locked())
+
     def test_merge_non_numeric_deezer_id_redirects_readably(self):
         # Not reachable from the rendered form (radio values come from
         # INTEGER columns), but it's still caller-supplied POST input, and an
@@ -9170,6 +9214,50 @@ class MergeSplitArtistsSplitRouteTest(_RouteFixture):
         page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("nothing behind", html.unescape(page.text))
 
+    def test_split_is_refused_while_a_full_library_sync_runs(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Whatever", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        full = main.app.state.full_sync_lock
+        self.assertTrue(full.acquire(blocking=False))
+        try:
+            with self._no_csrf():
+                self.client.post(
+                    "/ui/merge-split-artists/split", headers=_HEADERS,
+                    data={"csrf": "x", "artist_id": self.artist_id,
+                          "move_xrefs": ["mb_id"], "album_ids": moving,
+                          "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                          "target_name": "Culture Shock"},
+                    follow_redirects=False)
+        finally:
+            full.release()
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("An artist sync is running", html.unescape(page.text))
+        self.assertEqual(
+            len(self.db.get_albums_for_artist(self.artist_id)), 2)
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_split_integrity_error_redirects_readably(self):
+        import sqlite3
+        with self._no_csrf(), patch.object(
+                self.db, "split_artist",
+                side_effect=sqlite3.IntegrityError("UNIQUE constraint")):
+            r = self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": [],
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("Split refused: the library changed while it ran",
+                      html.unescape(page.text))
+        self.assertFalse(web._artist_sync_lock.locked())
+
     def test_split_moves_the_albums_and_reports_it(self):
         self.db.upsert_albums(self.artist_id, [
             _route_album("Time Flies", mb_release_group_id="rg1"),
@@ -10992,6 +11080,47 @@ class FillDiscographiesCancelTest(_RouteFixture):
                              headers=_HEADERS)
         self.assertIn("should_stop", seen)
         self.assertTrue(callable(seen["should_stop"]))
+
+
+class ArtistRewriteGuardTest(unittest.TestCase):
+    """Both artist-sync locks, or neither, and never left held."""
+
+    def setUp(self):
+        self.full = threading.Lock()
+        self.state = SimpleNamespace(full_sync_lock=self.full)
+
+    def test_takes_both_and_releases_both(self):
+        with web.artist_rewrite_guard(self.state) as held:
+            self.assertTrue(held)
+            self.assertTrue(web._artist_sync_lock.locked())
+            self.assertTrue(self.full.locked())
+        self.assertFalse(web._artist_sync_lock.locked())
+        self.assertFalse(self.full.locked())
+
+    def test_refuses_while_the_full_sync_runs_and_leaves_nothing_held(self):
+        self.full.acquire()
+        try:
+            with web.artist_rewrite_guard(self.state) as held:
+                self.assertFalse(held)
+            self.assertFalse(web._artist_sync_lock.locked())
+        finally:
+            self.full.release()
+
+    def test_refuses_while_a_per_artist_sync_runs(self):
+        self.assertTrue(web._artist_sync_lock.acquire(blocking=False))
+        try:
+            with web.artist_rewrite_guard(self.state) as held:
+                self.assertFalse(held)
+            self.assertFalse(self.full.locked())
+        finally:
+            web._artist_sync_lock.release()
+
+    def test_an_exception_inside_releases_both(self):
+        with self.assertRaises(KeyError):
+            with web.artist_rewrite_guard(self.state):
+                raise KeyError("boom")
+        self.assertFalse(web._artist_sync_lock.locked())
+        self.assertFalse(self.full.locked())
 
 
 if __name__ == "__main__":
