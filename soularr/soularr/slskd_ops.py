@@ -517,12 +517,31 @@ def _dir_name_matches_album(file_dir, album_title):
     return present / len(tokens) >= 0.5
 
 
-def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False, match_out=None):
+def _with_known_lengths(files, file_dir, known_lengths):
+    """Copies of a browse listing's files, each missing `length` filled from the
+    search results' {full remote path: seconds} map. A length the listing already
+    carries is kept. The input is never mutated: it is the shared folder_cache
+    entry, and a length learned from one search is not the listing's to keep."""
+    if not known_lengths:
+        return files
+    filled = []
+    for f in files:
+        known = known_lengths.get(file_dir + "\\" + f["filename"])
+        filled.append(dict(f, length=known) if known and not f.get("length") else f)
+    return filled
+
+
+def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False, match_out=None,
+                    known_lengths=None):
     """
     Does the actual match checking on a single disk/album.
 
     prefilter_dirs (per-artist broad path only): skip folders whose name can't be
     this album before fetching them, to bound the directory-fetch fan-out.
+
+    known_lengths (optional dict): {full remote path: seconds} from this peer's
+    search results, filling the `length` its browse listing often omits so the
+    duration gate has something to read (see search._index_responses).
 
     match_out (optional dict): receives the average match ratio of the folder
     returned, on a successful match, so callers can rank and record match quality.
@@ -567,7 +586,8 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
         tracks_info = soularr.album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
             folder_out = {}
-            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title, match_out=folder_out):
+            files = _with_known_lengths(directory["files"], file_dir, known_lengths)
+            if soularr.album_match(tracks, files, username, allowed_filetype, album_title, match_out=folder_out):
                 ratio = folder_out.get("ratio")
                 if best is None or (ratio or 0) > (best[0] or 0):
                     best = (ratio, directory, file_dir)

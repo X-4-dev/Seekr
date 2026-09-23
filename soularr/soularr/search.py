@@ -326,6 +326,15 @@ def _index_responses(search_results):
             file_dir = file["filename"].rsplit("\\", 1)[0]
             for allowed_filetype in soularr.allowed_filetypes:
                 if soularr.verify_filetype(file, allowed_filetype):
+                    # Keep the file's length, keyed by its full remote path. Peers
+                    # send `length` on search results far more reliably than on
+                    # folder BROWSE listings (measured 2026-09-23: every search
+                    # result, 5 of 16 browse listings), and the duration gate in
+                    # album_match reads it. check_for_match fills the browse gaps
+                    # from this map.
+                    length = soularr._positive_seconds(file.get("length"))
+                    if length is not None:
+                        results[username].setdefault("lengths", {})[file["filename"]] = length
                     # Per-filetype dirs are accumulated in a dict used as an ordered
                     # set: O(1) dedup (vs. the previous O(dirs) `not in list` scan,
                     # which was quadratic for users returning many directories on a
@@ -345,6 +354,8 @@ def _index_responses(search_results):
         }
         if not filetypes:
             continue
+        if indexed.get("lengths"):
+            filetypes["lengths"] = indexed["lengths"]
         filetypes["uploadSpeed"] = indexed["uploadSpeed"]
         filetypes["hasFreeUploadSlot"] = indexed["hasFreeUploadSlot"]
         indexed_results[username] = filetypes
@@ -579,7 +590,8 @@ def _collect_candidates(album, tracks, results, allowed_filetype, prefilter_dirs
         file_dirs = results[username][allowed_filetype]
         match_out = {}
         found, directory, file_dir = soularr.check_for_match(
-            tracks, allowed_filetype, file_dirs, username, album["title"], prefilter_dirs, match_out=match_out
+            tracks, allowed_filetype, file_dirs, username, album["title"], prefilter_dirs, match_out=match_out,
+            known_lengths=results[username].get("lengths"),
         )
         if found:
             return (username, directory, file_dir, match_out.get("ratio"))

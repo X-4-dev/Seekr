@@ -605,7 +605,7 @@ from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_
 from soularr.backlog import _claim_loop, _claim_tracked, _merge_claimed  # noqa: E402,F401
 from soularr.backlog import _release_orphaned_claims  # noqa: E402,F401
 from soularr.cli import _claim_limit  # noqa: E402,F401
-from soularr.matching import _match_ratio, _wanted_keys, _file_keys, _file_matchers, _recording_markers, _is_other_recording, _durations_disagree, _durations_agree, STRONG_MATCH_RATIO  # noqa: E402,F401
+from soularr.matching import _match_ratio, _wanted_keys, _file_keys, _file_matchers, _recording_markers, _is_other_recording, _durations_disagree, _durations_agree, _positive_seconds, STRONG_MATCH_RATIO  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
 from soularr.slskd_ops import _expected_local_size  # noqa: E402,F401
 from soularr.importer import (  # noqa: E402,F401

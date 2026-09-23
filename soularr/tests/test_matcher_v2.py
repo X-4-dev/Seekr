@@ -275,7 +275,7 @@ class TestRankingPrefersStrongMatches:
         ratios = {"weak": 0.8, "strong": 1.0}
 
         def fake_match(tracks, filetype, file_dirs, username, title,
-                       prefilter=False, match_out=None):
+                       prefilter=False, match_out=None, known_lengths=None):
             match_out["ratio"] = ratios[username]
             return True, _DIR, f"dir-{username}-{tracks[0]['title']}"
 
@@ -402,3 +402,78 @@ class TestSingleTrackNeedsCorroboration:
         wanted = [{"title": "Colour"}, {"title": "Shape"}]
         files = [{"filename": "01 - Color.flac"}, {"filename": "02 - Shape.flac"}]
         assert s.album_match(wanted, files, "u", "flac", "Album") is True
+
+
+class TestSearchResultLengths:
+    """
+    MEASURED on the test stack 2026-09-23: peers sent `length` on every
+    search-result file (38/38 peers across two queries) but only 5 of 16 folder
+    BROWSE listings carried it -- 7 of 8 peers on "Daft Punk Discovery" browsed
+    with no audio attributes at all. Soularr matched only the browse listing, so
+    the duration gate saw a length on about a third of candidates. The search
+    results already hold the lengths; keep them in the index and fill the gaps.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _config(self, s, monkeypatch):
+        s.minimum_match_ratio = 0.75
+        s.track_duration_tolerance = 10
+        monkeypatch.setattr(s, "allowed_filetypes", ["flac"])
+
+    def _response(self, files):
+        return [{"username": "u", "uploadSpeed": 1, "hasFreeUploadSlot": True,
+                 "files": files}]
+
+    def test_the_index_keeps_audio_lengths_by_full_path(self, s):
+        index = s._index_responses(self._response([
+            {"filename": "Music\\Album\\01 - A.flac", "length": 209},
+            {"filename": "Music\\Album\\02 - B.flac", "length": 0},
+            {"filename": "Music\\Album\\03 - C.flac"},
+        ]))
+        assert index["u"]["lengths"] == {"Music\\Album\\01 - A.flac": 209}
+        assert index["u"]["flac"] == ("Music\\Album",)
+
+    def test_a_peer_with_no_lengths_gets_no_map(self, s):
+        index = s._index_responses(self._response([{"filename": "D\\01 - A.flac"}]))
+        assert "lengths" not in index["u"]
+
+    def _check(self, s, monkeypatch, title, browse_files, known, duration):
+        cached = {"files": [dict(f) for f in browse_files]}
+        monkeypatch.setattr(s, "get_or_fetch_directory", lambda u, d: ("cached", cached))
+        s.broken_user = []
+        found, _dir, _fd = s.check_for_match(
+            [{"title": title, "durationSeconds": duration}], "flac", ("D",), "u", title,
+            match_out={}, known_lengths=known)
+        return found, cached
+
+    def test_a_search_length_rejects_what_the_browse_could_not(self, s, monkeypatch):
+        # The reported case: browse has no length, the search result says 1:59.
+        found, _ = self._check(s, monkeypatch, "For All", [{"filename": "01 - For All.flac"}],
+                               {"D\\01 - For All.flac": 119}, 222)
+        assert found is False
+
+    def test_a_search_length_corroborates_a_single(self, s, monkeypatch):
+        found, _ = self._check(s, monkeypatch, "Colour", [{"filename": "01 - Color.flac"}],
+                               {"D\\01 - Color.flac": 203}, 200)
+        assert found is True
+
+    def test_the_browse_length_wins_when_present(self, s, monkeypatch):
+        found, _ = self._check(s, monkeypatch, "Song", [{"filename": "01 - Song.flac", "length": 200}],
+                               {"D\\01 - Song.flac": 90}, 200)
+        assert found is True
+
+    def test_the_cached_listing_is_not_mutated(self, s, monkeypatch):
+        _found, cached = self._check(s, monkeypatch, "Song", [{"filename": "01 - Song.flac"}],
+                                     {"D\\01 - Song.flac": 200}, 200)
+        assert "length" not in cached["files"][0]
+
+    def test_collect_candidates_carries_the_lengths_through(self, s, monkeypatch):
+        results = s._index_responses(self._response(
+            [{"filename": "D\\01 - For All.flac", "length": 119}]))
+        monkeypatch.setattr(s, "get_or_fetch_directory",
+                            lambda u, d: ("cached", {"files": [{"filename": "01 - For All.flac"}]}))
+        s.broken_user = []
+        s.ignored_users = []
+        album = {"id": 1, "title": "For All", "artistName": "Far East Movement"}
+        tracks = [{"title": "For All", "durationSeconds": 222}]
+        assert s._collect_candidates(album, tracks, results, "flac", False) == []
