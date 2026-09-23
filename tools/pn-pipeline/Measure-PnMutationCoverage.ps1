@@ -2,9 +2,9 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **312 mutations across 31 files** at 2.46.0, heaviest first --
+        SCOPE, kept honest: **316 mutations across 31 files** at 2.47.0, heaviest first --
         Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 17,
-        Atomic 13, PnWorker 13, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
+        Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
         StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
         Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5, ClaimsLocal 5,
         pn-control 4, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
@@ -278,6 +278,7 @@ $tDriveLive = @(Join-Path $mod 'tests\DriveLiveFixture.Tests.ps1')
 # The two findings the first live Platinum Notes drive produced (2026-09-23): where PN
 # really writes its error log, and a temp sweep that could not execute in production.
 $tErrLog    = @(Join-Path $mod 'tests\PnAppErrorLog.Tests.ps1')
+$tQueue     = @(Join-Path $mod 'tests\PnQueueReset.Tests.ps1')
 $tTempLive  = @((Join-Path $mod 'tests\PnTempSweepLive.Tests.ps1'),
                 (Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
 # `stop` finishes the batch; `stop -Phase` stops at a phase boundary (2.44.0).
@@ -1198,6 +1199,25 @@ $mutations = @(
     @{ F=$FL; N='fleet: an unparseable base_url yields a source with no host'
        From='        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
        To  ='        if ($false) {'; Tests=$tFleet }
+
+    # ------ PnWorker.ps1: Platinum Notes will not take a path twice (2026-09-23)
+    # The defect these watch destroyed two healthy albums and then spent 1 h 46 min on a
+    # handover ladder, across four measured real batches. See tests\PnQueueReset.Tests.ps1.
+    @{ F=$PWK; N='queue: the handover does not reset a queue that already holds these paths'
+       From='            Reset-PnApplicationQueue -Config $this.Config | Out-Null'
+       To  ='            $null = $this.Config'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: the reset kills a Platinum Notes that is still writing output'
+       From='    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now (Get-Date)) {'
+       To  ='    if ($false) {'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: PnRestartEachBatch = $false is ignored'
+       From="    if (`$Config.ContainsKey('PnRestartEachBatch') -and -not [bool]`$Config['PnRestartEachBatch']) {"
+       To  ='    if ($false) {'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: a kill that fails takes the whole batch down with it'
+       From='            Write-PnLog -Config $Config -Level ''WARN'' -Event ''process'' -Message (
+                "could not restart Platinum Notes (pid $($p.Id)): $($_.Exception.Message). " +
+                "This handover may enqueue nothing if its queue already holds these paths.")
+            continue'
+       To  ='            throw'; Tests=$tQueue }
 
     # --------------------- PnErrors.ps1: where PN really writes its log (2026-09-23)
     # ANSWERED by the first live drive: %LOCALAPPDATA%\Mixed In Key\PlatinumNotes\10.0\.

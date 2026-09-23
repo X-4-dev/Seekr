@@ -208,8 +208,27 @@ Read docs/handoff-2026-09-22-pn-live-drive.md, then:
     }
     $inv = @(Get-ChildItem -LiteralPath $paths.Completed -Directory -Recurse -ErrorAction SilentlyContinue |
              Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue).Count -gt 0 })
-    Write-Note "fixture holds $($inv.Count) album directory(ies)"
-    if ($inv.Count -eq 0) { throw "The fixture's completed tree is empty. Re-run -Setup." }
+    # completed\ IS NOT THE ONLY SOURCE. Assemble also draws from the retry source, which
+    # is backed by failed\, and a batch made entirely of quarantine retries is exactly the
+    # batch worth watching -- it is the one whose second identical failure condemns an
+    # album. Counting only completed\ refused that batch outright, which is how the retry
+    # path came to have never been driven against real Platinum Notes (2026-09-23).
+    # THERE ARE THREE SOURCES OF WORK, and this guard knew about one. Assemble draws from
+    # completed\ AND from the retry source backed by failed\; and before Assemble runs at
+    # all, a tick RESUMES an unfinished batch -- which is what `pn-pipeline.ps1 retry`
+    # relies on and the only way to re-drive a batch held at 'staged'. Counting only
+    # completed\ refused both, so neither had ever been driven against real Platinum
+    # Notes (2026-09-23), and the resume path is precisely where a recurring staged path
+    # meets a Platinum Notes that will not take it twice.
+    $retry  = @(& $mod { param($p) Select-PnRetryCandidate -Config (Get-PnConfig -Path $p) } $paths.Config)
+    $active = & $mod { param($p) Get-PnActiveManifest -Config (Get-PnConfig -Path $p) } $paths.Config
+    Write-Note "fixture holds $($inv.Count) album directory(ies) and $($retry.Count) retryable quarantine entry(ies)"
+    if ($null -ne $active) {
+        Write-Note "batch $($active.BatchId) is unfinished at phase '$($active.Phase)'; this tick RESUMES it"
+    }
+    if ($inv.Count -eq 0 -and $retry.Count -eq 0 -and $null -eq $active) {
+        throw "Nothing to do: completed\ is empty, nothing in failed\ is retryable, and no batch is unfinished. Re-run -Setup."
+    }
 
     $pre = & $mod { param($p) Test-PnApplicationConfig -Config (Get-PnConfig -Path $p) } $paths.Config
     if (-not $pre.Ok) {
@@ -252,10 +271,23 @@ Read docs/handoff-2026-09-22-pn-live-drive.md, then:
         Write-Note 'Check: is the fixture completed tree populated, is `enabled` in state\, is there a drain flag?'
         exit 1
     }
-    if ($after -le $before) {
-        Write-Bad "no new batch directory under $batchDir -- read the log before reading anything else."
+    if ($after -gt $before) { Write-Ok "batch directory created ($before -> $after)" }
+    elseif ($null -ne $active) {
+        # A RESUMED TICK ASSEMBLES NOTHING, BY DESIGN. Get-PnActiveManifest returns the
+        # unfinished batch and the tick carries it on from the phase it stopped at, so
+        # "no new directory" is the correct outcome and the evidence is the phase MOVING.
+        # Reporting it as a failure -- which this did on the run that proved the queue
+        # fix -- teaches the reader to ignore the one line that catches a real no-op.
+        $now = & $mod { param($p) Get-PnActiveManifest -Config (Get-PnConfig -Path $p) } $paths.Config
+        if ($null -eq $now) { Write-Ok "resumed batch $($active.BatchId) ran to completion" }
+        elseif ([string]$now.Phase -ne [string]$active.Phase) {
+            Write-Ok "resumed batch $($active.BatchId) advanced '$($active.Phase)' -> '$($now.Phase)'"
+        }
+        else {
+            Write-Bad "resumed batch $($active.BatchId) is STILL at '$($active.Phase)' -- it made no progress."
+        }
     }
-    else { Write-Ok "batch directory created ($before -> $after)" }
+    else { Write-Bad "no new batch directory under $batchDir -- read the log before reading anything else." }
 
     Write-Host "Now run:  .\drive-pn-live.ps1 -Report" -ForegroundColor Cyan
     exit 0

@@ -219,6 +219,22 @@
     StallTimeoutSeconds  = 180
     PnBatchCeilingHours  = 12
 
+    # RESTART PLATINUM NOTES BEFORE EACH HANDOVER. Leave this on.
+    #
+    # MEASURED 2026-09-23 over four consecutive real batches: Platinum Notes remembers
+    # every path it has been given for the life of the process and will not enqueue one
+    # twice, even one whose row reads 'Finished'. ADD FOLDER on a tree it has already seen
+    # adds nothing, silently. Albums stage to deterministic paths, so a recurring path --
+    # a revived batch, an album re-offered from a source it was never moved off, a
+    # re-downloaded release with the same names -- produced either healthy albums
+    # quarantined as "expected N output(s), found 0", or "processing never started"
+    # fifteen times over 1 h 46 min.
+    #
+    # Restarting costs one launch (a few seconds) per batch, against batches that run for
+    # minutes to hours. It is vetoed by fresh output on disk, so it can never interrupt
+    # Platinum Notes while it is working, and a failed kill is logged and ignored.
+    # PnRestartEachBatch   = $true
+
     # RE-DRIVING PLATINUM NOTES after a failed handover -- 'ADD FOLDER did not open the Browse
     # For Folder dialog', or START never pressed. Nothing is enqueued when that happens, so a
     # retry costs only the clicks; each attempt clicks twice on its own.

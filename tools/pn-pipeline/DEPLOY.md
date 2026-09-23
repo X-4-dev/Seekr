@@ -1075,6 +1075,24 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.47.0.** Nothing to do, and no new required keys. Three behaviours change,
+all of them from the first live Platinum Notes drive (2026-09-23):
+
+- **Platinum Notes is restarted before each handover.** It will not enqueue a path it has
+  already been given for the life of the process, so a recurring staged path — a revived
+  batch, a re-offered album, a re-downloaded release — used to produce either healthy
+  albums quarantined as *"expected N output(s), found 0"* or *"processing never started"*
+  until the ladder gave up. Costs one launch per batch, is vetoed by fresh output so it can
+  never interrupt mastering, and `PnRestartEachBatch = $false` opts out.
+- **The temp sweep actually runs.** It used to refuse whenever Platinum Notes was running,
+  which is every time Housekeep calls it, so it had never swept anything on any box. Its
+  real guards — the batch-start window and the sharing violation on a held file — are
+  unchanged. **A sweep that declines now logs `temp sweep skipped: <reason>`**, so silence
+  means it ran.
+- **`Get-PnAppErrorLogPath` finds the log on a real install**:
+  `%LOCALAPPDATA%\Mixed In Key\PlatinumNotes\<version>\PlatinumNotesErrorLog.xml`.
+  `PnErrorLogPath` is still the override if your box differs.
+
 **Upgrading to 2.45.0.** Nothing to do, and no new required keys — but three behaviours
 change, all of them fixing something measured:
 
@@ -1082,9 +1100,10 @@ change, all of them fixing something measured:
   which of them are abandoned, then never again (the sentinel lives in `StateDir`). On a
   year of batches that pass takes ~35s; every `status` after it is a directory listing.
   Wiping `StateDir` costs one more pass, and nothing else.
-- **Housekeep now sweeps Platinum Notes' abandoned temp files** — only while PN is not
-  running, and only files older than the batch that just finished. Look for
-  `swept N abandoned Platinum Notes temp file(s)`. `PnTempSweep = $false` turns it off.
+- **Housekeep now sweeps Platinum Notes' abandoned temp files** — only files older than the
+  batch that just finished. Look for `swept N abandoned Platinum Notes temp file(s)`.
+  `PnTempSweep = $false` turns it off. (This said *"only while PN is not running"*, which
+  was true and was the reason it never swept anything before 2.47.0 — see above.)
 - **An album that fails twice for the byte-identical reason is now marked permanent**, so
   it is not offered a third pass it cannot pass. Optionally set `PnErrorLogPath` so Collect
   can read PN's own log and say *why* a short album was short; without it, behaviour is as
@@ -1159,6 +1178,7 @@ What changes:
 | ADD FOLDER or START misses when driven from an RDP session, but works from the console | Platinum Notes scales its layout with the window size, and the click points are right only at the console's screen size | Expected. Test from the console with nobody connected (step 11) |
 | Clicks that used to land now miss, in the console too | The console's resolution changed (a hypervisor display setting, or a monitor attached) | Run step 11 again at the new resolution, and compare the click probe's screenshot |
 | The click probe's crosshairs sit on the buttons, but nothing happens | Integrity mismatch: Platinum Notes is elevated and the clicking process is not, or the reverse | The watcher task runs elevated; start Platinum Notes only through the pipeline or from an elevated window |
+| **`processing never started` repeating, or `reason=stalled` with healthy albums quarantined `expected N output(s), found 0` — and the click probe is CLEAN** | **Platinum Notes will not enqueue a path it has already been given for the life of the process**, even one whose row reads `Finished`. Albums stage to deterministic paths, so a revived batch, a re-offered album or a re-downloaded release hands PN a path it already has, and ADD FOLDER adds nothing, silently. MEASURED 2026-09-23 across four real batches | **Check PN's own "Processed Songs" counter against the batch's track count first.** If it did not move, PN was never given anything and the clicks are not the problem. From 2.47.0 `Reset-PnApplicationQueue` restarts PN before each handover and this cannot happen; if it does, confirm `PnRestartEachBatch` is not set to `$false`. Otherwise close Platinum Notes and let the pipeline relaunch it |
 | `Config key ... contains a double quote` | A path was pasted with Explorer's "Copy as path", which adds `"` around it | Remove the double quotes, keeping the config's own single quotes (step 6) |
 | The console logs on by itself, but no watcher starts | The logon trigger's account name does not match auto-logon's `Domain\User` (a blank or `.` domain, or a renamed machine) | Re-run `Register-PnScheduledTask.ps1`; it prints both names and warns (steps 10b and 12) |
 | Nothing logs on at boot, despite `AutoAdminLogon = 1` | A logon banner stops auto-logon | Clear `LegalNoticeCaption` and `LegalNoticeText` (step 10a) |
