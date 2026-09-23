@@ -537,8 +537,12 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
     nobody could check -- see search._folders_unreadable.
     """
     logger.debug(f"Current broken users {soularr.broken_user}")
-    candidates = [d for d in file_dirs
-                  if not (prefilter_dirs and not soularr._dir_name_matches_album(d, album_title))]
+    candidates = []
+    for file_dir in file_dirs:
+        if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
+            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
+            continue
+        candidates.append(file_dir)
     with soularr.folder_cache_lock:
         if username in soularr.broken_user:
             _tally(match_out, "unreadable", len(candidates))
