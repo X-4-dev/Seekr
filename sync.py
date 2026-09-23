@@ -548,6 +548,56 @@ def _borrow_durations(
     return filled
 
 
+def backfill_album_durations(
+    sources: SourceRegistry, db: Database, album: dict,
+) -> int:
+    """Fill one album's missing track durations in place. Returns how many.
+
+    Uses exactly the alignment rule new syncs use (_borrow_durations over
+    every source, in order), against the tracklist ALREADY stored -- which is
+    never replaced: a backfill that re-synced would swap a wanted album's
+    tracklist out from under the downloader. Stamps durations_checked_at
+    whatever the outcome, so an album no source can help waits
+    DURATION_RECHECK_DAYS before it is asked about again.
+    """
+    stored = db.get_album_track_rows(album["id"])
+    ours = [RemoteTrack(r["medium_number"], r["position"], r["title"], r["duration_s"])
+            for r in stored]
+    filled = 0
+    if ours and any(t.duration_s is None for t in ours):
+        borrowed = _borrow_durations(
+            sources, db, album, ours, list(sources.ordered_sources()), None)
+        fills = [(b.medium_number, b.position, b.duration_s)
+                 for o, b in zip(_in_order(ours), borrowed)
+                 if o.duration_s is None and b.duration_s is not None]
+        filled = db.fill_track_durations(album["id"], fills)
+    db.mark_durations_checked(album["id"])
+    return filled
+
+
+def backfill_wanted_durations(
+    sources: SourceRegistry, db: Database, batch: int,
+) -> tuple[int, int]:
+    """One pass of the duration backfill over up to `batch` wanted albums.
+
+    Returns (albums looked at, tracks filled). One album's failure is logged
+    and the pass goes on; the album is left unstamped, so it is retried next
+    pass rather than parked for DURATION_RECHECK_DAYS on an error that said
+    nothing about it.
+    """
+    albums_seen = tracks_filled = 0
+    for album in db.albums_needing_durations(batch):
+        albums_seen += 1
+        try:
+            tracks_filled += backfill_album_durations(sources, db, album)
+        except Exception:
+            log.exception("duration backfill failed for album %s", album.get("id"))
+    if albums_seen:
+        log.info("duration backfill: %d album(s) checked, %d track duration(s) filled",
+                 albums_seen, tracks_filled)
+    return albums_seen, tracks_filled
+
+
 def _fetch_tracks_from_source(
     sources: SourceRegistry,
     db: Database,

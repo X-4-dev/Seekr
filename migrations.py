@@ -1972,6 +1972,29 @@ def _m042_track_search(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m043_album_durations_checked_at(conn: sqlite3.Connection) -> None:
+    """When the duration backfill last asked the sources about this album.
+
+    m029 said "nothing is back-filled; the next track sync fills it". There is
+    no next sync: an album with a tracklist is never fetched again (only
+    tracks_synced_at IS NULL is), so every album synced before m029 kept NULL
+    durations. MEASURED 2026-09-23 on a copy of the production library: 14% of
+    tracks had one, and household-name studio albums had none, although every
+    source now returns them. sync.backfill_wanted_durations fills the wanted
+    albums in place; this stamp stops it re-asking about an album no source can
+    help, for DURATION_RECHECK_DAYS.
+
+    Epoch seconds, like album_claims.expires_at: it is compared, never shown.
+    NULL = never checked. No index: the backfill's query is driven by the
+    wanted-album index and reads this per candidate.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN durations_checked_at INTEGER;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2018,6 +2041,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("040_album_scan_signatures", _m040_album_scan_signatures, False),
     ("041_album_track_tags", _m041_album_track_tags, False),
     ("042_track_search", _m042_track_search, False),
+    ("043_album_durations_checked_at", _m043_album_durations_checked_at, False),
 ]
 
 
