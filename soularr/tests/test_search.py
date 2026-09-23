@@ -280,7 +280,7 @@ class TestSearchForAlbum:
         assert released == [1], "a disrupted album must not stay leased"
 
     def test_counted_but_never_served_responses_are_not_a_miss(
-            self, s, mock_slskd):
+            self, s, mock_slskd, monkeypatch):
         """slskd contradicting itself is not the network saying 'nobody has it'.
 
         If the whole settle budget passes with slskd still reporting responses it
@@ -292,6 +292,11 @@ class TestSearchForAlbum:
         mock_slskd.searches.state.return_value = {
             "state": "Completed, ResponseLimitReached", "responseCount": 100}
         mock_slskd.searches.search_responses.return_value = []
+        # A fake clock that advances on sleep: the unserved budget is 30s, and
+        # the real clock would spin for all of it.
+        now = [1_000_000.0]
+        monkeypatch.setattr(s.time, "time", lambda: now[0])
+        monkeypatch.setattr(s.time, "sleep", lambda secs=0: now.__setitem__(0, now[0] + secs))
         with pytest.raises(s.SearchDisrupted):
             s._run_search("Daft Punk Homework", search_timeout=15000)
 

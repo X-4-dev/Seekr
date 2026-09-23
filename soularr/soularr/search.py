@@ -80,6 +80,13 @@ def _search_text_with_retry(**kwargs):
             time.sleep(delay)
 
 
+# After slskd reports a search terminal with responseCount > 0, how long to wait
+# for the responses endpoint to serve them: SETTLE_SECONDS once any have arrived
+# (stop when they stop growing), SERVE_WAIT_SECONDS while none has.
+SETTLE_SECONDS = 10
+SERVE_WAIT_SECONDS = 30
+
+
 def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1, label="album"):
     """
     Run a single Soulseek search and return its raw responses list.
@@ -239,8 +246,14 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     # so an empty list here is not a confirmed-empty result set either.
     harvest_errored = False
     if len(search_results) < expected:
-        settle_deadline = time.time() + 10
-        while time.time() < settle_deadline:
+        settle_start = time.time()
+        # Two budgets. Once responses are ARRIVING, 10s of grow-then-stop is
+        # ample (2026-09-02: 99 of 100 served 1.2s after terminal). While NONE
+        # has been served, wait longer: 2026-09-23, "Massive Attack Mezzanine"
+        # reported 100 and served nothing within 10s, which cost it a whole
+        # claim/search round as a disruption.
+        while time.time() < settle_start + (
+                SETTLE_SECONDS if search_results else SERVE_WAIT_SECONDS):
             time.sleep(1)
             try:
                 refreshed = soularr.slskd.searches.search_responses(search["id"])
