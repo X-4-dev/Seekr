@@ -42,6 +42,11 @@ class _ImportDb:
     def __init__(self, *, needs_tracks: bool = False):
         self._needs_tracks = needs_tracks
 
+    def artists_by_normalized_name(self, normalized_name):
+        # Nothing held under the name, so the importer's namesake
+        # check for a feed-supplied MBID has nothing to clash with.
+        return []
+
     def blocked_artist_keys(self):
         return (frozenset(), frozenset())
 

@@ -111,6 +111,11 @@ class _FakeDb:
         self._blocks = _SEEDED_BLOCKS if blocks is None else blocks
         self.held: list = []
 
+    def artists_by_normalized_name(self, normalized_name):
+        # Nothing held under the name, so the importer's namesake
+        # check for a feed-supplied MBID has nothing to clash with.
+        return []
+
     def blocked_artist_keys(self):
         return self._blocks
 

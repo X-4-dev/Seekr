@@ -1536,6 +1536,11 @@ class ImportGenreBatchingTest(unittest.TestCase):
             def __init__(self):
                 self.bulk_calls = []
 
+            def artists_by_normalized_name(self, normalized_name):
+                # Nothing held under the name, so the importer's namesake
+                # check for a feed-supplied MBID has nothing to clash with.
+                return []
+
             def blocked_artist_keys(self):
                 # Nothing blocked: this test is about genre batching, and a
                 # seeded list would only add a name neither entry uses.

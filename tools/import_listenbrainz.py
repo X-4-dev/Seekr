@@ -31,6 +31,13 @@ Config (env), same as the `seekr` host CLI:
     SEEKR_URL       API base URL (default http://localhost:8000)
     SEEKR_API_KEY   sent as the X-API-Key header
 
+The chart's artist MBID is ListenBrainz's own name->id mapping, so each add
+asks the server for its namesake check: where Seekr already holds an artist of
+that name and MusicBrainz does not prove the MBID is it, nothing is added and
+the album is reported as `namesake_refused` with who the MBID really is (e.g.
+"$uicideboy$ (parody?)"). Those are not checkpointed, so an artist you add by
+hand is picked up on a re-run.
+
 Dry run is the default and touches nothing. The script is idempotent: re-running
 re-uses existing artists (POST /artists 409) and re-flips already-wanted albums
 harmlessly, so it can be safely resumed. Per-artist discography sync is slow —
@@ -72,6 +79,11 @@ OUT_NOT_RESOLVED = "album_not_resolved"
 OUT_ADD_FAILED = "add_failed"
 OUT_WANT_FAILED = "want_failed"
 OUT_SKIPPED_NO_MBID = "skipped_no_mbid"
+# The chart's artist MBID is ListenBrainz's own name->id mapping, and for a
+# shared name it can point at an obscure namesake of an artist Seekr already
+# holds -- "$uicideboy$" charted a bootleg credited to MusicBrainz's "parody?"
+# entity. The server's namesake check refused it; nothing was added or wanted.
+OUT_NAMESAKE_REFUSED = "namesake_refused"
 
 
 def _stderr(msg: str) -> None:
@@ -241,11 +253,20 @@ def group_by_artist(entries: list[dict]) -> tuple[list[dict], list[dict]]:
 # Add + want
 # ---------------------------------------------------------------------------
 
-def _resolve_artist_id(client: SeekrClient, group: dict) -> tuple[Optional[int], str]:
-    """POST /artists for the group's artist; return (artist_id, note).
+def _resolve_artist_id(client: SeekrClient,
+                       group: dict) -> tuple[Optional[int], str, Optional[dict]]:
+    """POST /artists for the group's artist; return (artist_id, note, refused).
 
     Handles the three success shapes: 200 ok / 200 exists (artist_id in body)
-    and 409 cross-ref (artist_id nested under detail)."""
+    and 409 cross-ref (artist_id nested under detail).
+
+    `namesake_check` asks the server to treat the MBID as what it is -- the
+    chart's guess, not an operator's choice. When Seekr already holds an
+    artist of this name and MusicBrainz does not prove the MBID is it,
+    nothing is added and `refused` carries the server's report (the MBID's
+    MusicBrainz disambiguation and the rows already held). A 503 means
+    MusicBrainz could not be asked; that is a failed add to retry, not a
+    refusal."""
     payload = {
         "source": "musicbrainz",
         "source_artist_id": group["artist_mbid"],
@@ -253,16 +274,36 @@ def _resolve_artist_id(client: SeekrClient, group: dict) -> tuple[Optional[int],
         "name": group["artist_name"],
         "monitor_mode": "all",
         "want": "none",
+        "namesake_check": True,
     }
     res = client.post("/artists", payload)
     if not failed(res):
-        return res.get("artist_id"), res.get("status", "ok")
+        if res.get("status") == "namesake_refused":
+            report = res.get("namesake") or {}
+            return None, _namesake_note(group, report), report
+        return res.get("artist_id"), res.get("status", "ok"), None
     if res.status_code == 409:
         # {"detail": {"detail": "...", "artist_id": N}}
         nested = res.body.get("detail") if isinstance(res.body, dict) else None
         if isinstance(nested, dict) and nested.get("artist_id"):
-            return int(nested["artist_id"]), "exists(409)"
-    return None, f"add failed ({res.status_code}): {res.detail or 'request failed'}"
+            return int(nested["artist_id"]), "exists(409)", None
+    return (None,
+            f"add failed ({res.status_code}): {res.detail or 'request failed'}",
+            None)
+
+
+def _namesake_note(group: dict, report: dict) -> str:
+    """One line an operator can act on: who the chart's MBID really is, and
+    which rows Seekr already holds under the name."""
+    cand = (report.get("candidates") or [{}])[0]
+    who = cand.get("name") or group["artist_name"]
+    if cand.get("disambiguation"):
+        who += f" ({cand['disambiguation']})"
+    held = ", ".join(str(r.get("id")) for r in report.get("existing") or [])
+    return (f"not added: the chart's MBID {group['artist_mbid']} is "
+            f"MusicBrainz's {who}, not the {group['artist_name']!r} Seekr "
+            f"already holds (artist {held or '?'}); add it by hand if it is "
+            f"the one you want")
 
 
 def _want_album(client: SeekrClient, albums: list[dict], rg_mbid: str) -> tuple[str, Optional[int], str]:
@@ -384,7 +425,15 @@ def main() -> None:
                 _stderr(f"{prefix}: already in checkpoint, skipping")
                 continue
 
-            artist_id, note = _resolve_artist_id(client, g)
+            artist_id, note, refused = _resolve_artist_id(client, g)
+            if refused is not None:
+                # Not checkpointed: if the operator adds this artist by hand,
+                # a row then holds the MBID, the check steps aside, and a
+                # re-run picks the albums up. Re-asking costs one MB call.
+                _stderr(f"{prefix}: {note}")
+                for e in g["albums"]:
+                    record(e, OUT_NAMESAKE_REFUSED, None, note)
+                continue
             if artist_id is None:
                 _stderr(f"{prefix}: {note}")
                 for e in g["albums"]:
@@ -429,7 +478,8 @@ def main() -> None:
     # summary
     print("\n=== summary ===")
     for k in (OUT_WANTED, OUT_ALREADY_WANTED, OUT_ALREADY_OWNED, OUT_NOT_RESOLVED,
-              OUT_WANT_FAILED, OUT_ADD_FAILED, OUT_SKIPPED_NO_MBID):
+              OUT_WANT_FAILED, OUT_ADD_FAILED, OUT_NAMESAKE_REFUSED,
+              OUT_SKIPPED_NO_MBID):
         if tally.get(k):
             print(f"  {k:20s} {tally[k]}")
     total = sum(tally.values())

@@ -149,7 +149,8 @@ def musicbrainz_artist(sources, mb_id: str) -> Optional[dict]:
 
 
 def musicbrainz_artist_links(sources, mb_id: str) -> Optional[dict]:
-    """`{id, deezer_ids, discogs_ids}` for an MBID, or None if MB holds none.
+    """`{id, name, disambiguation, deezer_ids, discogs_ids}` for an MBID, or
+    None if MB holds none.
 
     `id` is the MBID MusicBrainz ANSWERS with, which for a merged-away MBID is
     the artist it was merged into -- so one call says both whether two MBIDs
@@ -176,8 +177,9 @@ def musicbrainz_artist_links(sources, mb_id: str) -> Optional[dict]:
             deezer.add(int(m.group(1)))
         for m in _DISCOGS_ARTIST_URL_RE.finditer(url):
             discogs.add(int(m.group(1)))
-    return {"id": body["id"], "deezer_ids": sorted(deezer),
-            "discogs_ids": sorted(discogs)}
+    return {"id": body["id"], "name": body.get("name"),
+            "disambiguation": body.get("disambiguation") or "",
+            "deezer_ids": sorted(deezer), "discogs_ids": sorted(discogs)}
 
 
 def deezer_artist(sources, deezer_id: int) -> Optional[dict]:
