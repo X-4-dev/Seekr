@@ -235,6 +235,20 @@ class ClaimPayloadContractTest(_QueueFixture):
                 "claim payload drifted from the /wanted payload",
             )
 
+    def test_a_claimed_album_carries_track_durations(self):
+        # Soularr's duration gate reads durationSeconds (matching.
+        # _durations_disagree). NULL must arrive as None -- "unknown" -- never 0,
+        # and the key must be present either way so both payloads keep one shape.
+        self.db.save_tracks(self.alpha1, [
+            {"medium_number": 1, "position": 1, "title": "One", "duration_s": 241},
+            {"medium_number": 1, "position": 2, "title": "Two"},
+        ])
+        for album in (self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)[0],
+                      next(a for a in self.db.get_all_wanted_missing()
+                           if a["id"] == self.alpha1)):
+            durations = [t["durationSeconds"] for m in album["media"] for t in m["tracks"]]
+            self.assertEqual(durations, [241, None])
+
     def test_a_claimed_album_carries_its_track_listing(self):
         self._seed_tracks(self.alpha1)
         claimed = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL)

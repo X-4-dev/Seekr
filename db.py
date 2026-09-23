@@ -3744,6 +3744,9 @@ class Database:
                 "title": tr["title"],
                 "albumId": tr["album_id"],
                 "mediumNumber": mn,
+                # Seconds, or None when the source gave none (m029). Soularr's
+                # duration gate reads it; None there means "unknown", never 0.
+                "durationSeconds": tr["duration_s"],
             })
         return {
             album_id: [
@@ -3754,7 +3757,7 @@ class Database:
         }
 
     _TRACKS_FOR_ALBUMS_SQL = """
-        SELECT album_id, medium_number, position, title
+        SELECT album_id, medium_number, position, title, duration_s
         FROM tracks
         WHERE album_id IN ({placeholders})
         ORDER BY album_id, medium_number, position
@@ -5568,7 +5571,7 @@ class Database:
         with self._ro() as conn:
             rows = conn.execute(
                 """
-                SELECT medium_number, position, title
+                SELECT medium_number, position, title, duration_s
                 FROM tracks
                 WHERE album_id = ?
                 ORDER BY medium_number, position
@@ -5583,6 +5586,7 @@ class Database:
                 "title": tr["title"],
                 "albumId": album_id,
                 "mediumNumber": mn,
+                "durationSeconds": tr["duration_s"],
             })
         return [
             {"mediumNumber": mn, "tracks": media[mn]}
