@@ -1724,7 +1724,10 @@ def supplied_mbid_namesake_check(sources, db, name: str,
             if r.get("source") != LOCAL_SOURCE]
     if not held:
         return None
-    if any(r.get("mb_id") == mb_id for r in held):
+    # A row holding the MBID under ANY name is the artist: the id-based dedup
+    # in add_and_sync_artist finds it. Only same-named rows were consulted
+    # here at first, which refused an artist held under another spelling.
+    if db.find_artist_by_any_cross_ref(mb_id=mb_id) is not None:
         return None
 
     try:
@@ -1734,6 +1737,14 @@ def supplied_mbid_namesake_check(sources, db, name: str,
 
     if links:
         canonical = links["id"]
+        if canonical != mb_id and db.find_artist_by_any_cross_ref(
+                mb_id=canonical) is not None:
+            # Merged away into an MBID we hold, whatever that row is called.
+            # By the MBID alone: adding a same-named row's Discogs/Deezer id
+            # would make the dedup see two rows and refuse.
+            log.info("feed MBID %s for %r was merged into %s, which is "
+                     "held; importing onto it", mb_id, name, canonical)
+            return {"reuse": {"mb_id": canonical}}
         matches: list = []
         for row in held:
             if row.get("mb_id"):

@@ -111,6 +111,32 @@ class NamesakeGuardTest(unittest.TestCase):
         self.assertEqual(self.adds[0]["mb_id"], FEED)
         self.assertEqual(mb.calls, [])
 
+    def test_the_mbid_held_under_another_spelling_is_not_a_namesake(self):
+        """The id-based dedup already finds a row holding the feed MBID,
+        whatever it is called. A same-named row elsewhere must not turn
+        the artist we HOLD into a refusal -- the check used to look only
+        at same-named rows, so it did."""
+        self._held(name="Bob Marley & The Wailers", mb_id=FEED)
+        self._held(mb_id=HELD)
+        mb = _MB()
+        summary = self._import(mb)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(self.adds[0]["mb_id"], FEED)
+        self.assertEqual(mb.calls, [])
+
+    def test_mbs_current_id_held_under_another_spelling_is_reused(self):
+        """The feed MBID was merged away into one we hold under another
+        name: land on that row by its MBID alone. Handing over a same-named
+        row's Discogs id as well would make the dedup see two rows."""
+        self._held(name="Bob Marley & The Wailers", mb_id=HELD)
+        self._held(discogs_id=77)
+        summary = self._import(_MB(_mb_answer(
+            FEED, answer_id=HELD,
+            links=["https://www.discogs.com/artist/77"])))
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(self.adds[0]["mb_id"], HELD)
+        self.assertIsNone(self.adds[0]["discogs_id"])
+
     def test_a_local_placeholder_is_not_an_identity_to_clash_with(self):
         self.db.add_local_artist("Bob Marley")
         mb = _MB()

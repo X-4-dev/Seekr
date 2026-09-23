@@ -535,6 +535,9 @@ class AmbiguityRowTest(unittest.TestCase):
                          "mb_id": DNB, "discogs_id": None, "deezer_id": None,
                          "monitor_mode": "all"}]
 
+            def find_artist_by_any_cross_ref(self, **ids):
+                return None     # nobody holds the feed's MBID
+
         class _MB:
             def get_strict(self, path, params=None):
                 return {"id": PUNK, "name": "Bob Marley",
