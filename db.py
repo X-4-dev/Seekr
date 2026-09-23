@@ -3126,6 +3126,31 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def albums_needing_durations_for_artist(
+        self, artist_id: int, scope: str = "missing", *,
+        recheck_days: int = DURATION_RECHECK_DAYS,
+    ) -> list[dict]:
+        """One artist's albums, in a sync track `scope` (see
+        _TRACK_SCOPE_PREDICATES), that have a stored track without a duration
+        and were not checked within `recheck_days` -- the full sync's
+        fill_durations work list. Same gap and recheck rules as
+        albums_needing_durations, which serves the wanted-album backfill."""
+        predicate = self._track_scope_predicate(scope)
+        cutoff = _epoch_now() - recheck_days * 86400
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM albums
+                WHERE artist_id = ? AND ({predicate})
+                  AND EXISTS (SELECT 1 FROM tracks t
+                              WHERE t.album_id = albums.id AND t.duration_s IS NULL)
+                  AND (durations_checked_at IS NULL OR durations_checked_at < ?)
+                ORDER BY id
+                """,
+                (artist_id, cutoff),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_album_track_rows(self, album_id: int) -> list[dict]:
         """One album's stored tracks, flat, in (medium, position) order, with
         durations -- the shape the duration backfill aligns against."""

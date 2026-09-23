@@ -335,6 +335,8 @@ class SyncReport:
     albums_synced: int = 0
     tracks_fetched: int = 0
     albums_deduped: int = 0
+    # Track durations filled in place by the fill_durations option.
+    durations_filled: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -355,6 +357,7 @@ def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict
         "albums": sum(r.albums_synced for r in reports),
         "tracks": sum(r.tracks_fetched for r in reports),
         "deduped": sum(r.albums_deduped for r in reports),
+        "durations": sum(r.durations_filled for r in reports),
         "errors": [f"{r.artist_name}: {e}" for r in reports for e in r.errors],
         "duration_text": duration_text,
         "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -573,6 +576,41 @@ def backfill_album_durations(
         filled = db.fill_track_durations(album["id"], fills)
     db.mark_durations_checked(album["id"])
     return filled
+
+
+def _fill_artist_durations(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    track_scope: str,
+    *,
+    executor: Optional[ThreadPoolExecutor] = None,
+) -> int:
+    """The full sync's fill_durations step for one artist. Returns tracks filled.
+
+    A sync fetches tracks only for albums that have none, so it never touches
+    the durations of an existing tracklist -- and most stored tracks have none
+    (rows synced before m029 are never re-synced). This runs the backfill's
+    in-place fill (backfill_album_durations) over the artist's albums in
+    `track_scope` that have gaps and were not checked within
+    DURATION_RECHECK_DAYS. Albums go through the shared album pool when there
+    is one, so the per-source rate limiters bound it like any track fetch. One
+    album's failure is logged and skipped; it never fails the artist.
+    """
+    albums = db.albums_needing_durations_for_artist(artist_id, track_scope)
+    if not albums:
+        return 0
+
+    def _one(album: dict) -> int:
+        try:
+            return backfill_album_durations(sources, db, album)
+        except Exception:
+            log.exception("fill durations failed for album %s", album.get("id"))
+            return 0
+
+    if executor is None:
+        return sum(_one(album) for album in albums)
+    return sum(f.result() for f in as_completed([executor.submit(_one, a) for a in albums]))
 
 
 def backfill_wanted_durations(
@@ -1064,6 +1102,7 @@ def sync_artist(
     fetch_tracks: bool = True,
     track_scope: str = "missing",
     album_executor: Optional[ThreadPoolExecutor] = None,
+    fill_durations: bool = False,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
@@ -1186,6 +1225,9 @@ def sync_artist(
         # the new tracklists exposed (e.g. a Deezer "...EP" vs a MusicBrainz
         # plain title with an identical tracklist).
         report.albums_deduped = _dedupe_artist_safe(db, artist_id)
+        if fill_durations:
+            report.durations_filled = _fill_artist_durations(
+                sources, db, artist_id, track_scope, executor=album_executor)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like
@@ -1232,6 +1274,7 @@ def sync_all_artists(
     name_prefix: Optional[str] = None,
     skip_synced_within: Optional[timedelta] = None,
     track_scope: str = "missing",
+    fill_durations: bool = False,
 ) -> list[SyncReport]:
     """
     Sync every artist in parallel, bounded by `max_workers` (None resolves
@@ -1337,6 +1380,7 @@ def sync_all_artists(
                 ex.submit(
                     sync_artist, sources, db, a["id"],
                     track_scope=track_scope, album_executor=album_ex,
+                    fill_durations=fill_durations,
                 ): a
                 for a in artists
             }

@@ -32,6 +32,10 @@ Artists never synced are always included, whatever the window.">
       <option value="all">all albums</option>
     </select>
   </label>
+  <label class="field field-check" title="A sync only fetches tracks for albums that have none, so existing tracklists never gain durations. This fills them in place, for albums in the chosen scope, from a source whose tracklist lines up; it never replaces a tracklist. Spends extra source calls; albums checked in the last 30 days are skipped.">
+    <input type="checkbox" name="fill_durations" value="on">
+    <span>Fill missing track durations</span>
+  </label>
   <button type="submit">Start full sync</button>
 </form>
 {# Stable live region: the inner #sync-status is swapped on each poll,
