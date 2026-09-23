@@ -23,7 +23,10 @@ STRONG_MATCH_RATIO = 0.95
 # "Paranoid Android" vs "02 Paranoid Android (Remastered).flac" scored 0.638).
 _EDITION_NOISE = re.compile(
     r"\b(?:re-?master(?:ed)?|\d{4}\s+(?:stereo\s+|mono\s+)?mix|mono|stereo"
-    r"|feat\b\.?|ft\.|featuring|bonus\s+track|explicit|album\s+version)",
+    r"|feat\b\.?|ft\.|featuring|bonus\s+track|explicit|album\s+version"
+    # Format and bitrate labels peers append: "(FLAC 991 kbps)", "[24-96]",
+    # "(24bit)", "[320]". They name the encode, never the recording.
+    r"|flac|mp3|aac|alac|kbps|khz|\d{2}\s*-?\s*bits?|\d{2}[-/]\d{2,3}(?:\.\d)?\b|320|v0)",
     re.IGNORECASE)
 # ...and words that DO name a different recording. A group carrying one of these
 # is kept whole even if it also carries noise ("(Live, 2009 Remaster)" is still
@@ -53,6 +56,10 @@ _TRACK_NUMBER = re.compile(
     r"^\s*(?:(?:cd|disc|disk)\s*\d+\s*[-_. ]\s*)?[a-d]?\d{1,3}(?:[-.]\d{1,3})?"
     r"(?:\s*[-_.)]\s*|\s+)",
     re.IGNORECASE)
+# A whole underscore-delimited field that is only a track number: "01", "1-06",
+# "01-01", "A1", "CD1-06".
+_TRACK_NUMBER_FIELD = re.compile(
+    r"(?:(?:cd|disc|disk)\s*\d+\s*[-.])?[a-d]?\d{1,3}(?:[-.]\d{1,3})?", re.IGNORECASE)
 _SEGMENT_SEPARATOR = re.compile(r"\s+[-–—]\s+")
 _APOSTROPHES = re.compile(r"['‘’`´]")
 _NON_WORD = re.compile(r"[\W_]+")
@@ -110,7 +117,8 @@ def _file_keys(filename):
     any leading track number removed -- which recovers "Money" from both
     "06 - Money.flac" and "Pink Floyd - Dark Side - 06 - Money.flac" without
     reducing "Blood Money" to "Money"."""
-    base = _EXTENSION.sub("", filename.rsplit("\\", 1)[-1]).replace("_", " ")
+    raw = _EXTENSION.sub("", filename.rsplit("\\", 1)[-1])
+    base = raw.replace("_", " ")
     keys = set()
     segments = _SEGMENT_SEPARATOR.split(base)
     for start in range(len(segments)):
@@ -119,6 +127,15 @@ def _file_keys(filename):
         # ("01 - (Remastered)") is seen as such and kept, not reduced to "01".
         for form in (tail, _TRACK_NUMBER.sub("", tail, count=1)):
             keys.add(_normalise(_strip_edition_noise(form)))
+    # Underscore-separated fields ("Radiohead_OK Computer_01_Airbag"): peel the
+    # leading fields only up to a TRACK-NUMBER field. Peeling at every "_" would
+    # reduce "04_Blood_Money" to "Money" -- v1's false positive -- while turning
+    # "_" into spaces alone (above) leaves the artist/album prefix on (measured
+    # 2026-09-23: 2 of 52 good OK Computer folders refused that way).
+    fields = raw.split("_")
+    for i, field in enumerate(fields[:-1]):
+        if _TRACK_NUMBER_FIELD.fullmatch(field.strip()):
+            keys.add(_normalise(_strip_edition_noise(" ".join(fields[i + 1:]))))
     return tuple(k for k in keys if k)
 
 
@@ -242,11 +259,22 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
     """
     if not wanted_tracks:
         return False
+    # Only files of the filetype being matched can cover a wanted track. Names are
+    # compared WITHOUT the extension (below), so a sidecar beside the audio --
+    # "01 One More Time.lrc", ".cue", ".txt" -- scores exactly what its audio file
+    # does, has no length for the duration gate to object to, and the count gate
+    # (album_track_num) never counted it. MEASURED 2026-09-23: with every .flac
+    # correctly rejected on duration, each track of a Discovery folder was
+    # assigned its .lrc instead and the album matched at 1.0.
+    extension = filetype.split(" ")[0].lower()
+    slskd_tracks = [t for t in slskd_tracks
+                    if t["filename"].rsplit(".", 1)[-1].lower() == extension]
+    if not slskd_tracks:
+        return False
     # Titles and filenames are compared in _normalise's form (case, accents,
     # typography and edition noise removed), and WITHOUT the extension: ".flac" is
     # five characters every file shares, which inflated short titles -- "Home" vs
-    # "Hope" scored 0.889. `filetype` no longer enters the comparison; the folder's
-    # extension was already checked by album_track_num.
+    # "Hope" scored 0.889.
     #
     # One set of matchers per candidate file, seq2 bound once, shared by every
     # wanted track.
@@ -258,6 +286,9 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
     # whose best is below the threshold can never be covered, so the album is
     # short — bail immediately, exactly as the old per-track early-out did.
     total_match = 0.0
+    # Tracks whose accepted file(s) were compared on duration -- logged, so a live
+    # run shows whether the gate is doing anything.
+    duration_checked = 0
     edges = []
     # A one-track release has no corroboration. An album must match EVERY title
     # against a folder of exactly the right file count, so a chance fit is
@@ -289,6 +320,8 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
                 track_edges.append(file_idx)
         if best_match < soularr.minimum_match_ratio:
             return False
+        if any(soularr._durations_agree(wanted_track, slskd_tracks[i]) for i in track_edges):
+            duration_checked += 1
         total_match += best_match
         edges.append(track_edges)
     # Distinct-coverage gate: every wanted track must be assignable to its OWN file
@@ -322,7 +355,8 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
             return False
     average_ratio = total_match / len(wanted_tracks)
     logger.info(f"Found match from user: {username} for {len(wanted_tracks)} tracks! Track attributes: {filetype}")
-    logger.info(f"Average sequence match ratio: {average_ratio}")
+    logger.info(f"Average sequence match ratio: {average_ratio} "
+                f"(durations checked {duration_checked}/{len(wanted_tracks)})")
     logger.info("SUCCESSFUL MATCH")
     if match_out is not None:
         match_out["ratio"] = average_ratio

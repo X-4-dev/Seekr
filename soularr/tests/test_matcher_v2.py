@@ -477,3 +477,100 @@ class TestSearchResultLengths:
         album = {"id": 1, "title": "For All", "artistName": "Far East Movement"}
         tracks = [{"title": "For All", "durationSeconds": 222}]
         assert s._collect_candidates(album, tracks, results, "flac", False) == []
+
+
+class TestDurationCoverageIsLogged:
+    """The match log states how many tracks were checked against a duration, so a
+    live run shows whether the gate is actually doing anything (it was idle on
+    about two thirds of candidates until 2bd6e37 filled browse gaps)."""
+
+    def test_success_line_reports_duration_coverage(self, s, caplog):
+        s.minimum_match_ratio = 0.75
+        s.track_duration_tolerance = 10
+        wanted = [{"title": "One", "durationSeconds": 200},
+                  {"title": "Two", "durationSeconds": 180},
+                  {"title": "Three"}]
+        files = [{"filename": "01 - One.flac", "length": 201},
+                 {"filename": "02 - Two.flac"},
+                 {"filename": "03 - Three.flac", "length": 99}]
+        with caplog.at_level("INFO", logger="soularr"):
+            assert s.album_match(wanted, files, "u", "flac", "Album") is True
+        assert "durations checked 1/3" in caplog.text
+
+
+class TestOnlyAudioOfTheFiletypeCanCoverATrack:
+    """
+    MEASURED on the test stack 2026-09-23: a Daft Punk "Discovery" folder with a
+    `.lrc` beside every `.flac` matched a release whose planted durations (30s)
+    no audio file fit. The duration gate rejected every .flac, and each wanted
+    track was then assigned its LYRICS file: v2 compares names without the
+    extension, so "01 One More Time.lrc" scores 1.0, and a sidecar has no length
+    for the gate to object to. The count gate counts audio only, so it never saw
+    them. A wanted track can only be covered by a file of the filetype matched.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _config(self, s):
+        s.minimum_match_ratio = 0.75
+        s.track_duration_tolerance = 10
+
+    def test_sidecars_cannot_stand_in_for_rejected_audio(self, s):
+        wanted = [{"title": "One More Time", "durationSeconds": 30},
+                  {"title": "Aerodynamic", "durationSeconds": 30}]
+        files = [{"filename": "01 One More Time.flac", "length": 320},
+                 {"filename": "01 One More Time.lrc"},
+                 {"filename": "02 Aerodynamic.flac", "length": 207},
+                 {"filename": "02 Aerodynamic.lrc"}]
+        assert s.album_match(wanted, files, "u", "flac 16/44.1", "Discovery") is False
+
+    def test_a_folder_with_sidecars_still_matches_on_its_audio(self, s):
+        wanted = [{"title": "One More Time", "durationSeconds": 320},
+                  {"title": "Aerodynamic", "durationSeconds": 207}]
+        files = [{"filename": "01 One More Time.flac", "length": 320},
+                 {"filename": "01 One More Time.lrc"},
+                 {"filename": "cover.jpg"},
+                 {"filename": "02 Aerodynamic.FLAC", "length": 207}]
+        out = {}
+        assert s.album_match(wanted, files, "u", "flac", "Discovery", match_out=out) is True
+        assert out["ratio"] == pytest.approx(1.0)
+
+    def test_a_short_folder_padded_by_a_sidecar_is_refused(self, s):
+        # Without durations: the audio is one track short, and a same-named .cue
+        # must not make up the difference.
+        wanted = [{"title": "Alpha"}, {"title": "Beta"}]
+        files = [{"filename": "01 Alpha.flac"}, {"filename": "02 Beta.cue"}]
+        assert s.album_match(wanted, files, "u", "flac", "Album") is False
+
+
+class TestLiveNamingPatterns:
+    """File names seen on real peers during the 2026-09-23 test-stack run that v2
+    refused for the right album (OK Computer, 52 good folders)."""
+
+    @pytest.fixture(autouse=True)
+    def _threshold(self, s):
+        s.minimum_match_ratio = 0.75
+
+    @pytest.mark.parametrize("filename", [
+        # Underscore-separated fields. v1 split on "_"; v2 turned "_" into spaces
+        # and peeled only " - " segments, so the artist/album prefix stayed on.
+        "Radiohead_OK Computer_01_Airbag.flac",
+        "Radiohead_OK Computer_01-01_Airbag.flac",
+        # A format/bitrate label is edition noise, not part of the title.
+        "Radiohead - OK Computer - 01 - 01 - Airbag - (FLAC 991 kbps).flac",
+        "01 - Airbag [24-96].flac",
+        "01 - Airbag (24bit).flac",
+    ])
+    def test_matches_airbag(self, s, filename):
+        assert _ratio(s, "Airbag", filename, album="OK Computer") == pytest.approx(1.0)
+
+    def test_underscores_peel_only_up_to_the_track_number(self, s):
+        # Peeling every "_" field would reduce "Blood_Money" to "Money", the v1
+        # false positive; only fields up to the track number go.
+        s.minimum_match_ratio = 0.5
+        raw = s._match_ratio(s._wanted_keys("Money", "Album"), s._file_matchers("04_Blood_Money.flac"))
+        assert raw < 0.95
+        assert _ratio(s, "Blood Money", "04_Blood_Money.flac") == pytest.approx(1.0)
+
+    def test_underscored_title_without_a_number_field_keeps_working(self, s):
+        # Seen in the same run: "02-the_move.flac" (number glued with "-").
+        assert _ratio(s, "The Move", "02-the_move.flac") == pytest.approx(1.0)
