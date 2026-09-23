@@ -1238,6 +1238,13 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
             # grab_list_lock (uncontended, hence behaviour-identical, when inline).
             with soularr.grab_list_lock:
                 grab_list[album_id] = entry
+            # Journal it NOW, not when the driver next drains this admit. From
+            # here slskd holds live transfers for the album, and a kill before
+            # the drain (stop grace expiring, OOM, crash) would leave them
+            # downloading with no journal entry for the next start to resume.
+            # save_grab_list_locked snapshots under grab_list_lock, so this is
+            # safe from a pool thread (import threads already save the same way).
+            soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
             return True
     logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     failed_grab.append(album)
@@ -1281,7 +1288,16 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
         # search runs for tens of seconds, and a stop landing during it would
         # otherwise enqueue downloads the stop pass then has to cancel). A plain
         # pause does not stop an admit already under way; a stop does.
-        if soularr.stop_event.is_set():
+        #
+        # Process shutdown is asked at the same two moments, and matters more:
+        # the stop grace is finite, so a download enqueued after SIGTERM is
+        # likely to be killed before the shutdown path journals it, and the
+        # restarted daemon then cannot know it exists. That orphaned four albums
+        # on store5 (2026-09-23): enqueued 32-51s after the signal, killed at
+        # ~60s, downloaded by slskd with nothing tracking them. Reported as
+        # "stopped" -- nothing was learned about the album, so it records
+        # nothing and hands the claim back.
+        if soularr.stop_event.is_set() or soularr.shutdown_event.is_set():
             return "stopped", album
         if not soularr.search_for_album(album):
             soularr.handle_search_failure(album)
@@ -1290,7 +1306,11 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
         if plan is None:
             return "no_match", album
         plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
-        if soularr.stop_event.is_set():
+        if soularr.stop_event.is_set() or soularr.shutdown_event.is_set():
+            if soularr.shutdown_event.is_set():
+                logger.info(
+                    f"Shutdown requested; not enqueueing {album['artistName']} - "
+                    f"{album['title']} (ID: {album['id']}). It stays wanted.")
             return "stopped", album
         ok = soularr.enqueue_plan(plan, grab_list, failed_grab)
         return ("queued" if ok else "download_fail"), album
