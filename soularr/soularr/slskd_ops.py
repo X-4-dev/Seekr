@@ -610,6 +610,25 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
                     best = (ratio, directory, file_dir)
                 if ratio is not None and ratio >= soularr.STRONG_MATCH_RATIO:
                     break
+        elif track_num == 1 and tracks_info["count"] > 1 and tracks_info["filetype"] != "":
+            # A single inside an ALBUM folder: take its one file, on exact-duration
+            # evidence (matching.pick_single_from_folder). The candidate is a COPY
+            # of the listing holding only that file, so the enqueue downloads the
+            # single and never the album; the cached listing is left whole.
+            files = _with_known_lengths(directory["files"], file_dir, known_lengths)
+            pick = soularr.pick_single_from_folder(
+                tracks[0], files, allowed_filetype, album_title)
+            if pick is not None:
+                single_file, ratio = pick
+                logger.info(
+                    f"Single {tracks[0]['title']!r} found inside album folder "
+                    f"{file_dir!r} ({tracks_info['count']} files) from {username}: "
+                    f"{single_file['filename']!r}, {single_file.get('length')}s against "
+                    f"{tracks[0].get('durationSeconds')}s")
+                if best is None or (ratio or 0) > (best[0] or 0):
+                    best = (ratio, {**directory, "files": [single_file]}, file_dir)
+                if ratio >= soularr.STRONG_MATCH_RATIO:
+                    break
     return _result()
 
 

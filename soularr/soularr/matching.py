@@ -363,6 +363,54 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
     return True
 
 
+# How exactly a single's duration must agree with a file before that file may be
+# taken from inside an ALBUM folder. The user's rule is "exactly"; one second is
+# the rounding gap between sources, not drift -- Seekr's MusicBrainz lengths are
+# rounded to the nearest second (sources/musicbrainz.py) while peers commonly
+# truncate, so one recording can read 248 on one side and 247 on the other.
+SINGLE_FROM_ALBUM_TOLERANCE_S = 1
+
+
+def pick_single_from_folder(wanted_track, slskd_files, filetype, album_title):
+    """The one file in an ALBUM folder that is this single, or None.
+
+    Most singles exist on Soulseek only inside their album (measured
+    2026-09-23: all 88 folders for "Don't Tread On Me" were copies of
+    "Metallica"), and the count gate refuses every one of them. Taking a
+    single track out of an album is only safe on stronger evidence than a
+    whole-album match needs, because nothing else in the folder corroborates
+    it. So a file qualifies only when ALL of these hold:
+
+    - it is of the filetype being matched (no sidecars);
+    - it is not labelled as another recording (the live/demo/remix veto);
+    - its title is a STRONG match (>= STRONG_MATCH_RATIO);
+    - both durations are KNOWN and agree within SINGLE_FROM_ALBUM_TOLERANCE_S.
+      An unknown is no evidence here, unlike everywhere else.
+
+    Returns (file, ratio) for the best-titled qualifying file, or None.
+    """
+    wanted = _positive_seconds(wanted_track.get("durationSeconds"))
+    if wanted is None:
+        return None
+    extension = filetype.split(" ")[0].lower()
+    wanted_keys = soularr._wanted_keys(wanted_track["title"], album_title)
+    best = None
+    for f in slskd_files:
+        if f["filename"].rsplit(".", 1)[-1].lower() != extension:
+            continue
+        found = _positive_seconds(f.get("length"))
+        if found is None or abs(found - wanted) > SINGLE_FROM_ALBUM_TOLERANCE_S:
+            continue
+        if soularr._is_other_recording(soularr._recording_markers(f["filename"]), wanted_keys[0]):
+            continue
+        ratio = soularr._match_ratio(wanted_keys, soularr._file_matchers(f["filename"]))
+        if ratio < STRONG_MATCH_RATIO:
+            continue
+        if best is None or ratio > best[1]:
+            best = (f, ratio)
+    return best
+
+
 def album_track_num(directory):
     files = directory["files"]
     # Lowercase both sides: peer filenames frequently use uppercase extensions
