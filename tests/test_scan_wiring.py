@@ -372,7 +372,12 @@ class SameNamedNarrowingTest(_ScanTestCase):
     def test_the_files_tag_picks_which_same_named_row_the_folder_means(self):
         established = self._artist("Nirvana", source="musicbrainz",
                                    source_id=_MBID, mb_id=_MBID)
-        twin = self._artist("Nirvana", source_id="22")
+        # A namesake, not a duplicate: an id-less twin would now be merged
+        # away after the walk (SameNamedAutoMergeTest), and this test is about
+        # which row the folder BINDS to.
+        twin = self._artist("Nirvana", source="musicbrainz",
+                            source_id=SameNamedAutoMergeTest.OTHER,
+                            mb_id=SameNamedAutoMergeTest.OTHER)
         good = self._album(established, "Bleach", 1989)
         bad = self._album(twin, "Bleach", 1989)
         summary = collectionscan.run_scan(
@@ -397,6 +402,138 @@ class SameNamedNarrowingTest(_ScanTestCase):
         self.assertEqual(summary["stats"].get("artist_dirs_unresolved"), 1)
         self.assertEqual(
             summary["stats"].get("artists_same_named_ambiguous"), 1)
+
+
+class SameNamedAutoMergeTest(_ScanTestCase):
+    """The folder's files name ONE of several same-named rows. The rest go.
+
+    The tags only prove which row the FOLDER belongs to; they say nothing
+    about whether the other row is the same artist. So a twin is merged only
+    when it carries no cross-reference that contradicts the survivor's -- a
+    different MBID is MusicBrainz saying "a different artist of that name".
+    """
+
+    OTHER = "22222222-3333-4444-5555-666666666666"
+
+    def _scan(self, tree, **kw):
+        kw.setdefault("add_artists", False)
+        return collectionscan.run_scan(
+            _FakeRegistry(), self.db, _FakeStorage(tree), **kw)
+
+    def _established(self, name="$uicideboy$", **extra):
+        return self._artist(name, source="musicbrainz", source_id=_MBID,
+                            mb_id=_MBID, **extra)
+
+    def test_an_id_less_twin_is_merged_into_the_row_the_tags_name(self):
+        keep = self._established()
+        twin, _ = self.db.add_local_artist("$uicideboy$")
+        only_on_twin = self._album(twin, "Long Term Effects of Suffering")
+        summary = self._scan({"$uicideboy$": [
+            ("I Want to Die in New Orleans", {"artist_ids": [_MBID]})]})
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertIsNone(self.db.get_artist(twin))
+        self.assertEqual(self.db.get_album(only_on_twin)["artist_id"], keep)
+
+    def test_a_twin_holding_an_id_the_survivor_lacks_hands_it_over(self):
+        keep = self._established()
+        twin = self._artist("$uicideboy$", source_id="4820166",
+                            discogs_id=4820166)
+        summary = self._scan({"$uicideboy$": [
+            ("Stop Staring at the Shadows", {"artist_ids": [_MBID]})]})
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertIsNone(self.db.get_artist(twin))
+        self.assertEqual(self.db.get_artist(keep)["discogs_id"], 4820166)
+
+    def test_a_twin_with_a_different_mbid_is_a_namesake_and_is_kept(self):
+        keep = self._established("Prometheus")
+        twin = self._artist("Prometheus", source="musicbrainz",
+                            source_id=self.OTHER, mb_id=self.OTHER)
+        summary = self._scan({"Prometheus": [
+            ("Spiritual Healing", {"artist_ids": [_MBID]})]})
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertEqual(
+            summary["stats"].get(
+                "artists_auto_merge_refused_conflicting_ids"), 1)
+        self.assertIsNotNone(self.db.get_artist(keep))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_a_conflicting_deezer_id_also_refuses(self):
+        self._established("Miles", deezer_id=1)
+        twin = self._artist("Miles", source="deezer", source_id="2",
+                            deezer_id=2)
+        summary = self._scan({"Miles": [("Album", {"artist_ids": [_MBID]})]})
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_tags_naming_two_of_the_rows_merge_nothing(self):
+        self._established("Nirvana")
+        other = self._artist("Nirvana", source_id="77", discogs_id=77)
+        summary = self._scan({"Nirvana": [
+            ("Bleach", {"artist_ids": [_MBID]}),
+            ("Nevermind", {"artist_ids": ["77"]})]})
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(other))
+
+    def test_two_folders_naming_different_survivors_merge_nothing(self):
+        """Same folded name, two folders, each tagged for a different row:
+        the library holds BOTH artists, so neither row is a duplicate."""
+        a = self._established("Culture Shock")
+        b = self._artist("Culture Shock", source_id="99", discogs_id=99)
+        summary = self._scan({
+            "Culture Shock": [("Onwards", {"artist_ids": [_MBID]})],
+            "CULTURE SHOCK": [("Punk", {"artist_ids": ["99"]})],
+        })
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(a))
+        self.assertIsNotNone(self.db.get_artist(b))
+
+    def test_a_dry_run_merges_nothing_and_says_it_would(self):
+        self._established()
+        twin, _ = self.db.add_local_artist("$uicideboy$")
+        summary = self._scan({"$uicideboy$": [
+            ("Album", {"artist_ids": [_MBID]})]}, dry_run=True)
+        self.assertEqual(
+            summary["stats"].get("artists_auto_merge_dry_run"), 1)
+        self.assertIsNone(summary["stats"].get("artists_auto_merged"))
+        self.assertIsNotNone(self.db.get_artist(twin))
+
+    def test_two_twins_that_contradict_each_other_merge_only_one(self):
+        """Each twin is merged against the survivor AS IT NOW IS, so the
+        second can't slip in an id the first already handed over."""
+        keep = self._established()
+        first = self._artist("$uicideboy$", source_id="5", discogs_id=5)
+        second = self._artist("$uicideboy$", source_id="6", discogs_id=6)
+        summary = self._scan({"$uicideboy$": [
+            ("Album", {"artist_ids": [_MBID]})]})
+        self.assertEqual(summary["stats"].get("artists_auto_merged"), 1)
+        self.assertEqual(
+            summary["stats"].get(
+                "artists_auto_merge_refused_conflicting_ids"), 1)
+        self.assertEqual(self.db.get_artist(keep)["discogs_id"], 5)
+        self.assertIsNone(self.db.get_artist(first))
+        self.assertIsNotNone(self.db.get_artist(second))
+
+    def test_a_row_gone_before_the_merge_pass_is_skipped(self):
+        keep = self._established()
+        twin, _ = self.db.add_local_artist("$uicideboy$")
+        stats: dict = {}
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM artists WHERE id = ?", (twin,))
+        collectionscan._merge_same_named_twins(
+            self.db, [("$uicideboy$", keep, (twin,))], stats=stats)
+        self.assertEqual(stats, {})
+        self.assertIsNotNone(self.db.get_artist(keep))
+
+    def test_a_refused_merge_does_not_fail_the_scan(self):
+        keep = self._established()
+        twin, _ = self.db.add_local_artist("$uicideboy$")
+        with patch.object(self.db, "merge_artists",
+                          side_effect=RuntimeError("raced a sync")):
+            summary = self._scan({"$uicideboy$": [
+                ("Album", {"artist_ids": [_MBID]})]})
+        self.assertEqual(summary["stats"].get("artists_auto_merge_failed"), 1)
+        self.assertIsNotNone(self.db.get_artist(twin))
+        self.assertIsNotNone(self.db.get_artist(keep))
 
 
 class TagIdentityOverrideTest(_ScanTestCase):
