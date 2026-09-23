@@ -517,6 +517,11 @@ def _dir_name_matches_album(file_dir, album_title):
     return present / len(tokens) >= 0.5
 
 
+def _tally(match_out, key, n):
+    if match_out is not None and n:
+        match_out[key] = match_out.get(key, 0) + n
+
+
 def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False, match_out=None):
     """
     Does the actual match checking on a single disk/album.
@@ -526,21 +531,29 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
 
     match_out (optional dict): forwarded to album_match, which writes the average
     match ratio into it on a successful match so callers can record match quality.
+    Also receives "examined" (folders fetched and looked at) and "unreadable"
+    (candidate folders that could not be fetched: a failed or negative-cached
+    browse, or a sidelined peer), so a no-match can be told apart from a match
+    nobody could check -- see search._folders_unreadable.
     """
     logger.debug(f"Current broken users {soularr.broken_user}")
+    candidates = [d for d in file_dirs
+                  if not (prefilter_dirs and not soularr._dir_name_matches_album(d, album_title))]
     with soularr.folder_cache_lock:
         if username in soularr.broken_user:
+            _tally(match_out, "unreadable", len(candidates))
             return False, {}, ""
-    for file_dir in file_dirs:
-        if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
-            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
-            continue
+    for index, file_dir in enumerate(candidates):
         status, directory = soularr.get_or_fetch_directory(username, file_dir)
         if status == "broken":
+            # This folder and every one after it go unread: the peer is sidelined.
+            _tally(match_out, "unreadable", len(candidates) - index)
             return False, {}, ""
         if status == "skip":
             # Folder already known-bad (500) or otherwise unusable; move on.
+            _tally(match_out, "unreadable", 1)
             continue
+        _tally(match_out, "examined", 1)
         if status == "cached":
             logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
         # Cached directories are shared read-only: matching only reads them and

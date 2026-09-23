@@ -531,6 +531,56 @@ def _release_reservations(usernames):
             soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
 
 
+# _match_album's answer when an album found no candidate but could not have: most
+# of its candidate folders never loaded. Not a plan and not None (a miss), so no
+# caller can mistake it for either. See _folders_unreadable.
+FOLDERS_UNREADABLE = "folders_unreadable"
+
+# Per album id: {"examined": n, "unreadable": m} over every check_for_match of the
+# CURRENT match attempt. Filled by _collect_candidates (possibly from several peer
+# threads, hence the lock), reset at the top of each attempt, read at its miss.
+_read_stats = {}
+_read_stats_lock = threading.Lock()
+
+
+def _reset_read_stats(album_id):
+    with _read_stats_lock:
+        _read_stats.pop(album_id, None)
+
+
+def _note_read_stats(album_id, match_out):
+    examined = match_out.get("examined", 0)
+    unreadable = match_out.get("unreadable", 0)
+    if not (examined or unreadable):
+        return
+    with _read_stats_lock:
+        stats = _read_stats.setdefault(album_id, {"examined": 0, "unreadable": 0})
+        stats["examined"] += examined
+        stats["unreadable"] += unreadable
+
+
+def _folders_unreadable(album_id):
+    """True when this attempt's no-match was never established: more candidate
+    folders failed to load than were actually looked at. Pops the attempt's stats.
+
+    A no-match is charged as a search failure, and max_search_failures of those
+    un-want the album. MEASURED 2026-09-23 on the test stack: with slskd 500'ing
+    most folder browses, "The Fat of the Land" took two of its three strikes
+    without any of its folders being read -- the same folders, fetched a minute
+    later one at a time, gave 35 matches. "Could not look" must not become "is
+    not there" (the substrate defect pattern this codebase keeps meeting).
+
+    The bar is a majority, not "any failure": a few 500s among many folders read
+    are routine, and requiring zero would mean a genuinely absent album is never
+    given up on while slskd has an off day.
+    """
+    with _read_stats_lock:
+        stats = _read_stats.pop(album_id, None)
+    if not stats:
+        return False
+    return stats["unreadable"] > stats["examined"]
+
+
 def _collect_candidates(album, tracks, results, allowed_filetype, prefilter_dirs):
     """
     Run check_for_match for every eligible peer in `results` and return the list of
@@ -568,6 +618,7 @@ def _collect_candidates(album, tracks, results, allowed_filetype, prefilter_dirs
         found, directory, file_dir = soularr.check_for_match(
             tracks, allowed_filetype, file_dirs, username, album["title"], prefilter_dirs, match_out=match_out
         )
+        _note_read_stats(album["id"], match_out)
         if found:
             return (username, directory, file_dir, match_out.get("ratio"))
         return None
@@ -870,6 +921,7 @@ def find_download(album, grab_list, results=None, record_outcome=True):
     prefilter_dirs = results is not None
     results = soularr.search_cache[album_id] if results is None else results
     media = album["media"]
+    _reset_read_stats(album_id)
     # Flatten all tracks from all media for the single-album path
     all_tracks = [track for medium in media for track in medium["tracks"]]
     for allowed_filetype in soularr.allowed_filetypes:
@@ -899,7 +951,17 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # on the batch path needs the release or user_load only ever grows.
                 "reserved_users": match_info.get("reserved_users", []),
             }
+            _reset_read_stats(album_id)
             return True
+    if _folders_unreadable(album_id) and record_outcome:
+        # Not established: most candidate folders never loaded. Recorded as
+        # nothing -- the batch tail treats this album like any search-time
+        # no-match (it is in failed_grab before monitoring), which it never
+        # re-processes.
+        logger.warning(
+            f"No match for {album['title']} - {album['artistName']}, but most of its "
+            f"candidate folders could not be read; not counting it as a search failure.")
+        return False
     logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
     # Search returned responses but no candidate file satisfied any allowed
     # quality — distinct from a search that found nothing (search_failed). Skipped
@@ -955,6 +1017,7 @@ def _match_album(album, results=None, record_outcome=True):
     prefilter_dirs = results is not None
     results = soularr.search_cache[album_id] if results is None else results
     media = album["media"]
+    _reset_read_stats(album_id)
     all_tracks = [track for medium in media for track in medium["tracks"]]
     is_multi = len(media) > 1
 
@@ -997,12 +1060,18 @@ def _match_album(album, results=None, record_outcome=True):
             filetype_plans.append({"filetype": allowed_filetype, "single": single, "multi": disks})
 
     if not filetype_plans:
+        if _folders_unreadable(album_id) and record_outcome:
+            logger.warning(
+                f"No match for {album['title']} - {album['artistName']}, but most of its "
+                f"candidate folders could not be read; not counting it as a search failure.")
+            return FOLDERS_UNREADABLE
         logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
         if record_outcome:
             soularr.stats_record_wanted(album, "no_match")
             soularr.account_failed_album(album)
         return None
 
+    _reset_read_stats(album_id)
     return {
         "album": album,
         "album_id": album_id,
@@ -1303,6 +1372,8 @@ def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
             soularr.handle_search_failure(album)
             return "failed_search", album
         plan = soularr._match_album(album)
+        if plan is soularr.FOLDERS_UNREADABLE:
+            return "unreadable", album
         if plan is None:
             return "no_match", album
         plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
@@ -1342,6 +1413,9 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         admitted. Recorded as NOTHING -- see below.
       - stopped: the operator stopped the stack mid-admission. Also NOTHING,
         for the same reason; the release below hands the album straight back.
+      - unreadable: no candidate matched, but most candidate folders could not
+        be fetched (search._folders_unreadable). NOTHING: a miss nobody could
+        check is not evidence the album is absent.
       - failed_grab (worker crash): record + account as a miss.
     """
     if outcome == "queued":
@@ -1362,7 +1436,7 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     # "abandoned" is harmless to include: _abandon has already dropped the local
     # hold, so release_if_held finds nothing and makes no call.
     soularr.claims.release_if_held([album["id"]])
-    if outcome in ("abandoned", "stopped"):
+    if outcome in ("abandoned", "stopped", "unreadable"):
         # Deliberately accounted as nothing at all: no failed_grab, no
         # no_match_ids, no account_failed_album. Nothing was learned about
         # whether the album is obtainable, only that this stack lost contact
