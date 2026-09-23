@@ -201,6 +201,39 @@ class ClaimTest(_QueueFixture):
         self.assertNotIn(first[0]["id"], [a["id"] for a in second])
 
 
+class ClaimExcludeTest(_QueueFixture):
+    """A worker can name albums it will not work right now.
+
+    MEASURED on the test stack 2026-09-23: a stack whose albums had all been
+    refused this cycle claimed the same five every poll, could not work them,
+    held the leases until its heartbeat dropped them (~3 min), and claimed them
+    straight back -- hiding them from every other stack for most of each
+    cycle and crowding out work it COULD have done. Excluding them at the
+    source ends the churn and leaves them to the rest of the fleet.
+    """
+
+    def test_excluded_albums_are_not_offered(self):
+        got = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL,
+                                          exclude=[self.alpha1])
+        self.assertEqual([a["id"] for a in got], [self.alpha2, self.beta1])
+
+    def test_the_limit_is_filled_from_beyond_the_excluded(self):
+        got = self.db.claim_wanted_albums("w1", limit=1, ttl_seconds=_TTL,
+                                          exclude=[self.alpha1, self.alpha2])
+        self.assertEqual([a["id"] for a in got], [self.beta1])
+
+    def test_excluded_albums_are_not_leased(self):
+        self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL,
+                                    exclude=[self.alpha1])
+        got = self.db.claim_wanted_albums("w2", limit=3, ttl_seconds=_TTL)
+        self.assertEqual([a["id"] for a in got], [self.alpha1])
+
+    def test_an_empty_exclude_is_the_ordinary_claim(self):
+        got = self.db.claim_wanted_albums("w1", limit=3, ttl_seconds=_TTL, exclude=[])
+        self.assertEqual([a["id"] for a in got],
+                         [self.alpha1, self.alpha2, self.beta1])
+
+
 class ClaimPayloadContractTest(_QueueFixture):
     """A claimed album must be the SAME SHAPE as one from GET /wanted.
 
@@ -368,6 +401,20 @@ class QueryPlanTest(_QueueFixture):
         it stops using idx_artists_normalized_name it degrades into an
         artist-table scan per candidate album."""
         self.assertIn("idx_artists_normalized_name", self._plan())
+
+    def test_the_exclude_variant_keeps_the_same_indexes(self):
+        """The exclude form is a separate string (the pinned one above is left
+        untouched); it must not lose what the base query relies on."""
+        import db as db_module
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "EXPLAIN QUERY PLAN " + db_module._claim_select_sql(exclude_count=3),
+                (0, "w", 0, 1, 2, 3, 5),
+            ).fetchall()
+        plan = " | ".join(" ".join(str(c) for c in tuple(r)) for r in rows)
+        for alias in ("SCAN al", "SCAN ar", "SCAN a2", "SCAN ar2", "SCAN c"):
+            self.assertNotIn(alias, plan, f"{alias} in plan: {plan}")
+        self.assertIn("idx_albums_wanted", plan)
 
     def _resume_plan(self, n=3) -> str:
         """The RESUME query's plan, from the real string too.
@@ -647,6 +694,22 @@ class ClaimApiTest(_QueueFixture):
         body = r.json()
         self.assertEqual(len(body["albums"]), 2)
         self.assertGreater(body["ttl_seconds"], 0)
+
+    def test_claim_honours_exclude(self):
+        r = self.client.post("/wanted/claim",
+                             json={"worker": "w1", "limit": 3, "exclude": [self.alpha1]})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(self.alpha1, [a["id"] for a in r.json()["albums"]])
+
+    def test_claim_without_exclude_still_works(self):
+        """Older workers never send the field."""
+        r = self.client.post("/wanted/claim", json={"worker": "w1", "limit": 3})
+        self.assertEqual(len(r.json()["albums"]), 3)
+
+    def test_claim_bounds_the_exclude_list(self):
+        r = self.client.post("/wanted/claim",
+                             json={"worker": "w1", "limit": 1, "exclude": list(range(5001))})
+        self.assertEqual(r.status_code, 422)
 
     def test_claim_rejects_a_blank_worker(self):
         """An unnamed worker would share one identity with every other unnamed

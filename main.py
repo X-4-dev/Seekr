@@ -2091,6 +2091,10 @@ class ClaimRequest(BaseModel):
     """
     worker: str = Field(min_length=1, max_length=128)
     limit: int = Field(ge=1, le=500)
+    # Albums the worker will not work right now (refused this cycle). Neither
+    # offered nor leased, so the fleet can have them. Optional: older workers
+    # never send it. Bounded like every other list this API takes.
+    exclude: list[int] = Field(default_factory=list, max_length=5000)
 
 
 class ClaimIdsRequest(BaseModel):
@@ -2124,7 +2128,8 @@ def claim_wanted(req: ClaimRequest):
     # asserted, not authenticated (design D6).
     db.touch_worker(req.worker)
     albums = db.claim_wanted_albums(
-        req.worker, req.limit, ttl_seconds=CLAIM_TTL_SECONDS)
+        req.worker, req.limit, ttl_seconds=CLAIM_TTL_SECONDS,
+        exclude=req.exclude)
     return {"albums": [_clean_album(a) for a in albums],
             "ttl_seconds": CLAIM_TTL_SECONDS}
 
