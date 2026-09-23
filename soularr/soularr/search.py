@@ -998,10 +998,6 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # fall back to an empty year rather than crashing the whole run.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
-                # Tier A: the importer resolves this to release ids for
-                # `beet --search-id`. Seekr sends it on every claimed album; until
-                # it was copied here no grab entry carried it, so tier A never ran.
-                "mb_release_group_id": album.get("mb_release_group_id"),
                 # Recorded for the statistics page. track_count is the wanted
                 # track total; match_ratio is the selected peer's average fuzzy
                 # match (None if matching was bypassed/unavailable).
@@ -1360,10 +1356,6 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
                 # releaseDate may be absent or null for some Seekr records.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
-                # Tier A: the importer resolves this to release ids for
-                # `beet --search-id`. Seekr sends it on every claimed album; until
-                # it was copied here no grab entry carried it, so tier A never ran.
-                "mb_release_group_id": album.get("mb_release_group_id"),
                 "track_count": plan["track_count"],
                 "match_ratio": match_info.get("ratio"),
                 # Windowed extras (additive; ignored by the importer and the batch path).

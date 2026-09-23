@@ -1,6 +1,5 @@
 """
-A single taken from an album folder is retagged as the single before beets sees it;
-and the release-group id reaches the importer so tier A can pin beets at all.
+A single taken from an album folder is retagged as the single before beets sees it.
 
 MEASURED 2026-09-23 on the test stack, on copies of seven singles taken from album
 folders (all correct recordings, lengths within 1.2s): as downloaded, beets
@@ -10,10 +9,6 @@ album / albumartist / track+disc 1-of-1 alone imported 3 of 7 ("Lazarus" scored
 number, year). Also clearing the album-level facts and setting the single's year
 imported 7 of 7, each into EXACTLY the release Seekr wanted (four MusicBrainz
 release groups, three Discogs release ids).
-
-Tier A (beet --search-id from the release group) had never fired anywhere: Seekr
-sends mb_release_group_id on every claimed album, but no grab entry carried it,
-so importer.py's album_data.get("mb_release_group_id") was always None.
 """
 import os
 import wave
@@ -99,10 +94,8 @@ class TestImporterRetagsBeforeBeets:
         calls = []
         monkeypatch.setattr(s, "retag_single_from_album",
                             lambda folder, ad: calls.append(("retag", folder)) or 1)
-        monkeypatch.setattr(s, "resolve_release_ids",
-                            lambda rgid: calls.append(("resolve", rgid)) or [])
         monkeypatch.setattr(s, "beets_import_album",
-                            lambda folder, search_ids=None: calls.append(("beets", folder)) or "imported")
+                            lambda folder: calls.append(("beets", folder)) or "imported")
         monkeypatch.setattr(s.importer, "_drop_from_wanted", lambda ad, why: None)
         monkeypatch.setattr(s, "stats_record_grab", lambda *a, **k: None)
         monkeypatch.setattr(s, "clear_search_denylist_entry", lambda aid: None)
@@ -132,11 +125,6 @@ class TestImporterRetagsBeforeBeets:
         monkeypatch.setattr(s, "retag_single_from_album", boom)
         s._import_with_beets(_single(), str(tmp_path), "single")
         assert "beets" in [c[0] for c in calls]
-
-    def test_the_release_group_reaches_tier_a(self, s, monkeypatch, tmp_path):
-        calls = self._wire(s, monkeypatch)
-        s._import_with_beets(_single(mb_release_group_id="rg-1"), str(tmp_path), "single")
-        assert ("resolve", "rg-1") in calls
 
 
 class TestDownloadsAreFlagged:
@@ -180,26 +168,3 @@ class TestDownloadsAreFlagged:
                                           ("d",), "u", "Song", match_out={})
         assert found and got.get("single_from_album") is True
         assert "single_from_album" not in folder
-
-
-class TestGrabEntryCarriesTheReleaseGroup:
-    def test_find_download(self, s, monkeypatch):
-        monkeypatch.setattr(s, "allowed_filetypes", ["flac"])
-        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (True, [{"filename": "f"}]))
-        s.search_cache[5] = {}
-        grab = {}
-        album = {"id": 5, "title": "T", "artistName": "A", "mb_release_group_id": "rg-5",
-                 "media": [{"mediumNumber": 1, "tracks": [{"title": "x"}]}]}
-        assert s.find_download(album, grab) is True
-        assert grab[5]["mb_release_group_id"] == "rg-5"
-
-    def test_enqueue_plan(self, s, monkeypatch):
-        monkeypatch.setattr(s, "_enqueue_single",
-                            lambda *a, **k: (True, [{"filename": "f"}], ["u"]))
-        album = {"id": 6, "title": "T", "artistName": "A", "mb_release_group_id": "rg-6"}
-        plan = {"album": album, "album_id": 6, "track_count": 1,
-                "filetypes": [{"filetype": "flac", "single": [("u", {}, "d", 1.0, 1, True)],
-                               "multi": None}]}
-        grab = {}
-        assert s.enqueue_plan(plan, grab, []) is True
-        assert grab[6]["mb_release_group_id"] == "rg-6"

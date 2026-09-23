@@ -1570,7 +1570,6 @@ class TestDiscardedAccounting:
         seen = {"parked": [], "recorded": [], "dropped": [], "cleared": []}
         monkeypatch.setattr(s, "beets_import_album",
                             lambda *a, **kw: outcome)
-        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
         monkeypatch.setattr(s, "park_album_for_review",
                             lambda *a: seen["parked"].append(a) or "/review/A")
         monkeypatch.setattr(s.importer, "_drop_from_wanted",
@@ -1630,7 +1629,6 @@ class TestNoDiscardSentinel:
             lambda *a, **kw: seen.update(
                 present=os.path.exists(
                     os.path.join(str(staging), ".no-discard"))) or outcome)
-        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
         monkeypatch.setattr(s, "park_album_for_review", lambda *a: str(staging))
         monkeypatch.setattr(s.importer, "_drop_from_wanted", lambda *a: True)
         monkeypatch.setattr(s, "stats_record_grab", lambda *a, **kw: None)
@@ -1667,7 +1665,6 @@ class TestNoDiscardSentinel:
         album = _discard_album(files=[
             {"filename": "01.flac", "import_path": "x", "beets_consumed": True},
         ])
-        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **kw: [])
 
         def _boom(*a, **kw):
             raise RuntimeError("beets died mid-import")

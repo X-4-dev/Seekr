@@ -20,66 +20,9 @@ import logging
 import threading
 from datetime import datetime
 
-import requests
-
 import soularr
 
-# Tier A: how many of a release group's member releases to hand beets. A popular
-# group carries 50+ editions. Each is a free local lookup, but every one still
-# costs a distance computation and beets holds them all in memory while ranking.
-TIER_A_MAX_RELEASES = 25
-
-# The release-group resolution is a local mirror call, so it should be fast or
-# not happen at all: tier A is additive and must never delay an import that would
-# otherwise have run.
-TIER_A_TIMEOUT = 10
-
-
 logger = logging.getLogger("soularr")
-
-
-def resolve_release_ids(release_group_id):
-    """Member release MBIDs for a release group, or [] if unavailable.
-
-    Seekr stores a release GROUP id; `beet --search-id` needs RELEASE ids --
-    `album_for_id` calls `get_release`, so a group id 404s and yields None,
-    silently, as "no candidates". That is indistinguishable from a weak match and
-    parks the album, which is why this resolution step is not optional.
-
-    Returns [] for every failure -- no host configured, empty group, transport
-    error, bad status. Tier A is additive: it must never be able to block an
-    import that would otherwise have worked, so every failure degrades to the
-    normal search path rather than raising.
-    """
-    if not release_group_id:
-        return []
-    host = (soularr.musicbrainz_host or "").strip()
-    if not host:
-        # No mirror to resolve against. Doing this over the public API would
-        # spend exactly the request tier A exists to save.
-        return []
-    url = f"http://{host}/ws/2/release-group/{release_group_id}"
-    try:
-        resp = requests.get(
-            url,
-            params={"inc": "releases", "fmt": "json"},
-            timeout=TIER_A_TIMEOUT,
-        )
-        resp.raise_for_status()
-        releases = resp.json().get("releases") or []
-    except Exception:
-        logger.debug(
-            "tier A: could not resolve release group %s; falling back to the "
-            "search path", release_group_id, exc_info=True,
-        )
-        return []
-    ids = [r["id"] for r in releases if isinstance(r, dict) and r.get("id")]
-    if len(ids) > TIER_A_MAX_RELEASES:
-        logger.debug(
-            "tier A: release group %s has %d releases; using the first %d",
-            release_group_id, len(ids), TIER_A_MAX_RELEASES,
-        )
-    return ids[:TIER_A_MAX_RELEASES]
 
 
 # Serialises `beet import` invocations across import threads. The monitor launches
@@ -116,29 +59,9 @@ BEETS_BATCH_MAX = 8
 
 
 def _take_batch(queue):
-    """The leading slice of `queue` that may share one `beet import` process.
-
-    beets applies `--search-id` as SESSION config to EVERY task in the run
-    (beets/importer/stages.py:153: "Currently all the IDs are passed onto the
-    tasks directly"). So an ID-directed album cannot ride along with others --
-    its release ids would be offered as candidates for their albums too, and
-    beets would rank them and could match one confidently against the wrong
-    record.
-
-    Hence: an entry carrying search_ids is imported ALONE, and otherwise batching
-    is unchanged. The cost is one beets startup (~0.9s measured) for that album
-    instead of a share of one; the alternative is silently wrong matches.
-    """
-    if not queue:
-        return []
-    if queue[0].search_ids:
-        return queue[:1]
-    batch = []
-    for entry in queue[:BEETS_BATCH_MAX]:
-        if entry.search_ids:
-            break
-        batch.append(entry)
-    return batch
+    """The leading slice of `queue` that may share one `beet import` process:
+    up to BEETS_BATCH_MAX albums."""
+    return list(queue[:BEETS_BATCH_MAX])
 
 
 class _PendingImport:
@@ -154,9 +77,9 @@ class _PendingImport:
     a discarded album from an imported one, since both leave staging empty.
     """
 
-    __slots__ = ("folder", "done", "error", "tag", "search_ids", "discarded")
+    __slots__ = ("folder", "done", "error", "tag", "discarded")
 
-    def __init__(self, folder, search_ids=None):
+    def __init__(self, folder):
         self.folder = folder
         self.done = threading.Event()
         self.error = None
@@ -167,9 +90,6 @@ class _PendingImport:
         # is the same signal a successful import leaves -- this is what tells
         # them apart.
         self.discarded = None
-        # Tier A: release MBIDs to hand `beet --search-id`. An entry carrying
-        # these MUST be imported alone -- see _take_batch.
-        self.search_ids = list(search_ids or [])
 
 # Image-baked beets config (copied in by the Dockerfile). The wrapper seeds it into
 # beets_config_dir on demand so `beet` always runs against a configured dir even
@@ -829,17 +749,6 @@ def _invoke_beets(entries, config_dir, budget=None):
     if overlay:
         cmd += ["-c", overlay]
     cmd += ["import", "-q", "-l", log_path]
-    # Tier A. _take_batch guarantees an ID-directed album is alone in its batch,
-    # because beets applies these to EVERY task in the run -- so `entries` is a
-    # single album whenever search_ids is non-empty.
-    search_ids = entries[0].search_ids if len(entries) == 1 else []
-    for mbid in search_ids:
-        cmd += ["--search-id", mbid]
-    if search_ids:
-        logger.info(
-            "beets: tier A -- offering %d release id(s) for %s; no MusicBrainz "
-            "search will be issued for it", len(search_ids), folders[0],
-        )
     cmd += folders
     env = {**os.environ, "BEETSDIR": config_dir}
     timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
@@ -1504,7 +1413,7 @@ def _run_beets_single(entry, config_dir, deadline=None):
     entry.done.set()
 
 
-def beets_import_album(staging_folder, search_ids=None):
+def beets_import_album(staging_folder):
     """
     Run `beet import -q` on `staging_folder` and classify the outcome.
 
@@ -1551,7 +1460,7 @@ def beets_import_album(staging_folder, search_ids=None):
     soularr.discard_preflight(config_dir)
     soularr.config_drift_preflight(config_dir)
 
-    entry = _PendingImport(staging_folder, search_ids=search_ids)
+    entry = _PendingImport(staging_folder)
     with _batch_lock:
         _batch_queue.append(entry)
     # Loop because a queue deeper than BEETS_BATCH_MAX means the batch this thread
