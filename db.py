@@ -307,7 +307,7 @@ _WANTED_ORDER_BY = """
                  al.added_at ASC, al.year ASC, al.title ASC
 """
 
-def _claim_select_sql(id_count: int = 0) -> str:
+def _claim_select_sql(id_count: int = 0, exclude_count: int = 0) -> str:
     """The claim SELECT, optionally narrowed to specific album ids.
 
     ONE string with one optional predicate, rather than two SQL statements: the
@@ -328,8 +328,18 @@ def _claim_select_sql(id_count: int = 0) -> str:
 
     (The resume form takes `worker` twice: once to let this worker past its OWN
     live claim, once for the collision guard's `c2.worker <> ?`.)
+
+    `exclude_count` > 0 (ordinary path only) adds `AND al.id NOT IN (?, ...)`:
+    albums the worker has said it will not work right now. Parameters then:
+        now_epoch, worker, now_epoch, *excluded_ids, limit
+    Without it the string is exactly CLAIM_SELECT_SQL, whose plan is pinned.
     """
     body = _CLAIM_SELECT_BODY
+    if id_count <= 0 and exclude_count > 0:
+        placeholders = ", ".join("?" for _ in range(exclude_count))
+        return (body.replace("/*OWN_CLAIM_FILTER*/", "")
+                + f"\n                  AND al.id NOT IN ({placeholders})"
+                + f"\n{_WANTED_ORDER_BY}                LIMIT ?\n")
     if id_count <= 0:
         return (body.replace("/*OWN_CLAIM_FILTER*/", "")
                 + f"\n{_WANTED_ORDER_BY}                LIMIT ?\n")
@@ -3879,8 +3889,13 @@ class Database:
 
     def claim_wanted_albums(
         self, worker: str, limit: int, ttl_seconds: int = 600,
+        exclude: Optional[list[int]] = None,
     ) -> list[dict]:
         """Lease up to `limit` wanted albums to `worker`, in wanted order.
+
+        `exclude`: album ids the worker will not work right now (it has already
+        refused them this cycle). They are neither offered nor leased, so the
+        rest of the fleet can have them and `limit` is filled from beyond them.
 
         Selection and insertion happen in ONE write transaction: the select
         alone would be a race, and album_claims' primary key is what makes the
@@ -3896,11 +3911,14 @@ class Database:
         now = _now()
         now_epoch = _epoch_now()
         expires = now_epoch + ttl_seconds
+        excluded = sorted({int(i) for i in (exclude or [])})
+        if excluded:
+            sql = _claim_select_sql(exclude_count=len(excluded))
+            params = (now_epoch, worker, now_epoch, *excluded, limit)
+        else:
+            sql, params = CLAIM_SELECT_SQL, (now_epoch, worker, now_epoch, limit)
         with self._tx() as conn:
-            rows = conn.execute(
-                CLAIM_SELECT_SQL,
-                (now_epoch, worker, now_epoch, limit),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
             if not rows:
                 return []
             conn.executemany(

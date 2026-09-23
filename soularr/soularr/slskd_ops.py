@@ -531,6 +531,11 @@ def _with_known_lengths(files, file_dir, known_lengths):
     return filled
 
 
+def _tally(match_out, key, n):
+    if match_out is not None and n:
+        match_out[key] = match_out.get(key, 0) + n
+
+
 def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False, match_out=None,
                     known_lengths=None):
     """
@@ -545,6 +550,10 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
 
     match_out (optional dict): receives the average match ratio of the folder
     returned, on a successful match, so callers can rank and record match quality.
+    Also receives "examined" (folders fetched and looked at) and "unreadable"
+    (candidate folders that could not be fetched: a failed or negative-cached
+    browse, or a sidelined peer), so a no-match can be told apart from a match
+    nobody could check -- see search._folders_unreadable.
 
     Returns the peer's BEST matching folder, not its first: a peer holding the
     album twice -- a mislabelled folder listed first, the clean rip second -- was
@@ -553,8 +562,15 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
     browse and nothing can beat strong by enough to matter to the ranking.
     """
     logger.debug(f"Current broken users {soularr.broken_user}")
+    candidates = []
+    for file_dir in file_dirs:
+        if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
+            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
+            continue
+        candidates.append(file_dir)
     with soularr.folder_cache_lock:
         if username in soularr.broken_user:
+            _tally(match_out, "unreadable", len(candidates))
             return False, {}, ""
     best = None  # (ratio, directory, file_dir)
 
@@ -565,18 +581,19 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
             match_out["ratio"] = best[0]
         return True, best[1], best[2]
 
-    for file_dir in file_dirs:
-        if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
-            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
-            continue
+    for index, file_dir in enumerate(candidates):
         status, directory = soularr.get_or_fetch_directory(username, file_dir)
         if status == "broken":
-            # The peer is sidelined from here on, but a folder already matched was
-            # fetched and scored before that; it is still a real candidate.
+            # This folder and every one after it go unread: the peer is sidelined.
+            # A folder already matched was fetched and scored before that, and is
+            # still a real candidate.
+            _tally(match_out, "unreadable", len(candidates) - index)
             return _result()
         if status == "skip":
             # Folder already known-bad (500) or otherwise unusable; move on.
+            _tally(match_out, "unreadable", 1)
             continue
+        _tally(match_out, "examined", 1)
         if status == "cached":
             logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
         # Cached directories are shared read-only: matching only reads them and

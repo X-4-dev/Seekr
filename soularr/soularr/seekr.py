@@ -235,7 +235,11 @@ def get_records(raise_on_error=False) -> list:
     return records
 
 
-def claim_records(limit, raise_on_error=False) -> list:
+# Seekr's bound on ClaimRequest.exclude (main.py).
+CLAIM_EXCLUDE_MAX = 5000
+
+
+def claim_records(limit, raise_on_error=False, exclude=None) -> list:
     """Lease up to `limit` wanted albums from Seekr for this worker.
 
     Replaces get_records' fetch-everything model: with more than one stack
@@ -251,11 +255,18 @@ def claim_records(limit, raise_on_error=False) -> list:
     result -- under claiming, empty is ALSO the normal answer when other
     workers hold everything, so a caller that evicts state on empty needs the
     distinction MORE than it did before, not less.
+
+    `exclude`: album ids this stack will not work right now (refused this
+    cycle), so Seekr neither offers nor leases them. Sent only when non-empty,
+    keeping the payload byte-identical for everything else; a Seekr too old to
+    know the field ignores it, and backlog.claim_on_demand copes with that.
     """
     if limit <= 0:
         return []
     url = soularr.seekr_host_url.rstrip("/") + "/wanted/claim"
     payload = {"worker": soularr.worker_name, "limit": limit}
+    if exclude:
+        payload["exclude"] = sorted(exclude)[:CLAIM_EXCLUDE_MAX]
     try:
         response = requests.post(
             url, headers=_seekr_headers(), json=payload, timeout=30)

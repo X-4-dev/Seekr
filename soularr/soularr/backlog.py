@@ -228,16 +228,22 @@ def _log_paused_skip():
     )
 
 
-def _claim_tracked(limit):
+def _claim_tracked(limit, exclude=None):
     """Claim up to `limit` albums and start holding them. Returns the records.
 
     The track has to happen here, immediately and unconditionally over the whole
     response: every album in it is leased to this stack the moment Seekr answers,
     so anything not tracked is a lease nothing will ever renew OR release.
+
+    `exclude` is passed only when non-empty, so the ordinary call stays
+    claim_records(limit).
     """
     if limit <= 0:
         return []
-    claimed = soularr.claim_records(limit)
+    if exclude:
+        claimed = soularr.claim_records(limit, exclude=exclude)
+    else:
+        claimed = soularr.claim_records(limit)
     claims.track([a["id"] for a in claimed if a.get("id") is not None])
     return claimed
 
@@ -303,18 +309,31 @@ def claim_on_demand(backlog, grab_list, no_match_ids, failed_grab):
         # again. Backing off here would reintroduce a fixed refill interval by
         # the back door.
         return 0
-    claimed = _claim_tracked(limit)
+    # Albums refused THIS cycle (no match, failed grab). This stack will not work
+    # them until the refresher's _resolve_stale_failures clears them, so asking
+    # for them only produces a lease nobody works. MEASURED 2026-09-23: five such
+    # albums were claimed every poll, held idle until the heartbeat dropped them
+    # ~3 min later, and claimed straight back -- hidden from the fleet meanwhile.
+    accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
+        lambda: {album["id"] for album in list(failed_grab)}
+    )
+    claimed = _claim_tracked(limit, exclude=accounted)
     if not claimed:
         _last_empty_claim_at = now
         return 0
     _last_empty_claim_at = None
     with soularr.grab_list_lock:
         in_flight_ids = set(grab_list)
-    accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
-        lambda: {album["id"] for album in list(failed_grab)}
-    )
     added = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
     _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted)
+    # A Seekr that predates `exclude` hands them back anyway. Release them now
+    # rather than leaving them to the heartbeat, and if that was all it offered,
+    # back off exactly as for an empty claim -- or the next poll asks again.
+    refused = {a["id"] for a in claimed if a.get("id") is not None} & accounted
+    if refused:
+        claims.release_if_held(refused)
+        if not added:
+            _last_empty_claim_at = now
     if added:
         logger.info(
             f"Claimed {added} album(s) on demand; {len(backlog)} pending.")
