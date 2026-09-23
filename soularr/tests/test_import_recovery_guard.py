@@ -277,14 +277,13 @@ class TestBeetsConsumedPrecondition:
         s.processed_dir = str(tmp_path / "done")
         s.needs_review_dir = str(tmp_path / "review")
 
-        def _import(folder, search_ids=None):
+        def _import(folder):
             seen["flag_at_import_time"] = album.get("beets_import_started")
             # A hard beets failure propagates (that is the documented contract),
             # which is also the crash this flag exists to survive — so raising
             # here proves the flag is set on the way IN, not on a clean exit.
             raise RuntimeError("beets died mid-import")
         monkeypatch.setattr(s, "beets_import_album", _import)
-        monkeypatch.setattr(s, "resolve_release_ids", lambda *a, **k: [])
         album = {"album_id": 1, "title": "Album", "artist": "Artist",
                  "year": "2020", "filetype": "flac", "files": []}
 

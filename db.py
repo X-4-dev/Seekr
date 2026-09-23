@@ -3812,10 +3812,11 @@ class Database:
             "release_type": row["release_type"],
             "artistId": row["artist_id"],
             "artistName": row["artist_name"],
-            # Always present, null when the album has no id. Soularr resolves it
-            # to member release MBIDs and hands those to `beet --search-id`, so a
-            # key that appeared only sometimes would make every consumer guess
-            # whether absence meant "no id" or "old server".
+            # Always present, null when the album has no id, so a key that
+            # appeared only sometimes cannot make a consumer guess whether
+            # absence meant "no id" or "old server". Soularr's tier A (resolving
+            # it for `beet --search-id`) was removed 2026-09-23 -- it had never
+            # run -- so no downloader reads it today; it stays as album identity.
             "mb_release_group_id": row["mb_release_group_id"],
         }
 

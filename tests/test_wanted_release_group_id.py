@@ -1,8 +1,8 @@
 """§4.8: /wanted must expose mb_release_group_id.
 
-Soularr cannot resolve a release group it cannot see. get_all_wanted_missing()
-did not select the column, so /wanted never emitted it and tier A had nothing to
-work from.
+Added for Soularr's tier A, which resolved it for `beet --search-id`. Tier A was
+removed on 2026-09-23 (it had never run: no grab entry carried the id). The key
+stays in the payload as album identity, and this pins its shape.
 
 Additive by design: the key is always present, null when the album has no id.
 A key that appears only sometimes forces every consumer to guess.

@@ -556,6 +556,19 @@ def _match_band(ratio):
     return 0 if ratio is not None and ratio >= soularr.STRONG_MATCH_RATIO else 1
 
 
+def _flag_single_from_album(directory, downloads):
+    """Mark each download of a single taken from an ALBUM folder.
+
+    check_for_match marks the trimmed listing it hands back
+    (directory["single_from_album"]); copying that onto the download records puts
+    it in the grab entry's files, which is persisted and is what the importer
+    reads when it decides to retag the file as the single before beets.
+    """
+    if directory.get("single_from_album"):
+        for download in downloads:
+            download["single_from_album"] = True
+
+
 def _release_reservations(usernames):
     """
     Release user_load slots that were reserved during candidate selection but
@@ -740,6 +753,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
                 album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                _flag_single_from_album(directory, downloads)
                 if match_info is not None:
                     if ratio is not None:
                         match_info["ratio"] = ratio
@@ -1167,6 +1181,7 @@ def _enqueue_single(album, candidates, allowed_filetype, match_info):
                 album_id=album["id"])
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                _flag_single_from_album(directory, downloads)
                 if ratio is not None:
                     match_info["ratio"] = ratio
                 return True, downloads, [username]
