@@ -48,7 +48,7 @@ Describe 'Pull reports progress when the pool is really in the middle' {
             MaxTransientAttempts = 3
             TransferWorkers      = 2
             LogRetentionDays     = 30
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $false
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

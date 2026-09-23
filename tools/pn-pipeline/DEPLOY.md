@@ -48,7 +48,8 @@ small until this machine has proved itself once.
 | An ntfy topic | `NtfyUrl` is a required config key. Alerts and the daily summary go there |
 | Disk on this machine | Room for a whole batch twice over, once as input and once as output (step 5) |
 | *Fleet only:* Seekr's URL and API key | Only if albums come from more than one download stack (step 6) |
-| Internet access, once | For Pester (step 3) and Sysinternals Autologon (step 10) |
+| Internet access, once | For Pester (step 3), Git (below) and Sysinternals Autologon (step 10) |
+| **Git for Windows** | **Needed to run the test suite honestly.** 60 tests across 6 files execute the real claim and ship shell commands through Git Bash, and they are the only behavioural coverage of the production claim seam. Without it they **skip** — the run still reports 0 failures, so it reads as a pass while proving considerably less. The suite warns when Git is missing; install it before treating step 3 or an upgrade as an acceptance gate |
 
 ---
 
@@ -178,8 +179,14 @@ that look like broken code, so import 5.x explicitly:
 powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester .\tests"
 ```
 
-**Expect `Failed: 0`.** The tests need no Platinum Notes, no desktop and no network. They
-are the proof that the copy arrived intact on this box. Any failure means stop.
+**Expect `Failed: 0` — and `Skipped: 0`.** The tests need no Platinum Notes, no desktop
+and no network. They are the proof that the copy arrived intact on this box. Any failure
+means stop.
+
+> **Read the skipped count, not just the failures.** 60 tests run the real claim and ship
+> shell commands through Git Bash, and skip without it — leaving `Failed: 0` on a run that
+> never touched the production claim seam. A `WARNING: Git Bash not found` line means
+> install Git for Windows and run this again. Current expected total is **1,050 passed**.
 
 ## Step 4 — Install and configure Platinum Notes 10
 
@@ -1068,6 +1075,40 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.47.0.** Nothing to do, and no new required keys. Three behaviours change,
+all of them from the first live Platinum Notes drive (2026-09-23):
+
+- **Platinum Notes is restarted before each handover.** It will not enqueue a path it has
+  already been given for the life of the process, so a recurring staged path — a revived
+  batch, a re-offered album, a re-downloaded release — used to produce either healthy
+  albums quarantined as *"expected N output(s), found 0"* or *"processing never started"*
+  until the ladder gave up. Costs one launch per batch, is vetoed by fresh output so it can
+  never interrupt mastering, and `PnRestartEachBatch = $false` opts out.
+- **The temp sweep actually runs.** It used to refuse whenever Platinum Notes was running,
+  which is every time Housekeep calls it, so it had never swept anything on any box. Its
+  real guards — the batch-start window and the sharing violation on a held file — are
+  unchanged. **A sweep that declines now logs `temp sweep skipped: <reason>`**, so silence
+  means it ran.
+- **`Get-PnAppErrorLogPath` finds the log on a real install**:
+  `%LOCALAPPDATA%\Mixed In Key\PlatinumNotes\<version>\PlatinumNotesErrorLog.xml`.
+  `PnErrorLogPath` is still the override if your box differs.
+
+**Upgrading to 2.45.0.** Nothing to do, and no new required keys — but three behaviours
+change, all of them fixing something measured:
+
+- **The first `status` after the upgrade does one full pass over `batches\`** to index
+  which of them are abandoned, then never again (the sentinel lives in `StateDir`). On a
+  year of batches that pass takes ~35s; every `status` after it is a directory listing.
+  Wiping `StateDir` costs one more pass, and nothing else.
+- **Housekeep now sweeps Platinum Notes' abandoned temp files** — only files older than the
+  batch that just finished. Look for `swept N abandoned Platinum Notes temp file(s)`.
+  `PnTempSweep = $false` turns it off. (This said *"only while PN is not running"*, which
+  was true and was the reason it never swept anything before 2.47.0 — see above.)
+- **An album that fails twice for the byte-identical reason is now marked permanent**, so
+  it is not offered a third pass it cannot pass. Optionally set `PnErrorLogPath` so Collect
+  can read PN's own log and say *why* a short album was short; without it, behaviour is as
+  before except for the repeat rule. Both are described in `config.example.psd1`.
+
 **Upgrading from before 2.29.0 with a non-empty `failed\`.** Existing entries have no
 `verdict.json`, so each counts as one quarantine and, with the default
 `MaxQuarantineAttempts = 2`, gets exactly one automatic retry. The retry source is offered
@@ -1137,6 +1178,7 @@ What changes:
 | ADD FOLDER or START misses when driven from an RDP session, but works from the console | Platinum Notes scales its layout with the window size, and the click points are right only at the console's screen size | Expected. Test from the console with nobody connected (step 11) |
 | Clicks that used to land now miss, in the console too | The console's resolution changed (a hypervisor display setting, or a monitor attached) | Run step 11 again at the new resolution, and compare the click probe's screenshot |
 | The click probe's crosshairs sit on the buttons, but nothing happens | Integrity mismatch: Platinum Notes is elevated and the clicking process is not, or the reverse | The watcher task runs elevated; start Platinum Notes only through the pipeline or from an elevated window |
+| **`processing never started` repeating, or `reason=stalled` with healthy albums quarantined `expected N output(s), found 0` — and the click probe is CLEAN** | **Platinum Notes will not enqueue a path it has already been given for the life of the process**, even one whose row reads `Finished`. Albums stage to deterministic paths, so a revived batch, a re-offered album or a re-downloaded release hands PN a path it already has, and ADD FOLDER adds nothing, silently. MEASURED 2026-09-23 across four real batches | **Check PN's own "Processed Songs" counter against the batch's track count first.** If it did not move, PN was never given anything and the clicks are not the problem. From 2.47.0 `Reset-PnApplicationQueue` restarts PN before each handover and this cannot happen; if it does, confirm `PnRestartEachBatch` is not set to `$false`. Otherwise close Platinum Notes and let the pipeline relaunch it |
 | `Config key ... contains a double quote` | A path was pasted with Explorer's "Copy as path", which adds `"` around it | Remove the double quotes, keeping the config's own single quotes (step 6) |
 | The console logs on by itself, but no watcher starts | The logon trigger's account name does not match auto-logon's `Domain\User` (a blank or `.` domain, or a renamed machine) | Re-run `Register-PnScheduledTask.ps1`; it prints both names and warns (steps 10b and 12) |
 | Nothing logs on at boot, despite `AutoAdminLogon = 1` | A logon banner stops auto-logon | Clear `LegalNoticeCaption` and `LegalNoticeText` (step 10a) |
@@ -1156,7 +1198,10 @@ What changes:
 | RDP connections keep ending with "another user connected to the remote computer", and nobody else has access | The reconnect task moved the session back to the console while your RDP connection was taking it over (before 2.42.0) | Deploy 2.42.2 or later and re-run `.\Register-PnReconnectTask.ps1` (step 10d). `<Root>\logs\reconnect-console.log` then shows `reconnected during the wait; left alone` for each connection it used to end, and `moved session N to the console` about 20s after each real disconnect |
 | `config.psd1 was edited but does not load: ...` | The file has a syntax error or a missing key | Fix the file. The watcher keeps running on its previous settings and checks again at every tick and phase boundary |
 | `config.psd1 changed settings that only take effect when the watcher restarts: ...` | A connection, stack, path, `Root`, `PipelineName` or `SeekrUrl` changed | `.\pn-control.ps1 stop`, then `start`. Until then the watcher uses the values it started with |
-| Batches consistently stop well short of `BatchTargetTracks` and `BatchMaxGB` | The disk trim; look for the `disk headroom trimmed this batch` WARN | `.\diagnose-assemble-ceiling.ps1`. Free space, split the staging directories across volumes, or set `OutputSizeRatio` |
+| Batches consistently stop well short of `BatchTargetTracks` and `BatchMaxGB` | The disk trim; look for the `disk headroom trimmed this batch` WARN. **Check Platinum Notes' own temp directory first** — it leaks uncompressed intermediates onto the same volume the headroom guard measures (338 files, 15–25GB measured over five months), which shrinks every future batch and is not proportional to anything `OutputSizeRatio` can model | Housekeep sweeps them from 2.45.0; look for `swept N abandoned Platinum Notes temp file(s)`. Otherwise `.\diagnose-assemble-ceiling.ps1`, free space, split the staging directories across volumes, or set `OutputSizeRatio` |
+| `ERROR quarantine ... Platinum Notes reported: ... cannot decode this file` | PN's own error log names a track it cannot decode. A property of the file, identical every run | Nothing to do: it is quarantined **permanently** and deleted when the batch retires, instead of costing a second full mastering pass. Re-download the album, or convert the offending track first |
+| `WARN quarantine ... failed for the same reason twice, so retrying cannot help` | Two quarantines with a byte-identical reason | Deliberate, and the general form of the MAX_PATH rule. The album keeps the one retry it has already had and is not offered a second. If the cause really is transient, the reason text would have differed |
+| Systemic stop: `Platinum Notes logged a licensing failure and mastered nothing` | PN refused to process. Either its activation data could not be decrypted — it is DPAPI-protected and **per-user, so a password change on the pipeline account invalidates it** — or Mixed In Key's licence endpoint was unreachable | Open PN as the pipeline account and re-activate it if needed, then `pn-control.ps1 start`. The batch is **held, not abandoned**, and resumes where it stopped. Without this check the whole batch would have quarantined album by album, spending a retry on each |
 | Systemic stop: `no outputs found under ...` | PN's output folder or mirroring setting changed | Fix PN's settings (step 4), then `pn-control.ps1 start` |
 | Systemic stop: `could not empty ...` | A file in a staging tree is locked | Close Platinum Notes, then `pn-control.ps1 start` |
 | Orphaned output quarantined at Stage | An earlier batch died before Housekeep | The current batch is unaffected. `failed\orphaned-output-*` is deleted when this batch retires, so inspect it now if you want it |

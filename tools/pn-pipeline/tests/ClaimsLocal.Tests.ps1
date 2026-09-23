@@ -16,6 +16,32 @@ Describe 'Local claim seam' {
             [PSCustomObject]@{ Slot = 'a0003'; RelPath = 'Nobody\Here' })
     }
 
+    It 'reads the owner marker CASE-SENSITIVELY' {
+        <#
+            Tested at the unit, because it does not survive three layers: a mutation turning
+            the `-cne` in Test-PnLocalOwner into `-ne` still produced an 'owner' status at
+            the ClaimAlbums level, so an end-to-end assertion could not see it (2026-09-22).
+
+            It matters because the token is what separates two boxes that wrongly share a
+            PipelineName (Get-PnPipelineIdentity). Matching markers case-insensitively would
+            have a box treat a DIFFERENT box's marker as its own -- and then trample its
+            live claims, which is the one thing the owner marker exists to prevent.
+        #>
+        InModuleScope PnPipeline -Parameters @{ w = $script:win } {
+            param($w)
+            $dir = Join-Path $w '.pn-claim\pnA'
+            New-Item -ItemType Directory -Path (Join-Path $dir ('.owner-' + ('a' * 32))) -Force | Out-Null
+
+            $same = Test-PnLocalOwner -PipelineDir $dir -Token ('a' * 32)
+            $same.Mine    | Should -BeTrue
+            $same.Foreign | Should -BeNullOrEmpty
+
+            $upper = Test-PnLocalOwner -PipelineDir $dir -Token ('A' * 32)
+            $upper.Mine    | Should -BeFalse  -Because 'a token differing only in case is a DIFFERENT owner'
+            $upper.Foreign | Should -Be ('.owner-' + ('a' * 32)) -Because 'and the marker that refused it must be named'
+        }
+    }
+
     It 'claims with .rel files and an owner marker' {
         $r = $script:t.ClaimAlbums('pnA', $script:tok, 'B1', $script:items)
         $r.Status | Should -Be 'ok'

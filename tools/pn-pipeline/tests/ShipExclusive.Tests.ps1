@@ -296,7 +296,7 @@ Describe 'Ship removes a quarantined album''s temp' {
             LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 2; DiskMarginGB = 0
             StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
-            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'; OutputRecheckMs = 50
+            NtfyUrl = 'http://127.0.0.1:9/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'; OutputRecheckMs = 50
         }
         foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
@@ -371,7 +371,7 @@ Describe 'Ship says when it ships without the guard' {
             LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5; DiskMarginGB = 0
             StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
-            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
+            NtfyUrl = 'http://127.0.0.1:9/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
         }
         foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null
@@ -433,7 +433,7 @@ Describe 'Ship switches the guard on' {
             LocalCompletedRoot = $completed; LocalMusicDownloadRoot = (Join-Path $root 'music_download')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 5; DiskMarginGB = 0
             StallTimeoutSeconds = 5; PnBatchCeilingHours = 1; LogRetentionDays = 30; SummaryTime = '08:00'
-            NtfyUrl = 'https://ntfy.sh/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
+            NtfyUrl = 'http://127.0.0.1:9/x'; CleanEmptySourceDirs = $true; PipelineName = 'pnA'
         }
         foreach ($k in @('BatchesDir', 'FailedDir', 'StateDir', 'LogDir', 'PnInputDir', 'PnOutputDir', 'LocalMusicDownloadRoot')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null

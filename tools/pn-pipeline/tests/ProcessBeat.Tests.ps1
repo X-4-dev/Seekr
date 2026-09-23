@@ -10,8 +10,14 @@
 
     Two things conspire to make that failure silent:
 
-      * Wait-PnOutput calls the poll callback inside `try { & $OnPoll } catch { }`, so an
-        exception in it vanishes by design -- reporting must never sink the work.
+      * Wait-PnOutput calls the poll callback inside `try { & $OnPoll } catch { }` FROM THE
+        SECOND POLL ONWARD, so an exception in it vanishes by design -- reporting must
+        never sink the work. **The FIRST call is deliberately unguarded**, which is what
+        turns a structurally broken callback into a loud startup failure instead of a
+        silent one; see the two tests at the end of this file. That asymmetry was added
+        after this docstring was written, and the docstring said "an exception in it
+        vanishes" flatly until 2026-09-22 -- when a mutation disabling the unguarded first
+        call SURVIVED, because nothing tested it.
       * Phases.ps1 carries a hard-won warning: a scriptblock built with .GetNewClosure() is
         rebound to a FRESH DYNAMIC MODULE where the module's own private functions are
         invisible. Write-PnHeartbeat is private.
@@ -82,5 +88,54 @@ Describe 'Wait-PnOutput beats while Platinum Notes is working' {
         $onPollLine | Should -Not -BeNullOrEmpty -Because 'the process phase must report that it is alive'
         $onPollLine | Should -Not -Match 'GetNewClosure' -Because (
             'a closure cannot see the module-private Write-PnHeartbeat, and the failure is silent')
+    }
+
+    # THE ASYMMETRY ITSELF. A mutation replacing `if ($polls -eq 1) { & $OnPoll }` with
+    # `if ($false) { ... }` -- so every poll including the first goes through the guarded
+    # branch -- SURVIVED the 2026-09-22 run. The test above only proves a WORKING beat
+    # reaches the disk, which is true either way; nothing asserted what happens to a
+    # BROKEN one. That is the defect this whole file exists to catch, so it is worth two
+    # tests of its own.
+
+    It 'lets the FIRST poll exception through, so a broken beat fails loudly at startup' {
+        # A structural fault -- a closure that cannot see a module-private function --
+        # fails on the first call and every call after it. Swallowing it is what hid the
+        # original defect: the phase simply never beat, and the watchdog would kill a
+        # healthy watcher half an hour into every batch, with no error anywhere.
+        $outcome = InModuleScope PnPipeline {
+            try {
+                $null = Wait-PnOutput -ExpectedCount 1 -StallTimeoutSeconds 60 -CeilingMinutes 1 `
+                    -GetNow    { Get-Date } `
+                    -OnPoll    { throw 'CommandNotFoundException: Write-PnHeartbeat' } `
+                    -ListFiles { @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 }) } `
+                    -SettleSeconds 0
+                'completed'
+            }
+            catch { 'threw' }
+        }
+        $outcome | Should -Be 'threw' -Because 'a callback that is broken from the outset must not be silent'
+    }
+
+    It 'swallows a LATER poll exception, so reporting never sinks a batch that is working' {
+        # The other half, and it must hold at the same time: a transient failure on poll
+        # 12 -- a state file mid-replace, a directory briefly locked -- must not abort a
+        # batch that Platinum Notes is successfully mastering.
+        $r = InModuleScope PnPipeline {
+            $script:beats = 0
+            $script:lists = 0
+            $res = Wait-PnOutput -ExpectedCount 1 -StallTimeoutSeconds 60 -CeilingMinutes 1 `
+                -GetNow    { Get-Date } `
+                -OnPoll    { $script:beats++; if ($script:beats -gt 1) { throw 'transient' } } `
+                -ListFiles {
+                    $script:lists++
+                    if ($script:lists -ge 2) { @([PSCustomObject]@{ Name = 'a_pn.mp3'; Length = 10 }) }
+                    else { @() }
+                } `
+                -SettleSeconds 0
+            [PSCustomObject]@{ Completed = $res.Completed; Beats = $script:beats }
+        }
+        # It reached a later poll (so the throw really happened) and still completed.
+        $r.Beats     | Should -BeGreaterThan 1
+        $r.Completed | Should -BeTrue -Because 'a transient reporting failure must never sink the work'
     }
 }

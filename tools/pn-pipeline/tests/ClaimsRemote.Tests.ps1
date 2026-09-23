@@ -50,6 +50,25 @@ Describe 'WinSCP claim seam, canned replies' {
         $r.Verdicts['a0003'] | Should -Be 'LOST' -Because 'ORIGIN means the rename never happened'
     }
 
+    It 'reads a slot the state reply did not cover as UNKNOWN, never as held' {
+        <#
+            The fallback nobody was watching: a mutation turning this 'UNKNOWN' into 'SLOT'
+            survived the whole suite (2026-09-22). It matters because every caller treats
+            UNKNOWN as "not this pipeline's yet" and SLOT as "mine, already claimed" -- so
+            a short reply would have this box believe it owned albums it had never claimed,
+            and skip claiming them.
+        #>
+        $sess = New-CannedSession -Reply {
+            param($cmd, $n)
+            return "SLOT|1`nPN_OK"      # answers for the FIRST slot only, of two asked
+        }
+        $t = New-RemoteTransfer -Root '/completed' -Session $sess
+        $items = @('a0001', 'a0002') | ForEach-Object { [PSCustomObject]@{ Slot = $_; RelPath = "A\$_" } }
+        $states = $t.SlotStates('pnA', 'B1', $items)
+        $states['a0001'] | Should -Be 'SLOT'
+        $states['a0002'] | Should -Be 'UNKNOWN' -Because 'an unanswered slot is not an owned one'
+    }
+
     It 'reports an owner collision with its detail and claims nothing' {
         $sess = New-CannedSession -Reply { param($cmd, $n) 'PN_OWNER|.owner-ffff' }
         $t = New-RemoteTransfer -Root '/completed' -Session $sess

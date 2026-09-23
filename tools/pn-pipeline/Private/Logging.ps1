@@ -8,6 +8,118 @@ function ConvertTo-PnLogField {
     return ($Value -replace "`r`n", ' ' -replace "`r", ' ' -replace "`n", ' ' -replace "`t", ' ')
 }
 
+# Suppresses the operator lines below. Module-scoped so a caller that wants the RESULT
+# without the narration can ask for it (Invoke-PnCommand -Quiet) without every call site
+# growing a parameter.
+$script:PnQuiet = $false
+
+function Write-PnOperatorLine {
+    <#
+        A line addressed to the OPERATOR, not to the log and not to the pipeline.
+
+        §4f of the 2026-09-21 review: `Write-Host` appeared 20 times in the module, ALL in
+        Public/Invoke-PnCommand.ps1 and none under Private/ -- presentation leaking into
+        the public API, with the observable cost being stray `Pipeline enabled.` lines in
+        Pester output. (Several hundred of them in every mutation-harness log, all day.)
+
+        THE SETTLEMENT, stated rather than left implicit:
+
+          * `status` RETURNS DATA and must never print. It is the one command with a
+            caller -- pn-control.ps1, `watch`, the tests -- that consumes its result.
+          * `enable`, `disable`, `drain`, `retry` and `scan-hostkey` are OPERATOR COMMANDS
+            typed at a prompt. Printing IS their output; making them return strings would
+            just move the formatting to every front door and give `retry` two contracts.
+
+        So the hybrid stays, deliberately -- but it goes through ONE function, so it can be
+        silenced, redirected or tested in one place instead of twenty. That is the part
+        that was actually wrong: not that they print, but that each decided so for itself.
+
+        Write-Host and not Write-Output: these must not join a result on the pipeline,
+        which is exactly the confusion `status` would suffer if they did.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowEmptyString()][string]$Message = '')
+    if ($script:PnQuiet) { return }
+    Write-Host $Message
+}
+
+function Set-PnQuiet {
+    <# Silence (or restore) the operator lines. Returns the PREVIOUS value, so a caller
+       can put it back the way it found it. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][bool]$Quiet)
+    $was = [bool]$script:PnQuiet
+    $script:PnQuiet = $Quiet
+    return $was
+}
+
+function ConvertFrom-PnLogLine {
+    <#
+        One log line, read back. $null when it is not the six-field shape.
+
+        THE OTHER HALF OF ConvertTo-PnLogField's CONTRACT, and it lives here for that
+        reason. §4g of the 2026-09-21 review found the contract restated at SIX call sites
+        in two files, each with its own hand-written field indices -- `$f[2]` for the event,
+        `$f[4]` for the album, `$f[5]` for the message -- and each with its own idea of what
+        to do with a line that does not fit. A seventh field would have meant finding all
+        six; a reordering would have been silent at every one of them.
+
+        THE STAMP IS PARSED INVARIANT AND EXACT, which the call sites were not -- and here,
+        unlike the CreatedUtc field, culture GENUINELY BITES.
+
+        MEASURED 2026-09-22 under ar-SA, whose default calendar is UmAlQura: a
+        culture-sensitive parse of 'yyyy-MM-dd HH:mm:ss' FAILS outright (2026 is outside
+        UmAlQura's range), while the same parse of an ISO-8601 'o' string with a Z succeeds
+        normally. So this format is exposed and CreatedUtc never was.
+
+        Failure, NOT a wrong date -- a claim this file previously made and that does not
+        hold. It matters because of HOW the old readers parsed: `[datetime]$f[0]` is a CAST,
+        not a TryParse, so on such a box it THROWS. pn-control.ps1 did that unguarded
+        inside the status renderer, where one unreadable stamp would have taken the whole
+        render down with it. That is the defect this closes; a returned $null the callers
+        already handle is the improvement.
+
+        Write-PnLog writes 'yyyy-MM-dd HH:mm:ss' and nothing else, so an exact parse is both
+        stricter and correct; a plain invariant TryParse is kept as a fallback so a line
+        from some older writer is still read rather than dropped.
+
+        Stamp is $null when the timestamp will not parse, and the record is still returned:
+        every caller that wants the time already guards for its absence, and a line whose
+        clock is unreadable still has a level, an event and a message worth having.
+
+        Raw carries the original, because two callers print it verbatim when the shape is
+        wrong and would otherwise have to keep their own copy.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowNull()][AllowEmptyString()][string]$Line)
+
+    if ([string]::IsNullOrEmpty($Line)) { return $null }
+    $f = $Line -split "`t"
+    if ($f.Count -lt 6) { return $null }
+
+    $stamp = $null
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParseExact($f[0], 'yyyy-MM-dd HH:mm:ss',
+                                  [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::InvariantCulture,
+                                 [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+
+    return [PSCustomObject]@{
+        Stamp   = $stamp
+        Level   = [string]$f[1]
+        Event   = [string]$f[2]
+        Batch   = [string]$f[3]
+        Album   = [string]$f[4]
+        Message = [string]$f[5]
+        Raw     = $Line
+    }
+}
+
 function Write-PnLog {
     [CmdletBinding()]
     param(

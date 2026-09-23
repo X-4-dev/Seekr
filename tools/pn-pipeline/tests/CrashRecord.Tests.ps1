@@ -83,7 +83,7 @@ Describe 'An unhandled error leaves a record behind' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$root\2process'
     PnOutputDir       = '$root\processed'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
 }
 "@ | Set-Content -LiteralPath (Join-Path $script:copy 'config.psd1') -Encoding UTF8
 

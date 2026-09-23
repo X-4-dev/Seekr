@@ -242,7 +242,7 @@ Describe 'The phase retries a lost Platinum Notes instead of quarantining the re
             LogDir               = (Join-Path $script:root4 'logs')
             PnInputDir           = (Join-Path $script:root4 '2process')
             PnOutputDir          = (Join-Path $script:root4 'processed')
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
             MaxTransientAttempts = 3
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {

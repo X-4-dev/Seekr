@@ -211,10 +211,29 @@ function Get-PnAlbumDirectory {
 
     $exts = Get-PnAudioExtension
 
+    # `.pn-*` DIRECTLY UNDER THE ROOT IS CLAIM STATE, NEVER AN ALBUM. The same rule, at the
+    # same depth, as Get-PnSourceInventoryCommand's `-path "$root/.pn-*" -prune` and
+    # ListUnitNames' StartsWith('.pn-') (claims spec I3): a slot another pipeline is holding,
+    # or one of ours that has not committed yet, must not list as a free album -- that hands
+    # one album to two pipelines. This was the third enumeration path and the only one
+    # without the rule; found by running verify-fleet-gather, not by reading (handoff §14s).
+    #
+    # Root depth only, and the walk stops before entering: an operator tool pointed AT the
+    # claim tree must still see inside it, and the claim tree is the one directory that can
+    # hold thousands of slots nothing here will ever want.
+    $tops = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+              Where-Object { -not $_.Name.StartsWith('.pn-') })
+    $dirs = New-Object System.Collections.ArrayList
+    foreach ($top in $tops) {
+        [void]$dirs.Add($top)
+        foreach ($d in @(Get-ChildItem -LiteralPath $top.FullName -Directory -Recurse -ErrorAction SilentlyContinue)) {
+            [void]$dirs.Add($d)
+        }
+    }
+
     # A leaf album is any directory that DIRECTLY contains audio. Checking direct
     # children (not recursing) is what stops the parent artist directory from
     # also matching.
-    $dirs = Get-ChildItem -LiteralPath $Root -Directory -Recurse -ErrorAction SilentlyContinue
     $result = foreach ($d in $dirs) {
         $hasAudio = Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue |
                     Where-Object { $exts -contains $_.Extension.ToLower() } |

@@ -51,7 +51,7 @@ Describe 'A drain is honoured between phases, not only between batches' {
             LogRetentionDays       = 30
             SummaryTime            = '08:00'
             PollIntervalSeconds    = 1
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -71,7 +71,7 @@ Describe 'A drain is honoured between phases, not only between batches' {
     PnExePath         = 'C:\nope.exe'
     PnInputDir        = '$(Join-Path $script:root '2process')'
     PnOutputDir       = '$(Join-Path $script:root 'processed')'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
     PollIntervalSeconds = 1
     LocalCompletedRoot     = '$script:completed'
     LocalMusicDownloadRoot = '$script:musicDl'

@@ -169,6 +169,67 @@ Describe 'Get-PnFleet' {
         }
     }
 
+    It 'skips a worker whose base_url is not empty but cannot be parsed' {
+        # THE INPUT THAT DISCRIMINATES THE SECOND GUARD. The empty-base_url test above
+        # cannot: with the `IsNullOrWhiteSpace($sshHost)` guard disabled, the
+        # `IsNullOrWhiteSpace($baseUrl)` guard still catches '' and the test passes, so a
+        # mutation over either one SURVIVED the 2026-09-22 run. The two are individually
+        # redundant for an EMPTY value -- which is a virtue on a path that decides where
+        # PN connects -- and only a non-empty unparseable value reaches the second alone.
+        #
+        # MEASURED: '([uri]"not a url").Host' is '' without throwing, so it is the derived
+        # SshHost that is empty here, not the base_url.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            $script:lines = @()
+            Mock Write-PnLog { $script:lines += [string]$Message }
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'bad-url'; base_url = 'not a url'; host_key = 'hk'
+                       enabled = 1; departed_at = $null }) } }
+            @((Get-PnFleet -Config $c).Sources).Count | Should -Be 0
+            ($script:lines -join "`n") | Should -Match 'bad-url'
+        }
+    }
+
+    It 'an EMPTY fleet round-trips through the cache' {
+        # The complementary branch to 'writes a cache on a successful read', which uses a
+        # non-empty fleet deliberately and says why. That leaves the empty-list shortcut
+        # -- `$json = '[]'` -- untested, and a mutation replacing it with $null survived.
+        #
+        # It matters because of what the shortcut exists for: `@() | ConvertTo-Json`
+        # returns $null, which writes a zero-length file that then THROWS on the way back
+        # in. That is the torn-summary-stamp shape, and it would cost the next Seekr
+        # outage its fallback -- D17's fail-open failing closed in the one situation it
+        # exists for.
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Write-PnLog {}
+            Mock Invoke-RestMethod { @{ workers = @() } }
+            $fleet = Get-PnFleet -Config $c
+            @($fleet.Sources).Count | Should -Be 0
+            $fleet.Ok | Should -BeTrue -Because 'an empty fleet is a complete answer, not a failure'
+
+            $path = Join-Path $c.StateDir 'fleet-cache.json'
+            Test-Path -LiteralPath $path | Should -BeTrue
+            $raw = [string](Get-Content -LiteralPath $path -Raw)
+            # The literal, and the length: a BOM-only file would compare equal to '[]'
+            # under PowerShell's culture-sensitive -eq once trimmed, and this must not
+            # be defeated the way the Atomic BOM assertion was.
+            $raw.Trim() | Should -Be '[]'
+            # And it parses back, which is the thing the next outage depends on.
+            #
+            # ASSIGNED FIRST, THEN WRAPPED -- and this test got it wrong on the first
+            # attempt, which is worth leaving recorded. It is the same trap the cache
+            # fallback in Fleet.ps1 carries a paragraph about: ConvertFrom-Json does NOT
+            # enumerate, so `@(ConvertFrom-Json ...)` collects ONE item -- the whole array
+            # -- and Count reads 1 for an empty fleet. The production code was written
+            # this way for exactly that reason; the test has to be too.
+            $parsed = ConvertFrom-Json -InputObject $raw
+            @($parsed).Count | Should -Be 0
+        }
+    }
+
     It 'writes a cache on a successful read' {
         InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
             param($c)

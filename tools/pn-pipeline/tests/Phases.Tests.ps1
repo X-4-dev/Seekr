@@ -31,7 +31,7 @@ Describe 'Pipeline phases' {
             StallTimeoutSeconds    = 5
             PnBatchCeilingHours    = 1
             LogRetentionDays       = 30
-            NtfyUrl                = 'https://ntfy.sh/x'
+            NtfyUrl                = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs   = $true
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -270,7 +270,7 @@ Describe 'Pull when the remote delete fails' {
             PnInputDir           = (Join-Path $script:root2 '2process')
             PnOutputDir          = (Join-Path $script:root2 'processed')
             MaxTransientAttempts = 3
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $script:cfg2[$k] -Force | Out-Null
@@ -339,7 +339,7 @@ Describe 'Pull pins one session for the deletes it makes' {
             PnInputDir           = (Join-Path $script:root3 '2process')
             PnOutputDir          = (Join-Path $script:root3 'processed')
             MaxTransientAttempts = 3
-            NtfyUrl              = 'https://ntfy.sh/x'
+            NtfyUrl              = 'http://127.0.0.1:9/x'
             CleanEmptySourceDirs = $false     # the sweep pins its own session; not under test
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
@@ -543,7 +543,7 @@ Describe 'Process when Platinum Notes never started' {
             LogDir      = (Join-Path $script:root3 'logs')
             PnInputDir  = (Join-Path $script:root3 '2process')
             PnOutputDir = (Join-Path $script:root3 'processed')
-            NtfyUrl     = 'https://ntfy.sh/x'
+            NtfyUrl     = 'http://127.0.0.1:9/x'
             # Get-PnConfig always supplies this (default 5); the fixture omitted it, which
             # was harmless until the handover hold became bounded by it. Absent, it reads
             # as 0, every attempt is instantly "exceeded", and this test would pass through

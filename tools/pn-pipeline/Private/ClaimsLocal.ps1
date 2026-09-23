@@ -276,13 +276,27 @@ function Invoke-PnLocalCommit {
             # $tomb, NEVER $k: it would be $K (see the file header).
             $tomb = [IO.Path]::Combine($K, $slot)
             $moved = $false
-            try { [IO.Directory]::Move($s, $tomb); $moved = $true } catch { $moved = $false }
+            $why   = ''
+            try { [IO.Directory]::Move($s, $tomb); $moved = $true } catch { $moved = $false; $why = $_.Exception.Message }
             if ($moved) {
                 Remove-Item -LiteralPath "$s.rel" -Force -ErrorAction SilentlyContinue
                 if (Clear-PnLocalContent -Dir $tomb) { $res.Verdicts[$slot] = 'COMMITTED' } else { $res.Verdicts[$slot] = 'COMMITTED_LEFT' }
             }
             elseif ([IO.Directory]::Exists($tomb)) { $res.Verdicts[$slot] = 'ALREADY' }
-            elseif ([IO.Directory]::Exists($s)) { $res.Verdicts[$slot] = 'FAILED' }
+            elseif ([IO.Directory]::Exists($s)) {
+                $res.Verdicts[$slot] = 'FAILED'
+                # WHY, not just the verdict. On the first real fleet gather (handoff §14s)
+                # one album of 45 answered FAILED and nothing anywhere recorded a cause, so
+                # a transient Windows handle was indistinguishable from a logic error until
+                # the move was retried by hand a minute later and succeeded: an open READ
+                # handle on one track is enough to make Directory.Move of its slot throw
+                # "Access to the path ... is denied". That is §2b's shape -- diagnose by
+                # count, never by cause -- one layer down.
+                #
+                # First reason wins: a chunk of fifteen slots failing for one cause should
+                # say it once, and the slot is named so it can be looked at.
+                if ($why -and -not $res.Detail) { $res.Detail = "${slot}: $why" }
+            }
             else { $res.Verdicts[$slot] = 'CEDED' }
         }
         return $res

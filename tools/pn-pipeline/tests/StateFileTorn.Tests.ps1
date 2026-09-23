@@ -33,7 +33,7 @@ Describe 'A torn state file does not kill the watcher' {
             StateDir           = (Join-Path $script:root 'state')
             LogDir             = (Join-Path $script:root 'logs')
             SummaryTime        = '08:00'
-            NtfyUrl            = 'https://ntfy.sh/x'
+            NtfyUrl            = 'http://127.0.0.1:9/x'
             NtfyTimeoutSeconds = 10
         }
         foreach ($k in @('StateDir','LogDir')) {

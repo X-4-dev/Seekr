@@ -22,22 +22,49 @@ function Invoke-PnCommand {
         # pn-control.ps1 stop -- mean the same thing by an unqualified stop.
         [ValidateSet('batch', 'phase')][string]$DrainMode = 'batch',
         # The tests drive these commands through the Local seam; production is WinScp.
-        [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp'
+        [ValidateSet('WinScp', 'Local')][string]$TransferKind = 'WinScp',
+        # status only: also look at the watcher PROCESS and the scheduled task.
+        #
+        # OPT-IN, DELIBERATELY, for a correctness reason before a cost one.
+        # Get-ScheduledTaskInfo reads the machine's real task store, so a status call would
+        # answer differently on a box where 'PnPipeline' happens to be registered -- which
+        # is every developer box that has ever run Register-PnScheduledTask.ps1. Folding it
+        # into every call would make ~95 test files environment-dependent.
+        # The cost is the smaller reason: MEASURED 32ms for the process query and 106ms for
+        # the task lookup, the ABSENT case being the slow one because it throws.
+        # Without this switch the Watcher* fields are $null, meaning NOBODY LOOKED -- never
+        # $false, which would mean "looked, and it is dead".
+        [switch]$IncludeProcess,
+        # Suppress the operator lines (§4f). `status` never printed any, so this changes
+        # nothing for it; for the five commands that do, it is the difference between
+        # driving them from a prompt and driving them from another program.
+        [switch]$Quiet,
+        # status -IncludeProcess only: the seams, so the process model can be driven
+        # without a real watcher or a real scheduled task. See Private/WatcherProcess.ps1.
+        [string]$TaskName = 'PnPipeline',
+        [Parameter()][AllowNull()][scriptblock]$ListProcesses = $null,
+        [Parameter()][AllowNull()][scriptblock]$GetTask = $null
     )
 
     $Config = Get-PnConfig -Path $ConfigPath
     Initialize-PnDirectories -Config $Config
 
+    # RESTORED IN A finally, because this is module-scoped state and every command below
+    # has `return` paths and can throw. Leaving it set would silence the NEXT caller --
+    # exactly the kind of invisible cross-call coupling Phase D took out of the verdict.
+    $wasQuiet = Set-PnQuiet -Quiet ([bool]$Quiet)
+    try {
+
     switch ($Command) {
         'enable' {
             Set-PnEnabled -Config $Config -Enabled $true
             Set-PnDrainRequested -Config $Config -Requested $false
-            Write-Host 'Pipeline enabled.'
+            Write-PnOperatorLine 'Pipeline enabled.'
             return
         }
         'disable' {
             Set-PnEnabled -Config $Config -Enabled $false
-            Write-Host 'Pipeline disabled.'
+            Write-PnOperatorLine 'Pipeline disabled.'
             return
         }
         'drain' {
@@ -45,10 +72,10 @@ function Invoke-PnCommand {
             if ($DrainMode -eq 'phase') {
                 # Since 2.15.0 this lands on the next PHASE boundary, not the end of the
                 # batch: a batch that cannot finish used to make a drain impossible.
-                Write-Host 'Drain requested; the watcher stops when the current phase returns, and resumes there.'
+                Write-PnOperatorLine 'Drain requested; the watcher stops when the current phase returns, and resumes there.'
             }
             else {
-                Write-Host 'Drain requested; the watcher finishes the batch in flight and stops before assembling another.'
+                Write-PnOperatorLine 'Drain requested; the watcher finishes the batch in flight and stops before assembling another.'
             }
             return
         }
@@ -93,17 +120,17 @@ function Invoke-PnCommand {
                 [void]$endpoints.Add([PSCustomObject]@{ Label = 'the Download Server'; Endpoint = @{} })
             }
 
-            Write-Host ''
+            Write-PnOperatorLine ''
             if ([string]::IsNullOrWhiteSpace($SshHost) -and
                 -not [string]::IsNullOrWhiteSpace([string]$Config['SeekrUrl'])) {
-                Write-Host 'This config gets its sources from Seekr, so their host keys are already'
-                Write-Host 'on their registry rows. For a stack that has NOT registered yet, scan it'
-                Write-Host 'directly:  .\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12'
-                Write-Host ''
+                Write-PnOperatorLine 'This config gets its sources from Seekr, so their host keys are already'
+                Write-PnOperatorLine 'on their registry rows. For a stack that has NOT registered yet, scan it'
+                Write-PnOperatorLine 'directly:  .\pn-pipeline.ps1 scan-hostkey -SshHost 100.64.10.12'
+                Write-PnOperatorLine ''
             }
             foreach ($e in $endpoints) {
                 $c = Get-PnEndpointConfig -Config $Config -Endpoint ([hashtable]$e.Endpoint)
-                Write-Host "$($e.Label) - $($c.SshHost):$($c.SshPort)"
+                Write-PnOperatorLine "$($e.Label) - $($c.SshHost):$($c.SshPort)"
                 try {
                     $fp = Get-PnHostKeyFingerprint -Config $c
                     # BOTH FORMS, because there are two destinations for this
@@ -112,19 +139,19 @@ function Invoke-PnCommand {
                     # stack's config.ini, where they are part of the value --
                     # Seekr then refused the stack for a malformed fingerprint
                     # that was, apart from the quotes, exactly right.
-                    Write-Host "  config.psd1:  SshHostKeyFingerprint = '$fp'"
-                    Write-Host "  config.ini :  ssh_host_key_fingerprint = $fp"
+                    Write-PnOperatorLine "  config.psd1:  SshHostKeyFingerprint = '$fp'"
+                    Write-PnOperatorLine "  config.ini :  ssh_host_key_fingerprint = $fp"
                 }
                 catch {
                     # One unreachable stack must not stop the others being scanned: an
                     # operator adding a host wants the fingerprints of the ones that answer.
-                    Write-Host "  could not read it: $($_.Exception.Message)"
+                    Write-PnOperatorLine "  could not read it: $($_.Exception.Message)"
                 }
-                Write-Host ''
+                Write-PnOperatorLine ''
             }
-            Write-Host 'Verify each against the server itself before trusting it, then paste the'
-            Write-Host 'matching line: config.psd1 here for the destination, config.ini on the'
-            Write-Host 'stack itself for a download host. The quotes belong to the .psd1 form only.'
+            Write-PnOperatorLine 'Verify each against the server itself before trusting it, then paste the'
+            Write-PnOperatorLine 'matching line: config.psd1 here for the destination, config.ini on the'
+            Write-PnOperatorLine 'stack itself for a download host. The quotes belong to the .psd1 form only.'
             return
         }
         'retry' {
@@ -153,7 +180,7 @@ function Invoke-PnCommand {
                 }
                 Clear-PnManifestAbandoned -Config $Config -Manifest $m
 
-                Write-Host "Batch $Batch revived at phase '$($m.Phase)'; the watcher picks it up on the next tick."
+                Write-PnOperatorLine "Batch $Batch revived at phase '$($m.Phase)'; the watcher picks it up on the next tick."
                 return
             }
 
@@ -202,8 +229,8 @@ function Invoke-PnCommand {
                 $restored = $true
             }
 
-            if ($restored) { Write-Host "Restored $Album to the staging folder for the next batch." }
-            else           { Write-Host "Cleared counters for $Album; it will be picked up from /completed again." }
+            if ($restored) { Write-PnOperatorLine "Restored $Album to the staging folder for the next batch." }
+            else           { Write-PnOperatorLine "Cleared counters for $Album; it will be picked up from /completed again." }
             return
         }
         'claims' {
@@ -328,6 +355,16 @@ function Invoke-PnCommand {
             # with no batch is idle, and they must say the same thing.
             $asm = Read-PnAssembleState -Config $Config
 
+            # THE PROCESS, when asked for. Every field stays $null when it was not asked,
+            # because "nobody looked" and "looked, and the watcher is dead" are different
+            # answers and collapsing them is the blind spot this whole phase exists to
+            # close: Enabled = True with a dead watcher looks exactly like a healthy idle
+            # pipeline.
+            $pv = $null
+            if ($IncludeProcess) {
+                $pv = Get-PnProcessView -TaskName $TaskName -ListProcesses $ListProcesses -GetTask $GetTask
+            }
+
             return [PSCustomObject]@{
                 AssembleOutcome    = $(if ($asm) { [string]$asm.Outcome } else { '' })
                 AssembleKey        = $(if ($asm) { [string]$asm.Key } else { '' })
@@ -350,7 +387,17 @@ function Invoke-PnCommand {
                 Failed      = $failed.Count
                 Abandoned   = $abandoned.Count
                 AbandonedBatches = $abandoned
+                # $null here means NOT ASKED (see -IncludeProcess), not "no watcher".
+                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $null })
+                WatcherCount   = $(if ($pv) { $pv.WatcherCount }   else { $null })
+                WatcherPid     = $(if ($pv) { $pv.WatcherPid }     else { $null })
+                TaskRegistered = $(if ($pv) { $pv.TaskRegistered } else { $null })
+                TaskLastResult = $(if ($pv) { $pv.TaskLastResult } else { $null })
+                TaskLastRunUtc = $(if ($pv) { $pv.TaskLastRunUtc } else { $null })
             }
         }
     }
+
+    }
+    finally { $null = Set-PnQuiet -Quiet $wasQuiet }
 }

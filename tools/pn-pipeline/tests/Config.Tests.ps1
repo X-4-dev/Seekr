@@ -16,7 +16,7 @@ Describe 'Get-PnConfig' {
     PnExePath         = 'C:\PN\Platinum Notes.exe'
     PnInputDir        = 'D:\2process'
     PnOutputDir       = 'D:\processed'
-    NtfyUrl           = 'https://ntfy.sh/pn-test'
+    NtfyUrl           = 'http://127.0.0.1:9/pn-test'
 }
 '@ | Set-Content -Path $script:cfgPath -Encoding UTF8
     }
@@ -125,7 +125,7 @@ Describe 'Get-PnConfig' {
     PnExePath   = 'C:\pn\pn.exe'
     PnInputDir  = 'C:\pn\in'
     PnOutputDir = 'C:\pn\out'
-    NtfyUrl     = 'https://ntfy.sh/pn-test'
+    NtfyUrl     = 'http://127.0.0.1:9/pn-test'
 }
 '@ | Set-Content -Path $script:cfgPath -Encoding UTF8
 
@@ -154,7 +154,7 @@ Describe 'Get-PnConfig' {
     PnExePath   = 'C:\pn\pn.exe'
     PnInputDir  = 'C:\pn\in'
     PnOutputDir = 'C:\pn\out'
-    NtfyUrl     = 'https://ntfy.sh/pn-test'
+    NtfyUrl     = 'http://127.0.0.1:9/pn-test'
 }
 '@ | Set-Content -Path $script:cfgPath -Encoding UTF8
 
@@ -226,7 +226,7 @@ Describe 'DrainWaitMinutes' {
     PnExePath         = 'C:\PN\Platinum Notes.exe'
     PnInputDir        = 'D:\2process'
     PnOutputDir       = 'D:\processed'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
 }
 '@ | Set-Content -Path $script:cfgPath -Encoding UTF8
 
@@ -246,7 +246,7 @@ Describe 'DrainWaitMinutes' {
     PnExePath         = 'C:\PN\Platinum Notes.exe'
     PnInputDir        = 'D:\2process'
     PnOutputDir       = 'D:\processed'
-    NtfyUrl           = 'https://ntfy.sh/x'
+    NtfyUrl           = 'http://127.0.0.1:9/x'
     DrainWaitMinutes  = 480
 }
 '@ | Set-Content -Path $script:cfgPath -Encoding UTF8

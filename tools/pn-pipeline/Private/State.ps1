@@ -1,4 +1,4 @@
-﻿function Get-PnEnabledPath {
+function Get-PnEnabledPath {
     param([Parameter(Mandatory)][hashtable]$Config)
     return ([System.IO.Path]::Combine($Config.StateDir, 'enabled'))
 }
@@ -155,7 +155,10 @@ function Add-PnAttempt {
         [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$Phase,
         [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
-        [string]$Release
+        [string]$Release,
+        # WHY it failed this time. Recorded so the NEXT failure can tell "it went wrong
+        # again" from "it went wrong the SAME WAY again" -- see Test-PnAttemptReasonRepeated.
+        [Parameter()][AllowEmptyString()][string]$Reason
     )
     $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Kind $Kind -Release $Release
     $n = 0
@@ -163,6 +166,12 @@ function Add-PnAttempt {
     $n++
     $t[$Phase] = $n
     if (-not [string]::IsNullOrEmpty($Release)) { $t['Release'] = $Release }
+    # THE REASON IS RECORDED, and nothing is inferred here. Recognising a repeat is
+    # Test-PnAttemptReasonRepeated's job and it takes both reasons as arguments; the
+    # caller reads the previous one with Get-PnAttemptReason BEFORE calling this, which
+    # is the only moment both exist. This used to set a module-script flag that
+    # Test-PnAttemptReasonRepeated read with no arguments -- see that function's note.
+    if ($PSBoundParameters.ContainsKey('Reason')) { $t['Reason'] = [string]$Reason }
     # The key itself, because the file name only carries a flattened, truncated copy of it.
     # Clear-PnPullAttempt finds an album's per-stack counters by this field.
     $t['Key'] = $Key
@@ -226,6 +235,130 @@ function Clear-PnAttempt {
     )
     $path = Get-PnAttemptPath -Config $Config -Key $Key -Kind $Kind
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+}
+
+function Get-PnAttemptReason {
+    <#
+        The reason stored against this counter by the LAST Add-PnAttempt -Reason, or ''.
+
+        Read it BEFORE recording the new attempt -- that call overwrites it, and the
+        instant before is the only moment both reasons exist.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Key,
+        [ValidateSet('attempt','fault')][string]$Kind = 'attempt',
+        [string]$Release
+    )
+    $t = Resolve-PnAttemptTable -Config $Config -Key $Key -Kind $Kind -Release $Release
+    if ($null -eq $t -or -not $t.ContainsKey('Reason')) { return '' }
+    return [string]$t['Reason']
+}
+
+function Test-PnAttemptReasonRepeated {
+    <#
+        Did this failure happen for the BYTE-IDENTICAL reason as the one before it?
+
+        BOTH REASONS ARE ARGUMENTS, and that is the point. This used to take no parameters
+        and return a module-script flag that Add-PnAttempt set as a side effect one line
+        earlier. It was correct, and it decided whether an album is marked permanent and
+        DESTROYED from state that was invisible at the call site: anyone inserting an
+        Add-PnAttempt between the two lines would have silently changed a deleting
+        decision, and no test would have failed. A comment warned about it, and a comment
+        cannot fail. Now the caller reads the previous reason with Get-PnAttemptReason and
+        passes both, so the decision is a pure function of its inputs.
+
+        An EMPTY previous reason is never a repeat: no evidence is not evidence of
+        sameness, and the first failure of an album has nothing to compare against.
+
+        THE GENERAL FORM OF THE MAX_PATH RULE. Stage already refuses to retry an album
+        whose mastered path is too long, because "the path length is the same every run"
+        -- retrying could only fail identically. That reasoning is not specific to
+        MAX_PATH: MEASURED from PlatinumNotesErrorLog.xml (2026-03-24 to 2026-08-27), 156
+        MixedInKeyException "Unable to decode audio file" events over 154 files in 35
+        album directories, plus 23 TagLib CorruptFileException, are all properties of the
+        FILE and reproduce exactly. Every one of them cost two full Platinum Notes passes,
+        twice ahead of new downloads, before the album was condemned and deleted.
+
+        An identical reason is the cheapest available evidence that a failure is a
+        property of the input rather than of the moment, and it needs nothing from PN.
+
+        DELIBERATELY BYTE-IDENTICAL, not a fuzzy match. Every reason this pipeline writes
+        embeds its figures ("expected 12 output(s), found 11"), so a genuinely different
+        failure reads differently, and a transient one that happens to repeat its counts
+        exactly is indistinguishable from a permanent one BY THE EVIDENCE AVAILABLE --
+        which is the honest place to draw the line. The album still gets its first retry
+        either way; what this removes is the second, provably-futile pass.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Previous,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Current
+    )
+    if ([string]::IsNullOrEmpty($Previous)) { return $false }
+    return ($Previous -ceq $Current)
+}
+
+function Invoke-PnStaleAttemptSweep {
+    <#
+        Deletes attempt and fault counters nothing can clear any more.
+
+        THE BRACES. Every counter has an owner that clears it on success, and since 2.45.0
+        the give-up paths clear theirs too -- but a counter whose album vanished between
+        the two (a batch abandoned mid-pull, a source removed from the config, a crash
+        between the stack move and the clear) has no owner left, and there was nothing in
+        the pipeline that ever removed one. Nothing swept StateDir at all: Prune.ps1 is
+        about the REMOTE CompletedPath shells, and the only recorded way to empty this
+        directory was the operator deleting it at a redeploy, which also takes the
+        pipeline token.
+
+        WHY A LEFTOVER COSTS SOMETHING. Test-PnAnyAttemptRecorded is one directory listing
+        standing in for a per-album MD5 and Test-Path over the whole source, and its answer
+        is "no" only while this directory is empty of attempt records. MEASURED 2026-09-21
+        over 3,000 albums: 2.28 ms per Assemble poll empty, 5,394 ms with a single file
+        present.
+
+        AGE, NOT ORPHANHOOD, and deliberately so. Deciding a counter is orphaned needs the
+        source listing this sweep exists to make cheap. Age is answerable from the file
+        alone, and a counter older than the window has by definition not been touched by a
+        pull, a quarantine or a fault in that time -- so either its album is gone, or it is
+        healthy and the counter is about to be rewritten anyway.
+
+        The window is StackFailedRetentionDays, doubled: that key already says how long an
+        unpullable album survives on the stack, so a counter outliving twice that is
+        counting something that no longer exists. Minimum 7 days, so a misconfigured 0
+        cannot sweep live counters.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter()][AllowNull()][Nullable[datetime]]$Now = $null
+    )
+
+    $result = [PSCustomObject]@{ Removed = 0; Kept = 0 }
+    if ([string]::IsNullOrWhiteSpace([string]$Config['StateDir']))  { return $result }
+    if (-not (Test-Path -LiteralPath $Config.StateDir))             { return $result }
+
+    $days = [int]$Config['StackFailedRetentionDays']
+    if ($days -lt 1) { $days = 7 }
+    $window = [math]::Max($days * 2, 7)
+    $cut    = $(if ($null -ne $Now) { $Now } else { Get-Date }).AddDays(-$window)
+
+    foreach ($f in @(Get-ChildItem -LiteralPath $Config.StateDir -File -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Name -like 'attempts-*.psd1' -or $_.Name -like 'faults-*.psd1' })) {
+        if ($f.LastWriteTime -ge $cut) { $result.Kept++; continue }
+        try {
+            # [IO.File]::Delete, not Remove-Item: Clear-PnPullAttempt's own Remove-Item line
+            # is a mutation anchor, and `-Force` there is a substring of `-Force
+            # -ErrorAction Stop` here, so the two collided and the older anchor stopped
+            # being unique. Distinct calls keep both mutations addressable.
+            [System.IO.File]::Delete($f.FullName)
+            $result.Removed++
+        }
+        catch { $result.Kept++ }   # Best effort: a locked counter is swept next time.
+    }
+    return $result
 }
 
 function Test-PnAnyAttemptRecorded {

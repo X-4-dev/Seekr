@@ -28,7 +28,7 @@
     Private\PnWorker.ps1. If those change, change these, or this reports the wrong points.
 
 .EXAMPLE
-    .\diagnose-clicks.ps1
+    .\diagnose-clicks.ps1 -ConfigPath C:\pn-live\config.psd1
 .EXAMPLE
     .\diagnose-clicks.ps1 -Launch -ReportPath C:\pn-click-probe.txt -Append
 #>
@@ -46,6 +46,22 @@ $ErrorActionPreference = 'Stop'
 # In an ADVANCED script $PSScriptRoot is EMPTY while param() defaults are evaluated under
 # `powershell.exe -File`. Resolve in the body -- see the note in pn-pipeline.ps1.
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $ConfigPath = Join-Path $PSScriptRoot 'config.psd1' }
+
+# SAY WHICH CONFIG, AND SAY IT HERE. There is no config.psd1 next to this script on a
+# development box -- it is the production file and it is gitignored -- so the documented
+# command `.\diagnose-clicks.ps1 -Launch` died 40 lines later inside Private\Config.ps1
+# with a bare "Config file not found", which reads like a broken install rather than a
+# missing argument. Measured 2026-09-23, driving the live-drive handoff's own step 2.
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    throw @"
+No config at '$ConfigPath'.
+
+This probe reads PnExePath (and the log directory) from a config, and there is normally no
+config.psd1 beside this script outside the production box. Pass the one you are driving:
+
+    .\diagnose-clicks.ps1 -Launch -ConfigPath C:\pn-live\config.psd1
+"@
+}
 
 Import-Module (Join-Path $PSScriptRoot 'PnPipeline.psd1') -Force
 $pnModule = @(Get-Module PnPipeline)[-1]
@@ -155,14 +171,32 @@ public class PnClickProbe {
         # decides a click is the window UNDER each point, checked below.
         $fg = [PnClickProbe]::GetForegroundWindow()
         Say "  foreground        : $((Describe-Window $fg).Text)"
-        $wholeOnScreen = ($geo.Left -ge $vx) -and ($geo.Top -ge $vy) -and ($geo.Right -le ($vx + $vw)) -and ($geo.Bottom -le ($vy + $vh))
+        # WHICH edge, not just whether. The two formulas below anchor to LEFT, TOP and
+        # RIGHT and to nothing else, so only those three can carry a click off screen.
+        # MEASURED 2026-09-23 on the dev box: Platinum Notes' window is a FIXED
+        # 1650x1106 px at 150% scaling -- SetWindowPos with heights from 900 to 1200 all
+        # came back 1106 -- which is 26 px taller than a 1080p screen. A bottom edge off
+        # screen was therefore un-clearable there, and the old blanket verdict FAILED on
+        # every run for a reason no operator could act on and that provably cannot move
+        # a click. An unfixable FAIL is how a probe stops being read.
+        $offEdges = @()
+        if ($geo.Left   -lt $vx)         { $offEdges += 'left' }
+        if ($geo.Top    -lt $vy)         { $offEdges += 'top' }
+        if ($geo.Right  -gt ($vx + $vw)) { $offEdges += 'right' }
+        if ($geo.Bottom -gt ($vy + $vh)) { $offEdges += 'bottom' }
+        $anchored = @($offEdges | Where-Object { $_ -ne 'bottom' })
         if ([PnClickProbe]::IsZoomed($win.Handle)) {
             # A maximised window's rect includes its resize frame, a few pixels past every
             # screen edge, so "not wholly on screen" is its normal state rather than a finding.
-            Say "  wholly on screen  : $wholeOnScreen (maximised: its frame overhangs the screen edges by design)"
+            $shown = $(if ($offEdges.Count) { $offEdges -join ', ' } else { 'none' })
+            Say "  edges off screen  : $shown (maximised: its frame overhangs the screen edges by design)"
         }
         else {
-            Verdict $wholeOnScreen 'the whole window is on screen (an edge off screen moves a click anchored to it off screen too)'
+            if ($offEdges -contains 'bottom' -and $anchored.Count -eq 0) {
+                Say '  edges off screen  : bottom (no click point is anchored to it; not a finding)'
+            }
+            Verdict ($anchored.Count -eq 0) ("no click-bearing edge is off screen" +
+                $(if ($anchored.Count) { " -- $($anchored -join ', ') is off screen, and every point anchored to it moves off screen too" } else { '' }))
         }
 
         # ------------------------------------------------------------ the two points

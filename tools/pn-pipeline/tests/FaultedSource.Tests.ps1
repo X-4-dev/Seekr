@@ -21,7 +21,7 @@ BeforeAll {
             StateDir = (Join-Path $Root 's'); LogDir = (Join-Path $Root 'l')
             PnInputDir = (Join-Path $Root 'i'); PnOutputDir = (Join-Path $Root 'o')
             BatchTargetTracks = 500; BatchMaxGB = 60; MaxTransientAttempts = 3
-            DiskMarginGB = 0; NtfyUrl = 'https://ntfy.sh/x'
+            DiskMarginGB = 0; NtfyUrl = 'http://127.0.0.1:9/x'
         }
         foreach ($k in @('BatchesDir','FailedDir','StateDir','LogDir','PnInputDir','PnOutputDir')) {
             New-Item -ItemType Directory -Path $cfg[$k] -Force | Out-Null

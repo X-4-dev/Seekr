@@ -375,6 +375,11 @@ function New-PnRealWorker {
         $preExisting = [int](& $countOut)
 
         try {
+            # BEFORE THE LAUNCH DECISION, not after: a Platinum Notes left running from an
+            # earlier batch will not enqueue a path it has already been given, and the
+            # pipeline stages to deterministic paths. See Reset-PnApplicationQueue for the
+            # four batches that measured it. Vetoed by fresh output, and never fatal.
+            Reset-PnApplicationQueue -Config $this.Config | Out-Null
             Start-PnApplication -Config $this.Config
 
             # ADD FOLDER on the staging ROOT, not the individual files: this is what
@@ -620,6 +625,89 @@ function Get-PnApplicationRecovery {
         Action = 'restart'; State = 'wedged'; Pid = $s.Process.Id
         Reason = "no main window and no output for $window s"
     }
+}
+
+function Reset-PnApplicationQueue {
+    <#
+        Restart Platinum Notes so the queue it deduplicates against is EMPTY.
+
+        MEASURED 2026-09-23, four consecutive real batches on one PN process (10.5.395.0):
+        Platinum Notes remembers every path it has been given for the life of the process
+        and WILL NOT ENQUEUE ONE TWICE, even one whose row reads 'Finished'. ADD FOLDER
+        on a tree it has already seen adds nothing, silently, and PN's own "Processed
+        Songs" counter does not move.
+
+        The pipeline stages every album to a deterministic path under PnInputDir and left
+        PN running between batches, so the moment a staged path recurred the handover
+        enqueued nothing -- and the pipeline cannot tell that from Platinum Notes
+        refusing to work. Both landings were measured:
+
+          * some new paths in the batch -> only those are mastered, the rest produce no
+            output, the phase stalls and Collect QUARANTINES healthy albums with
+            "expected N output(s), found 0" -- which on its second identical failure is
+            what marks an album permanent and deletes it;
+          * no new paths at all -> "processing never started", fifteen handover attempts,
+            1 h 46 min, then a systemic stop.
+
+        A path recurs in production whenever a batch is revived, whenever an album is
+        re-offered from a source it was never moved off (ClaimFlow's release and skip
+        give-up paths both leave it in place), and whenever a re-downloaded release
+        carries the same Artist\Album\track names.
+
+        THE VETO IS THE SAME ONE EVERY OTHER KILL HERE HONOURS. Fresh *_pn.* output means
+        Platinum Notes is working, and losing in-flight mastering is worse than a
+        deduplicated handover -- which the handover ladder retries anyway. A kill that
+        fails is reported and swallowed, for the same reason.
+
+        Returns $true only when a process was actually stopped.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ($Config.ContainsKey('PnRestartEachBatch') -and -not [bool]$Config['PnRestartEachBatch']) {
+        return $false
+    }
+
+    $procs = @(Get-Process -Name 'Platinum Notes' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $false }
+
+    $window = [int]$Config['StallTimeoutSeconds']
+    if ($window -le 0) { $window = 180 }
+    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now (Get-Date)) {
+        Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Message (
+            "Platinum Notes wrote output in the last $window s, so it is working: not restarting it " +
+            "for this handover. If nothing is enqueued, its queue may already hold these paths.")
+        return $false
+    }
+
+    $stopped = $false
+    foreach ($p in $procs) {
+        Write-PnLog -Config $Config -Level 'INFO' -Event 'process' -Message (
+            "restarting Platinum Notes (pid $($p.Id)) so its queue is empty for this handover; " +
+            "it will not enqueue a path it has already been given this session")
+        try {
+            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            $stopped = $true
+        }
+        catch {
+            # NOT FATAL. The worst case is the deduplicated handover that already existed,
+            # and the ladder retries it. Throwing here would turn a degraded batch into a
+            # failed one.
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'process' -Message (
+                "could not restart Platinum Notes (pid $($p.Id)): $($_.Exception.Message). " +
+                "This handover may enqueue nothing if its queue already holds these paths.")
+            continue
+        }
+        # Stop-Process returns before the process has finished dying, and mik-pnpipe is
+        # the single-instance guard -- a relaunch racing the dying handle hits
+        # "Only one instance..." and exits, leaving nothing running at all.
+        try {
+            $dying = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+            if ($dying) { [void]$dying.WaitForExit(30000) }
+        }
+        catch { }
+    }
+    return $stopped
 }
 
 function Start-PnApplication {

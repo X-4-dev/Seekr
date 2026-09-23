@@ -1,7 +1,79 @@
 <#
     .SYNOPSIS
-        Measures how much of the disk-headroom, quarantine-retry and condemned-sweep
-        behaviour the tests are actually watching.
+        Measures how much of the pipeline's behaviour the tests are actually watching.
+
+        SCOPE, kept honest: **316 mutations across 31 files** at 2.47.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 17,
+        Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
+        StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
+        Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5, ClaimsLocal 5,
+        pn-control 4, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
+        Register-PnReconnectTask 1, drive-pn-live 1.
+
+        DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
+        disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
+        "231 across 22", then "239 across 24", then "266 across 27" -- each figure true
+        when written and stale within a day. **`-CheckAnchors` prints the real total in
+        about a second and runs on a dirty tree; count files by RESOLVED PATH.**
+        `.\Measure-PnMutationAudit.ps1` does both and eight other checks, read-only, in
+        about a second -- run it whenever you add mutations and always before quoting a
+        count. It fails the run on drift.
+
+        The count drifts because the natural moment to update it -- adding a mutation -- is
+        not the moment anyone reads it. If you add mutations for another file, say so here
+        anyway.
+
+        THE CLAIM SEAMS, and a correction. `Private\ClaimsLocal.ps1` and
+        `Private\ClaimsRemote.ps1` are the two hand-kept parallel implementations of the
+        same 13 claim methods, so a divergence between them is the one thing a
+        presence-only contract test cannot catch. This docstring, and the 2026-09-21
+        review that quoted it, both said they had "zero mutations". THAT WAS NEVER TRUE:
+        each already had exactly one, under $LO and $CR. 2.45.0 added three more to
+        ClaimsLocal and two to ClaimsRemote, so the real figures are FOUR and THREE.
+
+        THE ALIASES ARE WHY THE FALSE CLAIM SURVIVED, and they are now GONE. 2.45.0 added
+        a SECOND variable for each of those two files -- $CLO beside the existing $LO, and
+        $CRE beside $CR -- so a grep for either name found half that file's mutations and
+        confirmed whatever the reader already believed. **Collapsed 2026-09-22: one
+        variable per file. Count by resolved PATH, never by variable name.**
+
+        The 2.45.0 mutations are killed by `tests\ClaimSeamParity.Tests.ps1`, which asserts
+        the two seams AGREE rather than merely both having the methods
+        (`ClaimContract.Tests.ps1` checks only existence, and is kept for that).
+
+        REMAINING BLIND SPOTS -- module files with ZERO mutations, listed so they are not
+        rediscovered one at a time, with what their tests actually name:
+
+            PnUi           328 lines, 3 of 7 functions named in tests
+            Heartbeat      231 lines, 6 of 7
+            Prune          218 lines, 1 of 4   <-- thinnest real gap left
+            Notify         149 lines, 6 of 6
+            PnAppConfig    137 lines, 3 of 4
+            CollisionRate  111 lines, 1 of 1
+            VerifyTransfer  39 lines, 1 of 1
+
+        CLEARED 2026-09-22: **Atomic (13), PnWorker (13), Fleet (12).** Progress still has
+        exactly one, covering its idle view and nothing else.
+
+        RANK BY CALLERS, NOT BY LINES READ. That is how Atomic was missed for so long:
+        273 lines with no dedicated tests, while `Write-PnFileAtomic` is called from twelve
+        files and `Read-PnFileWithRetry` from ten, so every piece of pipeline state passed
+        through code nothing was watching. By the same lens the next work is NOT in this
+        list at all -- it is `Transfer.ps1`, which has 35 mutations but is still §11e's
+        first entry, with `New-PnWinScpTransfer` (432 missed commands) and
+        `Get-PnPushWork` (160) uncovered.
+
+        Of what is left here, **Prune** and **Heartbeat** are the only two worth a session:
+        Prune names one function of four, and Heartbeat is what the watchdog reads. PnUi's
+        four uncovered functions are Win32 interop, and two of them click -- a test that
+        reached them would move the real mouse, which is why diagnose-clicks.ps1 exists and
+        is read-only.
+
+        Fleet is the one worth doing next: it is 552 lines, wholly unreviewed as of the
+        2026-09-21 review, and every fleet phase has shipped a defect. PnUi and PnWorker are
+        NOT worth chasing -- they are the Windows-bound interop that cannot be unit-tested
+        (6.8% and 65.6% line coverage), and their safety net is the operator-run probes
+        (`diagnose-clicks.ps1`, `Test-PnUnattendedDesktop.ps1`), not this harness.
 
     .DESCRIPTION
         A GREEN TEST THAT HAS NEVER BEEN RED IS AN ASSERTION ABOUT NOTHING.
@@ -92,9 +164,66 @@ $AS = Join-Path $mod 'Private\AssembleState.ps1'
 $PG = Join-Path $mod 'Private\Progress.ps1'
 $RL = Join-Path $mod 'Private\ConfigReload.ps1'
 $RC = Join-Path $mod 'Reconnect-PnConsole.ps1'
+# The two hand-kept parallel claim seams. They had NO mutations until 2.45.0, which made
+# them the one place a divergence between the seams could hide from both this harness and
+# the suite -- see tests\ClaimSeamParity.Tests.ps1, which is what kills most of these.
+$PT  = Join-Path $mod 'Private\PnTemp.ps1'
+$PE  = Join-Path $mod 'Private\PnErrors.ps1'
 $RG = Join-Path $mod 'Register-PnReconnectTask.ps1'
+# The live-drive harness. It had no tests and no mutations until 2026-09-23, and its
+# fixture copy had never once put a file on disk -- see tests\DriveLiveFixture.Tests.ps1.
+$DL = Join-Path $mod 'drive-pn-live.ps1'
+# The module's model of the watcher PROCESS (Phase C, 2026-09-22). The shape rule, the
+# $PID exclusion and the array-unroll trap all moved here out of pn-control.ps1, where
+# they were learned from measured defects and covered by nothing.
+$WP = Join-Path $mod 'Private\WatcherProcess.ps1'
+# The status verdict tree (Phase D, 2026-09-22), moved out of Show-PnState so its ~12
+# outcomes cost ~0.12s each in-process instead of ~2.23s in a child powershell.exe.
+$SV = Join-Path $mod 'Private\StatusVerdict.ps1'
+# The log line's contract, both halves (Phase E, 2026-09-22). Logging.ps1 had no mutations
+# at all before this -- it was on the blind-spot list in the SCOPE note above.
+$LG = Join-Path $mod 'Private\Logging.ps1'
+# Every state file this pipeline keeps is written and read through here -- Write-PnFileAtomic
+# from TWELVE files and Read-PnFileWithRetry from TEN -- and it had no dedicated tests and no
+# mutations until 2026-09-22. Its docstrings are a list of measured claims; these watch them.
+$AT = Join-Path $mod 'Private\Atomic.ps1'
+# The two files §11e ranked second and third for "where the next defect is", both with
+# substantial tests already written and NO mutations until 2026-09-22 -- so nothing said
+# whether those tests were watching anything. PnWorker is the most timing-dependent code
+# here; Fleet is wholly unreviewed and memory records a defect in every fleet phase.
+$PWK = Join-Path $mod 'Private\PnWorker.ps1'
+$FL  = Join-Path $mod 'Private\Fleet.ps1'
 
 # Per-mutation suites for the 2.30.0 claim mutations. They do NOT join $tests, so the
+# The 2.45.0 review fixes, and the seam-parity contract that kills the ClaimsLocal /
+# ClaimsRemote mutations -- the pair that had no mutations at all before this version.
+$tParity = @((Join-Path $mod 'tests\ClaimSeamParity.Tests.ps1'))
+$tNew    = @((Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
+# What the first real fleet gather found, on 2026-09-22 (handoff §14s): the claim tree was
+# pruned by two of the three enumeration paths, and a failed commit named no cause.
+$tClaimTree = @(Join-Path $mod 'tests\ClaimTreeEnumeration.Tests.ps1')
+# Atomic.ps1's contract (2026-09-22). Its own file, because these run in ~4s and there is
+# no reason for a mutation over the state-file primitives to wait on the whole set.
+$tAtomic = @(Join-Path $mod 'tests\Atomic.Tests.ps1')
+# PnWorker.ps1 is exercised from four files, not one: the review's "20 tests" counted only
+# PnWorker.Tests.ps1 and understated it. The recovery decision lives in PnAppRestart.
+#
+# SPLIT IN TWO ON PURPOSE. PnAppRestart and ProcessRecovery are wait-timed, so they pay
+# real sleeps on every run; pointing all 13 mutations at all four files made the targeted
+# run cost ~32 minutes instead of ~9, for no extra killing power. The wait-loop mutations
+# cannot be killed by the recovery tests and the recovery mutations cannot be killed by
+# the wait-loop tests, so each group names only the files that can see it.
+$tWorkerWait = @((Join-Path $mod 'tests\PnWorker.Tests.ps1'),
+                 (Join-Path $mod 'tests\ProcessBeat.Tests.ps1'))
+$tWorkerApp  = @((Join-Path $mod 'tests\PnAppRestart.Tests.ps1'),
+                 (Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'))
+# Fleet.ps1: 83 tests across four files, plus the two that read its output.
+$tFleet = @((Join-Path $mod 'tests\Fleet.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetRebuild.Tests.ps1'),
+            (Join-Path $mod 'tests\FleetPipeline.Tests.ps1'),
+            (Join-Path $mod 'tests\MultiSource.Tests.ps1'),
+            (Join-Path $mod 'tests\Aggregate.Tests.ps1'))
 # original run time and the unkillable-tests report built from $tests are unchanged.
 $tShell  = @((Join-Path $mod 'tests\ClaimCommands.Tests.ps1'),
              (Join-Path $mod 'tests\ClaimShell.Tests.ps1'),
@@ -116,6 +245,20 @@ $tRefusal = @((Join-Path $mod 'tests\ClaimRefusalBackoff.Tests.ps1'),
               (Join-Path $mod 'tests\AssembleClaims.Tests.ps1'))
 # The long-path preflight (2.33.0).
 $tLongPath = @(Join-Path $mod 'tests\LongPathPreflight.Tests.ps1')
+# Pull's verification half, driven against a fake session (2026-09-22).
+$tPullWork = @(Join-Path $mod 'tests\PullWork.Tests.ps1')
+# Phase C: the module's watcher-process model.
+$tWatcherProc = @(Join-Path $mod 'tests\WatcherProcess.Tests.ps1')
+# Phase D: the whole verdict matrix, in-process.
+$tVerdict = @(Join-Path $mod 'tests\StatusVerdict.Tests.ps1')
+# §4f / Phase F: the operator-output seam.
+$tOperator = @(Join-Path $mod 'tests\OperatorOutput.Tests.ps1')
+# Phase E: the log line's contract, both halves. Notify is included because the daily
+# summary is the reader that has already been bitten by getting a column wrong.
+$tLogLine = @((Join-Path $mod 'tests\LogLine.Tests.ps1'),
+              (Join-Path $mod 'tests\Notify.Tests.ps1'))
+# The singular WinSCP PullAlbum/PushAlbum, same day, same reason.
+$tWinScpVerify = @(Join-Path $mod 'tests\WinScpAlbumVerify.Tests.ps1')
 # One selection over every source, oldest first; oversized only into an empty batch (2.35.0).
 $tOvershoot = @((Join-Path $mod 'tests\FleetAssemble.Tests.ps1'),
                 (Join-Path $mod 'tests\Batch.Tests.ps1'),
@@ -131,6 +274,13 @@ $tLadder = @((Join-Path $mod 'tests\ProcessRecovery.Tests.ps1'),
              (Join-Path $mod 'tests\PnAppRestart.Tests.ps1'))
 # The RDP reconnect task settles before moving a session (2.42.0).
 $tRdp = @(Join-Path $mod 'tests\ReconnectConsole.Tests.ps1')
+$tDriveLive = @(Join-Path $mod 'tests\DriveLiveFixture.Tests.ps1')
+# The two findings the first live Platinum Notes drive produced (2026-09-23): where PN
+# really writes its error log, and a temp sweep that could not execute in production.
+$tErrLog    = @(Join-Path $mod 'tests\PnAppErrorLog.Tests.ps1')
+$tQueue     = @(Join-Path $mod 'tests\PnQueueReset.Tests.ps1')
+$tTempLive  = @((Join-Path $mod 'tests\PnTempSweepLive.Tests.ps1'),
+                (Join-Path $mod 'tests\ReviewFixes2026-09.Tests.ps1'))
 # `stop` finishes the batch; `stop -Phase` stops at a phase boundary (2.44.0).
 $tDrainMode = @((Join-Path $mod 'tests\DrainMode.Tests.ps1'),
                 (Join-Path $mod 'tests\DrainMidBatch.Tests.ps1'))
@@ -153,7 +303,13 @@ $tests = @((Join-Path $mod 'tests\QuarantineRetry.Tests.ps1'),
 
 # REFUSES TO RUN ON A DIRTY TREE. The restore below is belt and braces; git is the
 # braces, and it only works if there was nothing uncommitted to lose.
-$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG 2>$null)
+# EVERY MUTATED FILE BELONGS HERE. $PT and $PE were mutated but not dirty-checked from
+# 2.45.0 until 2026-09-22, which quietly voided this guard's promise for them: an
+# uncommitted change to PnErrors.ps1 did not block a run, and a crash mid-run could not be
+# undone with git. Keep this list and the $orig list below in step -- an omission from
+# EITHER is silent, and from $orig it also makes every anchor in that file report 0
+# matches, which reads exactly like a mutation that cannot be expressed.
+$dirty = @(& git -C $mod status --porcelain -- $Q $T $C $P $D $I $CL $CR $LO $CF $AL $BU $SP $CT $BT $VF $ST $AS $PG $RL $RC $RG $PT $PE $WP $SV $LG $AT $PWK $FL $DL 2>$null)
 if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
     throw ("Refusing to mutate: these files have uncommitted changes, so a crash " +
            "mid-run could not be undone with git. Commit or stash first.`n  " +
@@ -168,11 +324,318 @@ if ($dirty.Count -gt 0 -and -not $CheckAnchors) {
 $before = @(& git -C $mod status --porcelain -- $mod 2>$null)
 
 $orig = @{}
-foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG)) {
+foreach ($f in @($Q, $T, $C, $P, $D, $I, $CL, $CR, $LO, $CF, $AL, $BU, $SP, $CT, $BT, $VF, $ST, $AS, $PG, $RL, $RC, $RG, $PT, $PE, $WP, $SV, $LG, $AT, $PWK, $FL, $DL)) {
     $orig[$f] = @{ Bytes = [System.IO.File]::ReadAllBytes($f); Text = [System.IO.File]::ReadAllText($f) }
 }
 
 $mutations = @(
+    # ---------------------------------------------------------- ClaimsLocal.ps1 / ClaimsRemote.ps1
+    # The seam pair. Killed by ClaimSeamParity.Tests.ps1, which asserts the two
+    # implementations return the SAME answers rather than merely both having the methods.
+    @{ F=$LO; N='local commit verdict renamed'
+       From="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'COMMITTED' }"
+       To  ="if (Clear-PnLocalContent -Dir `$tomb) { `$res.Verdicts[`$slot] = 'DONE' }"; Tests=$tParity }
+    @{ F=$LO; N='local owner check never finds a foreign marker'
+       From='    $foreign = @($markers | Where-Object { $_ -cne $mine })'
+       To  ='    $foreign = @()'; Tests=$tParity }
+    @{ F=$LO; N='local owner marker match is case-insensitive'
+       From='$markers | Where-Object { $_ -cne $mine }'
+       To  ='$markers | Where-Object { $_ -ne $mine }'; Tests=$tLocal }
+    @{ F=$CR; N='remote uncovered slot reads as claimed, not UNKNOWN'
+       From="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'UNKNOWN' }"
+       To  ="            if (`$v.ContainsKey(`$n)) { `$out[`$slot] = `$v[`$n].Verdict } else { `$out[`$slot] = 'SLOT' }"; Tests=$tRemote }
+    # Anchored through the NEXT TWO LINES: `-Size 40` appears twice in this file (SlotStates
+    # and ClaimAlbums), and the pair below is what makes this one the SlotStates chunker.
+    @{ F=$CR; N='remote sends every slot in one command'
+       From="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 40)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"
+       To  ="    foreach (`$chunk in (Split-PnBatch -Items @(`$Items) -Size 100000)) {`n        `$chunk = @(`$chunk)`n        `$text = Invoke-PnRemoteTextSafe"; Tests=$tRemote }
+
+    # ---------------------------------------------------------- PnTemp.ps1 (2.45.0)
+    @{ F=$PT; N='temp sweep deletes anything, not just PN intermediates'
+       From='            if (-not (Test-PnAppTempIntermediate -Name $f.Name)) { continue }'
+       To  ='            if ($false) { continue }'; Tests=$tNew }
+    @{ F=$PT; N='temp sweep ignores the batch start time'
+       From='            if ($f.LastWriteTime -ge $OlderThan) { $result.Skipped++; continue }'
+       To  ='            if ($false) { $result.Skipped++; continue }'; Tests=$tNew }
+    # WAS: 'temp sweep runs while Platinum Notes is alive', over the `if ($running)` gate.
+    # REMOVED 2026-09-23 with the gate itself. Housekeep is the sweep's only caller and it
+    # always runs with PN alive, so that gate WAS the feature's off switch -- and this
+    # mutation was killed, every run, by a test asserting the defect. A mutation proves a
+    # test can fail; it never proves the test fails for the right reason. See
+    # tests\PnTempSweepLive.Tests.ps1. The replacement below watches the thing that
+    # actually needed watching: whether a sweep that declines is audible.
+    @{ F=$P;  N='temp sweep: a declined sweep goes back to being silent'
+       From="        elseif (`$t.Reason -ne '') {"
+       To  ='        elseif ($false) {'; Tests=$tTempLive }
+    @{ F=$PT; N='temp roots enumerated rather than probed'
+       From='    foreach ($n in 0..127) {'
+       To  ='    foreach ($n in 0..0) {'; Tests=$tNew }
+
+    # -------------------------------------------------------- ClaimFlow.ps1 (2.45.0)
+    # The give-up path clears its pull counter ONLY when the album was moved off the
+    # source. Unconditional clearing re-offers a permanently unpullable album in every
+    # future batch, because the counter is Batch.ps1's only filter for it.
+    @{ F=$CF; N='the pull counter is cleared even when the album never left the source'
+       From='    if ($excludedAtSource) { Clear-PnAttempt -Config $Config -Key $pullKey }'
+       To  ='    Clear-PnAttempt -Config $Config -Key $pullKey'; Tests=$tNew }
+
+    # ---------------------------------------------------------- PnErrors.ps1 (2.45.0)
+    @{ F=$PE; N='PN error index ignores the batch window'
+       From='            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
+       To  ='            if ($false) { continue }'; Tests=$tNew }
+    # THE WINDOW DEFECT, restored in its original SHAPE rather than by deleting one guard.
+    #
+    # The first attempt mutated each `continue` separately and BOTH SURVIVED the full run
+    # on 2026-09-22 -- correctly, and the reason is worth keeping. $when is initialised to
+    # [datetime]::MinValue before the parse, and the final comparison runs unconditionally,
+    # so the three guards over-determine the outcome: drop the $ts.Success one and the
+    # empty capture fails TryParse; drop the TryParse one and MinValue loses the comparison.
+    # Each is individually redundant, which is a VIRTUE on a path that deletes albums, and
+    # a single-line mutation of a redundant guard can never be killed.
+    #
+    # What was actually wrong was the NESTING: the comparison used to sit inside the
+    # TryParse success branch, inside the $ts.Success branch, so an event with no timestamp
+    # or an unreadable one fell out of the whole block and was KEPT -- treated as evidence
+    # in window on the path that marks an album -Permanent. This restores exactly that.
+    @{ F=$PE; N='the batch window is nested back inside the parse, so an unreadable time is KEPT'
+       From='            if (-not $ts.Success) { continue }
+            $when = [datetime]::MinValue
+            # Round-trip, invariant: the attribute is ISO-8601 UTC and must not be read
+            # through the machine''s culture. See the ConvertFrom-Json datetime note.
+            if (-not [datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                          [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }
+            if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }'
+       To  ='            if ($ts.Success) {
+                $when = [datetime]::MinValue
+                if ([datetime]::TryParse($ts.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture,
+                                         [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) {
+                    if ($when.ToUniversalTime() -lt $Since.ToUniversalTime()) { continue }
+                }
+            }'; Tests=$tNew }
+    # THE ONE THAT MADE THE WHOLE FEATURE INERT. `if ($null -eq $Text)` is never true,
+    # because a [string]-typed parameter coerces $null to '' -- so the log was never opened
+    # outside a test that injected -Text, and the entire suite passed. Killed by the
+    # end-to-end Collect cases, which are the only ones that do NOT inject it.
+    @{ F=$PE; N='PN error index never opens the log (the $null-vs-bound-parameter trap)'
+       From="    if (-not `$PSBoundParameters.ContainsKey('Text')) {"
+       To  ="    if (`$null -eq `$raw) {"; Tests=$tNew }
+    @{ F=$PE; N='PN failures not scoped to the album that owns them'
+       From='        if ($k.StartsWith($prefix)) {'
+       To  ='        if ($true) {'; Tests=$tNew }
+    @{ F=$PE; N='DirectShow COMException treated as a permanent file fault'
+       From="        if (`$t -match 'CorruptFileException') {"
+       To  ="        if (`$t -match 'CorruptFileException|COMException') {"; Tests=$tNew }
+
+    # The caller-side half of the same defect: Collect passing a $null window, which means
+    # no window at all, so an event of any age could condemn.
+    @{ F=$P; N='Collect consults PN''s log even with no batch window'
+       From='        if ($null -ne $since) {
+            $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since
+        }'
+       To  ='        $pnFailures = Get-PnAppFailureIndex -Config $Config -Since $since'; Tests=$tNew }
+
+    # ---------------------------------------------------------- Transfer.ps1: Get-PnPullWork
+    # Pull's VERIFICATION half. Its docstring always said it existed to be driven against a
+    # fake session; nothing ever did, so the code deciding whether an album arrived intact
+    # had no test and no mutation. Killed by tests\PullWork.Tests.ps1.
+    # ANCHORED WITH ITS MESSAGE. The bare count check appears THREE times in this file --
+    # here, and twice in New-PnWinScpTransfer's own PullAlbum/PushAlbum, which are
+    # near-duplicates of this logic that still refuse with a bare `return $false`.
+    @{ F=$T; N='pull accepts a short album (the file-count check is gone)'
+       From='            if ($remoteFiles.Count -ne $localFiles.Count) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")'
+       To  ='            if ($false) {
+                return (& $no "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull")'; Tests=$tPullWork }
+    @{ F=$T; N='pull accepts a file that never arrived (the name check is gone)'
+       From='                if (-not $byName.ContainsKey($f.Name)) {'
+       To  ='                if ($false) {'; Tests=$tPullWork }
+    # The one that matters most: a short audio file is a silently corrupt album, and it is
+    # invisible to both the count and the name checks.
+    @{ F=$T; N='pull accepts a TRUNCATED file (the size check is gone)'
+       From='                if ($byName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tPullWork }
+    @{ F=$T; N='pull counts remote DIRECTORIES as files that failed to arrive'
+       From='            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files | Where-Object { -not $_.IsDirectory })'
+       To  ='            $remoteFiles = @($Session.ListDirectory($Item.Remote).Files)'; Tests=$tPullWork }
+    @{ F=$T; N='a GetFiles failure comes home with no explanation'
+       From="                if ([string]::IsNullOrWhiteSpace(`$detail)) { `$detail = 'no detail reported' }
+                return (& `$no `"GetFiles failed: `$detail`")"
+       To  ="                `$detail = ''
+                return (& `$no `"GetFiles failed: `$detail`")"; Tests=$tPullWork }
+
+    # ------------------------------------ Transfer.ps1: the singular WinSCP PullAlbum/PushAlbum
+    # The THIRD copy of "same names, same sizes", off the batch path (PullAlbums/PushAlbums
+    # go parallel through the work functions) and reachable from the verify-* scripts. It
+    # was the last place refusing with a bare `return $false` -- eight of them. Killed by
+    # tests\WinScpAlbumVerify.Tests.ps1.
+    @{ F=$T; N='winscp pull accepts a truncated file'
+       From='                if ($localByName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp pull keeps a STALE refusal across calls'
+       From='        param([string]$RelPath, [string]$LocalDir)
+        $this.LastRefusal = ''''
+        $s = $this.OpenSession()'
+       To  ='        param([string]$RelPath, [string]$LocalDir)
+        $s = $this.OpenSession()'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp push accepts a file that landed truncated'
+       From='                if ($remoteByName[$f.Name] -ne $f.Length) {'
+       To  ='                if ($false) {'; Tests=$tWinScpVerify }
+    @{ F=$T; N='winscp push does not create missing ancestor directories'
+       From='            foreach ($level in $this.RemoteAncestors($this.Config.MusicDownloadPath, $RelPath)) {
+                if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
+            }'
+       To  ='            foreach ($level in @()) {
+                if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
+            }'; Tests=$tWinScpVerify }
+
+    # ---------------------------------------------------------- State.ps1 (2.45.0)
+    # ------------------------------------------- Logging.ps1: the operator seam (§4f, Phase F)
+    @{ F=$LG; N='-Quiet is ignored, so the operator lines cannot be silenced'
+       From='    if ($script:PnQuiet) { return }'
+       To  ='    if ($false) { return }'; Tests=$tOperator }
+    # The restore is what stops one -Quiet call silencing the NEXT caller -- module-scoped
+    # state leaking across calls, the same shape Phase D took out of the verdict.
+    @{ F=$I; N='-Quiet leaks into every later call because the flag is never restored'
+       From='    finally { $null = Set-PnQuiet -Quiet $wasQuiet }'
+       To  ='    finally { }'; Tests=$tOperator }
+
+    # ----------------------------------------------------- Logging.ps1 (Phase E, 2026-09-22)
+    # The six-field layout used to be restated at NINE call sites across four files. These
+    # mutate the ONE place that knows it now, which is the whole point of the phase: a
+    # field shift used to be nine separate defects and is now one.
+    @{ F=$LG; N='the log parser reads the message from the ALBUM column'
+       From='        Message = [string]$f[5]'
+       To  ='        Message = [string]$f[4]'; Tests=$tLogLine }
+    @{ F=$LG; N='the log parser reads the album from the BATCH column'
+       From='        Album   = [string]$f[4]'
+       To  ='        Album   = [string]$f[3]'; Tests=$tLogLine }
+    @{ F=$LG; N='a truncated line is parsed as if it were whole'
+       From='    if ($f.Count -lt 6) { return $null }'
+       To  ='    if ($f.Count -lt 1) { return $null }'; Tests=$tLogLine }
+    # BOTH cultures, not just the exact parse's. The first version of this mutated only
+    # TryParseExact and SURVIVED -- correctly: under ar-SA that call FAILS rather than
+    # returning a wrong date, and the invariant TryParse fallback below then rescues it.
+    # The protection is over-determined, and what actually holds it is the FALLBACK's
+    # culture. Same lesson as §14j: when a mutation survives, ask first whether it is a
+    # faithful model of the defect. The defect is "the parse is culture-sensitive", which
+    # is only true when BOTH are.
+    @{ F=$LG; N='the log timestamp is read through the machine''s culture'
+       From='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
+                                  [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::InvariantCulture,'
+       To  ='    if ([datetime]::TryParseExact($f[0], ''yyyy-MM-dd HH:mm:ss'',
+                                  [Globalization.CultureInfo]::CurrentCulture,
+                                  [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        $stamp = $parsed
+    }
+    elseif ([datetime]::TryParse($f[0], [Globalization.CultureInfo]::CurrentCulture,'; Tests=$tLogLine }
+    # A newline in a WinSCP or .NET error would break the one-event-per-line contract at
+    # every reader; the flattening is what stops it.
+    @{ F=$LG; N='a free-text field is written without flattening its newlines and tabs'
+       From='    return ($Value -replace "`r`n", '' '' -replace "`r", '' '' -replace "`n", '' '' -replace "`t", '' '')'
+       To  ='    return $Value'; Tests=$tLogLine }
+
+    # ------------------------------------------------- StatusVerdict.ps1 (Phase D, 2026-09-22)
+    # §4d names two rules as the ones most worth covering, and both are here. Neither could
+    # be mutated at all while the tree lived in Show-PnState.
+    # NOTE: the two obvious ones -- "a pending stop is never stated" and "DISABLED says
+    # STOPPING" -- are NOT here. They already existed as pn-control mutations and were
+    # retargeted at this file below, keeping their original names and history rather than
+    # being written afresh under new ones.
+    @{ F=$SV; N='the $logNewer precedence is gone: a stale Assemble outcome beats a fresh ERROR'
+       From='        $logNewer = ($null -ne $idle -and $null -ne $LastLogAge -and $null -ne $idle.AgeSeconds -and'
+       To  ='        $logNewer = ($false -and $null -ne $LastLogAge -and $null -ne $idle.AgeSeconds -and'; Tests=$tVerdict }
+    @{ F=$SV; N='$logNewer ignores the ORDER, so any WARN beats the Assemble outcome'
+       From='                     $LastLogAge.TotalSeconds -lt $idle.AgeSeconds -and'
+       To  ='                     $true -and'; Tests=$tVerdict }
+    @{ F=$SV; N='an INFO log line counts as a failure for the $logNewer rule'
+       From="                     (`$LastLevel -eq 'WARN' -or `$LastLevel -eq 'ERROR'))"
+       To  ='                     $true)'; Tests=$tVerdict }
+    @{ F=$SV; N='a spent budget no longer outranks "no watcher", so a deliberate stop reads as neglect'
+       From='    if ($WatcherCount -eq 0 -and $budgetSpent) {'
+       To  ='    if ($false) {'; Tests=$tVerdict }
+    @{ F=$SV; N='NO ACTIVITY fires inside the grace window, alarming about a watcher that just started'
+       From='        if ($null -ne $UpFor -and $UpFor.TotalSeconds -gt $grace -and'
+       To  ='        if ($null -ne $UpFor -and $true -and'; Tests=$tVerdict }
+    @{ F=$SV; N='the liveness aside is raised to a warning, so a healthy batch looks stalled'
+       From="        if (`$live.Stalled)  { [void]`$out.Add((New-PnVerdict -Kind 'STALLED' -Severity 'warn' -Message ('  ' + `$live.Reason))) }"
+       To  ="        if (`$false)  { [void]`$out.Add((New-PnVerdict -Kind 'STALLED' -Severity 'warn' -Message ('  ' + `$live.Reason))) }"; Tests=$tVerdict }
+
+    # ------------------------------------------------ WatcherProcess.ps1 (Phase C, 2026-09-22)
+    # Three of these reproduce defects MEASURED in pn-control.ps1 before the model moved.
+    @{ F=$WP; N='the watcher shape matches any command line MENTIONING the script'
+       From="`$script:PnWatcherCommandShape = '-File\s+`"?[^`"]*pn-pipeline\.ps1`"?\s+run(\s|`$)'"
+       To  ="`$script:PnWatcherCommandShape = 'pn-pipeline\.ps1'"; Tests=$tWatcherProc }
+    @{ F=$WP; N='the watcher search does not exclude the calling process'
+       From='        $_.ProcessId -ne $SelfPid -and [string]$_.CommandLine -match $shape'
+       To  ='        [string]$_.CommandLine -match $shape'; Tests=$tWatcherProc }
+    @{ F=$WP; N='one watcher unrolls to a bare object whose .Count is $null'
+       From='    return ,$found'
+       To  ='    return $found'; Tests=$tWatcherProc }
+    @{ F=$WP; N='the process view wraps the comma-return in @(), so NO watcher reads as one'
+       From='    $procs = Get-PnWatcherProcess -SelfPid $SelfPid -ListProcesses $ListProcesses'
+       To  ='    $procs = @(Get-PnWatcherProcess -SelfPid $SelfPid -ListProcesses $ListProcesses)'; Tests=$tWatcherProc }
+    @{ F=$WP; N='an unregistered task reports as registered'
+       From='        TaskRegistered = ($null -ne $ti)'
+       To  ='        TaskRegistered = $true'; Tests=$tWatcherProc }
+    # "nobody looked" must not read as "looked, and it is dead" -- the blind spot Phase C
+    # exists to close, stated at the one place a renderer would consume it.
+    @{ F=$I; N='status reports a DEAD watcher when it was never asked to look'
+       From='                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $null })'
+       To  ='                WatcherAlive   = $(if ($pv) { $pv.WatcherAlive }   else { $false })'; Tests=$tWatcherProc }
+
+    # ---------------------------------------------------------- Batch.ps1: the shared timestamp parse
+    # Both destructive windows (Collect's permanence evidence, Housekeep's temp sweep) are
+    # bounded by this one function since 2026-09-22. The culture argument is the whole
+    # defect: without it a non-Gregorian culture returns a WRONG date and never throws.
+    # NOT "parsed through the machine's culture" -- that mutation SURVIVED the 266-run and
+    # was right to. MEASURED 2026-09-22: CreatedUtc is ISO-8601 with a Z, and .NET's
+    # round-trip path parses it identically under ar-SA (default calendar UmAlQura) as
+    # under invariant. There is nothing to observe, so no test could ever kill it.
+    # The real culture exposure is the plain log stamp; see the Logging.ps1 mutation.
+    #
+    # What IS load-bearing here is the Kind conversion: Housekeep compares the result
+    # against $f.LastWriteTime, and .NET compares DateTimes by raw ticks REGARDLESS of
+    # Kind, so returning an unconverted value shifts the sweep window by the box's offset.
+    @{ F=$BT; N='the manifest timestamp is returned without normalising its Kind'
+       From='    return $out.ToUniversalTime()'
+       To  ='    return $out'; Tests=$tNew }
+    @{ F=$BT; N='an unreadable manifest timestamp becomes a real date instead of $null'
+       From='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { return $null }'
+       To  ='                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { }'; Tests=$tNew }
+
+    # The comparison became a pure function of two arguments on 2026-09-22, so these three
+    # mutate the decision itself rather than a module-script flag set elsewhere.
+    @{ F=$ST; N='repeat-reason detection ignores the previous reason'
+       From='    return ($Previous -ceq $Current)'
+       To  ='    return $false'; Tests=$tNew }
+    @{ F=$ST; N='repeat-reason match is case-insensitive'
+       From='    return ($Previous -ceq $Current)'
+       To  ='    return ($Previous -eq $Current)'; Tests=$tNew }
+    @{ F=$ST; N='an EMPTY previous reason counts as a repeat'
+       From='    if ([string]::IsNullOrEmpty($Previous)) { return $false }'
+       To  ='    if ($false) { return $false }'; Tests=$tNew }
+    @{ F=$ST; N='the reason is never written to the counter, so nothing can compare it'
+       From="    if (`$PSBoundParameters.ContainsKey('Reason')) { `$t['Reason'] = [string]`$Reason }"
+       To  ="    if (`$false) { `$t['Reason'] = [string]`$Reason }"; Tests=$tNew }
+    @{ F=$ST; N='stale counter sweep has no age window'
+       From='        if ($f.LastWriteTime -ge $cut) { $result.Kept++; continue }'
+       To  ='        if ($false) { $result.Kept++; continue }'; Tests=$tNew }
+
+    # ---------------------------------------------------------- Batch.ps1 (2.45.0)
+    @{ F=$BT; N='abandoned marker never written'
+       From='    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) }'
+       To  ='    try { }'; Tests=$tNew }
+    @{ F=$BT; N='abandoned backfill never runs, losing legacy abandonments'
+       From='    Initialize-PnAbandonedIndex -Config $Config'
+       To  =''; Tests=$tNew }
+    @{ F=$BT; N='a stale abandoned marker is trusted over the manifest'
+       From='        if ($null -eq $m -or -not $m.Abandoned) {'
+       To  ='        if ($false) {'; Tests=$tNew }
+
     # ---------------------------------------------------------- Quarantine.ps1
     @{ F=$Q; N='attempt key not composite';       From='return "quarantine|$RelPath"'; To='return $RelPath' }
     @{ F=$Q; N='max default not 2';               From='    if ($n -lt 1) { return 2 }'; To='    if ($n -lt 1) { return 5 }' }
@@ -225,7 +688,7 @@ $mutations = @(
 
     # -------------------------------------------------------------- Phases.ps1
     @{ F=$P; N='retry-source seed dropped';       From='        if ($srcName -eq $script:PnRetrySource -and'; To='        if ($false -and' }
-    @{ F=$P; N='-Permanent still counts';         From='    if (-not $Permanent) {'; To='    if ($true) {' }
+    @{ F=$P; N='-Permanent still counts';         From='    $isPermanent = [bool]$Permanent'; To='    $isPermanent = $true' }
     @{ F=$P; N='verdict never written';           From='    Write-PnQuarantineVerdict -Config $Config -Path $base -Verdict ([PSCustomObject]@{'; To='    $null = ([PSCustomObject]@{' }
     @{ F=$P; N='sweep is not wrapped in Housekeep'
        From="    try { Invoke-PnCondemnedSweep -Config `$Config -Manifest `$Manifest | Out-Null }`n    catch {"
@@ -341,9 +804,12 @@ $mutations = @(
     @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
     @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
     @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
+    # Anchor follows §4f's rename: the twenty Write-Host calls became Write-PnOperatorLine,
+    # and this mutation's anchor spanned one of them. -CheckAnchors caught it before the
+    # run -- an unapplied mutation "looks exactly like a behaviour nobody broke" (§12e).
     @{ F=$I;  N='budget: enable wipes it'
-       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-Host 'Pipeline enabled.'"
-       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-Host 'Pipeline enabled.'"
+       From="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            Write-PnOperatorLine 'Pipeline enabled.'"
+       To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-PnOperatorLine 'Pipeline enabled.'"
        Tests=$tBudget }
     @{ F=$CT; N='budget: start leaves a spent budget in place';       From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
 
@@ -434,9 +900,25 @@ $mutations = @(
     @{ F=$I;  N='stop: the drain command ignores the mode it was given'; From='Set-PnDrainRequested -Config $Config -Requested $true -Mode $DrainMode'; To="Set-PnDrainRequested -Config `$Config -Requested `$true -Mode 'phase'"; Tests=$tDrainMode }
     @{ F=$I;  N='stop: an unqualified drain command means a phase stop'; From="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'batch',"; To="[ValidateSet('batch', 'phase')][string]`$DrainMode = 'phase',"; Tests=$tDrainMode }
     @{ F=$CT; N='stop: -Phase is ignored and every stop is a batch stop'; From="`$drainMode = if (`$Phase) { 'phase' } else { 'batch' }"; To="`$drainMode = 'batch'"; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status never says a stop is pending'; From='if ($proc.Count -gt 0 -and $st.Draining) {'; To='if ($false) {'; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status promises a DISABLED pipeline will stop'; From='            Write-Warning ("  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit." -f $st.DrainMode)'; To='            Write-Host ("  STOPPING - a {0} stop is pending" -f $st.DrainMode)'; Tests=$tDrainMode }
-    @{ F=$CT; N='stop: status says only how to cancel, never how to land it sooner'; From="                Write-Host '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'"; To="                Write-Host '    Cancel:  start'"; Tests=$tDrainMode }
+    # THESE THREE FOLLOWED THEIR CODE INTO THE MODULE (Phase D, 2026-09-22). They anchored
+    # on verdict text that lived in Show-PnState; the tree is now Private/StatusVerdict.ps1,
+    # so each would otherwise have matched NOTHING -- and §12e's warning is that an
+    # unapplied mutation "looks exactly like a behaviour nobody broke". -CheckAnchors is
+    # what caught it, before the run rather than after.
+    #
+    # Retargeted at $tVerdict rather than $tDrainMode: the rule is the same, the assertion
+    # is the same, and it now costs ~2.4s instead of ~82s. The end-to-end DrainMode tests
+    # are KEPT (§9) and still pass -- they prove the CLI wires up, which is a different
+    # claim from "the rule is correct".
+    @{ F=$SV; N='stop: status never says a stop is pending'
+       From='    if ($WatcherCount -gt 0 -and $Status.Draining) {'
+       To  ='    if ($false) {'; Tests=$tVerdict }
+    @{ F=$SV; N='stop: status promises a DISABLED pipeline will stop'
+       From="                -Message (`"  STUCK - a {0} stop is pending, but the pipeline is DISABLED, so the watcher never reaches the stop check and will not exit.`" -f `$Status.DrainMode) ``"
+       To  ="                -Message (`"  STOPPING - a {0} stop is pending`" -f `$Status.DrainMode) ``"; Tests=$tVerdict }
+    @{ F=$SV; N='stop: status says only how to cancel, never how to land it sooner'
+       From="                '    Sooner:  stop -Phase (end of this phase)   stop -Now (at once)   Cancel:  start'"
+       To  ="                '    Cancel:  start'"; Tests=$tVerdict }
     @{ F=$CT; N='stop: a disabled pipeline is told re-enabling is enough'; From="            Write-Warning '    .\pn-control.ps1 start   and then stop again  (start clears any pending stop)'"; To="            Write-Warning '    re-enable it so the drain can run'"; Tests=$tDrainMode }
     @{ F=$CT; N='stop: a batch stop waits only the phase wait'; From="                    `$waitMin = [int]([double]`$cfgForWait.PnBatchCeilingHours * 60)`n                    `$waitSrc = 'PnBatchCeilingHours'"; To="                    `$waitMin = [int]`$cfgForWait.DrainWaitMinutes`n                    `$waitSrc = 'DrainWaitMinutes'"; Tests=$tDrainMode }
     @{ F=$P; N='handover: a spent batch gets a full ladder again'; From='    if ($plan.MaxAttempts -gt 1 -and'; To='    if ($false -and'; Tests=$tLadder }
@@ -474,6 +956,291 @@ $mutations = @(
     @{ F=$AS; N='view: an active batch shows an old idle record'; From='if ($Status.BatchId) { return $null }'; To='if ($false) { return $null }'; Tests=$tView }
 
     @{ F=$BT; N='union: listing stops once a source has offered anything'; From="        `$before = `$candidates.Count"; To="        if (`$candidates.Count -gt 0) { break }`n        `$before = `$candidates.Count"; Tests=$tOvershoot }
+
+    # -------- the claim tree is not an album, and a failed commit says why (§14s)
+    # Found by RUNNING verify-fleet-gather against the two test-environment stacks, which
+    # is the fifth entry in this codebase's ledger of defects that reading and unit tests
+    # could not see. The first two mutations restore the exact prior state of each
+    # enumeration path: a walk with no prune, which lists a slot another pipeline is
+    # holding as a free album.
+    @{ F=$AL; N='claim tree: the local walk lists claimed slots as albums'
+       From="              Where-Object { -not `$_.Name.StartsWith('.pn-') })"
+       To  ="              Where-Object { `$true })"; Tests=$tClaimTree }
+    @{ F=$T;  N='claim tree: the WinSCP walk descends into it'
+       From="                        if (`$dir -eq `$root -and `$f.Name.StartsWith('.pn-')) { continue }"
+       To  ="                        if (`$false) { continue }"; Tests=$tClaimTree }
+    # The reason, not just the verdict. Two mutations because two things have to hold: the
+    # seam must CAPTURE the cause, and the caller must PRINT it -- and the run that found
+    # this had the second half missing while the first would have been enough to satisfy a
+    # test asserting only on the result object.
+    @{ F=$LO; N='claim tree: a failed local commit captures no reason'
+       From='                if ($why -and -not $res.Detail) { $res.Detail = "${slot}: $why" }'
+       To  ='                if ($false) { $res.Detail = "${slot}: $why" }'; Tests=$tClaimTree }
+    @{ F=$CF; N='claim tree: the commit shortfall is logged without the seam detail'
+       From="        if (`$null -ne `$r -and `$done -lt @(`$grp.Group).Count -and -not [string]::IsNullOrWhiteSpace([string]`$r.Detail)) {"
+       To  ="        if (`$false) {"; Tests=$tClaimTree }
+
+    # ------------------------- Atomic.ps1: the state-file primitives (2026-09-22)
+    # The most depended-on file in the module and it had nothing watching it. Each of
+    # these models a defect the docstrings say was MEASURED, so a survivor here means the
+    # measurement is no longer protected.
+    #
+    # TWO DELIBERATELY NOT ADDED, because they cannot be killed in one process and an
+    # unkillable mutation is noise in the report rather than a gap:
+    #   * `if (Initialize-PnNativeMove)` -> `if ($false)`, i.e. never try MoveFileEx and
+    #     let File.Replace/File.Move do everything. Every single-process assertion still
+    #     passes, because what MoveFileEx buys is GAPLESSNESS -- the destination name
+    #     never ceasing to resolve -- and only a concurrent reader can observe that.
+    #   * dropping `-bor [FileShare]::Delete` from Open-PnSharedText. Same reason: the
+    #     share flag matters to the WRITER's replace, not to this read, so nothing in one
+    #     process notices. StateFileTorn/Concurrency are where that lives.
+    @{ F=$AT; N='atomic: the cached native-move verdict is re-probed instead of trusted'
+       From='    if ($null -ne $script:PnNativeMoveReady) { return $script:PnNativeMoveReady }'
+       To  ='    if ($false) { return $script:PnNativeMoveReady }'; Tests=$tAtomic }
+    # The fallback File.Replace is the ONLY primitive that can replace a destination an
+    # open reader is holding, which is precisely what Read-PnFileWithRetry's handle makes.
+    @{ F=$AT; N='atomic: the replace fallback is skipped, so a held destination cannot be replaced'
+       From='    if ([System.IO.File]::Exists($Destination)) {'
+       To  ='    if ($false) {'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: state files are written WITHOUT the BOM that every existing reader expects'
+       From='(New-Object System.Text.UTF8Encoding($true)))'
+       To  ='(New-Object System.Text.UTF8Encoding($false)))'; Tests=$tAtomic }
+    # A temp file outside the destination's directory makes the replace a cross-volume
+    # copy, which is not atomic -- the whole point of the function.
+    @{ F=$AT; N='atomic: the temp file is staged outside the destination directory'
+       From="    `$tmp = `"`$Path.tmp`""
+       To  ="    `$tmp = [System.IO.Path]::Combine(`$env:TEMP, [System.IO.Path]::GetFileName(`$Path) + '.tmp')"; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the write gives up after one attempt instead of retrying'
+       From='    for ($i = 1; $i -le $Attempts; $i++) {
+        try {
+            Move-PnFileOverwrite -Source $tmp -Destination $Path'
+       To  ='    for ($i = 1; $i -le 1; $i++) {
+        try {
+            Move-PnFileOverwrite -Source $tmp -Destination $Path'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: a write that never succeeded returns quietly instead of throwing'
+       From='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+                throw'
+       To  ='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+                return'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the stale temp file is left behind when the write fails'
+       From='                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }'
+       To  ='                if ($false) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: Write-PnFileAtomic no longer creates a missing directory'
+       From='    if ($dir -and -not (Test-Path -LiteralPath $dir)) {'
+       To  ='    if ($false) {'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the reader keeps the byte-order mark in the returned text'
+       From='        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)'
+       To  ='        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $false)'; Tests=$tAtomic }
+    # THE 48-IN-4950 DEFECT: a file mid-replace fails to open with a not-found, so one
+    # such answer must never be believed.
+    @{ F=$AT; N='atomic: ONE not-found probe is believed, so a file mid-replace reads as absent'
+       From='        if ($missing -ge $MissingProbes) { return $null }'
+       To  ='        if ($missing -ge 1) { return $null }'; Tests=$tAtomic }
+    # THE CONTRACT'S WHOLE POINT. $null means "no batch is running" to Get-PnActiveManifest,
+    # so a present-but-unreadable file answering $null has the watcher assemble a second
+    # batch over a live one.
+    @{ F=$AT; N='atomic: an unreadable file returns null instead of throwing'
+       From='                if ($i -eq $Attempts) { throw }'
+       To  ='                if ($i -eq $Attempts) { return $null }'; Tests=$tAtomic }
+    @{ F=$AT; N='atomic: the missing counter is not reset, so non-consecutive misses conclude absence'
+       From='                $missing = 0
+                if ($i -eq $Attempts) { throw }'
+       To  ='                if ($i -eq $Attempts) { throw }'; Tests=$tAtomic }
+    # Unwrapping is what makes the hand classification immune to the Pester-composition
+    # artefact that made a typed catch match the wrong exception.
+    @{ F=$AT; N='atomic: the exception is classified without unwrapping MethodInvocationException'
+       From='            while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) {
+                $e = $e.InnerException
+            }'
+       To  ='            $e = $e'; Tests=$tAtomic }
+
+    # ---------------------------- PnWorker.ps1: the Platinum Notes boundary (2026-09-22)
+    # §11e ranks this second for "where the next defect is": the most timing-dependent
+    # code in the system, and it had 63 tests across four files with NO mutations.
+    #
+    # NOT MUTATED, on purpose: the click GEOMETRY constants (146.7 / 195.0 / 137.3 DIP).
+    # Invoke-PnAddFolder and Invoke-PnStartButton call [PnUi]::ClickAt directly, so a test
+    # that reached them would move the real mouse on the real desktop. diagnose-clicks.ps1
+    # is the instrument for those, and it is read-only by design.
+    @{ F=$PWK; N='worker: the output signature ignores file SIZE, so a growing file reads as stable'
+       From='        $signature = (($files | Sort-Object Name | ForEach-Object { "$($_.Name):$($_.Length)" }) -join ''|'')'
+       To  ='        $signature = (($files | Sort-Object Name | ForEach-Object { "$($_.Name)" }) -join ''|'')'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: the settle window is skipped, so Ship runs against a half-written track'
+       From='            if ($null -ne $stableSince -and ($now - $stableSince).TotalSeconds -ge $SettleSeconds) {'
+       To  ='            if ($true) {'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: progress never resets the stall clock'
+       From='            $lastProgress  = $now'
+       To  ='            $lastProgress  = $lastProgress'; Tests=$tWorkerWait }
+    # THE CEILING FIRES IMMEDIATELY, rather than never. `-ge 0` and not `if ($false)`, and
+    # the difference cost 32 minutes of spinning CPU on 2026-09-22.
+    #
+    # A MUTATION CAN HANG THE HARNESS, and this is the one place in the module where that
+    # is easy. Wait-PnOutput's loop has exactly ONE guaranteed exit for the
+    # progressing-but-not-yet-complete case -- the ceiling -- and its tests inject
+    # -GetNow, so there are no real sleeps to slow a runaway down. Disabling the ceiling
+    # therefore does not produce a SURVIVOR, it produces an infinite loop that burns a
+    # core until somebody notices and has to be recovered with
+    # `git checkout -- tools/pn-pipeline`. Firing it early is the faithful defect anyway:
+    # PnBatchCeilingHours read as 0 aborts every batch on its first poll.
+    #
+    # When adding a mutation to a bounded wait, ask which exit it removes.
+    @{ F=$PWK; N='worker: the absolute ceiling fires on the first poll, aborting every batch'
+       From='        if (($now - $start).TotalMinutes -ge $CeilingMinutes) {'
+       To  ='        if (($now - $start).TotalMinutes -ge 0) {'; Tests=$tWorkerWait }
+    # The first poll is deliberately UNGUARDED so a structurally broken heartbeat closure
+    # fails loudly at startup instead of silently never beating for the whole batch.
+    @{ F=$PWK; N='worker: the first poll is swallowed like the rest, hiding a broken heartbeat'
+       From='            if ($polls -eq 1) { & $OnPoll }'
+       To  ='            if ($false) { & $OnPoll }'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: a file still open for writing reads as ready'
+       From='                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)'
+       To  ='                                     [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: START is never re-clicked after the first attempt produced nothing'
+       From='        if ($attempt -eq 1 -and $null -ne $Retry) { & $Retry }'
+       To  ='        if ($false) { & $Retry }'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: output already present before the click counts as having started'
+       From='    $baseline = [int](& $CountOutputs)'
+       To  ='    $baseline = 0'; Tests=$tWorkerWait }
+    @{ F=$PWK; N='worker: a wedged Platinum Notes reads as healthy and vice versa'
+       From='    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {'
+       To  ='    if ($proc.MainWindowHandle -eq [IntPtr]::Zero) {'; Tests=$tWorkerApp }
+    # Without the grace period an operator launching PN by hand while the watcher enters
+    # its process phase has it killed a second later.
+    @{ F=$PWK; N='worker: a process too young to judge is judged anyway'
+       From='        if (($Now - $proc.StartTime).TotalSeconds -lt $MinAgeSeconds) {'
+       To  ='        if ($false) {'; Tests=$tWorkerApp }
+    @{ F=$PWK; N='worker: output activity ignores its window, so a batch that died hours ago still vetoes'
+       From='        if ($f.LastWriteTime -gt $cutoff) { return $true }'
+       To  ='        if ($true) { return $true }'; Tests=$tWorkerApp }
+    # THE SAFETY CONSTRAINT of the whole recovery design: fresh output that Platinum Notes
+    # wrote itself vetoes the kill, because a missing main window is evidence and not proof
+    # and the cost of being wrong is destroying a batch of in-flight mastering.
+    @{ F=$PWK; N='worker: Platinum Notes is killed without the fresh-output veto'
+       From='    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now $Now) {'
+       To  ='    if ($false) {'; Tests=$tWorkerApp }
+    @{ F=$PWK; N='worker: a starting Platinum Notes is restarted instead of left alone'
+       From="        'starting' { return [PSCustomObject]@{ Action = 'none'; State = 'starting'"
+       To  ="        'starting' { return [PSCustomObject]@{ Action = 'restart'; State = 'starting'"; Tests=$tWorkerApp }
+
+    # -------------------------------- Fleet.ps1: the registry and fan-out (2026-09-22)
+    # §11e ranks this third, and memory records a defect in EVERY fleet phase. 83 tests
+    # were already written across four files; these are what say whether they watch.
+    @{ F=$FL; N='fleet: the cache parse is re-wrapped inline, which breaks at TWO workers'
+       From='                $parsed  = ConvertFrom-Json -InputObject $raw
+                $workers = @($parsed)'
+       To  ='                $workers = @(ConvertFrom-Json -InputObject $raw)'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a cache-fallback tick claims Ok, so departed hosts are acted on from stale facts'
+       From='        return (New-PnFleetResult -Config $Config -Workers $workers `
+                                  -Ok $false -FromCache $true -FailureReason $err)'
+       To  ='        return (New-PnFleetResult -Config $Config -Workers $workers `
+                                  -Ok $true -FromCache $true -FailureReason $err)'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an empty fleet no longer round-trips through the cache'
+       From="    `$json = '[]'"
+       To  ="    `$json = `$null"; Tests=$tFleet }
+    @{ F=$FL; N='fleet: departed_at is ignored, so a departed stack still reads as present'
+       From='        if ([string]::IsNullOrWhiteSpace([string]$w.departed_at)) {'
+       To  ='        if ($true) {'; Tests=$tFleet }
+    # `enabled` is NEVER a gather filter: a disabled, paused or disk-gated stack still
+    # holds completed albums only PN can move.
+    @{ F=$FL; N='fleet: disabled becomes a gather filter, abandoning a paused stack''s albums'
+       From='        if (-not [bool][int]$w.enabled) { [void]$disabled.Add($name) }'
+       To  ='        if (-not [bool][int]$w.enabled) { [void]$disabled.Add($name); continue }'; Tests=$tFleet }
+    # BOTH base_url GUARDS AT ONCE, and that is the point. Mutating either alone SURVIVED
+    # on 2026-09-22 because they are individually redundant for an EMPTY base_url: disable
+    # the `$baseUrl` check and the derived-`$sshHost` check still catches '', and disable
+    # the `$sshHost` check and the `$baseUrl` check still catches it. Each being redundant
+    # is a VIRTUE on the path that decides where PN opens an SSH session, and a single-line
+    # mutation of a redundant guard can never be killed -- the same lesson as the -Since
+    # window in §14j. So this models the real defect SHAPE: no base_url validation at all,
+    # which builds a source with an empty SshHost.
+    #
+    # The `$sshHost` guard keeps its OWN mutation below, because a non-empty unparseable
+    # base_url ('not a url' -> Host '') reaches it alone.
+    @{ F=$FL; N='fleet: base_url is not validated at all, so a source is built with no host'
+       From='        if ([string]::IsNullOrWhiteSpace($baseUrl)) { continue }
+
+        $sshHost = $null
+        try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
+        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
+       To  ='        if ($false) { continue }
+
+        $sshHost = $null
+        try { $sshHost = ([uri]$baseUrl).Host } catch { $sshHost = $null }
+        if ($false) {'; Tests=$tFleet }
+    # NO HOST KEY, NO GATHER: connecting unpinned defeats the fingerprint check that stops
+    # the gather being redirected to a machine of someone else's choosing.
+    @{ F=$FL; N='fleet: a stack with no declared host key is gathered from anyway'
+       From='        $hostKey = [string]$w.host_key
+        if ([string]::IsNullOrWhiteSpace($hostKey)) {'
+       To  ='        $hostKey = [string]$w.host_key
+        if ($false) {'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: AcceptAnySshHostKey is inherited, which makes every rebuild throw'
+       From='            AcceptAnySshHostKey   = $false'
+       To  ='            AcceptAnySshHostKey   = $true'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a source with no CompletedPath enumerates whatever the transfer defaults to'
+       From="        if ([string]::IsNullOrWhiteSpace([string]`$source['CompletedPath'])) {"
+       To  ="        if (`$false) {"; Tests=$tFleet }
+    @{ F=$FL; N='fleet: a worker_name that cannot be a directory name is used regardless'
+       From='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if (-not [string]::IsNullOrWhiteSpace($problem)) {'
+       To  ='        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if ($false) {'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: the seen set is never updated, so two rows of one name both produce sources'
+       From='        $seen[$name.ToLowerInvariant()] = $true'
+       To  ='        $null = $name'; Tests=$tFleet }
+    @{ F=$FL; N='fleet: an unparseable base_url yields a source with no host'
+       From='        if ([string]::IsNullOrWhiteSpace($sshHost)) {'
+       To  ='        if ($false) {'; Tests=$tFleet }
+
+    # ------ PnWorker.ps1: Platinum Notes will not take a path twice (2026-09-23)
+    # The defect these watch destroyed two healthy albums and then spent 1 h 46 min on a
+    # handover ladder, across four measured real batches. See tests\PnQueueReset.Tests.ps1.
+    @{ F=$PWK; N='queue: the handover does not reset a queue that already holds these paths'
+       From='            Reset-PnApplicationQueue -Config $this.Config | Out-Null'
+       To  ='            $null = $this.Config'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: the reset kills a Platinum Notes that is still writing output'
+       From='    if (Test-PnOutputActivity -Config $Config -WithinSeconds $window -Now (Get-Date)) {'
+       To  ='    if ($false) {'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: PnRestartEachBatch = $false is ignored'
+       From="    if (`$Config.ContainsKey('PnRestartEachBatch') -and -not [bool]`$Config['PnRestartEachBatch']) {"
+       To  ='    if ($false) {'; Tests=$tQueue }
+    @{ F=$PWK; N='queue: a kill that fails takes the whole batch down with it'
+       From='            Write-PnLog -Config $Config -Level ''WARN'' -Event ''process'' -Message (
+                "could not restart Platinum Notes (pid $($p.Id)): $($_.Exception.Message). " +
+                "This handover may enqueue nothing if its queue already holds these paths.")
+            continue'
+       To  ='            throw'; Tests=$tQueue }
+
+    # --------------------- PnErrors.ps1: where PN really writes its log (2026-09-23)
+    # ANSWERED by the first live drive: %LOCALAPPDATA%\Mixed In Key\PlatinumNotes\10.0\.
+    # `PlatinumNotes` has no space and there is a version directory, so the path can only
+    # be found by enumerating -- and the version is not the file version, so the newest
+    # write is the only thing that identifies the live one after an upgrade.
+    @{ F=$PE; N='error log: the version directory under the product folder is not searched'
+       From='-File -Recurse -ErrorAction SilentlyContinue |'
+       To  ='-File -ErrorAction SilentlyContinue |'; Tests=$tErrLog }
+    @{ F=$PE; N='error log: an upgraded box reads the abandoned version directory'
+       From='Sort-Object LastWriteTimeUtc -Descending)) {'
+       To  ='Sort-Object LastWriteTimeUtc)) {'; Tests=$tErrLog }
+
+    # ------------------------------- drive-pn-live.ps1: the fixture copy (2026-09-23)
+    # MODELLED ON THE DEFECT'S OWN SHAPE. The original copied through
+    # `Copy-Item -LiteralPath "<dir>\*"`, which under Windows PowerShell 5.1 copies
+    # nothing and raises nothing -- so the loop ran, the report printed source-derived
+    # numbers, and the fixture stayed empty. Emptying the enumeration reproduces exactly
+    # that: every statement still executes, nothing lands, and only an assertion that
+    # looks at the DESTINATION can tell. That is what the new tests do.
+    @{ F=$DL; N='drive: the fixture copy moves no files and still reports success'
+       From='    $srcFiles = @(Get-ChildItem -LiteralPath $a.Dir -File)'
+       To  ='    $srcFiles = @()'; Tests=$tDriveLive }
 )
 
 if ($Only) {
@@ -570,7 +1337,14 @@ if ($Only) {
     Write-Host ("== {0} test(s) killed by at least one mutation; the unkillable-tests report is skipped under -Only ==" -f $killed.Count)
 }
 else {
-    Write-Host ("== tests: {0}, killed by at least one mutation: {1} ==" -f $all.Count, $killed.Count)
+    # TWO POPULATIONS, SO SAY WHICH. $all is discovered from $tests alone; $killed
+    # accumulates across EVERY mutation, including the dozen per-mutation suites ($tShell,
+    # $tRemote, $tBudget, $tParity, $tNew ...) that deliberately do not join $tests. Printed
+    # as one ratio these read as "286 of 99", which is impossible and makes a reader
+    # distrust the tool. The unkillable report below is scoped to $all and is unaffected.
+    $inAll = @($all | Where-Object { $killed.ContainsKey($_) }).Count
+    Write-Host ("== tests in `$tests: {0}, of which killed by at least one mutation: {1} ==" -f $all.Count, $inAll)
+    Write-Host ("== distinct tests killed across ALL suites, including the per-mutation ones: {0} ==" -f $killed.Count)
     Write-Host '== tests no mutation could kill (an assertion under no pressure) =='
     if ($never.Count -eq 0) { Write-Host '  (none)' }
     else { $never | ForEach-Object { Write-Host "  - $_" } }

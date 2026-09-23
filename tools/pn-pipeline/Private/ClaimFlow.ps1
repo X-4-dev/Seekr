@@ -804,6 +804,14 @@ function Invoke-PnCommitChunk {
         }
         Write-PnLog -Config $Config -Level 'INFO' -Event 'pull' -Batch $Manifest.BatchId -Message (
             "committed $done of $(@($grp.Group).Count) album(s) on '$src'; their space on the stack is free")
+        # WHAT THE SEAM SAID, when it did not commit everything. The per-album line below
+        # this reports the VERDICT ('answered FAILED'), which names the outcome and not the
+        # cause; a seam that knows the cause has nowhere else to put it. Gated on an actual
+        # shortfall so a clean chunk stays one line.
+        if ($null -ne $r -and $done -lt @($grp.Group).Count -and -not [string]::IsNullOrWhiteSpace([string]$r.Detail)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'pull' -Batch $Manifest.BatchId -Message (
+                "the commit on '$src' reported: $([string]$r.Detail)")
+        }
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
     return $out
@@ -884,6 +892,9 @@ function Invoke-PnPullFailure {
 
     $src = Get-PnAlbumSource -Album $Album
     $t = Get-PnClaimingTransfer -TransferSet $TransferSet -Source $src -Cache $Cache
+    # Did anything at the SOURCE end up excluding this album from future selection? Only
+    # the .pn-failed move does. See the note beside Clear-PnAttempt at the end.
+    $excludedAtSource = $false
     if ($null -ne $t -and $Album.ClaimSlot) {
         # EXHAUSTED, AND IT HOLDS STACK SPACE (spec 5.11). Evidence the link works -- another
         # album from this source committed in this batch -- sends it to .pn-failed, bounded
@@ -900,6 +911,7 @@ function Invoke-PnPullFailure {
                 "($($v.Verdict)); it is deleted after $([int]$Config['StackFailedRetentionDays']) day(s)")
             Add-PnPendingAlert -Config $Config -Message (
                 "Album unpullable, moved to .pn-failed on '$src': $($Album.RelPath). Deleted after $([int]$Config['StackFailedRetentionDays']) day(s) unless moved back by hand.")
+            $excludedAtSource = $true
         }
         else {
             $b = $t.ReleaseAlbums($identity.Name, $Manifest.BatchId, [string[]]@([string]$Album.ClaimSlot), (Get-PnClaimCap -Config $Config))
@@ -913,6 +925,33 @@ function Invoke-PnPullFailure {
         Add-PnPendingAlert -Config $Config -Message "Album unpullable, skipping: $($Album.RelPath)"
     }
     Set-PnAlbumStatus -Config $Config -Manifest $Manifest -RelPath $Album.RelPath -Source $src -Status 'quarantined'
+
+    # THE COUNTER HAS NOTHING LEFT TO GUARD -- BUT ONLY ON THE PATH THAT MOVED THE ALBUM.
+    #
+    # An exhausted counter excludes this album from every future batch (Batch.ps1's
+    # per-album filter, via Test-PnAttemptExceeded) -- which is exactly right while the
+    # album is still sitting in CompletedPath. The .pn-failed move takes it out of the
+    # source listing, so there the counter is genuinely redundant and clearing it is free.
+    #
+    # THE OTHER TWO PATHS LEAVE THE ALBUM EXACTLY WHERE IT WAS, and clearing the counter
+    # there is an unbounded retry loop, not a tidy-up:
+    #   * released back to the stack -- deliberately offered to ANOTHER pipeline, because
+    #     nothing from this source pulled and that looks like a link fault. Clearing the
+    #     counter makes THIS box re-claim and re-fail it on the very next batch, for ever.
+    #   * skipped (no claiming seam: the retry source, or a stack that does not support
+    #     claims) -- nothing anywhere excludes it, so a permanently unpullable album is
+    #     re-selected every batch, burns MaxTransientAttempts pulls each time and pushes
+    #     one "Album unpullable, skipping" alert per batch until somebody mutes ntfy.
+    # Invoke-PnStaleAttemptSweep (Private/State.ps1) is what stops those counters living
+    # for ever; it is age-bounded precisely so a live counter is never swept.
+    #
+    # Leaving a REDUNDANT one was not merely untidy. Test-PnAnyAttemptRecorded is ONE
+    # directory listing standing in for a per-album MD5 and Test-Path over the whole
+    # source, and its premise is that the state directory is empty on a healthy pipeline.
+    # A single stranded counter falsifies that for ever. MEASURED 2026-09-21 over 3,000
+    # albums: 2.28 ms per Assemble poll with an empty StateDir, 5,394 ms with one stranded
+    # file -- a 2,365x penalty, every poll.
+    if ($excludedAtSource) { Clear-PnAttempt -Config $Config -Key $pullKey }
     return ''
 }
 

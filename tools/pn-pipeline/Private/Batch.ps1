@@ -792,6 +792,47 @@ function Save-PnManifest {
         -Content ($shaped | ConvertTo-Json -Depth 5)
 }
 
+function ConvertFrom-PnManifestTime {
+    <#
+        A manifest timestamp (CreatedUtc and friends) as a UTC [datetime], or $null.
+
+        ONE PARSE, BECAUSE THERE WERE TWO AND THEY DISAGREED. Collect read CreatedUtc with
+        InvariantCulture + RoundtripKind to bound PN's error log; Housekeep, twelve hundred
+        lines away, read the SAME FIELD with a bare [datetime]::Parse to bound the temp
+        sweep. Both windows gate destructive work -- one marks albums permanent, the other
+        deletes files.
+
+        WHY ONE PARSE, HONESTLY. An earlier version of this note claimed the bare
+        [datetime]::Parse was a live culture defect -- that a non-Gregorian culture would
+        return a WRONG date without throwing. MEASURED 2026-09-22 and THAT IS NOT TRUE of
+        this field: CreatedUtc is ISO-8601 with a Z, and .NET's round-trip path parses it
+        identically under ar-SA (whose default calendar IS UmAlQura) as under invariant.
+        Culture never mattered here.
+
+        What was actually wrong was having TWO parses of one field, twelve hundred lines
+        apart, both gating destructive work -- one marking albums permanent, the other
+        deleting files -- and no reason for them to agree beyond someone noticing. That is
+        reason enough; it does not need a defect that is not there.
+
+        The invariant + round-trip form is kept because it is the correct way to read an
+        'o' string and says so at a glance, not because the alternative was breaking.
+        Contrast ConvertFrom-PnLogLine in Logging.ps1, where the stamp is a PLAIN
+        'yyyy-MM-dd HH:mm:ss' and culture genuinely does bite.
+
+        TryParse rather than try/catch: a timestamp that cannot be read is a $null answer,
+        not an exception, and every caller already treats $null as "I do not know when this
+        batch started" and declines to do the destructive thing.
+    #>
+    [CmdletBinding()]
+    param([Parameter()][AllowNull()][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $out = [datetime]::MinValue
+    if (-not [datetime]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture,
+                                  [Globalization.DateTimeStyles]::RoundtripKind, [ref]$out)) { return $null }
+    return $out.ToUniversalTime()
+}
+
 function Get-PnManifest {
     [CmdletBinding()]
     param(
@@ -849,6 +890,94 @@ function Get-PnActiveManifest {
     return $null
 }
 
+function Get-PnAbandonedMarkerPath {
+    <#
+        The marker that says "this batch is abandoned" WITHOUT opening its manifest.
+
+        manifest.json stays authoritative -- the marker is an index, never a second source
+        of truth, and every reader below re-reads the manifest before reporting anything.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$BatchId
+    )
+    return ([System.IO.Path]::Combine((Get-PnBatchDir -Config $Config -BatchId $BatchId), 'abandoned'))
+}
+
+function Get-PnAbandonedIndexSentinelPath {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return ([System.IO.Path]::Combine([string]$Config.StateDir, 'abandoned-index-built'))
+}
+
+function Initialize-PnAbandonedIndex {
+    <#
+        ONE full pass over BatchesDir, ever, to backfill markers for batches abandoned
+        before markers existed. Guarded by a sentinel in StateDir.
+
+        Without this, upgrading would silently drop every already-abandoned batch off
+        `status` -- which is the exact blind spot Get-PnAbandonedBatch exists to close,
+        reintroduced by the optimisation meant to make it cheap. Bounding the scan by age
+        instead would have the same effect on the oldest one, which is the one most likely
+        to have been forgotten.
+
+        A wiped StateDir re-runs it, which costs one scan and is harmless.
+
+        THE SENTINEL IS ONLY WRITTEN AFTER A COMPLETE PASS. A manifest that could not be
+        read this time -- locked mid-write, or torn -- yields $null, so that batch gets no
+        marker; stamping the sentinel anyway would make an abandoned batch invisible to
+        `status` FOR EVER, which is precisely the blind spot this exists to close. An
+        incomplete pass simply runs again on the next call.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    if ([string]::IsNullOrWhiteSpace([string]$Config.StateDir)) { return }
+    $sentinel = Get-PnAbandonedIndexSentinelPath -Config $Config
+    if (Test-Path -LiteralPath $sentinel) { return }
+
+    $complete = $true
+    foreach ($d in @(Get-ChildItem -LiteralPath $Config.BatchesDir -Directory -ErrorAction SilentlyContinue)) {
+        $m = Get-PnManifest -Config $Config -BatchId $d.Name
+        if ($null -eq $m) { $complete = $false; continue }
+        if ($m.Abandoned) {
+            try { Set-PnAbandonedMarker -Config $Config -BatchId $d.Name } catch { $complete = $false }
+        }
+    }
+    if (-not $complete) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $Config.StateDir)) {
+            New-Item -ItemType Directory -Path $Config.StateDir -Force | Out-Null
+        }
+        [System.IO.File]::WriteAllText($sentinel, (Get-Date).ToUniversalTime().ToString('o'))
+    }
+    # A sentinel that cannot be written never gives a WRONG answer, but it is not free
+    # either: the full pass then runs on EVERY `status`, and `watch` calls status every
+    # two seconds. If it persists, StateDir is not writable and that is the real fault.
+    catch { }
+}
+
+function Set-PnAbandonedMarker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$BatchId
+    )
+    $p = Get-PnAbandonedMarkerPath -Config $Config -BatchId $BatchId
+    $dir = Split-Path -Parent $p
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [System.IO.File]::WriteAllText($p, (Get-Date).ToUniversalTime().ToString('o'))
+}
+
+function Remove-PnAbandonedMarker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$BatchId
+    )
+    $p = Get-PnAbandonedMarkerPath -Config $Config -BatchId $BatchId
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+}
+
 function Get-PnAbandonedBatch {
     <#
         Every batch the watcher has given up on and not yet been told to retry.
@@ -857,18 +986,45 @@ function Get-PnAbandonedBatch {
         that also removes it from `status`, and a batch that silently stops existing is
         how 2026-08-27 would look next time if nobody reported it. This is what puts it
         back in front of the operator, with the id `retry -Batch` needs.
+
+        MARKER-INDEXED since 2.45.0, and the reason is a measurement. This listed EVERY
+        directory under BatchesDir and ConvertFrom-Json'd every manifest -- and manifests
+        are kept permanently by design, at ~26 batches a day. MEASURED 2026-09-21 with
+        40-album manifests (18.5 KB each):
+
+            100 batches      510 ms        5,000 batches   19,176 ms
+          1,000 batches    3,839 ms        9,500 batches   35,930 ms   (~one year)
+
+        ~3.8 ms per batch, linear, and ~176 MB of JSON parsed per call at a year. Its only
+        caller is `Invoke-PnCommand status`, which pn-control calls from five places --
+        including inside the `watch` loop, whose default refresh is 2 SECONDS. The watcher
+        itself never calls it, so nothing about throughput degraded: what rotted was the
+        operator tooling, and `watch` was the first thing to become unusable.
+
+        A Test-Path per batch replaces a parse per batch. The manifest is still read for
+        every marked batch, so the marker can never make `status` report something the
+        manifest does not say -- a stale marker costs one parse and is then ignored.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
     if (-not (Test-Path -LiteralPath $Config.BatchesDir)) { return @() }
 
+    Initialize-PnAbandonedIndex -Config $Config
+
     $out = New-Object System.Collections.ArrayList
     $dirs = @(Get-ChildItem -LiteralPath $Config.BatchesDir -Directory -ErrorAction SilentlyContinue |
               Sort-Object Name -Descending)
     foreach ($d in $dirs) {
+        # The whole optimisation: a stat, not a parse.
+        if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($d.FullName, 'abandoned')))) { continue }
         $m = Get-PnManifest -Config $Config -BatchId $d.Name
-        if ($null -eq $m -or -not $m.Abandoned) { continue }
+        # A marker whose manifest disagrees is stale -- a batch revived by an older build,
+        # say. The manifest wins, and the marker is cleaned up on the way past.
+        if ($null -eq $m -or -not $m.Abandoned) {
+            try { Remove-PnAbandonedMarker -Config $Config -BatchId $d.Name } catch { }
+            continue
+        }
         [void]$out.Add([PSCustomObject]@{
             BatchId = $m.BatchId
             Phase   = $m.Phase
@@ -896,6 +1052,22 @@ function Set-PnManifestAbandoned {
     Add-PnManifestProperty -Manifest $Manifest -Name 'Abandoned'       -Value $true
     Add-PnManifestProperty -Manifest $Manifest -Name 'AbandonedReason' -Value $Reason
     Save-PnManifest -Config $Config -Manifest $Manifest
+    # The index Get-PnAbandonedBatch reads. AFTER the manifest, never before: a marker
+    # without the manifest behind it would be read once, found stale, and removed.
+    #
+    # A MARKER THAT CANNOT BE WRITTEN MUST NOT LOSE THE BATCH. Get-PnAbandonedBatch skips
+    # every unmarked directory, so swallowing this failure on its own would hide exactly
+    # the batch this function is recording -- "a batch that silently stops existing".
+    # Dropping the backfill sentinel makes the next `status` re-scan the manifests and
+    # mark it, at the cost of one pass.
+    try { Set-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) }
+    catch {
+        try {
+            $s = Get-PnAbandonedIndexSentinelPath -Config $Config
+            if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue }
+        }
+        catch { }
+    }
 }
 
 function Clear-PnManifestAbandoned {
@@ -907,6 +1079,7 @@ function Clear-PnManifestAbandoned {
     Add-PnManifestProperty -Manifest $Manifest -Name 'Abandoned'       -Value $false
     Add-PnManifestProperty -Manifest $Manifest -Name 'AbandonedReason' -Value ''
     Save-PnManifest -Config $Config -Manifest $Manifest
+    try { Remove-PnAbandonedMarker -Config $Config -BatchId ([string]$Manifest.BatchId) } catch { }
 }
 
 function Add-PnManifestProperty {

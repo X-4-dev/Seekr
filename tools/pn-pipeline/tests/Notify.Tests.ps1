@@ -7,7 +7,7 @@ Describe 'Send-PnNotification' {
         InModuleScope PnPipeline {
             $script:captured = $null
             Mock Invoke-RestMethod { $script:captured = $Body }
-            Send-PnNotification -Config @{ NtfyUrl = 'https://ntfy.sh/x' } -Title 'T' -Message 'hello'
+            Send-PnNotification -Config @{ NtfyUrl = 'http://127.0.0.1:9/x' } -Title 'T' -Message 'hello'
             Should -Invoke Invoke-RestMethod -Times 1
             $script:captured | Should -Match 'hello'
         }
@@ -16,7 +16,7 @@ Describe 'Send-PnNotification' {
     It 'swallows transport errors so the pipeline keeps running' {
         InModuleScope PnPipeline {
             Mock Invoke-RestMethod { throw 'network down' }
-            { Send-PnNotification -Config @{ NtfyUrl = 'https://ntfy.sh/x' } -Title 'T' -Message 'm' } |
+            { Send-PnNotification -Config @{ NtfyUrl = 'http://127.0.0.1:9/x' } -Title 'T' -Message 'm' } |
                 Should -Not -Throw
         }
     }
@@ -29,7 +29,7 @@ Describe 'Alert coalescing' {
 
         InModuleScope PnPipeline -Parameters @{ s = $stateDir } {
             param($s)
-            $cfg = @{ NtfyUrl = 'https://ntfy.sh/x'; StateDir = $s }
+            $cfg = @{ NtfyUrl = 'http://127.0.0.1:9/x'; StateDir = $s }
             $script:body = $null
             Mock Invoke-RestMethod { $script:body = $Body }
 
@@ -49,7 +49,7 @@ Describe 'Alert coalescing' {
         InModuleScope PnPipeline -Parameters @{ s = $stateDir } {
             param($s)
             Mock Invoke-RestMethod { }
-            Send-PnCoalescedAlerts -Config @{ NtfyUrl = 'https://ntfy.sh/x'; StateDir = $s }
+            Send-PnCoalescedAlerts -Config @{ NtfyUrl = 'http://127.0.0.1:9/x'; StateDir = $s }
             Should -Invoke Invoke-RestMethod -Times 0
         }
     }
@@ -59,7 +59,7 @@ Describe 'Alert coalescing' {
         New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
         InModuleScope PnPipeline -Parameters @{ s = $stateDir } {
             param($s)
-            $cfg = @{ NtfyUrl = 'https://ntfy.sh/x'; StateDir = $s }
+            $cfg = @{ NtfyUrl = 'http://127.0.0.1:9/x'; StateDir = $s }
             Mock Invoke-RestMethod { }
             Add-PnPendingAlert -Config $cfg -Message 'one'
             Send-PnCoalescedAlerts -Config $cfg
@@ -74,7 +74,7 @@ Describe 'Send-PnDailySummary' {
         InModuleScope PnPipeline {
             $script:summary = $null
             Mock Invoke-RestMethod { $script:summary = $Body }
-            Send-PnDailySummary -Config @{ NtfyUrl = 'https://ntfy.sh/x' } `
+            Send-PnDailySummary -Config @{ NtfyUrl = 'http://127.0.0.1:9/x' } `
                 -Batches 3 -Albums 42 -GBMoved 12.345 -Quarantined 1
             $script:summary | Should -Match '3'
             $script:summary | Should -Match '42'

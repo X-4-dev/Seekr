@@ -34,7 +34,7 @@ Describe 'The watcher loop stops loudly, and only when it should' {
     PnExePath            = 'C:\nope.exe'
     PnInputDir           = '$(Join-Path $script:root '2process')'
     PnOutputDir          = '$(Join-Path $script:root 'processed')'
-    NtfyUrl              = 'https://ntfy.sh/x'
+    NtfyUrl              = 'http://127.0.0.1:9/x'
     PollIntervalSeconds  = 1
     MaxTransientAttempts = 3
 }

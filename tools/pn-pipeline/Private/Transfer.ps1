@@ -1538,6 +1538,18 @@ function New-PnWinScpTransfer {
     # would close the session the outer scope is still holding.
     $obj | Add-Member -MemberType NoteProperty -Name ScanSession -Value $null
 
+    # WHY THE SINGULAR PullAlbum/PushAlbum REFUSALS ARE READABLE AND THE BOOL STAYS.
+    # Those two methods return $true/$false and always did, and the bool is the shape
+    # PullAlbum/PushAlbum share across all three seams. They are NOT on the batch path:
+    # PullAlbums and PushAlbums on this seam go through Invoke-PnParallelTransfer with
+    # Get-PnPullWork / Get-PnPushWork, which carry their own reasons. That is exactly how
+    # these two came to be the last place in the file still refusing with a bare
+    # `return $false` -- eight of them, the same shape that on 2026-08-27 produced a
+    # 50-minute, 6.8GB loop the log could only call "ship failed (attempt N)".
+    # LastRefusal holds the most recent one's explanation. It is cleared at the top of each
+    # call, so it never describes an older failure, and it changes no control flow.
+    $obj | Add-Member -MemberType NoteProperty -Name LastRefusal -Value ''
+
     # One session serves both directions: the Download Server hosts CompletedPath
     # and MusicDownloadPath alike.
     $obj | Add-Member -MemberType ScriptMethod -Name OpenSession -Value {
@@ -1585,7 +1597,16 @@ function New-PnWinScpTransfer {
                 $newest  = [datetime]::MinValue
                 foreach ($f in $listing.Files) {
                     if ($f.Name -eq '.' -or $f.Name -eq '..') { continue }
-                    if ($f.IsDirectory) { $stack.Push("$dir/$($f.Name)"); continue }
+                    if ($f.IsDirectory) {
+                        # `.pn-*` directly under the root is claim state, never an album --
+                        # the same rule, at the same depth, as this seam's own
+                        # TryGetSourceInventory (`-path "$root/.pn-*" -prune`) and
+                        # ListUnitNames (claims spec I3). Without it this walk hands a slot
+                        # another pipeline is holding back as a free album, and spends a
+                        # round trip per slot doing it. Third copy: Get-PnAlbumDirectory.
+                        if ($dir -eq $root -and $f.Name.StartsWith('.pn-')) { continue }
+                        $stack.Push("$dir/$($f.Name)"); continue
+                    }
                     $bytes += [long]$f.Length
                     if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
 
@@ -1804,7 +1825,26 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PullAlbum -Value {
+        <#
+            EVERY REFUSAL NAMES ITSELF -- via LastRefusal, because the RETURN TYPE cannot
+            change. Get-PnPushWork learned this on 2026-08-27, when six bare `return $false`
+            paths cost a 50-minute, 6.8GB loop the log could only call "ship failed
+            (attempt N)": the verdict was right every time and unreadable every time.
+
+            That lesson was applied to the EXTRACTED work functions (Get-PnPullWork,
+            Get-PnPushWork) and not here, because this method is off the batch path --
+            PullAlbums on this seam goes through Invoke-PnParallelTransfer + Get-PnPullWork.
+            This one is reached from the verify-* scripts and any external caller of the
+            singular API, which is exactly where an unexplained $false is hardest to chase.
+
+            The bool stays because it is the SHARED SHAPE of PullAlbum across all three
+            seams -- Local, Retry and this one -- and the Local/Retry PullAlbums branch on
+            their own seam's version of it. Changing this one's return type alone would
+            make the three disagree, which is the very thing that let these refusals rot.
+            LastRefusal is additive and carries no control flow.
+        #>
         param([string]$RelPath, [string]$LocalDir)
+        $this.LastRefusal = ''
         $s = $this.OpenSession()
         try {
             if (-not (Test-Path -LiteralPath $LocalDir)) {
@@ -1812,16 +1852,31 @@ function New-PnWinScpTransfer {
             }
             $remote = $this.ToRemote($this.Config.CompletedPath, $RelPath)
             $r = $s.GetFiles("$remote/*", (Join-Path $LocalDir '*'))
-            if (-not $r.IsSuccess) { return $false }
+            if (-not $r.IsSuccess) {
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                $this.LastRefusal = "GetFiles failed: $detail"
+                return $false
+            }
             # Verify against the remote listing: same names, same sizes.
             $remoteFiles = @($s.ListDirectory($remote).Files | Where-Object { -not $_.IsDirectory })
             $localFiles  = @(Get-ChildItem -LiteralPath $LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            if ($remoteFiles.Count -ne $localFiles.Count) {
+                $this.LastRefusal = "remote has $($remoteFiles.Count) file(s), local has $($localFiles.Count) after the pull"
+                return $false
+            }
             $localByName = @{}
             foreach ($f in $localFiles) { $localByName[$f.Name] = $f.Length }
             foreach ($f in $remoteFiles) {
-                if (-not $localByName.ContainsKey($f.Name)) { return $false }
-                if ($localByName[$f.Name] -ne $f.Length)    { return $false }
+                if (-not $localByName.ContainsKey($f.Name)) {
+                    $this.LastRefusal = "'$($f.Name)' did not arrive locally"
+                    return $false
+                }
+                if ($localByName[$f.Name] -ne $f.Length) {
+                    $this.LastRefusal = "'$($f.Name)' is $($localByName[$f.Name]) byte(s) locally, $($f.Length) remotely"
+                    return $false
+                }
             }
             return $true
         }
@@ -2034,7 +2089,12 @@ function New-PnWinScpTransfer {
     }
 
     $obj | Add-Member -MemberType ScriptMethod -Name PushAlbum -Value {
+        # Refusals name themselves through LastRefusal -- see PullAlbum above for why the
+        # bool return stays and why this seam was the one that never got the 2026-08-27
+        # treatment. The direction is mirrored here: the LOCAL files are the truth and the
+        # REMOTE listing is what has to match, because this is the sending half.
         param([string]$LocalDir, [string]$RelPath)
+        $this.LastRefusal = ''
         $s = $this.OpenSession()
         try {
             $remote = $this.ToRemote($this.Config.MusicDownloadPath, $RelPath)
@@ -2042,15 +2102,30 @@ function New-PnWinScpTransfer {
                 if (-not $s.FileExists($level)) { $s.CreateDirectory($level) | Out-Null }
             }
             $r = $s.PutFiles((Join-Path $LocalDir '*'), "$remote/")
-            if (-not $r.IsSuccess) { return $false }
+            if (-not $r.IsSuccess) {
+                $detail = ''
+                try { $detail = (@($r.Failures | ForEach-Object { $_.Message }) -join '; ') } catch { }
+                if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'no detail reported' }
+                $this.LastRefusal = "PutFiles failed: $detail"
+                return $false
+            }
             $remoteFiles = @($s.ListDirectory($remote).Files | Where-Object { -not $_.IsDirectory })
             $localFiles  = @(Get-ChildItem -LiteralPath $LocalDir -File)
-            if ($remoteFiles.Count -ne $localFiles.Count) { return $false }
+            if ($remoteFiles.Count -ne $localFiles.Count) {
+                $this.LastRefusal = "sent $($localFiles.Count) file(s), the destination lists $($remoteFiles.Count)"
+                return $false
+            }
             $remoteByName = @{}
             foreach ($f in $remoteFiles) { $remoteByName[$f.Name] = $f.Length }
             foreach ($f in $localFiles) {
-                if (-not $remoteByName.ContainsKey($f.Name)) { return $false }
-                if ($remoteByName[$f.Name] -ne $f.Length)    { return $false }
+                if (-not $remoteByName.ContainsKey($f.Name)) {
+                    $this.LastRefusal = "'$($f.Name)' is not at the destination after the push"
+                    return $false
+                }
+                if ($remoteByName[$f.Name] -ne $f.Length) {
+                    $this.LastRefusal = "'$($f.Name)' is $($f.Length) byte(s) locally, $($remoteByName[$f.Name]) at the destination"
+                    return $false
+                }
             }
             return $true
         }
