@@ -3023,7 +3023,14 @@ def _start_download_log(
     )
 
     def _done(sent: int, final: str) -> None:
-        if log_id is not None:
+        if log_id is None:
+            return
+        if coalesce_key is not None:
+            # ADD, like every later request on the row: an aborted stream's
+            # write is deferred (see _stream_done_queue), so a seek's
+            # request can finish first, and a SET here would wipe its bytes.
+            db.add_download_log_bytes(log_id, sent, final)
+        else:
             db.finish_download_log(log_id, sent, final)
 
     return _done

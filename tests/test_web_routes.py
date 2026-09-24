@@ -11510,6 +11510,35 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
                                       lambda s, f: calls.append((s, f))))
         self.assertEqual(calls, [(3, "error")])
 
+    def test_a_coalesced_row_totals_right_whichever_request_finishes_last(self):
+        # The opener's aborted write is deferred, so a seek's later request
+        # can finish first. The opener used to SET bytes_sent and so wiped
+        # out whatever had been added before it landed.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "t.db"))
+        db.init()
+        self.addCleanup(db.close)
+        web._stream_logs.clear()
+        self.addCleanup(web._stream_logs.clear)
+        req = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(db=db)),
+            headers={}, session={"user_id": None, "name": "x"},
+            client=SimpleNamespace(host="127.0.0.1"))
+        key = ("u", 7, "01.flac")
+
+        def start():
+            return web._start_download_log(
+                req, kind="album-stream", target_id=7, title="t",
+                file_count=1, planned_bytes=10, detail="", coalesce_key=key)
+
+        opener, seek = start(), start()
+        seek(4, "completed")       # the seek's request finishes first...
+        opener(10, "aborted")      # ...then the opener's deferred write
+        rows = db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["bytes_sent"], 14)
+
     def test_a_deferred_write_that_raises_does_not_stop_the_writer(self):
         def bad(sent, final):
             raise RuntimeError("db gone")
