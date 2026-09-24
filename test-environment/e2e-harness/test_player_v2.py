@@ -700,6 +700,40 @@ def minors(pw) -> None:
           ids == [1, 1, 1, 2, 2], str(ids))
     ctx.close()
 
+    # C2. The saved-queue load HANGS (never answers). An enqueue waiting on
+    # it must say so at once, and go ahead -- saying the saved queue could
+    # not be loaded -- once the load gives up.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)
+    hung: list = []
+    page.route("**/ui/player/state", lambda route: (
+        hung.append(route) if route.request.method == "GET"
+        else route.continue_()))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(800)
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    page.wait_for_timeout(500)
+    waiting = (page.inner_text("#player-note")
+               if _visible(page, "#player-note") else "")
+    check("an enqueue waiting on a slow load says so", waiting ==
+          "Loading your queue…", waiting)
+    ok = wait_until(page, f"seekrPlayer.queue().some(t => t.albumId === {PORTISHEAD})",
+                    15000)
+    after = (page.inner_text("#player-note")
+             if _visible(page, "#player-note") else "")
+    check("...and goes ahead once the load gives up", ok, str(ok))
+    check("...saying the saved queue was not loaded",
+          after.startswith("Couldn't load your saved queue"), after)
+    for r in hung:                  # never answered; release it cleanly
+        try:
+            r.abort()
+        except Exception:                                 # noqa: BLE001
+            pass
+    page.unroute("**/ui/player/state")
+    ctx.close()
+
     # D. Switching to loop-queue while an early seed=next is in flight: the
     # answer must not be appended (loop-queue never auto-continues).
     ctx, page = fresh(b)

@@ -39,6 +39,10 @@
   // Browsers cap a keepalive request body at 64 KiB (all in-flight
   // keepalive bodies combined); stay under it.
   var KEEPALIVE_MAX_BYTES = 60000;
+  // How long the saved-queue load may take before it counts as failed. An
+  // enqueue waits on it (whenLoaded), so a load that never answers would
+  // otherwise swallow every "Queue" click with no feedback.
+  var LOAD_TIMEOUT_MS = 8000;
   var NOTE_MS = 4000;
   var LOOP_LABEL = {off: "Loop: off", queue: "Loop: queue",
                     track: "Loop: track"};
@@ -104,6 +108,7 @@
   // play-next waits in whenLoaded rather than adding to an empty queue.
   var loaded = false;
   var whenLoaded = [];
+  var loadFailed = false;  // ...and it failed or timed out
   var lastPositionAt = 0;
   var resumeAt = 0;        // where a closed or restored track picks up
   var pendingNext = null;  // the in-flight seed=next request
@@ -260,7 +265,12 @@
   }
 
   function restore() {
-    fetch("/ui/player/state", {headers: {"Accept": "application/json"}})
+    var ctrl = typeof AbortController === "function" ? new AbortController()
+                                                      : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); },
+                                  LOAD_TIMEOUT_MS) : null;
+    fetch("/ui/player/state", {headers: {"Accept": "application/json"},
+                               signal: ctrl ? ctrl.signal : undefined})
       .then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
@@ -287,9 +297,11 @@
         }
       })
       .catch(function () {
+        loadFailed = true;
         note("Couldn't load your queue.");
       })
       .then(function () {
+        if (timer) clearTimeout(timer);
         loaded = true;
         render();
         whenLoaded.splice(0).forEach(function (f) { f(); });
@@ -790,6 +802,7 @@
       // Before the saved queue has loaded, "add to the queue" would add to
       // an empty one and replace what was saved. Wait for it.
       if (!loaded) {
+        note("Loading your queue…");
         whenLoaded.push(function () { window.seekrPlayer.enqueue(tracks); });
         return;
       }
@@ -808,11 +821,17 @@
       if (wasEmpty) { state.closed = false; load(0); }
       else if (state.closed) reopen();
       else { render(); save(); }
-      flash(fullNote(added.length, tracks.length) ||
-            Q.describe(added, "add"));
+      var said = fullNote(added.length, tracks.length) ||
+                 Q.describe(added, "add");
+      if (wasEmpty && loadFailed) {
+        note("Couldn't load your saved queue — started a new one. " + said);
+      } else {
+        flash(said);
+      }
     },
     playNext: function (tracks) {
       if (!loaded) {
+        note("Loading your queue…");
         whenLoaded.push(function () { window.seekrPlayer.playNext(tracks); });
         return;
       }
