@@ -29,6 +29,18 @@
    is done in JS instead, scoped to boosted requests only. #}
 <body hx-boost="true"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <script>
+    // htmx's Back cache (localStorage "htmx-history-cache") used to hold
+    // snapshots of <body>; #page is the history element now (see <main>),
+    // and restoring an old whole-body snapshot INTO #page would nest a
+    // second topbar and player inside it. Drop those snapshots once. The
+    // marker names the history-element change, so bump it if that changes.
+    try {
+      if (localStorage.getItem("seekr.history-elt") !== "page") {
+        localStorage.removeItem("htmx-history-cache");
+        localStorage.setItem("seekr.history-elt", "page");
+      }
+    } catch (e) { /* storage blocked: htmx then has no cache either */ }
+
     // Boosted navigation swaps #page, and ONLY #page.
     //
     // This cannot be done with hx-target/hx-select on <body>, tempting as
@@ -250,8 +262,13 @@
     </div>
   </header>
   {# id="page" is the swap target: everything outside it — the topbar and
-     the player below — survives a content swap untouched. #}
-  <main class="container" id="page">
+     the player below — survives a content swap untouched.
+
+     hx-history-elt makes it the history element too. Without one, htmx
+     snapshots and restores <body> on Back: the restore swapped in a stale
+     copy of the player, a new <audio> with no source, so the music stopped
+     and player.js was left holding the detached originals. #}
+  <main class="container" id="page" hx-history-elt>
     {% block content %}{% endblock %}
   </main>
   {# Outside <main> on purpose. The <audio> used to live inside each tracks
