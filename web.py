@@ -69,6 +69,7 @@ import settings as settings_catalog
 import storage
 import webauth
 import zipstream
+from db import album_year_sort_key
 from matching import display_name, normalize_title, strip_disambiguation
 from sourcelookup import InvalidSourceId
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
@@ -790,7 +791,9 @@ def _ctx(request: Request, **extra) -> dict:
 # Python sort key over the album dicts. Year sorts albums without a year
 # last (in ascending order); ties fall back to title for a stable view.
 _ALBUM_SORTS = {
-    "year": lambda a: (a["year"] is None, a["year"] or 0, (a["title"] or "").lower()),
+    # Shared with db.next_owned_album so the player's "next album" and this
+    # page can never disagree about year order.
+    "year": album_year_sort_key,
     "title": lambda a: (a["title"] or "").lower(),
     "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
 }

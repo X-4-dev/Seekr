@@ -3045,3 +3045,103 @@ class PlayerStateTest(_DBFixture):
         other = self.db.create_user("sam", "x", "admin", "Sam")
         self.db.save_player_state(self.uid, self._state())
         self.assertIsNone(self.db.get_player_state(other))
+
+
+class NextOwnedAlbumTest(_DBFixture):
+    """Database.next_owned_album -- what auto-continue plays when the queue
+    runs out (spec 2026-09-24 §2.1): the same artist's next album in the
+    artist page's year order, then a random owned album by a similar
+    artist, then any random owned album."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Portishead")
+
+    def _owned(self, title, year, artist_id=None, owned=True):
+        artist_id = artist_id or self.artist_id
+        rel = f"X/{artist_id}/{title} ({year})"
+        rows = self.db.upsert_local_albums(artist_id, [
+            {"title": title, "year": year, "path": rel,
+             "release_type": None}])
+        album_id = rows[0]["id"]
+        # upsert_local_albums always marks a row owned (a local album has
+        # files by definition), so an unowned one is un-owned explicitly.
+        if owned:
+            self.db.set_owned_bulk([(album_id, rel)])
+        else:
+            self.db.set_owned(album_id, False)
+        return album_id
+
+    def test_the_next_album_is_the_next_by_year(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a), b)
+        self.assertEqual(self.db.next_owned_album(b), c)
+
+    def test_undated_albums_come_last(self):
+        a = self._owned("Dummy", 1994)
+        undated = self._owned("Demos", None)
+        self.assertEqual(self.db.next_owned_album(a), undated)
+
+    def test_equal_years_order_by_title_case_folded(self):
+        first = self._owned("alpha", 2000)
+        second = self._owned("Beta", 2000)
+        self.assertEqual(self.db.next_owned_album(first), second)
+
+    def test_non_ascii_titles_follow_python_lower_not_sqlite(self):
+        # Review Focus 3. str.lower() folds É to é, so "échec" < "émile";
+        # SQLite's lower() leaves É alone and would put "Émile" first. The
+        # artist page sorts in Python, so "next" must too.
+        echec = self._owned("échec", 2000)
+        emile = self._owned("Émile", 2000)
+        self.assertEqual(self.db.next_owned_album(echec), emile)
+
+    def test_unowned_albums_are_never_returned(self):
+        a = self._owned("Dummy", 1994)
+        self._owned("Portishead", 1997, owned=False)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a), c)
+
+    def test_exclude_is_respected(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a, exclude=[b]), c)
+
+    def test_the_end_of_a_discography_moves_to_a_similar_artist(self):
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Massive Attack")
+        m = self._owned("Mezzanine", 1998, artist_id=other)
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Massive Attack", "mbid": None}])
+        self.assertEqual(self.db.next_owned_album(a), m)
+
+    def test_the_similar_step_never_picks_the_anchor_artist(self):
+        # The anchor artist lists ITSELF as a neighbour too. Its earlier
+        # album is not excluded, so only the `ar.id <> seed` guard keeps the
+        # similar step off it.
+        self._owned("Early", 1990)
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Massive Attack")
+        m = self._owned("Mezzanine", 1998, artist_id=other)
+        self.db.replace_artist_similar(self.artist_id, [
+            {"name": "Portishead", "mbid": None},
+            {"name": "Massive Attack", "mbid": None}])
+        self.assertEqual({self.db.next_owned_album(a) for _ in range(20)}, {m})
+
+    def test_no_similar_artist_falls_back_to_random(self):
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Unrelated")
+        u = self._owned("Else", 2001, artist_id=other)
+        self.assertEqual(self.db.next_owned_album(a), u)
+
+    def test_none_when_everything_is_excluded(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        self.assertIsNone(self.db.next_owned_album(a, exclude=[b]))
+
+    def test_a_missing_anchor_still_finds_something(self):
+        # The anchor album was re-scanned away since the queue was built.
+        a = self._owned("Dummy", 1994)
+        self.assertEqual(self.db.next_owned_album(999_999), a)

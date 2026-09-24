@@ -20,7 +20,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Mapping, Optional
+from typing import Iterable, Iterator, Mapping, Optional
 
 import artistmerge
 import artistresolve
@@ -435,6 +435,44 @@ class WorkerIdentityConflict(Exception):
         self.name = name
         self.held_by = held_by
         self.presented = presented
+
+
+def album_year_sort_key(album: Mapping) -> tuple:
+    """The artist page's "year" order: undated last, then year, then title
+    folded with str.lower(), then id so exact ties still have one order.
+
+    Shared with web._ALBUM_SORTS so the player's "next album" can never
+    disagree with the page the operator is looking at. It is Python, not an
+    ORDER BY, on purpose: SQLite's lower() folds ASCII only, so "Émile"
+    would sort before "échec" in SQL and after it on the page.
+    """
+    return (album["year"] is None, album["year"] or 0,
+            (album["title"] or "").lower(), album["id"])
+
+
+# "An owned artist similar to the seed": the identity rule shared by the
+# player's similar seed (queue_tracks) and auto-continue (next_owned_album),
+# and the same one get_owned_similar_artists uses. A neighbour matches when
+# its mbid matches an artist's mb_id OR its folded name matches
+# normalized_name. Expects the candidate artist aliased `ar`; binds the seed
+# artist id TWICE (its neighbour list, then "never the seed itself").
+#
+# EXISTS, not a JOIN onto artist_similar, and not for style: an artist can
+# satisfy BOTH arms (one neighbour row carrying its mbid, another carrying
+# its name) and a join then emits it once per matching row. m018 stores
+# neighbours by NAME, not by id, so the match runs outward from the seed's
+# neighbour list onto whichever artists match.
+_SIMILAR_TO_SEED_SQL = (
+    "EXISTS (SELECT 1 FROM artist_similar sim"
+    "         WHERE sim.artist_id = ?"
+    "           AND ((sim.neighbor_mbid IS NOT NULL"
+    "                 AND sim.neighbor_mbid <> ''"
+    "                 AND ar.mb_id = sim.neighbor_mbid)"
+    "             OR (sim.neighbor_norm <> ''"
+    "                 AND ar.normalized_name ="
+    "                     sim.neighbor_norm)))"
+    " AND ar.id <> ?"
+)
 
 
 class Database:
@@ -5073,30 +5111,10 @@ class Database:
             where.append("g.name = ?")
             params.append(genre)
         elif similar_to is not None:
-            # The same identity rule get_owned_similar_artists uses: a
-            # neighbour is owned when its mbid matches an artist's mb_id OR
-            # its folded name matches normalized_name. m018 stores
-            # neighbours by NAME, not by id, so the match runs outward from
-            # the seed's neighbour list onto whichever artists match.
-            #
-            # EXISTS, not a JOIN onto artist_similar, and not for style: an
-            # artist can satisfy BOTH arms (one neighbour row carrying its
-            # mbid, another carrying its name) and a join then emits that
-            # artist's every track once per matching row. EXISTS is true at
-            # most once per artist, so the queue can't hold duplicates.
-            # `ar` is already joined on al.artist_id, so no second copy of
-            # `artists` is needed either.
-            where.append(
-                "EXISTS (SELECT 1 FROM artist_similar sim"
-                "         WHERE sim.artist_id = ?"
-                "           AND ((sim.neighbor_mbid IS NOT NULL"
-                "                 AND sim.neighbor_mbid <> ''"
-                "                 AND ar.mb_id = sim.neighbor_mbid)"
-                "             OR (sim.neighbor_norm <> ''"
-                "                 AND ar.normalized_name ="
-                "                     sim.neighbor_norm)))"
-            )
-            where.append("ar.id <> ?")      # never the seed artist itself
+            # See _SIMILAR_TO_SEED_SQL for the identity rule and why it is
+            # EXISTS rather than a join. `ar` is already joined on
+            # al.artist_id, so no second copy of `artists` is needed.
+            where.append(_SIMILAR_TO_SEED_SQL)
             params.extend([similar_to, similar_to])
         elif random_albums > 0:
             where.append(
@@ -5137,6 +5155,52 @@ class Database:
         """
         with self._ro() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def next_owned_album(self, album_id: int,
+                         exclude: Iterable[int] = ()) -> Optional[int]:
+        """The owned album auto-continue plays after `album_id` (spec
+        2026-09-24 §2.1), or None when nothing qualifies.
+
+        1. The same artist's next owned album in the artist page's year
+           order (album_year_sort_key -- in Python, see there). No wrap.
+        2. A random owned album by a similar artist, never the anchor's.
+        3. A random owned album.
+
+        `exclude` (the albums the player already holds) and the anchor
+        itself are never returned. An anchor that no longer exists skips
+        straight to step 3.
+        """
+        skip = {int(x) for x in exclude}
+        skip.add(album_id)
+        anchor = self.get_album(album_id)
+        if anchor is not None:
+            key = album_year_sort_key(anchor)
+            later = sorted(
+                (a for a in self.get_albums_for_artist(
+                    anchor["artist_id"], owned_only=True)
+                 if a["id"] not in skip and album_year_sort_key(a) > key),
+                key=album_year_sort_key)
+            if later:
+                return int(later[0]["id"])
+        marks = ",".join("?" * len(skip))
+        with self._ro() as conn:
+            if anchor is not None:
+                row = conn.execute(
+                    "SELECT al.id FROM albums al"
+                    "  JOIN artists ar ON ar.id = al.artist_id"
+                    f" WHERE al.owned = 1 AND al.id NOT IN ({marks})"
+                    f"   AND {_SIMILAR_TO_SEED_SQL}"
+                    " ORDER BY RANDOM() LIMIT 1",
+                    [*skip, anchor["artist_id"], anchor["artist_id"]],
+                ).fetchone()
+                if row is not None:
+                    return int(row[0])
+            row = conn.execute(
+                f"SELECT id FROM albums WHERE owned = 1 AND id NOT IN ({marks})"
+                " ORDER BY RANDOM() LIMIT 1",
+                list(skip),
+            ).fetchone()
+        return int(row[0]) if row is not None else None
 
     def get_album_track_tags_bulk(
         self, album_ids: list[int]
