@@ -3047,6 +3047,24 @@ class PlayerStateTest(_DBFixture):
         self.assertIsNone(self.db.get_player_state(other))
 
 
+class AlbumYearSortKeyTest(unittest.TestCase):
+    """db.album_year_sort_key directly: the artist page's year order and
+    auto-continue's. Direct, because next_owned_album's random fallback can
+    mask a wrong order (see NextOwnedAlbumTest)."""
+
+    def test_the_full_order(self):
+        albums = [
+            {"id": 6, "year": 2000, "title": "über"},     # tie with 5, by id
+            {"id": 7, "year": None, "title": "Demos"},    # undated: last
+            {"id": 5, "year": 2000, "title": "über"},
+            {"id": 4, "year": 2000, "title": "Émile"},
+            {"id": 3, "year": 2000, "title": "échec"},
+            {"id": 1, "year": 1994, "title": "Dummy"},
+        ]
+        got = [a["id"] for a in sorted(albums, key=db_module.album_year_sort_key)]
+        self.assertEqual(got, [1, 3, 4, 5, 6, 7])
+
+
 class NextOwnedAlbumTest(_DBFixture):
     """Database.next_owned_album -- what auto-continue plays when the queue
     runs out (spec 2026-09-24 §2.1): the same artist's next album in the
@@ -3084,18 +3102,28 @@ class NextOwnedAlbumTest(_DBFixture):
         undated = self._owned("Demos", None)
         self.assertEqual(self.db.next_owned_album(a), undated)
 
+    # Three albums in each ordering test, and the anchor chosen so a WRONG
+    # order still finds a successor in step 1 -- a different one. With two,
+    # a wrong order found nothing, fell through to "random owned album", and
+    # the only other album was the expected answer: removing .lower() from
+    # the key left these green (whole-branch review, 2026-09-24).
+
     def test_equal_years_order_by_title_case_folded(self):
-        first = self._owned("alpha", 2000)
-        second = self._owned("Beta", 2000)
-        self.assertEqual(self.db.next_owned_album(first), second)
+        # Folded: alpha, Beta, carrot. Unfolded: Beta, alpha, carrot.
+        self._owned("alpha", 2000)
+        beta = self._owned("Beta", 2000)
+        carrot = self._owned("carrot", 2000)
+        self.assertEqual(self.db.next_owned_album(beta), carrot)
 
     def test_non_ascii_titles_follow_python_lower_not_sqlite(self):
-        # Review Focus 3. str.lower() folds É to é, so "échec" < "émile";
-        # SQLite's lower() leaves É alone and would put "Émile" first. The
-        # artist page sorts in Python, so "next" must too.
+        # Review Focus 3. str.lower() folds É to é, so the order is échec,
+        # Émile, über. Unfolded (SQLite's ASCII-only lower(), or no fold at
+        # all) it is Émile, échec, über -- and Émile's successor is échec.
         echec = self._owned("échec", 2000)
         emile = self._owned("Émile", 2000)
+        uber = self._owned("über", 2000)
         self.assertEqual(self.db.next_owned_album(echec), emile)
+        self.assertEqual(self.db.next_owned_album(emile), uber)
 
     def test_unowned_albums_are_never_returned(self):
         a = self._owned("Dummy", 1994)

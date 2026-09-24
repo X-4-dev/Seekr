@@ -47,16 +47,24 @@
     return queue.slice(0, at).concat(tracks, queue.slice(at));
   }
 
-  // Bound the queue by dropping PLAYED entries from the front -- never the
-  // playing one, never anything after it. Loop-queue is exempt: there the
-  // history is the loop. Returns {queue, index}.
-  function trim(queue, index, loop, max) {
+  // Make room for `n` more entries BEFORE adding them, so the queue can
+  // never pass MAX_QUEUE -- the most the server accepts. Trimming after the
+  // add could leave it over the limit (only PLAYED entries may go), and an
+  // over-limit queue was refused on every save, silently.
+  //
+  // Drops played entries from the front -- never the playing one, never
+  // anything after it; loop-queue drops nothing, because there the history
+  // is the loop. Returns {queue, index, fits}: how many of the `n` the
+  // caller may add.
+  function makeRoom(queue, index, loop, n, max) {
     max = max || MAX_QUEUE;
-    if (loop === "queue" || queue.length <= max) {
-      return {queue: queue, index: index};
+    var drop = 0;
+    if (loop !== "queue") {
+      drop = Math.min(Math.max(0, queue.length + n - max), Math.max(0, index));
     }
-    var drop = Math.min(queue.length - max, Math.max(0, index));
-    return {queue: queue.slice(drop), index: index - drop};
+    var kept = queue.slice(drop);
+    return {queue: kept, index: index - drop,
+            fits: Math.max(0, Math.min(n, max - kept.length))};
   }
 
   // Distinct album ids, most recent first -- seed=next's `exclude`.
@@ -122,7 +130,7 @@
     nextLoop: nextLoop,
     dropUnplayedAuto: dropUnplayedAuto,
     insertAfter: insertAfter,
-    trim: trim,
+    makeRoom: makeRoom,
     recentAlbumIds: recentAlbumIds,
     lastAlbumId: lastAlbumId,
     fromV1: fromV1,

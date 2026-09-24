@@ -99,6 +99,13 @@
   var pendingNext = null;  // the in-flight seed=next request
   var earlyTried = null;   // the queue tail an early next-album fetch ran for
   var noteTimer = null;
+  // Bumped by every track change, close and clear. An async continuation
+  // (auto-continue, the error probe) captures it and drops its answer if it
+  // moved: whatever the user did in the meantime wins over a stale reply.
+  // Without it, closing during a slow seed=next started the music again
+  // behind the hidden player, and playing another album skipped its first
+  // track.
+  var generation = 0;
 
   function current() {
     return state.index >= 0 ? state.queue[state.index] : null;
@@ -169,7 +176,15 @@
       keepalive: keepalive === true,
       body: JSON.stringify({state: serverState(),
                             position_s: currentPosition()}),
-    }).then(function (r) { return r.ok ? r.json() : null; })
+    }).then(function (r) {
+      // A refused save (a 4xx, or a redirect to the sign-in page) used to
+      // be swallowed: the queue stopped persisting and nothing said so.
+      if (!r.ok || r.redirected) {
+        note("Couldn't save your queue.");
+        return null;
+      }
+      return r.json();
+    })
       .then(function (d) {
         if (d && typeof d.revision === "number") revision = d.revision;
       })
@@ -260,7 +275,7 @@
 
   function render() {
     var t = current();
-    el.root.hidden = state.queue.length === 0 || state.closed;
+    syncVisibility();
     if (el.reopen) el.reopen.hidden = !(state.closed && state.queue.length);
     el.queueCount.textContent = String(state.queue.length);
     renderLoop();
@@ -329,6 +344,18 @@
   function note(message) {
     el.note.textContent = message || "";
     el.note.hidden = !message;
+    syncVisibility();
+  }
+
+  // Shown while there is a queue and the player is not closed -- or, with
+  // no queue, while there is something to say. #player-note lives inside
+  // #player, so "Couldn't load your queue." after a failed load, or
+  // "Nothing playable there.", used to sit in a hidden element. With no
+  // queue the bar shows the note alone (.player--note-only).
+  function syncVisibility() {
+    var empty = state.queue.length === 0;
+    el.root.hidden = state.closed || (empty && el.note.hidden);
+    el.root.classList.toggle("player--note-only", empty);
   }
 
   // A confirmation that clears itself. Only its own message: an error that
@@ -379,6 +406,7 @@
   function load(i, opts) {
     opts = opts || {};
     if (i < 0 || i >= state.queue.length) return;
+    generation += 1;
     state.index = i;
     var t = state.queue[i];
     abortPrefetch();
@@ -409,10 +437,20 @@
     continueQueue();
   }
 
-  function applyTrim() {
-    var r = Q.trim(state.queue, state.index, state.loop);
+  // Frees room for `n` more entries (Q.makeRoom) and returns how many fit.
+  // Called BEFORE adding, so the queue never passes the server's limit.
+  function makeRoom(n) {
+    var r = Q.makeRoom(state.queue, state.index, state.loop, n);
     state.queue = r.queue;
     state.index = r.index;
+    return r.fits;
+  }
+
+  function fullNote(fits, wanted) {
+    if (fits >= wanted) return "";
+    return fits
+      ? "Queue is full — added " + fits + " of " + wanted + " tracks."
+      : "Queue is full (" + Q.MAX_QUEUE + " tracks) — clear it to add more.";
   }
 
   function setLoop(mode) {
@@ -481,8 +519,8 @@
       // the meantime moved the anchor, and this answer is stale.
       if (tracks.length && state.queue.length === length &&
           Q.lastAlbumId(state.queue) === anchor) {
-        state.queue = state.queue.concat(tracks);
-        applyTrim();
+        var fits = makeRoom(tracks.length);
+        state.queue = state.queue.concat(tracks.slice(0, fits));
         render();
         save();
       }
@@ -495,13 +533,17 @@
   function clearPendingNext() { pendingNext = null; }
 
   function continueQueue() {
+    var gen = generation;
+    function stale() { return gen !== generation || state.closed; }
     fetchNextAlbum().then(function () {
+      if (stale()) return;
       var i = Q.nextIndex(state.queue, state.index, state.loop);
       if (i !== null) { load(i); return; }
       el.audio.pause();
       note("End of queue.");
       render();
     }, function (err) {
+      if (stale()) return;
       el.audio.pause();
       note(err && err.message === "signed-out"
         ? "Signed out — sign in again to keep listening."
@@ -580,6 +622,7 @@
   // player stays hidden across navigation, reloads and devices.
   function closePlayer() {
     if (!state.queue.length || state.closed) return;
+    generation += 1;
     resumeAt = currentPosition();
     state.closed = true;
     stopStream();
@@ -596,6 +639,7 @@
   }
 
   function clearQueue() {
+    generation += 1;
     stopStream();
     clearMediaSession();
     state.queue = [];
@@ -626,7 +670,10 @@
     // or user session is refused by the middleware with a 403 -- which
     // this function would then report as "signed out". Admins bypass the
     // allowlist, so that bug would have appeared only for other roles.
+    var gen = generation;
+    function stale() { return gen !== generation || state.closed; }
     fetch(srcFor(t), {headers: {"Range": "bytes=0-0"}}).then(function (r) {
+      if (stale()) return;
       if (r.status === 401 || r.status === 403) {
         el.audio.pause();
         note("Signed out — sign in again to keep listening.");
@@ -638,6 +685,7 @@
       save();
       next();
     }).catch(function () {
+      if (stale()) return;
       // The collection host is unreachable. Say so and stop, rather than
       // chewing through the whole queue one failure at a time.
       el.audio.pause();
@@ -696,10 +744,10 @@
         note("Nothing playable there.");
         return;
       }
-      state.queue = asManual(tracks);
+      state.queue = asManual(tracks.slice(0, Q.MAX_QUEUE));
       state.closed = false;
       earlyTried = null;
-      load(Math.max(0, Math.min(startIndex || 0, tracks.length - 1)));
+      load(Math.max(0, Math.min(startIndex || 0, state.queue.length - 1)));
     },
     enqueue: function (tracks) {
       canSave = true;
@@ -710,14 +758,15 @@
       var wasEmpty = state.queue.length === 0;
       // Hand-queued music always goes ahead of anything auto-continue
       // picked (spec §5.4).
-      state.queue = Q.dropUnplayedAuto(state.queue, state.index)
-        .concat(asManual(tracks));
-      applyTrim();
+      state.queue = Q.dropUnplayedAuto(state.queue, state.index);
+      var added = tracks.slice(0, makeRoom(tracks.length));
+      state.queue = state.queue.concat(asManual(added));
       abortPrefetch();   // the "next" entry may have changed
       if (wasEmpty) { state.closed = false; load(0); }
       else if (state.closed) reopen();
       else { render(); save(); }
-      flash(Q.describe(tracks, "add"));
+      flash(fullNote(added.length, tracks.length) ||
+            Q.describe(added, "add"));
     },
     playNext: function (tracks) {
       canSave = true;
@@ -728,13 +777,17 @@
       if (!state.queue.length) {
         window.seekrPlayer.play(tracks, 0);
       } else {
-        state.queue = Q.insertAfter(
-          Q.dropUnplayedAuto(state.queue, state.index), state.index,
-          asManual(tracks));
-        applyTrim();
+        state.queue = Q.dropUnplayedAuto(state.queue, state.index);
+        var added = tracks.slice(0, makeRoom(tracks.length));
+        state.queue = Q.insertAfter(state.queue, state.index,
+                                    asManual(added));
         abortPrefetch();
         if (state.closed) reopen();
         else { render(); save(); }
+        if (added.length < tracks.length) {
+          flash(fullNote(added.length, tracks.length));
+          return;
+        }
       }
       flash(Q.describe(tracks, "next"));
     },

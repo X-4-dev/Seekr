@@ -1952,6 +1952,10 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   color: var(--gold-2);
 }
 .player__note[hidden] { display: none; }
+/* No queue, but something to say (a failed load, "nothing playable"):
+   the bar shows the note alone. */
+.player--note-only > :not(.player__note) { display: none; }
+.player--note-only .player__note { margin: 0; }
 
 /* --- mini ---
    Art + title, play/pause, the window buttons, and the seek bar across the

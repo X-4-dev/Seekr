@@ -521,6 +521,109 @@ def enqueue(pw) -> None:
     b.close()
 
 
+def _is_seed_next(url: str) -> bool:
+    return "/ui/player/queue" in url and "seed=next" in url
+
+
+def robust(pw) -> None:
+    """The whole-branch review's Important findings, each seen RED first."""
+    print("\nrobust  in-flight auto-continue, visible notes, the queue cap")
+    b = browser(pw)
+
+    # 1a. Close while a seed=next fetch is in flight: it must not start
+    # the music again behind a hidden player.
+    ctx, page = fresh(b)
+    held: list = []
+    page.route(_is_seed_next, lambda route: held.append(route))
+    play_album(page, PORTISHEAD, 1)
+    page.click("#player-next")
+    page.wait_for_timeout(500)          # lets the route callback run
+    ok_held = bool(held)
+    page.click("#player-close")
+    for r in held:
+        r.continue_()
+    page.unroute(_is_seed_next)
+    page.wait_for_timeout(1500)
+    check("a pending auto-continue was held for the test", ok_held,
+          f"held={len(held)}")
+    check("closing during a pending auto-continue keeps it closed",
+          _hidden(page) and page.evaluate(
+              "document.getElementById('player-audio').paused"))
+    ctx.close()
+
+    # 1b. Play something else while it is in flight: the stale answer must
+    # not skip the new album's first track (or pause it, on failure).
+    ctx, page = fresh(b)
+    held = []
+    page.route(_is_seed_next, lambda route: held.append(route))
+    play_album(page, PORTISHEAD, 1)
+    page.click("#player-next")
+    page.wait_for_timeout(500)
+    play_album(page, DUMMY)
+    for r in held:
+        r.continue_()
+    page.unroute(_is_seed_next)
+    page.wait_for_timeout(1500)
+    title = page.inner_text("#player-title")
+    check("a new album played during a pending auto-continue starts at "
+          "its first track", title == "Mysterons", title)
+    check("...and keeps playing", not page.evaluate(
+        "document.getElementById('player-audio').paused"))
+    ctx.close()
+
+    # 2. A failed load's note must be SEEN, not just present in the DOM.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)
+    page.route("**/ui/player/state", lambda route: (
+        route.abort() if route.request.method == "GET" else route.continue_()))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(2000)
+    check("a failed load's note is visible",
+          _visible(page, "#player-note") and page.inner_text("#player-note")
+          == "Couldn't load your queue.")
+    page.unroute("**/ui/player/state")
+    ctx.close()
+
+    # 3a. The queue never passes the server's 2000-entry limit.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.wait_for_timeout(800)
+    page.evaluate("""() => {
+      const t = [];
+      for (let i = 0; i < 2100; i++)
+        t.push({albumId: 1, path: 'synthetic-' + i + '.wav', title: 'S' + i,
+                album: 'Synthetic'});
+      seekrPlayer.enqueue(t);
+    }""")
+    n = page.evaluate("seekrPlayer.queue().length")
+    note = page.inner_text("#player-note") if _visible(page, "#player-note") else ""
+    check("an enqueue past the cap stops at 2000", n == 2000, f"length={n}")
+    check("...and says so", note.startswith("Queue is full"), note)
+    page.wait_for_timeout(1500)
+    st = server_state(page)
+    check("...and the capped queue is saved",
+          bool(st.get("state")) and len(st["state"]["queue"]) == 2000,
+          str(len(st["state"]["queue"]) if st.get("state") else None))
+    ctx.close()
+
+    # 3b. A refused save is reported, not swallowed.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.wait_for_timeout(800)
+    page.route("**/ui/player/state", lambda route: (
+        route.fulfill(status=400, body="")
+        if route.request.method == "POST" else route.continue_()))
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    page.wait_for_timeout(1500)
+    note = page.inner_text("#player-note") if _visible(page, "#player-note") else ""
+    check("a refused save says so", note == "Couldn't save your queue.", note)
+    page.unroute("**/ui/player/state")
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -531,6 +634,7 @@ SECTIONS = {
     "close": close,
     "clear": clear,
     "enqueue": enqueue,
+    "robust": robust,
 }
 
 
