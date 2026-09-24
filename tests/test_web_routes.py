@@ -5175,6 +5175,18 @@ class PlayerQueueTest(_MusicRootFixture):
         self.assertEqual(r.json(), {"tracks": []})
         self.assertEqual(spy.call_count, 5)
 
+    def test_a_crafted_exclude_is_skipped_not_a_500(self):
+        # "²" is str.isdigit() but int() refuses it; a 30-digit id is a
+        # Python int SQLite cannot bind. Both used to 500 the route.
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album_with_audio("Portishead", 1997, 2)
+        for exclude in ("²", "9" * 30, "1,²,9" + "9" * 30):
+            with self.subTest(exclude=exclude):
+                r = self._queue(seed="next", album_id=first, exclude=exclude)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(r.json()["tracks"])
+
     def test_the_next_seed_needs_an_album_id(self):
         self._enable()
         self.assertEqual(self._queue(seed="next").status_code, 400)

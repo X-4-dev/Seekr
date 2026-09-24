@@ -3703,7 +3703,10 @@ def _parse_exclude(raw: Optional[str]) -> set[int]:
     ids: set[int] = set()
     for token in (raw or "").split(","):
         token = token.strip()
-        if token.isdigit():
+        # ASCII digits only: str.isdigit() also accepts "²", which int()
+        # refuses. And below SQLite's integer ceiling: a longer id is a
+        # Python int the NOT IN (...) cannot bind. Either used to 500.
+        if token.isascii() and token.isdigit() and int(token) < 2 ** 63:
             ids.add(int(token))
         if len(ids) >= _NEXT_ALBUM_EXCLUDE_MAX:
             break
@@ -3807,7 +3810,10 @@ def _clean_position(value) -> Optional[float]:
     an int subclass and is refused explicitly."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:       # a JSON integer literal too big for a float
+        return None
     if not math.isfinite(value) or value < 0:
         return None
     return value
@@ -3835,10 +3841,14 @@ def _clean_player_state(raw) -> Optional[dict]:
         if type(album_id) is not int or not isinstance(path, str) or not path:
             return None
         duration = e.get("durationS")
-        if (isinstance(duration, bool)
-                or not isinstance(duration, (int, float))
-                or not math.isfinite(duration)):
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
             duration = None
+        else:
+            try:
+                if not math.isfinite(duration):
+                    duration = None
+            except OverflowError:   # an integer literal too big for a float
+                duration = None
         clean.append({
             "albumId": album_id,
             "path": path,

@@ -220,6 +220,30 @@ class PlayerPositionRouteTest(_Fixture):
                 self.assertEqual(
                     self._post_position(token, body).status_code, 400)
 
+    def test_a_huge_integer_position_is_400_not_500(self):
+        # JSON allows an integer literal float() cannot hold; OverflowError
+        # used to escape as a 500.
+        token = self._login()
+        rev = self._post_state(token, {"state": _state()}).json()["revision"]
+        body = ('{"revision": %d, "index": 0, "position_s": 1%s}'
+                % (rev, "0" * 400)).encode()
+        r = self.client.post("/ui/player/position", content=body,
+                             headers={"X-CSRF-Token": token,
+                                      "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_a_huge_integer_duration_is_dropped_not_500(self):
+        token = self._login()
+        s = _state(n=1)
+        raw = __import__("json").dumps({"state": s}).replace(
+            '"durationS": 200.5', '"durationS": 1' + "0" * 400)
+        r = self.client.post("/ui/player/state", content=raw.encode(),
+                             headers={"X-CSRF-Token": token,
+                                      "Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(
+            self.client.get("/ui/player/state").json()["state"]["queue"][0]["durationS"])
+
     def test_an_oversized_position_body_is_413(self):
         token = self._login()
         r = self.client.post(
