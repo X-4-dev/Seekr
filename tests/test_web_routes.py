@@ -124,6 +124,8 @@ class _RouteFixture(unittest.TestCase):
         # database in which those ids mean something else. Left over, one
         # test's open row id is another's phantom.
         web._stream_logs.clear()
+        # Likewise the last fleet queue answer a Queue group reuses.
+        web._queue_live = None
 
         self._saved = {
             "db": main.db,
@@ -8974,7 +8976,7 @@ class QueuePageTest(_RouteFixture):
             (page, 'wanted-group__drag'),            # drag-to-reorder handle
             (page, 'data-artist-id='),               # what Sortable posts back
             (page, 'wanted-group__toggle'),          # per-artist collapse
-            (page, 'name="artist_ids"'),             # a whole group's selection
+            (page, 'name="group_album_ids"'),        # a whole group's selection
             (page, '/ui/wanted/remove'),             # the remove form's action
             (rows, 'tracks-toggle'),                 # per-album tracks toggle
             (rows, 'name="album_ids"'),              # per-album selection
@@ -9034,15 +9036,72 @@ class QueuePageTest(_RouteFixture):
         self.assertFalse(webauth.can_access(
             "downloader", "GET", f"/ui/partials/queue-group/{self.artist_id}"))
 
-    def test_remove_by_artist_unwants_every_wanted_album_of_it(self):
-        # A group's checkbox posts the artist: its rows may never have been
-        # loaded, so there are no album checkboxes to post.
+    def _second_wanted_album(self):
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Amnesiac", "year": 2001, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 2, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        other = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                 if a["id"] != self.album_id][0]
+        self.db.set_album_wanted(other, True)
+        return other
+
+    def _remove(self, data):
         with patch.multiple(web, _csrf_header_ok=lambda r: True), \
              patch.object(downloader, "queue", return_value=self._live()):
-            r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
-                                 data={"artist_ids": [self.artist_id]})
+            return self.client.post("/ui/wanted/remove", headers=_HEADERS,
+                                    data=data)
+
+    def test_a_group_box_posts_the_albums_its_group_showed(self):
+        # Its rows may never have been loaded, so the header carries them.
+        other = self._second_wanted_album()
+        page = self._get(self._live()).text
+        m = re.search(r'name="group_album_ids"\s+value="([^"]*)"', page)
+        self.assertIsNotNone(m)
+        self.assertEqual(sorted(int(x) for x in m.group(1).split()),
+                         sorted([self.album_id, other]))
+
+    def test_removing_a_group_unwants_exactly_what_it_showed(self):
+        # Not "every wanted album of the artist as of the click": an import
+        # can mark more wanted while the page sits open, and those were never
+        # on screen. The group box posts the ids it rendered.
+        other = self._second_wanted_album()           # wanted after render
+        r = self._remove({"group_album_ids": [str(self.album_id)]})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(self.db.get_all_wanted_missing(with_tracks=False), [])
+        still = [a["id"] for a in
+                 self.db.get_all_wanted_missing(with_tracks=False)]
+        self.assertEqual(still, [other])
+
+    def test_opening_a_group_reuses_the_page_s_live_state(self):
+        # The fleet call crosses the tailnet to every stack; the page render
+        # and the 15 s poll already made it. A group open must not wait on it
+        # again -- with a stack down, every open waited out its timeout.
+        self._get(self._live())                       # the page: fetches
+        with patch.object(downloader, "queue",
+                          side_effect=AssertionError("fleet called")) as q:
+            r = self.client.get(
+                f"/ui/partials/queue-group/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(q.call_count, 0)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("queue-state", r.text)          # live badges rendered
+
+    def test_a_group_opened_long_after_the_last_fetch_fetches(self):
+        self._get(self._live())
+        with patch.object(web, "_QUEUE_LIVE_TTL", -1), \
+             patch.object(downloader, "queue",
+                          return_value=self._live()) as q:
+            self.client.get(
+                f"/ui/partials/queue-group/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(q.call_count, 1)
+
+    def test_a_malformed_group_value_removes_nothing_and_is_not_a_500(self):
+        r = self._remove({"group_album_ids": ["x 9" + "9" * 30 + " -3"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            len(self.db.get_all_wanted_missing(with_tracks=False)), 1)
 
     def test_links_to_import_history(self):
         r = self._get(self._live())
@@ -9097,6 +9156,16 @@ class QueuePageTest(_RouteFixture):
         r = self._get(live)
         self.assertIn("<strong>1</strong> with the downloader now", r.text)
         self.assertNotIn("<strong>2</strong> with the downloader", r.text)
+
+    def test_the_in_flight_figure_carries_every_wanted_id_for_the_poll(self):
+        # A collapsed group's rows are not in the DOM, so the 15s poll counts
+        # against these ids -- counting rendered rows said "none" as soon as
+        # it ran on a page of closed groups.
+        r = self._get(self._live())
+        m = re.search(r'class="queue-inflight" data-album-ids="([^"]*)"',
+                      r.text)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1).split(), [str(self.album_id)])
 
     def test_page_polls_on_two_cadences(self):
         # The frequent tick must be the cheap states endpoint, and the full

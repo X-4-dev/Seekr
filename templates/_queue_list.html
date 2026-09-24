@@ -31,8 +31,10 @@
   across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
   {% if show_live %}
   {# One element, both phrasings, so the 15s poll can keep this figure honest
-     without waiting for the next full refresh. #}
-  <span class="queue-inflight">
+     without waiting for the next full refresh. data-album-ids is every wanted
+     id the list holds: a group's rows load only when it is opened, so the
+     poll cannot count the rendered rows. #}
+  <span class="queue-inflight" data-album-ids="{% for _n, g in groups %}{% for al in g %}{{ al.id }} {% endfor %}{% endfor %}">
     {%- if in_flight %} — <strong>{{ in_flight }}</strong> with the downloader now
     {%- else %} — none with the downloader yet{% endif %}
   </span>
@@ -70,10 +72,12 @@
             title="Drag to reorder the queue">⠿</span>
       <label class="wanted-check wanted-group__check"
              title="Select all wanted releases for this artist">
-        {# Posts the ARTIST: an unopened group has no album checkboxes to
-           post, and the remove route un-wants every wanted album of it. #}
-        <input type="checkbox" class="select-all-group" name="artist_ids"
-               value="{{ albums[0].artistId }}">
+        {# Posts the albums this group SHOWED, space-separated: an unopened
+           group has no album checkboxes to post. Not the artist -- that
+           un-wanted whatever was wanted by the time of the click, albums an
+           import added while the page sat open included. #}
+        <input type="checkbox" class="select-all-group" name="group_album_ids"
+               value="{{ albums|map(attribute='id')|join(' ') }}">
       </label>
       {# Clicking the artist name collapses/expands its release list, the same
          way the per-album "tracks" button toggles its panel. #}

@@ -5649,14 +5649,42 @@ def _queue_state_index(live: dict) -> dict[int, dict]:
     return index
 
 
+# The last fleet.queue answer, for a Queue group being opened. fleet.queue
+# crosses the tailnet to every stack; the page render and the 15 s badge poll
+# make that call anyway, and a group open waiting on it again cost a round
+# trip per open -- a whole connect timeout per open with a stack down. Fleet
+# state is global, not per user. The TTL is the poll's interval plus slack,
+# so an open page always has a fresh one.
+_QUEUE_LIVE_TTL = 20.0
+_queue_live_lock = threading.Lock()
+_queue_live: "Optional[tuple[float, dict]]" = None
+
+
+def _fleet_queue(db, *, reuse: bool = False) -> dict:
+    """fleet.queue, remembered for the next group open. With `reuse`, an
+    answer younger than _QUEUE_LIVE_TTL is returned instead of asking."""
+    global _queue_live
+    if reuse:
+        with _queue_live_lock:
+            hit = _queue_live
+        if hit is not None and time.monotonic() - hit[0] <= _QUEUE_LIVE_TTL:
+            return hit[1]
+    # The whole fleet's queues, unioned and tagged by worker. With no registry
+    # rows this resolves the single SOULARR_URL stack and behaves as before.
+    # Not under the lock: a slow stack must not serialize every caller.
+    live = fleet.queue(db, settings_catalog)
+    with _queue_live_lock:
+        _queue_live = (time.monotonic(), live)
+    return live
+
+
 def _queue_context(request: Request, db, *,
                    artist_id: Optional[int] = None) -> dict:
     """Everything both the Queue page and its polling fragment render: seekr's
     own wanted groups, the downloader's transport state (for the banner), and
-    the per-album live states to hang off each row."""
-    # The whole fleet's queues, unioned and tagged by worker. With no registry
-    # rows this resolves the single SOULARR_URL stack and behaves as before.
-    live = fleet.queue(db, settings_catalog)
+    the per-album live states to hang off each row. One group's rows
+    (`artist_id`) reuse the page's recent live state; see _fleet_queue."""
+    live = _fleet_queue(db, reuse=artist_id is not None)
     states = _queue_state_index(live)
     wanted = _wanted_context(db, artist_id)
     return {
@@ -5782,7 +5810,7 @@ def partial_queue_states(request: Request):
     """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    live = fleet.queue(request.app.state.db, settings_catalog)
+    live = _fleet_queue(request.app.state.db)     # refreshes a group's copy
     states = _queue_state_index(live)
     return JSONResponse(
         {
@@ -5821,26 +5849,33 @@ async def remove_wanted(request: Request):
     form = await request.form(max_fields=1_000_000)
     db = request.app.state.db
 
-    def ids(field):
+    def ids(tokens):
         out = []
-        for raw in form.getlist(field):
+        for raw in tokens:
             try:
-                out.append(int(raw))
+                value = int(raw)
             except (TypeError, ValueError):
                 continue
+            # A positive id SQLite can bind; a bigger one raised
+            # OverflowError out of the write.
+            if 0 < value < 2 ** 63:
+                out.append(value)
         return out
 
-    album_ids, artist_ids = ids("album_ids"), ids("artist_ids")
+    album_ids = ids(form.getlist("album_ids"))
+    # A group's own checkbox carries the album ids that group SHOWED,
+    # space-separated: the Queue page loads a group's rows only when it is
+    # opened, so a selected, never-opened group has no album checkboxes to
+    # post. It used to post the artist, and un-wanting "every wanted album
+    # of the artist" also took albums an import had added since the page
+    # rendered -- never on screen, never chosen.
+    for value in form.getlist("group_album_ids"):
+        album_ids += ids(str(value).split())
 
     def _unwant_and_render() -> Response:
         # One transaction for the lot: one per album cost a WAL fsync each,
         # ~3 s for a 1,000-album selection.
         db.set_albums_wanted_bulk(album_ids, False)
-        # A group's own checkbox posts its artist: the Queue page loads a
-        # group's rows only when it is opened, so a selected, never-opened
-        # group has no album checkboxes to post.
-        for artist_id in artist_ids:
-            db.set_wanted_for_artist(artist_id, False)
         return _wanted_fragment(request, db)
 
     # Off the event loop, as in player_state_save; the re-render's wanted

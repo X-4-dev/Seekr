@@ -99,7 +99,7 @@
     }
     function anySelected(wrap) {
       return !!wrap.querySelector(
-        'input[name="album_ids"]:checked, input[name="artist_ids"]:checked');
+        'input[name="album_ids"]:checked, input[name="group_album_ids"]:checked');
     }
 
     // "Remove selected" is destructive and stays inert while there is nothing
@@ -310,12 +310,19 @@
           // Count matches here rather than trusting a server-side total: the
           // figure means "rows on this page the downloader is holding", and the
           // downloader's grab list can contain albums this page does not show.
+          // Counted over every wanted id the list holds, not the rendered
+          // rows: a collapsed group's rows are not in the DOM until it opens.
           var onPage = 0;
+          var inflight = wrap.querySelector(".queue-inflight");
+          var wantedIds = inflight && inflight.getAttribute("data-album-ids");
+          if (wantedIds !== null && wantedIds !== undefined) {
+            wantedIds.split(" ").forEach(function (id) {
+              if (id && data.states[id]) onPage++;
+            });
+          }
           wrap.querySelectorAll(".wanted-item[data-album-id]")
               .forEach(function (item) {
-            var st = data.states[item.getAttribute("data-album-id")];
-            if (st) onPage++;
-            patchRow(item, st);
+            patchRow(item, data.states[item.getAttribute("data-album-id")]);
           });
           patchInFlight(onPage);
           // An album the downloader was holding and no longer is has most
