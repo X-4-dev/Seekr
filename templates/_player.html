@@ -11,8 +11,18 @@
    mode every byte crosses the tailnet through the agent and an uncancelled
    prefetch is a whole FLAC of wasted transfer per skip.
 
-   Hidden until something is queued, so a library with no collection
-   configured looks exactly as it did. #}
+   One markup, two window modes: `.player--mini` (set by player.js from a
+   per-browser preference) turns the bar into a corner card. Nothing is
+   duplicated for the card — app.css hides what it does not show.
+
+   Hidden until something is queued, and while the user has closed it, so a
+   library with no collection configured looks exactly as it did.
+
+   Icons are inline SVG, not the ⏮ ▶ ⏭ code points v1 used: on Windows
+   several of those render through a colour-emoji font, and loop, minimise
+   and close have no dependable text glyph at all. Paths are Material Icons
+   (Apache-2.0). Every icon is aria-hidden; the button's aria-label is its
+   name. #}
 <div id="player" class="player" hidden aria-label="Player">
   <audio id="player-audio"></audio>
   <audio id="player-prefetch" preload="none"></audio>
@@ -31,11 +41,24 @@
 
   <div class="player__controls">
     <button type="button" id="player-prev" class="ghost"
-            aria-label="Previous track">&#9198;</button>
-    <button type="button" id="player-toggle" class="ghost"
-            aria-label="Play">&#9654;</button>
+            aria-label="Previous track">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+    </button>
+    <button type="button" id="player-toggle" class="ghost" aria-label="Play">
+      <svg id="player-icon-play" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>
+      <svg id="player-icon-pause" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" hidden><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+    </button>
     <button type="button" id="player-next" class="ghost"
-            aria-label="Next track">&#9197;</button>
+            aria-label="Next track">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+    </button>
+    {# Cycles off -> queue -> track. aria-label names the mode it is IN;
+       aria-pressed is true for either loop. #}
+    <button type="button" id="player-loop" class="ghost player__loop"
+            aria-label="Loop: off" aria-pressed="false">
+      <svg id="player-icon-loop" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+      <svg id="player-icon-loop-one" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" hidden><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z"/></svg>
+    </button>
   </div>
 
   <div class="player__seek">
@@ -51,14 +74,42 @@
     <input type="range" id="player-volume" min="0" max="100" value="100"
            step="1" aria-label="Volume">
     <button type="button" id="player-queue-toggle" class="ghost"
-            aria-expanded="false" aria-controls="player-queue">
+            aria-expanded="false" aria-controls="player-queue-panel">
       Queue <span id="player-queue-count">0</span>
     </button>
   </div>
 
-  {# aria-live so a track finishing and the list advancing is announced
-     rather than silently changing under a screen reader. #}
-  <ol id="player-queue" class="player__queue" hidden aria-live="polite"></ol>
+  <div class="player__window">
+    <button type="button" id="player-mode" class="ghost"
+            aria-label="Minimise player">
+      <svg id="player-icon-minimise" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z"/></svg>
+      <svg id="player-icon-expand" class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" hidden><path d="M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z"/></svg>
+    </button>
+    {# Close hides and stops; the queue is KEPT (spec 2026-09-24 §5.1).
+       Clearing it is the queue panel's Clear. #}
+    <button type="button" id="player-close" class="ghost"
+            aria-label="Close player">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+    </button>
+  </div>
+
+  <div id="player-queue-panel" class="player__queue" hidden>
+    {# One stray click must not lose a queue that now outlives the tab, so
+       Clear asks first. #}
+    <div class="player__queue-head">
+      <button type="button" id="player-clear" class="link">Clear queue</button>
+      <span id="player-clear-confirm" hidden>
+        Clear <span id="player-clear-count">0</span> tracks?
+        <button type="button" id="player-clear-yes" class="link">Yes</button>
+        <button type="button" id="player-clear-no" class="link">No</button>
+      </span>
+    </div>
+    {# aria-live so a track finishing and the list advancing is announced
+       rather than silently changing under a screen reader. #}
+    <ol id="player-queue" aria-live="polite"></ol>
+  </div>
   <p id="player-note" class="player__note" hidden role="status"></p>
 </div>
+{# defer keeps document order: the queue logic is there before the player. #}
+<script src="{{ static_url('player-queue.js') }}" defer></script>
 <script src="{{ static_url('player.js') }}" defer></script>

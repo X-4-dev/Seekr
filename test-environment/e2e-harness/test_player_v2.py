@@ -133,12 +133,80 @@ def smoke(pw) -> None:
     b.close()
 
 
+def layout(pw) -> None:
+    print("\nlayout  a bar the width of the content, a mini card, real icons")
+    b = browser(pw)
+    ctx, page = fresh(b, viewport={"width": 1920, "height": 1000})
+    check("album 1 plays", play_album(page, DUMMY) == "ok")
+    page.wait_for_timeout(600)
+
+    size = page.evaluate(
+        "getComputedStyle(document.getElementById('player-art')).backgroundSize")
+    check("cover art is scaled, not cropped", size == "cover",
+          f"background-size={size}")
+    bg = page.evaluate(
+        "getComputedStyle(document.getElementById('player-toggle')).backgroundImage")
+    check("transport buttons are not gold slabs", bg == "none",
+          f"background-image={bg}")
+    svgs = page.locator("#player-toggle svg").count()
+    text = page.evaluate(
+        "document.getElementById('player-toggle').textContent.trim()")
+    check("transport uses SVG icons, not text glyphs",
+          svgs == 2 and text == "", f"svgs={svgs} text={text!r}")
+    check("playing shows the pause icon only", page.evaluate("""() =>
+      !!document.getElementById('player-icon-pause') &&
+      !document.getElementById('player-icon-pause').hasAttribute('hidden') &&
+      document.getElementById('player-icon-play').hasAttribute('hidden')"""))
+
+    box = page.locator("#player").bounding_box()
+    check("the full bar is capped to the content width",
+          box["width"] <= 1082, f"width={box['width']}")
+    check("...and centred", abs(box["x"] - (1920 - box["width"]) / 2) < 2,
+          f"x={box['x']}")
+
+    if page.locator("#player-mode").count() == 0:
+        check("minimise switches to the card", False, "no #player-mode")
+        ctx.close()
+        b.close()
+        return
+    page.click("#player-mode")
+    check("minimise switches to the card", page.evaluate(
+        "document.getElementById('player').classList.contains('player--mini')"))
+    check("the mode button now says Expand",
+          page.get_attribute("#player-mode", "aria-label") == "Expand player")
+    card = page.locator("#player").bounding_box()
+    content_right = page.evaluate(
+        "document.getElementById('page').getBoundingClientRect().right")
+    check("at 1920px the card sits in the gutter, clear of the content",
+          card["x"] >= content_right,
+          f"card x={card['x']} content right={content_right}")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1200)
+    check("mini survives a reload", page.evaluate(
+        "document.getElementById('player').classList.contains('player--mini')"))
+    ctx.close()
+
+    ctx, page = fresh(b, viewport={"width": 1280, "height": 900})
+    play_album(page, DUMMY)
+    page.click("#player-mode")
+    pad = page.evaluate(
+        "parseFloat(getComputedStyle(document.body).paddingBottom)")
+    check("at 1280px the page gets room to scroll clear of the card",
+          pad > 0, f"padding-bottom={pad}")
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
+    "layout": layout,
 }
 
 
 def main(argv: list[str]) -> int:
+    # A Windows console is cp1252, and a failing check's detail can carry
+    # the very glyphs (⏸) it is complaining about.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     names = argv or list(SECTIONS)
     unknown = [n for n in names if n not in SECTIONS]
     if unknown:

@@ -20,6 +20,9 @@
   // tune one, not both.
   var PREFETCH_AFTER_S = 60;
   var PREFETCH_AFTER_FRAC = 0.75;
+  // Per-browser preference, deliberately NOT in any per-user state: a
+  // window size that suits a desktop is wrong on a phone.
+  var MODE_KEY = "seekr.player.mode";
 
   var el = {
     root: document.getElementById("player"),
@@ -30,15 +33,34 @@
     sub: document.getElementById("player-sub"),
     prev: document.getElementById("player-prev"),
     toggle: document.getElementById("player-toggle"),
+    playIcon: document.getElementById("player-icon-play"),
+    pauseIcon: document.getElementById("player-icon-pause"),
     next: document.getElementById("player-next"),
+    loop: document.getElementById("player-loop"),
+    loopIcon: document.getElementById("player-icon-loop"),
+    loopOneIcon: document.getElementById("player-icon-loop-one"),
     seek: document.getElementById("player-seek"),
     elapsed: document.getElementById("player-elapsed"),
     duration: document.getElementById("player-duration"),
     volume: document.getElementById("player-volume"),
     queueToggle: document.getElementById("player-queue-toggle"),
     queueCount: document.getElementById("player-queue-count"),
+    mode: document.getElementById("player-mode"),
+    minimiseIcon: document.getElementById("player-icon-minimise"),
+    expandIcon: document.getElementById("player-icon-expand"),
+    close: document.getElementById("player-close"),
+    queuePanel: document.getElementById("player-queue-panel"),
+    clear: document.getElementById("player-clear"),
+    clearConfirm: document.getElementById("player-clear-confirm"),
+    clearCount: document.getElementById("player-clear-count"),
+    clearYes: document.getElementById("player-clear-yes"),
+    clearNo: document.getElementById("player-clear-no"),
     queue: document.getElementById("player-queue"),
     note: document.getElementById("player-note"),
+    // In the topbar, not in #player: it is what brings a closed player
+    // back, so it cannot live inside the thing it reveals. Added in
+    // base.html by a later change; absent until then.
+    reopen: document.getElementById("player-reopen"),
   };
   if (!el.root || !el.audio) return;
 
@@ -59,6 +81,13 @@
     if (!isFinite(seconds) || seconds < 0) return "0:00";
     var s = Math.floor(seconds);
     return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+  }
+
+  // SVGElement has no .hidden property -- assigning one only makes an
+  // expando -- so icons are shown and hidden through the attribute, which
+  // app.css's `.player .icon[hidden]` rule gives its meaning.
+  function showIcon(icon, on) {
+    if (icon) icon.toggleAttribute("hidden", !on);
   }
 
   // --- persistence ---------------------------------------------------------
@@ -111,8 +140,10 @@
     if (el.art.style.backgroundImage !== art) {
       el.art.style.backgroundImage = art;
     }
-    el.toggle.setAttribute("aria-label", el.audio.paused ? "Play" : "Pause");
-    el.toggle.textContent = el.audio.paused ? "▶" : "⏸";
+    var paused = el.audio.paused;
+    el.toggle.setAttribute("aria-label", paused ? "Play" : "Pause");
+    showIcon(el.playIcon, paused);
+    showIcon(el.pauseIcon, !paused);
     markPlayingRow(t);
     renderQueue();
   }
@@ -130,7 +161,7 @@
   }
 
   function renderQueue() {
-    if (el.queue.hidden) return;
+    if (el.queuePanel.hidden) return;
     el.queue.replaceChildren();
     state.queue.forEach(function (t, i) {
       var li = document.createElement("li");
@@ -154,6 +185,38 @@
   function note(message) {
     el.note.textContent = message || "";
     el.note.hidden = !message;
+  }
+
+  // --- window mode ---------------------------------------------------------
+
+  function readMode() {
+    try { return localStorage.getItem(MODE_KEY) === "mini" ? "mini" : "full"; }
+    catch (e) { return "full"; }
+  }
+
+  function setMode(mode, persist) {
+    var mini = mode === "mini";
+    el.root.classList.toggle("player--mini", mini);
+    el.mode.setAttribute("aria-label",
+                         mini ? "Expand player" : "Minimise player");
+    showIcon(el.minimiseIcon, !mini);
+    showIcon(el.expandIcon, mini);
+    if (mini) closeQueuePanel();
+    if (persist) {
+      try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function closeQueuePanel() {
+    el.queuePanel.hidden = true;
+    el.queueToggle.setAttribute("aria-expanded", "false");
+    showClearConfirm(false);
+  }
+
+  function showClearConfirm(on) {
+    el.clear.hidden = on;
+    el.clearConfirm.hidden = !on;
+    if (on) el.clearCount.textContent = String(state.queue.length);
   }
 
   // --- playback ------------------------------------------------------------
@@ -386,10 +449,14 @@
     try { el.audio.currentTime = Number(el.seek.value); } catch (e) { /**/ }
   });
   el.queueToggle.addEventListener("click", function () {
-    var open = el.queue.hidden;
-    el.queue.hidden = !open;
-    el.queueToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!el.queuePanel.hidden) { closeQueuePanel(); return; }
+    el.queuePanel.hidden = false;
+    el.queueToggle.setAttribute("aria-expanded", "true");
     renderQueue();
+  });
+  el.mode.addEventListener("click", function () {
+    setMode(el.root.classList.contains("player--mini") ? "full" : "mini",
+            true);
   });
   el.queue.addEventListener("click", function (e) {
     var play = e.target.closest(".player__queue-play");
@@ -470,6 +537,7 @@
     });
   });
 
+  setMode(readMode(), false);
   restore();
   render();
 })();
