@@ -431,12 +431,17 @@ class TestCheckedOutIsVisible:
         published = []
         s.max_admitted_albums = 5
         s.max_transferring_albums = 5
-        monkeypatch.setattr(s, "update_status",
-                            lambda **f: published.append(f))
         # Admission still in flight when the status is published -- the real
         # case, where a claimed batch is being searched on the pool.
         import threading
         hold = threading.Event()
+
+        def capture(**f):
+            published.append(f)
+            # Captured with the admits still in flight, so let them finish:
+            # otherwise the shutdown drain sits out slow_admit's full 2s.
+            hold.set()
+        monkeypatch.setattr(s, "update_status", capture)
 
         def slow_admit(album, *a):
             hold.wait(2)

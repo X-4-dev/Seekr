@@ -149,12 +149,10 @@ class TestResumeClaimsRemote:
         monkeypatch.setattr(s.seekr.requests, "post", _post)
         s.seekr_host_url = "http://seekr:8000"
         s.worker_name = "stack1"
-        try:
+        # The transport error itself, not "anything": an `except Exception`
+        # here also passed on a TypeError or NameError inside the function.
+        with pytest.raises(_requests.exceptions.ConnectionError):
             s.resume_claims_remote([7])
-            raised = False
-        except Exception:
-            raised = True
-        assert raised
 
     def test_an_empty_request_asks_nothing(self, s, monkeypatch):
         def _post(*a, **k):

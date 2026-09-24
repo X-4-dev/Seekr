@@ -151,8 +151,14 @@ class TestInFlightAdmitsConsumeCapacity:
         # Capture as published: the stream clears the snapshot when it ends.
         published = []
         real_publish = s.publish_window_snapshot
-        monkeypatch.setattr(s, "publish_window_snapshot",
-                            lambda **f: (published.append(f), real_publish(**f))[1])
+
+        def capture(**f):
+            published.append(f)
+            # Captured with the admits still in flight, so let them finish:
+            # otherwise the shutdown drain sits out slow_admit's full 2s.
+            hold.set()
+            return real_publish(**f)
+        monkeypatch.setattr(s, "publish_window_snapshot", capture)
 
         albums = [{"id": i, "title": f"T{i}", "artistName": "A",
                    "media": []} for i in range(6)]

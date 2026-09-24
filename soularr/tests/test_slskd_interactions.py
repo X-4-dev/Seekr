@@ -1144,7 +1144,7 @@ class TestReconcileAdoptsReenqueuedIds:
 
     @staticmethod
     def _rec(file_id, name, state="Queued, Remotely", requested="2026-09-18T19:14:54"):
-        return {"id": file_id, "filename": f"d\{name}.flac", "state": state,
+        return {"id": file_id, "filename": f"d\\{name}.flac", "state": state,
                 "requestedAt": requested}
 
     @staticmethod
@@ -1156,7 +1156,7 @@ class TestReconcileAdoptsReenqueuedIds:
     def _album(*specs):
         return {"title": "T", "artist": "A", "files": [
             {"username": "u", "id": file_id, "file_dir": "d",
-             "filename": f"d\{name}.flac", "status": {"state": "Queued, Remotely"}}
+             "filename": f"d\\{name}.flac", "status": {"state": "Queued, Remotely"}}
             for file_id, name in specs]}
 
     def test_a_reenqueued_file_is_adopted_not_dropped(self, s, mock_slskd, monkeypatch):

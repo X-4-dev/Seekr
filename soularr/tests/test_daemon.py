@@ -4,6 +4,7 @@ import configparser
 import signal
 import sys
 import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,20 +32,30 @@ class _FakeEvent:
 # _interruptible_sleep
 # --------------------------------------------------------------------------- #
 class TestInterruptibleSleep:
+    # Timed, because the failure these guard against is a 5s wait, and an
+    # untimed test sits through it and passes. (The suite stubs time.sleep, but
+    # this waits on an Event, which it does not.)
+    @staticmethod
+    def _elapsed(fn):
+        started = time.monotonic()
+        fn()
+        return time.monotonic() - started
+
     def test_returns_immediately_when_set(self, s):
         ev = threading.Event()
         ev.set()
-        s._interruptible_sleep(5, ev)  # would block 5s if it ignored the event
+        assert self._elapsed(lambda: s._interruptible_sleep(5, ev)) < 1
 
     def test_zero_seconds_is_noop(self, s):
-        s._interruptible_sleep(0, threading.Event())
+        assert self._elapsed(
+            lambda: s._interruptible_sleep(0, threading.Event())) < 1
 
     def test_wakes_on_wake_event(self, s):
         # Seekr Phase 2: the daemon's idle wait also collapses on the run-now
         # wake_event (set by SIGUSR1 or a "run" control command), not only shutdown.
         ev = threading.Event()  # shutdown NOT set
         s.wake_event.set()
-        s._interruptible_sleep(5, ev)  # would block 5s if it ignored wake_event
+        assert self._elapsed(lambda: s._interruptible_sleep(5, ev)) < 1
 
     def test_blocks_on_wake_event_without_per_second_polling(self, s, monkeypatch):
         # The idle wait must not spin: it blocks on wake_event (which a run-now

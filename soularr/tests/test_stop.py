@@ -222,7 +222,7 @@ class TestStopCancelsConcurrently:
         monkeypatch.setattr(s.slskd.transfers, "cancel_download", cancel)
         monkeypatch.setattr(s, "remove_local_file_and_orphans", lambda *a: 0)
         grab_list = {7: _entry(7, files=[
-            {"username": "u", "id": f"f{i}", "filename": f"d\{i}.flac",
+            {"username": "u", "id": f"f{i}", "filename": f"d\\{i}.flac",
              "file_dir": "d"} for i in range(3)])}
         # Serial cancels would each wait for the other two and break the barrier.
         s.stop_all(s.Backlog([]), grab_list)
@@ -251,7 +251,7 @@ class TestCancelAndDeleteWorkers:
         monkeypatch.setattr(s.slskd.transfers, "cancel_download",
                             lambda **k: seen.append(__import__("threading").get_ident()))
         monkeypatch.setattr(s, "remove_local_file_and_orphans", lambda *a: 0)
-        files = [{"username": "u", "id": f"f{i}", "filename": f"d\{i}.flac",
+        files = [{"username": "u", "id": f"f{i}", "filename": f"d\\{i}.flac",
                   "file_dir": "d"} for i in range(3)]
         s.cancel_and_delete(files)
         assert len(set(seen)) == 1
@@ -262,7 +262,7 @@ class TestCancelAndDeleteWorkers:
                             lambda **k: order.append(("cancel", k["id"])))
         monkeypatch.setattr(s, "remove_local_file_and_orphans",
                             lambda folder, name: order.append(("delete", name)) or 0)
-        files = [{"username": "u", "id": f"f{i}", "filename": f"d\{i}.flac",
+        files = [{"username": "u", "id": f"f{i}", "filename": f"d\\{i}.flac",
                   "file_dir": "d"} for i in range(4)]
         s.cancel_and_delete(files, workers=4)
         for i in range(4):
@@ -278,7 +278,7 @@ class TestCancelAndDeleteWorkers:
         monkeypatch.setattr(s.slskd.transfers, "cancel_download", cancel)
         monkeypatch.setattr(s, "remove_local_file_and_orphans",
                             lambda folder, name: deleted.append(name) or 0)
-        files = [{"username": "u", "id": f"f{i}", "filename": f"d\{i}.flac",
+        files = [{"username": "u", "id": f"f{i}", "filename": f"d\\{i}.flac",
                   "file_dir": "d"} for i in range(3)]
         s.cancel_and_delete(files, workers=3)
         assert sorted(deleted) == ["0.flac", "1.flac", "2.flac"]

@@ -7,16 +7,121 @@ we (a) import the module once, (b) reset every mutable global to a known default
 before each test, and (c) patch out the network client and time.sleep so nothing
 ever touches a real slskd/Seekr instance or actually waits.
 """
+import ipaddress
 import sys
 import os
+import socket
 import threading
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import soularr  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# No test may open a connection off this machine, or resolve a name that
+# would lead to one.
+#
+# The defaults below point seekr_host_url at http://seekr:8001, and on a box
+# joined to the tailnet "seekr" RESOLVES -- to the real Seekr. 58 tests that
+# reached an unpatched Seekr call (delete_from_wanted, get_records, ...) were
+# sending real requests to it, keyless DELETE /albums/{id}/wanted among them,
+# and passing whatever came back. Nothing was red: every one of those calls
+# swallows a transport failure by design.
+#
+# Loopback stays open for tests that stand up a local server. Anything else
+# raises here, naming the test. AssertionError on purpose: it is not a
+# requests.RequestException, so the code under test cannot mistake it for an
+# outage and carry on. Set SOULARR_TESTS_ALLOW_NETWORK=1 to lift this.
+# ---------------------------------------------------------------------------
+_ALLOW_NETWORK = os.environ.get("SOULARR_TESTS_ALLOW_NETWORK") == "1"
+_real_socket_connect = socket.socket.connect
+_real_socket_connect_ex = socket.socket.connect_ex
+_real_getaddrinfo = socket.getaddrinfo
+_current_test = {"id": "<collection>"}
+
+
+def _is_local_host(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if host in (None, "", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _refuse(what):
+    raise AssertionError(
+        f"{_current_test['id']} tried to reach {what!r}. Tests must not touch "
+        f"the network: patch the call, or point the host at a local server. "
+        f"Set SOULARR_TESTS_ALLOW_NETWORK=1 if a test genuinely needs it."
+    )
+
+
+def _guarded_connect(self, address):
+    if (not _ALLOW_NETWORK and isinstance(address, tuple)
+            and not _is_local_host(address[0])):
+        _refuse(address)
+    return _real_socket_connect(self, address)
+
+
+def _guarded_connect_ex(self, address):
+    # connect_ex reports failure as an errno rather than raising, so without
+    # this it would be a silent way around the guard above.
+    if (not _ALLOW_NETWORK and isinstance(address, tuple)
+            and not _is_local_host(address[0])):
+        _refuse(address)
+    return _real_socket_connect_ex(self, address)
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    # A name lookup is where "seekr" turns into a live address, so refuse it
+    # there -- before any connect, and before a slow DNS timeout off-tailnet.
+    if not _ALLOW_NETWORK and not _is_local_host(host):
+        _refuse(host)
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+socket.socket.connect = _guarded_connect
+socket.socket.connect_ex = _guarded_connect_ex
+socket.getaddrinfo = _guarded_getaddrinfo
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    _current_test["id"] = item.nodeid
+    return None
+
+
+def _offline_verb(real):
+    """requests.<verb> as the suite's default: Seekr (or anything else off
+    this machine) is unreachable, instantly.
+
+    That is what these calls met all along wherever "seekr" does not resolve
+    -- CI, or off the tailnet -- and the Seekr client treats it as an outage by
+    design. Loopback URLs still go through for tests with a local server; a
+    test that wants Seekr to answer patches <module>.requests.<verb> itself,
+    which replaces this.
+    """
+    def offline(url, *args, **kwargs):
+        host = requests.utils.urlparse(str(url)).hostname
+        if _ALLOW_NETWORK or _is_local_host(host):
+            return real(url, *args, **kwargs)
+        raise requests.exceptions.ConnectionError(
+            f"{url} is offline in the test suite (tests/conftest.py)")
+    return offline
+
+
+@pytest.fixture(autouse=True)
+def offline_requests(monkeypatch):
+    for verb in ("get", "post", "put", "patch", "delete", "head"):
+        monkeypatch.setattr(requests, verb, _offline_verb(getattr(requests, verb)))
 
 
 # Sensible default values applied to soularr's config globals before each test.
