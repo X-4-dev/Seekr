@@ -92,9 +92,12 @@
       <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
     </h2>
     <ul{% if not expand_all %} hx-get="/ui/partials/queue-group/{{ albums[0].artistId }}"
-        hx-trigger="queue-expand once" hx-target="this" hx-swap="innerHTML"
+        hx-trigger="queue-expand" hx-target="this" hx-swap="innerHTML"
         hx-confirm="unset"{% endif %}>
-      {# Rows load when the group opens -- see _queue_rows.html. hx-confirm
+      {# Rows load when the group opens -- see _queue_rows.html. Not `once`:
+         _queue_scripts.html fires queue-expand only while the group has no
+         rows, and `once` left a group whose first fetch failed on
+         "Loading…" for good. hx-confirm
          and hx-target are reset because this sits inside the remove <form>,
          whose attributes every descendant inherits: without them, opening a
          group asked "Remove the selected releases?" and swapped its rows over

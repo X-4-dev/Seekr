@@ -938,6 +938,7 @@ def _to_sign_in(request) -> Response:
                         headers={"HX-Redirect": "/login"})
     return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
 
+
 @app.middleware("http")
 async def _auth_middleware(request, call_next):
     """Gate every request via webauth.auth_outcome.

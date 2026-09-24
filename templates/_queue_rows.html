@@ -9,8 +9,6 @@
    _queue_scripts.html. #}
 {% for al in albums %}
 {% set st = states.get(al.id) %}
-{# data-album-id is the hook the 15s badge poll patches through; see
-   _queue_scripts.html. #}
 <li class="wanted-item" data-album-id="{{ al.id }}">
   <label class="wanted-check">
     <input type="checkbox" name="album_ids" value="{{ al.id }}">

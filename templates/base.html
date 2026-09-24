@@ -294,7 +294,14 @@
           setTimeout(function () { bar.classList.remove("on", "done"); }, 280);
         }
       }
-      document.body.addEventListener("htmx:beforeRequest", start);
+      // On document, not body: it runs after every body-level listener, so
+      // it sees a request a page script cancelled there (the Queue page
+      // declines its own refresh while the list is busy). htmx 1.9 sends no
+      // htmx:afterRequest for a cancelled request, so a bar started for one
+      // never stopped, and the count it left kept every later bar lit.
+      document.addEventListener("htmx:beforeRequest", function (e) {
+        if (!e.defaultPrevented) start();
+      });
       document.body.addEventListener("htmx:afterRequest", stop);
       document.body.addEventListener("htmx:sendError", stop);
       document.body.addEventListener("htmx:timeout", stop);

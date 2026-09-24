@@ -133,7 +133,10 @@
     }
     function load(section) {
       var ul = section.querySelector("ul[hx-get]");
-      if (ul && unloaded(section) && window.htmx) {
+      // htmx-request: a fetch is already in flight (a quick close and
+      // reopen); one is enough.
+      if (ul && unloaded(section) && window.htmx &&
+          !ul.classList.contains("htmx-request")) {
         ul.innerHTML = '<li class="muted wanted-loading">Loading…</li>';
         htmx.trigger(ul, "queue-expand");
       }
