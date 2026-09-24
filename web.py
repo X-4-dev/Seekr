@@ -5519,10 +5519,11 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
 # ---------------------------------------------------------------------------
 
 
-def _wanted_context(db) -> dict:
+def _wanted_context(db, artist_id: Optional[int] = None) -> dict:
     """Group the wanted-missing albums by artist and tally the totals the
-    Wanted view shows (per-artist counts come from each group's length)."""
-    rows = db.get_all_wanted_missing(with_tracks=False)
+    Wanted view shows (per-artist counts come from each group's length).
+    ``artist_id`` narrows it to one group."""
+    rows = db.get_all_wanted_missing(with_tracks=False, artist_id=artist_id)
     # rows arrive ordered by artist add-date (FIFO) with each artist's rows
     # contiguous, so groupby cleanly buckets them — but the KEY is artistId,
     # so two distinct artists that share a display name (possible despite the
@@ -5585,7 +5586,8 @@ def _queue_state_index(live: dict) -> dict[int, dict]:
     return index
 
 
-def _queue_context(request: Request, db) -> dict:
+def _queue_context(request: Request, db, *,
+                   artist_id: Optional[int] = None) -> dict:
     """Everything both the Queue page and its polling fragment render: seekr's
     own wanted groups, the downloader's transport state (for the banner), and
     the per-album live states to hang off each row."""
@@ -5593,7 +5595,7 @@ def _queue_context(request: Request, db) -> dict:
     # rows this resolves the single SOULARR_URL stack and behaves as before.
     live = fleet.queue(db, settings_catalog)
     states = _queue_state_index(live)
-    wanted = _wanted_context(db)
+    wanted = _wanted_context(db, artist_id)
     return {
         **wanted,
         "live": live,
@@ -5618,11 +5620,19 @@ def _queue_context(request: Request, db) -> dict:
     }
 
 
-def _wanted_fragment(request: Request, db) -> Response:
+def _wanted_fragment(request: Request, db, *,
+                     expand_all: bool = False) -> Response:
     """Render just the queue list + counts — the HTMX swap target that both the
-    15s live-state poll and the remove-selected action replace."""
+    slow full refresh and the remove-selected action replace.
+
+    Group HEADERS only, unless ``expand_all``: each group's rows load when it
+    is opened (/ui/partials/queue-group/{artist_id}). Rendering every row into
+    collapsed groups cost 3.4 MB of HTML and 37,091 DOM nodes for 3,000
+    wanted albums, all of it hidden."""
     return templates.TemplateResponse(
-        request, "_queue_list.html", _ctx(request, **_queue_context(request, db))
+        request, "_queue_list.html",
+        _ctx(request, expand_all=expand_all,
+             **_queue_context(request, db)),
     )
 
 
@@ -5669,14 +5679,28 @@ def queue_page(request: Request):
 
 
 @router.get("/ui/partials/queue", include_in_schema=False)
-def partial_queue(request: Request):
+def partial_queue(request: Request, expand: str = ""):
     """The whole queue list. This is the *expensive* refresh — it re-runs the
-    unpaged wanted query and replaces every row — so the page calls it rarely
-    (and never while the operator has a selection, an open group or a drag in
-    flight). The 15s tick goes to /ui/partials/queue-states instead."""
+    unpaged wanted query — so the page calls it rarely (and never while the
+    operator has a selection, an open group or a drag in flight). The 15s tick
+    goes to /ui/partials/queue-states instead. ``expand=all`` renders every
+    group open with its rows: the "Show all" button."""
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    return _wanted_fragment(request, request.app.state.db)
+    return _wanted_fragment(request, request.app.state.db,
+                            expand_all=expand == "all")
+
+
+@router.get("/ui/partials/queue-group/{artist_id}", include_in_schema=False)
+def partial_queue_group(request: Request, artist_id: int):
+    """One artist's wanted rows, with live state: loaded when the group is
+    opened on the Queue page, which renders headers only."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    ctx = _queue_context(request, request.app.state.db, artist_id=artist_id)
+    albums = ctx["groups"][0][1] if ctx["groups"] else []
+    return templates.TemplateResponse(
+        request, "_queue_rows.html", _ctx(request, albums=albums, **ctx))
 
 
 @router.get("/ui/partials/queue-states", include_in_schema=False)
@@ -5733,12 +5757,24 @@ async def remove_wanted(request: Request):
     # bounded by the user's own wanted list, so a high cap is safe.
     form = await request.form(max_fields=1_000_000)
     db = request.app.state.db
-    for raw in form.getlist("album_ids"):
-        try:
-            album_id = int(raw)
-        except (TypeError, ValueError):
-            continue
-        db.set_album_wanted(album_id, False)
+
+    def ids(field):
+        out = []
+        for raw in form.getlist(field):
+            try:
+                out.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    # One transaction for the lot: one per album cost a WAL fsync each,
+    # ~3 s for a 1,000-album selection.
+    db.set_albums_wanted_bulk(ids("album_ids"), False)
+    # A group's own checkbox posts its artist: the Queue page loads a group's
+    # rows only when it is opened, so a selected, never-opened group has no
+    # album checkboxes to post.
+    for artist_id in ids("artist_ids"):
+        db.set_wanted_for_artist(artist_id, False)
     return _wanted_fragment(request, db)
 
 

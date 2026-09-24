@@ -1,0 +1,60 @@
+{# One artist's wanted rows on the Queue page. Rendered into a group's <ul>
+   when the group is opened (/ui/partials/queue-group/{artist_id}), and
+   inline for every group by the "Show all" render (?expand=all). The page
+   itself renders group headers only: every row of 3,000 wanted albums,
+   rendered into collapsed groups, was 3.4 MB of HTML and 37,091 DOM nodes
+   nobody could see.
+
+   data-album-id is the hook the 15s badge poll patches through; see
+   _queue_scripts.html. #}
+{% for al in albums %}
+{% set st = states.get(al.id) %}
+{# data-album-id is the hook the 15s badge poll patches through; see
+   _queue_scripts.html. #}
+<li class="wanted-item" data-album-id="{{ al.id }}">
+  <label class="wanted-check">
+    <input type="checkbox" name="album_ids" value="{{ al.id }}">
+  </label>
+  <div class="wanted-item__body">
+    <div class="wanted-item__head">
+      <span class="wanted-item__title">{{ al.title }}</span>
+      {% if al.releaseDate %}<span class="wanted-item__year">{{ al.releaseDate[:4] }}</span>{% endif %}
+      {# The state badge. Present on every row so the column reads as one
+         list: rows the downloader has never seen say "Waiting". Only
+         rendered when live state is actually available — against an
+         unreachable or older Soularr the column would be a wall of
+         meaningless "Waiting". #}
+      {% if show_live %}
+      <span class="{{ st.css if st else 'badge' }} queue-state"
+            {% if st and st.percent is not none %}title="{{ st.percent }}% of {{ st.files }} file{{ '' if st.files == 1 else 's' }} transferred"{% endif %}>{{ st.label if st else 'Waiting' }}</span>
+      {% if st and st.percent is not none %}
+      <span class="queue-progress" aria-hidden="true">
+        <span class="queue-progress__bar" style="width: {{ st.percent }}%"></span>
+      </span>
+      {# aria-hidden: this sits inside the list's aria-live region and is
+         repainted every 15s, so leaving it exposed made a screen reader
+         read a changing percentage aloud on every tick. The badge beside
+         it carries the state that actually matters, and announces only
+         when it genuinely changes. #}
+      <span class="muted queue-progress__pct" aria-hidden="true">{{ st.percent }}%</span>
+      {% endif %}
+      {# Which stack is pulling this album. Rendered only once there IS a
+         fleet: a single-stack deployment would otherwise grow a column of
+         "default" labels that answer a question nobody can ask yet. #}
+      {% if show_worker and st and st.worker %}
+      <span class="muted queue-worker" title="Downloading on {{ st.worker }}">{{ st.worker }}</span>
+      {% endif %}
+      {% endif %}
+      <span class="badge">{{ al.release_type }}</span>
+      {# hx-confirm is inherited from the remove-form; cancel it here so
+         opening the track list doesn't prompt to remove the album. #}
+      <button type="button" class="link tracks-toggle wanted-item__tracks"
+              aria-expanded="false"
+              hx-get="/ui/albums/{{ al.id }}/tracks"
+              hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML"
+              hx-confirm="unset">tracks</button>
+    </div>
+    <div id="wtracks-{{ al.id }}" class="wanted-tracks"></div>
+  </div>
+</li>
+{% endfor %}

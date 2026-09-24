@@ -8799,7 +8799,9 @@ class QueueWorkerColumnTest(_RouteFixture):
         self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
         self.db.upsert_worker("stack-beta", base_url="http://b:8265")
         with patch.object(downloader, "queue", return_value=self._live()):
-            html = self.client.get("/ui/queue", headers=_HEADERS).text
+            # Rows render in a group's fragment; expand=all has them all.
+            html = self.client.get("/ui/partials/queue?expand=all",
+                                   headers=_HEADERS).text
         self.assertIn("queue-worker", html)
         self.assertIn("stack-beta", html)
 
@@ -8808,7 +8810,9 @@ class QueueWorkerColumnTest(_RouteFixture):
         ask yet."""
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         with patch.object(downloader, "queue", return_value=self._live()):
-            html = self.client.get("/ui/queue", headers=_HEADERS).text
+            # Rows render in a group's fragment; expand=all has them all.
+            html = self.client.get("/ui/partials/queue?expand=all",
+                                   headers=_HEADERS).text
         self.assertIn("Downloading", html)          # the row still renders
         self.assertNotIn("queue-worker", html)
 
@@ -8888,16 +8892,17 @@ class QueuePageTest(_RouteFixture):
         r = self._get(self._UNREACHABLE)
         self.assertEqual(r.status_code, 200)
         self.assertIn("connection refused", r.text)
-        self.assertIn("Kid A", r.text)
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("Kid A", self._get(self._UNREACHABLE, path="/ui/partials/queue?expand=all").text)
 
     def test_renders_wanted_rows_when_downloader_is_unconfigured(self):
         r = self._get(self._UNCONFIGURED)
         self.assertEqual(r.status_code, 200)
         self.assertIn("SOULARR_URL", r.text)
-        self.assertIn("Kid A", r.text)
+        self.assertIn("Kid A", self._get(self._UNCONFIGURED, path="/ui/partials/queue?expand=all").text)
 
     def test_older_soularr_renders_without_live_state(self):
-        r = self._get(self._OLD_SOULARR)
+        r = self._get(self._OLD_SOULARR, path="/ui/partials/queue?expand=all")
         self.assertEqual(r.status_code, 200)
         self.assertIn("Kid A", r.text)
         self.assertIn("newer downloader", r.text)
@@ -8906,25 +8911,25 @@ class QueuePageTest(_RouteFixture):
 
     # --- the join ----------------------------------------------------------
     def test_live_state_is_joined_by_album_id(self):
-        r = self._get(self._live())
+        r = self._get(self._live(), path="/ui/partials/queue?expand=all")
         self.assertIn("Downloading", r.text)
 
     def test_unknown_album_id_does_not_label_a_row(self):
         # Soularr may be downloading an album seekr no longer wants; that row
         # simply isn't on this page, and the wanted row stays "Waiting".
-        r = self._get(self._live(album_id=self.album_id + 9999))
+        r = self._get(self._live(album_id=self.album_id + 9999), path="/ui/partials/queue?expand=all")
         self.assertIn("Kid A", r.text)
         self.assertIn("Waiting", r.text)
         self.assertNotIn("Downloading", r.text)
 
     def test_null_state_falls_through_to_waiting(self):
         # Soularr publishes state=null for an album it couldn't classify.
-        r = self._get(self._live(state=None))
+        r = self._get(self._live(state=None), path="/ui/partials/queue?expand=all")
         self.assertIn("Waiting", r.text)
 
     def test_unrecognised_state_falls_through_to_waiting(self):
         # A future Soularr state must not blank a row.
-        r = self._get(self._live(state="teleporting"))
+        r = self._get(self._live(state="teleporting"), path="/ui/partials/queue?expand=all")
         self.assertIn("Waiting", r.text)
         self.assertEqual(r.status_code, 200)
 
@@ -8933,7 +8938,7 @@ class QueuePageTest(_RouteFixture):
                              ("not_started", "Queued"),
                              ("stalled", "Stalled")):
             with self.subTest(state=state):
-                r = self._get(self._live(state=state))
+                r = self._get(self._live(state=state), path="/ui/partials/queue?expand=all")
                 self.assertIn(label, r.text)
 
     def test_stalled_state_index_is_keyed_by_album_id(self):
@@ -8959,21 +8964,85 @@ class QueuePageTest(_RouteFixture):
         self.assertIn("Nothing wanted yet", r.text)
 
     def test_every_wanted_control_survived_the_move(self):
-        r = self._get(self._live())
-        for needle in (
-            'id="select-all-wanted"',        # select all
-            'id="toggle-all-wanted"',        # collapse/expand all
-            'id="remove-selected-wanted"',   # select-and-remove
-            'class="wanted-export"',         # Export .txt
-            'wanted-group__drag',            # drag-to-reorder handle
-            'data-artist-id=',               # what Sortable posts back
-            'wanted-group__toggle',          # per-artist collapse
-            'tracks-toggle',                 # per-album tracks toggle
-            'name="album_ids"',              # the selection checkboxes
-            '/ui/wanted/remove',             # the remove form's action
+        page = self._get(self._live()).text
+        rows = self._get(self._live(), path="/ui/partials/queue?expand=all").text
+        for text, needle in (
+            (page, 'id="select-all-wanted"'),        # select all
+            (page, 'id="toggle-all-wanted"'),        # collapse/expand all
+            (page, 'id="remove-selected-wanted"'),   # select-and-remove
+            (page, 'class="wanted-export"'),         # Export .txt
+            (page, 'wanted-group__drag'),            # drag-to-reorder handle
+            (page, 'data-artist-id='),               # what Sortable posts back
+            (page, 'wanted-group__toggle'),          # per-artist collapse
+            (page, 'name="artist_ids"'),             # a whole group's selection
+            (page, '/ui/wanted/remove'),             # the remove form's action
+            (rows, 'tracks-toggle'),                 # per-album tracks toggle
+            (rows, 'name="album_ids"'),              # per-album selection
         ):
             with self.subTest(needle=needle):
-                self.assertIn(needle, r.text)
+                self.assertIn(needle, text)
+
+    # --- the page renders headers; a group's rows load when it opens ----------
+    # 3,000 wanted albums rendered every row into collapsed groups: 3.4 MB of
+    # HTML, 37,091 DOM nodes, 4.3 s to DOMContentLoaded, all of it hidden.
+
+    def test_the_page_renders_group_headers_not_rows(self):
+        r = self._get(self._live())
+        self.assertIn("Radiohead", r.text)
+        self.assertIn(f'hx-get="/ui/partials/queue-group/{self.artist_id}"',
+                      r.text)
+        self.assertNotIn("Kid A", r.text)
+        # The element, not the string: the page's script names the selector.
+        self.assertIsNone(re.search(r'<input[^>]*name="album_ids"', r.text))
+
+    def test_a_group_loader_does_not_inherit_the_forms_confirm_or_target(self):
+        # It sits inside the remove <form>, whose hx-confirm and hx-target
+        # every descendant inherits: without these, opening a group would ask
+        # "Remove the selected releases?" and swap its rows over the list.
+        r = self._get(self._live())
+        loader = re.search(r'<ul[^>]*queue-group/[^>]*>', r.text).group(0)
+        self.assertIn('hx-confirm="unset"', loader)
+        self.assertIn('hx-target="this"', loader)
+
+    def test_the_group_fragment_renders_that_artists_rows_with_live_state(self):
+        other = self._artist("Portishead", sid="98")
+        self.db.upsert_albums(other, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 3, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.db.set_album_wanted(self.db.get_albums_for_artist(other)[0]["id"],
+                                 True)
+        r = self._get(self._live(),
+                      path=f"/ui/partials/queue-group/{self.artist_id}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)
+        self.assertIn('name="album_ids"', r.text)
+        self.assertNotIn("Dummy", r.text)
+        self.assertNotIn("<html", r.text)
+
+    def test_expand_all_renders_every_row_open(self):
+        r = self._get(self._live(), path="/ui/partials/queue?expand=all")
+        self.assertIn("Kid A", r.text)
+        self.assertNotIn("wanted-group collapsed", r.text)
+
+    def test_the_group_partial_is_for_members_only(self):
+        self.assertTrue(webauth.can_access(
+            "user", "GET", f"/ui/partials/queue-group/{self.artist_id}"))
+        self.assertFalse(webauth.can_access(
+            "downloader", "GET", f"/ui/partials/queue-group/{self.artist_id}"))
+
+    def test_remove_by_artist_unwants_every_wanted_album_of_it(self):
+        # A group's checkbox posts the artist: its rows may never have been
+        # loaded, so there are no album checkboxes to post.
+        with patch.multiple(web, _csrf_header_ok=lambda r: True), \
+             patch.object(downloader, "queue", return_value=self._live()):
+            r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
+                                 data={"artist_ids": [self.artist_id]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_all_wanted_missing(with_tracks=False), [])
 
     def test_links_to_import_history(self):
         r = self._get(self._live())
@@ -8983,8 +9052,8 @@ class QueuePageTest(_RouteFixture):
     def test_partial_renders_the_list_alone(self):
         r = self._get(self._live(), path="/ui/partials/queue")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("Kid A", r.text)
-        self.assertIn("Downloading", r.text)
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("in flight", r.text)   # the group's live rollup
         self.assertNotIn("<html", r.text)   # a fragment, not a page
 
     def test_a_stale_snapshot_is_shown_as_such_not_as_live_state(self):
@@ -8995,7 +9064,7 @@ class QueuePageTest(_RouteFixture):
                  "albums": [], "stale": True,
                  "error": "the downloader stopped reporting its queue — "
                           "showing no live state"}
-        r = self._get(stale)
+        r = self._get(stale, path="/ui/partials/queue?expand=all")
         self.assertEqual(r.status_code, 200)
         self.assertIn("Kid A", r.text)                  # seekr's own data stands
         self.assertIn("stopped reporting", r.text)
@@ -9012,7 +9081,7 @@ class QueuePageTest(_RouteFixture):
         # live column they would otherwise have.
         live = self._live()
         live["stale"] = None
-        r = self._get(live)
+        r = self._get(live, path="/ui/partials/queue?expand=all")
         self.assertIn("Downloading", r.text)
 
     def test_in_flight_counts_only_rows_the_page_shows(self):
@@ -9060,9 +9129,9 @@ class QueuePageTest(_RouteFixture):
             r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
                                  data={"album_ids": [other]})
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("Dummy", r.text)
-        self.assertIn("Kid A", r.text)
-        self.assertIn("Downloading", r.text)   # live state survives the swap
+        self.assertNotIn("Portishead", r.text)  # its only wanted album went
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("in flight", r.text)     # live state survives the swap
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

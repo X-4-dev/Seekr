@@ -4001,8 +4001,13 @@ class Database:
             ).fetchall()
             return self._hydrate_albums_with_tracks(conn, rows)
 
-    def get_all_wanted_missing(self, with_tracks: bool = True) -> list[dict]:
+    def get_all_wanted_missing(self, with_tracks: bool = True,
+                               artist_id: Optional[int] = None) -> list[dict]:
         """Wanted-but-missing albums across the whole library, grouped-friendly.
+
+        ``artist_id`` narrows it to one artist -- the Queue page loads a
+        group's rows when it is opened -- under exactly the same ordering and
+        blocked-artist guard as the whole list.
 
         Artists are ordered by their manual queue ``priority`` when set, else
         FIFO by when they were first added; each artist's albums follow by their
@@ -4032,6 +4037,7 @@ class Database:
                   -- query through /wanted, so this one line is also what
                   -- keeps a frozen artist out of the download queue.
                   AND NOT {_blocked_predicate('ar')}
+                  {"AND al.artist_id = ?" if artist_id is not None else ""}
                 -- Manual priority (when set) leads, in rank order; otherwise
                 -- FIFO by add date so a newly added artist lands at the back
                 -- of the queue instead of jumping ahead by name. priority is
@@ -4043,6 +4049,7 @@ class Database:
                          artist_added ASC, ar.id ASC,
                          al.added_at ASC, al.year ASC, al.title ASC
                 """,
+                () if artist_id is None else (artist_id,),
             ).fetchall()
             if with_tracks:
                 return self._hydrate_albums_with_tracks(conn, rows)

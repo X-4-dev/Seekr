@@ -75,12 +75,31 @@
       parent.checked = boxes.length > 0 && checked === boxes.length;
       parent.indeterminate = checked > 0 && checked < boxes.length;
     }
+    // A group's rows load only when it is opened, so a group box is a
+    // selection in its own right (it posts the artist), not merely a mirror of
+    // its rows. It follows its rows once they exist, and is left as the
+    // operator set it while they do not.
     function syncGroup(section) {
-      if (section) reflect(section.querySelector(".select-all-group"), albumBoxes(section));
+      if (!section) return;
+      var rows = albumBoxes(section);
+      if (rows.length) reflect(section.querySelector(".select-all-group"), rows);
     }
     function syncGlobal() {
       var wrap = document.getElementById("queue-list");
-      if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
+      var all = document.getElementById("select-all-wanted");
+      if (!wrap || !all) return;
+      var groups = wrap.querySelectorAll(".select-all-group");
+      var on = 0, partial = false;
+      groups.forEach(function (g) {
+        if (g.checked) on++;
+        else if (g.indeterminate) partial = true;
+      });
+      all.checked = groups.length > 0 && on === groups.length;
+      all.indeterminate = !all.checked && (on > 0 || partial);
+    }
+    function anySelected(wrap) {
+      return !!wrap.querySelector(
+        'input[name="album_ids"]:checked, input[name="artist_ids"]:checked');
     }
 
     // "Remove selected" is destructive and stays inert while there is nothing
@@ -89,9 +108,7 @@
       var btn = document.getElementById("remove-selected-wanted");
       var wrap = document.getElementById("queue-list");
       if (!btn || !wrap) return;
-      var any = false;
-      albumBoxes(wrap).forEach(function (cb) { if (cb.checked) any = true; });
-      btn.disabled = !any;
+      btn.disabled = !anySelected(wrap);
     }
 
     // Keep the global hide/show button honest: it reads "Show all" only once
@@ -108,13 +125,42 @@
       btn.textContent = allCollapsed ? "Show all" : "Hide all";
     }
 
+    // A group whose rows have not been fetched yet: its <ul> still carries
+    // the loader and holds no rows.
+    function unloaded(section) {
+      var ul = section.querySelector("ul[hx-get]");
+      return !!ul && !ul.querySelector(".wanted-item");
+    }
+    function load(section) {
+      var ul = section.querySelector("ul[hx-get]");
+      if (ul && unloaded(section) && window.htmx) {
+        ul.innerHTML = '<li class="muted wanted-loading">Loading…</li>';
+        htmx.trigger(ul, "queue-expand");
+      }
+    }
+
     // Collapse/expand an artist's release list. Mirrors the per-album
     // "tracks" toggle: a second click hides what the first revealed.
     function onClick(e) {
       var all = e.target.closest("#toggle-all-wanted");
       if (all) {
         var collapse = all.getAttribute("aria-expanded") !== "false";
-        document.querySelectorAll("#queue-list .wanted-group").forEach(function (section) {
+        var groups = document.querySelectorAll("#queue-list .wanted-group");
+        var missing = Array.prototype.some.call(groups, unloaded);
+        if (!collapse && missing && window.htmx) {
+          // Opening every group: one request for the lot, not one per group.
+          // It re-renders the list, so it would drop a selection -- ask, in
+          // the app's own confirm modal: htmx raises it for the source
+          // element's hx-confirm, which is otherwise "unset".
+          var wrap = document.getElementById("queue-list");
+          all.setAttribute("hx-confirm", anySelected(wrap)
+            ? "Showing every artist resets the current selection. Continue?"
+            : "unset");
+          htmx.ajax("GET", "/ui/partials/queue?expand=all",
+                    {target: "#queue-list", swap: "innerHTML", source: all});
+          return;
+        }
+        groups.forEach(function (section) {
           section.classList.toggle("collapsed", collapse);
           var t = section.querySelector(".wanted-group__toggle");
           if (t) t.setAttribute("aria-expanded", collapse ? "false" : "true");
@@ -128,6 +174,7 @@
       if (!section) return;
       var collapsed = section.classList.toggle("collapsed");
       btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      if (!collapsed) load(section);
       syncToggleAll();
     }
 
@@ -157,9 +204,22 @@
     syncRemoveBtn();
     syncToggleAll();
     function onSwap(e) {
-      if (e.target && e.target.id === "queue-list") {
+      var t = e.target;
+      if (t && t.id === "queue-list") {
         syncRemoveBtn();
         syncToggleAll();
+        return;
+      }
+      // A group's rows arriving: a group already selected selects them too.
+      var section = t && t.closest && t.closest(".wanted-group");
+      if (section && t.tagName === "UL") {
+        var box = section.querySelector(".select-all-group");
+        if (box && box.checked) {
+          albumBoxes(section).forEach(function (cb) { cb.checked = true; });
+        }
+        syncGroup(section);
+        syncGlobal();
+        syncRemoveBtn();
       }
     }
 
@@ -172,7 +232,7 @@
     function listIsBusy() {
       var wrap = document.getElementById("queue-list");
       if (!wrap) return false;
-      if (wrap.querySelector('input[name="album_ids"]:checked')) return true;
+      if (anySelected(wrap)) return true;
       if (wrap.querySelector(".wanted-group:not(.collapsed)")) return true;
       if (document.querySelector(".sortable-chosen")) return true;
       return false;
@@ -191,32 +251,43 @@
     // window, which is cheap enough to keep running regardless.
     var lastLiveIds = null;
 
+    // Writes only what changed. Assigning an identical className or
+    // textContent still invalidates style and layout for that row, and this
+    // runs over every rendered row four times a minute.
+    function set(el, prop, value) {
+      if (el[prop] !== value) el[prop] = value;
+    }
     function patchRow(item, st) {
       var badge = item.querySelector(".queue-state");
       if (!badge) return;                 // no badge column rendered at all
-      badge.className = (st ? st.css : "badge") + " queue-state";
-      badge.textContent = st ? st.label : "Waiting";
+      set(badge, "className", (st ? st.css : "badge") + " queue-state");
+      set(badge, "textContent", st ? st.label : "Waiting");
       var pct = st && st.percent !== null && st.percent !== undefined
         ? st.percent : null;
-      if (pct === null) badge.removeAttribute("title");
-      else badge.setAttribute("title",
-        pct + "% of " + st.files + " file" + (st.files === 1 ? "" : "s") +
-        " transferred");
+      var title = pct === null ? null : pct + "% of " + st.files + " file" +
+        (st.files === 1 ? "" : "s") + " transferred";
+      if (badge.getAttribute("title") !== title) {
+        if (title === null) badge.removeAttribute("title");
+        else badge.setAttribute("title", title);
+      }
       var bar = item.querySelector(".queue-progress__bar");
       var num = item.querySelector(".queue-progress__pct");
       // A row that had no progress markup when it was rendered cannot grow one
       // here; the 5-minute refresh supplies it. Updating what exists is what
       // keeps a running transfer's bar moving.
-      if (bar && pct !== null) bar.style.width = pct + "%";
-      if (num && pct !== null) num.textContent = pct + "%";
+      if (bar && pct !== null && bar.style.width !== pct + "%") {
+        bar.style.width = pct + "%";
+      }
+      if (num && pct !== null) set(num, "textContent", pct + "%");
     }
 
     function patchInFlight(n) {
       var el = document.querySelector(".queue-inflight");
       if (!el) return;
-      el.innerHTML = n
+      var html = n
         ? " — <strong>" + n + "</strong> with the downloader now"
         : " — none with the downloader yet";
+      if (el.innerHTML !== html) el.innerHTML = html;
     }
 
     function pollStates() {

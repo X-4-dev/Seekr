@@ -324,6 +324,7 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/partials/status-strip"),
     _compile("GET", r"/ui/queue"),                    # Queue page
     _compile("GET", r"/ui/partials/queue"),           # Queue: full list refresh
+    _compile("GET", r"/ui/partials/queue-group/{id}"),  # Queue: one group's rows
     _compile("GET", r"/ui/partials/queue-states"),    # Queue: 15s badge poll
     _compile("GET", r"/ui/wanted"),                   # Retired -> 303 /ui/queue
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export

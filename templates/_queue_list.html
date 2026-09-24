@@ -45,8 +45,11 @@
     <label class="inline">
       <input type="checkbox" id="select-all-wanted"> Select all
     </label>
-    <button type="button" class="link" id="toggle-all-wanted" aria-expanded="false"
-            title="Show or hide every artist's wanted releases">Show all</button>
+    {# hx-confirm="unset": "Show all" fetches the list with every group open
+       through htmx, and a request inherits the enclosing form's confirm. #}
+    <button type="button" class="link" id="toggle-all-wanted" aria-expanded="{{ 'true' if expand_all else 'false' }}"
+            hx-confirm="unset"
+            title="Show or hide every artist's wanted releases">{{ 'Hide all' if expand_all else 'Show all' }}</button>
     {# Quiet variant, and inert until something is actually selected — it was
        the brightest element on the page while it had nothing to act on.
        Starts disabled because nothing is checked on first render; the
@@ -61,17 +64,20 @@
      /ui/wanted/reorder and persisted as each artist's manual priority. #}
   <div id="wanted-groups">
   {% for artist_name, albums in groups %}
-  <section class="wanted-group collapsed" data-artist-id="{{ albums[0].artistId }}">
+  <section class="wanted-group{{ '' if expand_all else ' collapsed' }}" data-artist-id="{{ albums[0].artistId }}">
     <h2>
       <span class="wanted-group__drag" aria-label="Drag to reorder"
             title="Drag to reorder the queue">⠿</span>
       <label class="wanted-check wanted-group__check"
              title="Select all wanted releases for this artist">
-        <input type="checkbox" class="select-all-group">
+        {# Posts the ARTIST: an unopened group has no album checkboxes to
+           post, and the remove route un-wants every wanted album of it. #}
+        <input type="checkbox" class="select-all-group" name="artist_ids"
+               value="{{ albums[0].artistId }}">
       </label>
       {# Clicking the artist name collapses/expands its release list, the same
          way the per-album "tracks" button toggles its panel. #}
-      <button type="button" class="link wanted-group__toggle" aria-expanded="false"
+      <button type="button" class="link wanted-group__toggle" aria-expanded="{{ 'true' if expand_all else 'false' }}"
               title="Show or hide this artist's wanted releases">
         <span class="wanted-group__caret" aria-hidden="true"></span>
         <span class="wanted-group__artist">{{ artist_name|display_name }}</span>
@@ -85,58 +91,17 @@
       {% endif %}
       <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
     </h2>
-    <ul>
-      {% for al in albums %}
-      {% set st = states.get(al.id) %}
-      {# data-album-id is the hook the 15s badge poll patches through; see
-         _queue_scripts.html. #}
-      <li class="wanted-item" data-album-id="{{ al.id }}">
-        <label class="wanted-check">
-          <input type="checkbox" name="album_ids" value="{{ al.id }}">
-        </label>
-        <div class="wanted-item__body">
-          <div class="wanted-item__head">
-            <span class="wanted-item__title">{{ al.title }}</span>
-            {% if al.releaseDate %}<span class="wanted-item__year">{{ al.releaseDate[:4] }}</span>{% endif %}
-            {# The state badge. Present on every row so the column reads as one
-               list: rows the downloader has never seen say "Waiting". Only
-               rendered when live state is actually available — against an
-               unreachable or older Soularr the column would be a wall of
-               meaningless "Waiting". #}
-            {% if show_live %}
-            <span class="{{ st.css if st else 'badge' }} queue-state"
-                  {% if st and st.percent is not none %}title="{{ st.percent }}% of {{ st.files }} file{{ '' if st.files == 1 else 's' }} transferred"{% endif %}>{{ st.label if st else 'Waiting' }}</span>
-            {% if st and st.percent is not none %}
-            <span class="queue-progress" aria-hidden="true">
-              <span class="queue-progress__bar" style="width: {{ st.percent }}%"></span>
-            </span>
-            {# aria-hidden: this sits inside the list's aria-live region and is
-               repainted every 15s, so leaving it exposed made a screen reader
-               read a changing percentage aloud on every tick. The badge beside
-               it carries the state that actually matters, and announces only
-               when it genuinely changes. #}
-            <span class="muted queue-progress__pct" aria-hidden="true">{{ st.percent }}%</span>
-            {% endif %}
-            {# Which stack is pulling this album. Rendered only once there IS a
-               fleet: a single-stack deployment would otherwise grow a column of
-               "default" labels that answer a question nobody can ask yet. #}
-            {% if show_worker and st and st.worker %}
-            <span class="muted queue-worker" title="Downloading on {{ st.worker }}">{{ st.worker }}</span>
-            {% endif %}
-            {% endif %}
-            <span class="badge">{{ al.release_type }}</span>
-            {# hx-confirm is inherited from the remove-form; cancel it here so
-               opening the track list doesn't prompt to remove the album. #}
-            <button type="button" class="link tracks-toggle wanted-item__tracks"
-                    aria-expanded="false"
-                    hx-get="/ui/albums/{{ al.id }}/tracks"
-                    hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML"
-                    hx-confirm="unset">tracks</button>
-          </div>
-          <div id="wtracks-{{ al.id }}" class="wanted-tracks"></div>
-        </div>
-      </li>
-      {% endfor %}
+    <ul{% if not expand_all %} hx-get="/ui/partials/queue-group/{{ albums[0].artistId }}"
+        hx-trigger="queue-expand once" hx-target="this" hx-swap="innerHTML"
+        hx-confirm="unset"{% endif %}>
+      {# Rows load when the group opens -- see _queue_rows.html. hx-confirm
+         and hx-target are reset because this sits inside the remove <form>,
+         whose attributes every descendant inherits: without them, opening a
+         group asked "Remove the selected releases?" and swapped its rows over
+         the whole list. #}
+      {% if expand_all %}
+      {% include "_queue_rows.html" %}
+      {% endif %}
     </ul>
   </section>
   {% endfor %}
