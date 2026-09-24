@@ -258,7 +258,8 @@
 
   function render() {
     var t = current();
-    el.root.hidden = state.queue.length === 0;
+    el.root.hidden = state.queue.length === 0 || state.closed;
+    if (el.reopen) el.reopen.hidden = !(state.closed && state.queue.length);
     el.queueCount.textContent = String(state.queue.length);
     renderLoop();
     if (!t) {
@@ -540,11 +541,66 @@
     el.pre.src = src;
   }
 
+  // --- close, reopen, clear ------------------------------------------------
+
+  function stopStream() {
+    el.audio.pause();
+    abortPrefetch();
+    // Clearing src and calling load() closes the connection rather than
+    // parking it: in remote mode the agent holds every open stream over
+    // the tailnet.
+    el.audio.removeAttribute("src");
+    el.audio.load();
+  }
+
+  function clearMediaSession() {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = null;
+      ["play", "pause", "previoustrack", "nexttrack"].forEach(function (a) {
+        navigator.mediaSession.setActionHandler(a, null);
+      });
+    } catch (e) { /* older browsers */ }
+  }
+
+  // Hide and stop, KEEP the queue (spec §5.1). `closed` is saved, so the
+  // player stays hidden across navigation, reloads and devices.
+  function closePlayer() {
+    if (!state.queue.length || state.closed) return;
+    resumeAt = currentPosition();
+    state.closed = true;
+    stopStream();
+    clearMediaSession();
+    closeQueuePanel();
+    render();
+    save();
+  }
+
+  function reopen() {
+    if (!state.closed || !state.queue.length) return;
+    state.closed = false;
+    load(state.index, {autoplay: false, seekTo: resumeAt});
+  }
+
+  function clearQueue() {
+    stopStream();
+    clearMediaSession();
+    state.queue = [];
+    state.index = -1;
+    state.closed = false;
+    resumeAt = 0;
+    earlyTried = null;
+    closeQueuePanel();
+    note("");
+    render();
+    save();
+  }
+
   // --- degradation ---------------------------------------------------------
 
   function onError() {
     var t = current();
-    if (!t) return;
+    if (!t || state.closed) return;
     // 404: the file was re-scanned away since the queue was built. Drop it
     // and move on rather than stalling on a dead entry.
     //
@@ -621,6 +677,7 @@
         return;
       }
       state.queue = tracks.slice();
+      state.closed = false;
       earlyTried = null;
       load(Math.max(0, Math.min(startIndex || 0, tracks.length - 1)));
     },
@@ -638,6 +695,9 @@
     toggle: toggle,
     queue: function () { return state.queue.slice(); },
     index: function () { return state.index; },
+    close: closePlayer,
+    reopen: reopen,
+    clear: clearQueue,
     loop: function () { return state.loop; },
   };
 
@@ -676,6 +736,22 @@
   el.loop.addEventListener("click", function () {
     setLoop(Q.nextLoop(state.loop));
   });
+  el.close.addEventListener("click", closePlayer);
+  if (el.reopen) {
+    el.reopen.addEventListener("click", function () {
+      canSave = true;
+      reopen();
+    });
+  }
+  el.clear.addEventListener("click", function () {
+    showClearConfirm(true);
+    el.clearNo.focus();
+  });
+  el.clearNo.addEventListener("click", function () {
+    showClearConfirm(false);
+    el.clear.focus();
+  });
+  el.clearYes.addEventListener("click", clearQueue);
   el.volume.addEventListener("input", function () {
     setVolume(Number(el.volume.value) / 100);
     try {

@@ -173,6 +173,12 @@
         <div id="topsearch-results" class="search-panel" aria-live="polite"
              hidden></div>
       </form>
+      {# Brings back a player the user closed (spec 2026-09-24 §5.1).
+         Outside #player because it reveals it, and outside #topnav so it
+         stays one click away when the nav collapses behind the menu button.
+         player.js owns its hidden state. #}
+      <button type="button" id="player-reopen" class="player-reopen"
+              hidden>Now playing</button>
       {# Compact-bar disclosure. Below the nav's wrap point the full bar is
          three rows, which is why it goes static there; collapsing the nav
          behind this button makes it one row again so it can stay sticky.

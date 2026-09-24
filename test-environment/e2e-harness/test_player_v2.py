@@ -376,6 +376,86 @@ def autocontinue(pw) -> None:
     b.close()
 
 
+def _hidden(page) -> bool:
+    return page.evaluate("document.getElementById('player').hidden")
+
+
+def _visible(page, selector: str) -> bool:
+    """is_visible, but False (not an exception) when it does not exist."""
+    return page.locator(selector).count() > 0 and page.is_visible(selector)
+
+
+def close(pw) -> None:
+    print("\nclose  hides and stops, keeps the queue")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    play_album(page, DUMMY, 1)
+    page.wait_for_timeout(600)
+    page.click("#player-close")
+    page.wait_for_timeout(1200)
+    check("close hides the player", _hidden(page))
+    check("...drops the stream", not page.evaluate(
+        "document.getElementById('player-audio').hasAttribute('src')"))
+    check("...clears the OS media controls", page.evaluate(
+        "!('mediaSession' in navigator) || navigator.mediaSession.metadata === null"))
+    check("...and offers Now playing", _visible(page, "#player-reopen"))
+    st = server_state(page)
+    check("the queue is kept, marked closed",
+          st["state"]["closed"] is True and len(st["state"]["queue"]) == 3)
+
+    page.click("a.brand")                  # a boosted navigation
+    page.wait_for_timeout(1200)
+    check("closed survives a boosted navigation",
+          _hidden(page) and _visible(page, "#player-reopen"))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    check("closed survives a reload",
+          _hidden(page) and _visible(page, "#player-reopen"))
+    check("...and loads no audio while closed", not page.evaluate(
+        "document.getElementById('player-audio').hasAttribute('src')"))
+
+    if _visible(page, "#player-reopen"):
+        page.click("#player-reopen")
+        page.wait_for_timeout(1000)
+    check("Now playing reopens on the saved track, paused",
+          not _hidden(page)
+          and page.inner_text("#player-title") == "Sour Times"
+          and page.evaluate("document.getElementById('player-audio').paused"))
+    check("...and hides itself again", not _visible(page, "#player-reopen"))
+    ctx.close()
+    b.close()
+
+
+def clear(pw) -> None:
+    print("\nclear  asks first, then empties the queue")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.click("#player-queue-toggle")
+    page.click("#player-clear")
+    check("Clear asks first",
+          _visible(page, "#player-clear-confirm")
+          and page.inner_text("#player-clear-count") == "3")
+    if _visible(page, "#player-clear-no"):
+        page.click("#player-clear-no")
+    check("No keeps the queue",
+          not _visible(page, "#player-clear-confirm")
+          and page.evaluate("seekrPlayer.queue().length") == 3)
+    if _visible(page, "#player-clear"):
+        page.click("#player-clear")
+    if _visible(page, "#player-clear-yes"):
+        page.click("#player-clear-yes")
+    page.wait_for_timeout(1200)
+    st = server_state(page)
+    check("Yes empties the queue and hides the player",
+          _hidden(page) and st["state"]["queue"] == []
+          and st["state"]["index"] == -1)
+    check("...and Now playing stays hidden",
+          not _visible(page, "#player-reopen"))
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -383,6 +463,8 @@ SECTIONS = {
     "downloader": downloader,
     "loop": loop,
     "autocontinue": autocontinue,
+    "close": close,
+    "clear": clear,
 }
 
 

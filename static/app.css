@@ -2033,6 +2033,23 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   .player--mini .player__seek { display: flex; }
 }
 
+/* Topbar "Now playing": shown only while a saved queue exists and the
+   player is closed. The base button rule is a gold slab; this is a quiet
+   pill so it reads as state, not a call to action. */
+.player-reopen {
+  flex: none;
+  font: inherit;
+  font-size: 0.82rem;
+  padding: 0.25rem 0.7rem;
+  color: var(--gold-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  box-shadow: none;
+}
+.player-reopen:hover { border-color: var(--gold); filter: none; transform: none; }
+.player-reopen[hidden] { display: none; }
+
 /* ---------- Wanted ---------- */
 
 .wanted-summary { margin: 0.1rem 0 1rem; color: var(--muted); }
