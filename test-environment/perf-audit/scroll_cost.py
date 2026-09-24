@@ -4,11 +4,16 @@ animation frame's interval and the CDP main-thread totals.
 
     scroll_cost.py BASE USER PASSWORD PATH [ROUNDS] [CPU_THROTTLE]
 
+VARIANTS (env, comma-separated; default "blur,no blur") picks what to
+compare: "blur", "no blur", "no art" (every /ui/art/ request aborted), or
+"css:<rule>" (a stylesheet injected after load).
+
 CPU_THROTTLE (default 1) is CDP's CPU slowdown factor: 4 approximates a
 low-end laptop. The blur itself is composited, so the frame intervals and
 the >20 ms "slow frame" count are the figures that can show it; the CDP
 totals mostly show whatever the scroll makes the main thread do.
 """
+import os
 import statistics
 import sys
 
@@ -53,20 +58,24 @@ def one_pass(page, cdp):
     return frames, {k: m1.get(k, 0) - m0.get(k, 0) for k in KEYS}
 
 
-def run(blur: bool):
+def run(variant: str):
     with sync_playwright() as pw:
         b = pw.chromium.launch(channel="msedge", headless=False)
         ctx = b.new_context(viewport={"width": 1440, "height": 900})
         ctx.request.post(f"{BASE}/login",
                          form={"username": USER, "password": PW})
         page = ctx.new_page()
+        if variant == "no art":
+            page.route("**/ui/art/**", lambda r: r.abort())
         cdp = ctx.new_cdp_session(page)
         cdp.send("Performance.enable")
         if THROTTLE != 1:
             cdp.send("Emulation.setCPUThrottlingRate", {"rate": THROTTLE})
         page.goto(BASE + PATH, wait_until="load", timeout=120000)
-        if not blur:
+        if variant == "no blur":
             page.add_style_tag(content=NO_BLUR)
+        elif variant.startswith("css:"):
+            page.add_style_tag(content=variant[4:])
         page.wait_for_timeout(1500)
         frames, totals = [], {k: 0.0 for k in KEYS}
         for _ in range(ROUNDS):
@@ -78,13 +87,13 @@ def run(blur: bool):
     return frames, totals
 
 
-for label, blur in (("blur", True), ("no blur", False), ("blur", True),
-                    ("no blur", False)):
-    frames, totals = run(blur)
+VARIANTS = os.environ.get("VARIANTS", "blur,no blur").split(",")
+for label in VARIANTS * 2:
+    frames, totals = run(label)
     frames.sort()
     p95 = frames[int(len(frames) * 0.95)]
     slow = sum(1 for f in frames if f > 20)
-    print(f"{label:8s} frames={len(frames):5d} "
+    print(f"{label[:28]:28s} frames={len(frames):5d} "
           f"mean={statistics.mean(frames):5.1f}ms p95={p95:5.1f}ms "
           f"slow(>20ms)={slow:4d}  "
           + " ".join(f"{k[:-8]}={v:.3f}s" for k, v in totals.items()))
