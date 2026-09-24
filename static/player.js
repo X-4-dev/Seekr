@@ -36,6 +36,9 @@
   // How often the playing position reaches the server (spec §9 Q1: start
   // here, measure).
   var POSITION_EVERY_MS = 15000;
+  // Browsers cap a keepalive request body at 64 KiB (all in-flight
+  // keepalive bodies combined); stay under it.
+  var KEEPALIVE_MAX_BYTES = 60000;
   var NOTE_MS = 4000;
   var LOOP_LABEL = {off: "Loop: off", queue: "Loop: queue",
                     track: "Loop: track"};
@@ -94,6 +97,13 @@
   // good queue with this tab's empty one.
   var canSave = false;
   var saveTimer = null;
+  var saving = false;      // a queue save is in flight
+  var saveAgain = false;   // ...and the queue changed while it was
+  var savedQueue = null;   // JSON of the queue the server last accepted
+  // restore() has settled (loaded or failed). Until then an enqueue or
+  // play-next waits in whenLoaded rather than adding to an empty queue.
+  var loaded = false;
+  var whenLoaded = [];
   var lastPositionAt = 0;
   var resumeAt = 0;        // where a closed or restored track picks up
   var pendingNext = null;  // the in-flight seed=next request
@@ -167,15 +177,27 @@
     saveTimer = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
   }
 
+  function saveBody() {
+    return JSON.stringify({state: serverState(),
+                           position_s: currentPosition()});
+  }
+
   function flushSave(keepalive) {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     if (!canSave) return;
+    // One save in flight at a time. Two could reach the server out of
+    // order -- the OLDER queue last, so it was the one kept -- and their
+    // revisions came back out of order too. A change made meanwhile is
+    // saved once this one settles. The unload flush cannot wait, and goes
+    // regardless.
+    if (saving && keepalive !== true) { saveAgain = true; return; }
+    var queueJson = JSON.stringify(state.queue);
+    saving = true;
     fetch("/ui/player/state", {
       method: "POST",
       headers: jsonHeaders(),
       keepalive: keepalive === true,
-      body: JSON.stringify({state: serverState(),
-                            position_s: currentPosition()}),
+      body: saveBody(),
     }).then(function (r) {
       // A refused save (a 4xx, or a redirect to the sign-in page) used to
       // be swallowed: the queue stopped persisting and nothing said so.
@@ -186,9 +208,16 @@
       return r.json();
     })
       .then(function (d) {
-        if (d && typeof d.revision === "number") revision = d.revision;
+        if (d && typeof d.revision === "number") {
+          revision = d.revision;
+          savedQueue = queueJson;
+        }
       })
-      .catch(function () { /* the next change saves again */ });
+      .catch(function () { /* the next change saves again */ })
+      .then(function () {
+        saving = false;
+        if (saveAgain) { saveAgain = false; flushSave(); }
+      });
   }
 
   // The position only, against the revision it belongs to. The server
@@ -245,6 +274,7 @@
         if (d.state && d.state.queue && d.state.queue.length) {
           dropV1();
           apply(d.state, d.position_s || 0);
+          savedQueue = JSON.stringify(state.queue);
           return;
         }
         // One-time upgrade: a v1 queue in sessionStorage and nothing on
@@ -259,7 +289,11 @@
       .catch(function () {
         note("Couldn't load your queue.");
       })
-      .then(render);
+      .then(function () {
+        loaded = true;
+        render();
+        whenLoaded.splice(0).forEach(function (f) { f(); });
+      });
   }
 
   function restoreVolume() {
@@ -517,7 +551,10 @@
       });
       // Appended only onto the queue we asked about. A user enqueue in
       // the meantime moved the anchor, and this answer is stale.
-      if (tracks.length && state.queue.length === length &&
+      // Not in loop-queue either: it never auto-continues, and loop can be
+      // switched on while an early fetch is in flight.
+      if (tracks.length && state.loop !== "queue" &&
+          state.queue.length === length &&
           Q.lastAlbumId(state.queue) === anchor) {
         var fits = makeRoom(tracks.length);
         state.queue = state.queue.concat(tracks.slice(0, fits));
@@ -750,6 +787,12 @@
       load(Math.max(0, Math.min(startIndex || 0, state.queue.length - 1)));
     },
     enqueue: function (tracks) {
+      // Before the saved queue has loaded, "add to the queue" would add to
+      // an empty one and replace what was saved. Wait for it.
+      if (!loaded) {
+        whenLoaded.push(function () { window.seekrPlayer.enqueue(tracks); });
+        return;
+      }
       canSave = true;
       if (!tracks || !tracks.length) {
         note("Nothing playable there.");
@@ -769,6 +812,10 @@
             Q.describe(added, "add"));
     },
     playNext: function (tracks) {
+      if (!loaded) {
+        whenLoaded.push(function () { window.seekrPlayer.playNext(tracks); });
+        return;
+      }
       canSave = true;
       if (!tracks || !tracks.length) {
         note("Nothing playable there.");
@@ -916,8 +963,20 @@
   // the browser's 64 KB keepalive budget, which is why the position has a
   // route of its own.
   window.addEventListener("pagehide", function () {
-    if (saveTimer) flushSave(true);
-    else if (!state.closed && !el.audio.paused) savePosition(true);
+    if (saveTimer || saveAgain) {
+      if (new Blob([saveBody()]).size <= KEEPALIVE_MAX_BYTES) {
+        flushSave(true);
+        return;
+      }
+      // Too big to carry past the unload. If the queue is what the server
+      // already holds, only the track or position moved, and the small
+      // position route can carry that. If the queue itself changed, a new
+      // index sent against the old stored queue would point at the wrong
+      // track -- that change is lost instead.
+      if (JSON.stringify(state.queue) === savedQueue) savePosition(true);
+      return;
+    }
+    if (!state.closed && !el.audio.paused) savePosition(true);
   });
 
   // A tracks panel opened AFTER playback started has no marker yet, and a

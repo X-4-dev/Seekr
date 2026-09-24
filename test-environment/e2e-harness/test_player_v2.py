@@ -624,6 +624,108 @@ def robust(pw) -> None:
     b.close()
 
 
+def _synthetic(n: int) -> str:
+    return ("() => { const t = []; for (let i = 0; i < %d; i++) "
+            "t.push({albumId: 1, path: 'synthetic-' + i + '.wav', "
+            "title: 'S' + i, album: 'Synthetic'}); seekrPlayer.enqueue(t); }"
+            % n)
+
+
+def minors(pw) -> None:
+    """The whole-branch review's deferred minors, each seen RED first."""
+    print("\nminors  overlapping saves, pagehide, early enqueue, loop-queue")
+    b = browser(pw)
+
+    # A. Two queue saves in flight must not land out of order: the later
+    # queue has to be the one the server keeps.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.wait_for_timeout(1200)
+    held: list = []
+
+    def hold_first_post(route):
+        if route.request.method == "POST" and not held:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/ui/player/state", hold_first_post)
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    page.wait_for_timeout(1000)                 # save #1 sent and held
+    page.evaluate(_ENQUEUE, [MEZZANINE, "add"])
+    page.wait_for_timeout(1000)                 # save #2 due
+    for r in held:
+        r.continue_()
+    page.unroute("**/ui/player/state")
+    page.wait_for_timeout(1500)
+    st = server_state(page)
+    n = len(st["state"]["queue"]) if st.get("state") else None
+    check("overlapping saves leave the NEWEST queue on the server", n == 7,
+          f"server queue length={n}")
+    ctx.close()
+
+    # B. A track change right before an unload, on a queue too big for a
+    # keepalive body: the position route still records the new track.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate(_synthetic(1997))
+    page.wait_for_timeout(1500)
+    page.click("#player-next")                  # index 1; save pending
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    title = page.inner_text("#player-title")
+    check("a track change just before unload survives on a big queue",
+          title == "Sour Times", title)
+    ctx.close()
+
+    # C. An enqueue before the saved queue has loaded adds TO it, rather
+    # than replacing it.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)
+    held = []
+    page.route("**/ui/player/state", lambda route: (
+        held.append(route) if route.request.method == "GET"
+        else route.continue_()))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(800)                  # the GET is held
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    for r in held:
+        r.continue_()
+    page.unroute("**/ui/player/state")
+    page.wait_for_timeout(1500)
+    ids = page.evaluate("seekrPlayer.queue().map(t => t.albumId)")
+    check("an enqueue before the queue loads adds to the saved queue",
+          ids == [1, 1, 1, 2, 2], str(ids))
+    ctx.close()
+
+    # D. Switching to loop-queue while an early seed=next is in flight: the
+    # answer must not be appended (loop-queue never auto-continues).
+    ctx, page = fresh(b)
+    held = []
+    page.route(_is_seed_next, lambda route: held.append(route))
+    play_album(page, PORTISHEAD, 1)
+    wait_until(page, "document.getElementById('player-audio').readyState >= 1")
+    page.evaluate("""() => {
+      const a = document.getElementById('player-audio');
+      a.playbackRate = 0.1;
+      a.currentTime = a.duration * 0.8;
+    }""")
+    page.wait_for_timeout(1000)                 # early fetch sent and held
+    page.click("#player-loop")                  # off -> queue
+    for r in held:
+        r.continue_()
+    page.unroute(_is_seed_next)
+    page.wait_for_timeout(1000)
+    autos = page.evaluate("seekrPlayer.queue().filter(t => t.auto).length")
+    check("the early fetch was held for the test", bool(held), f"held={len(held)}")
+    check("loop-queue set during an early fetch appends nothing",
+          autos == 0, f"auto entries={autos}")
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -635,6 +737,7 @@ SECTIONS = {
     "clear": clear,
     "enqueue": enqueue,
     "robust": robust,
+    "minors": minors,
 }
 
 
