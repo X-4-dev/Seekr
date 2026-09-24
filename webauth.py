@@ -284,10 +284,21 @@ _DOWNLOADER_ALLOW = [
 # (default-deny).
 _USER_EXTRA_ALLOW = [
     _compile("POST", r"/ui/artists/{id}/wanted"),     # Want all missing
+    # Shown to this group beside "Want all missing" (a subset of it), but
+    # missing here, so every click 403'd. Found by tests/test_role_partials.py.
+    _compile("POST", r"/ui/artists/{id}/wanted-popular"),  # Want popular
     _compile("POST", r"/ui/albums/{id}/wanted"),      # Mark an album wanted
     _compile("GET", r"/ui/add"),                      # Add page
     _compile("GET", r"/ui/partials/artist-search"),   # Add: artist search
     _compile("POST", r"/ui/add"),                     # Add: submit
+    # The importers' "several artists share this name" rows. Their route
+    # already admits this group (_is_member); the allowlist did not, so Add
+    # and Hide 403'd. Adding one candidate by MusicBrainz id is no more than
+    # POST /ui/add above. The status poll must come with it: without it,
+    # every Add would be followed by a 403 every 2 s.
+    _compile("POST", r"/ui/imports/add-candidate"),   # One-click add
+    _compile("POST", r"/ui/imports/dismiss-candidate"),  # ...Hide the row
+    _compile("GET", r"/ui/partials/ambiguous-add-status"),  # ...its poll
     _compile("GET", r"/ui/partials/add-status"),      # Add: status poll
     _compile("GET", r"/ui/lastfm"),                   # Last.fm page
     _compile("POST", r"/ui/lastfm"),                  # Last.fm: submit
