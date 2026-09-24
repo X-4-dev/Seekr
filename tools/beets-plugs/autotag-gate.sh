@@ -9,7 +9,8 @@
 # marks the unit failed instead of quietly skipping). Settings come from the
 # environment - the unit loads them from /etc/default/autotag:
 #
-#   AUTOTAG_THRESHOLD_GB   run once this many GiB are waiting        (50)
+#   AUTOTAG_THRESHOLD_GB   run once this many GiB are waiting, not
+#                          counting what the last run left behind   (50)
 #   AUTOTAG_MAX_WAIT_H     run anyway once a file has waited this many
 #                          hours and no run has started for as long;
 #                          0 turns the rule off                       (24)
@@ -29,7 +30,7 @@ STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 
 case "${1:-}" in
-    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '3,22p' "$0" | sed 's/^# \?//'; exit 0 ;;
     '') ;;
     *) echo "unknown argument: $1" >&2; exit 255 ;;
 esac
@@ -69,15 +70,36 @@ read -r bytes files oldest < <(
     find "$UPLOAD_DIR" -name '.pn-ship+*' -prune -o -type f -printf '%s %C@\n' |
         awk '{ b += $1; n++; t = int($2); if (!m || t < m) m = t }
              END { printf "%.0f %.0f %.0f\n", b, n, m }')
+# A number that is not one would be an arithmetic error below, and bash
+# exits 1 on those - a silent skip on every tick instead of a failed unit.
+[[ "$bytes $files $oldest" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] ||
+    fail "could not measure $UPLOAD_DIR: got '$bytes' '$files' '$oldest'"
+
+# The last run's stamp: its mtime is when it started, its content how many
+# bytes it left in the upload directory (autotag.sh writes both).
+last=0
+left=0
+if [[ -e "$STAMP_FILE" ]]; then
+    last=$(stat -c %Y -- "$STAMP_FILE")
+    read -r left < "$STAMP_FILE" || true
+    [[ "$left" =~ ^[0-9]+$ ]] || left=0
+fi
 
 now=$(date +%s)
-gib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1024^3 }')
+gib() { awk -v b="$1" 'BEGIN { printf "%.2f", b / 1024^3 }'; }
 age_h=$(( files ? (now - oldest) / 3600 : 0 ))
-state="$gib GiB in $files file(s) waiting, oldest ${age_h}h (threshold $THRESHOLD_GB GiB, max wait ${MAX_WAIT_H}h)"
+state="$(gib "$bytes") GiB in $files file(s) waiting"
+(( left )) && state+=" ($(gib "$left") GiB of it left by the last run)"
+state+=", oldest ${age_h}h (threshold $THRESHOLD_GB GiB, max wait ${MAX_WAIT_H}h)"
 
 (( files )) || skip "$state"
 
-awk -v b="$bytes" -v t="$THRESHOLD_GB" 'BEGIN { exit !(b >= t * 1024^3) }' &&
+# Only what arrived since the last run counts towards the threshold. What it
+# left - a folder still being uploaded, a batch rclone cannot move (a full
+# disk, a permission) - would otherwise keep the total over the threshold and
+# start a full run on every tick. It still moves with the next batch.
+fresh=$(( bytes > left ? bytes - left : 0 ))
+awk -v b="$fresh" -v t="$THRESHOLD_GB" 'BEGIN { exit !(b >= t * 1024^3) }' &&
     go "$state"
 
 # The max-wait rule needs both halves. A file rclone can never move (a name
@@ -85,8 +107,6 @@ awk -v b="$bytes" -v t="$THRESHOLD_GB" 'BEGIN { exit !(b >= t * 1024^3) }' &&
 # would start a full run on every tick.
 if (( MAX_WAIT_H > 0 )); then
     limit=$(( MAX_WAIT_H * 3600 ))
-    last=0
-    [[ -e "$STAMP_FILE" ]] && last=$(stat -c %Y -- "$STAMP_FILE")
     if (( now - oldest >= limit && now - last >= limit )); then
         since=never
         (( last )) && since="$(( (now - last) / 3600 ))h ago"

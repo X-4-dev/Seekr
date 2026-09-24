@@ -11,7 +11,7 @@ RequiresMountsFor=/mnt/upload /mnt/data
 Type=oneshot
 # Thresholds. Re-read on every start, so an edit applies from the next tick.
 EnvironmentFile=-/etc/default/autotag
-# autotag.sh writes its run-*.log files to the directory it is started from.
+# autotag.sh writes its run-*.log files next to itself, wherever it starts.
 WorkingDirectory=/home/debian/import_tracks/scripts
 # Exit 1 from the gate skips the run quietly; 255 marks the unit failed.
 ExecCondition=/home/debian/import_tracks/scripts/autotag-gate.sh

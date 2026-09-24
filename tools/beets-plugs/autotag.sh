@@ -21,7 +21,6 @@ BEET="$BEETS_DIR/venv/bin/beet"
 WLG="$BEETS_DIR/whatlastgenre/whatlastgenre"
 
 INBOX="/mnt/data/uploaded_music"
-LOG_DIR="$PWD"
 
 # The timer's settings file (tools/beets-plugs/systemd/autotag.default).
 # UPLOAD_DIR, LOCK_FILE and STAMP_FILE come from it when it sets them, so a
@@ -34,8 +33,10 @@ fi
 
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 
-# Touched each time a real run gets the lock. autotag-gate.sh reads it so its
-# max-wait rule fires at most once per window instead of every timer tick.
+# Rewritten each time a real run gets the lock. autotag-gate.sh reads its
+# mtime so the max-wait rule fires at most once per window instead of every
+# timer tick, and its content - the bytes this run left in the upload
+# directory - so those do not count towards the threshold again.
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 
 # Set by `autotag-ctl.sh hold`: the timer starts no run while it exists. This
@@ -67,6 +68,12 @@ SETTLE_MIN="${AUTOTAG_SETTLE_MIN:-10}"
 # The directory this script lives in, which stays put no matter what working
 # directory cron or systemd hands you.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Run logs (run-*.log) go next to this script too, not into the caller's
+# directory: with $PWD, a `sudo ./autotag.sh` started from /root or a home
+# directory chowned that directory to $MUSIC_USER, made it 0775 and pruned
+# run-*.log files there.
+LOG_DIR="$SCRIPT_DIR"
 
 # Where beets writes its skip log - one file per run, owned by $MUSIC_USER.
 # Set it to "$PWD" instead if you really want the caller's current directory.
@@ -179,7 +186,20 @@ summarise() {
     if [[ -e "$HOLD_FILE" ]]; then
         say "Timer on HOLD since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh release"
     fi
+    # Give tee the last lines before we go. Under systemd the unit stops the
+    # moment this script exits and SIGTERMs what is left in its cgroup, tee
+    # included, which could cut this summary from both the run log and the
+    # journal. Bounded, in case a stray child still holds the pipe open.
+    if [[ -n "$TEE_PID" ]]; then
+        exec >&- 2>&-
+        local _
+        for _ in {1..50}; do
+            kill -0 "$TEE_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
 }
+TEE_PID=""
 trap summarise EXIT
 
 on_error() {
@@ -219,22 +239,27 @@ command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "another run is already in progress"
 
+# Emptied here; fetch_uploads writes what this run left in the upload
+# directory into it. The mtime is when the run started.
 if (( ! DRY_RUN )); then
     install -d -m 0755 "$(dirname -- "$STAMP_FILE")"
-    touch -- "$STAMP_FILE"
+    : > "$STAMP_FILE"
+    STAMP_EPOCH="$(stat -c %Y -- "$STAMP_FILE")"
 fi
 
 RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 
-install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
+# Only a missing directory is created: install -d also chowns and chmods one
+# that already exists.
+[[ -d "$LOG_DIR" ]] || install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
 RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
 # 9>&-: tee must not inherit the lock fd, or it holds the lock past our exit.
 exec > >(tee -a "$RUN_LOG" 9>&-) 2>&1
+TEE_PID=$!
 
-# One skip log per run. Pre-created and chowned so beets can append to it as
-# $MUSIC_USER even when $SKIP_LOG_DIR itself belongs to root.
+# One skip log per run, created just before the import (below) so a run that
+# stops earlier leaves the last import's skips readable.
 SKIPPED_LOG="$SKIP_LOG_DIR/skipped.log"
-install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
 
 # Run a command as the music user with a sane HOME, so beets, whatlastgenre
 # and rclone find their config instead of looking in /root.
@@ -271,6 +296,23 @@ fetch_uploads() {
         warn "rclone failed - carrying on with whatever is in $INBOX"
     rm -f -- "$held"
     took "rclone move" "$t0"
+
+    # What this run leaves in the upload directory - folders held back above,
+    # files rclone could not move - does not count towards autotag-gate.sh's
+    # threshold. Without it, a batch rclone can never move (a full disk, a
+    # permission) kept the total over the threshold and started a full run
+    # on every tick.
+    if (( ! DRY_RUN )); then
+        upload_bytes > "$STAMP_FILE"
+        touch -d "@$STAMP_EPOCH" -- "$STAMP_FILE"
+    fi
+}
+
+# upload_bytes - bytes in $UPLOAD_DIR outside `.pn-ship+` temps, counted the
+# way autotag-gate.sh counts them.
+upload_bytes() {
+    find "$UPLOAD_DIR" -name '.pn-ship+*' -prune -o -type f -printf '%s\n' |
+        awk '{ b += $1 } END { printf "%.0f\n", b }'
 }
 
 # unsettled_units - print, NUL-terminated and relative to $UPLOAD_DIR, each
@@ -404,6 +446,9 @@ fi
 
 log "Importing into beets ..."
 t0=$SECONDS
+# Pre-created and chowned so beets can append to it as $MUSIC_USER even when
+# $SKIP_LOG_DIR itself belongs to root.
+install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
 beet_args=(import --quiet --log "$SKIPPED_LOG")
 (( DRY_RUN )) && beet_args+=(--pretend)
 if as_music_user timeout -k 30 "$IMPORT_TIMEOUT" "$BEET" \

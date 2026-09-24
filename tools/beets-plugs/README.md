@@ -287,7 +287,9 @@ answer are in `docs/handoff-2026-09-18-beets-side-throughput.md`.
 service's `ExecCondition=`) decides whether the check becomes a run:
 
 - **run** once `AUTOTAG_THRESHOLD_GB` GiB (default 50) is waiting in the upload
-  directory, or once a file has waited `AUTOTAG_MAX_WAIT_H` hours (default 24,
+  directory, not counting what the last run left there — folders still being
+  uploaded, files rclone could not move (a full disk, a permission), which
+  would otherwise start a run on every tick; they move with the next batch — or once a file has waited `AUTOTAG_MAX_WAIT_H` hours (default 24,
   `0` = off) *and* no run has started for as long — so a file rclone can never
   move does not start a run on every tick;
 - **skip** otherwise, or while a run (timer or by hand) holds the lock. A skip
@@ -350,4 +352,5 @@ the hold starts importing then rather than at the next quarter hour.
     sudo systemctl disable --now autotag.timer   # back to manual only
 
 A manual `autotag.sh` takes the same lock, so it and the timer cannot run
-together, and it counts as the last run for the max-wait rule.
+together, and it counts as the last run for both rules. It logs next to itself
+(`run-*.log`, `skipped.log`) whatever directory you start it from.

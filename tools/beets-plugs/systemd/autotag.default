@@ -1,8 +1,8 @@
 # /etc/default/autotag - read by autotag.service on every start, so an edit
 # takes effect from the next timer tick without a daemon-reload.
 
-# Run once this many GiB (1024^3 bytes) are waiting in the upload directory.
-# Decimals are fine.
+# Run once this many GiB (1024^3 bytes) are waiting in the upload directory,
+# not counting what the last run left there. Decimals are fine.
 AUTOTAG_THRESHOLD_GB=50
 
 # Run anyway once a file has waited this many hours and no run has started

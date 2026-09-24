@@ -73,8 +73,11 @@ case "${1:-}" in
         else
             echo "timer:     not active"
         fi
-        gate=$(journalctl -u "$UNIT" -o cat --no-pager -n 500 2>/dev/null |
-               grep '^autotag-gate:' | tail -n 1 || true)
+        # Newest first, stopping at the first gate line: a run's own output
+        # is thousands of lines, so a fixed -n window missed the gate line
+        # of the very run that just finished.
+        gate=$(journalctl -u "$UNIT" -o cat --no-pager -r 2>/dev/null |
+               grep -m 1 '^autotag-gate:' || true)
         echo "last gate: ${gate:-(none in the journal, or no permission to read it)}"
         ;;
     -h|--help)
