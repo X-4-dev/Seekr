@@ -36,19 +36,19 @@ musicbrainz:
         beatport: yes
         tidal: yes
     data_source_mismatch_penalty: 0
-    search_limit: 5
+    search_limit: 4
 
 deezer:
     search_query_ascii: no
-    data_source_mismatch_penalty: 1
-    search_limit: 5
+    data_source_mismatch_penalty: 0.4
+    search_limit: 4
 
 discogs:
     user_token: XXXXXXXXXXXXX
     index_tracks: no
     featured_string: Feat.
-    data_source_mismatch_penalty: 0.5
-    search_limit: 5
+    data_source_mismatch_penalty: 0.2
+    search_limit: 4
 
 per_disc_numbering: yes
 
