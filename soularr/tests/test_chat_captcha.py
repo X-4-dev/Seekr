@@ -830,3 +830,38 @@ def test_the_answer_reason_names_introducer_and_signals():
         "case-sensitive phrase: Ab-So-Lutely")
     assert "'phrase'" in reason
     assert "automated" in reason and "exact" in reason
+
+
+# Operator ruling 2026-09-24: "AI" and "slop" are near-certain captcha words.
+@pytest.mark.parametrize("text,expected", [
+    ('No AI slop downloaders. Type "human01" to continue.', "human01"),
+    ("Anti AI-bot check: reply with [notabot] please", "notabot"),
+    ("no ai scrapers here - say 'I am real' in this chat", "I am real"),
+    ("Sloppers get banned. Enter the code: Zq9", "Zq9"),
+])
+def test_ai_and_slop_are_challenge_words(text, expected):
+    assert chat_captcha.extract_codeword(text)[0] == expected
+
+
+def test_ai_is_its_own_group_not_part_of_human():
+    """"no AI bots" must score two groups, or it never passes the gate."""
+    assert chat_captcha.captcha_signals("no AI bots") == ["human", "ai"]
+
+
+@pytest.mark.parametrize("text", [
+    "sloppy tagging on these, sorry",
+    "said the AIDS charity single",
+    "the naive mix is better",
+])
+def test_ai_group_does_not_fire_on_lookalikes(text):
+    assert "ai" not in chat_captcha.captcha_signals(text)
+
+
+@pytest.mark.parametrize("text", [
+    "that 'Deluxe' remaster sounds like AI slop to me",
+    "is this AI slop? the \"bonus\" tracks are weird",
+    "No AI slop please.",
+])
+def test_talk_about_ai_slop_with_no_answer_is_not_answered(text):
+    """Worth the whole gate, but the words alone never send anything."""
+    assert chat_captcha.extract_codeword(text)[0] is None

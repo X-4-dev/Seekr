@@ -16,7 +16,8 @@ judgements must BOTH hold:
 
 - The message READS like a challenge: its vocabulary hits at least
   _MIN_SIGNALS distinct groups in _SIGNALS (proof, human-vs-bot, automation,
-  access, exactness, this-chat). A group counts once however often it appears.
+  access, exactness, this-chat, AI/slop). A group counts once however often
+  it appears.
 - It CONTAINS an answer: a short phrase set off by quotes, brackets, `> <` or
   a colon, introduced a few words earlier in the same sentence by an
   instruction ("type", "say", "reply") or an answer noun ("word", "phrase").
@@ -41,7 +42,7 @@ logger = logging.getLogger("soularr")
 
 # How a challenge talks. Stems and short phrases rather than sentences, so that
 # a host rewording its template still lands in the same groups: whatever it
-# says, it has to ask us to prove something, mention bots or humans, a
+# says, it has to ask us to prove something, mention bots, humans or AI, a
 # whitelist, an exact phrase, or this chat. Each group counts once, so one
 # wordy sentence about whitelists cannot pass the gate by itself.
 #
@@ -62,8 +63,19 @@ _SIGNALS = (
     ("chat", re.compile(
         r"\b(?:in|into|to) (?:this|the|my) (?:chat|message|pm)\b"
         r"|\bin chat\b|\bthis message\b", re.I)),
+    # Operator ruling 2026-09-24: "AI" and "slop" are near-certain captcha
+    # words, so this group is worth _MIN_SIGNALS by itself (_SIGNAL_WEIGHTS):
+    # "No AI slop. Type "x"" is answered. The answer is still required - the
+    # words alone send nothing. Its own group rather than part of "human",
+    # so "no AI bots" counts both. Case-insensitive although "ai" is also
+    # Italian ("to the"): an Italian message still needs a second group AND an
+    # English introducer before a set-apart phrase. "sloppy" is ordinary
+    # English ("sloppy tagging") and is not matched.
+    ("ai", re.compile(r"\bA\.?I\b|\bslop(?:s|pers?)?\b", re.I)),
 )
 _MIN_SIGNALS = 2
+# Groups worth more than one. Every other group, and "operator", is worth 1.
+_SIGNAL_WEIGHTS = {"ai": 2}
 
 # A word that introduces the answer: an instruction to send something, or a
 # noun naming the thing to send. "typed" and "saying" are deliberately not
@@ -246,7 +258,7 @@ def extract_codeword(text, extra_cues=()):
     safe = [c for c in introduced if is_safe_codeword(c[2])]
 
     signals = captcha_signals(normalized, extra_cues)
-    if len(signals) < _MIN_SIGNALS:
+    if sum(_SIGNAL_WEIGHTS.get(s, 1) for s in signals) < _MIN_SIGNALS:
         # Say whether an answer WAS there. That is the one refusal worth the
         # operator's attention - probably a host whose wording lands in too
         # few groups - and a plain "no cue" is every ordinary chat message.

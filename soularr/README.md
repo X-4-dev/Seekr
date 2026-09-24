@@ -539,8 +539,9 @@ from its own auto-ban state so it will be searched again.
 the plugin freely, so recognition is fuzzy rather than a list of known
 templates. A message is answered when it both *reads* like a challenge (its
 wording hits at least two groups: proof, human/bot, automated, whitelist/verify,
-case-sensitive/exact, this chat) *and* sets a phrase apart — in quotes,
-brackets, `> <`, or after a colon — a few words after "type", "say", "reply",
+case-sensitive/exact, this chat; AI/slop counts as two) *and* sets a phrase
+apart — in quotes, brackets, `> <`, or after a colon — a few words after
+"type", "say", "reply",
 "word", "phrase" and the like. Expect the odd reply to a person whose thank-you
 happens to read like a captcha; the trade is deliberate. What it sends is only
 ever that extracted phrase: at most 6 plain words, 40 characters, no links.
