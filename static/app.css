@@ -1917,8 +1917,10 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
 .player__controls { display: flex; align-items: center; gap: 0.15rem; }
 .player__seek { display: flex; align-items: center; gap: 0.6rem; min-width: 0;
   /* Its times and slider change every second while playing; containment
-     keeps that layout inside this box instead of the whole page. */
-  contain: layout paint; }
+     keeps that layout inside this box instead of the whole page. Layout
+     only: paint containment clips to the box, and cut a pixel off the
+     slider's keyboard focus ring wherever it reached the edge. */
+  contain: layout; }
 .player__seek input[type="range"] { flex: 1; min-width: 4rem; }
 .player__seek span { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .player__right { display: flex; align-items: center; gap: 0.7rem; }

@@ -912,7 +912,11 @@ async def _number_out_of_range(request, exc):
     """An id past SQLite's 64-bit INTEGER (/ui/artists/99999999999999999999)
     is a Python int that fails at the bind with OverflowError -- in every
     route that looks an id up. It is a malformed request, not a server
-    fault: 400, not 500."""
+    fault: 400, not 500. Logged, because an OverflowError from the server's
+    own arithmetic (int(inf), a datetime past year 9999) lands here too, and
+    a 400 with no trace would hide it."""
+    log.warning("400 for OverflowError on %s %s: %s", request.method,
+                request.url.path, exc)
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
                         content={"detail": "Number out of range"})
 
