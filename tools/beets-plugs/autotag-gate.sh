@@ -13,9 +13,11 @@
 #   AUTOTAG_MAX_WAIT_H     run anyway once a file has waited this many
 #                          hours and no run has started for as long;
 #                          0 turns the rule off                       (24)
-#   AUTOTAG_UPLOAD_DIR     autotag.sh reads these three from
-#   AUTOTAG_LOCK_FILE      /etc/default/autotag as well, so the gate
-#   AUTOTAG_STAMP_FILE     and every run always agree on them
+#   AUTOTAG_UPLOAD_DIR     autotag.sh and autotag-ctl.sh read these from
+#   AUTOTAG_LOCK_FILE      /etc/default/autotag as well, so the gate, every
+#   AUTOTAG_STAMP_FILE     run and the hold command always agree on them
+#   AUTOTAG_HOLD_FILE      while this file exists every tick skips;
+#                          autotag-ctl.sh hold / release manage it
 
 set -uo pipefail
 
@@ -24,9 +26,10 @@ MAX_WAIT_H="${AUTOTAG_MAX_WAIT_H:-24}"
 UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads}"
 LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
+HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 
 case "${1:-}" in
-    -h|--help) sed -n '3,19p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \?//'; exit 0 ;;
     '') ;;
     *) echo "unknown argument: $1" >&2; exit 255 ;;
 esac
@@ -43,6 +46,11 @@ skip() { say "$* - skip"; exit 1; }
 # Base 10: bash reads a leading zero as octal, so 08 is an error and 010 is 8.
 MAX_WAIT_H=$(( 10#$MAX_WAIT_H ))
 [[ -d "$UPLOAD_DIR" ]] || fail "upload directory does not exist: $UPLOAD_DIR"
+
+# First, so a hold reads as the reason even while a run is still going.
+if [[ -e "$HOLD_FILE" ]]; then
+    skip "held since $(head -n 1 -- "$HOLD_FILE") - lift it with autotag-ctl.sh release"
+fi
 
 # A run started by hand holds the lock too. Starting the service then would
 # only have autotag.sh die on the lock and the unit read as failed. flock(1)

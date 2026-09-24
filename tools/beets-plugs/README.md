@@ -301,10 +301,12 @@ still being uploaded) are excluded from both the measurement and the rclone move
 ### Installing
 
 The scripts live in `/home/debian/import_tracks/scripts/` on the music server
-(`autotag.sh`, `autotag-gate.sh`, `scrub-pn-tag.py`); the units' `WorkingDirectory=`,
-`ExecCondition=` and `ExecStart=` point there, and run logs land there too.
+(`autotag.sh`, `autotag-gate.sh`, `autotag-ctl.sh`, `scrub-pn-tag.py`); the units'
+`WorkingDirectory=`, `ExecCondition=` and `ExecStart=` point there, and run logs
+land there too.
 
-    sudo install -m 0755 autotag.sh autotag-gate.sh /home/debian/import_tracks/scripts/
+    D=/home/debian/import_tracks/scripts
+    sudo install -m 0755 autotag.sh autotag-gate.sh autotag-ctl.sh $D/
     sudo install -m 0644 systemd/autotag.service systemd/autotag.timer /etc/systemd/system/
     sudo install -m 0644 systemd/autotag.default /etc/default/autotag
     sudo systemctl daemon-reload
@@ -313,6 +315,22 @@ The scripts live in `/home/debian/import_tracks/scripts/` on the music server
 Thresholds live in `/etc/default/autotag` and are re-read on every start — no
 reload needed.
 
+### Pausing it for manual review
+
+Some albums beets will not import stay in the inbox for review. To review and
+clean up without a timer run starting underneath you:
+
+    sudo $D/autotag-ctl.sh hold "reviewing skips"   # safe mid-run: the run finishes,
+                                                    # then no new run starts
+    $D/autotag-ctl.sh status                        # held? running? next check?
+    sudo $D/autotag-ctl.sh release                  # resume, and check straight away
+
+The hold is a file (`/var/lib/autotag/hold`), so it survives a reboot. Every
+tick while held logs `held since ... - skip`, and a run that ends while held
+says so on its last line. It only pauses the timer: a manual `autotag.sh` still
+runs. `release` starts a gate check at once, so a backlog that built up during
+the hold starts importing then rather than at the next quarter hour.
+
 ### Operating it
 
     systemctl list-timers autotag.timer          # next check
@@ -320,7 +338,7 @@ reload needed.
     journalctl -u autotag -f                     # follow a run
     sudo systemctl start --no-block autotag      # check now (still gated);
                                                  # without --no-block it waits out the run
-    sudo /home/debian/import_tracks/scripts/autotag.sh   # run now, ungated
+    sudo $D/autotag.sh                           # run now, ungated
     sudo systemctl stop autotag                  # SIGTERM the run in progress
     sudo systemctl disable --now autotag.timer   # back to manual only
 

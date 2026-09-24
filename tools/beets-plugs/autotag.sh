@@ -38,6 +38,10 @@ LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 # max-wait rule fires at most once per window instead of every timer tick.
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 
+# Set by `autotag-ctl.sh hold`: the timer starts no run while it exists. This
+# script only reports it at the end, so a hold issued mid-run shows in the log.
+HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
+
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
 # sitting in $INBOX. rclone deletes each source file only after verifying
@@ -164,6 +168,9 @@ summarise() {
         for row in "${TIMINGS[@]}"; do say "  $row"; done
     fi
     say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
+    if [[ -e "$HOLD_FILE" ]]; then
+        say "Timer on HOLD since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh release"
+    fi
 }
 trap summarise EXIT
 

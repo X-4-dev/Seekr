@@ -10,8 +10,10 @@ AUTOTAG_THRESHOLD_GB=50
 # 0 turns the rule off. Whole hours.
 AUTOTAG_MAX_WAIT_H=24
 
-# autotag.sh sources this file too and takes UPLOAD_DIR, LOCK_FILE and
-# STAMP_FILE from these, so keep it plain KEY=value that bash can read.
+# autotag.sh and autotag-ctl.sh source this file too and take UPLOAD_DIR,
+# LOCK_FILE, STAMP_FILE and HOLD_FILE from these, so keep it plain KEY=value
+# that bash can read.
 #AUTOTAG_UPLOAD_DIR=/mnt/upload/pnpipeline/uploads
 #AUTOTAG_LOCK_FILE=/run/lock/autotag.lock
 #AUTOTAG_STAMP_FILE=/var/lib/autotag/last-run
+#AUTOTAG_HOLD_FILE=/var/lib/autotag/hold
