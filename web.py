@@ -3684,6 +3684,30 @@ def _queue_artist_name(db, album: dict) -> str:
     return strip_disambiguation(artist["name"]) if artist else "Unknown"
 
 
+# seed=next (spec 2026-09-24 §2): how many candidate albums the route tries
+# when a candidate turns out to have nothing playable (every file in
+# _UNSTREAMABLE_AUDIO, or a stale manifest). Bounded, or a collection of
+# unplayable rips would walk every album on the host.
+_NEXT_ALBUM_ATTEMPTS = 5
+# The client sends at most 50 (spec §2.3); this bounds the SQL parameter
+# list for a client that does not.
+_NEXT_ALBUM_EXCLUDE_MAX = 50
+
+
+def _parse_exclude(raw: Optional[str]) -> set[int]:
+    """seed=next's `exclude`: comma-separated positive album ids. Anything
+    else is skipped rather than refused -- a bad token must not stop the
+    music."""
+    ids: set[int] = set()
+    for token in (raw or "").split(","):
+        token = token.strip()
+        if token.isdigit():
+            ids.add(int(token))
+        if len(ids) >= _NEXT_ALBUM_EXCLUDE_MAX:
+            break
+    return ids
+
+
 @router.get("/ui/player/queue", include_in_schema=False)
 def player_queue(
     request: Request,
@@ -3693,6 +3717,7 @@ def player_queue(
     genre: Optional[str] = None,
     limit: int = Query(500, ge=1, le=2000),
     shuffle: int = 0,
+    exclude: Optional[str] = None,
 ):
     """Queue rows for one seed, as JSON for the player.
 
@@ -3720,6 +3745,22 @@ def player_queue(
         # has.
         rows = _album_queue_rows(request, db, album_id, limit)
         return JSONResponse({"tracks": rows})
+
+    if seed == "next" and album_id is not None:
+        # Auto-continue (spec §2.1). Rows come from the same storage listing
+        # the album seed uses, so what is appended agrees with the tracks
+        # panel. A candidate with nothing playable is excluded and the next
+        # one tried, up to _NEXT_ALBUM_ATTEMPTS.
+        skip = _parse_exclude(exclude)
+        for _ in range(_NEXT_ALBUM_ATTEMPTS):
+            candidate = db.next_owned_album(album_id, skip)
+            if candidate is None:
+                break
+            rows = _album_queue_rows(request, db, candidate, limit)
+            if rows:
+                return JSONResponse({"tracks": rows})
+            skip.add(candidate)
+        return JSONResponse({"tracks": []})
 
     kwargs: dict = {"limit": limit}
     if seed == "artist" and artist_id is not None:

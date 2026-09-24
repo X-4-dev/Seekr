@@ -49,6 +49,7 @@ import storage
 import sync
 import web
 import webauth
+import db as db_module
 from db import Database
 
 _KEY = "testkey"
@@ -5124,6 +5125,62 @@ class PlayerQueueTest(_MusicRootFixture):
                                     params={"path": t["path"]},
                                     headers=_HEADERS)
                 self.assertEqual(r.status_code, 200)
+
+    # --- seed=next: auto-continue ------------------------------------------
+
+    def test_the_next_seed_returns_the_next_albums_tracks(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        second = self._album_with_audio("Portishead", 1997, 2)
+        tracks = self._queue(seed="next", album_id=first).json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual({t["albumId"] for t in tracks}, {second})
+
+    def test_the_next_seed_honours_exclude(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        second = self._album_with_audio("Portishead", 1997, 2)
+        third = self._album_with_audio("Third", 2008, 3)
+        tracks = self._queue(seed="next", album_id=first,
+                             exclude=f"{second}").json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {third})
+
+    def test_a_malformed_exclude_is_ignored_not_an_error(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album_with_audio("Portishead", 1997, 2)
+        r = self._queue(seed="next", album_id=first, exclude="x,,-3,4.5")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["tracks"])
+
+    def test_the_next_seed_skips_an_album_with_nothing_playable(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album("Covers Only", 1995, 2, files=("cover.jpg",))
+        third = self._album_with_audio("Portishead", 1997, 3)
+        tracks = self._queue(seed="next", album_id=first).json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {third})
+
+    def test_the_next_seed_gives_up_after_five_unplayable_albums(self):
+        # Unbounded, a collection of .ape rips would walk every album on
+        # the host looking for one it can play.
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        for i in range(6):
+            self._album(f"Unplayable {i}", 1995 + i, 10 + i,
+                        files=("cover.jpg",))
+        with patch.object(self.db, "next_owned_album",
+                          wraps=self.db.next_owned_album) as spy:
+            r = self._queue(seed="next", album_id=first)
+        self.assertEqual(r.json(), {"tracks": []})
+        self.assertEqual(spy.call_count, 5)
+
+    def test_the_next_seed_needs_an_album_id(self):
+        self._enable()
+        self.assertEqual(self._queue(seed="next").status_code, 400)
+
+    def test_the_artist_page_and_the_player_share_one_year_order(self):
+        self.assertIs(web._ALBUM_SORTS["year"], db_module.album_year_sort_key)
 
     def test_a_track_tagged_zero_orders_the_same_in_both_seeds(self):
         # A track number of 0 is a real number -- a hidden or intro track --
