@@ -12,9 +12,9 @@ Type=oneshot
 # Thresholds. Re-read on every start, so an edit applies from the next tick.
 EnvironmentFile=-/etc/default/autotag
 # autotag.sh writes its run-*.log files to the directory it is started from.
-WorkingDirectory=/home/debian/beets/autotag
+WorkingDirectory=/home/debian/import_tracks/scripts
 # Exit 1 from the gate skips the run quietly; 255 marks the unit failed.
-ExecCondition=/home/debian/beets/autotag/autotag-gate.sh
-ExecStart=/home/debian/beets/autotag/autotag.sh
+ExecCondition=/home/debian/import_tracks/scripts/autotag-gate.sh
+ExecStart=/home/debian/import_tracks/scripts/autotag.sh
 # The oneshot default is 90s. autotag.sh has its own per-step ceilings.
 TimeoutStartSec=infinity

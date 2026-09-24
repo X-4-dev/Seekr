@@ -300,12 +300,11 @@ still being uploaded) are excluded from both the measurement and the rclone move
 
 ### Installing
 
-The units assume the scripts live in `/home/debian/beets/autotag/`
-(`autotag.sh`, `autotag-gate.sh`, `scrub-pn-tag.py`) — adjust
-`WorkingDirectory=`, `ExecCondition=` and `ExecStart=` if not. Run logs land in
-`WorkingDirectory=`.
+The scripts live in `/home/debian/import_tracks/scripts/` on the music server
+(`autotag.sh`, `autotag-gate.sh`, `scrub-pn-tag.py`); the units' `WorkingDirectory=`,
+`ExecCondition=` and `ExecStart=` point there, and run logs land there too.
 
-    sudo install -m 0755 autotag.sh autotag-gate.sh /home/debian/beets/autotag/
+    sudo install -m 0755 autotag.sh autotag-gate.sh /home/debian/import_tracks/scripts/
     sudo install -m 0644 systemd/autotag.service systemd/autotag.timer /etc/systemd/system/
     sudo install -m 0644 systemd/autotag.default /etc/default/autotag
     sudo systemctl daemon-reload
@@ -321,7 +320,7 @@ reload needed.
     journalctl -u autotag -f                     # follow a run
     sudo systemctl start --no-block autotag      # check now (still gated);
                                                  # without --no-block it waits out the run
-    sudo /home/debian/beets/autotag/autotag.sh   # run now, ungated
+    sudo /home/debian/import_tracks/scripts/autotag.sh   # run now, ungated
     sudo systemctl stop autotag                  # SIGTERM the run in progress
     sudo systemctl disable --now autotag.timer   # back to manual only
 
