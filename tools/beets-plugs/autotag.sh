@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+#
+# autotag.sh - move new music in from the upload directory, genre-tag it,
+#              import it into beets, then refresh Seekr and Navidrome.
+#
+# Usage: sudo ./autotag.sh [-n] [-q] [-h]
+#
+#   -n   dry run: write nothing, skip the container scans
+#   -q   quiet: print warnings and errors only
+#   -h   show this help
+
+set -Eeuo pipefail
+
+# --- Configuration --------------------------------------------------------
+MUSIC_USER="debian"
+MUSIC_HOME="/home/debian"
+
+BEETS_DIR="$MUSIC_HOME/beets"
+PYTHON="$BEETS_DIR/venv/bin/python"
+BEET="$BEETS_DIR/venv/bin/beet"
+WLG="$BEETS_DIR/whatlastgenre/whatlastgenre"
+
+INBOX="/mnt/data/uploaded_music"
+LOG_DIR="$PWD"
+LOCK_FILE="/run/lock/autotag.lock"
+
+# Local upload directory to pull new music from before tagging. Set
+# UPLOAD_DIR to "" to skip the move and only process whatever is already
+# sitting in $INBOX. rclone deletes each source file only after verifying
+# its copy; --min-age leaves files alone that may still be uploading.
+UPLOAD_DIR="/mnt/upload/pnpipeline/uploads/"
+RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m)
+
+# The directory this script lives in, which stays put no matter what working
+# directory cron or systemd hands you.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Where beets writes its skip log - one file per run, owned by $MUSIC_USER.
+# Set it to "$PWD" instead if you really want the caller's current directory.
+SKIP_LOG_DIR="$SCRIPT_DIR"
+
+# Tag scrubber that runs between the rclone move and whatlastgenre. Lives
+# next to this script by default; set SCRUB_SCRIPT="" to skip the step.
+SCRUB_PYTHON="/home/debian/beets/venv/bin/python"
+SCRUB_SCRIPT="$SCRIPT_DIR/scrub-pn-tag.py"
+SCRUB_ARGS=("$INBOX")
+SCRUB_TIMEOUT=2h
+ABORT_ON_SCRUB_FAILURE=1    # 0 = tag and import anyway if the scrub errors
+
+SEEKR_CONTAINER="collection-agent"
+NAVIDROME_CONTAINER="navidrome"
+
+GENRE_LIMIT=5
+
+# Hard ceilings, as a backstop to the socket timeout in the venv's
+# sitecustomize.py. A run that blows through these is stuck, not slow.
+WLG_TIMEOUT=12h
+IMPORT_TIMEOUT=36h
+
+KEEP_LOGS_DAYS=30           # run logs older than this get deleted
+FIX_OWNERSHIP=1             # chown the inbox to $MUSIC_USER before tagging
+ABORT_ON_TAG_FAILURE=1      # 0 = import anyway if whatlastgenre errors out
+PRUNE_EMPTY_DIRS=1          # delete empty folders left behind in the inbox
+REMOVE_EMPTY_SKIP_LOG=0     # 0 = keep a skip log per run even when nothing skipped
+AUDIO_EXT=(mp3 flac m4a aac ogg opus wma wav aiff aif ape wv mpc)
+# --------------------------------------------------------------------------
+
+DRY_RUN=0
+QUIET=0
+
+usage() { sed -n '3,11p' "$0" | sed 's/^# \?//'; }
+
+while getopts ':nqh' opt; do
+    case "$opt" in
+        n) DRY_RUN=1 ;;
+        q) QUIET=1 ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+ts()   { date '+%F %T'; }
+say()  { printf '%s  %s\n' "$(ts)" "$*"; }          # prints even under -q
+log()  { (( QUIET )) || say "$*"; }
+warn() { printf '%s  WARN   %s\n' "$(ts)" "$*" >&2; }
+die()  { printf '%s  ERROR  %s\n' "$(ts)" "$*" >&2; exit 1; }
+
+# --- Timing ---------------------------------------------------------------
+# $SECONDS is bash's own counter for how long this shell has been alive, so
+# the total covers everything from interpreter start to exit.
+START_TIME="$(ts)"
+TIMINGS=()
+METRICS=()
+
+hms() { printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 )); }
+
+# took <label> <start> - log one step's duration and keep it for the summary.
+took() {
+    local label="$1" elapsed=$(( SECONDS - $2 ))
+    TIMINGS+=("$(printf '%-22s %s' "$label" "$(hms "$elapsed")")")
+    log "$label took $(hms "$elapsed")"
+}
+
+# --- Metrics --------------------------------------------------------------
+# One find pass over the inbox yields all three numbers we care about:
+# audio files (tracks), distinct directories holding them (albums) and the
+# bytes they occupy. Every figure in the summary is a delta between two of
+# these snapshots, so nothing has to be parsed out of rclone or beets output.
+survey() {
+    local pattern=() ext
+    for ext in "${AUDIO_EXT[@]}"; do
+        pattern+=(-iname "*.$ext" -o)
+    done
+    unset 'pattern[-1]'
+    find "$INBOX" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
+        awk -F'\t' '
+            { tracks++; bytes += $1; if (!($2 in seen)) { seen[$2]; albums++ } }
+            END { print tracks+0, albums+0, bytes+0 }'
+}
+
+hbytes() { numfmt --to=iec-i --suffix=B --format='%.2f' -- "$1"; }
+
+# metric <label> <tracks> <albums> <bytes>
+metric() {
+    METRICS+=("$(printf '%-22s %6d track(s)  %5d album(s)  %10s' \
+        "$1" "$2" "$3" "$(hbytes "$4")")")
+    log "$1: $2 track(s), $3 album(s), $(hbytes "$4")"
+}
+
+# Runs on every exit path, including die and the ERR trap, so even an aborted
+# run tells you where the time went. Uses say() so -q still gets the summary.
+summarise() {
+    local row
+    if (( ${#METRICS[@]} )); then
+        say "Metrics:"
+        for row in "${METRICS[@]}"; do say "  $row"; done
+    fi
+    if (( ${#TIMINGS[@]} )); then
+        say "Timings:"
+        for row in "${TIMINGS[@]}"; do say "  $row"; done
+    fi
+    say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
+}
+trap summarise EXIT
+
+on_error() {
+    local rc=$? line=${BASH_LINENO[0]}
+    warn "aborted at line $line (exit $rc)"
+    exit "$rc"
+}
+trap on_error ERR
+
+# --- Preflight ------------------------------------------------------------
+(( EUID == 0 )) || die "needs root for runuser and docker - run it with sudo"
+id -u "$MUSIC_USER" >/dev/null 2>&1 || die "no such user: $MUSIC_USER"
+MUSIC_GROUP="$(id -gn "$MUSIC_USER")"
+
+for exe in "$PYTHON" "$BEET" "$WLG"; do
+    [[ -x "$exe" ]] || die "missing or not executable: $exe"
+done
+if [[ -n "$SCRUB_SCRIPT" ]]; then
+    [[ -x "$SCRUB_PYTHON" ]] || die "missing or not executable: $SCRUB_PYTHON"
+    [[ -r "$SCRUB_SCRIPT" ]] || die "missing or not readable: $SCRUB_SCRIPT"
+fi
+[[ -d "$INBOX" ]] || die "inbox does not exist: $INBOX"
+command -v docker  >/dev/null || die "docker is not in PATH"
+command -v flock   >/dev/null || die "flock is not installed (util-linux)"
+command -v numfmt  >/dev/null || die "numfmt is not in PATH (coreutils)"
+command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
+[[ -z "$UPLOAD_DIR" ]] || command -v rclone >/dev/null ||
+    die "rclone is not in PATH"
+
+[[ -d "$SKIP_LOG_DIR" ]] || die "skip log directory does not exist: $SKIP_LOG_DIR"
+
+RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
+
+install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
+RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
+exec > >(tee -a "$RUN_LOG") 2>&1
+
+# One skip log per run. Pre-created and chowned so beets can append to it as
+# $MUSIC_USER even when $SKIP_LOG_DIR itself belongs to root.
+SKIPPED_LOG="$SKIP_LOG_DIR/skipped.log"
+install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
+
+# One run at a time - two concurrent beets imports will fight over the db.
+exec 9>"$LOCK_FILE"
+flock -n 9 || die "another run is already in progress"
+
+# Run a command as the music user with a sane HOME, so beets, whatlastgenre
+# and rclone find their config instead of looking in /root.
+as_music_user() { runuser -u "$MUSIC_USER" -- env HOME="$MUSIC_HOME" "$@"; }
+
+fetch_uploads() {
+    if [[ -z "$UPLOAD_DIR" ]]; then
+        log "No upload directory configured - processing $INBOX as-is"
+        return 0
+    fi
+    local t0=$SECONDS
+    log "Moving uploads from $UPLOAD_DIR ..."
+    local args=(move "$UPLOAD_DIR" "$INBOX/" "${RCLONE_OPTS[@]}")
+    (( DRY_RUN )) && args+=(--dry-run)
+    # An empty upload dir is a no-op and exits 0; a genuine failure only
+    # warns, so the run still processes anything already in the inbox.
+    as_music_user rclone "${args[@]}" ||
+        warn "rclone failed - carrying on with whatever is in $INBOX"
+    took "rclone move" "$t0"
+}
+
+# Runs after the inbox has been filled and chowned, so the scrubber can
+# rewrite tags in place as $MUSIC_USER, and before whatlastgenre touches
+# anything. Same timeout / stdin discipline as the other long steps.
+scrub_tags() {
+    if [[ -z "$SCRUB_SCRIPT" ]]; then
+        log "No scrub script configured - skipping"
+        return 0
+    fi
+    local t0=$SECONDS rc=0 args=("${SCRUB_ARGS[@]}")
+    (( DRY_RUN )) && args=(--dry-run "${args[@]}")
+    log "Scrubbing PN tags ..."
+    as_music_user timeout -k 30 "$SCRUB_TIMEOUT" \
+        "$SCRUB_PYTHON" "$SCRUB_SCRIPT" "${args[@]}" < /dev/null || rc=$?
+    took "tag scrub" "$t0"
+    if (( rc )); then
+        (( rc == 124 )) &&
+            warn "scrub-pn-tag hit the $SCRUB_TIMEOUT ceiling and was killed"
+        (( ABORT_ON_SCRUB_FAILURE )) &&
+            die "tag scrub failed - nothing tagged or imported, files left in the inbox"
+        warn "tag scrub failed - carrying on anyway"
+    fi
+}
+
+scan() {
+    local container="$1"; shift
+    if (( DRY_RUN )); then
+        log "[dry run] would run: docker exec $container $*"
+        return 0
+    fi
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)" != "true" ]]; then
+        warn "container '$container' is not running - skipping its scan"
+        return 0
+    fi
+    local t0=$SECONDS
+    log "Scanning $container ..."
+    docker exec "$container" "$@" || warn "$container scan failed"
+    took "$container scan" "$t0"
+}
+
+# --- Work -----------------------------------------------------------------
+(( DRY_RUN )) && log "DRY RUN - no files or libraries will be modified"
+log "Run started at $START_TIME"
+
+# Snapshot 1: what was already sitting in the inbox before we moved anything.
+read -r pre_tracks pre_albums pre_bytes < <(survey)
+
+fetch_uploads
+
+# Snapshot 2: post-move. The delta is what rclone actually brought in.
+read -r before before_albums before_bytes < <(survey)
+metric "moved in" \
+    "$(( before - pre_tracks ))" \
+    "$(( before_albums - pre_albums ))" \
+    "$(( before_bytes - pre_bytes ))"
+
+if (( before == 0 )); then
+    log "Nothing to do - no audio files in $INBOX"
+    exit 0
+fi
+metric "processed" "$before" "$before_albums" "$before_bytes"
+
+if (( FIX_OWNERSHIP && !DRY_RUN )); then
+    t0=$SECONDS
+    chown -R "$MUSIC_USER":"$MUSIC_GROUP" "$INBOX"
+    took "chown inbox" "$t0"
+fi
+
+scrub_tags
+
+# timeout runs inside as_music_user so it is the direct parent of the
+# process: runuser goes through PAM and does not reliably forward signals.
+# -k 30 sends SIGTERM, then SIGKILL 30s later, so beets gets a chance to
+# close its database cleanly. stdin is /dev/null so a hidden prompt fails
+# immediately instead of waiting out the full ceiling.
+log "Tagging genres (max $GENRE_LIMIT tags per album) ..."
+t0=$SECONDS
+wlg_args=(-v -l "$GENRE_LIMIT")
+(( DRY_RUN )) && wlg_args+=(-n)
+wlg_ok=1
+wlg_rc=0
+as_music_user timeout -k 30 "$WLG_TIMEOUT" "$PYTHON" "$WLG" \
+    "${wlg_args[@]}" "$INBOX" < /dev/null || { wlg_rc=$?; wlg_ok=0; }
+took "genre tagging" "$t0"
+if (( ! wlg_ok )); then
+    (( wlg_rc == 124 )) &&
+        warn "whatlastgenre hit the $WLG_TIMEOUT ceiling and was killed"
+    (( ABORT_ON_TAG_FAILURE )) &&
+        die "whatlastgenre failed - nothing imported, files left in the inbox"
+    warn "whatlastgenre failed - importing anyway, genres may be missing"
+fi
+
+log "Importing into beets ..."
+t0=$SECONDS
+beet_args=(import --quiet --log "$SKIPPED_LOG")
+(( DRY_RUN )) && beet_args+=(--pretend)
+if as_music_user timeout -k 30 "$IMPORT_TIMEOUT" "$BEET" \
+        "${beet_args[@]}" "$INBOX" < /dev/null; then
+    import_ok=1
+else
+    beet_rc=$?
+    import_ok=0
+    if (( beet_rc == 124 )); then
+        warn "beets hit the $IMPORT_TIMEOUT ceiling and was killed - inbox left as-is"
+    else
+        warn "beets exited $beet_rc - see $SKIPPED_LOG"
+    fi
+fi
+took "beets import" "$t0"
+
+if [[ -s "$SKIPPED_LOG" ]]; then
+    log "Skipped entries written to $SKIPPED_LOG"
+elif (( REMOVE_EMPTY_SKIP_LOG )); then
+    rm -f "$SKIPPED_LOG"
+fi
+
+# Snapshot 3: post-import, taken before the empty-dir prune so the album
+# count still reflects what beets consumed.
+read -r after after_albums after_bytes < <(survey)
+imported=$(( before - after ))
+metric "imported" "$imported" \
+    "$(( before_albums - after_albums ))" \
+    "$(( before_bytes - after_bytes ))"
+metric "left in inbox" "$after" "$after_albums" "$after_bytes"
+
+if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then
+    find "$INBOX" -mindepth 1 -type d -empty -delete
+fi
+
+if (( imported > 0 || DRY_RUN )); then
+    scan "$SEEKR_CONTAINER" seekr-agent scan --incremental --workers 8
+    scan "$NAVIDROME_CONTAINER" navidrome scan
+else
+    log "Nothing new landed in the library - skipping both scans"
+fi
+
+find "$LOG_DIR" -maxdepth 1 -type f -name 'run-*.log' \
+    -mtime "+$KEEP_LOGS_DAYS" -delete
+
+if (( import_ok )); then
+    log "Done."
+    exit 0
+fi
+warn "Finished with errors - full output in $RUN_LOG"
+exit 1
