@@ -9177,7 +9177,33 @@ class QueueNavigationTest(_RouteFixture):
             r = self.client.get("/ui/queue", headers=_HEADERS)
         self.assertIn(">Queue<", r.text)
         self.assertNotIn(">Wanted<", r.text)
-        self.assertNotIn(">Activity<", r.text)
+        # Activity is back in the nav, but inside the Import menu -- not as
+        # a top-level slot beside Queue.
+        top_level = re.sub(r"<details.*?</details>", "", self._nav(r.text),
+                           flags=re.S)
+        self.assertNotIn(">Activity<", top_level)
+
+    def _nav(self, html_text):
+        return re.search(r'<nav class="nav" id="topnav">.*?</nav>', html_text,
+                         re.S).group(0)
+
+    def _import_menu(self, html_text):
+        return re.search(
+            r'<details class="nav-group">\s*<summary[^>]*>Import</summary>'
+            r'.*?</details>', self._nav(html_text), re.S).group(0)
+
+    def test_the_import_menu_links_the_activity_page(self):
+        # Used constantly, and three clicks deep behind Queue before this.
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertRegex(self._import_menu(r.text),
+                         r'<a href="/ui/imports"[^>]*>Activity</a>')
+
+    def test_on_the_activity_page_import_is_highlighted_not_queue(self):
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        menu = self._import_menu(r.text)
+        self.assertRegex(menu, r'<summary class="active">Import</summary>')
+        self.assertRegex(menu, r'<a href="/ui/imports" class="active">Activity</a>')
+        self.assertRegex(self._nav(r.text), r'<a href="/ui/queue" class="">Queue</a>')
 
     def test_wanted_txt_export_still_works(self):
         r = self.client.get("/ui/wanted.txt", headers=_HEADERS)

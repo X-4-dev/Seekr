@@ -204,9 +204,10 @@
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
         {# One entry for the whole pipeline. Wanted and Activity described the
            same queue from two ends and neither knew about the other; Queue is
-           the join, and the import *log* is a link from it rather than a
-           top-level slot of its own. #}
-        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active in ['queue', 'imports'] else '' }}">Queue</a>{% endif %}
+           the join. The import *log* is linked from it, and has its own entry
+           (Activity) in the Import menu -- it is checked too often to live
+           only behind Queue. #}
+        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active == 'queue' else '' }}">Queue</a>{% endif %}
         {# Every "find more music" surface sits behind one disclosure — the
            sources that pull artists in, plus Discover, which is where you go
            looking for the next thing to import. Flat, the admin row ran to 11
@@ -215,11 +216,14 @@
            more descriptive here than they were in the row, since the menu has
            the width to spare, and the entries are alphabetical so a growing
            list stays scannable. #}
-        {% if can_add or can_lastfm or can_spotify or can_recommendations %}
-        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify', 'thin-artists'] %}
+        {% if can_add or can_lastfm or can_spotify or can_recommendations or can_imports %}
+        {% set import_active = nav_active in ['imports', 'add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify', 'thin-artists'] %}
         <details class="nav-group">
           <summary class="{{ 'active' if import_active else '' }}">Import</summary>
           <div class="nav-group__menu">
+            {# First, because it is the one checked constantly: before it had
+               a slot it was three clicks away, through the Queue page. #}
+            {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
             {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add artist</a>{% endif %}
             {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
             {% if can_wanted %}<a href="/ui/thin-artists" class="{{ 'active' if nav_active == 'thin-artists' else '' }}">Fill discographies</a>{% endif %}
