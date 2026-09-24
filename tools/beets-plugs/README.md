@@ -11,11 +11,12 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   circuit breaker, multi-key Genius, the `proxy` option, and keeps instrumentals
   as `[Instrumental]`. It shadows the bundled plugin, so it must be in
   `pluginpath`. Tests: `tests/test_beets_lyrics.py` (run with the repo `.venv`).
-- `discard_weak.py` lives in **`soularr/beets/pluginpath/discard_weak.py`** and is
-  shipped in Soularr's image. It deletes albums beets could not usefully match
-  instead of parking them for review. **It is not a music-server plugin** — see
-  [Deploying `discard_weak`](#deploying-discard_weak) below for why, and for how
-  it is configured on Soularr (not by editing `config.yaml`). Tests:
+- `discard_weak.py`: moves (or deletes) albums beets could not usefully match
+  instead of leaving them parked. The master copy is
+  **`soularr/beets/pluginpath/discard_weak.py`**, shipped in Soularr's image; the
+  copy here is kept byte-identical for deploying to the music server. See
+  [Deploying `discard_weak`](#deploying-discard_weak) below — Soularr configures
+  it from `config.ini`, the music server by hand. Tests:
   `soularr/tests/test_discard_weak.py` and
   `soularr/tests/test_discard_weak_real_import.py`.
 - `beettiming.py` / `beettiming_report.py`: import profiler, and the request
@@ -78,7 +79,7 @@ keeps disposal out of the import pipeline and gives the safe failure mode: kill
 the `beet` process and `cli_exit` never runs, so every album parks as it would
 have.
 
-### On Soularr (the supported deployment)
+### On Soularr
 
 The file is already in the image at `/app/beets/pluginpath/discard_weak.py`, and
 `beets/config.yaml` already carries the `pluginpath:` and `plugins:` entries. **Do
@@ -138,18 +139,36 @@ it.
 
 ### What it refuses to do
 
-Two rails, both failing closed, plus a per-album veto:
+Three rules, all failing closed, plus a per-album veto. Anything they refuse
+stays where it is and parks as usual:
 
 1. **Never a path inside beets' own `directory`.** A re-import, an `mbsync` fixup
    or a library rebuild hands beets paths that are already in the library, and
    those can still park on track count. This rail is what stops `track_count:
    discard` deleting the library itself.
-2. **Only paths inside `sources`.** Soularr sets this to the slskd *download* dir
-   alone — never `beets_staging_dir`, which is where beets files albums it
-   imported *successfully* and which would make finished albums eligible for
-   deletion. An empty `sources` makes nothing eligible, so the plugin is inert
-   until deliberately pointed at something.
-3. **A `.no-discard` file** in an album folder exempts it. The check walks up to
+2. **Only paths strictly below one of `sources`, never a source itself.** Soularr
+   sets this to the slskd *download* dir alone — never `beets_staging_dir`, which
+   is where beets files albums it imported *successfully* and which would make
+   finished albums eligible for deletion. An empty `sources` makes nothing
+   eligible, so the plugin is inert until deliberately pointed at something.
+   The source itself is refused because beets makes a task of *any* folder with
+   audio directly in it, including the one it was handed: `beet import <inbox>`
+   with loose tracks at the top of the inbox gives a task whose path *is* the
+   inbox.
+3. **Never a folder with another possible album below it.** For the same reason
+   an `Artist/` folder with a loose track in it is its own task, separate from
+   `Artist/Album/`. Disposing of `Artist/` would take `Artist/Album/` with it —
+   parked, never logged. So at disposal time a folder is refused when any
+   subfolder, at any depth, holds a file that is not known to be non-audio
+   (images, pdf, txt/nfo/log/cue, playlists, checksums, `Thumbs.db`). The list
+   is of what is *safe*, because beets identifies audio by content, not
+   extension; an unrecognised file counts as audio. Albums with `Artwork/` or
+   `Scans/` subfolders are still discarded, and so is an `Artist/` folder whose
+   other albums beets imported, since it leaves only empty folders behind. The
+   dry run applies this too, and each refusal is a `WARNING` in beets' output.
+   Before this rule (measured 2026-09-24 on the server's inbox layout) a loose
+   track at the top of the inbox moved the whole inbox into `dest`.
+4. **A `.no-discard` file** in an album folder exempts it. The check walks up to
    the source root, because beets builds its tasks from what it finds *below* the
    path it was handed — a staged album with one audio-bearing subfolder yields a
    task pointing at the subfolder, and checking only that would miss a sentinel
@@ -158,22 +177,91 @@ Two rails, both failing closed, plus a per-album veto:
 
 ### On the music server
 
-**Don't.** The server's beets imports *into* `/mnt/data/music`, which is its
-`directory`, so rail 1 makes the plugin inert there by design — and the way to
-make it not inert is to point `sources` at a directory outside the library, which
-on this box means aiming a deletion tool at whatever you were about to import by
-hand. The plugin exists for Soularr's unattended `beet import -q`, where nobody is
-watching the parked queue grow; the server's imports are interactive, and the
-answer to a bad match there is to answer the prompt.
+`autotag.sh` runs `beet import --quiet` over the inbox (`/mnt/data/uploaded_music`)
+unattended from a timer, so albums beets skips pile up there with nobody
+answering a prompt — the case the plugin was built for. The inbox is outside the
+library (`/mnt/data/music`), so rail 1 does not get in the way; `sources` points
+the plugin at the inbox and nothing else.
 
-If you ever do need it there, it is the same file and the same two steps as the
-lyrics fork: copy `soularr/beets/pluginpath/discard_weak.py` into a `pluginpath`
-directory and add `discard_weak` to `plugins:`. Note the server config currently
-has **no `pluginpath:` key at all** — you would be adding one. Then write the
-`discard_weak:` block into `config.yaml` by hand (there is no overlay outside
-Soularr), keep `dry_run: yes` until `discarded.log` reads the way you expect, and
-set `dest:` to a real directory — an empty `dest` means delete outright, and the
-server has no reaper to sweep it.
+**Before you enable it, know what it will not clean up:**
+
+- **Duplicates.** beets decides an album is a duplicate *after* the event the
+  plugin decides on, so duplicates always park (see the top of this section).
+  If most of what stays in the inbox is duplicates, this plugin will not help.
+  See what the leftovers actually are first:
+
+      awk '{print $1}' /home/debian/import_tracks/scripts/skipped.log | sort | uniq -c
+
+- **Multi-disc albums** (`Album/CD1`, `Album/CD2`): beets imports them as one task
+  with two paths, which the plugin leaves alone.
+- **Albums whose folder holds another possible album** (rules 2 and 3 above):
+  loose tracks at the top of the inbox, or an `Artist/` folder with loose tracks
+  next to a parked album.
+
+**And what `track_count: discard` costs here.** A ship that could not use its
+`.pn-ship+` temp can still have half an album moved in (the settle guard narrows
+that window but does not close it). Today that half parks in the inbox, the next
+run's rclone move adds the rest to the same folder, and the whole album imports.
+With `track_count: discard` the first half goes to `dest` instead, and the second
+half follows a run later as `Album (2)`. So start with `track_count: park` and
+decide from the dry run's `would-` lines.
+
+**Install:**
+
+1. Copy the plugin into a new `pluginpath` directory — the server config has
+   **no `pluginpath:` key yet**, so this creates one:
+
+       install -d -o debian -g debian /home/debian/beets/plugins
+       install -o debian -g debian -m 0644 discard_weak.py /home/debian/beets/plugins/
+
+2. Add to `/home/debian/.config/beets/config.yaml` (there is no overlay outside
+   Soularr, so the block goes in by hand):
+
+   ```yaml
+   pluginpath: [/home/debian/beets/plugins]
+   plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics discard_weak
+
+   discard_weak:
+       enabled: yes
+       sources: [/mnt/data/uploaded_music]
+       dest: /mnt/data/discarded
+       log: /home/debian/import_tracks/scripts/discarded.log
+       track_count: park       # see above; revisit after the dry run
+       no_candidates: park     # keep: an MB mirror outage would discard a whole run
+       max_distance: 0.85      # never measured; the server's strong_rec_thresh is 0.2
+       dry_run: yes
+   ```
+
+   `dest` must be outside the inbox (the next import would pick the albums up
+   again) and outside `/mnt/data/music` (Seekr and Navidrome scan it). Keep it on
+   `/mnt/data` so a discard is a rename, not a copy. **Always set it:** an empty
+   `dest` deletes outright.
+
+3. Check it loaded, as the music user:
+
+       beet version                         # lists discard_weak
+       beet config | grep -A8 discard_weak  # your block, as beets reads it
+
+4. Let the timer run a few times. The dry run's only evidence is the `would-*`
+   lines in `discarded.log`; beets drops the plugin's info lines without `-v`,
+   which `autotag.sh` does not pass. `autotag.sh` prints each run's verdicts and
+   a "would have discarded" count, and the albums are still in the inbox for you
+   to compare.
+5. Set `dry_run: no`. It takes effect from the next import. To keep one album in
+   the inbox whatever the verdict: `touch '<album folder>/.no-discard'`.
+
+**Reading it afterwards.** `autotag.sh` reads `log` and `dest` from the beets
+config, so there is nothing to set on its side. Each run's summary gets a
+`discarded` row: albums counted from the log's new lines, tracks and bytes
+measured from what arrived in `dest`. Those come off the `imported` row, which
+used to count every album that left the inbox. Under a delete-outright `dest`
+only the album count comes off.
+
+In `dest` an album keeps only its own folder name: `Artist/Greatest Hits` lands
+as `Greatest Hits`, a second one as `Greatest Hits (2)`. The full original path
+is the album's line in `discarded.log`. Nothing sweeps `dest` on the server (no
+Soularr reaper); every folder carries a `.discarded-at` stamp, so when you want
+a sweep, age by that file, not by the album's own mtimes.
 
 ## Deploying and reading `beettiming`
 
@@ -297,9 +385,10 @@ service's `ExecCondition=`) decides whether the check becomes a run:
 
 Runs never overlap: ticks during a run queue a single extra check, which runs
 the gate as soon as that run ends. Only the upload directory is measured, not
-the inbox — albums beets skipped stay there for good and would otherwise
-re-trigger runs. `.pn-ship+...` folders (albums still being uploaded) are
-excluded from both the measurement and the rclone move.
+the inbox — albums beets skipped stay there for good (unless `discard_weak`
+moves them out, see [On the music server](#on-the-music-server)) and would
+otherwise re-trigger runs. `.pn-ship+...` folders (albums still being uploaded)
+are excluded from both the measurement and the rclone move.
 
 A ship that could not use its `.pn-ship+` temp writes straight into the album
 folder, so `autotag.sh` also leaves an `Artist/Album` folder in the upload

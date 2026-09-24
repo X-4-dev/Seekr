@@ -97,6 +97,12 @@ GENRE_LIMIT=5
 WLG_TIMEOUT=12h
 IMPORT_TIMEOUT=36h
 
+
+# The discard_weak beets plugin (README.md, "Deploying discard_weak") moves
+# albums it gives up on out of the inbox, which the inbox survey alone would
+# count as imported. Nothing to set here: its `log` and `dest` are read from
+# the beets config, so the two can never disagree.
+
 KEEP_LOGS_DAYS=30           # run logs older than this get deleted
 FIX_OWNERSHIP=1             # chown the inbox to $MUSIC_USER before tagging
 ABORT_ON_TAG_FAILURE=1      # 0 = import anyway if whatlastgenre errors out
@@ -147,13 +153,18 @@ took() {
 # audio files (tracks), distinct directories holding them (albums) and the
 # bytes they occupy. Every figure in the summary is a delta between two of
 # these snapshots, so nothing has to be parsed out of rclone or beets output.
+# survey [dir] - the inbox unless told otherwise; a missing dir is all zeros.
 survey() {
-    local pattern=() ext
+    local dir="${1-$INBOX}" pattern=() ext
+    if [[ ! -d "$dir" ]]; then
+        echo "0 0 0"
+        return 0
+    fi
     for ext in "${AUDIO_EXT[@]}"; do
         pattern+=(-iname "*.$ext" -o)
     done
     unset 'pattern[-1]'
-    find "$INBOX" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
+    find "$dir" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
         awk -F'\t' '
             { tracks++; bytes += $1; if (!($2 in seen)) { seen[$2]; albums++ } }
             END { printf "%.0f %.0f %.0f\n", tracks, albums, bytes }'
@@ -376,6 +387,29 @@ scrub_tags() {
     fi
 }
 
+# discard_settings - print "<log>\t<dest>" when the beets config loads and
+# enables discard_weak, and nothing when it does not. The defaults are the
+# plugin's own: an unset `log` is <beets config dir>/discarded.log, an unset
+# `dest` means albums are deleted outright.
+discard_settings() {
+    as_music_user "$PYTHON" - <<'PY'
+import os
+import beets
+
+c = beets.config
+d = c["discard_weak"]
+
+def get(key, default):
+    return d[key].get() if d[key].exists() else default
+
+plugins = c["plugins"].as_str_seq() if c["plugins"].exists() else []
+if "discard_weak" in plugins and get("enabled", False):
+    log = get("log", "") or os.path.join(c.config_dir(), "discarded.log")
+    print("%s\t%s" % (os.path.expanduser(log),
+                      os.path.expanduser(get("dest", "") or "")))
+PY
+}
+
 scan() {
     local container="$1"; shift
     if (( DRY_RUN )); then
@@ -444,6 +478,22 @@ if (( ! wlg_ok )); then
     warn "whatlastgenre failed - importing anyway, genres may be missing"
 fi
 
+# What discard_weak does during the import is measured the way the inbox is:
+# its log's size and its dest's contents now, compared with after the import.
+discard_log=""
+discard_dest=""
+if discard_conf="$(discard_settings)"; then
+    IFS=$'\t' read -r discard_log discard_dest <<< "$discard_conf" || true
+else
+    warn "could not read discard_weak's settings from the beets config -" \
+         "its discards will be counted as imported"
+fi
+if [[ -n "$discard_log" ]]; then
+    discard_offset="$(stat -c %s -- "$discard_log" 2>/dev/null || echo 0)"
+    read -r dest_tracks _ dest_bytes < <(survey "$discard_dest")
+    log "discard_weak is on - log $discard_log, dest ${discard_dest:-(none: deletes outright)}"
+fi
+
 log "Importing into beets ..."
 t0=$SECONDS
 # Pre-created and chowned so beets can append to it as $MUSIC_USER even when
@@ -475,9 +525,43 @@ fi
 # count still reflects what beets consumed.
 read -r after after_albums after_bytes < <(survey)
 imported=$(( before - after ))
-metric "imported" "$imported" \
-    "$(( before_albums - after_albums ))" \
-    "$(( before_bytes - after_bytes ))"
+imported_albums=$(( before_albums - after_albums ))
+imported_bytes=$(( before_bytes - after_bytes ))
+
+# Everything discard_weak moved out also left the inbox, so it comes off the
+# imported figures. Albums from its log (one line per album); tracks and
+# bytes from what arrived in its dest, which a deletion never reaches.
+if [[ -n "$discard_log" && -f "$discard_log" ]]; then
+    discard_lines="$(tail -c "+$(( discard_offset + 1 ))" -- "$discard_log")"
+    discarded_albums="$(grep -c -v '^would-' <<< "$discard_lines" || true)"
+    would_albums="$(grep -c '^would-' <<< "$discard_lines" || true)"
+    [[ -n "$discard_lines" ]] || discarded_albums=0
+    if (( discarded_albums )); then
+        read -r dest_tracks_after _ dest_bytes_after < <(survey "$discard_dest")
+        discarded=$(( dest_tracks_after - dest_tracks ))
+        discarded_bytes=$(( dest_bytes_after - dest_bytes ))
+        # Clamped: a dest pruned by hand during the run would go negative.
+        (( discarded > 0 )) || discarded=0
+        (( discarded_bytes > 0 )) || discarded_bytes=0
+        metric "discarded" "$discarded" "$discarded_albums" "$discarded_bytes"
+        [[ -n "$discard_dest" ]] ||
+            log "  (deleted outright - their tracks are still counted as imported)"
+        imported=$(( imported - discarded ))
+        imported_albums=$(( imported_albums - discarded_albums ))
+        imported_bytes=$(( imported_bytes - discarded_bytes ))
+    fi
+    if (( discarded_albums || would_albums )); then
+        log "discard_weak this run, by verdict (see $discard_log):"
+        while read -r count tag; do
+            log "  $count  $tag"
+        done < <(awk '{ print $1 }' <<< "$discard_lines" | sort | uniq -c)
+    fi
+    if (( would_albums )); then
+        say "discard_weak dry run: would have discarded $would_albums album(s); they are still in $INBOX"
+    fi
+fi
+
+metric "imported" "$imported" "$imported_albums" "$imported_bytes"
 metric "left in inbox" "$after" "$after_albums" "$after_bytes"
 
 if (( PRUNE_EMPTY_DIRS && !DRY_RUN )); then
