@@ -185,6 +185,17 @@ class MiddlewareTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIn("/login", r.headers["location"])
 
+    def test_an_id_too_big_for_sqlite_is_a_400_not_a_500(self):
+        # Any path or query id is a Python int; one past SQLite's 64-bit
+        # INTEGER raises OverflowError at the bind, app-wide.
+        big = "9" * 25
+        for path in (f"/ui/artists/{big}", f"/ui/albums/{big}/tracks",
+                     f"/artists/{big}"):
+            with self.subTest(path=path):
+                r = self.client.get(path, headers=_HEADERS,
+                                    follow_redirects=False)
+                self.assertEqual(r.status_code, 400)
+
     def test_non_ascii_api_key_denied_not_500(self):
         # Header values can carry latin-1 bytes; the key comparison must deny
         # them, not crash the middleware with a TypeError.
