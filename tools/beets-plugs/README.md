@@ -279,3 +279,50 @@ Each record carries `self_ms` (its own time minus its children's on the same
 thread) and `parent`, so nested spans are never double-counted; the full record
 schema, the known gaps in coverage, and the throughput questions this was built to
 answer are in `docs/handoff-2026-09-18-beets-side-throughput.md`.
+
+## Running `autotag.sh` automatically
+
+`autotag.sh` moves PN uploads into the inbox, genre-tags them and imports them.
+`systemd/autotag.timer` checks every 15 minutes, and `autotag-gate.sh` (the
+service's `ExecCondition=`) decides whether the check becomes a run:
+
+- **run** once `AUTOTAG_THRESHOLD_GB` GiB (default 50) is waiting in the upload
+  directory, or once a file has waited `AUTOTAG_MAX_WAIT_H` hours (default 24,
+  `0` = off) *and* no run has started for as long — so a file rclone can never
+  move does not start a run on every tick;
+- **skip** otherwise, or while a run (timer or by hand) holds the lock. A skip
+  is not a failure; a malformed setting exits 255 and marks the unit failed.
+
+Runs never overlap: a tick during a run joins that run's start job. Only the
+upload directory is measured, not the inbox — albums beets skipped stay there
+for good and would otherwise re-trigger runs. `.pn-ship+...` folders (albums
+still being uploaded) are excluded from both the measurement and the rclone move.
+
+### Installing
+
+The units assume the scripts live in `/home/debian/beets/autotag/`
+(`autotag.sh`, `autotag-gate.sh`, `scrub-pn-tag.py`) — adjust
+`WorkingDirectory=`, `ExecCondition=` and `ExecStart=` if not. Run logs land in
+`WorkingDirectory=`.
+
+    sudo install -m 0755 autotag.sh autotag-gate.sh /home/debian/beets/autotag/
+    sudo install -m 0644 systemd/autotag.service systemd/autotag.timer /etc/systemd/system/
+    sudo install -m 0644 systemd/autotag.default /etc/default/autotag
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now autotag.timer
+
+Thresholds live in `/etc/default/autotag` and are re-read on every start — no
+reload needed.
+
+### Operating it
+
+    systemctl list-timers autotag.timer          # next check
+    journalctl -u autotag -o cat | grep gate     # every decision, with the numbers
+    journalctl -u autotag -f                     # follow a run
+    sudo systemctl start autotag                 # check now (still gated)
+    sudo /home/debian/beets/autotag/autotag.sh   # run now, ungated
+    sudo systemctl stop autotag                  # SIGTERM the run in progress
+    sudo systemctl disable --now autotag.timer   # back to manual only
+
+A manual `autotag.sh` takes the same lock, so it and the timer cannot run
+together, and it counts as the last run for the max-wait rule.

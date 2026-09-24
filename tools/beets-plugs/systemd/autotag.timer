@@ -1,0 +1,11 @@
+# Checks every 15 minutes. A tick while a run is still going joins that run's
+# start job instead of starting a second one, so runs never overlap.
+[Unit]
+Description=Check for waiting PN uploads every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

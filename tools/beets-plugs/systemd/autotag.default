@@ -1,0 +1,16 @@
+# /etc/default/autotag - read by autotag.service on every start, so an edit
+# takes effect from the next timer tick without a daemon-reload.
+
+# Run once this many GiB (1024^3 bytes) are waiting in the upload directory.
+# Decimals are fine.
+AUTOTAG_THRESHOLD_GB=50
+
+# Run anyway once a file has waited this many hours and no run has started
+# for as long, so a small batch is not stranded under the threshold.
+# 0 turns the rule off. Whole hours.
+AUTOTAG_MAX_WAIT_H=24
+
+# These must match UPLOAD_DIR, LOCK_FILE and STAMP_FILE in autotag.sh.
+#AUTOTAG_UPLOAD_DIR=/mnt/upload/pnpipeline/uploads
+#AUTOTAG_LOCK_FILE=/run/lock/autotag.lock
+#AUTOTAG_STAMP_FILE=/var/lib/autotag/last-run

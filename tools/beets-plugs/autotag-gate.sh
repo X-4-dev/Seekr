@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+#
+# autotag-gate.sh - decide whether enough upload is waiting to be worth an
+#                   autotag.sh run. Meant for systemd's ExecCondition=.
+#
+# Usage: autotag-gate.sh [-h]
+#
+# Exit 0 = run autotag now, 1 = skip this tick, 255 = misconfigured (systemd
+# marks the unit failed instead of quietly skipping). Settings come from the
+# environment - the unit loads them from /etc/default/autotag:
+#
+#   AUTOTAG_THRESHOLD_GB   run once this many GiB are waiting        (50)
+#   AUTOTAG_MAX_WAIT_H     run anyway once a file has waited this many
+#                          hours and no run has started for as long;
+#                          0 turns the rule off                       (24)
+#   AUTOTAG_UPLOAD_DIR     must match UPLOAD_DIR in autotag.sh
+#   AUTOTAG_LOCK_FILE      must match LOCK_FILE in autotag.sh
+#   AUTOTAG_STAMP_FILE     must match STAMP_FILE in autotag.sh
+
+set -uo pipefail
+
+THRESHOLD_GB="${AUTOTAG_THRESHOLD_GB:-50}"
+MAX_WAIT_H="${AUTOTAG_MAX_WAIT_H:-24}"
+UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads}"
+LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
+STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
+
+case "${1:-}" in
+    -h|--help) sed -n '3,19p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    '') ;;
+    *) echo "unknown argument: $1" >&2; exit 255 ;;
+esac
+
+say()  { printf 'autotag-gate: %s\n' "$*"; }
+fail() { say "ERROR $*" >&2; exit 255; }
+go()   { say "$* - run"; exit 0; }
+skip() { say "$* - skip"; exit 1; }
+
+[[ "$THRESHOLD_GB" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+    fail "AUTOTAG_THRESHOLD_GB must be a number of GiB, got '$THRESHOLD_GB'"
+[[ "$MAX_WAIT_H" =~ ^[0-9]+$ ]] ||
+    fail "AUTOTAG_MAX_WAIT_H must be whole hours, got '$MAX_WAIT_H'"
+[[ -d "$UPLOAD_DIR" ]] || fail "upload directory does not exist: $UPLOAD_DIR"
+
+# A run started by hand holds the lock too. Starting the service then would
+# only have autotag.sh die on the lock and the unit read as failed. flock(1)
+# opens without truncating, so this does not disturb the holder.
+if [[ -e "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+    skip "a run is already in progress"
+fi
+
+# One pass: total bytes, file count and the oldest ctime. ctime, not mtime -
+# WinSCP keeps the source mtime, so only ctime says when a file arrived here.
+# `.pn-ship+...` folders are uploads still in flight; autotag.sh leaves them
+# alone, so they must not count towards the threshold either.
+read -r bytes files oldest < <(
+    find "$UPLOAD_DIR" -name '.pn-ship+*' -prune -o -type f -printf '%s %C@\n' |
+        awk '{ b += $1; n++; t = int($2); if (!m || t < m) m = t }
+             END { print b+0, n+0, m+0 }')
+
+now=$(date +%s)
+gib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1024^3 }')
+age_h=$(( files ? (now - oldest) / 3600 : 0 ))
+state="$gib GiB in $files file(s) waiting, oldest ${age_h}h (threshold $THRESHOLD_GB GiB, max wait ${MAX_WAIT_H}h)"
+
+(( files )) || skip "$state"
+
+awk -v b="$bytes" -v t="$THRESHOLD_GB" 'BEGIN { exit !(b >= t * 1024^3) }' &&
+    go "$state"
+
+# The max-wait rule needs both halves. A file rclone can never move (a name
+# too long, a permission) stays old for ever; without the last-run check it
+# would start a full run on every tick.
+if (( MAX_WAIT_H > 0 )); then
+    limit=$(( MAX_WAIT_H * 3600 ))
+    last=0
+    [[ -e "$STAMP_FILE" ]] && last=$(stat -c %Y -- "$STAMP_FILE")
+    if (( now - oldest >= limit && now - last >= limit )); then
+        since=never
+        (( last )) && since="$(( (now - last) / 3600 ))h ago"
+        go "$state; last run $since"
+    fi
+fi
+
+skip "$state"

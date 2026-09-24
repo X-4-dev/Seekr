@@ -24,12 +24,23 @@ INBOX="/mnt/data/uploaded_music"
 LOG_DIR="$PWD"
 LOCK_FILE="/run/lock/autotag.lock"
 
+# Touched each time a real run gets the lock. autotag-gate.sh reads it so its
+# max-wait rule fires at most once per window instead of every timer tick.
+STAMP_FILE="/var/lib/autotag/last-run"
+
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
 # sitting in $INBOX. rclone deletes each source file only after verifying
-# its copy; --min-age leaves files alone that may still be uploading.
+# its copy.
+#
+# --min-age does NOT protect an album mid-upload: WinSCP keeps the source
+# mtime, so a file is as old as it was on the PN box. What does protect it is
+# the PN ship uploading each album into a hidden `.pn-ship+...` sibling and
+# renaming it into place once verified - so that temp must be excluded, or
+# rclone moves the finished half of an album out from under the upload.
 UPLOAD_DIR="/mnt/upload/pnpipeline/uploads/"
-RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m)
+RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m
+             --exclude '.pn-ship+*/**')
 
 # The directory this script lives in, which stays put no matter what working
 # directory cron or systemd hands you.
@@ -173,6 +184,17 @@ command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
 
 [[ -d "$SKIP_LOG_DIR" ]] || die "skip log directory does not exist: $SKIP_LOG_DIR"
 
+# One run at a time - two concurrent beets imports will fight over the db.
+# Taken before anything below touches a file: a second start used to create
+# its own run log and truncate the running job's skipped.log before it died.
+exec 9>"$LOCK_FILE"
+flock -n 9 || die "another run is already in progress"
+
+if (( ! DRY_RUN )); then
+    install -d -m 0755 "$(dirname -- "$STAMP_FILE")"
+    touch -- "$STAMP_FILE"
+fi
+
 RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 
 install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
@@ -183,10 +205,6 @@ exec > >(tee -a "$RUN_LOG") 2>&1
 # $MUSIC_USER even when $SKIP_LOG_DIR itself belongs to root.
 SKIPPED_LOG="$SKIP_LOG_DIR/skipped.log"
 install -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0644 /dev/null "$SKIPPED_LOG"
-
-# One run at a time - two concurrent beets imports will fight over the db.
-exec 9>"$LOCK_FILE"
-flock -n 9 || die "another run is already in progress"
 
 # Run a command as the music user with a sane HOME, so beets, whatlastgenre
 # and rclone find their config instead of looking in /root.
