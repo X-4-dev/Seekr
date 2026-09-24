@@ -34,13 +34,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import db as dbmod                                    # noqa: E402
-from webauth import ROLE_ADMIN, hash_password         # noqa: E402
+from webauth import ROLE_ADMIN, ROLE_DOWNLOADER, hash_password  # noqa: E402
 
 USERNAME = "admin"
 PASSWORD = "test-password"
 ARTIST = "Portishead"
 ALBUM_REL = "Portishead/Dummy (1994)"
 TRACKS = ["01 Mysterons.wav", "02 Sour Times.wav", "03 Strangers.wav"]
+DL_USERNAME = "dl"
+# Albums 2 and 3 are short: the v2 checks (test_player_v2.py) wait on
+# `ended` to drive loop and auto-continue, and 30 s tracks would make each of
+# those checks take minutes.
+SHORT_S = 4.0
 
 
 def make_wav(path: Path, seconds: float = 30.0, freq: float = 220.0) -> None:
@@ -57,6 +62,27 @@ def make_wav(path: Path, seconds: float = 30.0, freq: float = 220.0) -> None:
             struct.pack("<h", int(12000 * math.sin(2 * math.pi * freq * i / rate)))
             for i in range(int(rate * seconds))
         ))
+
+
+def add_short_album(d, music: Path, artist_id: int, artist_name: str,
+                    title: str, year: int, rel: str,
+                    names: list[str]) -> int:
+    """An owned, scanned and indexed album of SHORT_S-second WAVs."""
+    rows = d.upsert_local_albums(artist_id, [
+        {"title": title, "year": year, "path": rel, "release_type": "Album"}])
+    album_id = rows[0]["id"]
+    d.set_owned_bulk([(album_id, rel)])
+    files = []
+    for i, name in enumerate(names):
+        path = music / rel / name
+        make_wav(path, seconds=SHORT_S, freq=330.0 + 90 * i)
+        st = path.stat()
+        files.append((name, st.st_size, st.st_mtime))
+    d.set_album_files_bulk([(album_id, files)])
+    d.set_album_track_tags_bulk([(album_id, [
+        (name, Path(name).stem[3:], artist_name, 1, i + 1, int(SHORT_S))
+        for i, name in enumerate(names)])])
+    return album_id
 
 
 def main(scratch: Path) -> int:
@@ -96,6 +122,23 @@ def main(scratch: Path) -> int:
         (TRACKS[2], "Strangers", ARTIST, 1, 3, 30),
     ])])
 
+    # Player v2 (spec 2026-09-24): a second album by the same artist, so
+    # auto-continue has a "next by year"; a similar artist with one album,
+    # so it has somewhere to go when the discography runs out; and a
+    # downloader, because a save that 403s for non-admins is the bug class
+    # this player has shipped before.
+    second = add_short_album(d, music, artist_id, ARTIST, "Portishead", 1997,
+                             "Portishead/Portishead (1997)",
+                             ["01 Cowboys.wav", "02 All Mine.wav"])
+    other_id, _ = d.add_local_artist("Massive Attack")
+    third = add_short_album(d, music, other_id, "Massive Attack", "Mezzanine",
+                            1998, "Massive Attack/Mezzanine (1998)",
+                            ["01 Angel.wav", "02 Teardrop.wav"])
+    d.replace_artist_similar(artist_id,
+                             [{"name": "Massive Attack", "mbid": None}])
+    d.create_user(DL_USERNAME, hash_password(PASSWORD), ROLE_DOWNLOADER,
+                  "Downie")
+
     # A DB-override setting, which beats the env var -- see the verify skill.
     d.set_setting("config.SEEKR_MUSIC_ROOT", str(music))
 
@@ -104,6 +147,8 @@ def main(scratch: Path) -> int:
     print(f"artist_id : {artist_id}")
     print(f"album_id  : {album_id}")
     print(f"login     : {USERNAME} / {PASSWORD}")
+    print(f"album ids : {album_id} Dummy, {second} Portishead, {third} Mezzanine")
+    print(f"downloader: {DL_USERNAME} / {PASSWORD}")
     return 0
 
 
