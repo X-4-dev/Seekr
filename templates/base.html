@@ -29,6 +29,18 @@
    is done in JS instead, scoped to boosted requests only. #}
 <body hx-boost="true"{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <script>
+    // htmx's Back cache (localStorage "htmx-history-cache") used to hold
+    // snapshots of <body>; #page is the history element now (see <main>),
+    // and restoring an old whole-body snapshot INTO #page would nest a
+    // second topbar and player inside it. Drop those snapshots once. The
+    // marker names the history-element change, so bump it if that changes.
+    try {
+      if (localStorage.getItem("seekr.history-elt") !== "page") {
+        localStorage.removeItem("htmx-history-cache");
+        localStorage.setItem("seekr.history-elt", "page");
+      }
+    } catch (e) { /* storage blocked: htmx then has no cache either */ }
+
     // Boosted navigation swaps #page, and ONLY #page.
     //
     // This cannot be done with hx-target/hx-select on <body>, tempting as
@@ -173,6 +185,12 @@
         <div id="topsearch-results" class="search-panel" aria-live="polite"
              hidden></div>
       </form>
+      {# Brings back a player the user closed (spec 2026-09-24 §5.1).
+         Outside #player because it reveals it, and outside #topnav so it
+         stays one click away when the nav collapses behind the menu button.
+         player.js owns its hidden state. #}
+      <button type="button" id="player-reopen" class="player-reopen"
+              hidden>Now playing</button>
       {# Compact-bar disclosure. Below the nav's wrap point the full bar is
          three rows, which is why it goes static there; collapsing the nav
          behind this button makes it one row again so it can stay sticky.
@@ -186,9 +204,10 @@
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
         {# One entry for the whole pipeline. Wanted and Activity described the
            same queue from two ends and neither knew about the other; Queue is
-           the join, and the import *log* is a link from it rather than a
-           top-level slot of its own. #}
-        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active in ['queue', 'imports'] else '' }}">Queue</a>{% endif %}
+           the join. The import *log* is linked from it, and has its own entry
+           (Activity) in the Import menu -- it is checked too often to live
+           only behind Queue. #}
+        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active == 'queue' else '' }}">Queue</a>{% endif %}
         {# Every "find more music" surface sits behind one disclosure — the
            sources that pull artists in, plus Discover, which is where you go
            looking for the next thing to import. Flat, the admin row ran to 11
@@ -197,11 +216,14 @@
            more descriptive here than they were in the row, since the menu has
            the width to spare, and the entries are alphabetical so a growing
            list stays scannable. #}
-        {% if can_add or can_lastfm or can_spotify or can_recommendations %}
-        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify', 'thin-artists'] %}
+        {% if can_add or can_lastfm or can_spotify or can_recommendations or can_imports %}
+        {% set import_active = nav_active in ['imports', 'add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify', 'thin-artists'] %}
         <details class="nav-group">
           <summary class="{{ 'active' if import_active else '' }}">Import</summary>
           <div class="nav-group__menu">
+            {# First, because it is the one checked constantly: before it had
+               a slot it was three clicks away, through the Queue page. #}
+            {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
             {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add artist</a>{% endif %}
             {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
             {% if can_wanted %}<a href="/ui/thin-artists" class="{{ 'active' if nav_active == 'thin-artists' else '' }}">Fill discographies</a>{% endif %}
@@ -244,8 +266,13 @@
     </div>
   </header>
   {# id="page" is the swap target: everything outside it — the topbar and
-     the player below — survives a content swap untouched. #}
-  <main class="container" id="page">
+     the player below — survives a content swap untouched.
+
+     hx-history-elt makes it the history element too. Without one, htmx
+     snapshots and restores <body> on Back: the restore swapped in a stale
+     copy of the player, a new <audio> with no source, so the music stopped
+     and player.js was left holding the detached originals. #}
+  <main class="container" id="page" hx-history-elt>
     {% block content %}{% endblock %}
   </main>
   {# Outside <main> on purpose. The <audio> used to live inside each tracks
@@ -267,10 +294,47 @@
           setTimeout(function () { bar.classList.remove("on", "done"); }, 280);
         }
       }
-      document.body.addEventListener("htmx:beforeRequest", start);
+      // On document, not body: it runs after every body-level listener, so
+      // it sees a request a page script cancelled there (the Queue page
+      // declines its own refresh while the list is busy). htmx 1.9 sends no
+      // htmx:afterRequest for a cancelled request, so a bar started for one
+      // never stopped, and the count it left kept every later bar lit.
+      document.addEventListener("htmx:beforeRequest", function (e) {
+        if (!e.defaultPrevented) start();
+      });
       document.body.addEventListener("htmx:afterRequest", stop);
       document.body.addEventListener("htmx:sendError", stop);
       document.body.addEventListener("htmx:timeout", stop);
+    })();
+
+    // A background tab does not poll. Every `hx-trigger="every Ns"` panel
+    // used to keep asking while nobody could see it -- the Downloader's 5 s
+    // status poll calls each fleet worker over the tailnet, per open tab.
+    // A poll tick reaches htmx:confirm with no triggering event (a click or
+    // a custom event has one), which is what tells it apart; cancelling
+    // there comes before htmx:beforeRequest, so the load bar never starts.
+    // Coming back, each panel that skipped a tick is fetched once at once,
+    // rather than showing data up to one full interval stale.
+    (function () {
+      var missed = [];
+      document.body.addEventListener("htmx:confirm", function (e) {
+        var elt = e.detail && e.detail.elt;
+        if (!document.hidden || !elt || e.detail.triggeringEvent) return;
+        if (!/\bevery\b/.test(elt.getAttribute("hx-trigger") || "")) return;
+        e.preventDefault();
+        if (missed.indexOf(elt) === -1) missed.push(elt);
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden || !window.htmx) return;
+        var due = missed;
+        missed = [];
+        due.forEach(function (elt) {
+          var url = elt.getAttribute("hx-get");
+          if (url && document.body.contains(elt)) {
+            htmx.ajax("GET", url, {source: elt});
+          }
+        });
+      });
     })();
 
     // Tracks toggle: a "tracks" button loads its panel on first click and

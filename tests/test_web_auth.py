@@ -593,6 +593,55 @@ class PlayerQueueAccessTest(unittest.TestCase):
             can_access(ROLE_DOWNLOADER, "POST", "/ui/player/queue"))
 
 
+class PlayerStateAccessTest(unittest.TestCase):
+    """The per-user queue (spec 2026-09-24 §4). Every role that can play
+    must be able to save, or the player 403s for exactly the users the
+    admin never tests as -- the GET /ui/partials/search class of bug."""
+
+    def test_every_playing_role_may_load_and_save(self):
+        for role in (ROLE_DOWNLOADER, ROLE_USER):
+            with self.subTest(role=role):
+                self.assertTrue(can_access(role, "GET", "/ui/player/state"))
+                self.assertTrue(can_access(role, "POST", "/ui/player/state"))
+                self.assertTrue(
+                    can_access(role, "POST", "/ui/player/position"))
+
+    def test_the_position_route_is_write_only(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/player/position"))
+
+    def test_an_unknown_role_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/player/state"))
+        self.assertFalse(can_access("nobody", "POST", "/ui/player/state"))
+
+
+class UserControlsReachTheirRoutesTest(unittest.TestCase):
+    """Controls the templates show the "user" group, whose routes were
+    missing from its allowlist -- every click was refused with a 403. Found
+    by tests/test_role_partials.py ("Want popular") and by reading the
+    importers' ambiguous-name results. None grants more than the group
+    already has: "Want all missing" and "Add artist" are on its list."""
+
+    GRANTED = (
+        ("POST", "/ui/artists/7/wanted-popular"),       # Want popular
+        ("POST", "/ui/imports/add-candidate"),          # one-click add
+        ("POST", "/ui/imports/dismiss-candidate"),      # ...Hide
+        # The poll the one-click add starts. Without it every Add would be
+        # followed by a 403 every 2 s -- enough for CrowdSec's http-probing.
+        ("GET", "/ui/partials/ambiguous-add-status"),
+    )
+
+    def test_the_user_group_may_use_them(self):
+        for method, path in self.GRANTED:
+            with self.subTest(path=path):
+                self.assertTrue(can_access(ROLE_USER, method, path))
+
+    def test_a_downloader_still_may_not(self):
+        for method, path in self.GRANTED:
+            with self.subTest(path=path):
+                self.assertFalse(can_access(ROLE_DOWNLOADER, method, path))
+
+
 class TopbarSearchAccessTest(unittest.TestCase):
     """A pre-existing gap, closed with the Tracks section.
 

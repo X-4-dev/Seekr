@@ -178,6 +178,9 @@
   <button class="button-link ghost" type="button" data-seed="artist"
           title="Play this discography in a random order"
           data-artist-id="{{ artist.id }}" data-shuffle="1">Shuffle</button>
+  <button class="button-link ghost" type="button" data-seed="artist"
+          title="Add every owned album by this artist to the end of the queue"
+          data-artist-id="{{ artist.id }}" data-enqueue="1">Queue all</button>
   <button class="button-link ghost" type="button"
           title="Download every owned album with a known location as one ZIP"
           hx-get="/ui/artists/{{ artist.id }}/download/preview"

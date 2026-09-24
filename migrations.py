@@ -1995,6 +1995,38 @@ def _m043_album_durations_checked_at(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m044_player_state(conn: sqlite3.Connection) -> None:
+    """The global player's queue, per user (spec 2026-09-24 §4).
+
+    Reverses the v1 music-player non-goal "no server-side queue": v1 was an
+    audition player, and a queue that dies with the tab is the wrong shape
+    for a player people use.
+
+    state_json is OPAQUE client state -- the queue, its index, the loop mode
+    and whether the player is closed. Nothing queries into it and nothing
+    joins it, which is why it is a blob and not a player_queue_items table.
+    position_s has its own column because it is written far more often than
+    the rest (a heartbeat while playing). revision counts queue saves; a
+    position save carries the revision it belongs to and is ignored when it
+    is stale, so an old tab cannot write its index into a newer queue.
+
+    ON DELETE CASCADE: foreign_keys is on for every connection (db.py
+    _connect), so deleting a user drops their queue.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS player_state (
+            user_id     INTEGER PRIMARY KEY
+                        REFERENCES users(id) ON DELETE CASCADE,
+            state_json  TEXT    NOT NULL,
+            position_s  REAL    NOT NULL DEFAULT 0,
+            revision    INTEGER NOT NULL DEFAULT 0,
+            updated_at  TEXT    NOT NULL
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2042,6 +2074,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("041_album_track_tags", _m041_album_track_tags, False),
     ("042_track_search", _m042_track_search, False),
     ("043_album_durations_checked_at", _m043_album_durations_checked_at, False),
+    ("044_player_state", _m044_player_state, False),
 ]
 
 

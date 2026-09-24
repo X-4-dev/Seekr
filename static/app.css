@@ -1814,8 +1814,14 @@ button.listen-track.playing::before { content: "▶ "; }
 
 /* ---------- The global player ----------
    Fixed to the bottom and outside #page, so a content swap never touches
-   it. body gets matching bottom padding only while it is visible, or the
-   last table row would sit underneath it. */
+   it. Two modes on ONE markup (.player--mini toggles):
+
+   FULL  a bar capped to the content column (--maxw) and centred, so it
+         lines up with the panels above it instead of spanning the viewport.
+   MINI  a card in the bottom-right corner.
+
+   body gets bottom padding only where the player would otherwise cover
+   the last rows of the page. */
 
 .player {
   position: fixed;
@@ -1823,27 +1829,78 @@ button.listen-track.playing::before { content: "▶ "; }
   right: 0;
   bottom: 0;
   z-index: 40;
+  max-width: var(--maxw);
+  /* Auto margins centre a fixed box that is pinned to both edges. */
+  margin: 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 15rem) auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 15rem) auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 0.9rem;
   padding: 0.5rem 1rem;
   background: var(--panel, #171613);
-  border-top: 1px solid var(--line, #2a2823);
+  border: 1px solid var(--line, #2a2823);
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
   box-shadow: 0 -6px 18px rgb(0 0 0 / 35%);
 }
 .player[hidden] { display: none; }
-body:has(.player:not([hidden])) { padding-bottom: 5.2rem; }
+body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
+
+.player .icon {
+  display: block;
+  width: 1.15em;
+  height: 1.15em;
+  fill: currentColor;
+}
+/* SVG elements do not reliably honour [hidden] from the UA stylesheet, and
+   SVGElement has no .hidden property -- player.js toggles the ATTRIBUTE,
+   and this rule is what makes it mean something. */
+.player .icon[hidden] { display: none; }
+
+/* The base `button` rule is a gold gradient slab (see the top of this
+   file), and v1 never overrode it here: `.ghost` is only styled inside
+   .controls, .modal, .nav-group__menu and .album-filter. Every transport
+   button was a primary-action slab, which is most of why the bar looked
+   bolted on. Quiet icon buttons instead; play/pause keeps the accent. */
+.player button.ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.35rem 0.45rem;
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  transform: none;
+}
+.player button.ghost:hover { color: var(--fg); filter: none; transform: none; }
+.player button.ghost:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 1px;
+}
+.player #player-toggle { color: var(--gold-2); font-size: 1.2rem; }
+.player__loop.on { color: var(--gold-2); }
+/* Range inputs are otherwise the browser's default blue, the one cold
+   colour on a gold-on-dark page. */
+.player input[type="range"] { accent-color: var(--gold-2); }
+/* gap, because inline-flex drops the whitespace between "Queue" and
+   its count -- it read "Queue3". */
+#player-queue-toggle { font-size: 0.82rem; gap: 0.35em; }
 
 .player__now { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
 .player__art {
   width: 48px;
   height: 48px;
   flex: none;
+  /* background-COLOR, not the `background` shorthand: the shorthand reset
+     background-size and background-position to their initials, so the cover
+     drew at natural size from its top-left corner -- a crop, not the
+     cover. */
+  background-color: var(--line, #2a2823);
   background-size: cover;
   background-position: center;
   border-radius: 3px;
-  background: var(--line, #2a2823);
 }
 .player__meta { min-width: 0; }
 /* Both lines clip rather than wrap: the bar is one row high and a long
@@ -1857,22 +1914,23 @@ body:has(.player:not([hidden])) { padding-bottom: 5.2rem; }
 .player__title { font-size: 0.9rem; }
 .player__sub { font-size: 0.78rem; }
 
-.player__controls { display: flex; align-items: center; gap: 0.25rem; }
-.player__controls button {
-  font-size: 1rem;
-  line-height: 1;
-  padding: 0.3rem 0.5rem;
-}
-.player__seek { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+.player__controls { display: flex; align-items: center; gap: 0.15rem; }
+.player__seek { display: flex; align-items: center; gap: 0.6rem; min-width: 0;
+  /* Its times and slider change every second while playing; containment
+     keeps that layout inside this box instead of the whole page. Layout
+     only: paint containment clips to the box, and cut a pixel off the
+     slider's keyboard focus ring wherever it reached the edge. */
+  contain: layout; }
 .player__seek input[type="range"] { flex: 1; min-width: 4rem; }
 .player__seek span { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .player__right { display: flex; align-items: center; gap: 0.7rem; }
 .player__right input[type="range"] { width: 5rem; }
+.player__window { display: flex; align-items: center; gap: 0.1rem; }
 
 .player__queue {
   grid-column: 1 / -1;
   margin: 0.4rem 0 0;
-  padding: 0.4rem 0 0 1.4rem;
+  padding: 0.4rem 0 0;
   max-height: 14rem;
   overflow-y: auto;
   border-top: 1px solid var(--line, #2a2823);
@@ -1880,7 +1938,19 @@ body:has(.player:not([hidden])) { padding-bottom: 5.2rem; }
   font-size: 0.82rem;
 }
 .player__queue[hidden] { display: none; }
-.player__queue-item { padding: 0.1rem 0; }
+.player__queue ol { margin: 0; padding: 0 0 0 1.4rem; }
+.player__queue-head {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  padding: 0 0 0.3rem;
+  font-family: var(--sans);
+}
+.player__queue-head [hidden] { display: none; }
+.player__queue-item { padding: 0.1rem 0;
+  /* A queue can hold 2,000 entries in a 14rem scroll box: rows out of
+     view are not rendered. The intrinsic size keeps the scrollbar honest. */
+  content-visibility: auto; contain-intrinsic-size: auto 1.35rem; }
 .player__queue-item.on > .player__queue-play { color: var(--gold-2); }
 .player__queue-drop { float: right; }
 .player__note {
@@ -1890,20 +1960,107 @@ body:has(.player:not([hidden])) { padding-bottom: 5.2rem; }
   color: var(--gold-2);
 }
 .player__note[hidden] { display: none; }
+/* No queue, but something to say (a failed load, "nothing playable"):
+   the bar shows the note alone. */
+.player--note-only > :not(.player__note) { display: none; }
+.player--note-only .player__note { margin: 0; cursor: pointer; }
 
-/* Below the nav's wrap point the bar becomes art + title + transport only:
-   the seek bar and volume are the first things worth losing, and the same
-   breakpoint the topbar already collapses at keeps the two in step. */
+/* --- mini ---
+   Art + title, play/pause, the window buttons, and the seek bar across the
+   bottom. Everything else is hidden, not removed: one markup, one set of
+   listeners. */
+.player.player--mini {
+  left: auto;
+  right: 1rem;
+  bottom: 1rem;
+  width: 20rem;
+  max-width: calc(100vw - 2rem);
+  margin: 0;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "now controls window"
+    "seek seek seek"
+    "note note note";
+  gap: 0.4rem;
+  padding: 0.55rem 0.6rem 0.5rem;
+  border-bottom: 1px solid var(--line, #2a2823);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+}
+.player--mini .player__now { grid-area: now; }
+.player--mini .player__controls { grid-area: controls; }
+.player--mini .player__window { grid-area: window; }
+.player--mini .player__seek { grid-area: seek; }
+.player--mini .player__note { grid-area: note; }
+.player--mini .player__art { width: 40px; height: 40px; }
+.player--mini #player-prev,
+.player--mini #player-next,
+.player--mini #player-loop,
+.player--mini .player__right,
+.player--mini .player__seek span,
+.player--mini .player__queue { display: none; }
+
+/* The card sits in the right-hand gutter only when the gutter is wider than
+   it: 1080px (--maxw) + 2 x (20rem card + 1rem inset) = 1752px at a 16px
+   root. Below that it covers the content column, so the page gets room to
+   scroll its last rows clear. Custom properties cannot appear in a media
+   query: if --maxw changes, change this number with it. */
+@media (max-width: 1752px) {
+  body:has(.player--mini:not([hidden])) { padding-bottom: 6.5rem; }
+}
+
+/* Below the nav's wrap point the full bar is two rows: art + title with the
+   window buttons, then transport + loop with the queue. One row squeezed
+   the title to a single letter at phone width. The seek bar and volume are
+   the first things worth losing, and the same breakpoint the topbar
+   already collapses at keeps the two in step. The mini card spans the
+   width with a 16px gutter, and keeps its seek bar. */
 @media (max-width: 40rem) {
   .player {
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 0.5rem;
+    grid-template-areas:
+      "now window"
+      "controls right";
+    gap: 0.3rem 0.5rem;
     padding: 0.45rem 0.7rem;
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
   }
+  .player__now { grid-area: now; }
+  .player__controls { grid-area: controls; }
+  .player__right { grid-area: right; }
+  .player__window { grid-area: window; }
   .player__seek,
   .player__right input[type="range"] { display: none; }
-  body:has(.player:not([hidden])) { padding-bottom: 4.4rem; }
+  body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 6.8rem; }
+  .player.player--mini {
+    left: 16px;
+    right: 16px;
+    width: auto;
+    max-width: none;
+    border: 1px solid var(--line, #2a2823);
+    border-radius: 8px;
+  }
+  .player--mini .player__seek { display: flex; }
 }
+
+/* Topbar "Now playing": shown only while a saved queue exists and the
+   player is closed. The base button rule is a gold slab; this is a quiet
+   pill so it reads as state, not a call to action. */
+.player-reopen {
+  flex: none;
+  font: inherit;
+  font-size: 0.82rem;
+  padding: 0.25rem 0.7rem;
+  color: var(--gold-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  box-shadow: none;
+}
+.player-reopen:hover { border-color: var(--gold); filter: none; transform: none; }
+.player-reopen[hidden] { display: none; }
 
 /* ---------- Wanted ---------- */
 
@@ -2677,6 +2834,9 @@ tr.is-disabled:hover { opacity: 1; }
   padding-top: 1.25rem;
   border-top: 1px solid var(--line-soft);
 }
+/* Play similar / Queue similar: spaced like the tracks panel's
+   .listen-actions, or the two read as one phrase. */
+.related__actions { display: flex; gap: 0.9rem; }
 .related__heading {
   font-size: 1rem;
   letter-spacing: 0.02em;
@@ -3107,3 +3267,14 @@ tr.is-disabled:hover { opacity: 1; }
 .genre-cell { display: flex; align-items: center; gap: 0.3rem; }
 .genre-cell[hidden] { display: none; }
 .genre-play { font-size: 0.72rem; line-height: 1; }
+
+/* ---------- Polled content does not re-enter ----------
+   A polled fragment is replaced wholesale on every poll, and an entrance
+   animation on it replays every time: the Downloader's status panel faded and
+   slid in again every 5 s (15 animation starts in 16 s, measured). Content
+   that polls -- and everything inside it -- simply appears. Last in the file
+   on purpose: .env-section and .result declare their entrance with the same
+   specificity. Pseudo-elements are not matched by `*`, so a running badge's
+   pulse (::before) keeps pulsing. */
+[hx-trigger*="every"],
+[hx-trigger*="every"] * { animation: none; }

@@ -26,7 +26,7 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.sessions import SessionMiddleware
@@ -812,6 +812,18 @@ async def lifespan(app: FastAPI):
     global sources
     db.init()
     _seed_admin_from_env(db)
+    # Query-planner statistics, every boot: without them an `artist_id = ? AND
+    # owned = ?` query scans every album with that `owned` (14 s on the
+    # production snapshot). Bounded at 0.6 s there; see
+    # Database.refresh_planner_stats. Non-fatal: a failure leaves the old
+    # plans, slow but correct.
+    try:
+        _t0 = time.monotonic()
+        db.refresh_planner_stats()
+        log.info("planner statistics refreshed in %.1fs",
+                 time.monotonic() - _t0)
+    except Exception:
+        log.exception("planner statistics refresh failed")
     # Prune download-activity rows past the retention window. IP/User-Agent are
     # PII, so this bounds how long they're kept; done at startup (cheap, once)
     # rather than on a timer. Non-fatal — a failure just leaves old rows.
@@ -895,6 +907,44 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(OverflowError)
+async def _number_out_of_range(request, exc):
+    """An id past SQLite's 64-bit INTEGER (/ui/artists/99999999999999999999)
+    is a Python int that fails at the bind with OverflowError -- in every
+    route that looks an id up. It is a malformed request, not a server
+    fault: 400, not 500. Logged, because an OverflowError from the server's
+    own arithmetic (int(inf), a datetime past year 9999) lands here too, and
+    a 400 with no trace would hide it."""
+    # %r: the path is the client's, decoded, and a %0A in it would
+    # otherwise write a forged line into the log.
+    log.warning("400 for OverflowError on %s %r: %s", request.method,
+                request.url.path, exc)
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
+                        content={"detail": "Number out of range"})
+
+
+def _is_htmx_partial(request) -> bool:
+    """An htmx request that swaps a FRAGMENT, not a boosted navigation.
+    hx-boost sends HX-Request and HX-Boosted; a partial sends HX-Request
+    alone. A redirect is right for a navigation and wrong for a partial:
+    htmx follows it and pastes whatever it lands on into the fragment."""
+    return (request.headers.get("HX-Request") == "true"
+            and request.headers.get("HX-Boosted") != "true")
+
+
+def _to_sign_in(request) -> Response:
+    """Send a request that has no (or no longer a) session to /login.
+
+    A navigation gets the 303. An htmx partial gets a 401 with HX-Redirect,
+    which htmx turns into a real navigation: a 303 there made htmx paste
+    the sign-in page into the fragment -- a polling fragment on every
+    poll."""
+    if _is_htmx_partial(request):
+        return Response(status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"HX-Redirect": "/login"})
+    return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+
+
 @app.middleware("http")
 async def _auth_middleware(request, call_next):
     """Gate every request via webauth.auth_outcome.
@@ -913,7 +963,7 @@ async def _auth_middleware(request, call_next):
         provided_key=request.headers.get("X-API-Key", ""),
     )
     if outcome == "login":
-        return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        return _to_sign_in(request)
     if outcome == "deny":
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -945,10 +995,9 @@ async def _auth_middleware(request, call_next):
             != hash_fingerprint(user["password_hash"])
         ):
             request.session.clear()
-            if request.method == "GET" and is_ui_path(path):
-                return RedirectResponse(
-                    "/login", status_code=status.HTTP_303_SEE_OTHER
-                )
+            if _is_htmx_partial(request) or (
+                    request.method == "GET" and is_ui_path(path)):
+                return _to_sign_in(request)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Session revoked"},
@@ -982,7 +1031,16 @@ async def _auth_middleware(request, call_next):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Session revoked"},
             )
-        if request.method == "GET" and is_ui_path(path) and path != "/ui":
+        # A navigation (plain, or boosted -- hx-boost sends HX-Request AND
+        # HX-Boosted) bounces to the Library. An htmx PARTIAL must not:
+        # htmx follows the redirect and swaps a whole Library page into the
+        # fragment's target, and a load-triggered fragment in that page fires
+        # again -- a downloader's Library looped on the status strip ~11
+        # times a second, which CrowdSec's crawl scenario would ban at the
+        # edge. A partial gets the hard 403 below: htmx swaps nothing and
+        # base.html shows its error toast, one request, once.
+        if (request.method == "GET" and is_ui_path(path) and path != "/ui"
+                and not _is_htmx_partial(request)):
             return RedirectResponse("/ui", status_code=status.HTTP_303_SEE_OTHER)
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,

@@ -14,12 +14,13 @@ instead of relying on busy_timeout retries.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Mapping, Optional
+from typing import Iterable, Iterator, Mapping, Optional
 
 import artistmerge
 import artistresolve
@@ -436,6 +437,44 @@ class WorkerIdentityConflict(Exception):
         self.presented = presented
 
 
+def album_year_sort_key(album: Mapping) -> tuple:
+    """The artist page's "year" order: undated last, then year, then title
+    folded with str.lower(), then id so exact ties still have one order.
+
+    Shared with web._ALBUM_SORTS so the player's "next album" can never
+    disagree with the page the operator is looking at. It is Python, not an
+    ORDER BY, on purpose: SQLite's lower() folds ASCII only, so "Émile"
+    would sort before "échec" in SQL and after it on the page.
+    """
+    return (album["year"] is None, album["year"] or 0,
+            (album["title"] or "").lower(), album["id"])
+
+
+# "An owned artist similar to the seed": the identity rule shared by the
+# player's similar seed (queue_tracks) and auto-continue (next_owned_album),
+# and the same one get_owned_similar_artists uses. A neighbour matches when
+# its mbid matches an artist's mb_id OR its folded name matches
+# normalized_name. Expects the candidate artist aliased `ar`; binds the seed
+# artist id TWICE (its neighbour list, then "never the seed itself").
+#
+# EXISTS, not a JOIN onto artist_similar, and not for style: an artist can
+# satisfy BOTH arms (one neighbour row carrying its mbid, another carrying
+# its name) and a join then emits it once per matching row. m018 stores
+# neighbours by NAME, not by id, so the match runs outward from the seed's
+# neighbour list onto whichever artists match.
+_SIMILAR_TO_SEED_SQL = (
+    "EXISTS (SELECT 1 FROM artist_similar sim"
+    "         WHERE sim.artist_id = ?"
+    "           AND ((sim.neighbor_mbid IS NOT NULL"
+    "                 AND sim.neighbor_mbid <> ''"
+    "                 AND ar.mb_id = sim.neighbor_mbid)"
+    "             OR (sim.neighbor_norm <> ''"
+    "                 AND ar.normalized_name ="
+    "                     sim.neighbor_norm)))"
+    " AND ar.id <> ?"
+)
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -585,6 +624,32 @@ class Database:
 
     def init(self) -> None:
         migrations.run(self._connect())
+
+    # Rows ANALYZE samples per index. Bounded so the pass stays cheap however
+    # big the library gets: 0.6 s over 1.27M albums on the production
+    # snapshot. The estimates are approximate by design; all the planner
+    # needs is the ORDER of magnitude between one artist's albums and all the
+    # albums with a given `owned`.
+    _ANALYSIS_LIMIT = 1000
+
+    def refresh_planner_stats(self) -> None:
+        """Gather SQLite query-planner statistics (ANALYZE into sqlite_stat1).
+
+        Without them SQLite cannot tell that `artist_id` is selective and
+        `owned` is not, and picks idx_albums_owned_release_key for any
+        `artist_id = ? AND owned = ?` query -- scanning every album with that
+        owned value. Measured on the production snapshot: 14.3 s for one
+        artist's unowned albums, 488 ms for its owned ones; with statistics,
+        96 ms and 1.3 ms. (owned_album_titles' `+owned` predates this and
+        is the same trap worked around one query at a time.)
+
+        Run at every startup, not once in a migration: a new install
+        migrates an empty database, and statistics gathered then describe
+        nothing; the library grows into the trap afterwards.
+        """
+        with self._tx() as conn:
+            conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
+            conn.execute("ANALYZE")
 
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
@@ -3936,8 +4001,13 @@ class Database:
             ).fetchall()
             return self._hydrate_albums_with_tracks(conn, rows)
 
-    def get_all_wanted_missing(self, with_tracks: bool = True) -> list[dict]:
+    def get_all_wanted_missing(self, with_tracks: bool = True,
+                               artist_id: Optional[int] = None) -> list[dict]:
         """Wanted-but-missing albums across the whole library, grouped-friendly.
+
+        ``artist_id`` narrows it to one artist -- the Queue page loads a
+        group's rows when it is opened -- under exactly the same ordering and
+        blocked-artist guard as the whole list.
 
         Artists are ordered by their manual queue ``priority`` when set, else
         FIFO by when they were first added; each artist's albums follow by their
@@ -3967,6 +4037,7 @@ class Database:
                   -- query through /wanted, so this one line is also what
                   -- keeps a frozen artist out of the download queue.
                   AND NOT {_blocked_predicate('ar')}
+                  {"AND al.artist_id = ?" if artist_id is not None else ""}
                 -- Manual priority (when set) leads, in rank order; otherwise
                 -- FIFO by add date so a newly added artist lands at the back
                 -- of the queue instead of jumping ahead by name. priority is
@@ -3978,6 +4049,7 @@ class Database:
                          artist_added ASC, ar.id ASC,
                          al.added_at ASC, al.year ASC, al.title ASC
                 """,
+                () if artist_id is None else (artist_id,),
             ).fetchall()
             if with_tracks:
                 return self._hydrate_albums_with_tracks(conn, rows)
@@ -5072,30 +5144,10 @@ class Database:
             where.append("g.name = ?")
             params.append(genre)
         elif similar_to is not None:
-            # The same identity rule get_owned_similar_artists uses: a
-            # neighbour is owned when its mbid matches an artist's mb_id OR
-            # its folded name matches normalized_name. m018 stores
-            # neighbours by NAME, not by id, so the match runs outward from
-            # the seed's neighbour list onto whichever artists match.
-            #
-            # EXISTS, not a JOIN onto artist_similar, and not for style: an
-            # artist can satisfy BOTH arms (one neighbour row carrying its
-            # mbid, another carrying its name) and a join then emits that
-            # artist's every track once per matching row. EXISTS is true at
-            # most once per artist, so the queue can't hold duplicates.
-            # `ar` is already joined on al.artist_id, so no second copy of
-            # `artists` is needed either.
-            where.append(
-                "EXISTS (SELECT 1 FROM artist_similar sim"
-                "         WHERE sim.artist_id = ?"
-                "           AND ((sim.neighbor_mbid IS NOT NULL"
-                "                 AND sim.neighbor_mbid <> ''"
-                "                 AND ar.mb_id = sim.neighbor_mbid)"
-                "             OR (sim.neighbor_norm <> ''"
-                "                 AND ar.normalized_name ="
-                "                     sim.neighbor_norm)))"
-            )
-            where.append("ar.id <> ?")      # never the seed artist itself
+            # See _SIMILAR_TO_SEED_SQL for the identity rule and why it is
+            # EXISTS rather than a join. `ar` is already joined on
+            # al.artist_id, so no second copy of `artists` is needed.
+            where.append(_SIMILAR_TO_SEED_SQL)
             params.extend([similar_to, similar_to])
         elif random_albums > 0:
             where.append(
@@ -5136,6 +5188,52 @@ class Database:
         """
         with self._ro() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def next_owned_album(self, album_id: int,
+                         exclude: Iterable[int] = ()) -> Optional[int]:
+        """The owned album auto-continue plays after `album_id` (spec
+        2026-09-24 §2.1), or None when nothing qualifies.
+
+        1. The same artist's next owned album in the artist page's year
+           order (album_year_sort_key -- in Python, see there). No wrap.
+        2. A random owned album by a similar artist, never the anchor's.
+        3. A random owned album.
+
+        `exclude` (the albums the player already holds) and the anchor
+        itself are never returned. An anchor that no longer exists skips
+        straight to step 3.
+        """
+        skip = {int(x) for x in exclude}
+        skip.add(album_id)
+        anchor = self.get_album(album_id)
+        if anchor is not None:
+            key = album_year_sort_key(anchor)
+            later = sorted(
+                (a for a in self.get_albums_for_artist(
+                    anchor["artist_id"], owned_only=True)
+                 if a["id"] not in skip and album_year_sort_key(a) > key),
+                key=album_year_sort_key)
+            if later:
+                return int(later[0]["id"])
+        marks = ",".join("?" * len(skip))
+        with self._ro() as conn:
+            if anchor is not None:
+                row = conn.execute(
+                    "SELECT al.id FROM albums al"
+                    "  JOIN artists ar ON ar.id = al.artist_id"
+                    f" WHERE al.owned = 1 AND al.id NOT IN ({marks})"
+                    f"   AND {_SIMILAR_TO_SEED_SQL}"
+                    " ORDER BY RANDOM() LIMIT 1",
+                    [*skip, anchor["artist_id"], anchor["artist_id"]],
+                ).fetchone()
+                if row is not None:
+                    return int(row[0])
+            row = conn.execute(
+                f"SELECT id FROM albums WHERE owned = 1 AND id NOT IN ({marks})"
+                " ORDER BY RANDOM() LIMIT 1",
+                list(skip),
+            ).fetchone()
+        return int(row[0]) if row is not None else None
 
     def get_album_track_tags_bulk(
         self, album_ids: list[int]
@@ -5504,6 +5602,91 @@ class Database:
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
     # ------------------------------------------------------------------
+    # Player state (m044): one opaque JSON document per user
+    # ------------------------------------------------------------------
+
+    def get_player_state(self, user_id: int) -> Optional[dict]:
+        """The user's saved player state, or None when they have none.
+
+        `state` is None when the stored JSON does not parse -- a corrupt row
+        must read as "nothing saved", never as a 500 on every page load.
+        """
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT state_json, position_s, revision, updated_at "
+                "  FROM player_state WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            state = json.loads(row["state_json"])
+        except ValueError:
+            state = None
+        return {"state": state, "position_s": row["position_s"],
+                "revision": row["revision"], "updated_at": row["updated_at"]}
+
+    def save_player_state(self, user_id: int, state: dict,
+                          position_s: float = 0.0) -> int:
+        """Replace the user's state and return its new revision.
+
+        A queue save always wins -- last write wins across tabs and devices
+        (spec §4.4) -- and always bumps the revision, which is what lets
+        save_player_position refuse a stale tab's heartbeat.
+        """
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO player_state
+                    (user_id, state_json, position_s, revision, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    position_s = excluded.position_s,
+                    revision   = player_state.revision + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, json.dumps(state, separators=(",", ":")),
+                 float(position_s), _now()),
+            )
+            return int(conn.execute(
+                "SELECT revision FROM player_state WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()[0])
+
+    def save_player_position(self, user_id: int, revision: int, index: int,
+                             position_s: float) -> bool:
+        """Write the playing index and position, IF `revision` is current.
+
+        Returns False, writing nothing, when the user has no row, when
+        another save has bumped the revision since the caller last saw it,
+        or when `index` is not a slot in the stored queue. The revision does
+        not move: a position is not a queue change.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT state_json, revision FROM player_state "
+                " WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or row["revision"] != revision:
+                return False
+            try:
+                state = json.loads(row["state_json"])
+            except ValueError:
+                return False
+            if not 0 <= index < len(state.get("queue") or []):
+                return False
+            state["index"] = index
+            conn.execute(
+                "UPDATE player_state SET state_json = ?, position_s = ?, "
+                "       updated_at = ? WHERE user_id = ?",
+                (json.dumps(state, separators=(",", ":")), float(position_s),
+                 _now(), user_id),
+            )
+            return True
+
+    # ------------------------------------------------------------------
     # Download activity log (who downloaded what, how much, from where)
     # ------------------------------------------------------------------
 
@@ -5539,10 +5722,14 @@ class Database:
             return int(cur.lastrowid)
 
     def finish_download_log(
-        self, log_id: int, bytes_sent: int, status: str
+        self, log_id: int, bytes_sent: int, status: str,
+        ended_at: Optional[str] = None,
     ) -> None:
         """Close out a download_log row with the actual bytes delivered and
-        the final disposition (completed | aborted | error)."""
+        the final disposition (completed | aborted | error). `ended_at` is
+        when the stream ended, in _now()'s format; it defaults to now, and
+        differs from it when the write was deferred (web._stream_done_queue).
+        """
         with self._tx() as conn:
             conn.execute(
                 """
@@ -5550,11 +5737,12 @@ class Database:
                 SET bytes_sent = ?, status = ?, finished_at = ?
                 WHERE id = ?
                 """,
-                (bytes_sent, status, _now(), log_id),
+                (bytes_sent, status, ended_at or _now(), log_id),
             )
 
     def add_download_log_bytes(
-        self, log_id: int, extra: int, status: str
+        self, log_id: int, extra: int, status: str,
+        ended_at: Optional[str] = None,
     ) -> bool:
         """Add `extra` bytes to an open row rather than opening another one.
 
@@ -5572,17 +5760,30 @@ class Database:
         retention window, so a caller holding an id across that sweep would
         otherwise accumulate into nothing and silently lose the bytes from
         the audit log — the opposite of what this log is for.
+
+        The row's status and finished_at describe the request that ENDED
+        last. `ended_at` (when this request's stream ended, in _now()'s
+        format; defaults to now) is what orders them: an aborted stream's
+        write is deferred to a writer thread, so it can land after a later
+        request's, and must not overwrite that. The bytes always add.
         """
+        ended = ended_at or _now()
         with self._tx() as conn:
+            # Every SET expression reads the row's OLD values, so both CASEs
+            # compare against the finished_at stored before this write.
             cur = conn.execute(
                 """
                 UPDATE download_log
                    SET bytes_sent  = bytes_sent + ?,
-                       status      = ?,
-                       finished_at = ?
+                       status      = CASE WHEN finished_at IS NULL
+                                           OR finished_at <= ?
+                                          THEN ? ELSE status END,
+                       finished_at = CASE WHEN finished_at IS NULL
+                                           OR finished_at <= ?
+                                          THEN ? ELSE finished_at END
                  WHERE id = ?
                 """,
-                (extra, status, _now(), log_id),
+                (extra, ended, status, ended, ended, log_id),
             )
             return cur.rowcount > 0
 

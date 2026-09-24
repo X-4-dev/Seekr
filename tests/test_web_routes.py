@@ -49,6 +49,7 @@ import storage
 import sync
 import web
 import webauth
+import db as db_module
 from db import Database
 
 _KEY = "testkey"
@@ -123,6 +124,8 @@ class _RouteFixture(unittest.TestCase):
         # database in which those ids mean something else. Left over, one
         # test's open row id is another's phantom.
         web._stream_logs.clear()
+        # Likewise the last fleet queue answer a Queue group reuses.
+        web._queue_live = None
 
         self._saved = {
             "db": main.db,
@@ -183,6 +186,34 @@ class MiddlewareTest(_RouteFixture):
         r = self.client.get("/ui", follow_redirects=False)
         self.assertEqual(r.status_code, 303)
         self.assertIn("/login", r.headers["location"])
+
+    def test_startup_gathers_planner_statistics(self):
+        # The lifespan ran when the fixture opened the client. Without
+        # sqlite_stat1, `artist_id = ? AND owned = ?` queries scan every album
+        # with that owned value (see Database.refresh_planner_stats).
+        with self.db._ro() as conn:
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'"
+            ).fetchone())
+
+    def test_an_id_too_big_for_sqlite_is_a_400_not_a_500(self):
+        # Any path or query id is a Python int; one past SQLite's 64-bit
+        # INTEGER raises OverflowError at the bind, app-wide.
+        big = "9" * 25
+        for path in (f"/ui/artists/{big}", f"/ui/albums/{big}/tracks",
+                     f"/artists/{big}"):
+            with self.subTest(path=path):
+                r = self.client.get(path, headers=_HEADERS,
+                                    follow_redirects=False)
+                self.assertEqual(r.status_code, 400)
+
+    def test_an_overflow_400_is_logged_with_its_path_quoted(self):
+        # The handler also catches OverflowErrors from the server's own
+        # arithmetic, so it logs; the path is quoted (repr) because it is the
+        # client's and could carry a newline.
+        with self.assertLogs(main.log, level="WARNING") as logs:
+            self.client.get(f"/ui/artists/{'9' * 25}", headers=_HEADERS)
+        self.assertIn(f"'/ui/artists/{'9' * 25}'", "\n".join(logs.output))
 
     def test_non_ascii_api_key_denied_not_500(self):
         # Header values can carry latin-1 bytes; the key comparison must deny
@@ -5125,6 +5156,76 @@ class PlayerQueueTest(_MusicRootFixture):
                                     headers=_HEADERS)
                 self.assertEqual(r.status_code, 200)
 
+    # --- seed=next: auto-continue ------------------------------------------
+
+    def test_the_next_seed_returns_the_next_albums_tracks(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        second = self._album_with_audio("Portishead", 1997, 2)
+        tracks = self._queue(seed="next", album_id=first).json()["tracks"]
+        self.assertTrue(tracks)
+        self.assertEqual({t["albumId"] for t in tracks}, {second})
+
+    def test_the_next_seed_honours_exclude(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        second = self._album_with_audio("Portishead", 1997, 2)
+        third = self._album_with_audio("Third", 2008, 3)
+        tracks = self._queue(seed="next", album_id=first,
+                             exclude=f"{second}").json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {third})
+
+    def test_a_malformed_exclude_is_ignored_not_an_error(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album_with_audio("Portishead", 1997, 2)
+        r = self._queue(seed="next", album_id=first, exclude="x,,-3,4.5")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["tracks"])
+
+    def test_the_next_seed_skips_an_album_with_nothing_playable(self):
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album("Covers Only", 1995, 2, files=("cover.jpg",))
+        third = self._album_with_audio("Portishead", 1997, 3)
+        tracks = self._queue(seed="next", album_id=first).json()["tracks"]
+        self.assertEqual({t["albumId"] for t in tracks}, {third})
+
+    def test_the_next_seed_gives_up_after_five_unplayable_albums(self):
+        # Unbounded, a collection of .ape rips would walk every album on
+        # the host looking for one it can play.
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        for i in range(6):
+            self._album(f"Unplayable {i}", 1995 + i, 10 + i,
+                        files=("cover.jpg",))
+        with patch.object(self.db, "next_owned_album",
+                          wraps=self.db.next_owned_album) as spy:
+            r = self._queue(seed="next", album_id=first)
+        self.assertEqual(r.json(), {"tracks": []})
+        self.assertEqual(spy.call_count, 5)
+
+    def test_a_crafted_exclude_is_skipped_not_a_500(self):
+        # "²" is str.isdigit() but int() refuses it; a 30-digit id is a
+        # Python int SQLite cannot bind. Both used to 500 the route.
+        self._enable()
+        first = self._album_with_audio("Dummy", 1994, 1)
+        self._album_with_audio("Portishead", 1997, 2)
+        # ...and a 5000-digit token: Python refuses int() on more than
+        # 4300 digits with a ValueError, before any SQLite bind.
+        for exclude in ("²", "9" * 30, "1,²,9" + "9" * 30, "9" * 5000):
+            with self.subTest(exclude=exclude):
+                r = self._queue(seed="next", album_id=first, exclude=exclude)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(r.json()["tracks"])
+
+    def test_the_next_seed_needs_an_album_id(self):
+        self._enable()
+        self.assertEqual(self._queue(seed="next").status_code, 400)
+
+    def test_the_artist_page_and_the_player_share_one_year_order(self):
+        self.assertIs(web._ALBUM_SORTS["year"], db_module.album_year_sort_key)
+
     def test_a_track_tagged_zero_orders_the_same_in_both_seeds(self):
         # A track number of 0 is a real number -- a hidden or intro track --
         # and _tag_number stores it as 0, not None. The album seed sorts in
@@ -5424,6 +5525,45 @@ class DiscoverySurfacesTest(_MusicRootFixture):
         r = self.client.get(f"/ui/artists/{self.aid}/related", headers=_HEADERS)
         self.assertIn('data-seed="similar"', r.text)
         self.assertIn(f'data-artist-id="{self.aid}"', r.text)
+
+    def test_the_album_row_offers_play_next(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn(f'data-album-id="{album_id}" data-next="1"', r.text)
+
+    def test_the_tracks_panel_offers_play_next(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-next="1"', r.text)
+        self.assertIn("Play next", r.text)
+
+    def test_the_artist_page_offers_queue_all(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'data-seed="artist"[^>]*data-enqueue="1"[^>]*>Queue all<')
+
+    def test_the_related_section_offers_queue_similar(self):
+        self._enable()
+        self._artist("Massive Attack", sid="2")
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        r = self.client.get(f"/ui/artists/{self.aid}/related", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'data-seed="similar"[^>]*data-enqueue="1"[^>]*>Queue similar<')
+
+    def test_the_genres_page_offers_queue_genre(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        self.assertIn('aria-label="Queue Trip Hop"', r.text)
+        chip = re.search(r'<a class="genre-chip".*?</a>', r.text, re.S).group(0)
+        self.assertNotIn("<button", chip)
 
     def test_every_seed_control_hides_when_the_collection_is_down(self):
         self._enable()
@@ -6022,6 +6162,70 @@ class RoleAccessTest(_RouteFixture):
         self._login("dl", "dlpass1234")
         r = self.client.get("/ui")  # no API key — session is the auth
         self.assertEqual(r.status_code, 200)
+
+    # --- forbidden GETs: who gets the bounce and who gets a 403 ------------
+    #
+    # A redirect is right for a navigation: the browser lands on the Library.
+    # It is wrong for an htmx partial: htmx follows it and swaps a whole
+    # Library page into the fragment's target -- and a load-triggered fragment
+    # inside that page fires again. A downloader's Library did exactly that
+    # with the status strip, ~11 requests a second, which is also enough for
+    # CrowdSec's crawl scenario to ban the user's IP at the edge.
+
+    def test_a_forbidden_htmx_partial_gets_403_not_a_bounce(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/partials/status-strip",
+                            headers={"HX-Request": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_boosted_navigation_to_a_forbidden_page_still_bounces(self):
+        # hx-boost sends HX-Request too; it is a navigation, and base.html's
+        # beforeSwap follows wherever it lands.
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/settings",
+                            headers={"HX-Request": "true",
+                                     "HX-Boosted": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    # --- no (or no longer a) session: the same partial-vs-navigation split --
+    #
+    # A 303 to /login is right for a navigation. For an htmx partial, htmx
+    # follows it and pastes the sign-in page into the fragment -- a polling
+    # fragment on every poll. HX-Redirect makes htmx navigate instead.
+
+    def test_an_unauthenticated_htmx_partial_is_sent_to_sign_in(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                r = self.client.request(method, "/ui/partials/status-strip",
+                                        headers={"HX-Request": "true"},
+                                        follow_redirects=False)
+                self.assertEqual(r.status_code, 401)
+                self.assertEqual(r.headers.get("HX-Redirect"), "/login")
+
+    def test_an_unauthenticated_boosted_navigation_still_redirects(self):
+        r = self.client.get("/ui/genres",
+                            headers={"HX-Request": "true", "HX-Boosted": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_a_revoked_session_htmx_partial_is_sent_to_sign_in(self):
+        self._login("dl", "dlpass1234")
+        self.db.delete_user(self.db.get_user_by_username("dl")["id"])
+        r = self.client.get("/ui/partials/search", params={"q": "x"},
+                            headers={"HX-Request": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.headers.get("HX-Redirect"), "/login")
+
+    def test_a_plain_navigation_to_a_forbidden_page_still_bounces(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/settings", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
 
     def test_downloader_blocked_from_admin_page_redirects(self):
         self._login("dl", "dlpass1234")
@@ -8605,7 +8809,9 @@ class QueueWorkerColumnTest(_RouteFixture):
         self.db.upsert_worker("stack-alpha", base_url="http://a:8265")
         self.db.upsert_worker("stack-beta", base_url="http://b:8265")
         with patch.object(downloader, "queue", return_value=self._live()):
-            html = self.client.get("/ui/queue", headers=_HEADERS).text
+            # Rows render in a group's fragment; expand=all has them all.
+            html = self.client.get("/ui/partials/queue?expand=all",
+                                   headers=_HEADERS).text
         self.assertIn("queue-worker", html)
         self.assertIn("stack-beta", html)
 
@@ -8614,7 +8820,9 @@ class QueueWorkerColumnTest(_RouteFixture):
         ask yet."""
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         with patch.object(downloader, "queue", return_value=self._live()):
-            html = self.client.get("/ui/queue", headers=_HEADERS).text
+            # Rows render in a group's fragment; expand=all has them all.
+            html = self.client.get("/ui/partials/queue?expand=all",
+                                   headers=_HEADERS).text
         self.assertIn("Downloading", html)          # the row still renders
         self.assertNotIn("queue-worker", html)
 
@@ -8694,16 +8902,17 @@ class QueuePageTest(_RouteFixture):
         r = self._get(self._UNREACHABLE)
         self.assertEqual(r.status_code, 200)
         self.assertIn("connection refused", r.text)
-        self.assertIn("Kid A", r.text)
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("Kid A", self._get(self._UNREACHABLE, path="/ui/partials/queue?expand=all").text)
 
     def test_renders_wanted_rows_when_downloader_is_unconfigured(self):
         r = self._get(self._UNCONFIGURED)
         self.assertEqual(r.status_code, 200)
         self.assertIn("SOULARR_URL", r.text)
-        self.assertIn("Kid A", r.text)
+        self.assertIn("Kid A", self._get(self._UNCONFIGURED, path="/ui/partials/queue?expand=all").text)
 
     def test_older_soularr_renders_without_live_state(self):
-        r = self._get(self._OLD_SOULARR)
+        r = self._get(self._OLD_SOULARR, path="/ui/partials/queue?expand=all")
         self.assertEqual(r.status_code, 200)
         self.assertIn("Kid A", r.text)
         self.assertIn("newer downloader", r.text)
@@ -8712,25 +8921,25 @@ class QueuePageTest(_RouteFixture):
 
     # --- the join ----------------------------------------------------------
     def test_live_state_is_joined_by_album_id(self):
-        r = self._get(self._live())
+        r = self._get(self._live(), path="/ui/partials/queue?expand=all")
         self.assertIn("Downloading", r.text)
 
     def test_unknown_album_id_does_not_label_a_row(self):
         # Soularr may be downloading an album seekr no longer wants; that row
         # simply isn't on this page, and the wanted row stays "Waiting".
-        r = self._get(self._live(album_id=self.album_id + 9999))
+        r = self._get(self._live(album_id=self.album_id + 9999), path="/ui/partials/queue?expand=all")
         self.assertIn("Kid A", r.text)
         self.assertIn("Waiting", r.text)
         self.assertNotIn("Downloading", r.text)
 
     def test_null_state_falls_through_to_waiting(self):
         # Soularr publishes state=null for an album it couldn't classify.
-        r = self._get(self._live(state=None))
+        r = self._get(self._live(state=None), path="/ui/partials/queue?expand=all")
         self.assertIn("Waiting", r.text)
 
     def test_unrecognised_state_falls_through_to_waiting(self):
         # A future Soularr state must not blank a row.
-        r = self._get(self._live(state="teleporting"))
+        r = self._get(self._live(state="teleporting"), path="/ui/partials/queue?expand=all")
         self.assertIn("Waiting", r.text)
         self.assertEqual(r.status_code, 200)
 
@@ -8739,7 +8948,7 @@ class QueuePageTest(_RouteFixture):
                              ("not_started", "Queued"),
                              ("stalled", "Stalled")):
             with self.subTest(state=state):
-                r = self._get(self._live(state=state))
+                r = self._get(self._live(state=state), path="/ui/partials/queue?expand=all")
                 self.assertIn(label, r.text)
 
     def test_stalled_state_index_is_keyed_by_album_id(self):
@@ -8765,21 +8974,142 @@ class QueuePageTest(_RouteFixture):
         self.assertIn("Nothing wanted yet", r.text)
 
     def test_every_wanted_control_survived_the_move(self):
-        r = self._get(self._live())
-        for needle in (
-            'id="select-all-wanted"',        # select all
-            'id="toggle-all-wanted"',        # collapse/expand all
-            'id="remove-selected-wanted"',   # select-and-remove
-            'class="wanted-export"',         # Export .txt
-            'wanted-group__drag',            # drag-to-reorder handle
-            'data-artist-id=',               # what Sortable posts back
-            'wanted-group__toggle',          # per-artist collapse
-            'tracks-toggle',                 # per-album tracks toggle
-            'name="album_ids"',              # the selection checkboxes
-            '/ui/wanted/remove',             # the remove form's action
+        page = self._get(self._live()).text
+        rows = self._get(self._live(), path="/ui/partials/queue?expand=all").text
+        for text, needle in (
+            (page, 'id="select-all-wanted"'),        # select all
+            (page, 'id="toggle-all-wanted"'),        # collapse/expand all
+            (page, 'id="remove-selected-wanted"'),   # select-and-remove
+            (page, 'class="wanted-export"'),         # Export .txt
+            (page, 'wanted-group__drag'),            # drag-to-reorder handle
+            (page, 'data-artist-id='),               # what Sortable posts back
+            (page, 'wanted-group__toggle'),          # per-artist collapse
+            (page, 'name="group_album_ids"'),        # a whole group's selection
+            (page, '/ui/wanted/remove'),             # the remove form's action
+            (rows, 'tracks-toggle'),                 # per-album tracks toggle
+            (rows, 'name="album_ids"'),              # per-album selection
         ):
             with self.subTest(needle=needle):
-                self.assertIn(needle, r.text)
+                self.assertIn(needle, text)
+
+    # --- the page renders headers; a group's rows load when it opens ----------
+    # 3,000 wanted albums rendered every row into collapsed groups: 3.4 MB of
+    # HTML, 37,091 DOM nodes, 4.3 s to DOMContentLoaded, all of it hidden.
+
+    def test_the_page_renders_group_headers_not_rows(self):
+        r = self._get(self._live())
+        self.assertIn("Radiohead", r.text)
+        self.assertIn(f'hx-get="/ui/partials/queue-group/{self.artist_id}"',
+                      r.text)
+        self.assertNotIn("Kid A", r.text)
+        # The element, not the string: the page's script names the selector.
+        self.assertIsNone(re.search(r'<input[^>]*name="album_ids"', r.text))
+
+    def test_a_group_loader_does_not_inherit_the_forms_confirm_or_target(self):
+        # It sits inside the remove <form>, whose hx-confirm and hx-target
+        # every descendant inherits: without these, opening a group would ask
+        # "Remove the selected releases?" and swap its rows over the list.
+        r = self._get(self._live())
+        loader = re.search(r'<ul[^>]*queue-group/[^>]*>', r.text).group(0)
+        self.assertIn('hx-confirm="unset"', loader)
+        self.assertIn('hx-target="this"', loader)
+
+    def test_the_group_fragment_renders_that_artists_rows_with_live_state(self):
+        other = self._artist("Portishead", sid="98")
+        self.db.upsert_albums(other, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 3, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.db.set_album_wanted(self.db.get_albums_for_artist(other)[0]["id"],
+                                 True)
+        r = self._get(self._live(),
+                      path=f"/ui/partials/queue-group/{self.artist_id}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)
+        self.assertIn('name="album_ids"', r.text)
+        self.assertNotIn("Dummy", r.text)
+        self.assertNotIn("<html", r.text)
+
+    def test_expand_all_renders_every_row_open(self):
+        r = self._get(self._live(), path="/ui/partials/queue?expand=all")
+        self.assertIn("Kid A", r.text)
+        self.assertNotIn("wanted-group collapsed", r.text)
+
+    def test_the_group_partial_is_for_members_only(self):
+        self.assertTrue(webauth.can_access(
+            "user", "GET", f"/ui/partials/queue-group/{self.artist_id}"))
+        self.assertFalse(webauth.can_access(
+            "downloader", "GET", f"/ui/partials/queue-group/{self.artist_id}"))
+
+    def _second_wanted_album(self):
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Amnesiac", "year": 2001, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 2, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        other = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                 if a["id"] != self.album_id][0]
+        self.db.set_album_wanted(other, True)
+        return other
+
+    def _remove(self, data):
+        with patch.multiple(web, _csrf_header_ok=lambda r: True), \
+             patch.object(downloader, "queue", return_value=self._live()):
+            return self.client.post("/ui/wanted/remove", headers=_HEADERS,
+                                    data=data)
+
+    def test_a_group_box_posts_the_albums_its_group_showed(self):
+        # Its rows may never have been loaded, so the header carries them.
+        other = self._second_wanted_album()
+        page = self._get(self._live()).text
+        m = re.search(r'name="group_album_ids"\s+value="([^"]*)"', page)
+        self.assertIsNotNone(m)
+        self.assertEqual(sorted(int(x) for x in m.group(1).split()),
+                         sorted([self.album_id, other]))
+
+    def test_removing_a_group_unwants_exactly_what_it_showed(self):
+        # Not "every wanted album of the artist as of the click": an import
+        # can mark more wanted while the page sits open, and those were never
+        # on screen. The group box posts the ids it rendered.
+        other = self._second_wanted_album()           # wanted after render
+        r = self._remove({"group_album_ids": [str(self.album_id)]})
+        self.assertEqual(r.status_code, 200)
+        still = [a["id"] for a in
+                 self.db.get_all_wanted_missing(with_tracks=False)]
+        self.assertEqual(still, [other])
+
+    def test_opening_a_group_reuses_the_page_s_live_state(self):
+        # The fleet call crosses the tailnet to every stack; the page render
+        # and the 15 s poll already made it. A group open must not wait on it
+        # again -- with a stack down, every open waited out its timeout.
+        self._get(self._live())                       # the page: fetches
+        with patch.object(downloader, "queue",
+                          side_effect=AssertionError("fleet called")) as q:
+            r = self.client.get(
+                f"/ui/partials/queue-group/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(q.call_count, 0)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("queue-state", r.text)          # live badges rendered
+
+    def test_a_group_opened_long_after_the_last_fetch_fetches(self):
+        self._get(self._live())
+        with patch.object(web, "_QUEUE_LIVE_TTL", -1), \
+             patch.object(downloader, "queue",
+                          return_value=self._live()) as q:
+            self.client.get(
+                f"/ui/partials/queue-group/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(q.call_count, 1)
+
+    def test_a_malformed_group_value_removes_nothing_and_is_not_a_500(self):
+        r = self._remove({"group_album_ids": ["x 9" + "9" * 30 + " -3"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            len(self.db.get_all_wanted_missing(with_tracks=False)), 1)
 
     def test_links_to_import_history(self):
         r = self._get(self._live())
@@ -8789,8 +9119,8 @@ class QueuePageTest(_RouteFixture):
     def test_partial_renders_the_list_alone(self):
         r = self._get(self._live(), path="/ui/partials/queue")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("Kid A", r.text)
-        self.assertIn("Downloading", r.text)
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("in flight", r.text)   # the group's live rollup
         self.assertNotIn("<html", r.text)   # a fragment, not a page
 
     def test_a_stale_snapshot_is_shown_as_such_not_as_live_state(self):
@@ -8801,7 +9131,7 @@ class QueuePageTest(_RouteFixture):
                  "albums": [], "stale": True,
                  "error": "the downloader stopped reporting its queue — "
                           "showing no live state"}
-        r = self._get(stale)
+        r = self._get(stale, path="/ui/partials/queue?expand=all")
         self.assertEqual(r.status_code, 200)
         self.assertIn("Kid A", r.text)                  # seekr's own data stands
         self.assertIn("stopped reporting", r.text)
@@ -8818,7 +9148,7 @@ class QueuePageTest(_RouteFixture):
         # live column they would otherwise have.
         live = self._live()
         live["stale"] = None
-        r = self._get(live)
+        r = self._get(live, path="/ui/partials/queue?expand=all")
         self.assertIn("Downloading", r.text)
 
     def test_in_flight_counts_only_rows_the_page_shows(self):
@@ -8834,6 +9164,16 @@ class QueuePageTest(_RouteFixture):
         r = self._get(live)
         self.assertIn("<strong>1</strong> with the downloader now", r.text)
         self.assertNotIn("<strong>2</strong> with the downloader", r.text)
+
+    def test_the_in_flight_figure_carries_every_wanted_id_for_the_poll(self):
+        # A collapsed group's rows are not in the DOM, so the 15s poll counts
+        # against these ids -- counting rendered rows said "none" as soon as
+        # it ran on a page of closed groups.
+        r = self._get(self._live())
+        m = re.search(r'class="queue-inflight" data-album-ids="([^"]*)"',
+                      r.text)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1).split(), [str(self.album_id)])
 
     def test_page_polls_on_two_cadences(self):
         # The frequent tick must be the cheap states endpoint, and the full
@@ -8866,9 +9206,9 @@ class QueuePageTest(_RouteFixture):
             r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
                                  data={"album_ids": [other]})
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("Dummy", r.text)
-        self.assertIn("Kid A", r.text)
-        self.assertIn("Downloading", r.text)   # live state survives the swap
+        self.assertNotIn("Portishead", r.text)  # its only wanted album went
+        self.assertIn("Radiohead", r.text)
+        self.assertIn("in flight", r.text)     # live state survives the swap
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -8992,7 +9332,33 @@ class QueueNavigationTest(_RouteFixture):
             r = self.client.get("/ui/queue", headers=_HEADERS)
         self.assertIn(">Queue<", r.text)
         self.assertNotIn(">Wanted<", r.text)
-        self.assertNotIn(">Activity<", r.text)
+        # Activity is back in the nav, but inside the Import menu -- not as
+        # a top-level slot beside Queue.
+        top_level = re.sub(r"<details.*?</details>", "", self._nav(r.text),
+                           flags=re.S)
+        self.assertNotIn(">Activity<", top_level)
+
+    def _nav(self, html_text):
+        return re.search(r'<nav class="nav" id="topnav">.*?</nav>', html_text,
+                         re.S).group(0)
+
+    def _import_menu(self, html_text):
+        return re.search(
+            r'<details class="nav-group">\s*<summary[^>]*>Import</summary>'
+            r'.*?</details>', self._nav(html_text), re.S).group(0)
+
+    def test_the_import_menu_links_the_activity_page(self):
+        # Used constantly, and three clicks deep behind Queue before this.
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertRegex(self._import_menu(r.text),
+                         r'<a href="/ui/imports"[^>]*>Activity</a>')
+
+    def test_on_the_activity_page_import_is_highlighted_not_queue(self):
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        menu = self._import_menu(r.text)
+        self.assertRegex(menu, r'<summary class="active">Import</summary>')
+        self.assertRegex(menu, r'<a href="/ui/imports" class="active">Activity</a>')
+        self.assertRegex(self._nav(r.text), r'<a href="/ui/queue" class="">Queue</a>')
 
     def test_wanted_txt_export_still_works(self):
         r = self.client.get("/ui/wanted.txt", headers=_HEADERS)
@@ -11180,6 +11546,126 @@ class ArtistRewriteGuardTest(unittest.TestCase):
                 raise KeyError("boom")
         self.assertFalse(web._artist_sync_lock.locked())
         self.assertFalse(self.full.locked())
+
+
+class AbandonedStreamLoggingTest(unittest.TestCase):
+    """An aborted stream must not write its download-log row from its own
+    `finally` -- GeneratorExit can arrive from the garbage collector on a thread
+    that holds db._write_lock. See the comment on _stream_done_queue."""
+
+    def test_an_aborted_stream_never_logs_on_the_thread_that_closes_it(self):
+        calls = []
+
+        def on_done(sent, final, ended_at):
+            calls.append((threading.current_thread(), sent, final, ended_at))
+
+        stream = web._counting_stream(iter([b"ab", b"cd"]), on_done)
+        next(stream)
+        with db_module._write_lock:   # a finalizer can fire in here
+            stream.close()
+        closed = datetime.now(timezone.utc).isoformat()
+        self.assertTrue(web._flush_stream_logs(timeout=5))
+        self.assertEqual(len(calls), 1)
+        thread, sent, final, ended_at = calls[0]
+        self.assertEqual((sent, final), (2, "aborted"))
+        self.assertIsNot(thread, threading.current_thread())
+        # When the stream ENDED, not when the writer got round to it: the
+        # row's status is ordered by this (add_download_log_bytes).
+        self.assertLessEqual(ended_at, closed)
+
+    def test_a_completed_stream_still_logs_before_it_returns(self):
+        calls = []
+        list(web._counting_stream(iter([b"ab"]),
+                                  lambda s, f, _t: calls.append((s, f))))
+        self.assertEqual(calls, [(2, "completed")])
+
+    def test_a_failed_stream_still_logs_before_it_raises(self):
+        calls = []
+
+        def boom():
+            yield b"abc"
+            raise OSError("disk gone")
+
+        with self.assertRaises(OSError):
+            list(web._counting_stream(boom(),
+                                      lambda s, f, _t: calls.append((s, f))))
+        self.assertEqual(calls, [(3, "error")])
+
+    def test_a_late_write_to_a_pruned_row_keeps_the_newer_row_s_key(self):
+        # Writes land late now (the writer thread). One for a row
+        # prune_download_log already swept must not drop the key when it
+        # has since been pointed at a NEWER row: the next request would then
+        # open a third row instead of adding to the second.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "t.db"))
+        db.init()
+        self.addCleanup(db.close)
+        web._stream_logs.clear()
+        self.addCleanup(web._stream_logs.clear)
+        req = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(db=db)),
+            headers={}, session={"user_id": None, "name": "x"},
+            client=SimpleNamespace(host="127.0.0.1"))
+        key = ("u", 7, "01.flac")
+        old = web._start_download_log(
+            req, kind="album-stream", target_id=7, title="t", file_count=1,
+            planned_bytes=10, detail="", coalesce_key=key)
+        with db._tx() as conn:
+            conn.execute("DELETE FROM download_log")     # pruned
+        web._remember_stream_log(key, 999)             # a newer row since
+        with self.assertLogs(web.log, level="WARNING"):
+            old(10, "aborted", None)                   # its late write
+        self.assertEqual(web._stream_logs[key][0], 999)
+
+    def test_a_coalesced_row_totals_right_whichever_request_finishes_last(self):
+        # The opener's aborted write is deferred, so a seek's later request
+        # can finish first. The opener used to SET bytes_sent and so wiped
+        # out whatever had been added before it landed.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "t.db"))
+        db.init()
+        self.addCleanup(db.close)
+        web._stream_logs.clear()
+        self.addCleanup(web._stream_logs.clear)
+        req = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(db=db)),
+            headers={}, session={"user_id": None, "name": "x"},
+            client=SimpleNamespace(host="127.0.0.1"))
+        key = ("u", 7, "01.flac")
+
+        def start():
+            return web._start_download_log(
+                req, kind="album-stream", target_id=7, title="t",
+                file_count=1, planned_bytes=10, detail="", coalesce_key=key)
+
+        opener, seek = start(), start()
+        # The seek's request ends later and writes first; the opener's
+        # deferred write lands after it, carrying its own, earlier end.
+        seek(4, "completed", "2026-09-24T10:00:05.000000+00:00")
+        opener(10, "aborted", "2026-09-24T10:00:01.000000+00:00")
+        rows = db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["bytes_sent"], 14)
+        # The row says how the LAST request to end ended, as it always has:
+        # a late write of an earlier end does not overwrite it.
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["finished_at"],
+                         "2026-09-24T10:00:05.000000+00:00")
+
+    def test_a_deferred_write_that_raises_does_not_stop_the_writer(self):
+        def bad(sent, final, ended_at):
+            raise RuntimeError("db gone")
+
+        calls = []
+        with self.assertLogs(web.log, level="ERROR"):
+            for cb in (bad, lambda s, f, _t: calls.append((s, f))):
+                stream = web._counting_stream(iter([b"x", b"y"]), cb)
+                next(stream)
+                stream.close()
+            self.assertTrue(web._flush_stream_logs(timeout=5))
+        self.assertEqual(calls, [(1, "aborted")])
 
 
 if __name__ == "__main__":

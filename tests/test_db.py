@@ -2968,3 +2968,268 @@ class PlayableExtensionParityTest(unittest.TestCase):
         import web
         self.assertEqual(set(db_module.PLAYABLE_EXTENSIONS),
                          set(web._STREAM_TYPES))
+
+
+class PlayerStateTest(_DBFixture):
+    """m044 player_state: one opaque JSON document per user (spec
+    2026-09-24 §4). The queue is client state nothing queries into; the
+    table only has to store it, version it, and drop it with the user."""
+
+    def setUp(self):
+        super().setUp()
+        self.uid = self.db.create_user("pat", "x", "admin", "Pat")
+
+    def _state(self, n=2, index=0):
+        return {"v": 1, "index": index, "loop": "off", "closed": False,
+                "queue": [{"albumId": 1, "path": f"{i:02d}.flac",
+                           "auto": False} for i in range(n)]}
+
+    def test_the_table_exists_with_the_spec_columns(self):
+        with self.db._ro() as conn:
+            cols = {r["name"] for r in conn.execute(
+                "PRAGMA table_info(player_state)").fetchall()}
+        self.assertEqual(cols, {"user_id", "state_json", "position_s",
+                                "revision", "updated_at"})
+
+    def test_a_user_with_no_row_has_no_state(self):
+        self.assertIsNone(self.db.get_player_state(self.uid))
+
+    def test_a_saved_state_round_trips(self):
+        rev = self.db.save_player_state(self.uid, self._state(), 12.5)
+        self.assertEqual(rev, 1)
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["state"], self._state())
+        self.assertEqual(got["position_s"], 12.5)
+        self.assertEqual(got["revision"], 1)
+
+    def test_every_save_bumps_the_revision(self):
+        self.db.save_player_state(self.uid, self._state())
+        self.assertEqual(self.db.save_player_state(self.uid, self._state()), 2)
+        self.assertEqual(self.db.get_player_state(self.uid)["revision"], 2)
+
+    def test_a_position_save_with_the_current_revision_lands(self):
+        rev = self.db.save_player_state(self.uid, self._state())
+        self.assertTrue(self.db.save_player_position(self.uid, rev, 1, 40.0))
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["position_s"], 40.0)
+        self.assertEqual(got["state"]["index"], 1)
+        # A position save is not a queue save: the revision stays.
+        self.assertEqual(got["revision"], rev)
+
+    def test_a_stale_revision_position_save_is_ignored(self):
+        # Review Focus 1: an old tab still playing its own queue must not
+        # write its track index into the queue another tab just saved.
+        old = self.db.save_player_state(self.uid, self._state())
+        self.db.save_player_state(self.uid, self._state(n=5, index=3))
+        self.assertFalse(self.db.save_player_position(self.uid, old, 0, 99.0))
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["state"]["index"], 3)
+        self.assertEqual(got["position_s"], 0.0)
+
+    def test_a_position_save_out_of_range_is_ignored(self):
+        rev = self.db.save_player_state(self.uid, self._state(n=2))
+        self.assertFalse(self.db.save_player_position(self.uid, rev, 2, 1.0))
+        self.assertFalse(self.db.save_player_position(self.uid, rev, -1, 1.0))
+
+    def test_a_position_save_without_a_row_is_ignored(self):
+        self.assertFalse(self.db.save_player_position(self.uid, 1, 0, 1.0))
+
+    def test_deleting_the_user_deletes_their_state(self):
+        self.db.save_player_state(self.uid, self._state())
+        self.db.delete_user(self.uid)
+        with self.db._ro() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM player_state").fetchone()[0]
+        self.assertEqual(n, 0)
+
+    def test_users_do_not_share_state(self):
+        other = self.db.create_user("sam", "x", "admin", "Sam")
+        self.db.save_player_state(self.uid, self._state())
+        self.assertIsNone(self.db.get_player_state(other))
+
+
+class AlbumYearSortKeyTest(unittest.TestCase):
+    """db.album_year_sort_key directly: the artist page's year order and
+    auto-continue's. Direct, because next_owned_album's random fallback can
+    mask a wrong order (see NextOwnedAlbumTest)."""
+
+    def test_the_full_order(self):
+        albums = [
+            {"id": 6, "year": 2000, "title": "über"},     # tie with 5, by id
+            {"id": 7, "year": None, "title": "Demos"},    # undated: last
+            {"id": 5, "year": 2000, "title": "über"},
+            {"id": 4, "year": 2000, "title": "Émile"},
+            {"id": 3, "year": 2000, "title": "échec"},
+            {"id": 1, "year": 1994, "title": "Dummy"},
+        ]
+        got = [a["id"] for a in sorted(albums, key=db_module.album_year_sort_key)]
+        self.assertEqual(got, [1, 3, 4, 5, 6, 7])
+
+
+class NextOwnedAlbumTest(_DBFixture):
+    """Database.next_owned_album -- what auto-continue plays when the queue
+    runs out (spec 2026-09-24 §2.1): the same artist's next album in the
+    artist page's year order, then a random owned album by a similar
+    artist, then any random owned album."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_local_artist("Portishead")
+
+    def _owned(self, title, year, artist_id=None, owned=True):
+        artist_id = artist_id or self.artist_id
+        rel = f"X/{artist_id}/{title} ({year})"
+        rows = self.db.upsert_local_albums(artist_id, [
+            {"title": title, "year": year, "path": rel,
+             "release_type": None}])
+        album_id = rows[0]["id"]
+        # upsert_local_albums always marks a row owned (a local album has
+        # files by definition), so an unowned one is un-owned explicitly.
+        if owned:
+            self.db.set_owned_bulk([(album_id, rel)])
+        else:
+            self.db.set_owned(album_id, False)
+        return album_id
+
+    def test_the_next_album_is_the_next_by_year(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a), b)
+        self.assertEqual(self.db.next_owned_album(b), c)
+
+    def test_undated_albums_come_last(self):
+        a = self._owned("Dummy", 1994)
+        undated = self._owned("Demos", None)
+        self.assertEqual(self.db.next_owned_album(a), undated)
+
+    # Three albums in each ordering test, and the anchor chosen so a WRONG
+    # order still finds a successor in step 1 -- a different one. With two,
+    # a wrong order found nothing, fell through to "random owned album", and
+    # the only other album was the expected answer: removing .lower() from
+    # the key left these green (whole-branch review, 2026-09-24).
+
+    def test_equal_years_order_by_title_case_folded(self):
+        # Folded: alpha, Beta, carrot. Unfolded: Beta, alpha, carrot.
+        self._owned("alpha", 2000)
+        beta = self._owned("Beta", 2000)
+        carrot = self._owned("carrot", 2000)
+        self.assertEqual(self.db.next_owned_album(beta), carrot)
+
+    def test_non_ascii_titles_follow_python_lower_not_sqlite(self):
+        # Review Focus 3. str.lower() folds É to é, so the order is échec,
+        # Émile, über. Unfolded (SQLite's ASCII-only lower(), or no fold at
+        # all) it is Émile, échec, über -- and Émile's successor is échec.
+        echec = self._owned("échec", 2000)
+        emile = self._owned("Émile", 2000)
+        uber = self._owned("über", 2000)
+        self.assertEqual(self.db.next_owned_album(echec), emile)
+        self.assertEqual(self.db.next_owned_album(emile), uber)
+
+    def test_unowned_albums_are_never_returned(self):
+        a = self._owned("Dummy", 1994)
+        self._owned("Portishead", 1997, owned=False)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a), c)
+
+    def test_exclude_is_respected(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        c = self._owned("Third", 2008)
+        self.assertEqual(self.db.next_owned_album(a, exclude=[b]), c)
+
+    def test_the_end_of_a_discography_moves_to_a_similar_artist(self):
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Massive Attack")
+        m = self._owned("Mezzanine", 1998, artist_id=other)
+        self.db.replace_artist_similar(
+            self.artist_id, [{"name": "Massive Attack", "mbid": None}])
+        self.assertEqual(self.db.next_owned_album(a), m)
+
+    def test_the_similar_step_never_picks_the_anchor_artist(self):
+        # The anchor artist lists ITSELF as a neighbour too. Its earlier
+        # album is not excluded, so only the `ar.id <> seed` guard keeps the
+        # similar step off it.
+        self._owned("Early", 1990)
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Massive Attack")
+        m = self._owned("Mezzanine", 1998, artist_id=other)
+        self.db.replace_artist_similar(self.artist_id, [
+            {"name": "Portishead", "mbid": None},
+            {"name": "Massive Attack", "mbid": None}])
+        self.assertEqual({self.db.next_owned_album(a) for _ in range(20)}, {m})
+
+    def test_no_similar_artist_falls_back_to_random(self):
+        a = self._owned("Dummy", 1994)
+        other, _ = self.db.add_local_artist("Unrelated")
+        u = self._owned("Else", 2001, artist_id=other)
+        self.assertEqual(self.db.next_owned_album(a), u)
+
+    def test_none_when_everything_is_excluded(self):
+        a = self._owned("Dummy", 1994)
+        b = self._owned("Portishead", 1997)
+        self.assertIsNone(self.db.next_owned_album(a, exclude=[b]))
+
+    def test_a_missing_anchor_still_finds_something(self):
+        # The anchor album was re-scanned away since the queue was built.
+        a = self._owned("Dummy", 1994)
+        self.assertEqual(self.db.next_owned_album(999_999), a)
+
+
+class PlannerStatsTest(_DBFixture):
+    """Database.refresh_planner_stats -- ANALYZE, so SQLite knows artist_id
+    is selective and `owned` is not.
+
+    Without statistics the planner picks idx_albums_owned_release_key for any
+    `artist_id = ? AND owned = ?` query and scans every album with that owned
+    value. Measured on the production snapshot (1.27M albums): 14.3 s for one
+    artist's unowned albums, 488 ms for its owned ones; with stats, 96 ms and
+    1.3 ms. get_albums_for_artist(owned_only=True) -- a blocked artist's page,
+    and auto-continue's next_owned_album -- has that shape.
+    """
+
+    def setUp(self):
+        super().setUp()
+        rows = []
+        with self.db._tx() as conn:
+            for a in range(40):
+                conn.execute(
+                    "INSERT INTO artists (id, source, source_artist_id, name,"
+                    " normalized_name, monitor_mode, added_at)"
+                    " VALUES (?, 'discogs', ?, ?, ?, 'all', 'now')",
+                    (a + 1, str(a + 1), f"A{a}", f"a{a}"))
+                for n in range(60):
+                    rows.append((a + 1, f"T{a}-{n}", 2000 + n % 20,
+                                 1 if n % 10 == 0 else 0))
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, year,"
+                " release_type, owned, monitored, wanted, source,"
+                " source_priority, added_at)"
+                " VALUES (?, ?, lower(?), ?, 'Album', ?, 1, 0, 'discogs', 0,"
+                " 'now')",
+                [(a, t, t, y, o) for a, t, y, o in rows])
+
+    def _plan_of_owned_only_fetch(self) -> str:
+        """The plan of the SQL get_albums_for_artist(owned_only=True) really
+        runs -- captured, never copied, so a reworded query is still tested."""
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.db.get_albums_for_artist(3, owned_only=True)
+        finally:
+            conn.set_trace_callback(None)
+        sql = next(s for s in seen if "FROM albums" in s)
+        return " / ".join(r[3] for r in conn.execute(
+            "EXPLAIN QUERY PLAN " + sql))
+
+    def test_without_stats_the_owned_index_is_chosen(self):
+        # The trap, pinned: if this starts failing, SQLite's defaults changed
+        # and the reason for refresh_planner_stats should be re-checked.
+        self.assertIn("idx_albums_owned_release_key",
+                      self._plan_of_owned_only_fetch())
+
+    def test_with_stats_the_artist_index_is_chosen(self):
+        self.db.refresh_planner_stats()
+        plan = self._plan_of_owned_only_fetch()
+        self.assertIn("idx_albums_artist_owned_monitored", plan)
+        self.assertNotIn("idx_albums_owned_release_key", plan)

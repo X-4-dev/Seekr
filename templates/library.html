@@ -19,8 +19,17 @@
 </div>
 
 {# Loaded after first paint so the index never waits on the downloader probe.
-   Stays empty unless something actually needs attention. #}
+   Stays empty unless something actually needs attention.
+
+   Only for the roles allowlisted to fetch it (admin + user). For a
+   downloader the middleware used to answer this GET with a 303 to /ui,
+   which htmx followed and swapped in -- a whole Library, with its own
+   strip, inside the strip -- and that recursed forever. It answers a
+   forbidden htmx partial with a 403 now, but a control a role cannot use
+   is still a bug: tests/test_role_partials.py guards the class. #}
+{% if can_wanted %}
 <div hx-get="/ui/partials/status-strip" hx-trigger="load" hx-swap="innerHTML"></div>
+{% endif %}
 
 {# The search box lives inside #filters so every control can hx-include the
    form and compose its filters. Genres now have their own subpage (reached

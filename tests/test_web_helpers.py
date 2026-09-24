@@ -186,16 +186,18 @@ class CountingStreamTest(unittest.TestCase):
     def test_completed_reports_total_bytes(self):
         seen = []
         out = list(web._counting_stream(
-            iter([b"ab", b"cde"]), lambda n, s: seen.append((n, s))))
+            iter([b"ab", b"cde"]), lambda n, s, _t: seen.append((n, s))))
         self.assertEqual(out, [b"ab", b"cde"])
         self.assertEqual(seen, [(5, "completed")])
 
     def test_aborted_on_early_close(self):
         seen = []
         gen = web._counting_stream(
-            iter([b"ab", b"cde"]), lambda n, s: seen.append((n, s)))
+            iter([b"ab", b"cde"]), lambda n, s, _t: seen.append((n, s)))
         self.assertEqual(next(gen), b"ab")
         gen.close()  # mimics a client disconnect (GeneratorExit)
+        # Aborted accounting is deferred to the stream-log writer thread.
+        self.assertTrue(web._flush_stream_logs(timeout=5))
         self.assertEqual(seen, [(2, "aborted")])
 
     def test_error_status_and_propagates(self):
@@ -207,11 +209,11 @@ class CountingStreamTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             list(web._counting_stream(
-                boom(), lambda n, s: seen.append((n, s))))
+                boom(), lambda n, s, _t: seen.append((n, s))))
         self.assertEqual(seen, [(2, "error")])
 
     def test_on_done_failure_does_not_break_stream(self):
-        def boom(_n, _s):
+        def boom(_n, _s, _t):
             raise RuntimeError("logging blew up")
 
         out = list(web._counting_stream(iter([b"x"]), boom))

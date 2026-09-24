@@ -20,9 +20,12 @@ an import cycle) yet shares one implementation of dedup/resolve/add/sync.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import signal
@@ -48,6 +51,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -69,6 +73,7 @@ import settings as settings_catalog
 import storage
 import webauth
 import zipstream
+from db import album_year_sort_key
 from matching import display_name, normalize_title, strip_disambiguation
 from sourcelookup import InvalidSourceId
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
@@ -790,7 +795,9 @@ def _ctx(request: Request, **extra) -> dict:
 # Python sort key over the album dicts. Year sorts albums without a year
 # last (in ascending order); ties fall back to title for a stable view.
 _ALBUM_SORTS = {
-    "year": lambda a: (a["year"] is None, a["year"] or 0, (a["title"] or "").lower()),
+    # Shared with db.next_owned_album so the player's "next album" and this
+    # page can never disagree about year order.
+    "year": album_year_sort_key,
     "title": lambda a: (a["title"] or "").lower(),
     "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
 }
@@ -2836,9 +2843,11 @@ def _user_agent(request: Request) -> str:
 
 def _counting_stream(source, on_done):
     """Yield from `source` while tallying the bytes sent, then call
-    on_done(bytes_sent, status) exactly once when the stream ends:
+    on_done(bytes_sent, status, ended_at) exactly once when the stream ends:
     'completed' on a clean drain, 'aborted' when the client disconnects
-    (GeneratorExit), 'error' on any other failure. on_done failures are
+    (GeneratorExit), 'error' on any other failure. `ended_at` is when it
+    ended (db._now()'s format), taken here because an aborted stream's
+    on_done runs later, on the writer thread. on_done failures are
     swallowed so best-effort logging can never break the response."""
     sent, final = 0, "aborted"  # default: client vanished mid-stream
     try:
@@ -2852,10 +2861,52 @@ def _counting_stream(source, on_done):
         final = "error"
         raise
     finally:
+        # A clock read and a string: no lock, so safe from a finalizer too.
+        ended = datetime.now(timezone.utc).isoformat()
+        if final == "aborted":
+            # Possibly a GC finalizer: never write from here. See
+            # _stream_done_queue.
+            _stream_done_queue.put((on_done, (sent, final, ended)))
+        else:
+            try:
+                on_done(sent, final, ended)
+            except Exception:
+                log.exception("download-log finish failed")
+
+
+# A stream's close reaches its generator as GeneratorExit -- from a
+# disconnect, or from the garbage collector finalizing an abandoned one. The
+# collector runs at an arbitrary allocation on whatever thread triggered it,
+# including one inside Database._tx holding the non-reentrant _write_lock; the
+# log write from `finally` then waited on its own lock forever, and so did
+# every writer in the process (py-spy, 2026-09-24: event loop in
+# player_position_save -> json.loads -> [GC] _counting_stream -> _tx).
+# Aborted streams therefore hand their accounting to one writer thread.
+# SimpleQueue.put is reentrant (safe from finalizers); nothing on this path
+# may take a lock, which is why the worker starts here, at import.
+# Completed and failed streams stay synchronous: they finish inside an
+# ordinary next() on a threadpool worker that holds no lock.
+_stream_done_queue: "queue.SimpleQueue" = queue.SimpleQueue()
+
+
+def _stream_done_worker() -> None:
+    while True:
+        fn, args = _stream_done_queue.get()
         try:
-            on_done(sent, final)
+            fn(*args)
         except Exception:
             log.exception("download-log finish failed")
+
+
+threading.Thread(target=_stream_done_worker, name="stream-log-writer",
+                 daemon=True).start()
+
+
+def _flush_stream_logs(timeout: float = 5.0) -> bool:
+    """Wait until every deferred stream write queued so far has run (tests)."""
+    done = threading.Event()
+    _stream_done_queue.put((done.set, ()))
+    return done.wait(timeout)
 
 
 # Coalescing window for audition stream logging. One track is many HTTP
@@ -2888,9 +2939,14 @@ def _stream_log_id(key: tuple) -> Optional[int]:
         return hit[0] if hit else None
 
 
-def _forget_stream_log(key: tuple) -> None:
+def _forget_stream_log(key: tuple, log_id: int) -> None:
+    """Drop `key`, if it still points at `log_id`. A late write for a row
+    that has vanished must not take a newer row's key with it (writes for
+    aborted streams land late, on the writer thread)."""
     with _stream_log_lock:
-        _stream_logs.pop(key, None)
+        hit = _stream_logs.get(key)
+        if hit is not None and hit[0] == log_id:
+            del _stream_logs[key]
 
 
 def _remember_stream_log(key: tuple, log_id: int) -> None:
@@ -2933,23 +2989,28 @@ def _start_download_log(
     # the who-snapshot so the row stays legible after the account is deleted.
     who = request.session.get("name", "") or ""
 
+    def _accumulator(row_id: int):
+        def _accumulate(sent: int, final: str,
+                        ended_at: Optional[str] = None) -> None:
+            try:
+                if not db.add_download_log_bytes(row_id, sent, final,
+                                                 ended_at):
+                    # The row is gone -- prune_download_log swept past
+                    # it. Drop the key so the next request opens a
+                    # fresh row instead of accumulating into nothing
+                    # for the rest of the window.
+                    _forget_stream_log(coalesce_key, row_id)
+                    log.warning(
+                        "download-log row %s vanished mid-window; "
+                        "%d bytes not recorded", row_id, sent)
+            except Exception:
+                log.exception("download-log accumulate failed")
+        return _accumulate
+
     if coalesce_key is not None:
         existing = _stream_log_id(coalesce_key)
         if existing is not None:
-            def _accumulate(sent: int, final: str) -> None:
-                try:
-                    if not db.add_download_log_bytes(existing, sent, final):
-                        # The row is gone -- prune_download_log swept past
-                        # it. Drop the key so the next request opens a
-                        # fresh row instead of accumulating into nothing
-                        # for the rest of the window.
-                        _forget_stream_log(coalesce_key)
-                        log.warning(
-                            "download-log row %s vanished mid-window; "
-                            "%d bytes not recorded", existing, sent)
-                except Exception:
-                    log.exception("download-log accumulate failed")
-            return _accumulate
+            return _accumulator(existing)
 
     log_id: Optional[int] = None
     try:
@@ -2975,9 +3036,16 @@ def _start_download_log(
         kind, target_id, detail, planned_bytes,
     )
 
-    def _done(sent: int, final: str) -> None:
+    if coalesce_key is not None and log_id is not None:
+        # ADD, like every later request on the row: an aborted stream's
+        # write is deferred (see _stream_done_queue), so a seek's request
+        # can finish first, and a SET here would wipe its bytes.
+        return _accumulator(log_id)
+
+    def _done(sent: int, final: str,
+              ended_at: Optional[str] = None) -> None:
         if log_id is not None:
-            db.finish_download_log(log_id, sent, final)
+            db.finish_download_log(log_id, sent, final, ended_at)
 
     return _done
 
@@ -3681,6 +3749,36 @@ def _queue_artist_name(db, album: dict) -> str:
     return strip_disambiguation(artist["name"]) if artist else "Unknown"
 
 
+# seed=next (spec 2026-09-24 §2): how many candidate albums the route tries
+# when a candidate turns out to have nothing playable (every file in
+# _UNSTREAMABLE_AUDIO, or a stale manifest). Bounded, or a collection of
+# unplayable rips would walk every album on the host.
+_NEXT_ALBUM_ATTEMPTS = 5
+# The client sends at most 50 (spec §2.3); this bounds the SQL parameter
+# list for a client that does not.
+_NEXT_ALBUM_EXCLUDE_MAX = 50
+
+
+def _parse_exclude(raw: Optional[str]) -> set[int]:
+    """seed=next's `exclude`: comma-separated positive album ids. Anything
+    else is skipped rather than refused -- a bad token must not stop the
+    music."""
+    ids: set[int] = set()
+    for token in (raw or "").split(","):
+        token = token.strip()
+        # ASCII digits only: str.isdigit() also accepts "²", which int()
+        # refuses. At most 19 of them, so below SQLite's integer ceiling (a
+        # longer id is a Python int NOT IN (...) cannot bind) -- and checked
+        # BEFORE int(), which refuses more than 4300 digits outright. Any of
+        # those used to 500.
+        if (token.isascii() and token.isdigit() and len(token) <= 19
+                and int(token) < 2 ** 63):
+            ids.add(int(token))
+        if len(ids) >= _NEXT_ALBUM_EXCLUDE_MAX:
+            break
+    return ids
+
+
 @router.get("/ui/player/queue", include_in_schema=False)
 def player_queue(
     request: Request,
@@ -3690,6 +3788,7 @@ def player_queue(
     genre: Optional[str] = None,
     limit: int = Query(500, ge=1, le=2000),
     shuffle: int = 0,
+    exclude: Optional[str] = None,
 ):
     """Queue rows for one seed, as JSON for the player.
 
@@ -3717,6 +3816,22 @@ def player_queue(
         # has.
         rows = _album_queue_rows(request, db, album_id, limit)
         return JSONResponse({"tracks": rows})
+
+    if seed == "next" and album_id is not None:
+        # Auto-continue (spec §2.1). Rows come from the same storage listing
+        # the album seed uses, so what is appended agrees with the tracks
+        # panel. A candidate with nothing playable is excluded and the next
+        # one tried, up to _NEXT_ALBUM_ATTEMPTS.
+        skip = _parse_exclude(exclude)
+        for _ in range(_NEXT_ALBUM_ATTEMPTS):
+            candidate = db.next_owned_album(album_id, skip)
+            if candidate is None:
+                break
+            rows = _album_queue_rows(request, db, candidate, limit)
+            if rows:
+                return JSONResponse({"tracks": rows})
+            skip.add(candidate)
+        return JSONResponse({"tracks": []})
 
     kwargs: dict = {"limit": limit}
     if seed == "artist" and artist_id is not None:
@@ -3746,6 +3861,188 @@ def player_queue(
                          r["album"], r["duration_s"])
               for r in rows]
     return JSONResponse({"tracks": tracks})
+
+
+# --- Player state (m044, spec 2026-09-24 §4) -------------------------------
+
+_PLAYER_QUEUE_MAX = 2000
+_PLAYER_LOOPS = ("off", "queue", "track")
+_PLAYER_STATE_MAX_BYTES = 1_000_000
+_PLAYER_POSITION_MAX_BYTES = 4096
+
+
+def _clean_position(value) -> Optional[float]:
+    """A playing position in seconds: a finite, non-negative number. bool is
+    an int subclass and is refused explicitly."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:       # a JSON integer literal too big for a float
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _clean_player_state(raw) -> Optional[dict]:
+    """The saved player state, well-formed, or None to refuse it.
+
+    Keeps the blob in the one shape player.js reads back. It is NOT an
+    authorisation check -- a forged entry grants nothing, because the stream
+    route authorises every request on its own. Unknown keys are dropped, and
+    artUrl is rebuilt from albumId rather than stored as sent: player.js puts
+    it into a CSS url(), and nothing a client sends should end up there.
+    """
+    if not isinstance(raw, dict) or raw.get("v") != 1:
+        return None
+    queue = raw.get("queue")
+    if not isinstance(queue, list) or len(queue) > _PLAYER_QUEUE_MAX:
+        return None
+    clean = []
+    for e in queue:
+        if not isinstance(e, dict):
+            return None
+        album_id, path = e.get("albumId"), e.get("path")
+        if type(album_id) is not int or not isinstance(path, str) or not path:
+            return None
+        duration = e.get("durationS")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            duration = None
+        else:
+            try:
+                if not math.isfinite(duration):
+                    duration = None
+            except OverflowError:   # an integer literal too big for a float
+                duration = None
+        clean.append({
+            "albumId": album_id,
+            "path": path,
+            "title": e.get("title") if isinstance(e.get("title"), str) else None,
+            "artist": e.get("artist") if isinstance(e.get("artist"), str) else None,
+            "album": e.get("album") if isinstance(e.get("album"), str) else None,
+            "durationS": duration,
+            "artUrl": f"/ui/art/album/{album_id}",
+            "auto": e.get("auto") is True,
+        })
+    index = raw.get("index")
+    if type(index) is not int:
+        return None
+    if clean and not 0 <= index < len(clean):
+        return None
+    if not clean and index != -1:
+        return None
+    if raw.get("loop") not in _PLAYER_LOOPS:
+        return None
+    if not isinstance(raw.get("closed"), bool):
+        return None
+    return {"v": 1, "queue": clean, "index": index, "loop": raw["loop"],
+            "closed": raw["closed"]}
+
+
+async def _read_capped_body(request: Request, cap: int) -> Optional[bytes]:
+    """The request body, or None when it is larger than `cap` bytes.
+
+    Content-Length is checked first so an honest oversized request is
+    refused unread; the stream is still counted, because the header is
+    optional (chunked) and a client can lie about it.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                return None
+        except ValueError:
+            return None
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > cap:
+            return None
+    return bytes(buf)
+
+
+async def _player_json_body(request: Request, cap: int):
+    """Shared front half of the two player POSTs: session, CSRF, size, JSON.
+    Returns (user_id, parsed_body, None) or (None, None, error_response).
+
+    The session check comes FIRST: an API-key caller has no user to key
+    on, and should hear 401, not a CSRF 403."""
+    user_id = request.session.get("user_id")
+    if user_id is None:
+        return None, None, Response(status_code=status.HTTP_401_UNAUTHORIZED)
+    if not _csrf_header_ok(request):
+        return None, None, Response(status_code=status.HTTP_403_FORBIDDEN)
+    raw = await _read_capped_body(request, cap)
+    if raw is None:
+        # A bare 413: Starlette renamed the constant (REQUEST_ENTITY_TOO_LARGE
+        # is deprecated, CONTENT_TOO_LARGE is too new for the unpinned
+        # fastapi>=0.111 floor), and the number is the same under either.
+        return None, None, Response(status_code=413)
+    try:
+        return user_id, json.loads(raw), None
+    except ValueError:
+        return None, None, Response(status_code=status.HTTP_400_BAD_REQUEST)
+
+
+@router.get("/ui/player/state", include_in_schema=False)
+def player_state_load(request: Request):
+    """The signed-in user's saved queue. Loaded once per full page load --
+    a boosted navigation never re-executes player.js."""
+    user_id = request.session.get("user_id")
+    if user_id is None:
+        return Response(status_code=status.HTTP_401_UNAUTHORIZED)
+    row = request.app.state.db.get_player_state(user_id)
+    if row is None:
+        return JSONResponse({"state": None, "position_s": 0, "revision": 0})
+    return JSONResponse({"state": row["state"],
+                         "position_s": row["position_s"],
+                         "revision": row["revision"]})
+
+
+@router.post("/ui/player/state", include_in_schema=False)
+async def player_state_save(request: Request):
+    """Replace the user's queue. Always wins (last write wins across tabs
+    and devices, spec §4.4) and bumps the revision."""
+    user_id, body, error = await _player_json_body(
+        request, _PLAYER_STATE_MAX_BYTES)
+    if error is not None:
+        return error
+    if not isinstance(body, dict):
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    state = _clean_player_state(body.get("state"))
+    position = _clean_position(body.get("position_s", 0))
+    if state is None or position is None:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    # Off the event loop: a write there holds db._write_lock on the one
+    # thread every request needs, so any stall in it (see
+    # _stream_done_queue) froze /health too, not just the writers.
+    revision = await run_in_threadpool(
+        request.app.state.db.save_player_state, user_id, state, position)
+    return JSONResponse({"revision": revision})
+
+
+@router.post("/ui/player/position", include_in_schema=False)
+async def player_position_save(request: Request):
+    """The heartbeat: playing index + position against a revision. Ignored
+    -- still 204 -- when the revision is stale, so an old tab cannot write
+    its index into a queue another tab replaced. Its own route because a
+    keepalive fetch on pagehide is capped at 64 KB, and a long queue is
+    more than that."""
+    user_id, body, error = await _player_json_body(
+        request, _PLAYER_POSITION_MAX_BYTES)
+    if error is not None:
+        return error
+    if not isinstance(body, dict):
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    revision, index = body.get("revision"), body.get("index")
+    position = _clean_position(body.get("position_s"))
+    if type(revision) is not int or type(index) is not int or position is None:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(request.app.state.db.save_player_position,
+                            user_id, revision, index, position)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ---------------------------------------------------------------------------
@@ -5290,10 +5587,11 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
 # ---------------------------------------------------------------------------
 
 
-def _wanted_context(db) -> dict:
+def _wanted_context(db, artist_id: Optional[int] = None) -> dict:
     """Group the wanted-missing albums by artist and tally the totals the
-    Wanted view shows (per-artist counts come from each group's length)."""
-    rows = db.get_all_wanted_missing(with_tracks=False)
+    Wanted view shows (per-artist counts come from each group's length).
+    ``artist_id`` narrows it to one group."""
+    rows = db.get_all_wanted_missing(with_tracks=False, artist_id=artist_id)
     # rows arrive ordered by artist add-date (FIFO) with each artist's rows
     # contiguous, so groupby cleanly buckets them — but the KEY is artistId,
     # so two distinct artists that share a display name (possible despite the
@@ -5356,15 +5654,44 @@ def _queue_state_index(live: dict) -> dict[int, dict]:
     return index
 
 
-def _queue_context(request: Request, db) -> dict:
-    """Everything both the Queue page and its polling fragment render: seekr's
-    own wanted groups, the downloader's transport state (for the banner), and
-    the per-album live states to hang off each row."""
+# The last fleet.queue answer, for a Queue group being opened. fleet.queue
+# crosses the tailnet to every stack; the page render and the 15 s badge poll
+# make that call anyway, and a group open waiting on it again cost a round
+# trip per open -- a whole connect timeout per open with a stack down. Fleet
+# state is global, not per user. The TTL is the poll's interval plus slack,
+# so an open page always has a fresh one.
+_QUEUE_LIVE_TTL = 20.0
+_queue_live_lock = threading.Lock()
+_queue_live: "Optional[tuple[float, dict]]" = None
+
+
+def _fleet_queue(db, *, reuse: bool = False) -> dict:
+    """fleet.queue, remembered for the next group open. With `reuse`, an
+    answer younger than _QUEUE_LIVE_TTL is returned instead of asking."""
+    global _queue_live
+    if reuse:
+        with _queue_live_lock:
+            hit = _queue_live
+        if hit is not None and time.monotonic() - hit[0] <= _QUEUE_LIVE_TTL:
+            return hit[1]
     # The whole fleet's queues, unioned and tagged by worker. With no registry
     # rows this resolves the single SOULARR_URL stack and behaves as before.
+    # Not under the lock: a slow stack must not serialize every caller.
     live = fleet.queue(db, settings_catalog)
+    with _queue_live_lock:
+        _queue_live = (time.monotonic(), live)
+    return live
+
+
+def _queue_context(request: Request, db, *,
+                   artist_id: Optional[int] = None) -> dict:
+    """Everything both the Queue page and its polling fragment render: seekr's
+    own wanted groups, the downloader's transport state (for the banner), and
+    the per-album live states to hang off each row. One group's rows
+    (`artist_id`) reuse the page's recent live state; see _fleet_queue."""
+    live = _fleet_queue(db, reuse=artist_id is not None)
     states = _queue_state_index(live)
-    wanted = _wanted_context(db)
+    wanted = _wanted_context(db, artist_id)
     return {
         **wanted,
         "live": live,
@@ -5389,11 +5716,19 @@ def _queue_context(request: Request, db) -> dict:
     }
 
 
-def _wanted_fragment(request: Request, db) -> Response:
+def _wanted_fragment(request: Request, db, *,
+                     expand_all: bool = False) -> Response:
     """Render just the queue list + counts — the HTMX swap target that both the
-    15s live-state poll and the remove-selected action replace."""
+    slow full refresh and the remove-selected action replace.
+
+    Group HEADERS only, unless ``expand_all``: each group's rows load when it
+    is opened (/ui/partials/queue-group/{artist_id}). Rendering every row into
+    collapsed groups cost 3.4 MB of HTML and 37,091 DOM nodes for 3,000
+    wanted albums, all of it hidden."""
     return templates.TemplateResponse(
-        request, "_queue_list.html", _ctx(request, **_queue_context(request, db))
+        request, "_queue_list.html",
+        _ctx(request, expand_all=expand_all,
+             **_queue_context(request, db)),
     )
 
 
@@ -5440,14 +5775,28 @@ def queue_page(request: Request):
 
 
 @router.get("/ui/partials/queue", include_in_schema=False)
-def partial_queue(request: Request):
+def partial_queue(request: Request, expand: str = ""):
     """The whole queue list. This is the *expensive* refresh — it re-runs the
-    unpaged wanted query and replaces every row — so the page calls it rarely
-    (and never while the operator has a selection, an open group or a drag in
-    flight). The 15s tick goes to /ui/partials/queue-states instead."""
+    unpaged wanted query — so the page calls it rarely (and never while the
+    operator has a selection, an open group or a drag in flight). The 15s tick
+    goes to /ui/partials/queue-states instead. ``expand=all`` renders every
+    group open with its rows: the "Show all" button."""
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    return _wanted_fragment(request, request.app.state.db)
+    return _wanted_fragment(request, request.app.state.db,
+                            expand_all=expand == "all")
+
+
+@router.get("/ui/partials/queue-group/{artist_id}", include_in_schema=False)
+def partial_queue_group(request: Request, artist_id: int):
+    """One artist's wanted rows, with live state: loaded when the group is
+    opened on the Queue page, which renders headers only."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    ctx = _queue_context(request, request.app.state.db, artist_id=artist_id)
+    albums = ctx["groups"][0][1] if ctx["groups"] else []
+    return templates.TemplateResponse(
+        request, "_queue_rows.html", _ctx(request, albums=albums, **ctx))
 
 
 @router.get("/ui/partials/queue-states", include_in_schema=False)
@@ -5466,7 +5815,7 @@ def partial_queue_states(request: Request):
     """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    live = fleet.queue(request.app.state.db, settings_catalog)
+    live = _fleet_queue(request.app.state.db)     # refreshes a group's copy
     states = _queue_state_index(live)
     return JSONResponse(
         {
@@ -5504,13 +5853,39 @@ async def remove_wanted(request: Request):
     # bounded by the user's own wanted list, so a high cap is safe.
     form = await request.form(max_fields=1_000_000)
     db = request.app.state.db
-    for raw in form.getlist("album_ids"):
-        try:
-            album_id = int(raw)
-        except (TypeError, ValueError):
-            continue
-        db.set_album_wanted(album_id, False)
-    return _wanted_fragment(request, db)
+
+    def ids(tokens):
+        out = []
+        for raw in tokens:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            # A positive id SQLite can bind; a bigger one raised
+            # OverflowError out of the write.
+            if 0 < value < 2 ** 63:
+                out.append(value)
+        return out
+
+    album_ids = ids(form.getlist("album_ids"))
+    # A group's own checkbox carries the album ids that group SHOWED,
+    # space-separated: the Queue page loads a group's rows only when it is
+    # opened, so a selected, never-opened group has no album checkboxes to
+    # post. It used to post the artist, and un-wanting "every wanted album
+    # of the artist" also took albums an import had added since the page
+    # rendered -- never on screen, never chosen.
+    for value in form.getlist("group_album_ids"):
+        album_ids += ids(str(value).split())
+
+    def _unwant_and_render() -> Response:
+        # One transaction for the lot: one per album cost a WAL fsync each,
+        # ~3 s for a 1,000-album selection.
+        db.set_albums_wanted_bulk(album_ids, False)
+        return _wanted_fragment(request, db)
+
+    # Off the event loop, as in player_state_save; the re-render's wanted
+    # query is ~130 ms on a 3,000-album queue, too long to hold the loop.
+    return await run_in_threadpool(_unwant_and_render)
 
 
 @router.post("/ui/wanted/reorder", include_in_schema=False)
@@ -5530,7 +5905,8 @@ async def reorder_wanted(request: Request):
             ids.append(int(raw))
         except (TypeError, ValueError):
             continue
-    request.app.state.db.reorder_wanted_artists(ids)
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(request.app.state.db.reorder_wanted_artists, ids)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -6574,15 +6950,19 @@ async def settings_save(request: Request):
             request, title, errors=errors, raw_values=raw_values,
         )
 
-    for s in editable:
-        key = settings_catalog.db_key(s.name)
-        value = normalized[s.name]
-        stored = db.get_setting(key)
-        if value is None:
-            if stored is not None:
-                db.delete_setting(key)
-        elif value != stored:
-            db.set_setting(key, value)
+    def _persist() -> None:
+        for s in editable:
+            key = settings_catalog.db_key(s.name)
+            value = normalized[s.name]
+            stored = db.get_setting(key)
+            if value is None:
+                if stored is not None:
+                    db.delete_setting(key)
+            elif value != stored:
+                db.set_setting(key, value)
+
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(_persist)
     _push_rate_floors(request)
     return _section_response(request, title, saved=True)
 
