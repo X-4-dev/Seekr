@@ -391,8 +391,28 @@
     });
   }
 
+  // The queue the rendered rows show. Every queue edit either assigns a new
+  // array (concat, slice, filter, Q.insertAfter) or splices one out of it,
+  // so the same array at the same length means only the playing entry
+  // moved -- a track change -- and the rows need not be rebuilt: rebuilding
+  // a 2,000-entry queue on every track change was a 70 ms long task. (Not a
+  // path signature: an entry's path is only unique within its album.)
+  var renderedQueue = null, renderedLength = -1;
+
   function renderQueue() {
-    if (el.queuePanel.hidden) return;
+    if (el.queuePanel.hidden) { renderedQueue = null; return; }
+    if (state.queue === renderedQueue &&
+        state.queue.length === renderedLength) {
+      var was = el.queue.querySelector(".player__queue-item.on");
+      var now = el.queue.children[state.index];
+      if (was !== now) {
+        if (was) was.classList.remove("on");
+        if (now) now.classList.add("on");
+      }
+      return;
+    }
+    renderedQueue = state.queue;
+    renderedLength = state.queue.length;
     el.queue.replaceChildren();
     state.queue.forEach(function (t, i) {
       var li = document.createElement("li");
@@ -908,14 +928,21 @@
   // saving after a failed load (see canSave).
   el.root.addEventListener("click", function () { canSave = true; }, true);
 
+  // timeupdate fires ~4x a second, but every value it shows moves once a
+  // second at most. Writing only on change matters: each write -- even of an
+  // identical string -- invalidated layout, and with the queue panel open on
+  // a long queue that was 1.1 s of browser work per 20 s of playback.
+  function put(node, prop, value) {
+    if (node[prop] !== value) node[prop] = value;
+  }
   el.audio.addEventListener("timeupdate", function () {
     if (!seeking) {
       var dur = el.audio.duration;
-      el.seek.max = String(isFinite(dur) && dur > 0 ? Math.floor(dur) : 0);
-      el.seek.value = String(Math.floor(el.audio.currentTime || 0));
+      put(el.seek, "max", String(isFinite(dur) && dur > 0 ? Math.floor(dur) : 0));
+      put(el.seek, "value", String(Math.floor(el.audio.currentTime || 0)));
     }
-    el.elapsed.textContent = mmss(el.audio.currentTime);
-    el.duration.textContent = mmss(el.audio.duration);
+    put(el.elapsed, "textContent", mmss(el.audio.currentTime));
+    put(el.duration, "textContent", mmss(el.audio.duration));
     maybePrefetch();
     if (!el.audio.paused && Date.now() - lastPositionAt >= POSITION_EVERY_MS) {
       savePosition();
