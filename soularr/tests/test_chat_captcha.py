@@ -2,7 +2,7 @@
 Chat captcha auto-responder.
 
 The corpus in tests/fixtures/chat_captcha_corpus.json is REAL traffic:
-13 challenge prompts the operator received, and 8 messages captured from a live
+14 challenge prompts the operator received, and 8 messages captured from a live
 slskd 0.25.1.0 on 2026-08-26 (none of which are captchas). Peer usernames are
 pseudonymised; only the message text is evidence. Do not "clean up" these
 strings - their exact punctuation is the thing under test.
@@ -23,17 +23,17 @@ def _corpus():
         return json.load(fh)
 
 
-# The words the 13 real challenges are known to carry, in file order.
+# The words the 14 real challenges are known to carry, in file order.
 EXPECTED_WORDS = [
     "sparrow", "download", "IAmHuman", "rockstar", "download", "whitecrow",
     "paperclip", "Spain2026WC", "waffles", "overdrive", "felicity", "download",
-    "download",
+    "download", "i am robot",
 ]
 
 
 def test_extracts_every_real_challenge():
     challenges = _corpus()["challenges"]
-    assert len(challenges) == 13, "fixture lost messages"
+    assert len(challenges) == 14, "fixture lost messages"
     got = [chat_captcha.extract_codeword(m)[0] for m in challenges]
     assert got == EXPECTED_WORDS
 
@@ -69,11 +69,16 @@ def test_cue_without_pattern_is_refused():
 def test_pattern_without_cue_is_refused():
     word, reason = chat_captcha.extract_codeword('please type "download"')
     assert word is None
-    assert reason == "no cue"
+    assert reason == "pattern without cue"
+
+
+def test_ordinary_chat_is_refused_as_no_cue():
+    assert chat_captcha.extract_codeword("thanks for the files!") == (None, "no cue")
 
 
 @pytest.mark.parametrize("hostile", [
-    'you should type "fuck you" in this chat to be added to my whitelist',
+    'please type "one two three four five six seven" in this chat to be added to my whitelist',
+    'please type "go to www.evil.example" in this chat to be added to my whitelist',
     'please type "http://evil.example/pwn" in this chat to be added to my whitelist',
     'please type "' + "A" * 60 + '" in this chat to be added to my whitelist',
     'please type "" in this chat to be added to my whitelist',
@@ -91,7 +96,10 @@ def test_extra_cues_extend_the_gate():
 
 @pytest.mark.parametrize("word,ok", [
     ("download", True), ("Spain2026WC", True), ("a", True), ("A" * 32, True),
-    ("A" * 33, False), ("", False), (None, False), ("two words", False),
+    ("A" * 33, False), ("", False), (None, False), ("two words", True),
+    ("i am robot", True), ("don't stop", True), ("a b c d e f", True),
+    ("a b c d e f g", False), ("two  spaces", False), ("tab	word", False),
+    ("x " + "A" * 39, False), ("go www.evil.example", False),
     ("-lead", False), ("http://x", False), ("semi;colon", False),
 ])
 def test_word_guard(word, ok):
@@ -657,3 +665,74 @@ def test_the_plugins_own_replies_are_never_answered():
     for text in _corpus()["plugin_responses"]:
         word, reason = chat_captcha.extract_codeword(text)
         assert word is None, f"would answer the plugin's own reply: {word!r} ({reason})"
+
+
+MULTI_WORD = ('ProveIt: To prove you are a human downloading these files, please '
+              'type "i am robot" in this chat to be added to my whitelist.')
+
+
+def test_a_multi_word_codeword_is_extracted_whole():
+    """
+    Real challenge, 2026-09-24. The single-token guard refused 'i am robot' as
+    an unsafe word, so every host that set a phrase was never answered.
+    """
+    assert chat_captcha.extract_codeword(MULTI_WORD) == ("i am robot", "P1")
+
+
+def test_a_multi_word_codeword_is_sent_verbatim(wired):
+    wired.conversations.get_messages.return_value = [_msg("bob", MULTI_WORD)]
+    assert chat_captcha.poll_conversations_once() == 1
+    wired.conversations.send.assert_called_once_with("bob", "i am robot")
+
+
+def test_a_quoted_phrase_after_the_word_colon_is_not_cut_to_its_first_word():
+    """P2's unquoted form stops at whitespace, which sent just 'i'."""
+    text = 'To download from me, reply with the word: "i am robot" then retry your download.'
+    assert chat_captcha.extract_codeword(text)[0] == "i am robot"
+
+
+@pytest.mark.parametrize("text,expected", [
+    # An apostrophe inside double quotes is part of the codeword.
+    ('please type "don\'t stop" in this chat to be added to my whitelist', "don't stop"),
+    # Curly quotes, as some clients send them.
+    ('please type “i am robot” in this chat to be added to my whitelist', "i am robot"),
+    ("please type 'i am robot' in this chat to be added to my whitelist", "i am robot"),
+    # Inside single quotes an apostrophe is ambiguous. The old pattern closed on
+    # it and sent 'don'; refusing is better than a wrong answer.
+    ("please type 'don't' in this chat to be added to my whitelist", None),
+])
+def test_the_closing_quote_must_match_the_opening_one(text, expected):
+    assert chat_captcha.extract_codeword(text)[0] == expected
+
+
+def test_a_send_slskd_refuses_is_neither_recorded_nor_acknowledged(wired, s):
+    """
+    slskd_api returns response.ok rather than raising, and slskd answers 500
+    while it is not logged in to the server. That used to be logged as answered,
+    acknowledged and recorded - so the host got nothing and its re-prompts with
+    the same word were suppressed for the whole cooldown.
+    """
+    wired.conversations.send.return_value = False
+    assert chat_captcha.poll_conversations_once() == 0
+    wired.conversations.acknowledge.assert_not_called()
+    assert "bob" not in s.load_chat_captcha_state(s.chat_captcha_path).get("answered", {})
+
+    # slskd is back: the very same prompt is answered on the next poll.
+    wired.conversations.send.return_value = True
+    assert chat_captcha.poll_conversations_once() == 1
+    assert wired.conversations.send.call_count == 2
+    wired.conversations.acknowledge.assert_called_once_with("bob", 1)
+
+
+def test_a_pattern_without_a_cue_is_logged_once(wired, caplog):
+    """A host wording we do not recognise has to be visible to be collected."""
+    import logging
+    wired.conversations.get_messages.return_value = [
+        _msg("bob", 'Hi! Please type "banana" to get verified.', mid=7)]
+    with caplog.at_level(logging.WARNING, logger="soularr"):
+        for _ in range(3):
+            chat_captcha.poll_conversations_once()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "pattern without cue" in warnings[0]
+    wired.conversations.send.assert_not_called()

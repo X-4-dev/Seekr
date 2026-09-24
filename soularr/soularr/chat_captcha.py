@@ -45,24 +45,40 @@ CAPTCHA_CUES = (
     "retry your download",
 )
 
-# P1 is the ProveIt/ProveIt family: the word is always inside quotes, which is
-# what lets the free-form prose around it (a GitHub URL, "Remember to share...",
-# "<Please reshare...>") vary without breaking extraction.
-# P2 is the "reply to this message with the word: sparrow." family: no quotes,
-# so it terminates on whitespace or punctuation.
+# A quoted codeword. The closing quote must belong to the same family as the
+# opening one. The old pattern accepted any quote as the terminator, so the
+# apostrophe in "don't stop" closed the capture and we sent 'don'. A
+# single-quoted capture also refuses to close on a quote that runs straight into
+# a letter: 'don't' is ambiguous, and no answer is better than a wrong one.
+_QUOTED = (r'(?:["“”]([^"“”]{1,40})["“”]'
+           r'|[\'‘’]([^\'‘’]{1,40})[\'‘’](?![A-Za-z]))')
+
+# P1 is the ProveIt/ProveIt family: the codeword is always inside quotes, which
+# is what lets the free-form prose around it (a GitHub URL, "Remember to
+# share...", "<Please reshare...>") vary without breaking extraction - and what
+# lets a multi-word codeword ("i am robot") be captured whole.
+# P2 is the "reply to this message with the word: sparrow." family. Quoted, it
+# captures up to the closing quote like P1; unquoted there is no delimiter but
+# whitespace, so it can only ever yield a single token.
 _PATTERNS = (
-    ("P1", re.compile(r'\btype\s+["“‘\']([^"”’\']{1,40})["”’\']', re.I)),
+    ("P1", re.compile(r'\btype\s+' + _QUOTED, re.I)),
     # The colon is REQUIRED. Accepting a bare space after "the word" captured
     # whatever token came next, so an ordinary sentence like "I couldn't read
     # the word you typed" yielded 'you'. The real Family B message
     # ("...with the word: sparrow.") has always carried the colon.
-    ("P2", re.compile(r'\bthe word\s*:\s*["“\']?([^\s"”\'.,!?]{1,40})', re.I)),
+    ("P2", re.compile(
+        r'\bthe word\s*:\s*(?:' + _QUOTED
+        + r'|["“\'‘]?([^\s"“”\'‘’.,!?]{1,40}))', re.I)),
 )
 
-# The extracted word is a stranger's text that our account is about to send, so
-# it must be a single short alphanumeric-ish token. This is what stops a hostile
-# host coercing the account into sending a phrase or a link.
-_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$")
+# The extracted codeword is a stranger's text that our account is about to
+# send, so it must be a short run of plain alphanumeric-ish words. Hosts do set
+# phrases ("i am robot"), which a single-token guard refused as unsafe, so up to
+# _MAX_CODEWORD_WORDS words are allowed. The reply only ever goes back to the
+# peer that asked; what the guard exists to stop is a link, or a long blob.
+_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+'-]{0,31}$")
+_MAX_CODEWORD_WORDS = 6
+_MAX_CODEWORD_LENGTH = 40
 
 
 def normalize_message(text):
@@ -76,9 +92,17 @@ def is_safe_codeword(word):
     """True when `word` is safe to send verbatim from the operator's account."""
     if not word or not isinstance(word, str):
         return False
-    if "http" in word.lower():
+    if len(word) > _MAX_CODEWORD_LENGTH:
         return False
-    return bool(_WORD_RE.match(word))
+    lowered = word.lower()
+    if "http" in lowered or "www." in lowered:
+        return False
+    # split(" "), not split(): a tab, a newline or a double space is not a
+    # separator the host could have meant, so it fails the per-word match.
+    words = word.split(" ")
+    if len(words) > _MAX_CODEWORD_WORDS:
+        return False
+    return all(_WORD_RE.match(w) for w in words)
 
 
 def extract_codeword(text, extra_cues=()):
@@ -95,12 +119,20 @@ def extract_codeword(text, extra_cues=()):
     lowered = normalized.lower()
     cues = tuple(CAPTCHA_CUES) + tuple(c.lower() for c in extra_cues if c)
     if not any(cue in lowered for cue in cues):
+        # Say whether a pattern DID match. That is the one refusal worth the
+        # operator's attention - probably a host whose wording we do not know
+        # yet - and a plain "no cue" is every ordinary chat message.
+        if any(pattern.search(normalized) for _, pattern in _PATTERNS):
+            return None, "pattern without cue"
         return None, "no cue"
     for label, pattern in _PATTERNS:
         match = pattern.search(normalized)
         if not match:
             continue
-        word = match.group(1).strip().strip(".,!?;:")
+        # Several capture groups (one per quote family, plus P2's unquoted
+        # form); exactly one of them participated in the match.
+        word = next(g for g in match.groups() if g is not None)
+        word = word.strip().strip(".,!?;:")
         if not is_safe_codeword(word):
             return None, f"unsafe word: {word!r}"
         return word, label
@@ -316,7 +348,8 @@ def _handle_peer(username, state):
             # own slskd already holds three such bot messages, which at a 60s
             # interval is ~4,300 duplicate WARNING lines a day drowning exactly
             # the signal this logging exists to surface.
-            if reason == "no pattern" or reason.startswith("unsafe word"):
+            if reason in ("no pattern", "pattern without cue") \
+                    or reason.startswith("unsafe word"):
                 _log_refusal_once(username, message.get("id"), reason,
                                   message.get("message"))
             continue
@@ -324,7 +357,18 @@ def _handle_peer(username, state):
             logger.debug(f"Already answered {username} with {word!r}; skipping.")
             continue
 
-        soularr.slskd.conversations.send(username, word)
+        # slskd_api does not raise on an HTTP error: send() returns
+        # response.ok. slskd answers 500 when it is not logged in to the
+        # Soulseek server (a reconnect, say). Treating that as sent recorded the
+        # word and acknowledged the prompt, so the host got nothing and every
+        # re-prompt with the same word was suppressed for the whole cooldown.
+        # Leave everything untouched instead: the prompt stays unacknowledged
+        # and the next poll tries again.
+        if not soularr.slskd.conversations.send(username, word):
+            logger.warning(
+                f"slskd refused to send {username} the captcha answer {word!r}; "
+                f"will retry next poll.")
+            return False
 
         # The message is out. Everything from here is best-effort, because an
         # unrecorded send is a send we repeat on the next poll - the exact reply
