@@ -2939,9 +2939,14 @@ def _stream_log_id(key: tuple) -> Optional[int]:
         return hit[0] if hit else None
 
 
-def _forget_stream_log(key: tuple) -> None:
+def _forget_stream_log(key: tuple, log_id: int) -> None:
+    """Drop `key`, if it still points at `log_id`. A late write for a row
+    that has vanished must not take a newer row's key with it (writes for
+    aborted streams land late, on the writer thread)."""
     with _stream_log_lock:
-        _stream_logs.pop(key, None)
+        hit = _stream_logs.get(key)
+        if hit is not None and hit[0] == log_id:
+            del _stream_logs[key]
 
 
 def _remember_stream_log(key: tuple, log_id: int) -> None:
@@ -2994,7 +2999,7 @@ def _start_download_log(
                     # it. Drop the key so the next request opens a
                     # fresh row instead of accumulating into nothing
                     # for the rest of the window.
-                    _forget_stream_log(coalesce_key)
+                    _forget_stream_log(coalesce_key, row_id)
                     log.warning(
                         "download-log row %s vanished mid-window; "
                         "%d bytes not recorded", row_id, sent)

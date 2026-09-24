@@ -915,7 +915,9 @@ async def _number_out_of_range(request, exc):
     fault: 400, not 500. Logged, because an OverflowError from the server's
     own arithmetic (int(inf), a datetime past year 9999) lands here too, and
     a 400 with no trace would hide it."""
-    log.warning("400 for OverflowError on %s %s: %s", request.method,
+    # %r: the path is the client's, decoded, and a %0A in it would
+    # otherwise write a forged line into the log.
+    log.warning("400 for OverflowError on %s %r: %s", request.method,
                 request.url.path, exc)
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
                         content={"detail": "Number out of range"})

@@ -207,6 +207,14 @@ class MiddlewareTest(_RouteFixture):
                                     follow_redirects=False)
                 self.assertEqual(r.status_code, 400)
 
+    def test_an_overflow_400_is_logged_with_its_path_quoted(self):
+        # The handler also catches OverflowErrors from the server's own
+        # arithmetic, so it logs; the path is quoted (repr) because it is the
+        # client's and could carry a newline.
+        with self.assertLogs(main.log, level="WARNING") as logs:
+            self.client.get(f"/ui/artists/{'9' * 25}", headers=_HEADERS)
+        self.assertIn(f"'/ui/artists/{'9' * 25}'", "\n".join(logs.output))
+
     def test_non_ascii_api_key_denied_not_500(self):
         # Header values can carry latin-1 bytes; the key comparison must deny
         # them, not crash the middleware with a TypeError.
@@ -11582,6 +11590,33 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
             list(web._counting_stream(boom(),
                                       lambda s, f, _t: calls.append((s, f))))
         self.assertEqual(calls, [(3, "error")])
+
+    def test_a_late_write_to_a_pruned_row_keeps_the_newer_row_s_key(self):
+        # Writes land late now (the writer thread). One for a row
+        # prune_download_log already swept must not drop the key when it
+        # has since been pointed at a NEWER row: the next request would then
+        # open a third row instead of adding to the second.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = Database(str(Path(tmp.name) / "t.db"))
+        db.init()
+        self.addCleanup(db.close)
+        web._stream_logs.clear()
+        self.addCleanup(web._stream_logs.clear)
+        req = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(db=db)),
+            headers={}, session={"user_id": None, "name": "x"},
+            client=SimpleNamespace(host="127.0.0.1"))
+        key = ("u", 7, "01.flac")
+        old = web._start_download_log(
+            req, kind="album-stream", target_id=7, title="t", file_count=1,
+            planned_bytes=10, detail="", coalesce_key=key)
+        with db._tx() as conn:
+            conn.execute("DELETE FROM download_log")     # pruned
+        web._remember_stream_log(key, 999)             # a newer row since
+        with self.assertLogs(web.log, level="WARNING"):
+            old(10, "aborted", None)                   # its late write
+        self.assertEqual(web._stream_logs[key][0], 999)
 
     def test_a_coalesced_row_totals_right_whichever_request_finishes_last(self):
         # The opener's aborted write is deferred, so a seek's later request
