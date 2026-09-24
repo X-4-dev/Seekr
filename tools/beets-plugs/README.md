@@ -329,16 +329,22 @@ reload needed.
 Some albums beets will not import stay in the inbox for review. To review and
 clean up without a timer run starting underneath you:
 
-    sudo $D/autotag-ctl.sh hold "reviewing skips"   # safe mid-run: the run finishes,
+    sudo $D/autotag-ctl.sh stop <reason-optional>   # safe mid-run: the run finishes,
                                                     # then no new run starts
-    $D/autotag-ctl.sh status                        # held? running? next check?
-    sudo $D/autotag-ctl.sh release                  # resume, and check straight away
+    $D/autotag-ctl.sh status                        # stopped? running? next check?
+    sudo $D/autotag-ctl.sh start                    # resume, and check straight away
 
-The hold is a file (`/var/lib/autotag/hold`), so it survives a reboot. Every
-tick while held logs `held since ... - skip`, and a run that ends while held
-says so on its last line. It only pauses the timer: a manual `autotag.sh` still
-runs. `release` starts a gate check at once, so a backlog that built up during
-the hold starts importing then rather than at the next quarter hour.
+The reason is free text that `status` and the gate's log line show, e.g.
+`stop reviewing skips`; leave it out and they show "no reason given". Unlike
+`systemctl stop autotag`, `stop` never interrupts a run in progress.
+
+The stop is a file (`/var/lib/autotag/hold`), so it survives a reboot. Every
+tick while stopped logs `stopped since ... - skip`, and a run that ends while
+stopped says so on its last line. It only pauses the timer: a manual
+`autotag.sh` still runs. `start` runs a gate check at once, so a backlog that
+built up in the meantime starts importing then rather than at the next quarter
+hour. It is still gated: under the threshold, nothing runs until one of the
+rules says so.
 
 ### Operating it
 

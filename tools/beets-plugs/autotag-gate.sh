@@ -16,9 +16,9 @@
 #                          0 turns the rule off                       (24)
 #   AUTOTAG_UPLOAD_DIR     autotag.sh and autotag-ctl.sh read these from
 #   AUTOTAG_LOCK_FILE      /etc/default/autotag as well, so the gate, every
-#   AUTOTAG_STAMP_FILE     run and the hold command always agree on them
+#   AUTOTAG_STAMP_FILE     run and the stop command always agree on them
 #   AUTOTAG_HOLD_FILE      while this file exists every tick skips;
-#                          autotag-ctl.sh hold / release manage it
+#                          autotag-ctl.sh stop / start manage it
 
 set -uo pipefail
 
@@ -48,9 +48,9 @@ skip() { say "$* - skip"; exit 1; }
 MAX_WAIT_H=$(( 10#$MAX_WAIT_H ))
 [[ -d "$UPLOAD_DIR" ]] || fail "upload directory does not exist: $UPLOAD_DIR"
 
-# First, so a hold reads as the reason even while a run is still going.
+# First, so a stop reads as the reason even while a run is still going.
 if [[ -e "$HOLD_FILE" ]]; then
-    skip "held since $(head -n 1 -- "$HOLD_FILE") - lift it with autotag-ctl.sh release"
+    skip "stopped since $(head -n 1 -- "$HOLD_FILE") - resume with autotag-ctl.sh start"
 fi
 
 # A run started by hand holds the lock too. Starting the service then would

@@ -39,8 +39,8 @@ LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 # directory - so those do not count towards the threshold again.
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 
-# Set by `autotag-ctl.sh hold`: the timer starts no run while it exists. This
-# script only reports it at the end, so a hold issued mid-run shows in the log.
+# Set by `autotag-ctl.sh stop`: the timer starts no run while it exists. This
+# script only reports it at the end, so a stop issued mid-run shows in the log.
 HOLD_FILE="${AUTOTAG_HOLD_FILE:-/var/lib/autotag/hold}"
 
 # Local upload directory to pull new music from before tagging. Set
@@ -184,7 +184,7 @@ summarise() {
     fi
     say "Started $START_TIME, finished $(ts), total $(hms "$SECONDS")"
     if [[ -e "$HOLD_FILE" ]]; then
-        say "Timer on HOLD since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh release"
+        say "Timer STOPPED since $(head -n 1 -- "$HOLD_FILE" 2>/dev/null) - no new run starts until autotag-ctl.sh start"
     fi
     # Give tee the last lines before we go. Under systemd the unit stops the
     # moment this script exits and SIGTERMs what is left in its cgroup, tee

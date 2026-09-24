@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 #
-# autotag-ctl.sh - pause and resume the autotag timer.
+# autotag-ctl.sh - stop and start the autotag timer's runs.
 #
-# Usage: sudo autotag-ctl.sh hold [reason...]
-#             no new timer run starts until released; a run in progress
-#             finishes normally, so this is safe to issue mid-run
-#        sudo autotag-ctl.sh release
-#             lift the hold and run the gate check straight away
+# Usage: sudo autotag-ctl.sh stop <reason-optional>
+#             no new timer run starts until `start`; a run in progress
+#             finishes normally, so this is safe to issue mid-run. The
+#             reason is optional free text shown by `status` and the gate
+#        sudo autotag-ctl.sh start
+#             undo `stop` and run the gate check straight away (still gated)
 #        autotag-ctl.sh status
-#             hold, run in progress, last run, next check, last gate decision
+#             stopped, run in progress, last run, next check, last gate decision
 #
-# The hold is a file (AUTOTAG_HOLD_FILE, default /var/lib/autotag/hold), so it
-# survives a reboot. It only stops the timer: a manual autotag.sh still runs.
+# The stop is a file (AUTOTAG_HOLD_FILE, default /var/lib/autotag/hold), so it
+# survives a reboot. It only stops the timer: a manual autotag.sh still runs,
+# and unlike `systemctl stop autotag` it never kills a run in progress.
 
 set -euo pipefail
 
@@ -26,31 +28,31 @@ LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 UNIT="autotag"
 
-usage() { sed -n '3,14p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '3,16p' "$0" | sed 's/^# \?//'; }
 need_root() { (( EUID == 0 )) || { echo "needs root - run it with sudo" >&2; exit 1; }; }
 running() { [[ -e "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; }
 when() { date -d "@$(stat -c %Y -- "$1")" '+%F %T'; }
 
 case "${1:-}" in
-    hold)
+    stop)
         need_root
         shift
         install -d -m 0755 "$(dirname -- "$HOLD_FILE")"
         printf '%s by %s: %s\n' "$(date '+%F %T')" "${SUDO_USER:-${USER:-root}}" \
             "${*:-no reason given}" > "$HOLD_FILE"
         if running; then
-            echo "Held. The run in progress finishes normally; no new run starts until '$0 release'."
+            echo "Stopped. The run in progress finishes normally; no new run starts until '$0 start'."
         else
-            echo "Held. No run starts until '$0 release'."
+            echo "Stopped. No run starts until '$0 start'."
         fi
         ;;
-    release)
+    start)
         need_root
         if [[ -e "$HOLD_FILE" ]]; then
             rm -f -- "$HOLD_FILE"
-            echo "Released."
+            echo "Started."
         else
-            echo "Not held."
+            echo "Was not stopped."
         fi
         # Still gated: this only runs if the threshold or max-wait rule says so.
         systemctl start --no-block "$UNIT.service"
@@ -58,9 +60,9 @@ case "${1:-}" in
         ;;
     status)
         if [[ -e "$HOLD_FILE" ]]; then
-            echo "hold:      HELD since $(head -n 1 -- "$HOLD_FILE")"
+            echo "stopped:   yes, since $(head -n 1 -- "$HOLD_FILE")"
         else
-            echo "hold:      not held"
+            echo "stopped:   no"
         fi
         if running; then echo "run:       in progress"; else echo "run:       none"; fi
         if [[ -e "$STAMP_FILE" ]]; then
