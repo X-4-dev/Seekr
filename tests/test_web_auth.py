@@ -593,6 +593,28 @@ class PlayerQueueAccessTest(unittest.TestCase):
             can_access(ROLE_DOWNLOADER, "POST", "/ui/player/queue"))
 
 
+class PlayerStateAccessTest(unittest.TestCase):
+    """The per-user queue (spec 2026-09-24 §4). Every role that can play
+    must be able to save, or the player 403s for exactly the users the
+    admin never tests as -- the GET /ui/partials/search class of bug."""
+
+    def test_every_playing_role_may_load_and_save(self):
+        for role in (ROLE_DOWNLOADER, ROLE_USER):
+            with self.subTest(role=role):
+                self.assertTrue(can_access(role, "GET", "/ui/player/state"))
+                self.assertTrue(can_access(role, "POST", "/ui/player/state"))
+                self.assertTrue(
+                    can_access(role, "POST", "/ui/player/position"))
+
+    def test_the_position_route_is_write_only(self):
+        self.assertFalse(
+            can_access(ROLE_DOWNLOADER, "GET", "/ui/player/position"))
+
+    def test_an_unknown_role_may_not(self):
+        self.assertFalse(can_access("nobody", "GET", "/ui/player/state"))
+        self.assertFalse(can_access("nobody", "POST", "/ui/player/state"))
+
+
 class TopbarSearchAccessTest(unittest.TestCase):
     """A pre-existing gap, closed with the Tracks section.
 

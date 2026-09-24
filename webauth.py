@@ -256,6 +256,14 @@ _DOWNLOADER_ALLOW = [
     # which is why they share a route. A downloader can already stream and
     # download every owned album, so seeding a queue grants nothing new.
     _compile("GET", r"/ui/player/queue"),             # Player: seed a queue
+    # The player's per-user queue (spec 2026-09-24 §4). Keyed on the
+    # session's own user_id, so a role reaches only its own row; it holds
+    # nothing the role cannot already stream. Every role that plays must be
+    # able to SAVE, or the player 403s for exactly the users an admin never
+    # tests as.
+    _compile("GET", r"/ui/player/state"),             # Player: load queue
+    _compile("POST", r"/ui/player/state"),            # Player: save queue
+    _compile("POST", r"/ui/player/position"),         # Player: position heartbeat
     _compile("GET", r"/ui/albums/{id}/download"),     # Per-album ZIP
     _compile("GET", r"/ui/albums/{id}/download/preview"),   # Per-album size modal
     _compile("GET", r"/ui/albums/{id}/download/track/preview"),  # Per-track size modal

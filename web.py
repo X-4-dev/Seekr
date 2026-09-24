@@ -20,7 +20,9 @@ an import cycle) yet shares one implementation of dedup/resolve/add/sync.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -3790,6 +3792,176 @@ def player_queue(
                          r["album"], r["duration_s"])
               for r in rows]
     return JSONResponse({"tracks": tracks})
+
+
+# --- Player state (m044, spec 2026-09-24 §4) -------------------------------
+
+_PLAYER_QUEUE_MAX = 2000
+_PLAYER_LOOPS = ("off", "queue", "track")
+_PLAYER_STATE_MAX_BYTES = 1_000_000
+_PLAYER_POSITION_MAX_BYTES = 4096
+
+
+def _clean_position(value) -> Optional[float]:
+    """A playing position in seconds: a finite, non-negative number. bool is
+    an int subclass and is refused explicitly."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _clean_player_state(raw) -> Optional[dict]:
+    """The saved player state, well-formed, or None to refuse it.
+
+    Keeps the blob in the one shape player.js reads back. It is NOT an
+    authorisation check -- a forged entry grants nothing, because the stream
+    route authorises every request on its own. Unknown keys are dropped, and
+    artUrl is rebuilt from albumId rather than stored as sent: player.js puts
+    it into a CSS url(), and nothing a client sends should end up there.
+    """
+    if not isinstance(raw, dict) or raw.get("v") != 1:
+        return None
+    queue = raw.get("queue")
+    if not isinstance(queue, list) or len(queue) > _PLAYER_QUEUE_MAX:
+        return None
+    clean = []
+    for e in queue:
+        if not isinstance(e, dict):
+            return None
+        album_id, path = e.get("albumId"), e.get("path")
+        if type(album_id) is not int or not isinstance(path, str) or not path:
+            return None
+        duration = e.get("durationS")
+        if (isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)):
+            duration = None
+        clean.append({
+            "albumId": album_id,
+            "path": path,
+            "title": e.get("title") if isinstance(e.get("title"), str) else None,
+            "artist": e.get("artist") if isinstance(e.get("artist"), str) else None,
+            "album": e.get("album") if isinstance(e.get("album"), str) else None,
+            "durationS": duration,
+            "artUrl": f"/ui/art/album/{album_id}",
+            "auto": e.get("auto") is True,
+        })
+    index = raw.get("index")
+    if type(index) is not int:
+        return None
+    if clean and not 0 <= index < len(clean):
+        return None
+    if not clean and index != -1:
+        return None
+    if raw.get("loop") not in _PLAYER_LOOPS:
+        return None
+    if not isinstance(raw.get("closed"), bool):
+        return None
+    return {"v": 1, "queue": clean, "index": index, "loop": raw["loop"],
+            "closed": raw["closed"]}
+
+
+async def _read_capped_body(request: Request, cap: int) -> Optional[bytes]:
+    """The request body, or None when it is larger than `cap` bytes.
+
+    Content-Length is checked first so an honest oversized request is
+    refused unread; the stream is still counted, because the header is
+    optional (chunked) and a client can lie about it.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                return None
+        except ValueError:
+            return None
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > cap:
+            return None
+    return bytes(buf)
+
+
+async def _player_json_body(request: Request, cap: int):
+    """Shared front half of the two player POSTs: session, CSRF, size, JSON.
+    Returns (user_id, parsed_body, None) or (None, None, error_response).
+
+    The session check comes FIRST: an API-key caller has no user to key
+    on, and should hear 401, not a CSRF 403."""
+    user_id = request.session.get("user_id")
+    if user_id is None:
+        return None, None, Response(status_code=status.HTTP_401_UNAUTHORIZED)
+    if not _csrf_header_ok(request):
+        return None, None, Response(status_code=status.HTTP_403_FORBIDDEN)
+    raw = await _read_capped_body(request, cap)
+    if raw is None:
+        # A bare 413: Starlette renamed the constant (REQUEST_ENTITY_TOO_LARGE
+        # is deprecated, CONTENT_TOO_LARGE is too new for the unpinned
+        # fastapi>=0.111 floor), and the number is the same under either.
+        return None, None, Response(status_code=413)
+    try:
+        return user_id, json.loads(raw), None
+    except ValueError:
+        return None, None, Response(status_code=status.HTTP_400_BAD_REQUEST)
+
+
+@router.get("/ui/player/state", include_in_schema=False)
+def player_state_load(request: Request):
+    """The signed-in user's saved queue. Loaded once per full page load --
+    a boosted navigation never re-executes player.js."""
+    user_id = request.session.get("user_id")
+    if user_id is None:
+        return Response(status_code=status.HTTP_401_UNAUTHORIZED)
+    row = request.app.state.db.get_player_state(user_id)
+    if row is None:
+        return JSONResponse({"state": None, "position_s": 0, "revision": 0})
+    return JSONResponse({"state": row["state"],
+                         "position_s": row["position_s"],
+                         "revision": row["revision"]})
+
+
+@router.post("/ui/player/state", include_in_schema=False)
+async def player_state_save(request: Request):
+    """Replace the user's queue. Always wins (last write wins across tabs
+    and devices, spec §4.4) and bumps the revision."""
+    user_id, body, error = await _player_json_body(
+        request, _PLAYER_STATE_MAX_BYTES)
+    if error is not None:
+        return error
+    if not isinstance(body, dict):
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    state = _clean_player_state(body.get("state"))
+    position = _clean_position(body.get("position_s", 0))
+    if state is None or position is None:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    revision = request.app.state.db.save_player_state(user_id, state, position)
+    return JSONResponse({"revision": revision})
+
+
+@router.post("/ui/player/position", include_in_schema=False)
+async def player_position_save(request: Request):
+    """The heartbeat: playing index + position against a revision. Ignored
+    -- still 204 -- when the revision is stale, so an old tab cannot write
+    its index into a queue another tab replaced. Its own route because a
+    keepalive fetch on pagehide is capped at 64 KB, and a long queue is
+    more than that."""
+    user_id, body, error = await _player_json_body(
+        request, _PLAYER_POSITION_MAX_BYTES)
+    if error is not None:
+        return error
+    if not isinstance(body, dict):
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    revision, index = body.get("revision"), body.get("index")
+    position = _clean_position(body.get("position_s"))
+    if type(revision) is not int or type(index) is not int or position is None:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    request.app.state.db.save_player_position(user_id, revision, index,
+                                              position)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ---------------------------------------------------------------------------
