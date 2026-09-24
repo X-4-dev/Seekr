@@ -229,6 +229,29 @@ class PlayerPositionRouteTest(_Fixture):
         self.assertEqual(r.status_code, 413)
 
 
+class LibraryStatusStripRoleTest(_Fixture):
+    """The Library's status strip is a user-tier fragment, so a downloader's
+    page must not ask for it.
+
+    It did, and the middleware answers any forbidden GET on a /ui path with a
+    303 to /ui -- which htmx follows and swaps in: a whole Library page, with
+    its own load-triggered strip, inside the strip. That recursed forever,
+    ~11 Library fetches a second for as long as a downloader had the page
+    open, and every nested copy re-ran player.js. Found by the player v2
+    browser drive (test_player_v2.py downloader), which hung on it.
+    """
+
+    _STRIP = 'hx-get="/ui/partials/status-strip"'
+
+    def test_a_downloader_library_does_not_request_the_strip(self):
+        self._login("dl")
+        self.assertNotIn(self._STRIP, self.client.get("/ui").text)
+
+    def test_a_user_library_still_requests_it(self):
+        self._login("pix")
+        self.assertIn(self._STRIP, self.client.get("/ui").text)
+
+
 class CleanPlayerStateTest(unittest.TestCase):
     """web._clean_player_state keeps the blob well-formed. It is not an
     authorisation check: the stream route authorises every request on its

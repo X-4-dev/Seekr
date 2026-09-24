@@ -19,8 +19,15 @@
 </div>
 
 {# Loaded after first paint so the index never waits on the downloader probe.
-   Stays empty unless something actually needs attention. #}
+   Stays empty unless something actually needs attention.
+
+   Only for the roles allowlisted to fetch it (admin + user). For a
+   downloader the middleware answers this GET with a 303 to /ui, which htmx
+   follows and swaps in -- a whole Library, with its own strip, inside the
+   strip -- and that recursed forever. #}
+{% if can_wanted %}
 <div hx-get="/ui/partials/status-strip" hx-trigger="load" hx-swap="innerHTML"></div>
+{% endif %}
 
 {# The search box lives inside #filters so every control can hx-include the
    form and compose its filters. Genres now have their own subpage (reached
