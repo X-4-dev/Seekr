@@ -300,6 +300,36 @@
       document.body.addEventListener("htmx:timeout", stop);
     })();
 
+    // A background tab does not poll. Every `hx-trigger="every Ns"` panel
+    // used to keep asking while nobody could see it -- the Downloader's 5 s
+    // status poll calls each fleet worker over the tailnet, per open tab.
+    // A poll tick reaches htmx:confirm with no triggering event (a click or
+    // a custom event has one), which is what tells it apart; cancelling
+    // there comes before htmx:beforeRequest, so the load bar never starts.
+    // Coming back, each panel that skipped a tick is fetched once at once,
+    // rather than showing data up to one full interval stale.
+    (function () {
+      var missed = [];
+      document.body.addEventListener("htmx:confirm", function (e) {
+        var elt = e.detail && e.detail.elt;
+        if (!document.hidden || !elt || e.detail.triggeringEvent) return;
+        if (!/\bevery\b/.test(elt.getAttribute("hx-trigger") || "")) return;
+        e.preventDefault();
+        if (missed.indexOf(elt) === -1) missed.push(elt);
+      });
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden || !window.htmx) return;
+        var due = missed;
+        missed = [];
+        due.forEach(function (elt) {
+          var url = elt.getAttribute("hx-get");
+          if (url && document.body.contains(elt)) {
+            htmx.ajax("GET", url, {source: elt});
+          }
+        });
+      });
+    })();
+
     // Tracks toggle: a "tracks" button loads its panel on first click and
     // hides it on the next. When the panel is open (or its load is still in
     // flight) we treat the click as a close/cancel and stop the event in the

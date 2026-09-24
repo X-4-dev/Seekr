@@ -290,7 +290,12 @@
       if (el.innerHTML !== html) el.innerHTML = html;
     }
 
+    // A background tab skips the tick; coming back polls at once (see the
+    // same rule for htmx polls in base.html).
+    var skipped = false;
     function pollStates() {
+      if (document.hidden) { skipped = true; return; }
+      skipped = false;
       fetch("/ui/partials/queue-states",
             { credentials: "same-origin", cache: "no-store" })
         .then(function (r) { return r.ok ? r.json() : null; })
@@ -335,6 +340,10 @@
       pollStates();
       timer = setInterval(pollStates, 15000);
     }
+    function onVisible() {
+      if (!document.hidden && skipped) pollStates();
+    }
+    document.addEventListener("visibilitychange", onVisible);
 
     // Leaving the queue is a SWAP now, not an unload. Without this the
     // timer keeps polling for the rest of the session -- one more poll per
@@ -343,6 +352,7 @@
       if (timer) clearInterval(timer);
       document.removeEventListener("click", onClick);
       document.removeEventListener("change", onChange);
+      document.removeEventListener("visibilitychange", onVisible);
       document.body.removeEventListener("htmx:afterSwap", onSwap);
       document.body.removeEventListener("htmx:beforeRequest", onBeforeRequest);
     };
