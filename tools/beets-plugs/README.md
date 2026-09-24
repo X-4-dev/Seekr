@@ -319,7 +319,8 @@ reload needed.
     systemctl list-timers autotag.timer          # next check
     journalctl -u autotag -o cat | grep gate     # every decision, with the numbers
     journalctl -u autotag -f                     # follow a run
-    sudo systemctl start autotag                 # check now (still gated)
+    sudo systemctl start --no-block autotag      # check now (still gated);
+                                                 # without --no-block it waits out the run
     sudo /home/debian/beets/autotag/autotag.sh   # run now, ungated
     sudo systemctl stop autotag                  # SIGTERM the run in progress
     sudo systemctl disable --now autotag.timer   # back to manual only

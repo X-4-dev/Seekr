@@ -13,9 +13,9 @@
 #   AUTOTAG_MAX_WAIT_H     run anyway once a file has waited this many
 #                          hours and no run has started for as long;
 #                          0 turns the rule off                       (24)
-#   AUTOTAG_UPLOAD_DIR     must match UPLOAD_DIR in autotag.sh
-#   AUTOTAG_LOCK_FILE      must match LOCK_FILE in autotag.sh
-#   AUTOTAG_STAMP_FILE     must match STAMP_FILE in autotag.sh
+#   AUTOTAG_UPLOAD_DIR     autotag.sh reads these three from
+#   AUTOTAG_LOCK_FILE      /etc/default/autotag as well, so the gate
+#   AUTOTAG_STAMP_FILE     and every run always agree on them
 
 set -uo pipefail
 
@@ -40,6 +40,8 @@ skip() { say "$* - skip"; exit 1; }
     fail "AUTOTAG_THRESHOLD_GB must be a number of GiB, got '$THRESHOLD_GB'"
 [[ "$MAX_WAIT_H" =~ ^[0-9]+$ ]] ||
     fail "AUTOTAG_MAX_WAIT_H must be whole hours, got '$MAX_WAIT_H'"
+# Base 10: bash reads a leading zero as octal, so 08 is an error and 010 is 8.
+MAX_WAIT_H=$(( 10#$MAX_WAIT_H ))
 [[ -d "$UPLOAD_DIR" ]] || fail "upload directory does not exist: $UPLOAD_DIR"
 
 # A run started by hand holds the lock too. Starting the service then would
@@ -53,10 +55,12 @@ fi
 # WinSCP keeps the source mtime, so only ctime says when a file arrived here.
 # `.pn-ship+...` folders are uploads still in flight; autotag.sh leaves them
 # alone, so they must not count towards the threshold either.
+# printf %.0f, not print: mawk (Debian's awk) prints a number above 2^31
+# through %.6g, so 50 GiB would arrive as 5.36871e+10.
 read -r bytes files oldest < <(
     find "$UPLOAD_DIR" -name '.pn-ship+*' -prune -o -type f -printf '%s %C@\n' |
         awk '{ b += $1; n++; t = int($2); if (!m || t < m) m = t }
-             END { print b+0, n+0, m+0 }')
+             END { printf "%.0f %.0f %.0f\n", b, n, m }')
 
 now=$(date +%s)
 gib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1024^3 }')

@@ -22,11 +22,21 @@ WLG="$BEETS_DIR/whatlastgenre/whatlastgenre"
 
 INBOX="/mnt/data/uploaded_music"
 LOG_DIR="$PWD"
-LOCK_FILE="/run/lock/autotag.lock"
+
+# The timer's settings file (tools/beets-plugs/systemd/autotag.default).
+# UPLOAD_DIR, LOCK_FILE and STAMP_FILE come from it when it sets them, so a
+# manual run, a timer run and autotag-gate.sh can never disagree on them.
+DEFAULTS_FILE="/etc/default/autotag"
+if [[ -r "$DEFAULTS_FILE" ]]; then
+    # shellcheck source=/dev/null
+    . "$DEFAULTS_FILE"
+fi
+
+LOCK_FILE="${AUTOTAG_LOCK_FILE:-/run/lock/autotag.lock}"
 
 # Touched each time a real run gets the lock. autotag-gate.sh reads it so its
 # max-wait rule fires at most once per window instead of every timer tick.
-STAMP_FILE="/var/lib/autotag/last-run"
+STAMP_FILE="${AUTOTAG_STAMP_FILE:-/var/lib/autotag/last-run}"
 
 # Local upload directory to pull new music from before tagging. Set
 # UPLOAD_DIR to "" to skip the move and only process whatever is already
@@ -38,7 +48,7 @@ STAMP_FILE="/var/lib/autotag/last-run"
 # the PN ship uploading each album into a hidden `.pn-ship+...` sibling and
 # renaming it into place once verified - so that temp must be excluded, or
 # rclone moves the finished half of an album out from under the upload.
-UPLOAD_DIR="/mnt/upload/pnpipeline/uploads/"
+UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads/}"
 RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m
              --exclude '.pn-ship+*/**')
 
@@ -127,8 +137,10 @@ survey() {
     find "$INBOX" -type f \( "${pattern[@]}" \) -printf '%s\t%h\n' |
         awk -F'\t' '
             { tracks++; bytes += $1; if (!($2 in seen)) { seen[$2]; albums++ } }
-            END { print tracks+0, albums+0, bytes+0 }'
+            END { printf "%.0f %.0f %.0f\n", tracks, albums, bytes }'
 }
+# printf %.0f, not print: Debian 12's mawk prints a number above 2^31 through
+# %.6g, and "5.36871e+10" bytes is a syntax error in the $(( )) deltas below.
 
 hbytes() { numfmt --to=iec-i --suffix=B --format='%.2f' -- "$1"; }
 
@@ -199,7 +211,8 @@ RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 
 install -d -o "$MUSIC_USER" -g "$MUSIC_GROUP" -m 0775 "$LOG_DIR"
 RUN_LOG="$LOG_DIR/run-$RUN_STAMP.log"
-exec > >(tee -a "$RUN_LOG") 2>&1
+# 9>&-: tee must not inherit the lock fd, or it holds the lock past our exit.
+exec > >(tee -a "$RUN_LOG" 9>&-) 2>&1
 
 # One skip log per run. Pre-created and chowned so beets can append to it as
 # $MUSIC_USER even when $SKIP_LOG_DIR itself belongs to root.
