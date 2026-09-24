@@ -25,6 +25,7 @@ import logging
 import math
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import signal
@@ -50,6 +51,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -2857,10 +2859,50 @@ def _counting_stream(source, on_done):
         final = "error"
         raise
     finally:
+        if final == "aborted":
+            # Possibly a GC finalizer: never write from here. See
+            # _stream_done_queue.
+            _stream_done_queue.put((on_done, (sent, final)))
+        else:
+            try:
+                on_done(sent, final)
+            except Exception:
+                log.exception("download-log finish failed")
+
+
+# A stream's close reaches its generator as GeneratorExit -- from a
+# disconnect, or from the garbage collector finalizing an abandoned one. The
+# collector runs at an arbitrary allocation on whatever thread triggered it,
+# including one inside Database._tx holding the non-reentrant _write_lock; the
+# log write from `finally` then waited on its own lock forever, and so did
+# every writer in the process (py-spy, 2026-09-24: event loop in
+# player_position_save -> json.loads -> [GC] _counting_stream -> _tx).
+# Aborted streams therefore hand their accounting to one writer thread.
+# SimpleQueue.put is reentrant (safe from finalizers); nothing on this path
+# may take a lock, which is why the worker starts here, at import.
+# Completed and failed streams stay synchronous: they finish inside an
+# ordinary next() on a threadpool worker that holds no lock.
+_stream_done_queue: "queue.SimpleQueue" = queue.SimpleQueue()
+
+
+def _stream_done_worker() -> None:
+    while True:
+        fn, args = _stream_done_queue.get()
         try:
-            on_done(sent, final)
+            fn(*args)
         except Exception:
             log.exception("download-log finish failed")
+
+
+threading.Thread(target=_stream_done_worker, name="stream-log-writer",
+                 daemon=True).start()
+
+
+def _flush_stream_logs(timeout: float = 5.0) -> bool:
+    """Wait until every deferred stream write queued so far has run (tests)."""
+    done = threading.Event()
+    _stream_done_queue.put((done.set, ()))
+    return done.wait(timeout)
 
 
 # Coalescing window for audition stream logging. One track is many HTTP
@@ -3951,7 +3993,11 @@ async def player_state_save(request: Request):
     position = _clean_position(body.get("position_s", 0))
     if state is None or position is None:
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
-    revision = request.app.state.db.save_player_state(user_id, state, position)
+    # Off the event loop: a write there holds db._write_lock on the one
+    # thread every request needs, so any stall in it (see
+    # _stream_done_queue) froze /health too, not just the writers.
+    revision = await run_in_threadpool(
+        request.app.state.db.save_player_state, user_id, state, position)
     return JSONResponse({"revision": revision})
 
 
@@ -3972,8 +4018,9 @@ async def player_position_save(request: Request):
     position = _clean_position(body.get("position_s"))
     if type(revision) is not int or type(index) is not int or position is None:
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
-    request.app.state.db.save_player_position(user_id, revision, index,
-                                              position)
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(request.app.state.db.save_player_position,
+                            user_id, revision, index, position)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -5767,15 +5814,22 @@ async def remove_wanted(request: Request):
                 continue
         return out
 
-    # One transaction for the lot: one per album cost a WAL fsync each,
-    # ~3 s for a 1,000-album selection.
-    db.set_albums_wanted_bulk(ids("album_ids"), False)
-    # A group's own checkbox posts its artist: the Queue page loads a group's
-    # rows only when it is opened, so a selected, never-opened group has no
-    # album checkboxes to post.
-    for artist_id in ids("artist_ids"):
-        db.set_wanted_for_artist(artist_id, False)
-    return _wanted_fragment(request, db)
+    album_ids, artist_ids = ids("album_ids"), ids("artist_ids")
+
+    def _unwant_and_render() -> Response:
+        # One transaction for the lot: one per album cost a WAL fsync each,
+        # ~3 s for a 1,000-album selection.
+        db.set_albums_wanted_bulk(album_ids, False)
+        # A group's own checkbox posts its artist: the Queue page loads a
+        # group's rows only when it is opened, so a selected, never-opened
+        # group has no album checkboxes to post.
+        for artist_id in artist_ids:
+            db.set_wanted_for_artist(artist_id, False)
+        return _wanted_fragment(request, db)
+
+    # Off the event loop, as in player_state_save; the re-render's wanted
+    # query is ~130 ms on a 3,000-album queue, too long to hold the loop.
+    return await run_in_threadpool(_unwant_and_render)
 
 
 @router.post("/ui/wanted/reorder", include_in_schema=False)
@@ -5795,7 +5849,8 @@ async def reorder_wanted(request: Request):
             ids.append(int(raw))
         except (TypeError, ValueError):
             continue
-    request.app.state.db.reorder_wanted_artists(ids)
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(request.app.state.db.reorder_wanted_artists, ids)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -6839,15 +6894,19 @@ async def settings_save(request: Request):
             request, title, errors=errors, raw_values=raw_values,
         )
 
-    for s in editable:
-        key = settings_catalog.db_key(s.name)
-        value = normalized[s.name]
-        stored = db.get_setting(key)
-        if value is None:
-            if stored is not None:
-                db.delete_setting(key)
-        elif value != stored:
-            db.set_setting(key, value)
+    def _persist() -> None:
+        for s in editable:
+            key = settings_catalog.db_key(s.name)
+            value = normalized[s.name]
+            stored = db.get_setting(key)
+            if value is None:
+                if stored is not None:
+                    db.delete_setting(key)
+            elif value != stored:
+                db.set_setting(key, value)
+
+    # Off the event loop, as in player_state_save.
+    await run_in_threadpool(_persist)
     _push_rate_floors(request)
     return _section_response(request, title, saved=True)
 

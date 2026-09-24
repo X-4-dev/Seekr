@@ -252,6 +252,32 @@ class PlayerPositionRouteTest(_Fixture):
                      "Content-Type": "application/json"})
         self.assertEqual(r.status_code, 413)
 
+    def test_the_writes_never_run_on_the_event_loop(self):
+        # A write on the loop holds db._write_lock on the one thread every
+        # request needs; when a GC finalizer deadlocked it there, /health
+        # froze too (2026-09-24). A threadpool worker has no running loop.
+        import asyncio
+        seen = []
+
+        def spy(real):
+            def call(*a, **kw):
+                try:
+                    asyncio.get_running_loop()
+                    seen.append((real.__name__, "event loop"))
+                except RuntimeError:
+                    seen.append((real.__name__, "worker"))
+                return real(*a, **kw)
+            return call
+
+        self.db.save_player_state = spy(self.db.save_player_state)
+        self.db.save_player_position = spy(self.db.save_player_position)
+        token = self._login()
+        rev = self._post_state(token, {"state": _state()}).json()["revision"]
+        self._post_position(token, {"revision": rev, "index": 1,
+                                    "position_s": 3.0})
+        self.assertEqual(seen, [("save_player_state", "worker"),
+                                ("save_player_position", "worker")])
+
 
 class LibraryStatusStripRoleTest(_Fixture):
     """The Library's status strip is a user-tier fragment, so a downloader's

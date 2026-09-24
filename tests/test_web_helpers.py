@@ -196,6 +196,8 @@ class CountingStreamTest(unittest.TestCase):
             iter([b"ab", b"cde"]), lambda n, s: seen.append((n, s)))
         self.assertEqual(next(gen), b"ab")
         gen.close()  # mimics a client disconnect (GeneratorExit)
+        # Aborted accounting is deferred to the stream-log writer thread.
+        self.assertTrue(web._flush_stream_logs(timeout=5))
         self.assertEqual(seen, [(2, "aborted")])
 
     def test_error_status_and_propagates(self):

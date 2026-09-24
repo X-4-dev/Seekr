@@ -11471,5 +11471,58 @@ class ArtistRewriteGuardTest(unittest.TestCase):
         self.assertFalse(self.full.locked())
 
 
+class AbandonedStreamLoggingTest(unittest.TestCase):
+    """An aborted stream must not write its download-log row from its own
+    `finally` -- GeneratorExit can arrive from the garbage collector on a thread
+    that holds db._write_lock. See the comment on _stream_done_queue."""
+
+    def test_an_aborted_stream_never_logs_on_the_thread_that_closes_it(self):
+        calls = []
+
+        def on_done(sent, final):
+            calls.append((threading.current_thread(), sent, final))
+
+        stream = web._counting_stream(iter([b"ab", b"cd"]), on_done)
+        next(stream)
+        with db_module._write_lock:   # a finalizer can fire in here
+            stream.close()
+        self.assertTrue(web._flush_stream_logs(timeout=5))
+        self.assertEqual(len(calls), 1)
+        thread, sent, final = calls[0]
+        self.assertEqual((sent, final), (2, "aborted"))
+        self.assertIsNot(thread, threading.current_thread())
+
+    def test_a_completed_stream_still_logs_before_it_returns(self):
+        calls = []
+        list(web._counting_stream(iter([b"ab"]),
+                                  lambda s, f: calls.append((s, f))))
+        self.assertEqual(calls, [(2, "completed")])
+
+    def test_a_failed_stream_still_logs_before_it_raises(self):
+        calls = []
+
+        def boom():
+            yield b"abc"
+            raise OSError("disk gone")
+
+        with self.assertRaises(OSError):
+            list(web._counting_stream(boom(),
+                                      lambda s, f: calls.append((s, f))))
+        self.assertEqual(calls, [(3, "error")])
+
+    def test_a_deferred_write_that_raises_does_not_stop_the_writer(self):
+        def bad(sent, final):
+            raise RuntimeError("db gone")
+
+        calls = []
+        with self.assertLogs(web.log, level="ERROR"):
+            for cb in (bad, lambda s, f: calls.append((s, f))):
+                stream = web._counting_stream(iter([b"x", b"y"]), cb)
+                next(stream)
+                stream.close()
+            self.assertTrue(web._flush_stream_logs(timeout=5))
+        self.assertEqual(calls, [(1, "aborted")])
+
+
 if __name__ == "__main__":
     unittest.main()
