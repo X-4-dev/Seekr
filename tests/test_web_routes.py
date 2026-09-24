@@ -647,6 +647,8 @@ class UiGetPageTest(_RouteFixture):
     def test_no_bio_no_disclosure(self):
         aid = self._artist("Quiet", sid="3")
         r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Quiet", r.text)  # the page rendered, just without a bio
         self.assertNotIn('class="bio-text"', r.text)
         self.assertNotIn("hero__bio", r.text)
 
@@ -3278,6 +3280,7 @@ class AddArtistRouteTest(_RouteFixture):
         with self._no_csrf(), patch("sync.sync_artist", side_effect=self._fake_sync):
             self._post(want_scope="none")
         artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        self.assertIsNotNone(artist, "the add never ran")
         wanted = self.db.get_wanted_artists()
         self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
 
@@ -3317,6 +3320,7 @@ class AddArtistRouteTest(_RouteFixture):
             self._post(want_scope="everything")
         popular.assert_not_called()
         artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        self.assertIsNotNone(artist, "the add never ran")
         wanted = self.db.get_wanted_artists()
         self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
 
@@ -3521,7 +3525,11 @@ class ArtistSyncRouteTest(_RouteFixture):
         r = self.client.get(
             f"/ui/artists/{other}/sync-status", headers=_HEADERS,
         )
+        self.assertEqual(r.status_code, 200)
         self.assertNotIn("Synced 3", r.text)
+        # ...while its own page does show it.
+        own = self.client.get(f"/ui/artists/{aid}/sync-status", headers=_HEADERS)
+        self.assertIn("Synced 3", own.text)
 
     def test_failure_reports_error_and_releases_lock(self):
         aid = self._artist("A")
@@ -4144,6 +4152,8 @@ class SettingsPageTest(_RouteFixture):
     def test_live_key_override_shows_no_pending_chip(self):
         self.db.set_setting("config.MAX_WORKERS", "9")
         r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("MAX_WORKERS", r.text)
         self.assertNotIn("restart-pending", r.text)
 
     def test_db_override_wins_over_env_in_display(self):
@@ -4606,6 +4616,8 @@ class DownloadTest(_MusicRootFixture):
         self.music.mkdir(exist_ok=True)
         self._album("Dummy", 1994, 1)
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Dummy", r.text)  # the owned album is listed
         self.assertNotIn("Download ZIP", r.text)
         # The per-album/artist download trigger hits a /download/preview URL;
         # match that precisely rather than a bare "/download" (which the
@@ -4616,6 +4628,8 @@ class DownloadTest(_MusicRootFixture):
         self._enable()
         self._album("Dummy", 1994, 1, own=False)
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Dummy", r.text)
         self.assertNotIn("Download ZIP", r.text)
 
 
@@ -4768,8 +4782,10 @@ class AuditionTest(_MusicRootFixture):
     def test_path_selects_the_same_bytes_as_the_equivalent_index(self):
         self._enable()
         album_id = self._listen_album()
-        self.assertEqual(self._stream_path(album_id, "01 one.mp3").content,
-                         self._stream(album_id, 0).content)
+        by_path = self._stream_path(album_id, "01 one.mp3")
+        self.assertEqual(by_path.status_code, 200)
+        self.assertEqual(by_path.content, b"0123456789")
+        self.assertEqual(by_path.content, self._stream(album_id, 0).content)
 
     def test_a_path_outside_the_listing_is_a_404(self):
         self._enable()
@@ -4996,12 +5012,16 @@ class AuditionTest(_MusicRootFixture):
     def test_the_coalescing_cache_is_bounded(self):
         # It is a cache, not a ledger: a long listening session must not
         # grow it without limit.
+        # Three distinct tracks against a cap of two: with only two, as this
+        # once had, an unbounded cache passed too.
         self._enable()
-        album_id = self._listen_album()
+        files = ("01 one.mp3", "02 two.flac", "03 three.mp3")
+        album_id = self._listen_album(files=files)
         with patch.object(web, "_STREAM_LOG_MAX", 2):
-            for name in ("01 one.mp3", "02 two.flac", "01 one.mp3"):
-                self._stream_path(album_id, name)
-            self.assertLessEqual(len(web._stream_logs), 2)
+            for name in files:
+                self.assertEqual(
+                    self._stream_path(album_id, name).status_code, 200)
+            self.assertEqual(len(web._stream_logs), 2)
 
     def test_a_supplied_plan_token_still_avoids_a_re_walk(self):
         """The plan path is unchanged and still honoured — a page opened
@@ -5275,6 +5295,8 @@ class GlobalPlayerTest(_MusicRootFixture):
 
     def test_the_login_page_has_no_player(self):
         r = self.client.get("/login")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<h1>Sign in</h1>", r.text)
         self.assertNotIn("player-audio", r.text)
 
     def test_a_tracks_panel_no_longer_carries_its_own_audio(self):
@@ -5282,6 +5304,8 @@ class GlobalPlayerTest(_MusicRootFixture):
         album_id = self._album("Dummy", 1994, 1,
                                files=("01 one.mp3", "02 two.flac"))
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("album-tracks-panel", r.text)
         self.assertNotIn("<audio", r.text)
         self.assertNotIn("data-stream-base", r.text)
 
@@ -5408,6 +5432,7 @@ class DiscoverySurfacesTest(_MusicRootFixture):
             for path in ("/ui", "/ui/genres", f"/ui/artists/{self.aid}"):
                 with self.subTest(page=path):
                     r = self.client.get(path, headers=_HEADERS)
+                    self.assertEqual(r.status_code, 200)
                     self.assertNotIn("data-seed", r.text)
 
     # --- the Tracks search section ----------------------------------------
@@ -5440,6 +5465,8 @@ class DiscoverySurfacesTest(_MusicRootFixture):
         self._enable()
         r = self.client.get("/ui/partials/search",
                             params={"q": "zzzznothing"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("search-panel", r.text)
         self.assertNotIn(">Tracks<", r.text)
 
     def test_tracks_are_hidden_when_the_collection_is_unreachable(self):
@@ -5450,6 +5477,8 @@ class DiscoverySurfacesTest(_MusicRootFixture):
         with patch.object(web, "_downloads_enabled", return_value=False):
             r = self.client.get("/ui/partials/search",
                                 params={"q": "mysterons"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("search-panel", r.text)
         self.assertNotIn(">Tracks<", r.text)
 
     def test_an_unindexed_collection_still_searches_artists_and_albums(self):
@@ -5521,11 +5550,13 @@ class BoostedShellTest(_MusicRootFixture):
         self.assertIn('hx-boost="false"', anchor.group(0))
 
     def test_the_wanted_export_anchor_opts_out(self):
+        # The export link only renders when something is wanted.
+        album_id = self._album("Dummy", 1994, 1, files=None, own=False)
+        self.db.set_album_wanted(album_id, True)
         r = self.client.get("/ui/queue", headers=_HEADERS)
-        if "wanted-export" not in r.text:
-            self.skipTest("queue page renders no export link here")
-        anchor = re.search(r'<a class="wanted-export"[^>]*>', r.text).group(0)
-        self.assertIn('hx-boost="false"', anchor)
+        anchor = re.search(r'<a class="wanted-export"[^>]*>', r.text)
+        self.assertIsNotNone(anchor, "the queue page renders no export link")
+        self.assertIn('hx-boost="false"', anchor.group(0))
 
     def test_a_boosted_request_still_returns_the_whole_document(self):
         # hx-select pulls #page out of a full page, so the server is
@@ -7244,8 +7275,12 @@ class UsersGroupAccessTest(_RouteFixture):
         self.assertIn("No imports or failures recorded yet", r.text)
 
     def test_add_page_hides_monitor_control(self):
-        self.assertNotIn('name="monitor_mode"', self.client.get("/ui/add").text)
-        self.assertNotIn('name="monitor_mode"', self.client.get("/ui/lastfm").text)
+        for path in ("/ui/add", "/ui/lastfm"):
+            with self.subTest(page=path):
+                r = self.client.get(path)
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("<form", r.text)
+                self.assertNotIn('name="monitor_mode"', r.text)
 
     def test_member_pages_show_want_scope_with_prefilled_default(self):
         # The 'user' group can want, so the scope select and the top-N input
@@ -7961,6 +7996,8 @@ class ArtistAlbumPagingTest(_RouteFixture):
             f"/ui/artists/{self.artist_id}/albums?offset={web._ALBUM_PAGE}",
             headers=_HEADERS,
         )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('class="album-group"', r.text)  # the last page's rows
         self.assertNotIn("album-sentinel", r.text)
 
     def test_sort_change_restarts_from_the_first_page(self):
@@ -8140,9 +8177,10 @@ class FleetPanelTest(_RouteFixture):
     def test_the_api_key_never_reaches_the_page(self):
         self.db.upsert_worker("s1", base_url="http://a:8265",
                               api_key="supersecret")
-        html = self.client.get("/ui/partials/downloader-status",
-                               headers=_HEADERS).text
-        self.assertNotIn("supersecret", html)
+        r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<td>s1</td>", r.text)  # the worker IS on the page; its key is not
+        self.assertNotIn("supersecret", r.text)
 
     def test_a_workers_claim_count_is_shown(self):
         """"How much work is this stack holding" is the fleet question the
@@ -8170,9 +8208,11 @@ class FleetPanelTest(_RouteFixture):
                           return_value={"configured": True, "reachable": True,
                                         "exists": True, "state": "running",
                                         "heartbeat_age": 4.0, "stale": False}):
-            html = self.client.get("/ui/partials/downloader-status",
-                                   headers=_HEADERS).text
-        self.assertNotIn("fleet-workers", html)
+            r = self.client.get("/ui/partials/downloader-status",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="downloader-status"', r.text)
+        self.assertNotIn("fleet-workers", r.text)
 
     _LIVE = {"configured": True, "reachable": True, "exists": True,
              "state": "running", "heartbeat_age": 4.0, "stale": False,
@@ -8251,9 +8291,11 @@ class FleetPanelTest(_RouteFixture):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         with patch.object(web.downloader, "status",
                           return_value=dict(self._LIVE)):
-            html = self.client.get("/ui/partials/downloader-status",
-                                   headers=_HEADERS).text
-        self.assertNotIn("dl-switcher", html)
+            r = self.client.get("/ui/partials/downloader-status",
+                                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="downloader-status"', r.text)
+        self.assertNotIn("dl-switcher", r.text)
 
     def test_scoping_shows_that_stacks_own_state(self):
         with self._two_stacks(beta={"state": "paused", "pending": 99}):
@@ -8356,9 +8398,10 @@ class FleetPanelTest(_RouteFixture):
 
     def test_a_freshly_seen_stack_is_not_warned_about(self):
         self.db.upsert_worker("busy", base_url="http://a:8265")
-        html = self.client.get("/ui/partials/downloader-status",
-                               headers=_HEADERS).text
-        self.assertNotIn("stopped taking work", html)
+        r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<td>busy</td>", r.text)  # listed, just not warned about
+        self.assertNotIn("stopped taking work", r.text)
 
     def test_the_stream_route_accepts_a_worker(self):
         """Per-worker, not merged: interleaving N stacks' logs creates an
@@ -8870,7 +8913,10 @@ class QueueStatePollTest(_RouteFixture):
         # replaces, so a regression that reintroduces it must fail loudly.
         with patch.object(downloader, "queue", return_value=self._live()):
             with patch.object(self.db, "get_all_wanted_missing") as q:
-                self.client.get("/ui/partials/queue-states", headers=_HEADERS)
+                r = self.client.get("/ui/partials/queue-states",
+                                    headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("states", r.json())  # it answered, without the scan
         q.assert_not_called()
 
     def test_returns_states_keyed_by_album_id(self):
@@ -9006,6 +9052,7 @@ class StatusStripTest(_RouteFixture):
 
     def test_unknown_staleness_is_not_an_alert(self):
         r = self._get(self._healthy(stale=None))
+        self.assertEqual(r.status_code, 200)
         self.assertEqual(r.text.strip(), "")
 
     def test_renders_without_phase3(self):
@@ -9020,6 +9067,7 @@ class StatusStripTest(_RouteFixture):
         r = self._get(self._healthy(
             configured=False, reachable=False, supported=False,
             error="downloader not configured: set SOULARR_URL"))
+        self.assertEqual(r.status_code, 200)
         self.assertEqual(r.text.strip(), "")
 
     def test_reports_dead_at_source_artists(self):
@@ -9039,6 +9087,7 @@ class StatusStripTest(_RouteFixture):
         aid = self._artist("Nameless")
         self.db.update_artist_synced_at(aid)
         r = self._get(self._healthy())
+        self.assertEqual(r.status_code, 200)
         self.assertEqual(r.text.strip(), "")
 
     def test_every_alert_renders_not_just_the_first(self):
@@ -9620,7 +9669,9 @@ class BlockedArtistUiTest(_RouteFixture):
     def test_posting_a_want_anyway_changes_nothing(self):
         with patch.multiple(web, _csrf_header_ok=lambda request: True,
                             _csrf_value_ok=lambda request, token: True):
-            self.client.post(f"/ui/artists/{self.aid}/wanted", headers=_HEADERS)
+            r = self.client.post(f"/ui/artists/{self.aid}/wanted",
+                                 headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)  # answered, not crashed
         self.assertEqual(self.db.get_all_wanted_missing(), [])
 
     def test_the_add_search_never_offers_a_blocked_name(self):
@@ -9669,8 +9720,10 @@ class BlockedArtistUiTest(_RouteFixture):
         """Every capability inside it is withdrawn for a blocked artist, so
         the menu itself must go. Testing is_admin on the wrapper left an admin
         opening an empty panel."""
-        body = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS).text
-        self.assertNotIn("Artist actions", body)
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="albums-wrap"', r.text)  # the artist page rendered
+        self.assertNotIn("Artist actions", r.text)
 
     def test_an_ordinary_artist_still_has_the_menu(self):
         body = self.client.get(f"/ui/artists/{self.other}",
@@ -9803,6 +9856,8 @@ class ScanPageTest(_RouteFixture):
 
     def test_the_page_shows_nothing_before_any_run(self):
         r = self.client.get("/ui/scan", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="scan-result"', r.text)
         self.assertNotIn("scan-summary", r.text)
 
     # --- starting ----------------------------------------------------------
@@ -9873,8 +9928,9 @@ class ScanPageTest(_RouteFixture):
         with patch.multiple(web, _csrf_header_ok=lambda request: True,
                             _csrf_value_ok=lambda request, token: False), \
                 self._ran() as run:
-            self.client.post("/ui/scan", headers=_HEADERS,
-                             data={"csrf": "stale"})
+            r = self.client.post("/ui/scan", headers=_HEADERS,
+                                 data={"csrf": "stale"})
+        self.assertIn("Session expired", r.text)  # refused, not crashed
         self.assertFalse(run.called)
 
     def test_a_non_admin_cannot_reach_the_page(self):
@@ -10025,7 +10081,8 @@ class ScanPageTest(_RouteFixture):
                 side_effect=RuntimeError("connect to http://100.64.0.38 failed")):
             self.client.post("/ui/scan", headers=_HEADERS, data={"csrf": "x"})
         r = self.client.get("/ui/partials/scan-status", headers=_HEADERS)
-        self.assertNotIn("100.64.0.38", r.text)
+        self.assertIn("Scan failed", r.text)  # the failure IS reported...
+        self.assertNotIn("100.64.0.38", r.text)  # ...without its detail
 
     def test_the_panel_shows_WHY_albums_matched_nothing(self):
         """The breakdown is the point of --diagnose. A list of 300 album names
@@ -11015,6 +11072,8 @@ class FillDiscographiesCancelTest(_RouteFixture):
     def test_an_idle_panel_offers_no_stop_button(self):
         r = self.client.get("/ui/partials/thin-artists-status",
                             headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="fill-result"', r.text)
         self.assertNotIn("/ui/thin-artists/cancel", r.text)
 
     def test_a_stopped_run_is_reported_as_stopped_not_finished(self):

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import shutil
 import socket
+import tempfile
 
 import pytest
 
+import db as _db_module
 import webauth
 
 
@@ -98,7 +101,74 @@ socket.socket.connect = _guarded_connect
 socket.socket.connect_ex = _guarded_connect_ex
 
 
+# ---------------------------------------------------------------------------
+# A fresh database is a copy of one migrated once per session.
+#
+# Nearly every DB-backed fixture starts with Database(path).init() on a new
+# file, which runs all 43 migrations: ~60ms, most of the setup of a typical
+# test and, summed, the largest single cost in the suite. The schema it builds
+# is the same every time. So the first fresh init builds a template with the
+# real init(); every later one copies that file in (~2ms) and then runs the
+# real init() on it, which finds every migration recorded and does the rest of
+# what init does.
+#
+# The only difference a copy can show is two timestamps set during migration
+# (schema_migrations.applied_at, the seeded artist_blocks.created_at), which
+# carry the session's start rather than the test's; no test reads either.
+#
+# Migrations themselves stay tested from scratch: test_migrations*.py drive
+# migrations.run on raw connections, and a test marked `real_migrations`
+# (test_db.InitTest) gets the real init on an empty file.
+# ---------------------------------------------------------------------------
+_real_init = _db_module.Database.init
+_template = {"path": None}
+
+
+def _migrated_template() -> str:
+    if _template["path"] is None:
+        path = os.path.join(tempfile.mkdtemp(prefix="seekr-db-template-"),
+                            "template.db")
+        tpl = _db_module.Database(path)
+        _real_init(tpl)
+        tpl._connect().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        tpl.close()
+        # Everything must be in the main file: a copy of it alone is not the
+        # database init() built if committed pages are still in the WAL.
+        if os.path.exists(path + "-wal") and os.path.getsize(path + "-wal"):
+            raise RuntimeError("template WAL was not checkpointed")
+        _template["path"] = path
+    return _template["path"]
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if _template["path"] is not None:
+        shutil.rmtree(os.path.dirname(_template["path"]), ignore_errors=True)
+
+
+def _init_from_template(self) -> None:
+    path = self.path if isinstance(self.path, str) else os.fspath(self.path)
+    if (not _current_test.get("real_migrations")
+            and not path.startswith(("file:", ":memory:"))
+            and getattr(self._tls, "conn", None) is None
+            and not os.path.exists(path)):
+        shutil.copyfile(_migrated_template(), path)
+    _real_init(self)
+
+
+_db_module.Database.init = _init_from_template
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "real_migrations: Database.init() on a fresh file runs every "
+        "migration instead of copying the session's migrated template",
+    )
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_protocol(item, nextitem):
     _current_test["id"] = item.nodeid
+    _current_test["real_migrations"] = (
+        item.get_closest_marker("real_migrations") is not None)
     return None

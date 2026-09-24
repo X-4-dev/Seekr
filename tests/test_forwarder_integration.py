@@ -6,11 +6,13 @@ router, cache, upstream and mirror proxy is exercised rather than mocked.
 
 from __future__ import annotations
 
+import socket
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from forwarder.app import Forwarder
 from forwarder.cache import SearchCache
@@ -41,7 +43,9 @@ class _Handler(BaseHTTPRequestHandler):
 def _start_server():
     handler = type("H", (_Handler,), {"seen": []})
     srv = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # shutdown() blocks until serve_forever next polls: 0.5s by default, per test.
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05},
+                     daemon=True).start()
     return srv, handler
 
 
@@ -114,9 +118,23 @@ class IntegrationTest(unittest.TestCase):
         self.assertIn("offset=200", seen)
 
     def test_mirror_down_falls_back_through_the_metered_upstream(self):
+        port = self.mirror_srv.server_address[1]
         self.mirror_srv.shutdown()
         self.mirror_srv.server_close()
-        _call(self.app, f"/ws/2/release/{MBID}", "")
+        # A connect to the closed port is refused -- instantly on Linux, but
+        # after ~2s on Windows, which retries the SYN; with the mirror
+        # session's two connect retries that was 7s. Refuse at the socket
+        # instead, for that port only: urllib3's retries and requests'
+        # wrapping still run exactly as they would against the dead port.
+        real_connect = socket.socket.connect
+
+        def refuse_mirror(sock, address):
+            if address[1] == port:
+                raise ConnectionRefusedError(10061, "refused")
+            return real_connect(sock, address)
+
+        with patch.object(socket.socket, "connect", refuse_mirror):
+            _call(self.app, f"/ws/2/release/{MBID}", "")
         self.assertEqual(
             len(self.upstream.calls), 1,
             "a mirror outage must degrade to upstream, not error",

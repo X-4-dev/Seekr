@@ -17,6 +17,7 @@ rather than a hand-maintained second list that could rot the same way.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import unittest
 from pathlib import Path
@@ -38,12 +39,15 @@ NOT_SHIPPED = {
 }
 
 
-def _local_modules() -> set:
+def _local_modules() -> frozenset:
     """Top-level .py filenames in the repo root."""
-    return {p.name for p in _REPO.glob("*.py")}
+    return frozenset(p.name for p in _REPO.glob("*.py"))
 
 
-def _imports_of(path: Path, local: set) -> set:
+# Cached: parsing web.py, db.py and the rest of the server's closure cost
+# ~0.7s, and every test here recomputed it. The files cannot change mid-run.
+@functools.lru_cache(maxsize=None)
+def _imports_of(path: Path, local: frozenset) -> set:
     """Local top-level modules imported by one file, at any nesting depth.
 
     Function-level imports count: `storage.py` imports `requests` lazily and

@@ -29,6 +29,7 @@ import importlib.util
 import itertools
 import json
 import select
+import shutil
 import socket
 import ssl
 import sys
@@ -81,14 +82,30 @@ def lyrics():
             sys.modules["beetsplug.lyrics"] = saved
 
 
+@pytest.fixture(scope="module")
+def migrated_library(tmp_path_factory):
+    """An empty library file that beets has already migrated.
+
+    A new Library runs beets' schema migrations and backs the file up before
+    each one: ~0.4s, most of every test's setup here. A copy of an empty,
+    migrated file opens in ~5ms and is the same starting state.
+    """
+    config.clear()
+    config.read(user=False, defaults=True)
+    path = tmp_path_factory.mktemp("beets-template") / "lib.db"
+    Library(str(path), str(path.parent / "music"))._close()
+    return path
+
+
 @pytest.fixture
-def lib(tmp_path, lyrics):
+def lib(tmp_path, lyrics, migrated_library):
     """A fresh beets config and on-disk library for one test."""
     config.clear()
     config.read(user=False, defaults=True)
     config["directory"] = str(tmp_path / "music")
     config["import"]["write"] = False  # items have no real files behind them
     register(lyrics.LyricsPlugin())
+    shutil.copyfile(migrated_library, tmp_path / "lib.db")
     library = Library(str(tmp_path / "lib.db"), str(tmp_path / "music"))
     yield library
     library._close()
@@ -346,6 +363,13 @@ class _Proxy(http.server.BaseHTTPRequestHandler):
         exit_id = next(EXIT_IDS)
         CONNECTS.append(exit_id)
         host, port = self.path.split(":")
+        # The origin is an IPv4 HTTPServer. Dialled by name, "localhost"
+        # resolves to ::1 first, and on Windows a refused loopback connect
+        # takes ~2s before the IPv4 fallback: 2s per tunnel, 11s for the
+        # five in test_exhausted_retries_use_distinct_exits. The client still
+        # verifies TLS against "localhost"; only this hop is by address.
+        if host == "localhost":
+            host = "127.0.0.1"
         upstream = socket.create_connection((host, int(port)))
         PORT_TO_EXIT[upstream.getsockname()[1]] = exit_id
         self.send_response(200)
@@ -435,9 +459,15 @@ class TestProxy:
         backend.get_json(f"{origin}/after")
         assert len(CONNECTS) == before
 
-    def test_exhausted_retries_use_distinct_exits(self, lib, lyrics, rotator):
+    def test_exhausted_retries_use_distinct_exits(
+        self, lib, lyrics, rotator, monkeypatch
+    ):
         origin, proxy, ca = rotator
         backend = self.backend(lyrics, proxy, ca)
+        # Which exits the retries use is the claim, not how long urllib3
+        # backs off between them (0s + 1s + 2s at backoff_factor=0.5).
+        monkeypatch.setattr(lyrics.RotatingRetry, "get_backoff_time",
+                            lambda self: 0)
         BLOCKED.update(range(1, 100_000))
         with pytest.raises(requests.exceptions.RetryError):
             backend.get_json(f"{origin}/always")

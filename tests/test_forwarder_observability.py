@@ -143,21 +143,28 @@ class PrunerTest(unittest.TestCase):
             cache.put("old", b"{}", 1)
             clock[0] += 101            # past the positive TTL
             stop = threading.Event()
+
+            def rows_after_waiting():
+                # Poll rather than sleep a fixed 0.2s: returns as soon as
+                # the pruner has run, and a loaded machine gets 5s, not 0.2.
+                deadline = time.monotonic() + 5
+                while True:
+                    with cache._lock:
+                        n = cache._conn.execute(
+                            "SELECT count(*) FROM search_cache").fetchone()[0]
+                    if n == 0 or time.monotonic() > deadline:
+                        return n
+                    time.sleep(0.01)
+
             try:
                 start_pruner(cache, interval=0.05, stop=stop)
-                time.sleep(0.2)
-                with cache._lock:
-                    n = cache._conn.execute(
-                        "SELECT count(*) FROM search_cache").fetchone()[0]
-                self.assertEqual(n, 0, "the expired row was never pruned")
+                self.assertEqual(rows_after_waiting(), 0,
+                                 "the expired row was never pruned")
 
                 cache.put("later", b"{}", 1)
                 clock[0] += 101
-                time.sleep(0.2)
-                with cache._lock:
-                    n = cache._conn.execute(
-                        "SELECT count(*) FROM search_cache").fetchone()[0]
-                self.assertEqual(n, 0, "pruning did not repeat on the interval")
+                self.assertEqual(rows_after_waiting(), 0,
+                                 "pruning did not repeat on the interval")
             finally:
                 stop.set()
                 cache.close()
@@ -184,7 +191,9 @@ class AccessLogTest(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             httpd = build_server(cfg, app)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            # shutdown() blocks until serve_forever next polls: 0.5s by default.
+            threading.Thread(target=httpd.serve_forever,
+                             kwargs={"poll_interval": 0.05}, daemon=True).start()
             try:
                 port = httpd.server_address[1]
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).read()

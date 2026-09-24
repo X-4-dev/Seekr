@@ -307,7 +307,9 @@ class ServerTest(unittest.TestCase):
                         mirror_session=_SlowMirror())
         self.httpd = build_server(self.cfg, app)
         self.port = self.httpd.server_address[1]
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        # shutdown() blocks until serve_forever next polls: 0.5s by default.
+        threading.Thread(target=self.httpd.serve_forever,
+                         kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def tearDown(self):
         self.upstream.release.set()

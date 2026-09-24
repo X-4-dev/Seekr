@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import db as db_module
 from matching import normalize_title
 import migrations
@@ -63,6 +65,7 @@ class _DBFixture(unittest.TestCase):
         self._tmp.cleanup()
 
 
+@pytest.mark.real_migrations  # init() on an empty file, not the template copy
 class InitTest(_DBFixture):
     def test_init_creates_tables(self):
         with self.db._ro() as conn:

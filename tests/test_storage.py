@@ -714,7 +714,12 @@ class AgentReadTimeoutTransportTest(unittest.TestCase):
         _Srv = http.server.ThreadingHTTPServer
         _Srv.daemon_threads = True
         self.srv = _Srv(("127.0.0.1", 0), _Slow)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # shutdown() blocks until serve_forever next polls: 0.5s by default.
+        threading.Thread(target=self.srv.serve_forever,
+                         kwargs={"poll_interval": 0.05}, daemon=True).start()
+        # Cleanups run last-in first-out: stop serving, then release the
+        # listening socket, which shutdown() alone leaves open for the run.
+        self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         # A fresh session per test: _sessions is keyed by base URL and pooled

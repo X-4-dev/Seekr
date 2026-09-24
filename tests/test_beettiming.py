@@ -174,8 +174,12 @@ def _posix(p):
     return str(p).replace("\\", "/")
 
 
-@pytest.fixture
-def imported(tmp_path):
+@pytest.fixture(scope="module")
+def imported(tmp_path_factory):
+    # One real import (~2s, a `beet` subprocess) for the whole module: every
+    # test below only reads what it recorded, so a fresh import per test
+    # bought nothing but ~20s.
+    tmp_path = tmp_path_factory.mktemp("imported")
     fakedir = tmp_path / "fakeplugs"
     fakedir.mkdir()
     (fakedir / "fakesrc.py").write_text(FAKESRC, encoding="utf-8")

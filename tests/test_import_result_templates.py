@@ -37,6 +37,11 @@ RESULT_TEMPLATES = [
     "_listenbrainz_releases_chart_result.html",
 ]
 
+# The app's environment under StrictUndefined. One for the module: an overlay
+# starts with an empty template cache, so building one per test recompiled
+# every panel and its includes each time (~0.1s a test).
+_STRICT_ENV = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
 PUNK = "11111111-1111-1111-1111-111111111111"
 DNB = "22222222-2222-2222-2222-222222222222"
 GRUNGE = "33333333-3333-3333-3333-333333333333"
@@ -241,7 +246,7 @@ class NamesakeRowTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+        self.env = _STRICT_ENV
 
     def _render(self, name, summary):
         # Whitespace-normalised: the templates wrap labels across lines for
@@ -321,7 +326,7 @@ class PopularScopeBlockTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+        self.env = _STRICT_ENV
 
     def _render(self, name, summary):
         html = self.env.get_template(name).render(
@@ -423,7 +428,7 @@ class MusicBrainzLinkTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+        self.env = _STRICT_ENV
 
     def _render(self, name, summary, **ctx):
         return self.env.get_template(name).render(
@@ -462,7 +467,7 @@ class AmbiguityRowTest(unittest.TestCase):
     def setUp(self):
         # A missing context key is a silent blank in production; make it an
         # error here so a template that names the wrong key cannot pass.
-        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+        self.env = _STRICT_ENV
 
     def _render(self, name, summary, **ctx):
         return self.env.get_template(name).render(
@@ -684,7 +689,7 @@ class PanelSizeBoundTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+        self.env = _STRICT_ENV
 
     def _render(self, summary):
         return self.env.get_template("_lastfm_result.html").render(

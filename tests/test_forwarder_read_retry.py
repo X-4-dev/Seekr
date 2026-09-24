@@ -13,6 +13,7 @@ enough of the deadline left to be worth it.
 
 from __future__ import annotations
 
+import socket
 import time
 import unittest
 import unittest.mock
@@ -176,13 +177,17 @@ class RealExceptionShapesTest(unittest.TestCase):
         from forwarder.upstream import _is_read_timeout
         up = Upstream(Config.from_env({}), Metrics())
         self.addCleanup(up.close)
-        try:
-            # 10.255.255.1 is unroutable: the connect itself times out.
-            up._direct.get("http://10.255.255.1/", timeout=(0.2, 5))
-        except Exception as exc:  # noqa: BLE001
-            self.assertFalse(_is_read_timeout(exc), repr(exc))
-            return
-        self.fail("expected a connect timeout")
+        # A real connect timeout needs an unroutable address, which
+        # tests/conftest.py refuses (as an AssertionError -- and an
+        # `except Exception` here once caught THAT and passed). So the socket
+        # raises what a timed-out connect() raises, and urllib3 and requests
+        # do their own wrapping on top of it, unmodified.
+        with unittest.mock.patch.object(
+                socket.socket, "connect",
+                side_effect=TimeoutError("timed out")):
+            with self.assertRaises(requests.exceptions.ConnectTimeout) as cm:
+                up._direct.get("http://192.0.2.1/", timeout=(0.2, 5))
+        self.assertFalse(_is_read_timeout(cm.exception), repr(cm.exception))
 
 
 class DefaultBudgetTest(unittest.TestCase):
