@@ -36,6 +36,7 @@
   // How often the playing position reaches the server (spec §9 Q1: start
   // here, measure).
   var POSITION_EVERY_MS = 15000;
+  var NOTE_MS = 4000;
   var LOOP_LABEL = {off: "Loop: off", queue: "Loop: queue",
                     track: "Loop: track"};
   // Per-browser preference, deliberately NOT in any per-user state: a
@@ -97,6 +98,7 @@
   var resumeAt = 0;        // where a closed or restored track picks up
   var pendingNext = null;  // the in-flight seed=next request
   var earlyTried = null;   // the queue tail an early next-album fetch ran for
+  var noteTimer = null;
 
   function current() {
     return state.index >= 0 ? state.queue[state.index] : null;
@@ -327,6 +329,17 @@
   function note(message) {
     el.note.textContent = message || "";
     el.note.hidden = !message;
+  }
+
+  // A confirmation that clears itself. Only its own message: an error that
+  // replaced it in the meantime stays on screen.
+  function flash(message) {
+    note(message);
+    if (noteTimer) clearTimeout(noteTimer);
+    noteTimer = setTimeout(function () {
+      noteTimer = null;
+      if (el.note.textContent === message) note("");
+    }, NOTE_MS);
   }
 
   // --- window mode ---------------------------------------------------------
@@ -669,6 +682,13 @@
 
   // --- public API ----------------------------------------------------------
 
+  // Entries a user chose are never speculative, whatever they carried.
+  function asManual(tracks) {
+    return tracks.map(function (t) {
+      return Object.assign({}, t, {auto: false});
+    });
+  }
+
   window.seekrPlayer = {
     play: function (tracks, startIndex) {
       canSave = true;
@@ -676,19 +696,47 @@
         note("Nothing playable there.");
         return;
       }
-      state.queue = tracks.slice();
+      state.queue = asManual(tracks);
       state.closed = false;
       earlyTried = null;
       load(Math.max(0, Math.min(startIndex || 0, tracks.length - 1)));
     },
     enqueue: function (tracks) {
       canSave = true;
-      if (!tracks || !tracks.length) return;
+      if (!tracks || !tracks.length) {
+        note("Nothing playable there.");
+        return;
+      }
       var wasEmpty = state.queue.length === 0;
-      state.queue = state.queue.concat(tracks);
+      // Hand-queued music always goes ahead of anything auto-continue
+      // picked (spec §5.4).
+      state.queue = Q.dropUnplayedAuto(state.queue, state.index)
+        .concat(asManual(tracks));
+      applyTrim();
       abortPrefetch();   // the "next" entry may have changed
-      if (wasEmpty) load(0);
+      if (wasEmpty) { state.closed = false; load(0); }
+      else if (state.closed) reopen();
       else { render(); save(); }
+      flash(Q.describe(tracks, "add"));
+    },
+    playNext: function (tracks) {
+      canSave = true;
+      if (!tracks || !tracks.length) {
+        note("Nothing playable there.");
+        return;
+      }
+      if (!state.queue.length) {
+        window.seekrPlayer.play(tracks, 0);
+      } else {
+        state.queue = Q.insertAfter(
+          Q.dropUnplayedAuto(state.queue, state.index), state.index,
+          asManual(tracks));
+        applyTrim();
+        abortPrefetch();
+        if (state.closed) reopen();
+        else { render(); save(); }
+      }
+      flash(Q.describe(tracks, "next"));
     },
     next: next,
     prev: prev,
@@ -868,7 +916,8 @@
     if (!seed) return;
     seedFrom(seed).then(function (body) {
       var tracks = body.tracks || [];
-      if (seed.dataset.enqueue) window.seekrPlayer.enqueue(tracks);
+      if (seed.dataset.next) window.seekrPlayer.playNext(tracks);
+      else if (seed.dataset.enqueue) window.seekrPlayer.enqueue(tracks);
       else window.seekrPlayer.play(tracks, 0);
     });
   });

@@ -456,6 +456,71 @@ def clear(pw) -> None:
     b.close()
 
 
+_ENQUEUE = """async ([id, how]) => {
+  const d = await (await fetch('/ui/player/queue?seed=album&album_id=' + id)).json();
+  if (how === 'next') {
+    if (!seekrPlayer.playNext) return 'no playNext';
+    seekrPlayer.playNext(d.tracks);
+  } else {
+    seekrPlayer.enqueue(d.tracks);
+  }
+  return 'ok';
+}"""
+
+
+def enqueue(pw) -> None:
+    print("\nenqueue  feedback, play next, and hand-queued beats auto")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    note = page.evaluate("document.getElementById('player-note').textContent")
+    check("enqueue confirms", note == "Added Portishead, 2 tracks", note)
+    page.wait_for_timeout(4500)
+    check("...and the confirmation clears itself",
+          page.evaluate("document.getElementById('player-note').hidden"))
+    page.evaluate(_ENQUEUE, [MEZZANINE, "next"])
+    ids = page.evaluate("seekrPlayer.queue().map(t => t.albumId)")
+    check("play next inserts after the current track",
+          ids == [1, 3, 3, 1, 1, 2, 2], str(ids))
+
+    # Review Focus 5: auto entries appended early, then a hand-queued album.
+    play_album(page, PORTISHEAD, 1)
+    wait_until(page, "document.getElementById('player-audio').readyState >= 1")
+    page.evaluate("""() => {
+      const a = document.getElementById('player-audio');
+      a.playbackRate = 0.1;                 // hold the track open
+      a.currentTime = a.duration * 0.8;     // past the prefetch threshold
+    }""")
+    check("auto-continue queued the next album early",
+          wait_until(page, "seekrPlayer.queue().some(t => t.auto)", 8000))
+    page.evaluate(_ENQUEUE, [DUMMY, "add"])
+    q = page.evaluate("seekrPlayer.queue().map(t => [t.albumId, !!t.auto])")
+    check("a user enqueue drops unplayed auto entries",
+          q == [[2, False], [2, False], [1, False], [1, False], [1, False]],
+          str(q))
+
+    page.click("#player-close")
+    page.wait_for_timeout(600)
+    page.evaluate(_ENQUEUE, [MEZZANINE, "add"])
+    page.wait_for_timeout(600)
+    check("enqueueing reopens a closed player", not _hidden(page))
+
+    page.goto(f"{BASE}/ui/artists/1", wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    before = page.evaluate("seekrPlayer.index()")
+    sel = f"[data-seed=album][data-next][data-album-id='{PORTISHEAD}']"
+    if page.locator(sel).count():
+        page.click(sel)
+    ok = wait_until(page, f"""(() => {{
+      const q = seekrPlayer.queue(), i = seekrPlayer.index();
+      return q[i + 1] && q[i + 1].albumId === {PORTISHEAD} && i === {before};
+    }})()""", 5000)
+    check("the album row's next button plays that album next", ok)
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -465,6 +530,7 @@ SECTIONS = {
     "autocontinue": autocontinue,
     "close": close,
     "clear": clear,
+    "enqueue": enqueue,
 }
 
 

@@ -5482,6 +5482,45 @@ class DiscoverySurfacesTest(_MusicRootFixture):
         self.assertIn('data-seed="similar"', r.text)
         self.assertIn(f'data-artist-id="{self.aid}"', r.text)
 
+    def test_the_album_row_offers_play_next(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn(f'data-album-id="{album_id}" data-next="1"', r.text)
+
+    def test_the_tracks_panel_offers_play_next(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-next="1"', r.text)
+        self.assertIn("Play next", r.text)
+
+    def test_the_artist_page_offers_queue_all(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'data-seed="artist"[^>]*data-enqueue="1"[^>]*>Queue all<')
+
+    def test_the_related_section_offers_queue_similar(self):
+        self._enable()
+        self._artist("Massive Attack", sid="2")
+        self.db.replace_artist_similar(
+            self.aid, [{"name": "Massive Attack", "mbid": None}])
+        r = self.client.get(f"/ui/artists/{self.aid}/related", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'data-seed="similar"[^>]*data-enqueue="1"[^>]*>Queue similar<')
+
+    def test_the_genres_page_offers_queue_genre(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, files=("01 one.mp3",))
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid))
+        self.db.set_album_genres_bulk([(album_id, ["Trip Hop"])])
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        self.assertIn('aria-label="Queue Trip Hop"', r.text)
+        chip = re.search(r'<a class="genre-chip".*?</a>', r.text, re.S).group(0)
+        self.assertNotIn("<button", chip)
+
     def test_every_seed_control_hides_when_the_collection_is_down(self):
         self._enable()
         self._album("Dummy", 1994, 1, files=("01 one.mp3",))

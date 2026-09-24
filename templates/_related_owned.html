@@ -15,6 +15,10 @@
   <button type="button" class="link" data-seed="similar"
           data-artist-id="{{ related_artist_id }}" data-shuffle="1"
           title="Play owned artists similar to this one">Play similar</button>
+  <button type="button" class="link" data-seed="similar"
+          data-artist-id="{{ related_artist_id }}" data-shuffle="1"
+          data-enqueue="1"
+          title="Add owned artists similar to this one to the queue">Queue similar</button>
   {% endif %}
   <ul class="related__list">
     {% for r in related %}
