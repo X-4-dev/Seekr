@@ -5722,10 +5722,14 @@ class Database:
             return int(cur.lastrowid)
 
     def finish_download_log(
-        self, log_id: int, bytes_sent: int, status: str
+        self, log_id: int, bytes_sent: int, status: str,
+        ended_at: Optional[str] = None,
     ) -> None:
         """Close out a download_log row with the actual bytes delivered and
-        the final disposition (completed | aborted | error)."""
+        the final disposition (completed | aborted | error). `ended_at` is
+        when the stream ended, in _now()'s format; it defaults to now, and
+        differs from it when the write was deferred (web._stream_done_queue).
+        """
         with self._tx() as conn:
             conn.execute(
                 """
@@ -5733,11 +5737,12 @@ class Database:
                 SET bytes_sent = ?, status = ?, finished_at = ?
                 WHERE id = ?
                 """,
-                (bytes_sent, status, _now(), log_id),
+                (bytes_sent, status, ended_at or _now(), log_id),
             )
 
     def add_download_log_bytes(
-        self, log_id: int, extra: int, status: str
+        self, log_id: int, extra: int, status: str,
+        ended_at: Optional[str] = None,
     ) -> bool:
         """Add `extra` bytes to an open row rather than opening another one.
 
@@ -5755,17 +5760,30 @@ class Database:
         retention window, so a caller holding an id across that sweep would
         otherwise accumulate into nothing and silently lose the bytes from
         the audit log — the opposite of what this log is for.
+
+        The row's status and finished_at describe the request that ENDED
+        last. `ended_at` (when this request's stream ended, in _now()'s
+        format; defaults to now) is what orders them: an aborted stream's
+        write is deferred to a writer thread, so it can land after a later
+        request's, and must not overwrite that. The bytes always add.
         """
+        ended = ended_at or _now()
         with self._tx() as conn:
+            # Every SET expression reads the row's OLD values, so both CASEs
+            # compare against the finished_at stored before this write.
             cur = conn.execute(
                 """
                 UPDATE download_log
                    SET bytes_sent  = bytes_sent + ?,
-                       status      = ?,
-                       finished_at = ?
+                       status      = CASE WHEN finished_at IS NULL
+                                           OR finished_at <= ?
+                                          THEN ? ELSE status END,
+                       finished_at = CASE WHEN finished_at IS NULL
+                                           OR finished_at <= ?
+                                          THEN ? ELSE finished_at END
                  WHERE id = ?
                 """,
-                (extra, status, _now(), log_id),
+                (extra, ended, status, ended, ended, log_id),
             )
             return cur.rowcount > 0
 

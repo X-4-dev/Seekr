@@ -11479,23 +11479,27 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
     def test_an_aborted_stream_never_logs_on_the_thread_that_closes_it(self):
         calls = []
 
-        def on_done(sent, final):
-            calls.append((threading.current_thread(), sent, final))
+        def on_done(sent, final, ended_at):
+            calls.append((threading.current_thread(), sent, final, ended_at))
 
         stream = web._counting_stream(iter([b"ab", b"cd"]), on_done)
         next(stream)
         with db_module._write_lock:   # a finalizer can fire in here
             stream.close()
+        closed = datetime.now(timezone.utc).isoformat()
         self.assertTrue(web._flush_stream_logs(timeout=5))
         self.assertEqual(len(calls), 1)
-        thread, sent, final = calls[0]
+        thread, sent, final, ended_at = calls[0]
         self.assertEqual((sent, final), (2, "aborted"))
         self.assertIsNot(thread, threading.current_thread())
+        # When the stream ENDED, not when the writer got round to it: the
+        # row's status is ordered by this (add_download_log_bytes).
+        self.assertLessEqual(ended_at, closed)
 
     def test_a_completed_stream_still_logs_before_it_returns(self):
         calls = []
         list(web._counting_stream(iter([b"ab"]),
-                                  lambda s, f: calls.append((s, f))))
+                                  lambda s, f, _t: calls.append((s, f))))
         self.assertEqual(calls, [(2, "completed")])
 
     def test_a_failed_stream_still_logs_before_it_raises(self):
@@ -11507,7 +11511,7 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
 
         with self.assertRaises(OSError):
             list(web._counting_stream(boom(),
-                                      lambda s, f: calls.append((s, f))))
+                                      lambda s, f, _t: calls.append((s, f))))
         self.assertEqual(calls, [(3, "error")])
 
     def test_a_coalesced_row_totals_right_whichever_request_finishes_last(self):
@@ -11533,19 +11537,26 @@ class AbandonedStreamLoggingTest(unittest.TestCase):
                 file_count=1, planned_bytes=10, detail="", coalesce_key=key)
 
         opener, seek = start(), start()
-        seek(4, "completed")       # the seek's request finishes first...
-        opener(10, "aborted")      # ...then the opener's deferred write
+        # The seek's request ends later and writes first; the opener's
+        # deferred write lands after it, carrying its own, earlier end.
+        seek(4, "completed", "2026-09-24T10:00:05.000000+00:00")
+        opener(10, "aborted", "2026-09-24T10:00:01.000000+00:00")
         rows = db.list_download_log()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["bytes_sent"], 14)
+        # The row says how the LAST request to end ended, as it always has:
+        # a late write of an earlier end does not overwrite it.
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["finished_at"],
+                         "2026-09-24T10:00:05.000000+00:00")
 
     def test_a_deferred_write_that_raises_does_not_stop_the_writer(self):
-        def bad(sent, final):
+        def bad(sent, final, ended_at):
             raise RuntimeError("db gone")
 
         calls = []
         with self.assertLogs(web.log, level="ERROR"):
-            for cb in (bad, lambda s, f: calls.append((s, f))):
+            for cb in (bad, lambda s, f, _t: calls.append((s, f))):
                 stream = web._counting_stream(iter([b"x", b"y"]), cb)
                 next(stream)
                 stream.close()

@@ -2843,9 +2843,11 @@ def _user_agent(request: Request) -> str:
 
 def _counting_stream(source, on_done):
     """Yield from `source` while tallying the bytes sent, then call
-    on_done(bytes_sent, status) exactly once when the stream ends:
+    on_done(bytes_sent, status, ended_at) exactly once when the stream ends:
     'completed' on a clean drain, 'aborted' when the client disconnects
-    (GeneratorExit), 'error' on any other failure. on_done failures are
+    (GeneratorExit), 'error' on any other failure. `ended_at` is when it
+    ended (db._now()'s format), taken here because an aborted stream's
+    on_done runs later, on the writer thread. on_done failures are
     swallowed so best-effort logging can never break the response."""
     sent, final = 0, "aborted"  # default: client vanished mid-stream
     try:
@@ -2859,13 +2861,15 @@ def _counting_stream(source, on_done):
         final = "error"
         raise
     finally:
+        # A clock read and a string: no lock, so safe from a finalizer too.
+        ended = datetime.now(timezone.utc).isoformat()
         if final == "aborted":
             # Possibly a GC finalizer: never write from here. See
             # _stream_done_queue.
-            _stream_done_queue.put((on_done, (sent, final)))
+            _stream_done_queue.put((on_done, (sent, final, ended)))
         else:
             try:
-                on_done(sent, final)
+                on_done(sent, final, ended)
             except Exception:
                 log.exception("download-log finish failed")
 
@@ -2980,23 +2984,28 @@ def _start_download_log(
     # the who-snapshot so the row stays legible after the account is deleted.
     who = request.session.get("name", "") or ""
 
+    def _accumulator(row_id: int):
+        def _accumulate(sent: int, final: str,
+                        ended_at: Optional[str] = None) -> None:
+            try:
+                if not db.add_download_log_bytes(row_id, sent, final,
+                                                 ended_at):
+                    # The row is gone -- prune_download_log swept past
+                    # it. Drop the key so the next request opens a
+                    # fresh row instead of accumulating into nothing
+                    # for the rest of the window.
+                    _forget_stream_log(coalesce_key)
+                    log.warning(
+                        "download-log row %s vanished mid-window; "
+                        "%d bytes not recorded", row_id, sent)
+            except Exception:
+                log.exception("download-log accumulate failed")
+        return _accumulate
+
     if coalesce_key is not None:
         existing = _stream_log_id(coalesce_key)
         if existing is not None:
-            def _accumulate(sent: int, final: str) -> None:
-                try:
-                    if not db.add_download_log_bytes(existing, sent, final):
-                        # The row is gone -- prune_download_log swept past
-                        # it. Drop the key so the next request opens a
-                        # fresh row instead of accumulating into nothing
-                        # for the rest of the window.
-                        _forget_stream_log(coalesce_key)
-                        log.warning(
-                            "download-log row %s vanished mid-window; "
-                            "%d bytes not recorded", existing, sent)
-                except Exception:
-                    log.exception("download-log accumulate failed")
-            return _accumulate
+            return _accumulator(existing)
 
     log_id: Optional[int] = None
     try:
@@ -3022,16 +3031,16 @@ def _start_download_log(
         kind, target_id, detail, planned_bytes,
     )
 
-    def _done(sent: int, final: str) -> None:
-        if log_id is None:
-            return
-        if coalesce_key is not None:
-            # ADD, like every later request on the row: an aborted stream's
-            # write is deferred (see _stream_done_queue), so a seek's
-            # request can finish first, and a SET here would wipe its bytes.
-            db.add_download_log_bytes(log_id, sent, final)
-        else:
-            db.finish_download_log(log_id, sent, final)
+    if coalesce_key is not None and log_id is not None:
+        # ADD, like every later request on the row: an aborted stream's
+        # write is deferred (see _stream_done_queue), so a seek's request
+        # can finish first, and a SET here would wipe its bytes.
+        return _accumulator(log_id)
+
+    def _done(sent: int, final: str,
+              ended_at: Optional[str] = None) -> None:
+        if log_id is not None:
+            db.finish_download_log(log_id, sent, final, ended_at)
 
     return _done
 
