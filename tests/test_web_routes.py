@@ -6160,6 +6160,37 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertEqual(r.headers["location"], "/ui")
 
+    # --- no (or no longer a) session: the same partial-vs-navigation split --
+    #
+    # A 303 to /login is right for a navigation. For an htmx partial, htmx
+    # follows it and pastes the sign-in page into the fragment -- a polling
+    # fragment on every poll. HX-Redirect makes htmx navigate instead.
+
+    def test_an_unauthenticated_htmx_partial_is_sent_to_sign_in(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                r = self.client.request(method, "/ui/partials/status-strip",
+                                        headers={"HX-Request": "true"},
+                                        follow_redirects=False)
+                self.assertEqual(r.status_code, 401)
+                self.assertEqual(r.headers.get("HX-Redirect"), "/login")
+
+    def test_an_unauthenticated_boosted_navigation_still_redirects(self):
+        r = self.client.get("/ui/genres",
+                            headers={"HX-Request": "true", "HX-Boosted": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_a_revoked_session_htmx_partial_is_sent_to_sign_in(self):
+        self._login("dl", "dlpass1234")
+        self.db.delete_user(self.db.get_user_by_username("dl")["id"])
+        r = self.client.get("/ui/partials/search", params={"q": "x"},
+                            headers={"HX-Request": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.headers.get("HX-Redirect"), "/login")
+
     def test_a_plain_navigation_to_a_forbidden_page_still_bounces(self):
         self._login("dl", "dlpass1234")
         r = self.client.get("/ui/settings", follow_redirects=False)

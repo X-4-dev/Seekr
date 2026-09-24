@@ -26,7 +26,7 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.middleware.sessions import SessionMiddleware
@@ -895,6 +895,28 @@ app = FastAPI(
 )
 
 
+
+def _is_htmx_partial(request) -> bool:
+    """An htmx request that swaps a FRAGMENT, not a boosted navigation.
+    hx-boost sends HX-Request and HX-Boosted; a partial sends HX-Request
+    alone. A redirect is right for a navigation and wrong for a partial:
+    htmx follows it and pastes whatever it lands on into the fragment."""
+    return (request.headers.get("HX-Request") == "true"
+            and request.headers.get("HX-Boosted") != "true")
+
+
+def _to_sign_in(request) -> Response:
+    """Send a request that has no (or no longer a) session to /login.
+
+    A navigation gets the 303. An htmx partial gets a 401 with HX-Redirect,
+    which htmx turns into a real navigation: a 303 there made htmx paste
+    the sign-in page into the fragment -- a polling fragment on every
+    poll."""
+    if _is_htmx_partial(request):
+        return Response(status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"HX-Redirect": "/login"})
+    return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+
 @app.middleware("http")
 async def _auth_middleware(request, call_next):
     """Gate every request via webauth.auth_outcome.
@@ -913,7 +935,7 @@ async def _auth_middleware(request, call_next):
         provided_key=request.headers.get("X-API-Key", ""),
     )
     if outcome == "login":
-        return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        return _to_sign_in(request)
     if outcome == "deny":
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -945,10 +967,9 @@ async def _auth_middleware(request, call_next):
             != hash_fingerprint(user["password_hash"])
         ):
             request.session.clear()
-            if request.method == "GET" and is_ui_path(path):
-                return RedirectResponse(
-                    "/login", status_code=status.HTTP_303_SEE_OTHER
-                )
+            if _is_htmx_partial(request) or (
+                    request.method == "GET" and is_ui_path(path)):
+                return _to_sign_in(request)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Session revoked"},
@@ -990,10 +1011,8 @@ async def _auth_middleware(request, call_next):
         # times a second, which CrowdSec's crawl scenario would ban at the
         # edge. A partial gets the hard 403 below: htmx swaps nothing and
         # base.html shows its error toast, one request, once.
-        partial = (request.headers.get("HX-Request") == "true"
-                   and request.headers.get("HX-Boosted") != "true")
         if (request.method == "GET" and is_ui_path(path) and path != "/ui"
-                and not partial):
+                and not _is_htmx_partial(request)):
             return RedirectResponse("/ui", status_code=status.HTTP_303_SEE_OTHER)
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,

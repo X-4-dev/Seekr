@@ -885,6 +885,16 @@ def review2(pw) -> None:
     check("old whole-body Back snapshots are dropped once", page.evaluate(
         "localStorage.getItem('htmx-history-cache') === null "
         "&& localStorage.getItem('seekr.history-elt') === 'page'"))
+
+    # An expired session on an htmx PARTIAL (the topbar search) must be a
+    # real navigation to /login, not a sign-in form pasted into the panel.
+    ctx.clear_cookies()
+    page.fill("#topsearch-input", "portis")
+    page.wait_for_timeout(2000)
+    check("an expired session on a partial navigates to sign-in",
+          "/login" in page.url
+          and page.locator("#topsearch-results form[action='/login']").count() == 0,
+          page.url)
     ctx.close()
     b.close()
 
