@@ -3173,3 +3173,63 @@ class NextOwnedAlbumTest(_DBFixture):
         # The anchor album was re-scanned away since the queue was built.
         a = self._owned("Dummy", 1994)
         self.assertEqual(self.db.next_owned_album(999_999), a)
+
+
+class PlannerStatsTest(_DBFixture):
+    """Database.refresh_planner_stats -- ANALYZE, so SQLite knows artist_id
+    is selective and `owned` is not.
+
+    Without statistics the planner picks idx_albums_owned_release_key for any
+    `artist_id = ? AND owned = ?` query and scans every album with that owned
+    value. Measured on the production snapshot (1.27M albums): 14.3 s for one
+    artist's unowned albums, 488 ms for its owned ones; with stats, 96 ms and
+    1.3 ms. get_albums_for_artist(owned_only=True) -- a blocked artist's page,
+    and auto-continue's next_owned_album -- has that shape.
+    """
+
+    def setUp(self):
+        super().setUp()
+        rows = []
+        with self.db._tx() as conn:
+            for a in range(40):
+                conn.execute(
+                    "INSERT INTO artists (id, source, source_artist_id, name,"
+                    " normalized_name, monitor_mode, added_at)"
+                    " VALUES (?, 'discogs', ?, ?, ?, 'all', 'now')",
+                    (a + 1, str(a + 1), f"A{a}", f"a{a}"))
+                for n in range(60):
+                    rows.append((a + 1, f"T{a}-{n}", 2000 + n % 20,
+                                 1 if n % 10 == 0 else 0))
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, year,"
+                " release_type, owned, monitored, wanted, source,"
+                " source_priority, added_at)"
+                " VALUES (?, ?, lower(?), ?, 'Album', ?, 1, 0, 'discogs', 0,"
+                " 'now')",
+                [(a, t, t, y, o) for a, t, y, o in rows])
+
+    def _plan_of_owned_only_fetch(self) -> str:
+        """The plan of the SQL get_albums_for_artist(owned_only=True) really
+        runs -- captured, never copied, so a reworded query is still tested."""
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.db.get_albums_for_artist(3, owned_only=True)
+        finally:
+            conn.set_trace_callback(None)
+        sql = next(s for s in seen if "FROM albums" in s)
+        return " / ".join(r[3] for r in conn.execute(
+            "EXPLAIN QUERY PLAN " + sql))
+
+    def test_without_stats_the_owned_index_is_chosen(self):
+        # The trap, pinned: if this starts failing, SQLite's defaults changed
+        # and the reason for refresh_planner_stats should be re-checked.
+        self.assertIn("idx_albums_owned_release_key",
+                      self._plan_of_owned_only_fetch())
+
+    def test_with_stats_the_artist_index_is_chosen(self):
+        self.db.refresh_planner_stats()
+        plan = self._plan_of_owned_only_fetch()
+        self.assertIn("idx_albums_artist_owned_monitored", plan)
+        self.assertNotIn("idx_albums_owned_release_key", plan)

@@ -185,6 +185,15 @@ class MiddlewareTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIn("/login", r.headers["location"])
 
+    def test_startup_gathers_planner_statistics(self):
+        # The lifespan ran when the fixture opened the client. Without
+        # sqlite_stat1, `artist_id = ? AND owned = ?` queries scan every album
+        # with that owned value (see Database.refresh_planner_stats).
+        with self.db._ro() as conn:
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'"
+            ).fetchone())
+
     def test_an_id_too_big_for_sqlite_is_a_400_not_a_500(self):
         # Any path or query id is a Python int; one past SQLite's 64-bit
         # INTEGER raises OverflowError at the bind, app-wide.

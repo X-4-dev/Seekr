@@ -812,6 +812,18 @@ async def lifespan(app: FastAPI):
     global sources
     db.init()
     _seed_admin_from_env(db)
+    # Query-planner statistics, every boot: without them an `artist_id = ? AND
+    # owned = ?` query scans every album with that `owned` (14 s on the
+    # production snapshot). Bounded at 0.6 s there; see
+    # Database.refresh_planner_stats. Non-fatal: a failure leaves the old
+    # plans, slow but correct.
+    try:
+        _t0 = time.monotonic()
+        db.refresh_planner_stats()
+        log.info("planner statistics refreshed in %.1fs",
+                 time.monotonic() - _t0)
+    except Exception:
+        log.exception("planner statistics refresh failed")
     # Prune download-activity rows past the retention window. IP/User-Agent are
     # PII, so this bounds how long they're kept; done at startup (cheap, once)
     # rather than on a timer. Non-fatal — a failure just leaves old rows.

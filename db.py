@@ -625,6 +625,32 @@ class Database:
     def init(self) -> None:
         migrations.run(self._connect())
 
+    # Rows ANALYZE samples per index. Bounded so the pass stays cheap however
+    # big the library gets: 0.6 s over 1.27M albums on the production
+    # snapshot. The estimates are approximate by design; all the planner
+    # needs is the ORDER of magnitude between one artist's albums and all the
+    # albums with a given `owned`.
+    _ANALYSIS_LIMIT = 1000
+
+    def refresh_planner_stats(self) -> None:
+        """Gather SQLite query-planner statistics (ANALYZE into sqlite_stat1).
+
+        Without them SQLite cannot tell that `artist_id` is selective and
+        `owned` is not, and picks idx_albums_owned_release_key for any
+        `artist_id = ? AND owned = ?` query -- scanning every album with that
+        owned value. Measured on the production snapshot: 14.3 s for one
+        artist's unowned albums, 488 ms for its owned ones; with statistics,
+        96 ms and 1.3 ms. (owned_album_titles' `+owned` predates this and
+        is the same trap worked around one query at a time.)
+
+        Run at every startup, not once in a migration: a new install
+        migrates an empty database, and statistics gathered then describe
+        nothing; the library grows into the trap afterwards.
+        """
+        with self._tx() as conn:
+            conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
+            conn.execute("ANALYZE")
+
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
         min-albums-for-agg, min-share, max-per-artist. Each knob resolves as
