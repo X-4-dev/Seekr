@@ -293,10 +293,17 @@ service's `ExecCondition=`) decides whether the check becomes a run:
 - **skip** otherwise, or while a run (timer or by hand) holds the lock. A skip
   is not a failure; a malformed setting exits 255 and marks the unit failed.
 
-Runs never overlap: a tick during a run joins that run's start job. Only the
-upload directory is measured, not the inbox — albums beets skipped stay there
-for good and would otherwise re-trigger runs. `.pn-ship+...` folders (albums
-still being uploaded) are excluded from both the measurement and the rclone move.
+Runs never overlap: ticks during a run queue a single extra check, which runs
+the gate as soon as that run ends. Only the upload directory is measured, not
+the inbox — albums beets skipped stay there for good and would otherwise
+re-trigger runs. `.pn-ship+...` folders (albums still being uploaded) are
+excluded from both the measurement and the rclone move.
+
+A ship that could not use its `.pn-ship+` temp writes straight into the album
+folder, so `autotag.sh` also leaves an `Artist/Album` folder in the upload
+directory for the next run while it holds a WinSCP `.filepart` or any file that
+arrived in the last `AUTOTAG_SETTLE_MIN` minutes (default 10). A multi-disc
+album waits whole. The run log lists what it left, under "still being uploaded".
 
 ### Installing
 

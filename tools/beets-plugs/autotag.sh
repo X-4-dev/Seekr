@@ -56,6 +56,14 @@ UPLOAD_DIR="${AUTOTAG_UPLOAD_DIR:-/mnt/upload/pnpipeline/uploads/}"
 RCLONE_OPTS=(--transfers 8 --checkers 16 --delete-empty-src-dirs --min-age 5m
              --exclude '.pn-ship+*/**')
 
+# A ship that cannot use that temp (no remote shell, a failed capability
+# probe) writes straight into the album's final folder. So an Artist/Album
+# folder is also left for the next run while it holds a WinSCP `.filepart`
+# (a track in transfer) or any file whose ctime is under this many minutes
+# old. ctime, not mtime: it moves on every write and rename, and WinSCP
+# cannot preserve it.
+SETTLE_MIN="${AUTOTAG_SETTLE_MIN:-10}"
+
 # The directory this script lives in, which stays put no matter what working
 # directory cron or systemd hands you.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -202,6 +210,8 @@ command -v timeout >/dev/null || die "timeout is not in PATH (coreutils)"
     die "rclone is not in PATH"
 
 [[ -d "$SKIP_LOG_DIR" ]] || die "skip log directory does not exist: $SKIP_LOG_DIR"
+[[ "$SETTLE_MIN" =~ ^[0-9]+$ ]] ||
+    die "AUTOTAG_SETTLE_MIN must be whole minutes, got '$SETTLE_MIN'"
 
 # One run at a time - two concurrent beets imports will fight over the db.
 # Taken before anything below touches a file: a second start used to create
@@ -235,15 +245,70 @@ fetch_uploads() {
         log "No upload directory configured - processing $INBOX as-is"
         return 0
     fi
-    local t0=$SECONDS
-    log "Moving uploads from $UPLOAD_DIR ..."
+    local t0=$SECONDS unit
     local args=(move "$UPLOAD_DIR" "$INBOX/" "${RCLONE_OPTS[@]}")
     (( DRY_RUN )) && args+=(--dry-run)
+
+    # rclone reads this as $MUSIC_USER, so it cannot stay mktemp's 0600.
+    local held
+    held="$(mktemp)"
+    chmod 0644 "$held"
+    local -a units=()
+    while IFS= read -r -d '' unit; do units+=("$unit"); done < <(unsettled_units)
+    if (( ${#units[@]} )); then
+        log "Leaving ${#units[@]} folder(s) that are still being uploaded for the next run:"
+        for unit in "${units[@]}"; do
+            log "  $unit"
+            rclone_exclude "$unit" >> "$held"
+        done
+        args+=(--exclude-from "$held")
+    fi
+
+    log "Moving uploads from $UPLOAD_DIR ..."
     # An empty upload dir is a no-op and exits 0; a genuine failure only
     # warns, so the run still processes anything already in the inbox.
     as_music_user rclone "${args[@]}" ||
         warn "rclone failed - carrying on with whatever is in $INBOX"
+    rm -f -- "$held"
     took "rclone move" "$t0"
+}
+
+# unsettled_units - print, NUL-terminated and relative to $UPLOAD_DIR, each
+# Artist/Album folder that still has a `.filepart` or a file changed in the
+# last $SETTLE_MIN minutes. Two levels, not the file's own folder, so a
+# multi-disc album waits whole instead of moving CD1 without CD2. A file only
+# one level down (Artist/track) holds back its Artist folder, one at the top
+# level just itself; it ends in / when it names a folder.
+unsettled_units() {
+    local rel top rest
+    find "$UPLOAD_DIR" -mindepth 1 -name '.pn-ship+*' -prune -o -type f \
+        \( -name '*.filepart' -o -cmin "-$SETTLE_MIN" \) -printf '%P\0' |
+    while IFS= read -r -d '' rel; do
+        if [[ "$rel" != */* ]]; then
+            printf '%s\0' "$rel"
+            continue
+        fi
+        top="${rel%%/*}"
+        rest="${rel#*/}"
+        if [[ "$rest" == */* ]]; then
+            printf '%s\0' "$top/${rest%%/*}/"
+        else
+            printf '%s\0' "$top/"
+        fi
+    done | sort -zu
+}
+
+# rclone_exclude <unit> - the rclone filter line for one unsettled_units entry:
+# anchored at the transfer root, glob characters escaped, a whole folder when
+# it ends in /.
+rclone_exclude() {
+    local pat
+    pat="$(printf '%s' "$1" | sed 's/[][\*?{}]/\\&/g')"
+    if [[ "$pat" == */ ]]; then
+        printf '/%s**\n' "$pat"
+    else
+        printf '/%s\n' "$pat"
+    fi
 }
 
 # Runs after the inbox has been filled and chowned, so the scrubber can

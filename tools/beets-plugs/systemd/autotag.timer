@@ -1,5 +1,6 @@
-# Checks every 15 minutes. A tick while a run is still going joins that run's
-# start job instead of starting a second one, so runs never overlap.
+# Checks every 15 minutes. Runs never overlap: a tick while a run is still
+# going queues one more start, which runs the gate as soon as that run ends
+# (several such ticks still queue only one).
 [Unit]
 Description=Check for waiting PN uploads every 15 minutes
 
