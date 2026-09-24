@@ -1,25 +1,41 @@
 /* The global player.
  *
  * Lives outside <main>, so neither an htmx swap nor a boosted navigation
- * can reach it. Everything it needs is in memory plus sessionStorage;
- * nothing here is re-parsed when the page content changes, which is why
- * every listener below is registered exactly once.
+ * can reach it. Nothing here is re-parsed when the page content changes,
+ * which is why every listener below is registered exactly once.
+ *
+ * The queue is per-user state on the server (m044 player_state, spec
+ * 2026-09-24 §4): loaded once per full page load, saved on every change,
+ * with the playing position sent separately on a heartbeat. Pure queue
+ * logic lives in player-queue.js (window.seekrQueue), loaded first.
  *
  * Queue entries are {albumId, path, title, artist, album, durationS,
- * artUrl}. Selection is ALWAYS by path, never by an index into a listing:
+ * artUrl, auto}. Selection is ALWAYS by path, never by an index into a listing:
  * a re-scan renumbers listings, and a queue outlives the page that built
  * it.
  */
 (function () {
   "use strict";
 
-  var KEY = "seekr.player";
+  var Q = window.seekrQueue;
+
+  // Per-browser preference, like MODE_KEY below.
+  var VOLUME_KEY = "seekr.player.volume";
+  // Where v1 kept the whole queue. Read once, uploaded if the server has
+  // nothing, then deleted -- see restore().
+  var V1_KEY = "seekr.player";
 
   // Prefetch only once the current track is well under way. Both are
   // placeholders pending one measurement over the tailnet (spec 13 Q1) --
   // tune one, not both.
   var PREFETCH_AFTER_S = 60;
   var PREFETCH_AFTER_FRAC = 0.75;
+  // A burst of changes -- an auto-continue append landing with a track
+  // change -- is one save, not three.
+  var SAVE_DEBOUNCE_MS = 500;
+  // How often the playing position reaches the server (spec §9 Q1: start
+  // here, measure).
+  var POSITION_EVERY_MS = 15000;
   // Per-browser preference, deliberately NOT in any per-user state: a
   // window size that suits a desktop is wrong on a phone.
   var MODE_KEY = "seekr.player.mode";
@@ -62,11 +78,21 @@
     // base.html by a later change; absent until then.
     reopen: document.getElementById("player-reopen"),
   };
-  if (!el.root || !el.audio) return;
+  if (!el.root || !el.audio || !Q) return;
 
-  var state = {queue: [], index: -1, volume: 1};
+  var CSRF = readCsrf();
+
+  var state = {queue: [], index: -1, loop: "off", closed: false, volume: 1};
   var prefetched = null;   // the src the hidden element is holding
   var seeking = false;     // true while the user drags the seek bar
+  var revision = 0;        // the server revision this tab last saved/loaded
+  // False until the server state has loaded, or the user has acted. A
+  // failed load must not be followed by a save: that would overwrite a
+  // good queue with this tab's empty one.
+  var canSave = false;
+  var saveTimer = null;
+  var lastPositionAt = 0;
+  var resumeAt = 0;        // where a closed or restored track picks up
 
   function current() {
     return state.index >= 0 ? state.queue[state.index] : null;
@@ -91,35 +117,137 @@
   }
 
   // --- persistence ---------------------------------------------------------
-  // sessionStorage can throw (private windows, blocked site data) and can
-  // come back empty, so every access is guarded and the player renders
-  // correctly without it. It is a convenience, never the source of truth.
+  // The queue is per-user state on the server (m044, spec 2026-09-24 §4):
+  // loaded once per full page load -- a boosted navigation never re-runs
+  // this file -- and saved on every change. The position travels separately
+  // on a heartbeat.
+
+  function readCsrf() {
+    // base.html puts the session token on <body hx-headers> for htmx; the
+    // player's own POSTs send the same header.
+    try {
+      var h = JSON.parse(document.body.getAttribute("hx-headers") || "{}");
+      return h["X-CSRF-Token"] || "";
+    } catch (e) { return ""; }
+  }
+
+  function jsonHeaders() {
+    return {"Content-Type": "application/json", "X-CSRF-Token": CSRF};
+  }
+
+  function currentPosition() {
+    // Before a track's metadata arrives, and while the player is closed,
+    // currentTime is 0 -- the position that matters is the one we are
+    // about to resume from.
+    if (state.closed || el.audio.readyState === 0) return resumeAt;
+    return el.audio.currentTime || 0;
+  }
+
+  function serverState() {
+    return {v: 1, queue: state.queue, index: state.index, loop: state.loop,
+            closed: state.closed};
+  }
 
   function save() {
-    try {
-      sessionStorage.setItem(KEY, JSON.stringify({
-        queue: state.queue,
-        index: state.index,
-        positionS: el.audio.currentTime || 0,
-        volume: state.volume,
-      }));
-    } catch (e) { /* not worth breaking playback over */ }
+    if (!canSave) return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+  }
+
+  function flushSave(keepalive) {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (!canSave) return;
+    fetch("/ui/player/state", {
+      method: "POST",
+      headers: jsonHeaders(),
+      keepalive: keepalive === true,
+      body: JSON.stringify({state: serverState(),
+                            position_s: currentPosition()}),
+    }).then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (d && typeof d.revision === "number") revision = d.revision;
+      })
+      .catch(function () { /* the next change saves again */ });
+  }
+
+  // The position only, against the revision it belongs to. The server
+  // ignores it when another tab has saved a newer queue since, so an old
+  // tab cannot write its track index into someone else's queue.
+  function savePosition(keepalive) {
+    if (!canSave || !revision || state.index < 0) return;
+    lastPositionAt = Date.now();
+    fetch("/ui/player/position", {
+      method: "POST",
+      headers: jsonHeaders(),
+      keepalive: keepalive === true,
+      body: JSON.stringify({revision: revision, index: state.index,
+                            position_s: currentPosition()}),
+    }).catch(function () { /* the next heartbeat tries again */ });
+  }
+
+  function readV1() {
+    try { return JSON.parse(sessionStorage.getItem(V1_KEY) || "null"); }
+    catch (e) { return null; }
+  }
+
+  function dropV1() {
+    try { sessionStorage.removeItem(V1_KEY); } catch (e) { /* ignore */ }
+  }
+
+  function apply(s, positionS) {
+    state.queue = s.queue;
+    state.loop = s.loop || "off";
+    state.closed = !!s.closed;
+    el.audio.loop = state.loop === "track";
+    state.index = Math.max(0, Math.min(s.index, state.queue.length - 1));
+    resumeAt = positionS || 0;
+    // A closed player loads nothing: a hidden element fetching audio on
+    // every page load is transfer for nothing. Reopening loads it.
+    if (state.closed) { render(); return; }
+    // Loaded paused, at the saved offset. Browsers refuse programmatic
+    // playback without a gesture anyway.
+    load(state.index, {autoplay: false, seekTo: resumeAt, noSave: true});
   }
 
   function restore() {
-    var raw;
-    try { raw = sessionStorage.getItem(KEY); } catch (e) { return; }
-    if (!raw) return;
-    var saved;
-    try { saved = JSON.parse(raw); } catch (e) { return; }
-    if (!saved || !saved.queue || !saved.queue.length) return;
-    state.queue = saved.queue;
-    state.index = Math.min(saved.index || 0, state.queue.length - 1);
-    setVolume(typeof saved.volume === "number" ? saved.volume : 1);
-    // Loaded paused, at the saved offset. Browsers refuse programmatic
-    // playback without a gesture anyway, so pretending otherwise would
-    // just produce a console error on every page load.
-    load(state.index, {autoplay: false, seekTo: saved.positionS || 0});
+    fetch("/ui/player/state", {headers: {"Accept": "application/json"}})
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (d) {
+        canSave = true;
+        // The user started something while this was in flight: what they
+        // chose wins over what was saved.
+        if (state.queue.length) { dropV1(); return; }
+        revision = d.revision || 0;
+        if (d.state && d.state.queue && d.state.queue.length) {
+          dropV1();
+          apply(d.state, d.position_s || 0);
+          return;
+        }
+        // One-time upgrade: a v1 queue in sessionStorage and nothing on
+        // the server. Without this, every queue vanishes on deploy.
+        var up = Q.fromV1(readV1());
+        dropV1();
+        if (up) {
+          apply(up.state, up.positionS);
+          flushSave();
+        }
+      })
+      .catch(function () {
+        note("Couldn't load your queue.");
+      })
+      .then(render);
+  }
+
+  function restoreVolume() {
+    var v = 1;
+    try {
+      var raw = localStorage.getItem(VOLUME_KEY);
+      if (raw !== null && isFinite(Number(raw))) v = Number(raw);
+    } catch (e) { /* default */ }
+    setVolume(v);
   }
 
   // --- rendering -----------------------------------------------------------
@@ -228,6 +356,7 @@
     var t = state.queue[i];
     abortPrefetch();
     note("");
+    resumeAt = opts.seekTo || 0;
     el.audio.src = srcFor(t);
     if (opts.seekTo) {
       // currentTime only sticks once the browser knows the duration.
@@ -242,7 +371,7 @@
     }
     updateMediaSession(t);
     render();
-    save();
+    if (!opts.noSave) save();
   }
 
   function next() {
@@ -380,6 +509,7 @@
 
   window.seekrPlayer = {
     play: function (tracks, startIndex) {
+      canSave = true;
       if (!tracks || !tracks.length) {
         note("Nothing playable there.");
         return;
@@ -388,6 +518,7 @@
       load(Math.max(0, Math.min(startIndex || 0, tracks.length - 1)));
     },
     enqueue: function (tracks) {
+      canSave = true;
       if (!tracks || !tracks.length) return;
       var wasEmpty = state.queue.length === 0;
       state.queue = state.queue.concat(tracks);
@@ -403,6 +534,10 @@
 
   // --- element events ------------------------------------------------------
 
+  // Any click inside the player is a user action, which is what re-enables
+  // saving after a failed load (see canSave).
+  el.root.addEventListener("click", function () { canSave = true; }, true);
+
   el.audio.addEventListener("timeupdate", function () {
     if (!seeking) {
       var dur = el.audio.duration;
@@ -412,6 +547,9 @@
     el.elapsed.textContent = mmss(el.audio.currentTime);
     el.duration.textContent = mmss(el.audio.duration);
     maybePrefetch();
+    if (!el.audio.paused && Date.now() - lastPositionAt >= POSITION_EVERY_MS) {
+      savePosition();
+    }
   });
   el.audio.addEventListener("loadedmetadata", updatePositionState);
   el.audio.addEventListener("ended", next);
@@ -420,6 +558,7 @@
   el.audio.addEventListener("pause", function () {
     abortPrefetch();
     render();
+    if (!state.closed) savePosition();
   });
 
   el.prev.addEventListener("click", prev);
@@ -427,7 +566,9 @@
   el.toggle.addEventListener("click", toggle);
   el.volume.addEventListener("input", function () {
     setVolume(Number(el.volume.value) / 100);
-    save();
+    try {
+      localStorage.setItem(VOLUME_KEY, String(state.volume));
+    } catch (e) { /* ignore */ }
   });
   // `change` alone is NOT enough to clear the flag. A range input only fires
   // it when the value actually moved, so a click that lands on the thumb
@@ -481,7 +622,14 @@
     save();
   });
 
-  window.addEventListener("pagehide", save);
+  // A full unload (tab close, reload, a real navigation). A pending queue
+  // save goes first; keepalive carries it past the unload when it fits in
+  // the browser's 64 KB keepalive budget, which is why the position has a
+  // route of its own.
+  window.addEventListener("pagehide", function () {
+    if (saveTimer) flushSave(true);
+    else if (!state.closed && !el.audio.paused) savePosition(true);
+  });
 
   // A tracks panel opened AFTER playback started has no marker yet, and a
   // boosted navigation replaces #page wholesale. Re-mark on every swap;
@@ -537,7 +685,8 @@
     });
   });
 
+  restoreVolume();
   setMode(readMode(), false);
-  restore();
   render();
+  restore();
 })();

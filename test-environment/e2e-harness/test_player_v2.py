@@ -197,9 +197,105 @@ def layout(pw) -> None:
     b.close()
 
 
+def persist(pw) -> None:
+    print("\npersist  the queue is per-user state on the server")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    check("album 1 plays from track 2", play_album(page, DUMMY, 1) == "ok")
+    page.evaluate("document.getElementById('player-audio').currentTime = 20")
+    # Past the 500 ms save debounce, so the queue save has landed and the
+    # pause below has a revision to send its position against.
+    page.wait_for_timeout(1000)
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)     # the pause-time position save
+    st = server_state(page)
+    check("the server holds the queue",
+          bool(st.get("state")) and len(st["state"]["queue"]) == 3
+          and st["state"]["index"] == 1, str(st.get("revision")))
+    check("...and the position", abs(st.get("position_s", 0) - 20) < 2,
+          f"position_s={st.get('position_s')}")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    title = page.inner_text("#player-title")
+    t = page.evaluate("document.getElementById('player-audio').currentTime")
+    check("a reload restores the track", title == "Sour Times", title)
+    check("...at the saved position", abs(t - 20) < 2, f"currentTime={t}")
+    ctx2, page2 = signed_in(b)      # a second context: another device
+    page2.wait_for_timeout(1000)
+    check("a second browser context sees the same queue",
+          page2.inner_text("#player-title") == "Sour Times",
+          page2.inner_text("#player-title"))
+    ctx2.close()
+    ctx.close()
+
+    # Review Focus 2: a failed load must not save over the good queue.
+    ctx, page = signed_in(b)
+    posts: list[str] = []
+
+    def block_get(route):
+        if route.request.method == "GET":
+            route.abort()
+        else:
+            posts.append(route.request.url)
+            route.continue_()
+
+    page.route("**/ui/player/state", block_get)
+    page.route("**/ui/player/position", block_get)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    note = page.evaluate("document.getElementById('player-note').textContent")
+    check("a failed load says so", note == "Couldn't load your queue.", note)
+    check("...and saves nothing", not posts, str(posts))
+    page.unroute("**/ui/player/state")
+    page.unroute("**/ui/player/position")
+    st = server_state(page)
+    check("...so the saved queue is intact",
+          bool(st.get("state")) and len(st["state"]["queue"]) == 3)
+    ctx.close()
+
+    # One-time upgrade from v1's sessionStorage queue.
+    ctx, page = fresh(b)
+    page.evaluate("""async () => {
+      const d = await (await fetch('/ui/player/queue?seed=album&album_id=1')).json();
+      sessionStorage.setItem('seekr.player', JSON.stringify(
+        {queue: d.tracks, index: 2, positionS: 5, volume: 1}));
+    }""")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    st = server_state(page)
+    check("a v1 queue is uploaded once",
+          bool(st.get("state")) and st["state"]["index"] == 2
+          and len(st["state"]["queue"]) == 3, str(st.get("state")))
+    check("...and the v1 key is gone",
+          page.evaluate("sessionStorage.getItem('seekr.player')") is None)
+    ctx.close()
+    b.close()
+
+
+def downloader(pw) -> None:
+    print("\ndownloader  every save works for a non-admin role")
+    b = browser(pw)
+    ctx, page = fresh(b, DOWNLOADER)
+    refused: list[str] = []
+    page.on("response", lambda r: (
+        "/ui/player/" in r.url and r.status in (401, 403)
+        and refused.append(f"{r.request.method} {r.url} {r.status}")))
+    check("a downloader can play", play_album(page, DUMMY) == "ok")
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)
+    st = server_state(page)
+    check("a downloader's queue is saved",
+          bool(st.get("state")) and len(st["state"]["queue"]) == 3)
+    check("...with no 401/403 on any player route", not refused, str(refused))
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
+    "persist": persist,
+    "downloader": downloader,
 }
 
 
