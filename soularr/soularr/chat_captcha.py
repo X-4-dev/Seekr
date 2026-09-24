@@ -1,24 +1,33 @@
 """
 Auto-answer the chat captchas some Soulseek hosts require before they will upload.
 
-Hosts running the ProveIt anti-leecher plugin (and at least one work-alike) deny
+Hosts running the ProveIt anti-leecher plugin (and its many rewordings) deny
 the upload and send a private message asking for a codeword to be typed back.
 Soularr never read private messages, so those downloads stayed denied - and
 because the denial looks like an ordinary peer rejection, our own tally banned
 the very hosts asking us to verify.
 
-The detection deliberately requires TWO independent signals: a pattern that
-yields a word, AND a corroborating cue phrase. Both are needed, for different
-reasons, and the asymmetry is worth knowing before anyone "simplifies" this:
+Detection is FUZZY on purpose, and nothing below names a host's template. The
+plugin is a few dozen lines of Nicotine+ Python that anyone can reword, and
+hosts do: "say > open the gate for me <", "respond to this message with
+the following case-sensitive phrase: Ab-So-Lutely". Matching known wordings
+leaves us one edit behind every host forever. Instead two independent
+judgements must BOTH hold:
 
-- The PATTERN is the strong signal. Measured against eight real unread messages
-  captured from a live slskd, three of them match a cue ("...would like to
-  download from me again") and are refused only because no pattern yields a
-  word. A cue-only gate would have sent three wrong replies to real people.
-- The CUE is corroboration, and it is what refuses a bare fragment like
-  `type "download"` arriving with none of the surrounding challenge language.
+- The message READS like a challenge: its vocabulary hits at least
+  _MIN_SIGNALS distinct groups in _SIGNALS (proof, human-vs-bot, automation,
+  access, exactness, this-chat). A group counts once however often it appears.
+- It CONTAINS an answer: a short phrase set off by quotes, brackets, `> <` or
+  a colon, introduced a few words earlier in the same sentence by an
+  instruction ("type", "say", "reply") or an answer noun ("word", "phrase").
 
-So neither is redundant, but they are not equals: never drop the pattern.
+The operator's ruling (2026-09-24) sets the trade-off. Captchas are by far the
+most common private message, and a person who says "thanks" and gets a cryptic
+one-line reply loses nothing - so a LIKELY captcha is answered, not only a
+known one. The answer requirement is still the part never to drop: measured on
+eight real unread messages, three read like challenges ("...would like to
+download from me again") and are refused only because they contain no
+introduced phrase. Vocabulary alone would have replied to all three.
 """
 import re
 import time
@@ -30,46 +39,90 @@ import soularr
 
 logger = logging.getLogger("soularr")
 
-# At least one of these must appear for a message to be considered a challenge.
-# Extendable at runtime via the [Chat] chat_extra_cues setting.
-# "verify" was here as a bare substring and is deliberately gone: it is ordinary
-# English, and paired with the old loose P2 it made "can you verify - I couldn't
-# read the word you typed?" yield 'you', which we would have sent to a real
-# person. No message in the corpus needs it, and chat_extra_cues covers a host
-# that does. Every cue here should be a phrase, not a word.
-CAPTCHA_CUES = (
-    "whitelist",
-    "in this chat",
-    "prove you are a human",
-    "to download from me",
-    "retry your download",
+# How a challenge talks. Stems and short phrases rather than sentences, so that
+# a host rewording its template still lands in the same groups: whatever it
+# says, it has to ask us to prove something, mention bots or humans, a
+# whitelist, an exact phrase, or this chat. Each group counts once, so one
+# wordy sentence about whitelists cannot pass the gate by itself.
+#
+# Each entry of the [Chat] chat_extra_cues setting that appears in a message
+# counts as one more group ("operator"), for a host whose wording lands in
+# only one of these.
+_SIGNALS = (
+    ("proof", re.compile(r"\bprov(?:e|es|ing)\b|\bproof\b", re.I)),
+    ("human", re.compile(
+        r"\bhumans?\b|\brobots?\b|\bbots?\b|\bconscious|\bsentient\b", re.I)),
+    ("automated", re.compile(
+        r"\bautomat(?:ed|ic|ically)\b|\bcaptcha|\banti[- ]?leech", re.I)),
+    ("access", re.compile(
+        r"\b(?:white|allow)[- ]?list|\bverif(?:y|ied|ication)\b|\bunlock\b"
+        r"|\bto download from me\b|\bretry your download", re.I)),
+    ("exact", re.compile(
+        r"\bcase[- ]?sensitive\b|\bexact(?:ly)?\b|\bthe following\b", re.I)),
+    ("chat", re.compile(
+        r"\b(?:in|into|to) (?:this|the|my) (?:chat|message|pm)\b"
+        r"|\bin chat\b|\bthis message\b", re.I)),
 )
+_MIN_SIGNALS = 2
 
-# A quoted codeword. The closing quote must belong to the same family as the
-# opening one. The old pattern accepted any quote as the terminator, so the
-# apostrophe in "don't stop" closed the capture and we sent 'don'. A
-# single-quoted capture also refuses to close on a quote that runs straight into
-# a letter: 'don't' is ambiguous, and no answer is better than a wrong one.
+# A word that introduces the answer: an instruction to send something, or a
+# noun naming the thing to send. "typed" and "saying" are deliberately not
+# here - "the word you typed" is a person talking about a captcha, not one.
+_INTRODUCER = re.compile(
+    r"\b(?:type|say|write|enter|send|reply|respond|answer|repeat|copy|paste"
+    r"|input|word|phrase|code|codeword|password|passphrase|passcode|keyword"
+    r"|secret)s?\b", re.I)
+
+# How far an answer may sit after its introducer: "type the following phrase
+# into this chat: X" is five words. Past this the phrase is just something
+# else the host happened to quote.
+_MAX_INTRODUCER_GAP_WORDS = 6
+
+# A sentence ends between the introducer and the phrase: "...added to my
+# whitelist. <Please reshare what you download>" is a request, not the answer.
+_SENTENCE_END = re.compile(r"[.!?;]+(?=\s|$)")
+
+# A quoted phrase. The closing quote must belong to the same family as the
+# opening one: an apostrophe in "don't stop" once closed the capture and we
+# sent 'don'. A single-quoted capture also refuses to close on a quote that
+# runs straight into a letter: 'don't' is ambiguous, and no answer is better
+# than a wrong one. Nor may one OPEN straight after a letter - that quote is an
+# apostrophe, and since phrases are found anywhere in the message rather than
+# only after "type", 'don't' would otherwise yield the 't'.
 _QUOTED = (r'(?:["“”]([^"“”]{1,40})["“”]'
-           r'|[\'‘’]([^\'‘’]{1,40})[\'‘’](?![A-Za-z]))')
+           r'|(?<![A-Za-z])[\'‘’]([^\'‘’]{1,40})[\'‘’](?![A-Za-z]))')
 
-# P1 is the ProveIt/ProveIt family: the codeword is always inside quotes, which
-# is what lets the free-form prose around it (a GitHub URL, "Remember to
-# share...", "<Please reshare...>") vary without breaking extraction - and what
-# lets a multi-word codeword ("i am robot") be captured whole.
-# P2 is the "reply to this message with the word: sparrow." family. Quoted, it
-# captures up to the closing quote like P1; unquoted there is no delimiter but
-# whitespace, so it can only ever yield a single token.
-_PATTERNS = (
-    ("P1", re.compile(r'\btype\s+' + _QUOTED, re.I)),
-    # The colon is REQUIRED. Accepting a bare space after "the word" captured
-    # whatever token came next, so an ordinary sentence like "I couldn't read
-    # the word you typed" yielded 'you'. The real Family B message
-    # ("...with the word: sparrow.") has always carried the colon.
-    ("P2", re.compile(
-        r'\bthe word\s*:\s*(?:' + _QUOTED
-        + r'|["“\'‘]?([^\s"“”\'‘’.,!?]{1,40}))', re.I)),
-)
+# Every way a host has been seen - or could plausibly choose - to set a phrase
+# apart. Brackets are symmetric here even where no host uses them yet: which
+# delimiter a reworded plugin picks is exactly the kind of detail that varies.
+_DELIMITED = tuple(re.compile(p) for p in (
+    _QUOTED,
+    r"<\s*([^<>]{1,40}?)\s*>",
+    r">\s*([^<>]{1,40}?)\s*<",
+    r"\[\s*([^\[\]]{1,40}?)\s*\]",
+    r"\(\s*([^()]{1,40}?)\s*\)",
+    r"\{\s*([^{}]{1,40}?)\s*\}",
+    r"«\s*([^«»]{1,40}?)\s*»",
+    r"`\s*([^`]{1,40}?)\s*`",
+    r"\*+\s*([^*]{1,40}?)\s*\*+",
+))
+
+# "...the word: sparrow." A colon introduces whatever follows. A URL's "://"
+# needs no special case: "//host/..." never passes is_safe_codeword.
+_COLON = re.compile(r":\s*")
+
+# Unquoted, nothing marks where a colon's answer ends, and hosts run on past
+# it: "the code: 7734 exactly", "the word: sparrow to get whitelisted", "the
+# phrase: Ab-So-Lutely (case sensitive)". The answer stops at the end of the
+# sentence, an aside, or a clause word; trailing filler is then dropped. A
+# codeword phrase that itself contains "to" or "and" gets cut short - a host
+# using one has every reason to quote it, and most do.
+_COLON_ANSWER_END = re.compile(
+    r"[.!?;,]+(?=\s|$)|\s[-–—(\[<{«]"
+    r"|\s(?:to|and|then|in|into|if|so|or|when|before|after|as|for|within)\s",
+    re.I)
+_TRAILING_FILLER = re.compile(
+    r"(?:\s+(?:exactly|please|pls|thanks|thank you|thx|only|now|here))+$", re.I)
 
 # The extracted codeword is a stranger's text that our account is about to
 # send, so it must be a short run of plain alphanumeric-ish words. Hosts do set
@@ -105,38 +158,107 @@ def is_safe_codeword(word):
     return all(_WORD_RE.match(w) for w in words)
 
 
+def captcha_signals(text, extra_cues=()):
+    """The names of the _SIGNALS groups (plus "operator") that `text` hits."""
+    normalized = normalize_message(text)
+    hits = [name for name, pattern in _SIGNALS if pattern.search(normalized)]
+    lowered = normalized.lower()
+    if any(cue.lower() in lowered for cue in extra_cues if cue):
+        hits.append("operator")
+    return hits
+
+
+def _clean(phrase):
+    return phrase.strip().strip(".,!?;:").strip()
+
+
+def _candidates(normalized):
+    """
+    Every phrase the message sets apart, as (start, phrase, kind) - where
+    `start` is where the phrase's delimiter begins, which is what the
+    introducer's distance is measured to.
+    """
+    found = []
+    for pattern in _DELIMITED:
+        for match in pattern.finditer(normalized):
+            # _QUOTED has one group per quote family; exactly one took part.
+            phrase = next(g for g in match.groups() if g is not None)
+            found.append((match.start(), _clean(phrase), "delimited"))
+    for match in _COLON.finditer(normalized):
+        rest = normalized[match.end():]
+        if not rest or rest[0] in "\"“”'‘’<>[({«`*":
+            continue  # a delimited phrase after the colon is already a candidate
+        end = _COLON_ANSWER_END.search(rest)
+        phrase = _clean(rest[:end.start()] if end else rest)
+        trimmed = _TRAILING_FILLER.sub("", phrase)
+        if trimmed:
+            phrase = _clean(trimmed)
+        # Still too long to be a codeword: its first word is the one reading
+        # that holds for the common single-word case.
+        if len(phrase.split(" ")) > _MAX_CODEWORD_WORDS:
+            phrase = _clean(phrase.split(" ")[0])
+        found.append((match.start(), phrase, "colon"))
+    return found
+
+
+def _introducer_for(normalized, start):
+    """
+    The introducer nearest before `start` and the number of words between,
+    or (None, None) when there is none close enough in the same sentence.
+    """
+    nearest = None
+    for match in _INTRODUCER.finditer(normalized, 0, start):
+        nearest = match
+    if nearest is None:
+        return None, None
+    gap = normalized[nearest.end():start]
+    if _SENTENCE_END.search(gap):
+        return None, None
+    words = len(gap.split())
+    if words > _MAX_INTRODUCER_GAP_WORDS:
+        return None, None
+    return nearest.group(0).lower(), words
+
+
 def extract_codeword(text, extra_cues=()):
     """
-    Pull the codeword out of a challenge message.
+    Pull the codeword out of a message that looks like a challenge.
 
     Returns (word, reason). `word` is None whenever we must not reply; `reason`
-    is a short tag for the log. Requires a cue AND a pattern AND a safe word -
+    is a short tag for the log. Requires the message to read like a challenge
+    AND to contain an introduced phrase AND that phrase to be safe to send -
     any one missing refuses.
+
+    When several phrases qualify, the one closest to its introducer wins:
+    `type "Spain2026WC" ... <Please reshare what you download>` answers with
+    the codeword, not the request.
     """
     normalized = normalize_message(text)
     if not normalized:
         return None, "empty"
-    lowered = normalized.lower()
-    cues = tuple(CAPTCHA_CUES) + tuple(c.lower() for c in extra_cues if c)
-    if not any(cue in lowered for cue in cues):
-        # Say whether a pattern DID match. That is the one refusal worth the
-        # operator's attention - probably a host whose wording we do not know
-        # yet - and a plain "no cue" is every ordinary chat message.
-        if any(pattern.search(normalized) for _, pattern in _PATTERNS):
+
+    introduced = []
+    for start, phrase, kind in _candidates(normalized):
+        introducer, gap = _introducer_for(normalized, start)
+        if introducer is not None:
+            introduced.append((gap, start, phrase, kind, introducer))
+    introduced.sort(key=lambda c: (c[0], c[1]))
+    safe = [c for c in introduced if is_safe_codeword(c[2])]
+
+    signals = captcha_signals(normalized, extra_cues)
+    if len(signals) < _MIN_SIGNALS:
+        # Say whether an answer WAS there. That is the one refusal worth the
+        # operator's attention - probably a host whose wording lands in too
+        # few groups - and a plain "no cue" is every ordinary chat message.
+        if safe:
             return None, "pattern without cue"
         return None, "no cue"
-    for label, pattern in _PATTERNS:
-        match = pattern.search(normalized)
-        if not match:
-            continue
-        # Several capture groups (one per quote family, plus P2's unquoted
-        # form); exactly one of them participated in the match.
-        word = next(g for g in match.groups() if g is not None)
-        word = word.strip().strip(".,!?;:")
-        if not is_safe_codeword(word):
-            return None, f"unsafe word: {word!r}"
-        return word, label
-    return None, "no pattern"
+    if not introduced:
+        return None, "no pattern"
+    if not safe:
+        return None, f"unsafe word: {introduced[0][2]!r}"
+    _, _, word, kind, introducer = safe[0]
+    return word, f"{kind} after {introducer!r}; {'+'.join(signals)}"
 
 
 # Hard floor between two replies to the SAME peer, whatever the codeword.

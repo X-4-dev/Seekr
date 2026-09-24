@@ -2,7 +2,7 @@
 Chat captcha auto-responder.
 
 The corpus in tests/fixtures/chat_captcha_corpus.json is REAL traffic:
-14 challenge prompts the operator received, and 8 messages captured from a live
+16 challenge prompts the operator received, and 8 messages captured from a live
 slskd 0.25.1.0 on 2026-08-26 (none of which are captchas). Peer usernames are
 pseudonymised; only the message text is evidence. Do not "clean up" these
 strings - their exact punctuation is the thing under test.
@@ -23,17 +23,17 @@ def _corpus():
         return json.load(fh)
 
 
-# The words the 14 real challenges are known to carry, in file order.
+# The words the 16 real challenges are known to carry, in file order.
 EXPECTED_WORDS = [
     "sparrow", "download", "IAmHuman", "rockstar", "download", "whitecrow",
     "paperclip", "Spain2026WC", "waffles", "overdrive", "felicity", "download",
-    "download", "i am robot",
+    "download", "i am robot", "open the gate for me", "Ab-So-Lutely",
 ]
 
 
 def test_extracts_every_real_challenge():
     challenges = _corpus()["challenges"]
-    assert len(challenges) == 14, "fixture lost messages"
+    assert len(challenges) == 16, "fixture lost messages"
     got = [chat_captcha.extract_codeword(m)[0] for m in challenges]
     assert got == EXPECTED_WORDS
 
@@ -43,10 +43,11 @@ def test_no_false_positive_on_real_live_traffic():
     The 8 messages actually sitting unread in the test account. None are
     captchas.
 
-    Three of them (peer03, peer06, peer08) DO match a cue - they all say
-    "...would like to download from me again" - and are refused only because no
-    pattern yields a word. Measured: a cue-only gate would have sent three wrong
-    replies to real people. That is what this test is guarding.
+    Three of them (peer03, peer06, peer08) use challenge vocabulary - they all
+    say "...would like to download from me again" - and are refused because
+    they set no phrase apart to answer with. Measured: a vocabulary-only gate
+    would have sent three wrong replies to real people. That is what this test
+    is guarding.
     """
     for msg in _corpus()["live_negatives"]:
         word, reason = chat_captcha.extract_codeword(msg["message"])
@@ -60,7 +61,8 @@ def test_case_and_digits_are_preserved():
 
 def test_cue_without_pattern_is_refused():
     word, reason = chat_captcha.extract_codeword(
-        "Please consider sharing more files if you would like to download from me again."
+        "Please consider sharing more files if you would like to download from "
+        "me again. This is an automated message."
     )
     assert word is None
     assert reason == "no pattern"
@@ -593,7 +595,8 @@ def test_a_refusal_is_only_logged_loudly_once(wired, caplog):
     """
     import logging
     wired.conversations.get_messages.return_value = [
-        _msg("bob", "if you would like to download from me again, share more", mid=99)]
+        _msg("bob", "Automated: if you would like to download from me again, "
+                    "share more", mid=99)]
     with caplog.at_level(logging.WARNING, logger="soularr"):
         for _ in range(5):
             chat_captcha.poll_conversations_once()
@@ -676,7 +679,7 @@ def test_a_multi_word_codeword_is_extracted_whole():
     Real challenge, 2026-09-24. The single-token guard refused 'i am robot' as
     an unsafe word, so every host that set a phrase was never answered.
     """
-    assert chat_captcha.extract_codeword(MULTI_WORD) == ("i am robot", "P1")
+    assert chat_captcha.extract_codeword(MULTI_WORD)[0] == "i am robot"
 
 
 def test_a_multi_word_codeword_is_sent_verbatim(wired):
@@ -736,3 +739,94 @@ def test_a_pattern_without_a_cue_is_logged_once(wired, caplog):
     assert len(warnings) == 1
     assert "pattern without cue" in warnings[0]
     wired.conversations.send.assert_not_called()
+
+
+# --- Fuzzy detection (2026-09-24) -------------------------------------------
+#
+# Hosts reword the plugin freely, so these are NOT templates the code knows:
+# each is a plausible rewording that has to be caught by vocabulary + an
+# introduced phrase alone. Adding a case here should never need a new pattern.
+
+@pytest.mark.parametrize("text,expected", [
+    ("Anti-leech bot here. Reply with [Banana42] to get whitelisted.", "Banana42"),
+    ("Automated message: to unlock downloads, enter the code: 7734 exactly.", "7734"),
+    ("Are you human? Send me *open sesame* and I'll add you to my allow list.",
+     "open sesame"),
+    ("Captcha! Write «Hello» in the chat please.", "Hello"),
+    ("Bot check: please type `zebra` to verify you are not a robot.", "zebra"),
+    ("To prove you're not a bot, type the following word into this chat: MangoTree",
+     "MangoTree"),
+    ("Proof you're human: say 'I love music' in this chat.", "I love music"),
+    ("Anti-leech: prove you are human, reply with the word: sparrow to get "
+     "whitelisted", "sparrow"),
+    ("Bot check. Reply with the following case-sensitive phrase: Ab-So-Lutely "
+     "(case sensitive)", "Ab-So-Lutely"),
+    ('Bots not welcome. To be whitelisted type "banana" (without quotes).', "banana"),
+])
+def test_a_reworded_challenge_is_answered(text, expected):
+    assert chat_captcha.extract_codeword(text)[0] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "Hey, thanks for sharing! Hope you don't mind me downloading so much :)",
+    "Check out my radio show - automated posts every Friday, reply 'stop' to "
+    "unsubscribe",
+    "thanks! btw is the word \"remaster\" in the folder name? I want to verify "
+    "it's the right version",
+])
+def test_ordinary_messages_with_a_quoted_word_are_not_answered(text):
+    """One signal group - an advert's "automated", a "verify" - is not enough."""
+    assert chat_captcha.extract_codeword(text)[0] is None
+
+
+def test_the_answer_is_the_phrase_nearest_its_introducer():
+    """The request after the codeword is set apart too, and must lose."""
+    text = ('ProveIt: To prove you are a human downloading these files, please '
+            'type "Spain2026WC" in this chat to be added to my whitelist. '
+            '<Please reshare what you download from me>')
+    assert chat_captcha.extract_codeword(text)[0] == "Spain2026WC"
+
+
+def test_a_phrase_in_the_next_sentence_is_not_introduced():
+    word, reason = chat_captcha.extract_codeword(
+        "To prove you are human, reply in this chat. [Thanks for sharing]")
+    assert word is None
+    assert reason == "no pattern"
+
+
+def test_a_phrase_too_far_from_its_introducer_is_not_the_answer():
+    word, _ = chat_captcha.extract_codeword(
+        "Prove you are human: type anything at all into this chat and then we "
+        "will both be happy (smile)")
+    assert word is None
+
+
+def test_a_signal_group_counts_once():
+    """Four words from one group must not pass a two-group gate."""
+    assert chat_captcha.captcha_signals(
+        "whitelist allowlist verify unlock") == ["access"]
+    word, reason = chat_captcha.extract_codeword(
+        'whitelist, allowlist, verify, unlock: type "banana"')
+    assert word is None
+    assert reason == "pattern without cue"
+
+
+def test_extra_cues_count_as_one_signal_group():
+    text = 'Bot: please type "banana" to be let in'
+    assert chat_captcha.captcha_signals(text, ("to be let in",)) == [
+        "human", "operator"]
+
+
+def test_a_url_colon_is_never_an_answer():
+    text = ("Prove you are human in this chat. Password:https://evil.example/x")
+    assert chat_captcha.extract_codeword(text)[0] is None
+
+
+def test_the_answer_reason_names_introducer_and_signals():
+    """The log line has to say WHY a message was taken for a captcha."""
+    _, reason = chat_captcha.extract_codeword(
+        "THIS IS AN AUTOMATED MESSAGE: 🧌 The Gatekeeper asks for proof of "
+        "consciousness. Please respond to this message with the following "
+        "case-sensitive phrase: Ab-So-Lutely")
+    assert "'phrase'" in reason
+    assert "automated" in reason and "exact" in reason

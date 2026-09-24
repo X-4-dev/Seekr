@@ -535,11 +535,17 @@ With `enable_chat_captcha = True`, Soularr reads incoming private messages,
 recognises those challenges, replies with the codeword, and clears that peer
 from its own auto-ban state so it will be searched again.
 
-**Off by default** — it sends messages from your Soulseek account. It will only
-ever send a single short alphanumeric token that it extracted from a recognised
-challenge, never free text: a message must contain both a known cue phrase and a
-pattern yielding a safe word before anything is sent. Anything it recognises but
-refuses is logged at WARNING with the full message text, once per message.
+**Off by default** — it sends messages from your Soulseek account. Hosts reword
+the plugin freely, so recognition is fuzzy rather than a list of known
+templates. A message is answered when it both *reads* like a challenge (its
+wording hits at least two groups: proof, human/bot, automated, whitelist/verify,
+case-sensitive/exact, this chat) *and* sets a phrase apart — in quotes,
+brackets, `> <`, or after a colon — a few words after "type", "say", "reply",
+"word", "phrase" and the like. Expect the odd reply to a person whose thank-you
+happens to read like a captcha; the trade is deliberate. What it sends is only
+ever that extracted phrase: at most 6 plain words, 40 characters, no links.
+Anything it half-recognises but refuses is logged at WARNING with the full
+message text, once per message.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
@@ -547,7 +553,7 @@ refuses is logged at WARNING with the full message text, once per message.
 | `chat_poll_interval` | `60` | Seconds between conversation polls. |
 | `chat_reply_cooldown_hours` | `24` | Don't repeat the same codeword to the same peer more often than this. A *changed* codeword is always answered. |
 | `chat_clear_bans_on_verify` | `True` | Release the peer from `rejected_users.txt`, the rejection tally and the download blocklist after a successful reply. |
-| `chat_extra_cues` | *(empty)* | Comma-separated extra cue phrases for host wording not yet recognised. |
+| `chat_extra_cues` | *(empty)* | Comma-separated extra phrases for host wording that reaches only one of the groups above. Any of them appearing counts as one more group. |
 
 Replies to any one peer are additionally floored at one per 15 minutes,
 whatever the codeword, so a peer that rotates its word cannot farm messages out
