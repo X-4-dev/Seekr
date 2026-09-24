@@ -32,7 +32,7 @@ Config keys (all under a top-level `discard_weak:` block):
     track_count    park | discard                             (default discard)
     dest           move here; empty means delete outright     (default '')
     log            one line per disposal                      (default <config dir>/discarded.log)
-    sources        rail 2: only paths under these are eligible (default [])
+    sources        rail 2: only paths strictly below these     (default [])
     dry_run        decide and log, dispose nothing            (default no)
 
 `no_candidates` defaults to `park` deliberately. A MusicBrainz outage or a
@@ -188,8 +188,12 @@ def path_is_eligible(path, library_dir, sources):
     those can still park on track count — without this rail the `track_count:
     discard` policy would delete the library itself.
 
-    Rail 2: only inside one of `sources`. An empty list makes nothing eligible,
-    so the plugin is inert until deliberately pointed at something.
+    Rail 2: only strictly BELOW one of `sources`. An empty list makes nothing
+    eligible, so the plugin is inert until deliberately pointed at something.
+    The root itself is refused because beets makes a task of any folder with
+    audio directly in it, including the one it was handed: `beet import
+    <inbox>` with loose tracks at the top of the inbox yields a task whose
+    path IS the inbox, and disposing of it takes every album left in there.
     """
     real = _resolved(path)
     if real is None:
@@ -200,9 +204,62 @@ def path_is_eligible(path, library_dir, sources):
             return False
     for source in sources or ():
         resolved_source = _resolved(source)
-        if resolved_source and _is_within(real, resolved_source):
+        if (resolved_source and real != resolved_source
+                and _is_within(real, resolved_source)):
             return True
     return False
+
+
+# Files that cannot be audio, so a subfolder holding only these is not another
+# album. The list is of what IS safe, not of what is audio: beets opens files
+# through mutagen, which sniffs content rather than trusting the extension, so
+# any file not recognised here has to be assumed importable.
+NON_AUDIO_EXTENSIONS = frozenset((
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff",
+    ".pdf", ".txt", ".nfo", ".log", ".cue", ".m3u", ".m3u8", ".pls",
+    ".sfv", ".md5", ".ffp", ".st5", ".accurip", ".url", ".ini", ".db",
+))
+NON_AUDIO_NAMES = frozenset((".ds_store", ".discarded-at", ".no-discard"))
+
+
+def _is_non_audio(name):
+    lowered = name.lower()
+    return (lowered in NON_AUDIO_NAMES
+            or os.path.splitext(lowered)[1] in NON_AUDIO_EXTENSIONS)
+
+
+def holds_other_albums(folder):
+    """True when a subfolder of `folder`, at any depth, may hold another album.
+
+    beets makes a separate task of every folder with audio directly in it, so
+    a task's folder can contain other tasks' folders: an Artist/ folder with a
+    loose track beside Artist/Album/, or the import root itself. Disposing of
+    the task's folder would take those along -- albums beets parked for their
+    own reasons, with no log line of their own. Measured 2026-09-24 against
+    beets 2.14.1 on the music server's inbox layout.
+
+    Checked at disposal time, not at decision time: by then beets has moved
+    out everything it imported, so a subfolder it emptied (the empty folder
+    `move: yes` leaves behind) no longer counts, and one it parked still does.
+
+    Files directly in `folder` are the task itself and are not examined. An
+    unreadable tree answers True: what we cannot inspect, we do not dispose of.
+    """
+    try:
+        if not os.path.isdir(folder):
+            return True
+        for top, _dirs, files in os.walk(folder, onerror=_raise):
+            if top == folder:
+                continue
+            if any(not _is_non_audio(name) for name in files):
+                return True
+        return False
+    except OSError:
+        return True
+
+
+def _raise(error):
+    raise error
 
 
 def has_sentinel(folder, sources=()):
@@ -444,6 +501,14 @@ class DiscardWeakPlugin(BeetsPlugin):
             return
         for klass, path in pending:
             try:
+                # Before the dry-run branch, so a dry run previews exactly what
+                # a live run would dispose of.
+                if holds_other_albums(path):
+                    self._log.warning(
+                        "discard_weak: %s has a folder below it that may be "
+                        "another album; it stays where it is and will be parked "
+                        "as usual.", path)
+                    continue
                 if dry_run:
                     append_log(log_path, "would-" + klass, path)
                     self._log.info("discard_weak: would discard %s (%s)", path, klass)

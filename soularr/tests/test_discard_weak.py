@@ -223,6 +223,85 @@ class TestRails:
         sibling.mkdir()
         assert discard_weak.path_is_eligible(str(sibling), "", [str(src)]) is False
 
+    def test_the_source_root_itself_is_refused(self, tmp_path):
+        """beets makes a task out of any folder with audio directly in it,
+        including the one it was handed. On the music server that is the
+        whole inbox: loose tracks at its top level parked on track count and
+        took every other parked album in the inbox with them, and the next
+        autotag.sh run died on a missing inbox. Measured 2026-09-24."""
+        src = tmp_path / "inbox"
+        src.mkdir()
+        assert discard_weak.path_is_eligible(str(src), "", [str(src)]) is False
+
+    def test_the_source_root_is_refused_in_any_spelling(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        src = tmp_path / "inbox"
+        src.mkdir()
+        assert discard_weak.path_is_eligible(
+            str(src) + os.sep, "", ["~/inbox"]) is False
+
+
+class TestHoldsOtherAlbums:
+    """A folder may be disposed of only when nothing below it could be another
+    album: beets makes a separate task of every audio-bearing subfolder, and
+    moving the parent would take those along unlogged."""
+
+    def _album(self, tmp_path):
+        album = tmp_path / "Artist - Album"
+        album.mkdir()
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        return album
+
+    def test_a_flat_album(self, tmp_path):
+        assert discard_weak.holds_other_albums(str(self._album(tmp_path))) is False
+
+    def test_artwork_and_scans_subfolders_do_not_count(self, tmp_path):
+        album = self._album(tmp_path)
+        for rel in ("Artwork/front.JPG", "Artwork/back.png", "Scans/booklet.pdf",
+                    "Scans/Thumbs.db", "Scans/.DS_Store", "Info/rip.log",
+                    "Info/rip.cue", "Info/album.nfo"):
+            (album / rel).parent.mkdir(exist_ok=True)
+            (album / rel).write_text("x", encoding="utf-8")
+        assert discard_weak.holds_other_albums(str(album)) is False
+
+    def test_an_empty_subfolder_does_not_count(self, tmp_path):
+        """What an imported album leaves behind: beets moves the files out and
+        leaves the folder."""
+        album = self._album(tmp_path)
+        (album / "Imported Album").mkdir()
+        assert discard_weak.holds_other_albums(str(album)) is False
+
+    def test_a_subfolder_with_audio(self, tmp_path):
+        album = self._album(tmp_path)
+        (album / "Parked Album").mkdir()
+        (album / "Parked Album" / "01.mp3").write_text("audio", encoding="utf-8")
+        assert discard_weak.holds_other_albums(str(album)) is True
+
+    def test_audio_several_levels_down(self, tmp_path):
+        album = self._album(tmp_path)
+        deep = album / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (deep / "01.flac").write_text("audio", encoding="utf-8")
+        assert discard_weak.holds_other_albums(str(album)) is True
+
+    def test_an_unrecognised_file_counts_as_audio(self, tmp_path):
+        """mutagen sniffs content, not extensions, so beets can import a file
+        whatever it is called. Only files known NOT to be audio are passed."""
+        album = self._album(tmp_path)
+        (album / "Other").mkdir()
+        (album / "Other" / "01.xyz").write_text("audio?", encoding="utf-8")
+        assert discard_weak.holds_other_albums(str(album)) is True
+
+    def test_a_folder_that_cannot_be_read_counts(self, tmp_path):
+        assert discard_weak.holds_other_albums(str(tmp_path / "missing")) is True
+
+    def test_loose_files_in_the_folder_itself_do_not_count(self, tmp_path):
+        """Those ARE the task being disposed of."""
+        album = self._album(tmp_path)
+        (album / "02.xyz").write_text("x", encoding="utf-8")
+        assert discard_weak.holds_other_albums(str(album)) is False
+
 
 class TestSentinel:
     def test_folder_without_sentinel(self, tmp_path):
@@ -392,6 +471,44 @@ class TestDisposePending:
         assert not album.exists()
         assert (tmp_path / "discarded.log").read_text(
             encoding="utf-8") == "track_count %s\n" % album
+
+    def _artist_with_parked_album(self, tmp_path):
+        artist = tmp_path / "inbox" / "Artist"
+        (artist / "Parked Album").mkdir(parents=True)
+        (artist / "01.flac").write_text("audio", encoding="utf-8")
+        (artist / "Parked Album" / "01.flac").write_text("audio", encoding="utf-8")
+        return artist
+
+    def test_a_folder_holding_another_album_is_not_disposed_of(self, tmp_path):
+        artist = self._artist_with_parked_album(tmp_path)
+        plug = self._Plug(tmp_path, dest=str(tmp_path / "discarded"))
+        plug._pending = [("track_count", str(artist))]
+        self._run(plug)
+        assert (artist / "01.flac").exists()
+        assert (artist / "Parked Album" / "01.flac").exists()
+        assert not (tmp_path / "discarded").exists()
+        assert not (tmp_path / "discarded.log").exists()
+
+    def test_the_dry_run_refuses_it_too(self, tmp_path):
+        """The dry run exists to preview what a live run would do."""
+        artist = self._artist_with_parked_album(tmp_path)
+        plug = self._Plug(tmp_path, dest="", dry_run=True)
+        plug._pending = [("track_count", str(artist))]
+        self._run(plug)
+        assert not (tmp_path / "discarded.log").exists()
+
+    def test_the_refusal_does_not_stop_the_others(self, tmp_path):
+        artist = self._artist_with_parked_album(tmp_path)
+        album = tmp_path / "inbox" / "Other - Album"
+        album.mkdir()
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        plug = self._Plug(tmp_path, dest="")
+        plug._pending = [("track_count", str(artist)), ("distance", str(album))]
+        self._run(plug)
+        assert artist.exists()
+        assert not album.exists()
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8") == "distance %s\n" % album
 
     def test_pending_is_cleared(self, tmp_path):
         plug = self._Plug(tmp_path, dest="", dry_run=True)

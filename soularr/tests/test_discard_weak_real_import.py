@@ -45,9 +45,11 @@ from beets.metadata_plugins import MetadataSourcePlugin
 
 class FakeSrc(MetadataSourcePlugin):
     """One candidate per album. A folder named 'weak' gets a candidate with the
-    wrong album title and one track too many."""
+    wrong album title and one track too many; 'Park Me' gets none."""
 
     def candidates(self, items, artist, album, va_likely):
+        if album == "Park Me":
+            return      # no candidate at all: parks under no_candidates: park
         weak = album == "Weak Album"
         tracks = [
             TrackInfo(title=i.title, track_id=f"t{n}", index=n, length=i.length)
@@ -290,3 +292,71 @@ class TestRailsUnderRealBeets:
             "rail 1 was inert against a tilde-form `directory`"
         )
         assert paths["folders"]["Weak Folder"].is_dir()
+
+
+def _import_inbox(root, layout):
+    """One `beet import <inbox>` of a whole inbox, the way the music server's
+    autotag.sh runs it -- not one folder per album, as Soularr does.
+
+    `layout` maps a path relative to the inbox to the album tag its two tracks
+    carry. Returns (inbox, discarded dir, discarded.log).
+    """
+    beetsdir, fakedir, inbox = root / "beetsdir", root / "fakeplugs", root / "inbox"
+    for d in (beetsdir, fakedir, inbox, root / "music"):
+        d.mkdir(parents=True, exist_ok=True)
+    (fakedir / "fakesrc.py").write_text(_FAKESRC, encoding="utf-8")
+    log, discarded = root / "discarded.log", root / "discarded"
+    (beetsdir / "config.yaml").write_text(
+        _CONFIG.format(
+            directory=_posix(root / "music"), library=_posix(root / "lib.db"),
+            plugins=_posix(_PLUGINPATH), fakedir=_posix(fakedir),
+            dest=_posix(discarded), log=_posix(log), sources=_posix(inbox),
+            dry_run="no"),
+        encoding="utf-8")
+    for rel, album in layout.items():
+        folder = inbox / rel
+        folder.mkdir(parents=True, exist_ok=True)
+        for n in (1, 2):
+            _write_track(str(folder / f"0{n}.wav"), n, album)
+    result = subprocess.run(
+        [sys.executable, "-m", "beets", "import", str(inbox)],
+        env={**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"},
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    return inbox, discarded, log
+
+
+class TestAWholeInboxImport:
+    """The music-server shape. beets makes a task of every folder with audio
+    directly in it -- the inbox itself included -- so a task's folder can hold
+    other albums' folders. Before the fix both cases below moved the parked
+    album away with the weak one, logged as a single line, and the first moved
+    the whole inbox (measured 2026-09-24)."""
+
+    def test_loose_tracks_at_the_top_park_and_the_inbox_stays(self, tmp_path):
+        inbox, discarded, log = _import_inbox(
+            tmp_path, {".": "Weak Album", "Parked Album": "Park Me"})
+        assert (inbox / "01.wav").exists()
+        assert (inbox / "Parked Album" / "01.wav").exists()
+        assert not discarded.exists()
+        assert not log.exists()
+
+    def test_an_artist_folder_holding_a_parked_album_parks(self, tmp_path):
+        inbox, discarded, log = _import_inbox(
+            tmp_path, {"Artist": "Weak Album", "Artist/Parked Album": "Park Me"})
+        assert (inbox / "Artist" / "01.wav").exists()
+        assert (inbox / "Artist" / "Parked Album" / "01.wav").exists()
+        assert not discarded.exists()
+        assert not log.exists()
+
+    def test_an_artist_album_folder_is_still_discarded(self, tmp_path):
+        """The control: the refusals must not make the plugin inert on the
+        server's normal Artist/Album layout."""
+        inbox, discarded, log = _import_inbox(
+            tmp_path, {"Artist/Weak": "Weak Album", "Artist/Parked": "Park Me"})
+        assert log.read_text(encoding="utf-8").splitlines() == [
+            "track_count %s" % (inbox / "Artist" / "Weak")]
+        assert sorted(p.name for p in (discarded / "Weak").iterdir()) == [
+            ".discarded-at", "01.wav", "02.wav"]
+        assert (inbox / "Artist" / "Parked" / "01.wav").exists()
