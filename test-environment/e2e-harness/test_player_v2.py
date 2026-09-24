@@ -291,11 +291,98 @@ def downloader(pw) -> None:
     b.close()
 
 
+def loop(pw) -> None:
+    print("\nloop  off -> queue -> track")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    check("Mezzanine plays", play_album(page, MEZZANINE) == "ok")
+    labels = []
+    for _ in range(3):
+        page.click("#player-loop")
+        labels.append(page.get_attribute("#player-loop", "aria-label"))
+    check("the loop button cycles off -> queue -> track -> off",
+          labels == ["Loop: queue", "Loop: track", "Loop: off"], str(labels))
+
+    page.click("#player-loop")                       # queue
+    play_album(page, MEZZANINE, 1)
+    near_end(page)
+    check("loop queue wraps from the last track to the first",
+          wait_until(page, "seekrPlayer.index && seekrPlayer.index() === 0",
+                     8000))
+    check("...and appends nothing",
+          page.evaluate("seekrPlayer.queue().length") == 2)
+
+    page.click("#player-loop")                       # track
+    check("loop track sets audio.loop",
+          page.evaluate("document.getElementById('player-audio').loop"))
+    page.wait_for_timeout(800)
+    check("the loop mode is saved",
+          server_state(page)["state"]["loop"] == "track")
+    near_end(page, 0.3)
+    page.wait_for_timeout(1500)
+    check("loop track replays the same track",
+          page.evaluate("seekrPlayer.index ? seekrPlayer.index() : -1") == 0
+          and page.evaluate(
+              "document.getElementById('player-audio').currentTime") < 2)
+    page.click("#player-loop")                       # off again
+    ctx.close()
+    b.close()
+
+
+def autocontinue(pw) -> None:
+    print("\nautocontinue  the queue runs out, the music does not")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    play_album(page, PORTISHEAD, 1)
+    near_end(page)
+    check("the end of Portishead's discography moves to a similar artist",
+          wait_until(page,
+                     "seekrPlayer.index && seekrPlayer.queue()"
+                     f"[seekrPlayer.index()].albumId === {MEZZANINE}",
+                     10000))
+    check("...marked as auto-continued", page.evaluate(
+        f"seekrPlayer.queue().filter(t => t.albumId === {MEZZANINE})"
+        ".every(t => t.auto)")
+          and page.evaluate(
+              f"seekrPlayer.queue().some(t => t.albumId === {MEZZANINE})"))
+
+    play_album(page, DUMMY, 2)
+    wait_until(page, "document.getElementById('player-audio').readyState >= 1")
+    page.evaluate("""() => {
+      const a = document.getElementById('player-audio');
+      a.currentTime = a.duration * 0.8;
+    }""")
+    ok = wait_until(page,
+                    f"seekrPlayer.queue().some(t => t.albumId === {PORTISHEAD})",
+                    5000)
+    check("the next album is queued before the last track ends",
+          ok and page.evaluate(
+              "seekrPlayer.index ? seekrPlayer.index() : -1") == 2)
+
+    page.evaluate("""async () => {
+      const all = [];
+      for (const id of [1, 2, 3]) {
+        const d = await (await fetch('/ui/player/queue?seed=album&album_id=' + id)).json();
+        all.push(...d.tracks);
+      }
+      seekrPlayer.play(all, all.length - 1);
+    }""")
+    near_end(page)
+    check("with every owned album already queued, playback stops with a note",
+          wait_until(page,
+                     "document.getElementById('player-note').textContent === 'End of queue.'",
+                     10000))
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
     "persist": persist,
     "downloader": downloader,
+    "loop": loop,
+    "autocontinue": autocontinue,
 }
 
 

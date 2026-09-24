@@ -36,6 +36,8 @@
   // How often the playing position reaches the server (spec §9 Q1: start
   // here, measure).
   var POSITION_EVERY_MS = 15000;
+  var LOOP_LABEL = {off: "Loop: off", queue: "Loop: queue",
+                    track: "Loop: track"};
   // Per-browser preference, deliberately NOT in any per-user state: a
   // window size that suits a desktop is wrong on a phone.
   var MODE_KEY = "seekr.player.mode";
@@ -93,6 +95,8 @@
   var saveTimer = null;
   var lastPositionAt = 0;
   var resumeAt = 0;        // where a closed or restored track picks up
+  var pendingNext = null;  // the in-flight seed=next request
+  var earlyTried = null;   // the queue tail an early next-album fetch ran for
 
   function current() {
     return state.index >= 0 ? state.queue[state.index] : null;
@@ -256,6 +260,7 @@
     var t = current();
     el.root.hidden = state.queue.length === 0;
     el.queueCount.textContent = String(state.queue.length);
+    renderLoop();
     if (!t) {
       el.title.textContent = "";
       el.sub.textContent = "";
@@ -274,6 +279,14 @@
     showIcon(el.pauseIcon, !paused);
     markPlayingRow(t);
     renderQueue();
+  }
+
+  function renderLoop() {
+    el.loop.setAttribute("aria-label", LOOP_LABEL[state.loop]);
+    el.loop.setAttribute("aria-pressed", state.loop === "off" ? "false" : "true");
+    el.loop.classList.toggle("on", state.loop !== "off");
+    showIcon(el.loopIcon, state.loop !== "track");
+    showIcon(el.loopOneIcon, state.loop === "track");
   }
 
   // The tracks panel used to mark its own playing row, because the player
@@ -374,9 +387,26 @@
     if (!opts.noSave) save();
   }
 
+  // Manual Next, Media Session nexttrack, and the natural end of a track
+  // (loop-track never gets an `ended`: audio.loop repeats it).
   function next() {
-    if (state.index + 1 < state.queue.length) load(state.index + 1);
-    else { el.audio.pause(); render(); }
+    var i = Q.nextIndex(state.queue, state.index, state.loop);
+    if (i !== null) { load(i); return; }
+    continueQueue();
+  }
+
+  function applyTrim() {
+    var r = Q.trim(state.queue, state.index, state.loop);
+    state.queue = r.queue;
+    state.index = r.index;
+  }
+
+  function setLoop(mode) {
+    state.loop = mode;
+    el.audio.loop = mode === "track";
+    abortPrefetch();   // what plays next may have changed
+    render();
+    save();
   }
 
   function prev() {
@@ -404,6 +434,68 @@
     el.volume.value = String(Math.round(state.volume * 100));
   }
 
+  // --- auto-continue -------------------------------------------------------
+  // When the queue runs out, ask the server for the next owned album
+  // (seed=next, spec §2) and append it marked auto. One request at a time.
+
+  function fetchNextAlbum() {
+    if (pendingNext) return pendingNext;
+    var anchor = Q.lastAlbumId(state.queue);
+    if (anchor === null) return Promise.resolve([]);
+    var length = state.queue.length;
+    var params = new URLSearchParams({
+      seed: "next",
+      album_id: String(anchor),
+      exclude: Q.recentAlbumIds(state.queue).join(","),
+    });
+    pendingNext = fetch("/ui/player/queue?" + params.toString(), {
+      headers: {"Accept": "application/json"},
+    }).then(function (r) {
+      // An expired session on a /ui path is a redirect to the sign-in
+      // page, which fetch follows to a 200 of HTML.
+      if (r.status === 401 || r.status === 403 ||
+          (r.redirected && r.url.indexOf("/login") !== -1)) {
+        throw new Error("signed-out");
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (body) {
+      var tracks = (body.tracks || []).map(function (t) {
+        return Object.assign({}, t, {auto: true});
+      });
+      // Appended only onto the queue we asked about. A user enqueue in
+      // the meantime moved the anchor, and this answer is stale.
+      if (tracks.length && state.queue.length === length &&
+          Q.lastAlbumId(state.queue) === anchor) {
+        state.queue = state.queue.concat(tracks);
+        applyTrim();
+        render();
+        save();
+      }
+      return tracks;
+    });
+    pendingNext.then(clearPendingNext, clearPendingNext);
+    return pendingNext;
+  }
+
+  function clearPendingNext() { pendingNext = null; }
+
+  function continueQueue() {
+    fetchNextAlbum().then(function () {
+      var i = Q.nextIndex(state.queue, state.index, state.loop);
+      if (i !== null) { load(i); return; }
+      el.audio.pause();
+      note("End of queue.");
+      render();
+    }, function (err) {
+      el.audio.pause();
+      note(err && err.message === "signed-out"
+        ? "Signed out — sign in again to keep listening."
+        : "Couldn't pick the next album — playback stopped.");
+      render();
+    });
+  }
+
   // --- prefetch ------------------------------------------------------------
   // The next entry ONLY, and only once the current track is past the
   // threshold. Aborted on skip, on a queue edit and on pause by clearing
@@ -419,15 +511,29 @@
     el.pre.load();
   }
 
-  function maybePrefetch() {
-    var t = state.queue[state.index + 1];
-    if (!t || el.audio.paused) return;
+  function pastThreshold() {
     var dur = el.audio.duration;
-    var far = el.audio.currentTime >= PREFETCH_AFTER_S ||
+    return el.audio.currentTime >= PREFETCH_AFTER_S ||
       (isFinite(dur) && dur > 0 &&
        el.audio.currentTime / dur >= PREFETCH_AFTER_FRAC);
-    if (!far) return;
-    var src = srcFor(t);
+  }
+
+  function maybePrefetch() {
+    if (el.audio.paused || state.loop === "track" || !pastThreshold()) return;
+    var i = Q.nextIndex(state.queue, state.index, state.loop);
+    if (i === null) {
+      // The last entry is well under way: resolve the next album now, so
+      // it is queued -- and prefetched on a later tick -- before this track
+      // ends. Once per queue tail; a failure is retried by `ended`.
+      var tail = Q.lastAlbumId(state.queue) + ":" + state.queue.length;
+      if (earlyTried !== tail) {
+        earlyTried = tail;
+        fetchNextAlbum().catch(function () { /* `ended` retries */ });
+      }
+      return;
+    }
+    if (i === state.index) return;   // a one-entry loop-queue
+    var src = srcFor(state.queue[i]);
     if (prefetched === src) return;
     prefetched = src;
     el.pre.preload = "auto";
@@ -515,6 +621,7 @@
         return;
       }
       state.queue = tracks.slice();
+      earlyTried = null;
       load(Math.max(0, Math.min(startIndex || 0, tracks.length - 1)));
     },
     enqueue: function (tracks) {
@@ -530,6 +637,8 @@
     prev: prev,
     toggle: toggle,
     queue: function () { return state.queue.slice(); },
+    index: function () { return state.index; },
+    loop: function () { return state.loop; },
   };
 
   // --- element events ------------------------------------------------------
@@ -564,6 +673,9 @@
   el.prev.addEventListener("click", prev);
   el.next.addEventListener("click", next);
   el.toggle.addEventListener("click", toggle);
+  el.loop.addEventListener("click", function () {
+    setLoop(Q.nextLoop(state.loop));
+  });
   el.volume.addEventListener("input", function () {
     setVolume(Number(el.volume.value) / 100);
     try {
