@@ -14,6 +14,7 @@ instead of relying on busy_timeout retries.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -5502,6 +5503,91 @@ class Database:
     def delete_user(self, user_id: int) -> None:
         with self._tx() as conn:
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+    # ------------------------------------------------------------------
+    # Player state (m044): one opaque JSON document per user
+    # ------------------------------------------------------------------
+
+    def get_player_state(self, user_id: int) -> Optional[dict]:
+        """The user's saved player state, or None when they have none.
+
+        `state` is None when the stored JSON does not parse -- a corrupt row
+        must read as "nothing saved", never as a 500 on every page load.
+        """
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT state_json, position_s, revision, updated_at "
+                "  FROM player_state WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            state = json.loads(row["state_json"])
+        except ValueError:
+            state = None
+        return {"state": state, "position_s": row["position_s"],
+                "revision": row["revision"], "updated_at": row["updated_at"]}
+
+    def save_player_state(self, user_id: int, state: dict,
+                          position_s: float = 0.0) -> int:
+        """Replace the user's state and return its new revision.
+
+        A queue save always wins -- last write wins across tabs and devices
+        (spec §4.4) -- and always bumps the revision, which is what lets
+        save_player_position refuse a stale tab's heartbeat.
+        """
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO player_state
+                    (user_id, state_json, position_s, revision, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    position_s = excluded.position_s,
+                    revision   = player_state.revision + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, json.dumps(state, separators=(",", ":")),
+                 float(position_s), _now()),
+            )
+            return int(conn.execute(
+                "SELECT revision FROM player_state WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()[0])
+
+    def save_player_position(self, user_id: int, revision: int, index: int,
+                             position_s: float) -> bool:
+        """Write the playing index and position, IF `revision` is current.
+
+        Returns False, writing nothing, when the user has no row, when
+        another save has bumped the revision since the caller last saw it,
+        or when `index` is not a slot in the stored queue. The revision does
+        not move: a position is not a queue change.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT state_json, revision FROM player_state "
+                " WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or row["revision"] != revision:
+                return False
+            try:
+                state = json.loads(row["state_json"])
+            except ValueError:
+                return False
+            if not 0 <= index < len(state.get("queue") or []):
+                return False
+            state["index"] = index
+            conn.execute(
+                "UPDATE player_state SET state_json = ?, position_s = ?, "
+                "       updated_at = ? WHERE user_id = ?",
+                (json.dumps(state, separators=(",", ":")), float(position_s),
+                 _now(), user_id),
+            )
+            return True
 
     # ------------------------------------------------------------------
     # Download activity log (who downloaded what, how much, from where)

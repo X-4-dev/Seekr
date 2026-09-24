@@ -2968,3 +2968,80 @@ class PlayableExtensionParityTest(unittest.TestCase):
         import web
         self.assertEqual(set(db_module.PLAYABLE_EXTENSIONS),
                          set(web._STREAM_TYPES))
+
+
+class PlayerStateTest(_DBFixture):
+    """m044 player_state: one opaque JSON document per user (spec
+    2026-09-24 §4). The queue is client state nothing queries into; the
+    table only has to store it, version it, and drop it with the user."""
+
+    def setUp(self):
+        super().setUp()
+        self.uid = self.db.create_user("pat", "x", "admin", "Pat")
+
+    def _state(self, n=2, index=0):
+        return {"v": 1, "index": index, "loop": "off", "closed": False,
+                "queue": [{"albumId": 1, "path": f"{i:02d}.flac",
+                           "auto": False} for i in range(n)]}
+
+    def test_the_table_exists_with_the_spec_columns(self):
+        with self.db._ro() as conn:
+            cols = {r["name"] for r in conn.execute(
+                "PRAGMA table_info(player_state)").fetchall()}
+        self.assertEqual(cols, {"user_id", "state_json", "position_s",
+                                "revision", "updated_at"})
+
+    def test_a_user_with_no_row_has_no_state(self):
+        self.assertIsNone(self.db.get_player_state(self.uid))
+
+    def test_a_saved_state_round_trips(self):
+        rev = self.db.save_player_state(self.uid, self._state(), 12.5)
+        self.assertEqual(rev, 1)
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["state"], self._state())
+        self.assertEqual(got["position_s"], 12.5)
+        self.assertEqual(got["revision"], 1)
+
+    def test_every_save_bumps_the_revision(self):
+        self.db.save_player_state(self.uid, self._state())
+        self.assertEqual(self.db.save_player_state(self.uid, self._state()), 2)
+        self.assertEqual(self.db.get_player_state(self.uid)["revision"], 2)
+
+    def test_a_position_save_with_the_current_revision_lands(self):
+        rev = self.db.save_player_state(self.uid, self._state())
+        self.assertTrue(self.db.save_player_position(self.uid, rev, 1, 40.0))
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["position_s"], 40.0)
+        self.assertEqual(got["state"]["index"], 1)
+        # A position save is not a queue save: the revision stays.
+        self.assertEqual(got["revision"], rev)
+
+    def test_a_stale_revision_position_save_is_ignored(self):
+        # Review Focus 1: an old tab still playing its own queue must not
+        # write its track index into the queue another tab just saved.
+        old = self.db.save_player_state(self.uid, self._state())
+        self.db.save_player_state(self.uid, self._state(n=5, index=3))
+        self.assertFalse(self.db.save_player_position(self.uid, old, 0, 99.0))
+        got = self.db.get_player_state(self.uid)
+        self.assertEqual(got["state"]["index"], 3)
+        self.assertEqual(got["position_s"], 0.0)
+
+    def test_a_position_save_out_of_range_is_ignored(self):
+        rev = self.db.save_player_state(self.uid, self._state(n=2))
+        self.assertFalse(self.db.save_player_position(self.uid, rev, 2, 1.0))
+        self.assertFalse(self.db.save_player_position(self.uid, rev, -1, 1.0))
+
+    def test_a_position_save_without_a_row_is_ignored(self):
+        self.assertFalse(self.db.save_player_position(self.uid, 1, 0, 1.0))
+
+    def test_deleting_the_user_deletes_their_state(self):
+        self.db.save_player_state(self.uid, self._state())
+        self.db.delete_user(self.uid)
+        with self.db._ro() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM player_state").fetchone()[0]
+        self.assertEqual(n, 0)
+
+    def test_users_do_not_share_state(self):
+        other = self.db.create_user("sam", "x", "admin", "Sam")
+        self.db.save_player_state(self.uid, self._state())
+        self.assertIsNone(self.db.get_player_state(other))
