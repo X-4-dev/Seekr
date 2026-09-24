@@ -6119,6 +6119,39 @@ class RoleAccessTest(_RouteFixture):
         r = self.client.get("/ui")  # no API key — session is the auth
         self.assertEqual(r.status_code, 200)
 
+    # --- forbidden GETs: who gets the bounce and who gets a 403 ------------
+    #
+    # A redirect is right for a navigation: the browser lands on the Library.
+    # It is wrong for an htmx partial: htmx follows it and swaps a whole
+    # Library page into the fragment's target -- and a load-triggered fragment
+    # inside that page fires again. A downloader's Library did exactly that
+    # with the status strip, ~11 requests a second, which is also enough for
+    # CrowdSec's crawl scenario to ban the user's IP at the edge.
+
+    def test_a_forbidden_htmx_partial_gets_403_not_a_bounce(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/partials/status-strip",
+                            headers={"HX-Request": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_boosted_navigation_to_a_forbidden_page_still_bounces(self):
+        # hx-boost sends HX-Request too; it is a navigation, and base.html's
+        # beforeSwap follows wherever it lands.
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/settings",
+                            headers={"HX-Request": "true",
+                                     "HX-Boosted": "true"},
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    def test_a_plain_navigation_to_a_forbidden_page_still_bounces(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/settings", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
     def test_downloader_blocked_from_admin_page_redirects(self):
         self._login("dl", "dlpass1234")
         for path in ("/ui/settings", "/ui/add", "/ui/sync", "/ui/users",

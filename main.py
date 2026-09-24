@@ -982,7 +982,18 @@ async def _auth_middleware(request, call_next):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Session revoked"},
             )
-        if request.method == "GET" and is_ui_path(path) and path != "/ui":
+        # A navigation (plain, or boosted -- hx-boost sends HX-Request AND
+        # HX-Boosted) bounces to the Library. An htmx PARTIAL must not:
+        # htmx follows the redirect and swaps a whole Library page into the
+        # fragment's target, and a load-triggered fragment in that page fires
+        # again -- a downloader's Library looped on the status strip ~11
+        # times a second, which CrowdSec's crawl scenario would ban at the
+        # edge. A partial gets the hard 403 below: htmx swaps nothing and
+        # base.html shows its error toast, one request, once.
+        partial = (request.headers.get("HX-Request") == "true"
+                   and request.headers.get("HX-Boosted") != "true")
+        if (request.method == "GET" and is_ui_path(path) and path != "/ui"
+                and not partial):
             return RedirectResponse("/ui", status_code=status.HTTP_303_SEE_OTHER)
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
