@@ -5181,7 +5181,9 @@ class PlayerQueueTest(_MusicRootFixture):
         self._enable()
         first = self._album_with_audio("Dummy", 1994, 1)
         self._album_with_audio("Portishead", 1997, 2)
-        for exclude in ("²", "9" * 30, "1,²,9" + "9" * 30):
+        # ...and a 5000-digit token: Python refuses int() on more than
+        # 4300 digits with a ValueError, before any SQLite bind.
+        for exclude in ("²", "9" * 30, "1,²,9" + "9" * 30, "9" * 5000):
             with self.subTest(exclude=exclude):
                 r = self._queue(seed="next", album_id=first, exclude=exclude)
                 self.assertEqual(r.status_code, 200)

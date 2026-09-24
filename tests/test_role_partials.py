@@ -98,6 +98,9 @@ class RolePartialsTest(unittest.TestCase):
         self.owned = albums["Dummy"]["id"]
         self.missing = albums["Third"]["id"]
         self.db.set_owned(self.owned, True, path=rel)
+        # Wanted, so the Queue page lists something and the album row's
+        # wanted branch renders.
+        self.db.set_album_wanted(self.missing, True)
         self.db.set_album_files_bulk([(self.owned, [("01 one.mp3", 2, 1.0)])])
         self.db.set_album_genres_bulk([(self.owned, ["Trip Hop"])])
 
@@ -137,20 +140,42 @@ class RolePartialsTest(unittest.TestCase):
         out.append("/ui/partials/search?q=portishead")
         return out
 
+    # Pages that MUST render for each role. The audit skips anything that is
+    # not a 200 of HTML (downloads, streams, JSON), so without this a fixture
+    # regression that 404'd the artist page would leave it green, having
+    # checked nothing.
+    _CORE = {
+        ROLE_DOWNLOADER: ("/ui", "/ui/genres", "/ui/artists/{aid}",
+                          "/ui/artists/{aid}/albums",
+                          "/ui/albums/{owned}/tracks"),
+        ROLE_USER: ("/ui", "/ui/genres", "/ui/artists/{aid}",
+                    "/ui/artists/{aid}/albums", "/ui/albums/{owned}/tracks",
+                    "/ui/albums/{missing}/tracks", "/ui/add", "/ui/queue",
+                    "/ui/imports", "/ui/recommendations", "/ui/lastfm",
+                    "/ui/lastfm-similar", "/ui/listenbrainz", "/ui/spotify",
+                    "/ui/thin-artists"),
+    }
+
     def _violations(self, role: str, username: str) -> list[str]:
         self._login(username)
         bad = []
+        rendered = set()
         for path in self._pages(role):
             r = self.client.get(path, follow_redirects=False)
             if r.status_code != 200 or "text/html" not in r.headers.get(
                     "content-type", ""):
                 continue
+            rendered.add(path)
             for method, raw in _HX.findall(r.text):
                 url = html.unescape(raw).split("?", 1)[0]
                 if not url.startswith("/"):
                     continue
                 if not can_access(role, method.upper(), url):
                     bad.append(f"{path} renders hx-{method}={url}")
+        core = {p.format(aid=self.aid, owned=self.owned, missing=self.missing)
+                for p in self._CORE[role]}
+        self.assertEqual(core - rendered, set(),
+                         f"core pages that did not render for {role}")
         return sorted(set(bad))
 
     def test_a_downloader_page_never_asks_for_what_a_downloader_cannot_get(self):

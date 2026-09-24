@@ -43,6 +43,9 @@
   // enqueue waits on it (whenLoaded), so a load that never answers would
   // otherwise swallow every "Queue" click with no feedback.
   var LOAD_TIMEOUT_MS = 8000;
+  // A queue save that has not answered by now is abandoned, so the
+  // single-flight latch cannot wedge and silently stop persistence.
+  var SAVE_TIMEOUT_MS = 10000;
   var NOTE_MS = 4000;
   var LOOP_LABEL = {off: "Loop: off", queue: "Loop: queue",
                     track: "Loop: track"};
@@ -195,14 +198,25 @@
     // revisions came back out of order too. A change made meanwhile is
     // saved once this one settles. The unload flush cannot wait, and goes
     // regardless.
-    if (saving && keepalive !== true) { saveAgain = true; return; }
+    var unload = keepalive === true;
+    if (saving && !unload) { saveAgain = true; return; }
+    // The unload flush carries the latest state, so nothing is left for a
+    // follow-up -- and it neither takes nor releases the latch, which the
+    // in-flight save it overtook still holds (a bfcache pagehide keeps the
+    // page alive).
+    if (unload) saveAgain = false;
+    else saving = true;
     var queueJson = JSON.stringify(state.queue);
-    saving = true;
+    var ctrl = !unload && typeof AbortController === "function"
+      ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); },
+                                  SAVE_TIMEOUT_MS) : null;
     fetch("/ui/player/state", {
       method: "POST",
       headers: jsonHeaders(),
-      keepalive: keepalive === true,
+      keepalive: unload,
       body: saveBody(),
+      signal: ctrl ? ctrl.signal : undefined,
     }).then(function (r) {
       // A refused save (a 4xx, or a redirect to the sign-in page) used to
       // be swallowed: the queue stopped persisting and nothing said so.
@@ -220,6 +234,8 @@
       })
       .catch(function () { /* the next change saves again */ })
       .then(function () {
+        if (timer) clearTimeout(timer);
+        if (unload) return;
         saving = false;
         if (saveAgain) { saveAgain = false; flushSave(); }
       });
@@ -304,7 +320,17 @@
         if (timer) clearTimeout(timer);
         loaded = true;
         render();
-        whenLoaded.splice(0).forEach(function (f) { f(); });
+        var waiting = whenLoaded.splice(0);
+        if (loadFailed && waiting.length) {
+          // These clicks were made before the user could know the load
+          // would fail. Running them would save a new queue over the one
+          // that could not be loaded -- spec §4.5's "a transient failure
+          // overwrites a good queue", and a timeout is transient by
+          // definition. Say so; the next click is an informed one.
+          note("Couldn't load your queue — nothing was added. Try again.");
+          return;
+        }
+        waiting.forEach(function (f) { f(); });
       });
   }
 
@@ -790,13 +816,18 @@
     play: function (tracks, startIndex) {
       canSave = true;
       if (!tracks || !tracks.length) {
-        note("Nothing playable there.");
+        flash("Nothing playable there.");
         return;
       }
+      var replacedUnloaded = loadFailed;
       state.queue = asManual(tracks.slice(0, Q.MAX_QUEUE));
       state.closed = false;
       earlyTried = null;
       load(Math.max(0, Math.min(startIndex || 0, state.queue.length - 1)));
+      if (replacedUnloaded) {
+        loadFailed = false;
+        note("Couldn't load your saved queue — started a new one.");
+      }
     },
     enqueue: function (tracks) {
       // Before the saved queue has loaded, "add to the queue" would add to
@@ -808,7 +839,7 @@
       }
       canSave = true;
       if (!tracks || !tracks.length) {
-        note("Nothing playable there.");
+        flash("Nothing playable there.");
         return;
       }
       var wasEmpty = state.queue.length === 0;
@@ -824,6 +855,7 @@
       var said = fullNote(added.length, tracks.length) ||
                  Q.describe(added, "add");
       if (wasEmpty && loadFailed) {
+        loadFailed = false;      // said once; later queues are the user's own
         note("Couldn't load your saved queue — started a new one. " + said);
       } else {
         flash(said);
@@ -837,11 +869,13 @@
       }
       canSave = true;
       if (!tracks || !tracks.length) {
-        note("Nothing playable there.");
+        flash("Nothing playable there.");
         return;
       }
       if (!state.queue.length) {
+        var saidFailure = loadFailed;
         window.seekrPlayer.play(tracks, 0);
+        if (saidFailure) return;   // play() said the saved queue was lost
       } else {
         state.queue = Q.dropUnplayedAuto(state.queue, state.index);
         var added = tracks.slice(0, makeRoom(tracks.length));
@@ -904,6 +938,11 @@
     setLoop(Q.nextLoop(state.loop));
   });
   el.close.addEventListener("click", closePlayer);
+  // With no queue the bar is the note alone and has no close button of its
+  // own, so the note is the thing to click.
+  el.note.addEventListener("click", function () {
+    if (!state.queue.length) note("");
+  });
   if (el.reopen) {
     el.reopen.addEventListener("click", function () {
       canSave = true;
@@ -988,10 +1027,11 @@
         return;
       }
       // Too big to carry past the unload. If the queue is what the server
-      // already holds, only the track or position moved, and the small
-      // position route can carry that. If the queue itself changed, a new
-      // index sent against the old stored queue would point at the wrong
-      // track -- that change is lost instead.
+      // already holds, the small position route can still carry the track
+      // and the position -- but ONLY those: a loop or close change made in
+      // the last moment is lost. If the queue itself changed, a new index
+      // sent against the old stored queue would point at the wrong track,
+      // so nothing is sent.
       if (JSON.stringify(state.queue) === savedQueue) savePosition(true);
       return;
     }

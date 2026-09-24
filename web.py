@@ -3704,9 +3704,12 @@ def _parse_exclude(raw: Optional[str]) -> set[int]:
     for token in (raw or "").split(","):
         token = token.strip()
         # ASCII digits only: str.isdigit() also accepts "²", which int()
-        # refuses. And below SQLite's integer ceiling: a longer id is a
-        # Python int the NOT IN (...) cannot bind. Either used to 500.
-        if token.isascii() and token.isdigit() and int(token) < 2 ** 63:
+        # refuses. At most 19 of them, so below SQLite's integer ceiling (a
+        # longer id is a Python int NOT IN (...) cannot bind) -- and checked
+        # BEFORE int(), which refuses more than 4300 digits outright. Any of
+        # those used to 500.
+        if (token.isascii() and token.isdigit() and len(token) <= 19
+                and int(token) < 2 ** 63):
             ids.add(int(token))
         if len(ids) >= _NEXT_ALBUM_EXCLUDE_MAX:
             break

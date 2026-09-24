@@ -701,8 +701,11 @@ def minors(pw) -> None:
     ctx.close()
 
     # C2. The saved-queue load HANGS (never answers). An enqueue waiting on
-    # it must say so at once, and go ahead -- saying the saved queue could
-    # not be loaded -- once the load gives up.
+    # it must say so at once -- and when the load gives up, add NOTHING: the
+    # click was made before the user could know the load failed, and running
+    # it would save one album over the queue that could not be loaded (spec
+    # §4.5; second review, Important 1). The next click is informed, and
+    # starts a new queue saying so.
     ctx, page = fresh(b)
     play_album(page, DUMMY)
     page.evaluate("document.getElementById('player-audio').pause()")
@@ -719,19 +722,31 @@ def minors(pw) -> None:
                if _visible(page, "#player-note") else "")
     check("an enqueue waiting on a slow load says so", waiting ==
           "Loading your queue…", waiting)
-    ok = wait_until(page, f"seekrPlayer.queue().some(t => t.albumId === {PORTISHEAD})",
-                    15000)
-    after = (page.inner_text("#player-note")
-             if _visible(page, "#player-note") else "")
-    check("...and goes ahead once the load gives up", ok, str(ok))
-    check("...saying the saved queue was not loaded",
-          after.startswith("Couldn't load your saved queue"), after)
+    gave_up = wait_until(page, """document.getElementById('player-note')
+        .textContent.startsWith("Couldn't load your queue")""", 15000)
+    after = page.evaluate(
+        "document.getElementById('player-note').textContent")
+    check("...and when the load gives up, says nothing was added",
+          gave_up and "nothing was added" in after, after)
+    check("...and adds nothing",
+          page.evaluate("seekrPlayer.queue().length") == 0)
     for r in hung:                  # never answered; release it cleanly
         try:
             r.abort()
         except Exception:                                 # noqa: BLE001
             pass
     page.unroute("**/ui/player/state")
+    st = server_state(page)
+    check("...so the saved queue survives the timeout",
+          bool(st.get("state")) and len(st["state"]["queue"]) == 3,
+          str(len(st["state"]["queue"]) if st.get("state") else None))
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])       # the informed click
+    page.wait_for_timeout(500)
+    after = (page.inner_text("#player-note")
+             if _visible(page, "#player-note") else "")
+    check("the next click starts a new queue, saying so",
+          after.startswith("Couldn't load your saved queue")
+          and page.evaluate("seekrPlayer.queue().length") == 2, after)
     ctx.close()
 
     # D. Switching to loop-queue while an early seed=next is in flight: the
@@ -760,6 +775,120 @@ def minors(pw) -> None:
     b.close()
 
 
+def review2(pw) -> None:
+    """The second review's client findings, and the Back button."""
+    print("\nreview2  hung saves, dismissable notes, the Back button")
+    b = browser(pw)
+
+    # A hung queue save must give up, so later changes are saved again.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.wait_for_timeout(1200)
+    posts: list = []
+    held: list = []
+
+    def hold_first(route):
+        if route.request.method == "POST":
+            posts.append(route.request.url)
+            if not held:
+                held.append(route)
+                return
+        route.continue_()
+
+    page.route("**/ui/player/state", hold_first)
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])
+    page.wait_for_timeout(1000)                 # save #1 sent, never answered
+    page.evaluate(_ENQUEUE, [MEZZANINE, "add"])
+    for _ in range(40):                         # up to 20 s
+        if len(posts) >= 2:
+            break
+        page.wait_for_timeout(500)
+    check("a hung save gives up, and the next change is saved",
+          len(posts) >= 2, f"POSTs seen={len(posts)}")
+    for r in held:
+        try:
+            r.abort()
+        except Exception:                                 # noqa: BLE001
+            pass
+    page.unroute("**/ui/player/state")
+    ctx.close()
+
+    # "Nothing playable there." with no queue must not leave a bar behind.
+    ctx, page = fresh(b)
+    page.evaluate("seekrPlayer.play([])")
+    page.wait_for_timeout(300)
+    shown = _visible(page, "#player-note")
+    page.wait_for_timeout(4500)
+    check("'Nothing playable there.' shows, then clears itself",
+          shown and _hidden(page), f"shown={shown} hidden={_hidden(page)}")
+    ctx.close()
+
+    # A lasting note on an empty player can be dismissed by clicking it; and
+    # a failed load is reported once, not on every later empty queue.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.evaluate("document.getElementById('player-audio').pause()")
+    page.wait_for_timeout(1500)
+    page.route("**/ui/player/state", lambda route: (
+        route.abort() if route.request.method == "GET" else route.continue_()))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    if _visible(page, "#player-note"):
+        page.click("#player-note")
+    page.wait_for_timeout(300)
+    check("a lasting note on an empty player dismisses on click",
+          _hidden(page))
+    page.unroute("**/ui/player/state")
+    page.evaluate(_ENQUEUE, [PORTISHEAD, "add"])      # starts a new queue
+    page.wait_for_timeout(600)
+    page.evaluate("seekrPlayer.clear()")
+    page.wait_for_timeout(300)
+    page.evaluate(_ENQUEUE, [MEZZANINE, "add"])
+    page.wait_for_timeout(600)
+    note = (page.inner_text("#player-note")
+            if _visible(page, "#player-note") else "")
+    check("the failed load is not blamed for a queue built later",
+          note == "Added Mezzanine, 2 tracks", note)
+    ctx.close()
+
+    # Back after a boosted navigation must not replace the player: htmx
+    # restores history by swapping its history element, which defaults to
+    # <body> -- the player included.
+    ctx, page = fresh(b)
+    play_album(page, DUMMY)
+    page.wait_for_timeout(1000)
+    page.evaluate("document.getElementById('player-audio').__mark = 1")
+    page.click("nav a[href='/ui/queue']")
+    page.wait_for_timeout(1500)
+    page.go_back()
+    page.wait_for_timeout(2000)
+    same = page.evaluate(
+        "document.getElementById('player-audio').__mark === 1")
+    playing = page.evaluate(
+        "!document.getElementById('player-audio').paused")
+    check("Back keeps the same player element", same)
+    check("...and the music keeps playing", playing)
+    check("...and the controls still answer", page.evaluate("""() => {
+      const before = document.getElementById('player-audio').paused;
+      document.getElementById('player-toggle').click();
+      return document.getElementById('player-audio').paused !== before;
+    }"""))
+    # A browser that still holds pre-fix WHOLE-BODY snapshots must drop
+    # them, or Back would restore a topbar and a player inside #page.
+    page.evaluate("""() => {
+      localStorage.removeItem('seekr.history-elt');
+      localStorage.setItem('htmx-history-cache',
+        JSON.stringify([{url: '/ui', content: '<header>old body</header>'}]));
+    }""")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(500)
+    check("old whole-body Back snapshots are dropped once", page.evaluate(
+        "localStorage.getItem('htmx-history-cache') === null "
+        "&& localStorage.getItem('seekr.history-elt') === 'page'"))
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -772,6 +901,7 @@ SECTIONS = {
     "enqueue": enqueue,
     "robust": robust,
     "minors": minors,
+    "review2": review2,
 }
 
 
