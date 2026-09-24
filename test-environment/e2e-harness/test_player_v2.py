@@ -13,6 +13,7 @@ With no arguments every section runs. Each section was first run RED,
 against the tree before its feature landed, and that run is its control. A
 section nobody has seen fail proves nothing.
 """
+import json
 import sys
 
 from playwright.sync_api import sync_playwright
@@ -668,8 +669,25 @@ def minors(pw) -> None:
     # keepalive body: the position route still records the new track.
     ctx, page = fresh(b)
     play_album(page, DUMMY)
-    page.evaluate(_synthetic(1997))
-    page.wait_for_timeout(1500)
+    # The case is a track change on a queue the server ALREADY holds: the
+    # pagehide sends the position only then (by design). So wait for THIS
+    # save's answer -- not a fixed 1.5 s, which a loaded box outran once, and
+    # not the server's queue length, which the previous run's case B leaves
+    # at 2,000 for this same user.
+    def big_save(r):
+        if not (r.url.endswith("/ui/player/state")
+                and r.request.method == "POST"):
+            return False
+        try:
+            body = json.loads(r.request.post_data or "{}")
+            return len(body["state"]["queue"]) >= 2000
+        except (ValueError, KeyError, TypeError):
+            return False
+    try:
+        with page.expect_response(big_save, timeout=15000):
+            page.evaluate(_synthetic(1997))
+    except Exception:                                     # noqa: BLE001
+        pass                                  # the check below says what
     page.click("#player-next")                  # index 1; save pending
     page.reload(wait_until="domcontentloaded")
     page.wait_for_timeout(1500)
