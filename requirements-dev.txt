@@ -1,12 +1,17 @@
 # Dev/test-only dependencies (not needed at runtime).
 #
 # Installed by CI on top of requirements.txt before running the test suite.
-# httpx backs starlette's TestClient, which the web/API route tests use to
+# httpx2 backs starlette's TestClient, which the web/API route tests use to
 # exercise main.py + web.py through the real ASGI stack. coverage measures
 # how much of the codebase the suite exercises.
 -r requirements.txt
 
-httpx>=0.27.0
+# Starlette 1.3 moved TestClient to httpx2; plain httpx still works but warns
+# that it is deprecated. The starlette floor is what makes httpx2 alone enough:
+# an older starlette only knows httpx, so its TestClient import would fail --
+# and every route test would SKIP (they guard on that import) rather than fail.
+httpx2>=2.0.0
+starlette>=1.3.0
 coverage>=7.0.0
 
 # The runner. tests/conftest.py is pytest-only and load-bearing: it lowers the

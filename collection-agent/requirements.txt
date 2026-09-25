@@ -2,6 +2,9 @@
 #
 # Agent (collection_agent.py) — a lean FastAPI service; no server modules.
 fastapi>=0.111.0
+# FastAPI's floor still admits pydantic < 2.12, which does not run on Python
+# 3.14 (the image's interpreter); see requirements.txt.
+pydantic>=2.12.0
 uvicorn[standard]>=0.29.0
 # collectioninv.py reads album tags off the collection for /inventory; the
 # server parses what this returns, so the two sides share that one module.
