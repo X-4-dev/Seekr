@@ -79,6 +79,26 @@ class ForwarderTest(unittest.TestCase):
         self.cache.close()
         self._tmp.cleanup()
 
+    def test_a_path_without_a_leading_slash_is_refused(self):
+        # f"{mirror_url}{path}" with path "@host:port/x" made the mirror URL
+        # userinfo and fetched from a host the client chose, returning its
+        # body. Neither leg may be reached.
+        for path in ("@10.0.0.5:8080/admin", "evil.example/x", ""):
+            with self.subTest(path=path):
+                status, _ = _call(self.app, path)
+                self.assertEqual(status, "400 Bad Request")
+        self.assertEqual(self.mirror.calls, [])
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_every_mirror_url_stays_on_the_mirror_host(self):
+        from urllib.parse import urlsplit
+        mirror_host = urlsplit(self.cfg.mirror_url).hostname
+        for path in ("/ws/2/x", "/@evil.example/x", "//evil.example/x"):
+            _call(self.app, path)
+        self.assertTrue(self.mirror.calls)
+        for url in self.mirror.calls:
+            self.assertEqual(urlsplit(url).hostname, mirror_host, url)
+
     def test_lookup_goes_to_the_mirror_not_upstream(self):
         status, _ = _call(self.app, f"/ws/2/release/{MBID}", "inc=recordings")
         self.assertEqual(status, "200 OK")
