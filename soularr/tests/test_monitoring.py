@@ -1006,6 +1006,40 @@ class TestImportJournaling:
         assert 1 not in grab_list
         assert s.user_load["u"] == 0
 
+    def test_the_importing_mark_is_made_under_the_lock(self, s, mock_slskd, monkeypatch):
+        """The moment import_state reads "importing" the entry is fair game for
+        force import (tasks.run_journal_half), which checks and copies it under
+        grab_list_lock. Setting import_state and then ADDING import_started_at
+        outside the lock let that copy meet the entry changing size: it raised
+        "dictionary changed size during iteration" after taking ownership and
+        before its release, stranding the album owned by nobody until a restart
+        (reproduced: 1 per ~2-4M transitions, every hit leaked the album)."""
+        import threading
+
+        class RecordingEntry(dict):
+            writes = []
+
+            def __setitem__(self, key, value):
+                if key in ("import_state", "import_started_at"):
+                    self.writes.append((id(self), key, s.grab_list_lock.locked()))
+                super().__setitem__(key, value)
+
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        journaled = RecordingEntry(self._completed_grab()[1])
+        grab_list = {1: journaled}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "process_completed_album", lambda data, failed, **_: None)
+        import_threads = []
+        s._poll_cycle(grab_list, [], import_threads, threading.Lock())
+        for t in import_threads:
+            t.join(5)
+        # Only the JOURNALED entry matters: the worker's deepcopy rebuilds a
+        # private RecordingEntry through __setitem__, which no other thread sees.
+        writes = [(k, locked) for oid, k, locked in RecordingEntry.writes
+                  if oid == id(journaled)]
+        assert writes == [("import_state", True), ("import_started_at", True)]
+
     def test_killed_import_leaves_album_importing(self, s, mock_slskd, monkeypatch):
         # Simulate a shutdown-drain timeout abandoning the import thread mid-move: the
         # album must remain in the persisted grab_list marked importing (recoverable).

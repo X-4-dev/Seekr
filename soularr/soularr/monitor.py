@@ -1117,8 +1117,17 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # re-drive (the driver's orphan pass, or a discrete run's startup
                 # recovery) repeats the idempotent import, instead of the album being
                 # silently lost (the orphan-album race).
-                album_data["import_state"] = "importing"
-                album_data["import_started_at"] = soularr.time.time()
+                #
+                # Under the lock, and both keys in ONE step: the instant
+                # import_state reads "importing", force import
+                # (tasks.run_journal_half) may claim and copy this entry under the
+                # same lock. Added outside it, import_started_at could land
+                # mid-copy -- "dictionary changed size during iteration", raised
+                # after force import took ownership and before its release, which
+                # stranded the album owned by nobody until a restart.
+                with soularr.grab_list_lock:
+                    album_data["import_state"] = "importing"
+                    album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 # Hand the worker its OWN copy, never the journaled object. The
                 # importer adds keys to the entry (import_folder) and to every file

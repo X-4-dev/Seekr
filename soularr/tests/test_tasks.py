@@ -186,6 +186,27 @@ class TestJournalHalf:
         base.update(over)
         return base
 
+    def test_a_failed_copy_leaves_the_album_unowned(self, s, monkeypatch):
+        """Ownership was taken BEFORE the copy and released only by a try/finally
+        that starts AFTER it, so a copy that raised stranded the album in
+        _import_owned: the poll's launch, the orphan pass and later force imports
+        all skip an owned album, so it sat "importing" until a restart. The
+        copy did raise for real -- racing the poll's importing mark (1 per
+        ~2-4M transitions, every hit leaked)."""
+        from soularr import tasks
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda *a, **k: pytest.fail("must not import on a failed copy"))
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+
+        def copy_fails(entry):
+            raise RuntimeError("dictionary changed size during iteration")
+        monkeypatch.setattr(tasks.copy, "deepcopy", copy_fails)
+        grab_list = {1: self._entry()}
+        with pytest.raises(RuntimeError):
+            tasks.run_journal_half(grab_list)
+        assert 1 not in s._import_owned
+        assert grab_list[1]["import_state"] == "importing", "still re-drivable"
+
     def test_redrives_every_importing_entry(self, s, monkeypatch):
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
