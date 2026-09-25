@@ -474,6 +474,17 @@ class LoginThrottleTest(unittest.TestCase):
         self._fail("alice")
         self.assertGreater(self.throttle.retry_after("alice"), 0)
 
+    def test_case_variants_share_one_bucket(self):
+        # users.username is NOCASE, so these are one account. Keyed as typed,
+        # each spelling had its own allowance and the per-user cap was moot.
+        self._fail("alice")
+        self._fail("Alice")
+        self.assertEqual(self.throttle.retry_after("ALICE"), 0)
+        self._fail("aLiCe")
+        self.assertGreater(self.throttle.retry_after("alice"), 0)
+        self.throttle.record_success("ALICE")
+        self.assertEqual(self.throttle.retry_after("alice"), 0)
+
     def test_other_usernames_unaffected_below_global_cap(self):
         self._fail("alice", 3)
         self.assertEqual(self.throttle.retry_after("bob"), 0)

@@ -122,6 +122,18 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(digest, expected)
 
 
+def _throttle_key(username: str) -> str:
+    """The per-username throttle bucket for a login attempt.
+
+    users.username is COLLATE NOCASE, so 'admin', 'Admin' and 'ADMIN' all
+    sign in to one account. Keyed as typed, each spelling had its own
+    per_user allowance, and case variants lifted one account's guess budget
+    from per_user to the global cap. casefold() folds at least as much as
+    NOCASE, so every spelling of an account shares one bucket.
+    """
+    return username.casefold()
+
+
 class LoginThrottle:
     """Sliding-window throttle for failed logins. In-memory and per-process,
     matching the single-worker deployment model.
@@ -182,7 +194,7 @@ class LoginThrottle:
         with self._lock:
             self._prune(now)
             unblock = 0.0
-            times = self._user_failures.get(username)
+            times = self._user_failures.get(_throttle_key(username))
             if times is not None and len(times) >= self._per_user:
                 unblock = times[0] + self._window
             if len(self._global_failures) >= self._global_max:
@@ -195,7 +207,8 @@ class LoginThrottle:
         now = self._clock()
         with self._lock:
             self._prune(now)
-            self._user_failures.setdefault(username, deque()).append(now)
+            self._user_failures.setdefault(
+                _throttle_key(username), deque()).append(now)
             self._global_failures.append(now)
 
     def record_success(self, username: str) -> None:
@@ -203,7 +216,7 @@ class LoginThrottle:
         global window is left alone — one success doesn't unwind evidence
         of a spray in progress."""
         with self._lock:
-            self._user_failures.pop(username, None)
+            self._user_failures.pop(_throttle_key(username), None)
 
 
 def hash_fingerprint(stored: str) -> str:
