@@ -1143,7 +1143,8 @@ class Database:
         quoted[-1] = quoted[-1] + "*"
         return " ".join(quoted)
 
-    def search_catalogue(self, query: str, *, limit: int = 10) -> dict:
+    def search_catalogue(self, query: str, *, limit: int = 10,
+                         owned_only: bool = False) -> dict:
         """Artists and albums matching `query`, for the topbar search.
 
         Two different mechanisms on purpose. Artists reuse the same
@@ -1155,6 +1156,10 @@ class Database:
 
         Returns ``{"artists": [...], "albums": [...]}``; album rows carry
         their artist so a title alone is never ambiguous.
+
+        ``owned_only`` restricts the albums to owned ones, in the SQL rather
+        than after the LIMIT so the panel still fills. It is the downloader
+        role's scope: that role sees owned albums only, everywhere.
         """
         term = (query or "").strip()
         if not term:
@@ -1233,10 +1238,11 @@ class Database:
                       FROM candidates c
                       JOIN albums  a  ON a.id  = c.album_id
                       JOIN artists ar ON ar.id = a.artist_id
+                     WHERE a.owned = 1 OR NOT ?
                      ORDER BY a.owned DESC, a.wanted DESC, c.score, a.year
                      LIMIT ?
                     """,
-                    (match, _SEARCH_CANDIDATES, limit),
+                    (match, _SEARCH_CANDIDATES, int(owned_only), limit),
                 ).fetchall()
         return {"artists": list(artists), "albums": list(albums)}
 

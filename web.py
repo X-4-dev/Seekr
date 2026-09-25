@@ -1322,8 +1322,12 @@ def partial_search(request: Request):
     panel never looks like a failed search."""
     db = request.app.state.db
     q = (request.query_params.get("q") or "").strip()
+    # A downloader sees owned albums only (see artist_detail), and this panel
+    # is on its allowlist, so it must not be the one place an unowned title
+    # reaches that role.
     results = (
-        db.search_catalogue(q, limit=_SEARCH_LIMIT)
+        db.search_catalogue(q, limit=_SEARCH_LIMIT,
+                            owned_only=not _is_member(request))
         if q else {"artists": [], "albums": []}
     )
     # Owned tracks, from the m041 index. A third section because the first

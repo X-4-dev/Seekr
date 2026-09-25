@@ -183,3 +183,19 @@ class RolePartialsTest(unittest.TestCase):
 
     def test_a_user_page_never_asks_for_what_a_user_cannot_get(self):
         self.assertEqual(self._violations(ROLE_USER, "pix"), [])
+
+    def test_a_downloader_search_never_shows_an_unowned_album(self):
+        # "Third" is in the catalogue but not owned. The artist page hides it
+        # from a downloader; the topbar search, on the same role's allowlist,
+        # used to list it anyway.
+        self._login("dl")
+        r = self.client.get("/ui/partials/search", params={"q": "third"})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Third", r.text)
+        r = self.client.get("/ui/partials/search", params={"q": "dummy"})
+        self.assertIn("Dummy", r.text)
+
+    def test_a_user_search_still_shows_the_whole_catalogue(self):
+        self._login("pix")
+        r = self.client.get("/ui/partials/search", params={"q": "third"})
+        self.assertIn("Third", r.text)
