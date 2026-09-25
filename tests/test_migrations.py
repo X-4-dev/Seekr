@@ -41,6 +41,44 @@ class RunTest(unittest.TestCase):
             migrations.run(conn)  # second pass must not re-run
         self.assertEqual(calls, [1])
 
+    def test_failed_managed_migration_rolls_back_its_executescript(self):
+        # executescript used to commit each statement, so a failure partway
+        # left the ALTER applied but unrecorded, and the re-run's duplicate
+        # ADD COLUMN then failed on every boot.
+        state = {"fail": True}
+
+        def fn(conn):
+            conn.executescript(
+                "ALTER TABLE t ADD COLUMN b TEXT; CREATE TABLE u (x);")
+            if state["fail"]:
+                raise sqlite3.OperationalError("boom")
+
+        conn = _conn()
+        conn.execute("CREATE TABLE t (a)")
+        with patch.object(migrations, "MIGRATIONS", [("m_half", fn, False)]):
+            with self.assertRaises(sqlite3.OperationalError):
+                migrations.run(conn)
+            self.assertEqual(
+                [r[1] for r in conn.execute("PRAGMA table_info(t)")], ["a"])
+            self.assertNotIn("m_half", self._applied(conn))
+            state["fail"] = False
+            migrations.run(conn)  # the re-run must now succeed
+        self.assertIn("m_half", self._applied(conn))
+        self.assertEqual(
+            [r[1] for r in conn.execute("PRAGMA table_info(t)")], ["a", "b"])
+
+    def test_runner_leaves_connection_in_legacy_mode_with_no_open_tx(self):
+        # The DB hands the runner its cached per-thread connection; a
+        # transaction left open would pin every later read to a stale snapshot.
+        entry = ("m_tx", lambda conn: conn.executescript("CREATE TABLE v (x);"),
+                 False)
+        conn = _conn()
+        prior = conn.autocommit
+        with patch.object(migrations, "MIGRATIONS", [entry]):
+            migrations.run(conn)
+        self.assertEqual(conn.autocommit, prior)
+        self.assertFalse(conn.in_transaction)
+
     def test_legacy_two_tuple_form(self):
         entry = ("m_legacy", lambda conn: None)  # 2-tuple, no manages_own_tx
         with patch.object(migrations, "MIGRATIONS", [entry]):

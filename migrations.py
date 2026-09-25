@@ -2105,6 +2105,35 @@ def run(conn: sqlite3.Connection) -> None:
                 with conn:
                     _record(conn, name)
         else:
-            with conn:
-                fn(conn)
-                _record(conn, name)
+            _run_atomically(conn, fn, name)
+
+
+def _run_atomically(conn: sqlite3.Connection, fn, name: str) -> None:
+    """Apply one managed migration and record it, all or nothing.
+
+    `with conn:` alone is not atomic here: nearly every migration uses
+    executescript(), which in legacy transaction mode COMMITs first and then
+    runs each statement on its own. A migration failing partway used to leave
+    its earlier DDL applied but unrecorded, and a re-run of a non-idempotent
+    ALTER TABLE ... ADD COLUMN then failed on every boot. With autocommit=False
+    executescript does no transaction control, so the script, the _record()
+    and the commit share one transaction and a failure rolls all of it back.
+    """
+    prior = conn.autocommit
+    if conn.in_transaction:
+        conn.commit()  # executescript used to commit this anyway
+    conn.autocommit = False
+    try:
+        fn(conn)
+        _record(conn, name)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.autocommit = prior
+        # autocommit=False reopens a transaction after commit/rollback, and
+        # restoring legacy mode leaves it open. This is the DB's cached
+        # per-thread connection, so close it rather than pin a snapshot.
+        if conn.in_transaction:
+            conn.commit()
