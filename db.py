@@ -436,6 +436,12 @@ _CLAIM_SELECT_BODY = f"""
 CLAIM_SELECT_SQL = _claim_select_sql()
 
 
+class LastAdminError(Exception):
+    """The write would leave no enabled admin: nobody could administer the
+    instance. Raised from inside the write transaction (see
+    Database._guard_last_admin), so the check and the write are atomic."""
+
+
 class WorkerIdentityConflict(Exception):
     """A worker name is held by a different installation. Design D9.
 
@@ -5595,8 +5601,37 @@ class Database:
                 "UPDATE users SET username = ? WHERE id = ?", (username, user_id)
             )
 
+    @staticmethod
+    def _guard_last_admin(conn, user_id: int) -> None:
+        """Raise LastAdminError if `user_id` is the only enabled admin.
+
+        Called inside the write transaction of every change that can take an
+        admin away (demote, disable, delete), because the callers used to count
+        first and write second: two admins demoting each other at once both
+        passed the count and left none. _tx holds the global write lock, so
+        here the read and the write cannot interleave with another writer.
+
+        Fires only for an ENABLED admin. The callers' old guard fired for any
+        admin, so a disabled admin could not be deleted or demoted while one
+        other admin remained -- "can't delete the only admin", about an
+        account that could not sign in anyway.
+        """
+        row = conn.execute(
+            "SELECT role, disabled FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None or row["role"] != "admin" or row["disabled"]:
+            return
+        enabled = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+        ).fetchone()[0]
+        if enabled <= 1:
+            raise LastAdminError(user_id)
+
     def update_user_role(self, user_id: int, role: str) -> None:
+        """Raises LastAdminError when demoting the only enabled admin."""
         with self._tx() as conn:
+            if role != "admin":
+                self._guard_last_admin(conn, user_id)
             conn.execute(
                 "UPDATE users SET role = ? WHERE id = ?", (role, user_id)
             )
@@ -5610,15 +5645,20 @@ class Database:
     def set_user_disabled(self, user_id: int, disabled: bool) -> None:
         """Suspend (disabled=True) or restore (False) an account. Suspended
         accounts can't log in and have their live sessions revoked on the next
-        request; nothing else about the row changes."""
+        request; nothing else about the row changes. Raises LastAdminError
+        when suspending the only enabled admin."""
         with self._tx() as conn:
+            if disabled:
+                self._guard_last_admin(conn, user_id)
             conn.execute(
                 "UPDATE users SET disabled = ? WHERE id = ?",
                 (1 if disabled else 0, user_id),
             )
 
     def delete_user(self, user_id: int) -> None:
+        """Raises LastAdminError when deleting the only enabled admin."""
         with self._tx() as conn:
+            self._guard_last_admin(conn, user_id)
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
     # ------------------------------------------------------------------

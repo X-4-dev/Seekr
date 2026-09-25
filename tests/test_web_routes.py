@@ -7940,6 +7940,25 @@ class UserManagementTest(_RouteFixture):
         self.assertEqual(r.status_code, 400)
         self.assertIsNotNone(self.db.get_user(self.admin_id))
 
+    def test_a_disabled_admin_can_be_deleted_and_demoted(self):
+        # The signed-in admin is the only ENABLED admin, but the target is a
+        # disabled one. The old guard fired for any admin target and refused
+        # both with "the only admin".
+        csrf = self._login_admin()
+        ghost = self.db.create_user(
+            "ghost", webauth.hash_password("ghostpass1234"), "admin", "Ghost")
+        self.db.set_user_disabled(ghost, True)
+        r = self.client.post(f"/ui/users/{ghost}/role",
+                             data={"csrf": csrf, "role": "user"},
+                             follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(ghost)["role"], "user")
+        self.db.update_user_role(ghost, "admin")
+        r = self.client.post(f"/ui/users/{ghost}/delete",
+                             data={"csrf": csrf}, follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_user(ghost))
+
     def test_cannot_demote_only_admin(self):
         csrf = self._login_admin()
         r = self.client.post(
@@ -7985,6 +8004,11 @@ class SessionRevalidationTest(_RouteFixture):
         self.client.base_url = "https://testserver"  # Secure session cookie
         self.uid = self.db.create_user(
             "boss", webauth.hash_password("bosspass1234"), "admin", "Boss"
+        )
+        # A second admin, so deleting/demoting "boss" is not removing the
+        # last one -- which db now refuses inside the write (LastAdminError).
+        self.db.create_user(
+            "deputy", webauth.hash_password("deputypass1234"), "admin", "Deputy"
         )
         r = self.client.post(
             "/login",
