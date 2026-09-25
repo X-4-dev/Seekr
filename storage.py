@@ -285,7 +285,13 @@ def _walk(root: Path, album_dir: Path, prefix: str) -> list[Member]:
     Everything in the folder rides along (cover art, cues, logs) — it's the
     user's own album dir. Symlinks are skipped so a planted link can't pull in
     files from outside the root. ``relpath`` is taken relative to ``root`` so
-    it locates the bytes regardless of the arc ``prefix``."""
+    it locates the bytes regardless of the arc ``prefix``.
+
+    ``album_dir`` arrives resolved (pathsafe resolves it to check
+    containment), so ``root`` is resolved here too: a root configured through
+    a symlink, a ``..`` or an 8.3 short name is otherwise not a prefix of the
+    files under it, and ``relative_to`` raises."""
+    root = root.resolve()
     members: list[Member] = []
     for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
         dirnames.sort()

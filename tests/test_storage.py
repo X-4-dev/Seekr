@@ -288,6 +288,43 @@ class LocalInventoryTest(unittest.TestCase):
         self.assertEqual(self.storage.inventory("Artist").albums, [])
 
 
+class LocalListingNonCanonicalRootTest(unittest.TestCase):
+    """A music root spelled other than canonically -- a symlinked mount, a
+    `..` in SEEKR_MUSIC_ROOT, a Windows 8.3 short name -- still lists.
+
+    album_dir() returns a RESOLVED path (pathsafe resolves to check
+    containment) while self.root stays as configured, so a relpath taken
+    against the unresolved root raised ValueError and turned the queue and
+    ZIP routes into a 500. `x/..` is the portable spelling: no symlink
+    privilege needed, and resolve() rewrites it on every OS.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        canonical = Path(self._tmp.name).resolve()
+        (canonical / "x").mkdir()
+        track = canonical / "Artist" / "Album (1997)" / "01.mp3"
+        track.parent.mkdir(parents=True)
+        track.write_bytes(b"0123456789")
+        self.storage = storage.LocalStorage(canonical / "x" / "..")
+        self.album = {"owned": 1, "path": "Artist/Album (1997)"}
+
+    def test_list_album_under_a_non_canonical_root(self):
+        (m,) = self.storage.list_album(self.album)
+        self.assertEqual(m.relpath, "Artist/Album (1997)/01.mp3")
+        self.assertEqual(m.arcname, "Album (1997)/01.mp3")
+        # The relpath must round-trip through open(), which is what the
+        # stream and ZIP routes do with it next.
+        self.assertEqual(b"".join(self.storage.open(m.relpath)), b"0123456789")
+
+    def test_list_artist_under_a_non_canonical_root(self):
+        members, count = self.storage.list_artist([self.album])
+        self.assertEqual(count, 1)
+        self.assertEqual([m.relpath for m in members],
+                         ["Artist/Album (1997)/01.mp3"])
+
+
 class _JsonResponse(_FakeResponse):
     """A _FakeResponse that also answers .json(), which the describe methods
     use and the byte-serving ones never did."""
