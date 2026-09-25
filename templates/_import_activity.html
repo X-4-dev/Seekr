@@ -42,6 +42,24 @@
 {% endif %}
 {% endmacro %}
 
+{% macro sort_th(section, key, order, url) %}
+{# A column header that sorts its table. The server sorts every fetched row,
+   not the page on screen, and the order travels in the URL beside the page
+   numbers: this container replaces itself every 60s. A new order starts the
+   table at page 1. The id is load-bearing for the same reason the pager's
+   are: htmx restores focus to it after the swap replaces the link that was
+   clicked. aria-sort goes on the one sorted column only. #}
+{% set active = order.key == key %}
+{% set next_dir = 'desc' if (active and order.dir == 'asc') else 'asc' %}
+<th class="sortable{{ ' sorted' if active }}"{% if active %} aria-sort="{{ 'ascending' if order.dir == 'asc' else 'descending' }}"{% endif %}>
+  <a id="activity-sort-{{ section }}-{{ key }}" href="{{ url(section, 1, key, next_dir) }}"
+     hx-get="{{ url(section, 1, key, next_dir) }}"
+     hx-target="#import-activity" hx-swap="outerHTML">
+    {{- order.columns[key][0] }}{% if active %} <span class="sort-arrow" aria-hidden="true">{{ '▲' if order.dir == 'asc' else '▼' }}</span>{% endif -%}
+  </a>
+</th>
+{% endmacro %}
+
 {% macro count(page, unit='') %}
 {# The rows on screen, out of the rows there are. Only when there is more than
    one page: on a small deployment the widget must read exactly as it did before
@@ -112,9 +130,10 @@
   {% if paused %}
   <p class="activity-paused">
     <span>Live updates paused while you're reading back.</span>
-    {# The bare partial URL is the page-1 state, and going back to it is what
-       resumes the poll — there is no separate "resume" to get out of step. #}
-    <button type="button" class="ghost" hx-get="/ui/partials/import-activity"
+    {# Page 1 everywhere is the live state, and going back to it is what
+       resumes the poll — there is no separate "resume" to get out of step.
+       The tables keep their order: going back to live is not a reset. #}
+    <button type="button" class="ghost" hx-get="{{ activity_url(latest=True) }}"
             hx-target="#import-activity" hx-swap="outerHTML">Back to the latest</button>
   </p>
   {% endif %}
@@ -130,13 +149,10 @@
     <table class="albums">
       <thead>
         <tr>
-          <th>Artist</th>
-          <th>Title</th>
-          <th>Year</th>
-          <th>Format</th>
-          <th>Size</th>
-          <th>When</th>
-          {% if show_worker %}<th>Stack</th>{% endif %}
+          {% for key in ('artist', 'title', 'year', 'filetype', 'bytes', 'recorded_at') %}
+          {{ sort_th('imports', key, sorts.imports, activity_url) }}
+          {% endfor %}
+          {% if show_worker %}{{ sort_th('imports', 'worker', sorts.imports, activity_url) }}{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -187,12 +203,10 @@
     <table class="albums">
       <thead>
         <tr>
-          <th>Folder</th>
-          <th>Files</th>
-          <th>Audio</th>
-          <th>Size</th>
-          <th>Parked</th>
-          {% if show_worker %}<th>Stack</th>{% endif %}
+          {% for key in ('folder', 'files', 'audio_files', 'bytes', 'parked_at') %}
+          {{ sort_th('review', key, sorts.review, activity_url) }}
+          {% endfor %}
+          {% if show_worker %}{{ sort_th('review', 'worker', sorts.review, activity_url) }}{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -223,13 +237,10 @@
     <table class="albums">
       <thead>
         <tr>
-          <th>Artist</th>
-          <th>Title</th>
-          <th>Year</th>
-          <th>Format</th>
-          <th>Size</th>
-          <th>When</th>
-          {% if show_worker %}<th>Stack</th>{% endif %}
+          {% for key in ('artist', 'title', 'year', 'filetype', 'bytes', 'recorded_at') %}
+          {{ sort_th('review', key, sorts.review, activity_url) }}
+          {% endfor %}
+          {% if show_worker %}{{ sort_th('review', 'worker', sorts.review, activity_url) }}{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -262,11 +273,10 @@
     <table class="albums">
       <thead>
         <tr>
-          <th>Artist</th>
-          <th>Title</th>
-          <th>Outcome</th>
-          <th>When</th>
-          {% if show_worker %}<th>Stack</th>{% endif %}
+          {% for key in ('artist', 'title', 'outcome', 'recorded_at') %}
+          {{ sort_th('failures', key, sorts.failures, activity_url) }}
+          {% endfor %}
+          {% if show_worker %}{{ sort_th('failures', 'worker', sorts.failures, activity_url) }}{% endif %}
         </tr>
       </thead>
       <tbody>

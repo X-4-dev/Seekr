@@ -2355,12 +2355,8 @@ class EmptyStateActionTest(_RouteFixture):
         self.assertIn('class="empty"', r.text)
 
 
-@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
-class ImportActivityPagingTest(_RouteFixture):
-    """The three Import-activity widgets page 25 rows at a time. The page
-    numbers live in the URL, not the browser: the container replaces itself
-    every 60s, so any state the markup did not carry would be wiped a minute
-    after the operator set it."""
+class _ImportActivityFixture(_RouteFixture):
+    """A stats payload of N rows per section, and the partial rendered from it."""
 
     PAGE = web._ACTIVITY_PAGE_SIZE
 
@@ -2390,6 +2386,14 @@ class ImportActivityPagingTest(_RouteFixture):
                                 headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         return r.text
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportActivityPagingTest(_ImportActivityFixture):
+    """The three Import-activity widgets page 25 rows at a time. The page
+    numbers live in the URL, not the browser: the container replaces itself
+    every 60s, so any state the markup did not carry would be wiped a minute
+    after the operator set it."""
 
     def test_a_long_list_renders_only_one_page(self):
         text = self._get(self._stats(imports=60))
@@ -2559,7 +2563,8 @@ class ImportActivityPagingTest(_RouteFixture):
             r = self.client.get("/ui/partials/import-activity",
                                 headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.text.count("<th>Stack</th>"), 3)
+        self.assertEqual(
+            len(re.findall(r'id="activity-sort-\w+-worker"', r.text)), 3)
         self.assertIn("stack-a", r.text)
         self.assertIn("stack-b", r.text)
 
@@ -2585,7 +2590,8 @@ class ImportActivityPagingTest(_RouteFixture):
                 if registered:
                     self.db.upsert_worker("only", base_url="http://a")
                 text = self._get(self._stats(imports=2))
-                self.assertNotIn("<th>Stack</th>", text)
+                self.assertNotIn("-worker\"", text)
+                self.assertNotIn(">Stack<", text)
 
     # ── the 60s poll, while someone is reading back ──────────────────────
 
@@ -2691,6 +2697,201 @@ class ImportActivityPagingTest(_RouteFixture):
                           return_value=self._stats()) as spy:
             self.client.get("/ui/partials/import-activity", headers=_HEADERS)
         self.assertEqual(spy.call_args.kwargs["limit"], web._ACTIVITY_DEPTH)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportActivitySortTest(_ImportActivityFixture):
+    """Clicking a column header sorts that table. It sorts on the server,
+    across every fetched row, and the order travels in the URL beside the page
+    numbers -- for the same reason they do: the container replaces itself
+    every 60s, and a browser-side sort would reorder only the 25 rows on
+    screen."""
+
+    def _rows(self, text, prefix):
+        """The first-column values starting with `prefix`, in document order."""
+        return re.findall(rf"<td>({prefix}[^<]*)</td>", text)
+
+    def _imports(self, rows):
+        return {**self._stats(), "imports": [
+            {"title": "T", "filetype": "flac", "bytes": 1,
+             "recorded_at": "2026-06-25T12:00:00", **row} for row in rows]}
+
+    def _header(self, text, section, key):
+        return re.search(rf'<th[^>]*>\s*<a id="activity-sort-{section}-{key}"'
+                         rf'.*?</th>', text, re.S).group(0)
+
+    # ── what the order is ────────────────────────────────────────────────
+
+    def test_a_sort_spans_every_fetched_row_not_just_the_page(self):
+        # Import 59 is on page 3 in arrival order; by year, descending, it is
+        # the first row of page 1.
+        stats = self._stats(imports=60)
+        for i, row in enumerate(stats["imports"]):
+            row["year"] = 1950 + i
+        text = self._get(stats, "?imports_sort=year&imports_dir=desc")
+        rows = self._rows(text, "Import ")
+        self.assertEqual(rows[0], "Import 59")
+        self.assertEqual(len(rows), self.PAGE)
+        self.assertNotIn("Import 0", rows)
+
+    def test_text_sorts_ignoring_case(self):
+        text = self._get(self._imports([{"artist": "beta"},
+                                        {"artist": "Alpha"},
+                                        {"artist": "gamma"}]),
+                         "?imports_sort=artist&imports_dir=asc")
+        self.assertEqual(re.findall(r"<td>(Alpha|beta|gamma)</td>", text),
+                         ["Alpha", "beta", "gamma"])
+
+    def test_numbers_sort_as_numbers(self):
+        # As text, 100 would land between 10 and 9.
+        text = self._get(self._imports([
+            {"artist": "Nine", "year": 9}, {"artist": "Hundred", "year": 100},
+            {"artist": "Ten", "year": 10}]),
+            "?imports_sort=year&imports_dir=asc")
+        self.assertEqual(re.findall(r"<td>(Nine|Ten|Hundred)</td>", text),
+                         ["Nine", "Ten", "Hundred"])
+
+    def test_blanks_sort_last_in_either_direction(self):
+        rows = [{"artist": "Blank", "year": None}, {"artist": "Old", "year": 1970},
+                {"artist": "Empty", "year": ""}, {"artist": "New", "year": 2020}]
+        for direction, expected in (("asc", ["Old", "New", "Blank", "Empty"]),
+                                    ("desc", ["New", "Old", "Blank", "Empty"])):
+            with self.subTest(direction=direction):
+                text = self._get(self._imports(rows),
+                                 f"?imports_sort=year&imports_dir={direction}")
+                self.assertEqual(
+                    re.findall(r"<td>(Blank|Old|Empty|New)</td>", text),
+                    expected)
+
+    def test_junk_falls_back_to_the_default_order(self):
+        for junk in ("?imports_sort=bogus&imports_dir=asc",
+                     "?imports_sort=artist&imports_dir=sideways",
+                     "?imports_sort=artist",
+                     "?imports_sort=__class__&imports_dir=desc"):
+            with self.subTest(junk=junk):
+                text = self._get(self._stats(imports=60), junk)
+                self.assertEqual(self._rows(text, "Import ")[0], "Import 0")
+                poll = re.search(r'<div id="import-activity"[^>]*>',
+                                 text).group(0)
+                self.assertNotIn("imports_sort", poll)
+
+    def test_the_default_order_is_the_arrival_order(self):
+        # Newest first, as the fleet merged it -- and asking for exactly that
+        # writes nothing extra into the URL.
+        text = self._get(self._stats(imports=60),
+                         "?imports_sort=recorded_at&imports_dir=desc")
+        self.assertEqual(self._rows(text, "Import ")[0], "Import 0")
+        self.assertIn('hx-get="/ui/partials/import-activity'
+                      '?imports_page=1&amp;review_page=1&amp;failures_page=1"',
+                      text)
+
+    def test_the_live_review_queue_sorts_by_its_own_columns(self):
+        review_dir = {"configured": True, "total": 3, "albums": [
+            {"folder": "Parked b", "files": 9, "audio_files": 1, "bytes": 1,
+             "parked_at": "2026-07-01T09:00:00"},
+            {"folder": "Parked a", "files": 100, "audio_files": 1, "bytes": 1,
+             "parked_at": "2026-07-01T08:00:00"},
+            {"folder": "Parked c", "files": 10, "audio_files": 1, "bytes": 1,
+             "parked_at": "2026-07-01T07:00:00"}]}
+        stats = self._stats(review_dir=review_dir)
+        by_folder = self._get(stats, "?review_sort=folder&review_dir=asc")
+        self.assertEqual(self._rows(by_folder, "Parked "),
+                         ["Parked a", "Parked b", "Parked c"])
+        by_files = self._get(stats, "?review_sort=files&review_dir=desc")
+        self.assertEqual(self._rows(by_files, "Parked "),
+                         ["Parked a", "Parked c", "Parked b"])
+
+    def test_the_failures_sort_by_outcome(self):
+        stats = self._stats(failures=2)
+        stats["failures"][0]["outcome"] = "timed_out"
+        stats["failures"][1]["outcome"] = "no_match"
+        text = self._get(stats, "?failures_sort=outcome&failures_dir=asc")
+        self.assertEqual(self._rows(text, "Failure "),
+                         ["Failure 1", "Failure 0"])
+
+    # ── the order survives everything that rebuilds the container ────────
+
+    def test_the_auto_poll_keeps_the_order(self):
+        text = self._get(self._stats(imports=60),
+                         "?imports_sort=artist&imports_dir=asc")
+        self.assertIn('hx-get="/ui/partials/import-activity'
+                      '?imports_page=1&amp;review_page=1&amp;failures_page=1'
+                      '&amp;imports_sort=artist&amp;imports_dir=asc"', text)
+
+    def test_paging_carries_every_sections_order(self):
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?imports_sort=artist&imports_dir=asc")
+        for button in ("imports-next", "failures-next"):
+            with self.subTest(button=button):
+                tag = re.search(rf'id="activity-pager-{button}"[^>]*>',
+                                text).group(0)
+                self.assertIn("imports_sort=artist&amp;imports_dir=asc", tag)
+
+    def test_back_to_the_latest_keeps_the_order(self):
+        text = self._get(self._stats(imports=60),
+                         "?imports_page=3&imports_sort=year&imports_dir=desc")
+        self.assertIn('hx-get="/ui/partials/import-activity'
+                      '?imports_sort=year&amp;imports_dir=desc"', text)
+
+    def test_a_new_order_starts_that_table_at_page_one(self):
+        # ...and leaves the other tables where they were.
+        text = self._get(self._stats(imports=60, failures=60),
+                         "?imports_page=2&failures_page=2")
+        link = self._header(text, "imports", "artist")
+        self.assertIn("imports_page=1&amp;review_page=1&amp;failures_page=2",
+                      link)
+        self.assertIn("imports_sort=artist&amp;imports_dir=asc", link)
+
+    # ── the headers ──────────────────────────────────────────────────────
+
+    def test_every_column_is_a_sort_link(self):
+        text = self._get(self._stats(imports=2, review=2, failures=2))
+        for section, keys in (
+                ("imports", ("artist", "title", "year", "filetype", "bytes",
+                             "recorded_at")),
+                ("review", ("artist", "title", "year", "filetype", "bytes",
+                            "recorded_at")),
+                ("failures", ("artist", "title", "outcome", "recorded_at"))):
+            for key in keys:
+                with self.subTest(section=section, key=key):
+                    link = self._header(text, section, key)
+                    self.assertIn('hx-target="#import-activity"', link)
+                    self.assertIn('hx-swap="outerHTML"', link)
+
+    def test_the_default_order_marks_the_date_column(self):
+        text = self._get(self._stats(imports=2))
+        when = self._header(text, "imports", "recorded_at")
+        self.assertIn('aria-sort="descending"', when)
+        self.assertIn("▼", when)
+        # One sorted column per table.
+        table = text.split("Recently imported")[1].split("</thead>")[0]
+        self.assertEqual(table.count("aria-sort="), 1)
+
+    def test_clicking_the_sorted_column_flips_it(self):
+        text = self._get(self._stats(imports=2))
+        self.assertIn("imports_sort=recorded_at&amp;imports_dir=asc",
+                      self._header(text, "imports", "recorded_at"))
+        text = self._get(self._stats(imports=2),
+                         "?imports_sort=artist&imports_dir=asc")
+        artist = self._header(text, "imports", "artist")
+        self.assertIn('aria-sort="ascending"', artist)
+        self.assertIn("▲", artist)
+        # Descending on artist is not the default, so it is written out.
+        self.assertIn("imports_sort=artist&amp;imports_dir=desc", artist)
+
+    def test_a_new_column_starts_ascending(self):
+        text = self._get(self._stats(imports=2))
+        self.assertIn("imports_sort=year&amp;imports_dir=asc",
+                      self._header(text, "imports", "year"))
+
+    def test_a_sort_click_announces_the_new_order(self):
+        text = self._get(self._stats(imports=60),
+                         "?imports_sort=artist&imports_dir=asc"
+                         "&announce=imports-sort")
+        self.assertIn('hx-swap-oob="true"', text)
+        self.assertIn("Recently imported, sorted by Artist, ascending", text)
+        self.assertIn("announce=imports-sort",
+                      self._header(text, "imports", "title"))
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

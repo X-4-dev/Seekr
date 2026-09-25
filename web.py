@@ -6558,6 +6558,27 @@ _ACTIVITY_SECTIONS = ("imports", "review", "failures")
 #: swapped-away pager cannot make for itself.
 _ACTIVITY_LABELS = {"imports": "Recently imported", "review": "Needs review",
                     "failures": "Recent failures"}
+# Sortable columns per table shape: key -> (header label, "text"|"number").
+# The review section renders one of two shapes -- the live folder listing or
+# the older stats history -- so its columns depend on which one the route
+# pages. Each table's date column, descending, is its default order: newest
+# first, the order the rows arrive in, so the default does not re-sort.
+_ACTIVITY_HISTORY_COLUMNS = {
+    "artist": ("Artist", "text"), "title": ("Title", "text"),
+    "year": ("Year", "number"), "filetype": ("Format", "text"),
+    "bytes": ("Size", "number"), "recorded_at": ("When", "text"),
+    "worker": ("Stack", "text"),
+}
+_ACTIVITY_PARKED_COLUMNS = {
+    "folder": ("Folder", "text"), "files": ("Files", "number"),
+    "audio_files": ("Audio", "number"), "bytes": ("Size", "number"),
+    "parked_at": ("Parked", "text"), "worker": ("Stack", "text"),
+}
+_ACTIVITY_FAILURE_COLUMNS = {
+    "artist": ("Artist", "text"), "title": ("Title", "text"),
+    "outcome": ("Outcome", "text"), "recorded_at": ("When", "text"),
+    "worker": ("Stack", "text"),
+}
 
 
 def _activity_rows(value) -> list:
@@ -6602,25 +6623,97 @@ def _activity_page_param(request: Request, section: str) -> int:
         return 1
 
 
-def _activity_url(pages: dict) -> Callable[..., str]:
-    """Build an import-activity URL carrying every section's CLAMPED page.
+def _activity_sort(request: Request, section: str, columns: dict,
+                   default: str) -> dict:
+    """?<section>_sort= and ?<section>_dir= as one table's order.
+
+    Both have to name something real, or the table keeps its default order
+    (`default`, descending): a column this table does not have, or a direction
+    that is neither asc nor desc, is junk from a hand-edited URL, and junk must
+    not fail the render.
+    """
+    key = request.query_params.get(f"{section}_sort")
+    direction = request.query_params.get(f"{section}_dir")
+    if key not in columns or direction not in ("asc", "desc"):
+        key, direction = default, "desc"
+    return {"key": key, "dir": direction, "columns": columns,
+            "default": (key, direction) == (default, "desc"),
+            "default_key": default}
+
+
+def _activity_sort_value(value, kind: str):
+    """A cell's sort key, or None for a blank one. Numbers compare as numbers
+    (as text, 100 sorts between 10 and 9); text compares ignoring case."""
+    if value is None or isinstance(value, bool):
+        return None
+    if kind == "number":
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+    text = str(value).strip().casefold()
+    return text or None
+
+
+def _activity_sorted(rows: list, order: dict) -> list:
+    """`rows` in `order`, blanks last whichever way it runs.
+
+    The default order is the order the rows arrived in -- newest first, as the
+    fleet merged them -- so it is returned untouched rather than re-derived
+    from a date string. A blank is not "smaller" than everything: an operator
+    sorting by year wants the years, in either direction, before the rows that
+    have none.
+    """
+    if order["default"]:
+        return rows
+    kind = order["columns"][order["key"]][1]
+    present, blank = [], []
+    for row in rows:
+        value = _activity_sort_value(row.get(order["key"]), kind)
+        (blank if value is None else present).append((value, row))
+    present.sort(key=lambda pair: pair[0], reverse=order["dir"] == "desc")
+    return [row for _, row in present] + [row for _, row in blank]
+
+
+def _activity_url(pages: dict, sorts: dict) -> Callable[..., str]:
+    """Build an import-activity URL carrying every section's CLAMPED page, and
+    every section's order where it is not the default.
 
     Clamped, because this is also the auto-poll's URL: echoing back the page an
     operator asked for rather than the one they were shown would have the poll
-    re-snap them a minute later.
+    re-snap them a minute later. The orders ride along for the same reason the
+    pages do: a link or poll that dropped one would put that table back in
+    arrival order. A default order writes nothing, so a panel nobody has sorted
+    keeps exactly the URLs it had before sorting existed.
+
+    `sort` names a new order for `section`; a new order is a new list, so the
+    caller passes page 1 with it. `latest` is every section on page 1 with its
+    order kept -- the way back to the live poll.
     """
-    def url(section: str = "", page: int = 0) -> str:
+    def url(section: str = "", page: int = 0, sort: str = "",
+            direction: str = "", latest: bool = False) -> str:
         nums = {name: pages[name]["page"] for name in _ACTIVITY_SECTIONS}
-        query = {f"{name}_page": num for name, num in nums.items()}
+        orders = {name: (sorts[name]["key"], sorts[name]["dir"])
+                  for name in _ACTIVITY_SECTIONS}
         if section:
             nums[section] = page
-            query = {f"{name}_page": num for name, num in nums.items()}
+            if sort:
+                orders[section] = (sort, direction)
+        query = {} if latest else {
+            f"{name}_page": num for name, num in nums.items()}
+        for name, (key, way) in orders.items():
+            if (key, way) != (sorts[name]["default_key"], "desc"):
+                query[f"{name}_sort"] = key
+                query[f"{name}_dir"] = way
+        if section:
             # Only a deliberate move announces itself. The container's own poll
             # URL is built by url() with no section and carries no `announce`,
             # so the 60s refresh does not read the page position aloud once a
             # minute for ever.
-            query["announce"] = section
-        return "/ui/partials/import-activity?" + urllib.parse.urlencode(query)
+            query["announce"] = f"{section}-sort" if sort else section
+        base = "/ui/partials/import-activity"
+        return base + ("?" + urllib.parse.urlencode(query) if query else "")
     return url
 
 
@@ -6643,6 +6736,17 @@ def partial_import_activity(request: Request):
     # template treats it; page whichever of the two it will actually render.
     live = result.get("review_dir")
     live = live if isinstance(live, dict) else {}
+    sorts = {
+        "imports": _activity_sort(request, "imports",
+                                  _ACTIVITY_HISTORY_COLUMNS, "recorded_at"),
+        "review": (_activity_sort(request, "review",
+                                  _ACTIVITY_PARKED_COLUMNS, "parked_at")
+                   if live.get("configured") else
+                   _activity_sort(request, "review",
+                                  _ACTIVITY_HISTORY_COLUMNS, "recorded_at")),
+        "failures": _activity_sort(request, "failures",
+                                   _ACTIVITY_FAILURE_COLUMNS, "recorded_at"),
+    }
     if live.get("configured"):
         review_rows = _activity_rows(live.get("albums"))
         # review_dir.total is the whole parked queue; the listing is only as
@@ -6656,13 +6760,15 @@ def partial_import_activity(request: Request):
     else:
         review_rows = _activity_rows(result.get("review"))
         queue_total = len(review_rows)
+    # Sorted before paging, over every fetched row: a sort of the page alone
+    # would reorder 25 rows and call it the table.
+    rows = {"imports": _activity_rows(result.get("imports")),
+            "review": review_rows,
+            "failures": _activity_rows(result.get("failures"))}
     pages = {
-        "imports": _activity_page(result.get("imports"),
-                                  _activity_page_param(request, "imports")),
-        "review": _activity_page(review_rows,
-                                 _activity_page_param(request, "review")),
-        "failures": _activity_page(result.get("failures"),
-                                   _activity_page_param(request, "failures")),
+        name: _activity_page(_activity_sorted(rows[name], sorts[name]),
+                             _activity_page_param(request, name))
+        for name in _ACTIVITY_SECTIONS
     }
     pages["review"]["queue_total"] = queue_total
     # Reading back is incompatible with a list that grows underneath you: two
@@ -6674,9 +6780,15 @@ def partial_import_activity(request: Request):
     # A swap replaces the pager that was clicked, so it cannot announce itself.
     # The route says what changed instead, and the template puts it in a live
     # region that outlives the container.
-    announce = request.query_params.get("announce")
+    # A header click asks for "<section>-sort", a pager click for "<section>".
+    announce, _, what = (request.query_params.get("announce") or "").partition("-")
     announcement = None
-    if announce in _ACTIVITY_LABELS:
+    if announce in _ACTIVITY_LABELS and what == "sort":
+        order = sorts[announce]
+        announcement = (f"{_ACTIVITY_LABELS[announce]}, sorted by "
+                        f"{order['columns'][order['key']][0]}, "
+                        f"{'ascending' if order['dir'] == 'asc' else 'descending'}")
+    elif announce in _ACTIVITY_LABELS and not what:
         page = pages[announce]
         announcement = (f"{_ACTIVITY_LABELS[announce]}, "
                         f"page {page['page']} of {page['pages']}")
@@ -6684,7 +6796,8 @@ def partial_import_activity(request: Request):
         request,
         "_import_activity.html",
         _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
-             activity_url=_activity_url(pages), paused=paused,
+             sorts=sorts, activity_url=_activity_url(pages, sorts),
+             paused=paused,
              announcement=announcement,
              # Same rule as the queue panel: name the stack only when there is
              # more than one to name. A column of identical values is noise.
