@@ -417,11 +417,25 @@
     state.queue.forEach(function (t, i) {
       var li = document.createElement("li");
       li.className = "player__queue-item" + (i === state.index ? " on" : "");
+      // The whole row is the play button: art, title over artist · album,
+      // and the length. Spans, because a <button> may only hold phrasing
+      // content. The art is a background for the same reason the bar's is
+      // (see _player.html); rows out of view are skipped by
+      // content-visibility, so their covers are not fetched until scrolled to.
       var play = document.createElement("button");
       play.type = "button";
       play.className = "link player__queue-play";
       play.dataset.index = String(i);
-      play.textContent = t.title || t.path;
+      var art = span("player__queue-art");
+      if (t.artUrl) art.style.backgroundImage = 'url("' + t.artUrl + '")';
+      var text = span("player__queue-text");
+      text.append(span("player__queue-title", t.title || t.path),
+                  span("player__queue-sub muted",
+                       [t.artist, t.album].filter(Boolean).join(" · ")));
+      // Blank, not "0:00", for a track the index has not reached yet.
+      var time = span("player__queue-time muted",
+                      t.durationS > 0 ? mmss(t.durationS) : "");
+      play.append(art, text, time);
       var drop = document.createElement("button");
       drop.type = "button";
       drop.className = "link player__queue-drop";
@@ -431,6 +445,13 @@
       li.append(play, drop);
       el.queue.appendChild(li);
     });
+  }
+
+  function span(className, text) {
+    var s = document.createElement("span");
+    s.className = className;
+    if (text) s.textContent = text;
+    return s;
   }
 
   function note(message) {

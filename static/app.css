@@ -1880,7 +1880,14 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   outline-offset: 1px;
 }
 .player #player-toggle { color: var(--gold-2); font-size: 1.2rem; }
-.player__loop.on { color: var(--gold-2); }
+/* Must out-rank `.player button.ghost` (and its :hover, which it follows):
+   as a bare `.player__loop.on` it lost on specificity, and loop looked the
+   same on as off. The tint means "on" does not rest on colour alone. */
+.player button.player__loop.on {
+  color: var(--gold-2);
+  background: rgb(240 192 97 / 14%);
+  border-radius: 4px;
+}
 /* Range inputs are otherwise the browser's default blue, the one cold
    colour on a gold-on-dark page. */
 .player input[type="range"] { accent-color: var(--gold-2); }
@@ -1931,14 +1938,17 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   grid-column: 1 / -1;
   margin: 0.4rem 0 0;
   padding: 0.4rem 0 0;
-  max-height: 14rem;
+  /* Rows are two lines with a cover since they show artist and album:
+     14rem held only five of them. */
+  max-height: 20rem;
   overflow-y: auto;
   border-top: 1px solid var(--line, #2a2823);
-  font-family: var(--mono);
   font-size: 0.82rem;
 }
 .player__queue[hidden] { display: none; }
-.player__queue ol { margin: 0; padding: 0 0 0 1.4rem; }
+/* Still an <ol> for screen readers, but unnumbered: the cover marks each
+   row, and a number beside it was clutter. */
+.player__queue ol { margin: 0; padding: 0; list-style: none; }
 .player__queue-head {
   display: flex;
   justify-content: flex-end;
@@ -1947,12 +1957,63 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   font-family: var(--sans);
 }
 .player__queue-head [hidden] { display: none; }
-.player__queue-item { padding: 0.1rem 0;
-  /* A queue can hold 2,000 entries in a 14rem scroll box: rows out of
-     view are not rendered. The intrinsic size keeps the scrollbar honest. */
-  content-visibility: auto; contain-intrinsic-size: auto 1.35rem; }
+.player__queue-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.2rem 0.3rem;
+  border-radius: 4px;
+  /* A queue can hold 2,000 entries in a scroll box: rows out of view are
+     not rendered, and their covers are not fetched. The intrinsic size
+     keeps the scrollbar honest -- change it with the row's height. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 2.6rem;
+}
+.player__queue-item:hover { background: rgb(255 255 255 / 4%); }
+.player__queue-item.on { background: rgb(240 192 97 / 8%); }
+/* `button.` for the same reason as button.listen-track: button.link sets
+   its own colour and font. */
+button.player__queue-play {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-weight: 400;
+  text-align: left;
+  color: var(--fg);
+}
 .player__queue-item.on > .player__queue-play { color: var(--gold-2); }
-.player__queue-drop { float: right; }
+.player__queue-art {
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  /* background-COLOR, not the shorthand: see .player__art. */
+  background-color: var(--line, #2a2823);
+  background-size: cover;
+  background-position: center;
+  border-radius: 3px;
+}
+.player__queue-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.player__queue-title,
+.player__queue-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.player__queue-sub { font-size: 0.74rem; }
+.player__queue-time {
+  flex: none;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.player__queue-drop { flex: none; padding: 0 0.3rem; }
 .player__note {
   grid-column: 1 / -1;
   margin: 0.3rem 0 0;

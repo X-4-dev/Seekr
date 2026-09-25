@@ -1,5 +1,6 @@
 """Browser checks for player v2 (spec 2026-09-24-music-player-v2-design.md):
-layout, per-user persistence, loop, auto-continue, close/clear, enqueue.
+layout, per-user persistence, loop, auto-continue, close/clear, enqueue, and
+the queue panel's rows.
 
 Host-side, against the scratch instance seed_player_scratch.py builds -- the
 same setup as test_player_shell.py, whose header has the two commands. System
@@ -917,6 +918,100 @@ def review2(pw) -> None:
     b.close()
 
 
+_ROW = """(i) => {
+  const li = document.querySelectorAll('#player-queue > li')[i];
+  if (!li) return null;
+  const q = (s) => li.querySelector(s);
+  const art = q('.player__queue-art');
+  return {
+    title: q('.player__queue-title') ? q('.player__queue-title').textContent : null,
+    sub: q('.player__queue-sub') ? q('.player__queue-sub').textContent : null,
+    time: q('.player__queue-time') ? q('.player__queue-time').textContent : null,
+    art: art ? getComputedStyle(art).backgroundImage : null,
+    on: li.classList.contains('on'),
+  };
+}"""
+
+_LOOK = """() => {
+  const s = getComputedStyle(document.getElementById('player-loop'));
+  return s.color + ' | ' + s.backgroundColor;
+}"""
+
+
+def queue(pw) -> None:
+    print("\nqueue  rows show art, title, artist, album and duration; "
+          "loop shows when it is on")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    check("album 1 plays", play_album(page, DUMMY) == "ok")
+    page.click("#player-queue-toggle")
+    page.wait_for_timeout(300)
+    row = page.evaluate(_ROW, 1)
+    check("a row shows the track title",
+          bool(row) and row["title"] == "Sour Times", str(row))
+    check("...the artist and album",
+          bool(row) and row["sub"] == "Portishead · Dummy", str(row))
+    check("...the duration", bool(row) and row["time"] == "0:30", str(row))
+    check("...and the album's cover",
+          bool(row) and "/ui/art/album/1" in (row["art"] or ""), str(row))
+    first = page.evaluate(_ROW, 0)
+    check("the playing row is marked",
+          bool(first) and first["on"] and not row["on"])
+
+    # An entry the track index has not reached: no duration, no artist. It
+    # must not read "0:00", and the second line must not start with " · ".
+    page.evaluate("""() => seekrPlayer.enqueue([{albumId: 1,
+      path: 'synthetic-x.wav', title: 'Untagged', album: 'Synthetic'}])""")
+    page.wait_for_timeout(300)
+    bare = page.evaluate(_ROW, 3)
+    check("an unindexed entry shows no duration",
+          bool(bare) and bare["time"] == "", str(bare))
+    check("...and just the album on the second line",
+          bool(bare) and bare["sub"] == "Synthetic", str(bare))
+
+    page.click("#player-queue > li:nth-child(3) .player__queue-play")
+    page.wait_for_timeout(300)
+    check("clicking anywhere on a row plays it",
+          page.evaluate("seekrPlayer.index()") == 2)
+    page.click("#player-queue > li:nth-child(4) .player__queue-drop")
+    page.wait_for_timeout(300)
+    check("the remove button still removes",
+          page.evaluate("seekrPlayer.queue().length") == 3)
+
+    # Art for rows scrolled out of view is not fetched: a big queue must
+    # not cost a cover request per entry the moment the panel opens.
+    arts: list[str] = []
+    page.on("request", lambda r: "/ui/art/album/1?n=" in r.url
+            and arts.append(r.url))
+    page.evaluate("""() => { const t = [];
+      for (let i = 0; i < 300; i++) t.push({albumId: 1,
+        path: 'synthetic-' + i + '.wav', title: 'S' + i, album: 'Synthetic',
+        artUrl: '/ui/art/album/1?n=' + i});
+      seekrPlayer.enqueue(t); }""")
+    page.wait_for_timeout(1500)
+    check("covers are fetched only for rows in view",
+          0 < len(arts) < 100, f"cover requests={len(arts)} for 300 rows")
+
+    # Read with the pointer elsewhere: a click leaves the button hovered,
+    # and hover has a colour of its own.
+    def look_after_click() -> str:
+        page.click("#player-loop")
+        page.mouse.move(0, 0)
+        return page.evaluate(_LOOK)
+
+    page.mouse.move(0, 0)
+    off = page.evaluate(_LOOK)
+    on_queue = look_after_click()
+    on_track = look_after_click()
+    back = look_after_click()
+    check("loop looks different when it is on", on_queue != off,
+          f"off={off} on={on_queue}")
+    check("...in both loop modes", on_track == on_queue, on_track)
+    check("...and goes back when it is off", back == off, back)
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -930,6 +1025,7 @@ SECTIONS = {
     "robust": robust,
     "minors": minors,
     "review2": review2,
+    "queue": queue,
 }
 
 
