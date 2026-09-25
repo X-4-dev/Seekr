@@ -291,9 +291,11 @@ def _album_bytes_landed(album_id, album_entry):
     # delivered leaves them in its incomplete dir, and naming that here is the
     # whole difference between a diagnosis and "Source file missing at import".
     # Unset incomplete_dir (the default) yields nothing and the clause is omitted.
-    stranded = soularr.find_in_incomplete(
-        [f for f in album_entry["files"]
-         if f["filename"].split("\\")[-1] in set(pending)])
+    # Judged per FILE, not by basename: a multi-disc album repeats basenames
+    # across its disc folders, and marking a landed twin stranded would make the
+    # retry ladder delete its good copy and download it again.
+    unlanded = [f for f in album_entry["files"] if soularr.unlanded_files([f])]
+    stranded = soularr.find_in_incomplete(unlanded)
     if stranded:
         # slskd reported these transfers succeeded and never moved the bytes out
         # of its incomplete dir. The PEER delivered -- so fetch just these files
@@ -304,7 +306,7 @@ def _album_bytes_landed(album_id, album_entry):
         # copy (downloader1, 2026-09-25: Hemp Gru, Andre Nickatina). Bounded by
         # max_file_retries like any other file retry.
         name, (path, size) = sorted(stranded.items())[0]
-        for file in album_entry["files"]:
+        for file in unlanded:
             if file["filename"].split("\\")[-1] in stranded:
                 file["stranded"] = True
         logger.warning(

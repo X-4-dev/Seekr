@@ -181,6 +181,30 @@ class TestAlbumBytesLanded:
         assert str(stranded) in caplog.text
         assert entry["files"][0]["stranded"] is True
 
+    def test_a_landed_disc_twin_is_not_marked_stranded(
+            self, s, tmp_path, monkeypatch):
+        # Multi-disc: CD1 and CD2 both carry "01.flac". CD2's landed; CD1's is
+        # stuck in the incomplete dir. Only CD1's may be re-downloaded -- the
+        # ladder clears the file's path first, which would delete CD2's good copy.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: clock["t"])
+        cd1 = dict(_file(tmp_path, name="01.flac"),
+                   filename="peer\\CD1\\01.flac", file_dir="peer\\CD1")
+        cd2 = dict(_file(tmp_path, name="01.flac"),
+                   filename="peer\\CD2\\01.flac", file_dir="peer\\CD2")
+        (tmp_path / "CD2").mkdir()
+        (tmp_path / "CD2" / "01.flac").write_bytes(b"x" * 10)
+        left = tmp_path / "incomplete" / "peer" / "CD1" / "01.flac"
+        left.parent.mkdir(parents=True)
+        left.write_bytes(b"x" * 10)
+        entry = {"title": "T", "artist": "A", "files": [cd1, cd2]}
+        s._album_bytes_landed(1, entry)
+        clock["t"] = 1121.0
+        assert s._album_bytes_landed(1, entry) is False
+        assert cd1.get("stranded") is True
+        assert "stranded" not in cd2
+
     def test_giving_up_without_the_incomplete_dir_still_warns(
             self, s, tmp_path, monkeypatch, caplog):
         # incomplete_dir is unset on a stack that was never given the mount.
