@@ -1076,6 +1076,23 @@ both lines to `<beets_config_dir>/config.yaml`:
 Soularr checks this at the first beets import of each run and logs a WARNING
 naming these exact lines when the plugin is not loaded.
 
+#### Path lookups by index (`indexedpaths`)
+
+Before adding an album, beets looks up every imported track's path in its library,
+and its SQL for that can never use an index: each track is a full scan of the
+library, while beets holds its only database lock. When the library is a copy of
+the music server's (720k tracks), that is ~1.8s per track, measured on the music
+server's own imports. The `indexedpaths` plugin
+(`beets/pluginpath/indexedpaths.py`) rewrites beets' path query to the same meaning
+in a form SQLite answers from an index, and creates `idx_items_path` whenever the
+library opens. A copied-in library that already has an index on `path` keeps it.
+It changes no matching behaviour, and if the index cannot be built it logs a
+warning and beets carries on without it.
+
+**Existing installs need a one-time config edit:** append `indexedpaths` to the
+`plugins:` line of `<beets_config_dir>/config.yaml`. The config drift check names it
+under "plugins the image loads but this config does not" until you do.
+
 ---
 
 ## Running more than one stack

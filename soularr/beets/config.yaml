@@ -48,7 +48,11 @@ pluginpath: [/app/beets/pluginpath]
 # beets/pluginpath/discard_weak.py). It is INERT unless `discard_weak.enabled`
 # is set, which Soularr does from [Import] discard_weak_matches via the run-time
 # overlay — there is no `discard_weak:` block here on purpose.
-plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak
+# indexedpaths lets beets look paths up by index instead of scanning the whole
+# library (beets/pluginpath/indexedpaths.py). This library is a copy of the music
+# server's, so without it every imported track costs a full scan (~1.8s at 720k
+# tracks) while holding beets' only DB lock.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
