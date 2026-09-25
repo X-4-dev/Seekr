@@ -1375,7 +1375,22 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
             # downloading with no journal entry for the next start to resume.
             # save_grab_list_locked snapshots under grab_list_lock, so this is
             # safe from a pool thread (import threads already save the same way).
-            soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+            #
+            # The admit has ALREADY happened -- the transfers are live and the
+            # entry is in grab_list -- so a failure here must not be reported as
+            # one. Raised out of this function it reached _admit_one's crash
+            # branch, which accounts a crash as a miss: the album was un-wanted
+            # while it downloaded. Unjournaled, the album is still in memory and
+            # rides out on the next save; only a kill before then loses it.
+            try:
+                soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+            except Exception:                        # noqa: BLE001
+                logger.warning(
+                    f"Admitted {artist_name} - {album_title} (ID: {album_id}) but "
+                    f"could not journal it yet; it is in flight and will be "
+                    f"journaled by the next save.",
+                    exc_info=True,
+                )
             return True
     logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     failed_grab.append(album)

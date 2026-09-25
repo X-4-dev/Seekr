@@ -1417,6 +1417,29 @@ class TestEnqueuePlan:
         assert s.user_load["u"] == 1
         assert failed == []
 
+    def test_a_failed_journal_save_does_not_undo_the_admit(self, s, monkeypatch):
+        """By the time the journal is written the album IS admitted: slskd holds
+        live transfers and the entry is in grab_list. A raise out of that save
+        used to propagate to _admit_one, which read it as a worker crash --
+        and _record_admit_outcome accounts a crash as a miss, so the album was
+        un-wanted and denylisted while it downloaded (Young Dolph - Bulletproof,
+        downloader3, 2026-09-24). Its import was then refused for want of a claim
+        and only the reaper's salvage pass ever imported it."""
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir, album_id=None: [{"filename": "x", "id": "1"}])
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(album["id"]))
+
+        def save_fails(path, grab_list):
+            raise RuntimeError("dictionary changed size during iteration")
+        monkeypatch.setattr(s, "save_grab_list_locked", save_fails)
+        cand = ("u", {"files": [{"filename": "song.flac"}]}, "remote\\dir", 0.9, 100, True)
+        grab, failed = {}, []
+        assert s.enqueue_plan(self._plan(single=[cand]), grab, failed) is True
+        assert 1 in grab, "the admitted album stays in flight"
+        assert failed == [] and accounted == []
+
     def test_builds_full_remote_path_without_mutating_source(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         sent = {}
