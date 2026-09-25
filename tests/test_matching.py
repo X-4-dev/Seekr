@@ -254,6 +254,15 @@ class FindMatchingAlbumTest(unittest.TestCase):
         self.assertIsNone(find_matching_album(
             "Step II", None, [{"title": "Step"}]))
 
+    def test_a_disc_or_side_number_is_not_a_sibling(self):
+        # One disc of a release still binds to the release itself.
+        for local in ("Mellon Collie Disc 2", "Mellon Collie (Disk 1)",
+                      "Mellon Collie Side 3"):
+            with self.subTest(local=local):
+                m = find_matching_album(
+                    local, None, [{"title": "Mellon Collie"}])
+                self.assertIsNotNone(m)
+
     def test_a_year_or_edition_number_is_not_a_sibling(self):
         for local in ("Dummy 1994", "Dummy (2014 Remaster)"):
             with self.subTest(local=local):

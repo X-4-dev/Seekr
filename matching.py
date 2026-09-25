@@ -514,6 +514,12 @@ def find_matching_album(
     return _fuzzy_tier(folded_local, candidates, title_key, year_key)
 
 
+# Noise words that number a PART of one release (a disc or vinyl side of it)
+# rather than a release in a series. _numbered_sibling never treats them as a
+# sequel number's unit.
+_PART_OF_RELEASE_TOKENS = frozenset({"disc", "disk", "side"})
+
+
 def _numbered_sibling(a_folded: str, b_folded: str) -> bool:
     """True when the longer title is the shorter one plus ONLY a sequel number
     (and optional unit/noise words): "greatest hits vol 2" vs "greatest hits",
@@ -532,6 +538,10 @@ def _numbered_sibling(a_folded: str, b_folded: str) -> bool:
     if not a or b[:len(a)] != a:
         return False
     extra = b[len(a):]
+    # "Album Disc 2" / "Album Side 1" is one part of the SAME release, not a
+    # sequel: containment is the right answer there, so it is not a sibling.
+    if any(t in _PART_OF_RELEASE_TOKENS for t in extra):
+        return False
     numbers = [t for t in extra if t.isdigit() and len(t) <= 3]
     return bool(numbers) and all(t in _NOISE_TOKENS or t in numbers
                                  for t in extra)
