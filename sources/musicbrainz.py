@@ -113,6 +113,16 @@ _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroo
 _RATE_PROFILE_LOCAL = dict(min_sleep=0.05, max_sleep=0.5, headroom=0)
 
 
+def _phrase(value: str) -> str:
+    """`value` as a quoted Lucene phrase for an MB search query.
+
+    Backslash first, then the quote: an unescaped `"` in a name like
+    `"Weird Al" Yankovic` ends the phrase early and garbles the query, and a
+    trailing backslash would escape the closing quote.
+    """
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _search_score(artist: dict) -> int:
     """MB's search relevance for one hit, coerced.
 
@@ -359,7 +369,7 @@ class MusicBrainzClient(BaseClient):
         """
         data = self.get(
             "/artist",
-            params={"query": f'artist:"{name}"', "limit": 10},
+            params={"query": f'artist:{_phrase(name)}', "limit": 10},
         ) or {}
 
         artists = data.get("artists") or []
@@ -406,7 +416,7 @@ class MusicBrainzClient(BaseClient):
         """
         data = self.get(
             "/artist",
-            params={"query": f'artist:"{name}"', "limit": 10},
+            params={"query": f'artist:{_phrase(name)}', "limit": 10},
         ) or {}
         artists = data.get("artists") or []
 
@@ -600,10 +610,8 @@ class MusicBrainzClient(BaseClient):
         label = (label or "").strip()
         if not catno or not label:
             return None
-        safe_catno = catno.replace('"', '\\"')
-        safe_label = label.replace('"', '\\"')
         return self._search_release(
-            f'catno:"{safe_catno}" AND label:"{safe_label}"')
+            f'catno:{_phrase(catno)} AND label:{_phrase(label)}')
 
     # ------------------------------------------------------------------
     # Stage 1b — follow a proved id to an editor-curated link
@@ -750,7 +758,7 @@ class MusicBrainzClient(BaseClient):
         """
         data = self.get(
             "/artist",
-            params={"query": f'artist:"{query}"', "limit": limit},
+            params={"query": f'artist:{_phrase(query)}', "limit": limit},
         ) or {}
 
         artists = data.get("artists") or []
