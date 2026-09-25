@@ -23,6 +23,10 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   timeout guard that stops a stalled TLS handshake hanging an import forever. See
   [Deploying and reading `beettiming`](#deploying-and-reading-beettiming) below.
   Tests: `tests/test_beettiming.py`.
+- `indexedpaths.py`: stops beets doing a full scan of the library for every track
+  it adds, which beettiming measured as the import bottleneck (1.8s per track on
+  the music server). See [Deploying `indexedpaths`](#deploying-indexedpaths) below.
+  Tests: `tests/test_beets_indexedpaths.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).
 
 ## Upgrading the server to beets 2.14.1
@@ -419,6 +423,41 @@ Each record carries `self_ms` (its own time minus its children's on the same
 thread) and `parent`, so nested spans are never double-counted; the full record
 schema, the known gaps in coverage, and the throughput questions this was built to
 answer are in `docs/handoff-2026-09-18-beets-side-throughput.md`.
+
+## Deploying `indexedpaths`
+
+Before adding an album, beets looks up each track's path in the library, to find
+a track it is replacing (`ImportTask.record_replaced`). Its SQL,
+`(path = ?) || (substr(path, 1, ?) = ?)`, cannot use an index, so every track
+costs a full scan of `items`, twice, while holding beets' only database lock.
+Every file move stores the item and waits for that lock.
+
+The beettiming recordings of 2026-09-22..25 (9 quiet runs, ~7,700 albums) showed:
+
+- `library_add` at 1.8s per track, ~18s per album, busy 94% of a 13h run;
+- 98.8% of slow moves ending within 0.25s of a `library_add` ending (1.4% for
+  random moments): the moves were waiting for the lock, not doing I/O;
+- the metadata lookup (Deezer and Discogs included) busy only 31% of the time.
+
+On a 720k-item copy of the library the query takes 1.8–2.2s; the rewritten one
+takes 0.05ms and returns the same rows.
+
+The plugin swaps the `PathQuery` that the importer uses for one with the same
+meaning (the path itself, or anything under `path/`) in a form SQLite can answer
+from an index, and creates `idx_items_path` whenever the library opens. Other
+`path:` queries (`beet ls`, `beet rm`) are untouched. On a case-insensitive
+filesystem it keeps beets' own query. Written for beets 2.12.0, tested on 2.12.0
+and 2.14.1.
+
+1. Copy `indexedpaths.py` into `/home/debian/beets/plugins`.
+2. Add `indexedpaths` to `plugins:` (order does not matter).
+3. Run `beet version` once, with no import running: it lists `indexedpaths` and
+   builds the index if the library lacks one. That takes seconds on 720k items and
+   holds the database write lock while it runs. The existing index is reused.
+4. Import as usual. `library_add` in the beettiming report should drop from
+   ~18s to well under 1s per album. The expected bottleneck after that is the
+   metadata lookup (~5.7s per album), then fetchart. That is when Deezer's and
+   Discogs' `search_limit` start to matter.
 
 ## Running `autotag.sh` automatically
 
