@@ -2403,6 +2403,22 @@ class SearchCatalogueTest(_DBFixture):
         titles = [a["title"] for a in self.db.search_catalogue("live")["albums"]]
         self.assertEqual(titles[0], "Live In Paris")
 
+    def test_owned_only_finds_an_owned_album_past_the_candidate_cap(self):
+        # The downloader role's scope. The owned filter must apply inside the
+        # capped FTS slice: filtering after it returned nothing whenever the
+        # first _SEARCH_CANDIDATES matches were all unowned.
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Live At Wembley", 1990),
+            _album_record("Live At Reading", 1991),
+            _album_record("Live In Paris", 1992),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_owned(rows["Live In Paris"], True)
+        with patch.object(db_module, "_SEARCH_CANDIDATES", 1):
+            out = self.db.search_catalogue("live", owned_only=True)
+        self.assertEqual([a["title"] for a in out["albums"]], ["Live In Paris"])
+
     def test_wanted_albums_rank_before_plain_ones(self):
         self.db.upsert_albums(self.artist_id, [
             _album_record("Tour A", 1990), _album_record("Tour B", 1991),

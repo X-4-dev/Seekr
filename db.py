@@ -1163,8 +1163,8 @@ class Database:
         Returns ``{"artists": [...], "albums": [...]}``; album rows carry
         their artist so a title alone is never ambiguous.
 
-        ``owned_only`` restricts the albums to owned ones, in the SQL rather
-        than after the LIMIT so the panel still fills. It is the downloader
+        ``owned_only`` restricts the albums to owned ones inside the FTS
+        candidate slice, not after it, so the panel still fills. It is the downloader
         role's scope: that role sees owned albums only, everywhere.
         """
         term = (query or "").strip()
@@ -1225,6 +1225,14 @@ class Database:
                 # stops early) and ranking only those bounds the work for any
                 # term. The trade is real: this ranks the best of the first
                 # _SEARCH_CANDIDATES matches by rowid, not the best overall.
+                #
+                # `owned_only` filters INSIDE the candidate slice. Filtering
+                # after it would leave a downloader with no albums whenever a
+                # broad term's first _SEARCH_CANDIDATES matches are all
+                # unowned. The `NOT ? OR` form keeps the IN list a per-row
+                # probe of a materialized set; a bare `rowid IN (...)` makes
+                # the planner drive FTS5 from the owned ids, measured at
+                # seconds on a broad term.
                 albums = conn.execute(
                     """
                     WITH candidates AS (
@@ -1232,6 +1240,8 @@ class Database:
                                bm25(album_search) AS score
                           FROM album_search
                          WHERE album_search MATCH ?
+                           AND (NOT ? OR rowid IN (
+                                   SELECT id FROM albums WHERE owned = 1))
                          LIMIT ?
                     )
                     SELECT a.id        AS id,
@@ -1244,11 +1254,10 @@ class Database:
                       FROM candidates c
                       JOIN albums  a  ON a.id  = c.album_id
                       JOIN artists ar ON ar.id = a.artist_id
-                     WHERE a.owned = 1 OR NOT ?
                      ORDER BY a.owned DESC, a.wanted DESC, c.score, a.year
                      LIMIT ?
                     """,
-                    (match, _SEARCH_CANDIDATES, int(owned_only), limit),
+                    (match, int(owned_only), _SEARCH_CANDIDATES, limit),
                 ).fetchall()
         return {"artists": list(artists), "albums": list(albums)}
 
