@@ -5,6 +5,7 @@ folder, tagging audio files, and rolling back on failure.
 import os
 import re
 import shutil
+import functools
 import logging
 
 import music_tag
@@ -742,7 +743,7 @@ def _discard_import_leftovers(import_folder_fullpath):
     logger.debug("Removed the import leftovers in %s", import_folder_fullpath)
 
 
-def process_completed_album(album_data, failed_grab, recovering=False):
+def process_completed_album(album_data, failed_grab, recovering=False, on_beets_start=None):
     # THE MID-FLIGHT FENCE. The claim on this album could not be renewed, so
     # Seekr may already have handed it to another stack. Importing is the
     # IRREVERSIBLE act -- it is what puts the album into the collection, and two
@@ -820,7 +821,8 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     # album stays journaled "importing" for recover_pending_imports — which is why
     # the scope-dir cleanup below only runs once the tail has returned.
     if soularr.use_beets:
-        soularr._import_with_beets(album_data, import_folder_fullpath, release_type)
+        soularr._import_with_beets(album_data, import_folder_fullpath, release_type,
+                                   on_beets_start=on_beets_start)
     else:
         soularr._import_with_music_tag(album_data, import_folder_fullpath, release_type)
     # The per-album scope dir is empty once the tail relocated the album folder out.
@@ -971,7 +973,8 @@ def retag_single_from_album(folder, album_data):
     return retagged
 
 
-def _import_with_beets(album_data, import_folder_fullpath, release_type):
+def _import_with_beets(album_data, import_folder_fullpath, release_type,
+                       on_beets_start=None):
     """
     Beets import tail: run `beet import -q` on the staged folder and account the
     outcome. A confident match is moved+tagged into processed_dir by beets itself; a
@@ -994,8 +997,13 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # Journal that a beets import was ATTEMPTED for this album, before it runs.
     # This is the evidence move_files_to_import_folder requires before reading
     # "file missing from source and staging" as "a prior beets run consumed it";
-    # without it that inference is unfalsifiable. album_data IS the grab_list
-    # entry, so this rides out on the monitor's next journal save.
+    # without it that inference is unfalsifiable.
+    #
+    # album_data is NOT the journal entry: every caller hands the importer a copy,
+    # so setting the key here reaches nothing a restart reads. on_beets_start is
+    # how the caller writes it into the live journal and onto disk -- until it
+    # existed the flag was never persisted, and every restart that killed beets
+    # re-downloaded the albums beets had already imported.
     #
     # Set BEFORE the import rather than after: the case being recorded is a crash
     # DURING beets, so a flag written afterwards would never exist when it is
@@ -1003,6 +1011,20 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # actually moving anything leaves the flag set with nothing consumed -- which
     # only returns the album to the behaviour it had before this guard.
     album_data["beets_import_started"] = True
+    if on_beets_start is not None:
+        try:
+            on_beets_start()
+        except Exception:                            # noqa: BLE001
+            # Not a reason to hold the import back. Without the flag on disk a
+            # restart mid-import re-downloads this album instead of recognising it
+            # as consumed -- wasteful, but the album survives, and it is exactly
+            # the pre-guard behaviour. Refusing to import would cost more.
+            logger.warning(
+                f"Could not journal that beets is importing "
+                f"{soularr.album_label(album_data, album_data.get('album_id'))}; "
+                f"if this import is interrupted, the album will be downloaded again.",
+                exc_info=True,
+            )
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
     if consumed:
         # PARTIAL album: exempt it from discarding before beets runs. It will
@@ -1405,7 +1427,13 @@ def recover_pending_imports(loaded):
         entry["album_id"] = album_id
         thread_failed = []
         try:
-            soularr.process_completed_album(entry, thread_failed, recovering=True)
+            # `entry` is the loaded journal's own dict, but nothing writes the
+            # journal before beets runs -- so a second crash mid-import would
+            # still lose the flag. journal_beets_started saves it first.
+            soularr.process_completed_album(
+                entry, thread_failed, recovering=True,
+                on_beets_start=functools.partial(
+                    soularr.journal_beets_started, loaded, album_id))
         except claims.ClaimUnavailable as ex:
             # NOT an import failure: Seekr could not be reached, so nothing was
             # learned about this album and no attempt is counted against it.

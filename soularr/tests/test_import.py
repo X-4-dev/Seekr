@@ -572,7 +572,7 @@ class TestRecoverPendingImports:
     def test_redrives_importing_and_drops_on_success(self, s, monkeypatch):
         called = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda entry, failed, recovering=False: called.append(entry["album_id"]))
+                            lambda entry, failed, recovering=False, **_: called.append(entry["album_id"]))
         loaded = {
             1: {"import_state": "importing", "title": "T", "artist": "A", "files": []},
             2: {"title": "other", "files": []},   # a normal in-flight download
@@ -583,7 +583,7 @@ class TestRecoverPendingImports:
         assert 2 in result              # untouched in-flight download stays
 
     def test_keeps_entry_when_recovery_crashes(self, s, monkeypatch):
-        def boom(entry, failed, recovering=False):
+        def boom(entry, failed, recovering=False, **_):
             raise RuntimeError("disk full")
         monkeypatch.setattr(s, "process_completed_album", boom)
         loaded = {1: {"import_state": "importing", "files": []}}
@@ -592,7 +592,7 @@ class TestRecoverPendingImports:
 
     def test_noop_without_importing_entries(self, s, monkeypatch):
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda e, f: pytest.fail("must not re-import a normal entry"))
+                            lambda e, f, **_: pytest.fail("must not re-import a normal entry"))
         loaded = {1: {"title": "T", "files": []}}
         result = s.recover_pending_imports(loaded)
         assert result == {1: {"title": "T", "files": []}}
@@ -1542,7 +1542,7 @@ class TestBeetsRecovery:
     def test_recover_pending_imports_passes_recovering_flag(self, s, monkeypatch):
         seen = []
 
-        def fake_process(album_data, failed_grab, recovering=False):
+        def fake_process(album_data, failed_grab, recovering=False, **_):
             seen.append(recovering)
 
         monkeypatch.setattr(s, "process_completed_album", fake_process)

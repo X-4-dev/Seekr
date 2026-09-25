@@ -19,6 +19,7 @@ raise into the download pipeline.
 import os
 import time
 import copy
+import functools
 import json
 import logging
 import threading
@@ -342,7 +343,11 @@ def run_journal_half(grab_list):
             # album_id is needed by process_completed_album (delete_from_wanted/stats).
             working["album_id"] = album_id
             try:
-                soularr.process_completed_album(working, [], recovering=True)
+                # `working` is a copy; this writes the flag into the journal.
+                soularr.process_completed_album(
+                    working, [], recovering=True,
+                    on_beets_start=functools.partial(
+                        soularr.journal_beets_started, grab_list, album_id))
             except soularr.claims.ClaimUnavailable as ex:
                 # Seekr unreachable: nothing learned, so no attempt is counted and
                 # no album is parked. Every remaining one would pay the same

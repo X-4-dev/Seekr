@@ -41,7 +41,7 @@ class TestRedriveOrphanedImports:
     def test_re_drives_an_orphan_in_recovery_mode_and_retires_it(self, s, monkeypatch):
         calls = []
 
-        def fake_process(album_data, failed, recovering=False):
+        def fake_process(album_data, failed, recovering=False, **_):
             calls.append((album_data["album_id"], recovering))
 
         monkeypatch.setattr(s, "process_completed_album", fake_process)
@@ -66,7 +66,7 @@ class TestRedriveOrphanedImports:
     def test_the_worker_gets_a_copy_not_the_journaled_entry(self, s, monkeypatch):
         seen = {}
 
-        def fake_process(album_data, failed, recovering=False):
+        def fake_process(album_data, failed, recovering=False, **_):
             seen["same"] = album_data is grab_list[7]
             raise RuntimeError("still broken")
 
@@ -76,7 +76,7 @@ class TestRedriveOrphanedImports:
         assert seen["same"] is False
 
     def test_a_failed_re_drive_is_counted_and_stays_journaled(self, s, monkeypatch):
-        def boom(album_data, failed, recovering=False):
+        def boom(album_data, failed, recovering=False, **_):
             raise OSError(28, "No space left on device")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -91,7 +91,7 @@ class TestRedriveOrphanedImports:
     def test_parks_at_the_ceiling_and_leaves_the_journal(self, s, monkeypatch):
         """Without the ceiling a deterministic failure would be retried every
         interval for the life of the daemon."""
-        def boom(album_data, failed, recovering=False):
+        def boom(album_data, failed, recovering=False, **_):
             raise OSError(36, "File name too long")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -104,7 +104,7 @@ class TestRedriveOrphanedImports:
         assert parked[7]["import_attempts"] == s.MAX_IMPORT_RECOVERY_ATTEMPTS
 
     def test_an_unreachable_seekr_is_not_counted(self, s, monkeypatch):
-        def unreachable(album_data, failed, recovering=False):
+        def unreachable(album_data, failed, recovering=False, **_):
             raise s.claims.ClaimUnavailable("connect timeout")
 
         monkeypatch.setattr(s, "process_completed_album", unreachable)
@@ -116,7 +116,7 @@ class TestRedriveOrphanedImports:
 
     def test_a_normal_import_crash_is_still_not_counted(self, s, monkeypatch):
         """The first crash comes from the normal path; the re-drives count."""
-        def boom(album_data, failed, recovering=False):
+        def boom(album_data, failed, recovering=False, **_):
             raise RuntimeError("beets exploded")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -170,7 +170,7 @@ class TestOutageIsNotCounted:
     def test_a_long_outage_never_reaches_review(self, s, monkeypatch, tmp_path):
         """The re-drive path end to end: the mark must be written back to the
         live journal, or every re-drive looks like a first failure."""
-        def boom(album_data, failed, recovering=False):
+        def boom(album_data, failed, recovering=False, **_):
             raise OSError(28, "No space left on device")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -400,7 +400,7 @@ class TestCrashToRetryEndToEnd:
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         calls = []
 
-        def process(album_data, failed, recovering=False):
+        def process(album_data, failed, recovering=False, **_):
             calls.append(recovering)
             if not recovering:
                 raise OSError(28, "No space left on device")

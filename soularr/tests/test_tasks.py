@@ -148,7 +148,7 @@ class TestImportOwnership:
     def test_threaded_import_marks_and_releases_ownership(self, s, monkeypatch):
         seen = {}
 
-        def fake_process(album_data, failed, recovering=False):
+        def fake_process(album_data, failed, recovering=False, **_):
             # Observed from inside the import, i.e. while the thread owns it.
             seen["owned_during"] = set(s._import_owned)
 
@@ -167,7 +167,7 @@ class TestImportOwnership:
         assert s._import_owned == set()
 
     def test_ownership_is_released_even_when_the_import_raises(self, s, monkeypatch):
-        def boom(album_data, failed, recovering=False):
+        def boom(album_data, failed, recovering=False, **_):
             raise RuntimeError("beets exploded")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -189,7 +189,7 @@ class TestJournalHalf:
     def test_redrives_every_importing_entry(self, s, monkeypatch):
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+                            lambda ad, failed, recovering=False, **_: driven.append(ad["album_id"]))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
         grab_list = {1: self._entry(), 2: self._entry()}
         s.tasks.run_journal_half(grab_list)
@@ -199,7 +199,7 @@ class TestJournalHalf:
     def test_ignores_entries_that_are_still_downloading(self, s, monkeypatch):
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+                            lambda ad, failed, recovering=False, **_: driven.append(ad["album_id"]))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
         grab_list = {1: self._entry(), 2: self._entry(import_state=None)}
         s.tasks.run_journal_half(grab_list)
@@ -210,7 +210,7 @@ class TestJournalHalf:
         # drain-timeout path, where a straggler may still be importing.
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+                            lambda ad, failed, recovering=False, **_: driven.append(ad["album_id"]))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
         s._import_owned.add(1)
         grab_list = {1: self._entry(), 2: self._entry()}
@@ -223,7 +223,7 @@ class TestJournalHalf:
         and import it a second time."""
         seen = {}
 
-        def fake_process(ad, failed, recovering=False):
+        def fake_process(ad, failed, recovering=False, **_):
             seen[ad["album_id"]] = set(s._import_owned)
 
         monkeypatch.setattr(s, "process_completed_album", fake_process)
@@ -235,7 +235,7 @@ class TestJournalHalf:
     def test_releases_ownership_when_the_import_raises(self, s, monkeypatch, tmp_path):
         s.parked_imports_file_path = str(tmp_path / "parked.json")
 
-        def boom(ad, failed, recovering=False):
+        def boom(ad, failed, recovering=False, **_):
             raise RuntimeError("beets exploded")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -250,7 +250,7 @@ class TestJournalHalf:
         album is importing must still be skipped when its turn comes."""
         driven = []
 
-        def fake_process(ad, failed, recovering=False):
+        def fake_process(ad, failed, recovering=False, **_):
             driven.append(ad["album_id"])
             if ad["album_id"] == 1:
                 s._import_owned.add(2)       # the orphan pass takes album 2
@@ -267,7 +267,7 @@ class TestJournalHalf:
         s.parked_imports_file_path = str(tmp_path / "parked.json")
         live = {}
 
-        def fake_process(ad, failed, recovering=False):
+        def fake_process(ad, failed, recovering=False, **_):
             live["same"] = ad is grab_list[1]
             live["files_same"] = ad["files"][0] is grab_list[1]["files"][0]
             ad["import_folder"] = "/x"
@@ -284,14 +284,14 @@ class TestJournalHalf:
 
     def test_terminal_entries_are_removed_from_the_grab_list(self, s, monkeypatch):
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda ad, failed, recovering=False: None)
+                            lambda ad, failed, recovering=False, **_: None)
         monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
         grab_list = {1: self._entry()}
         s.tasks.run_journal_half(grab_list)
         assert grab_list == {}
 
     def test_a_raising_album_stays_journaled_and_counts_failed(self, s, monkeypatch):
-        def boom(ad, failed, recovering=False):
+        def boom(ad, failed, recovering=False, **_):
             raise RuntimeError("beets exploded")
 
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -305,7 +305,7 @@ class TestJournalHalf:
     def test_persists_the_grab_list_after_mutating_it(self, s, monkeypatch):
         saved = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda ad, failed, recovering=False: None)
+                            lambda ad, failed, recovering=False, **_: None)
         monkeypatch.setattr(s, "save_grab_list_locked",
                             lambda p, gl: saved.append(dict(gl)))
         s.tasks.run_journal_half({1: self._entry()})
@@ -502,7 +502,7 @@ class TestImportUntrackedFolder:
 
     def test_a_beets_failure_reports_failed_and_leaves_the_folder(
             self, s, monkeypatch, tmp_path):
-        def boom(folder):
+        def boom(folder, **_):
             raise RuntimeError("beet exited 1")
 
         monkeypatch.setattr(s, "beets_import_album", boom)
@@ -690,7 +690,7 @@ class TestService:
         assert s.tasks.already_completed(99) is False
 
     def test_a_crashing_pass_still_restores_the_pause(self, s, monkeypatch):
-        def boom(grab_list):
+        def boom(grab_list, **_):
             raise RuntimeError("pass exploded")
 
         monkeypatch.setattr(s.tasks, "run_pass", boom)

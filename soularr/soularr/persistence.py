@@ -895,6 +895,31 @@ def save_grab_list_locked(file_path, grab_list, lock=None):
     soularr.save_grab_list(file_path, snapshot)
 
 
+def journal_beets_started(grab_list, album_id, file_path=None):
+    """
+    Record on the LIVE journal entry that a beets import of `album_id` is about to
+    run, and write the journal before returning.
+
+    The importer cannot do this itself: every import path hands it a COPY of the
+    entry, so its own album_data["beets_import_started"] never reaches disk, and a
+    restart that killed beets mid-import found no evidence that beets had ever run.
+    The recovery guard in move_files_to_import_folder then read the files beets had
+    already moved into the library as lost, and re-downloaded the album.
+
+    The entry is mutated under grab_list_lock, which is what save_grab_list_locked
+    snapshots under, so a concurrent snapshot never sees it change size. A missing
+    entry (already popped by another path) is left alone rather than re-created.
+    """
+    if file_path is None:
+        file_path = soularr.grab_list_file_path
+    with soularr.grab_list_lock:
+        entry = grab_list.get(album_id)
+        if not isinstance(entry, dict):
+            return
+        entry["beets_import_started"] = True
+    soularr.save_grab_list_locked(file_path, grab_list)
+
+
 def load_grab_list(file_path):
     """
     Load the persisted in-flight journal (grab_list.json).

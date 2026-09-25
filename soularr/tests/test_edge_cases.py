@@ -223,7 +223,7 @@ def test_load_rejected_users_ioerror_returns_empty(s, monkeypatch, tmp_path):
 # monitor_downloads: remove_completed_downloads failure swallowed after import
 # --------------------------------------------------------------------------- #
 def test_monitor_remove_completed_failure_swallowed(s, mock_slskd, monkeypatch):
-    monkeypatch.setattr(s, "process_completed_album", lambda data, failed: None)
+    monkeypatch.setattr(s, "process_completed_album", lambda data, failed, **_: None)
     monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
     mock_slskd.transfers.get_download.return_value = {
         "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}

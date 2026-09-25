@@ -540,12 +540,19 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock,
         soularr._import_owned.add(album_id)
     try:
         thread_failed = []
+
+        def on_beets_start():
+            # album_data is this worker's copy; the flag has to reach the journal.
+            soularr.journal_beets_started(grab_list, album_id)
+
         try:
             if recovering:
                 soularr.process_completed_album(
-                    album_data, thread_failed, recovering=True)
+                    album_data, thread_failed, recovering=True,
+                    on_beets_start=on_beets_start)
             else:
-                soularr.process_completed_album(album_data, thread_failed)
+                soularr.process_completed_album(
+                    album_data, thread_failed, on_beets_start=on_beets_start)
         except Exception as ex:                      # noqa: BLE001
             if isinstance(ex, soularr.claims.ClaimUnavailable):
                 # Seekr unreachable: nothing learned about the album, so it is
@@ -1092,15 +1099,17 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # dict while the import thread inserted into it, raising
                 # "dictionary changed size during iteration" out of the snapshot and
                 # killing the continuous daemon. With a copy the journaled entry is
-                # frozen from here until threaded_import's pop, so nothing can change
-                # size underneath the snapshot.
+                # changed from here until threaded_import's pop only under
+                # grab_list_lock, so nothing can change size underneath the snapshot.
                 #
                 # Nothing is lost by not journaling the worker's writes: import_path
                 # and beets_consumed are recomputed from scratch on every recovery
-                # pass, and the only field ever read back across a restart is
-                # import_folder, at the legacy-staging branch in
-                # process_completed_album — which is a migration shim for entries
-                # written before staging became album-id-scoped. Freezing the entry
+                # pass, and import_folder is read back only at the legacy-staging
+                # branch in process_completed_album — a migration shim for entries
+                # written before staging became album-id-scoped. The one worker
+                # write a restart DOES need, beets_import_started, is written into
+                # this entry under the lock by journal_beets_started, never through
+                # the copy. Freezing the entry
                 # also stops the importer's LATE import_folder rewrites (the
                 # processed / needs-review / duplicates destination, and for a beets
                 # import the processed_dir ROOT) from reaching the journal, where a

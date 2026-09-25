@@ -122,7 +122,7 @@ class TestMonitorDownloads:
         # One album, all files done -> import thread launched, removed from grab_list.
         imported = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda data, failed: imported.append(data["album_id"]))
+                            lambda data, failed, **_: imported.append(data["album_id"]))
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
 
         grab_list = {1: {
@@ -277,7 +277,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         imported = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda data, failed: imported.append(data["album_id"]))
+                            lambda data, failed, **_: imported.append(data["album_id"]))
         requeues = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
                             lambda username, files, file_dir, keep_filenames=None, album_id=None:
@@ -939,7 +939,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         imported = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda data, failed: imported.append(data["album_id"]))
+                            lambda data, failed, **_: imported.append(data["album_id"]))
         # First poll 404s (missing), second poll succeeds -> album completes.
         calls = {"n": 0}
 
@@ -985,7 +985,7 @@ class TestImportJournaling:
         observed = {}
         release = threading.Event()
 
-        def blocking_import(data, failed):
+        def blocking_import(data, failed, **_):
             # While the import runs, the album is STILL in grab_list marked importing.
             observed["state"] = grab_list.get(1, {}).get("import_state")
             observed["present"] = 1 in grab_list
@@ -1019,7 +1019,7 @@ class TestImportJournaling:
         wedged = threading.Event()
         release = threading.Event()
 
-        def wedged_import(data, failed):
+        def wedged_import(data, failed, **_):
             wedged.set()
             release.wait(30)   # held until the assertions below have run
 
@@ -1050,7 +1050,7 @@ class TestImportJournaling:
         }}
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda d, f: pytest.fail("import must not be re-launched"))
+                            lambda d, f, **_: pytest.fail("import must not be re-launched"))
         any_downloading, _read_failed, state_by_id = s._poll_cycle(
             grab_list, [], [], threading.Lock())
         mock_slskd.transfers.get_download.assert_not_called()
@@ -1073,7 +1073,7 @@ class TestImportJournaling:
         handed = {}
         release = threading.Event()
 
-        def capture(data, failed):
+        def capture(data, failed, **_):
             handed["entry"] = data
             release.wait(5)
 
@@ -1123,7 +1123,7 @@ class TestImportJournaling:
         stop = threading.Event()
         started = threading.Event()
 
-        def churning_import(data, failed):
+        def churning_import(data, failed, **_):
             # Stands in for move_files_to_import_folder / process_completed_album:
             # new keys on the album entry and on every file dict, no lock held.
             started.set()
