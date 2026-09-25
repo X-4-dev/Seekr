@@ -9014,6 +9014,21 @@ class QueuePageTest(_RouteFixture):
         self.assertIn('hx-confirm="unset"', loader)
         self.assertIn('hx-target="this"', loader)
 
+    def test_a_link_in_the_list_does_not_inherit_the_forms_confirm(self):
+        # <body hx-boost="true"> makes every link an htmx request, and a link
+        # inside the remove <form> inherits its hx-confirm: "view artist" asked
+        # "Remove the selected releases?" before navigating.
+        for path in ("/ui/queue", "/ui/partials/queue?expand=all"):
+            text = self._get(self._live(), path=path).text
+            form = re.search(r'<form class="wanted-form".*?</form>', text,
+                             re.S).group(0)
+            links = re.findall(r'<a\b[^>]*>', form)
+            self.assertTrue(links)
+            for link in links:
+                with self.subTest(path=path, link=link):
+                    self.assertTrue('hx-confirm="unset"' in link
+                                    or 'hx-boost="false"' in link)
+
     def test_the_group_fragment_renders_that_artists_rows_with_live_state(self):
         other = self._artist("Portishead", sid="98")
         self.db.upsert_albums(other, [{

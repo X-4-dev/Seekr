@@ -93,7 +93,10 @@
       {% if show_live and live_here %}
       <span class="badge running queue-group__live">{{ live_here|length }} in flight</span>
       {% endif %}
-      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
+      {# hx-confirm="unset": <body hx-boost> makes this link an htmx request,
+         and it would inherit the remove form's confirm. #}
+      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}"
+         hx-confirm="unset">view artist</a>
     </h2>
     <ul{% if not expand_all %} hx-get="/ui/partials/queue-group/{{ albums[0].artistId }}"
         hx-trigger="queue-expand" hx-target="this" hx-swap="innerHTML"
