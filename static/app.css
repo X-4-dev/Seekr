@@ -1965,9 +1965,11 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
   border-radius: 4px;
   /* A queue can hold 2,000 entries in a scroll box: rows out of view are
      not rendered, and their covers are not fetched. The intrinsic size
-     keeps the scrollbar honest -- change it with the row's height. */
+     keeps the scrollbar honest -- change it with the row's height
+     (measured 2.82rem; the coarse-pointer block below has the touch
+     height, where button.link's 44px minimum makes the row taller). */
   content-visibility: auto;
-  contain-intrinsic-size: auto 2.6rem;
+  contain-intrinsic-size: auto 2.8rem;
 }
 .player__queue-item:hover { background: rgb(255 255 255 / 4%); }
 .player__queue-item.on { background: rgb(240 192 97 / 8%); }
@@ -2499,6 +2501,8 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
     min-height: 44px;
     padding: 0 0.35rem;
   }
+  /* The player's queue rows grow with the rule above (measured 3.15rem). */
+  .player__queue-item { contain-intrinsic-size: auto 3.15rem; }
   /* The pill row actions need the same treatment — .row-action is not a
      .link, so it would otherwise stay a ~20px tall tap target. */
   button.row-action {

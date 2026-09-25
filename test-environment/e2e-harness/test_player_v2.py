@@ -969,9 +969,11 @@ def queue(pw) -> None:
     check("...and just the album on the second line",
           bool(bare) and bare["sub"] == "Synthetic", str(bare))
 
-    page.click("#player-queue > li:nth-child(3) .player__queue-play")
+    # The cover, not the button's centre: a click on a child span must
+    # still reach the row's play button.
+    page.click("#player-queue > li:nth-child(3) .player__queue-art")
     page.wait_for_timeout(300)
-    check("clicking anywhere on a row plays it",
+    check("clicking a row's cover plays it",
           page.evaluate("seekrPlayer.index()") == 2)
     page.click("#player-queue > li:nth-child(4) .player__queue-drop")
     page.wait_for_timeout(300)
