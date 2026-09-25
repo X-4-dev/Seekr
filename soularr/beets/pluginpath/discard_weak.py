@@ -31,18 +31,36 @@ Config keys (all under a top-level `discard_weak:` block):
     no_candidates  park | discard                             (default park)
     track_count    park | discard                             (default discard)
     dest           move here; empty means delete outright     (default '')
-    log            one line per disposal                      (default <config dir>/discarded.log)
+    log            one line per disposal or spare             (default <config dir>/discarded.log)
     sources        rail 2: only paths strictly below these     (default [])
     dry_run        decide and log, dispose nothing            (default no)
+    path_check     compare candidates with the FOLDER PATH    (default no)
+    path_check_dry_run  log the path check's changes only      (default YES)
+    path_min_similarity album-title score needed to agree     (default 0.8)
+
+The path check compares every candidate's artist (a case-insensitive
+substring, else a fuzzy match, after folding punctuation and accents) and album
+title (fuzzy) with
+the part of the album's folder path below its source root -- never with the
+files' tags. It changes the policy's answer in two ways and only these:
+`path_mismatch` discards an album the policy would park when NO candidate is
+the album the folder names, and `spare` keeps for review a `distance` discard
+when one IS. Where it cannot tell, it changes nothing. Its own dry run logs
+those two changes as `would-path_mismatch` / `would-spare` and leaves every
+other class acting as it does with the check off; the master `dry_run` still
+covers everything.
 
 `no_candidates` defaults to `park` deliberately. A MusicBrainz outage or a
 shedding mirror produces that verdict for EVERY album in a cycle, so discarding
 it would cascade an upstream outage into data loss. Setting it to `discard` is
 choosing to accept that.
 """
+import difflib
 import os
+import re
 import shutil
 import time
+import unicodedata
 
 import beets
 from beets.plugins import BeetsPlugin
@@ -132,6 +150,300 @@ def should_discard(task, policy):
     if distance is None:
         return False
     return distance > policy["max_distance"]
+
+
+# --- The path check -------------------------------------------------------
+#
+# Compares each candidate's artist and album with the album's FOLDER PATH,
+# never with the tags beets read from its files. On Soularr the folder is
+# built from the wanted record itself (`<Artist - Title (Year) [Type]>`), so it
+# says what was asked for, while the tags say whatever the uploader wrote. On
+# the music server it is whatever the uploader named the folders.
+#
+# Every answer is three-valued: agrees, disagrees, or unknown. Unknown is "no
+# opinion" and changes nothing, so a name this code cannot read is never the
+# basis for a deletion.
+
+PATH_MISMATCH = "path_mismatch"
+SPARE = "spare"
+
+AGREES = "agrees"
+DISAGREES = "disagrees"
+UNKNOWN = "unknown"
+
+try:
+    # A hard dependency of beets itself, so present wherever the plugin loads.
+    # The fallback only strips accents; it cannot transliterate ø or ß.
+    from unidecode import unidecode as _transliterate
+except ImportError:  # pragma: no cover - beets always ships it
+    _transliterate = None
+
+
+def fold(text):
+    """`text` reduced to the characters that identify a name: ASCII-folded,
+    case-folded, "&" read as "and", and everything but letters and digits
+    removed -- spaces included.
+
+    Removing rather than replacing punctuation is what lets "AC/DC", "AC-DC" and
+    Soularr's sanitized "ACDC" all fold alike. Dropping spaces too makes the
+    artist test's first step a plain substring test, as asked (artist_in_path
+    falls back to a fuzzy one). That does let a short name
+    match inside a longer word ("Air" in "Chair"), and that error is accepted
+    deliberately: a false AGREEMENT only ever keeps an album for review, while
+    a word-boundary test would add false disagreements, and those delete.
+    """
+    if not isinstance(text, str):
+        return ""
+    if _transliterate is not None:
+        text = _transliterate(text)
+    else:
+        text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                       if not unicodedata.combining(c))
+    text = text.casefold().replace("&", "and")
+    for short, full in _ABBREVIATIONS:
+        text = short.sub(full, text)
+    return re.sub(r"[\W_]+", "", text)
+
+
+# Spelled out before folding, because "Pt. 1" and "Part 1" fold to strings
+# too short for a fuzzy score to forgive the difference.
+_ABBREVIATIONS = (
+    (re.compile(r"\bvol\b\.?"), "volume"),
+    (re.compile(r"\bpt\b\.?"), "part"),
+)
+
+
+def path_text(path, sources):
+    """The part of `path` below the source root that holds it, or None.
+
+    Only that part is the album's. The root's own name is the operator's:
+    `/mnt/data/uploaded_music` would otherwise let any artist called "Music"
+    agree with every album in the inbox. Parent folders below the root DO
+    count, because the artist is often one (`Artist/Album/`).
+    """
+    real = _resolved(path)
+    if real is None:
+        return None
+    for source in sources or ():
+        root = _resolved(source)
+        if root and real != root and _is_within(real, root):
+            rel = os.path.relpath(real, root)
+            if _may_be_truncated(rel):
+                return None
+            return rel
+    return None
+
+
+# A folder name this long may have been cut short: Soularr's
+# sanitize_folder_name caps names at 255 BYTES and keeps the head, so a long
+# credit plus a long title loses the title's tail, and a filesystem refuses
+# anything longer anyway. A cut title scores low against the full MusicBrainz
+# title and would read as a DISAGREEMENT, which deletes the right album. The
+# margin below 255 covers the tidy-up after the cut (a trailing blank or dot)
+# and a multi-byte character split at the boundary.
+_TRUNCATION_SUSPECT_BYTES = 240
+
+
+def _may_be_truncated(rel):
+    """True when any component of `rel` is long enough to have been cut."""
+    for part in rel.split(os.sep):
+        try:
+            size = len(os.fsencode(part))
+        except (UnicodeError, ValueError):
+            return True
+        if size >= _TRUNCATION_SUSPECT_BYTES:
+            return True
+    return False
+
+
+_VARIOUS = fold("Various Artists")
+_LEADING_THE = re.compile(r"^\s*the\s+", re.IGNORECASE)
+_TRAILING_THE = re.compile(r",\s*the\s*$", re.IGNORECASE)
+
+
+def _artist_names(info):
+    """Every folded spelling of the candidate's artist beets gave us."""
+    raw = []
+    for key in ("artist", "artist_credit", "artist_sort"):
+        raw.append(getattr(info, key, None))
+    for key in ("artists", "artists_credit", "artists_sort"):
+        value = getattr(info, key, None)
+        if isinstance(value, (list, tuple)):
+            raw.extend(value)
+    names = set()
+    for name in raw:
+        if not isinstance(name, str):
+            continue
+        for variant in (name, _LEADING_THE.sub("", name), _TRAILING_THE.sub("", name)):
+            folded = fold(variant)
+            if folded:
+                names.add(folded)
+    return names
+
+
+def artist_in_path(info, text, min_similarity=0.8):
+    """True when one of the candidate's artist names appears in `text` (already
+    folded), False when none does, None when there is no name to look for.
+
+    "Appears" is an exact substring first, then fuzzy: a stretch of `text`
+    scoring at least `min_similarity` against the name, with a character or
+    so of give in the stretch's length. Seekr's spelling and every MusicBrainz
+    spelling can differ by one character -- "P!nk" folds to "pnk", the folder
+    says "Pink" -- and an exact test reads that as a definite disagreement,
+    which deletes the right album however well its title matches.
+
+    "Various Artists" answers True: it names nobody, and uploaders write it as
+    "VA" or leave it out altogether, so only the title can tell a compilation
+    from another one.
+    """
+    names = _artist_names(info)
+    if not names:
+        return None
+    if _VARIOUS in names:
+        return True
+    if any(name in text for name in names):
+        return True
+    return any(_partial_ratio(name, text, slack=max(1, len(name) // 5))
+               >= min_similarity for name in names)
+
+
+_BRACKETED = re.compile(r"\s*[\(\[\{][^\)\]\}]*[\)\]\}]")
+
+
+def _partial_ratio(short, long, slack=0):
+    """Best difflib ratio of `short` against any stretch of `long` lined up
+    with one of their shared runs.
+
+    The folder name carries more than the title -- the artist, a year, a format
+    tag -- so the title is scored against the stretch of the folder it lines up
+    with, not the whole string.
+
+    `slack` lets that stretch start up to that many characters early or late
+    and be up to that many characters longer. Zero is a same-length window. A
+    short name needs the give: "pnk" against "pink" is one insertion, and no
+    three-character window of "pink" scores above 0.67.
+
+    The stretch may also be SHORTER than `short`, but only for strings of five
+    characters or more. Below that one dropped character is a quarter of the
+    name, and a shrinking window lets "blur" agree with "blu(e)" and "sia"
+    with "(variou)sa(rtists)".
+    """
+    # autojunk=False throughout: from 200 characters on, difflib's heuristic
+    # treats every letter that recurs as junk, and a long title would score
+    # lower than its match deserves -- a false disagreement, which deletes.
+    if len(short) >= len(long):
+        return difflib.SequenceMatcher(None, short, long, autojunk=False).ratio()
+    best = 0.0
+    shrink = slack if len(short) >= 5 else 0
+    matcher = difflib.SequenceMatcher(None, short, long, autojunk=False)
+    for block in matcher.get_matching_blocks():
+        aligned = block.b - block.a
+        for shift in range(-slack, slack + 1):
+            for size in range(len(short) - shrink, len(short) + slack + 1):
+                start = max(0, min(aligned + shift, len(long) - size))
+                window = long[start:start + size]
+                best = max(best, difflib.SequenceMatcher(
+                    None, short, window, autojunk=False).ratio())
+                if best == 1.0:
+                    return best
+    return best
+
+
+def album_similarity(title, text):
+    """0.0-1.0: how well the candidate's album title matches `text` (already
+    folded), or None when there is no title to compare.
+
+    Bracketed parts of the title are optional: MusicBrainz says "Abbey Road
+    (Super Deluxe Edition)" where the folder says "Abbey Road (2019)", and
+    either version agreeing is enough.
+    """
+    if not isinstance(title, str) or not text:
+        return None
+    variants = {fold(title), fold(_BRACKETED.sub("", title))}
+    variants.discard("")
+    if not variants:
+        return None
+    return max(_partial_ratio(variant, text) for variant in variants)
+
+
+def candidate_agrees(info, text, min_similarity):
+    """True, False, or None (cannot tell) for one candidate.
+
+    Agreement needs both names. Either one definitely failing is a
+    disagreement, even when the other could not be read.
+    """
+    artist = artist_in_path(info, text, min_similarity)
+    similarity = album_similarity(getattr(info, "album", None), text)
+    if artist is False:
+        return False
+    if similarity is not None and similarity < min_similarity:
+        return False
+    if artist is None or similarity is None:
+        return None
+    return True
+
+
+def path_agreement(task, text, min_similarity):
+    """AGREES when any candidate matches the folder, DISAGREES when every one
+    definitely does not, UNKNOWN otherwise.
+
+    Any candidate rather than the best one, because a reviewer can pick a
+    lower-ranked candidate: one that matches the folder is a reason to keep the
+    album for review. One unreadable candidate makes the whole answer UNKNOWN.
+    """
+    candidates = list(getattr(task, "candidates", None) or [])
+    if not text or not candidates:
+        return UNKNOWN
+    answers = [candidate_agrees(getattr(match, "info", None), text, min_similarity)
+               for match in candidates]
+    if any(answer is True for answer in answers):
+        return AGREES
+    if any(answer is None for answer in answers):
+        return UNKNOWN
+    return DISAGREES
+
+
+def path_verdict(task, policy, agreement):
+    """How the path check changes should_discard's answer, if at all.
+
+    PATH_MISMATCH: the policy parks this album, but no candidate is the album
+    the folder names -- a reviewer would be choosing between wrong releases.
+
+    SPARE: the policy discards this album on distance, but a candidate IS the
+    album the folder names, so a reviewer has something to work with. Only the
+    `distance` class is spared: `track_count` discards an incomplete download
+    of the right album on purpose, so that it is fetched again.
+
+    None: no change. An album the policy already discards keeps its existing
+    class rather than being relabelled, and UNKNOWN never changes anything.
+    """
+    discarding = should_discard(task, policy)
+    if agreement == DISAGREES and not discarding:
+        return PATH_MISMATCH
+    if agreement == AGREES and discarding and classify(task) == DISTANCE:
+        return SPARE
+    return None
+
+
+def decide(task, policy, verdict, path_dry):
+    """The (tag, dry) entries dispose_pending acts on for one album.
+
+    `verdict` is path_verdict's answer, None when the path check is off.
+    `path_dry` is the path check's OWN dry run: its entries are logged with
+    `would-` and change nothing, while the existing classes go on disposing
+    exactly as they would with the check switched off. So a dry-run SPARE is
+    a note beside the disposal that still happens, not a veto.
+    """
+    entries = []
+    if verdict == SPARE:
+        entries.append((SPARE, path_dry))
+        if not path_dry:
+            return entries
+    if should_discard(task, policy):
+        entries.append((classify(task), False))
+    elif verdict == PATH_MISMATCH:
+        entries.append((PATH_MISMATCH, path_dry))
+    return entries
 
 
 # A folder carrying this file is never disposed of, whatever the verdict.
@@ -425,6 +737,11 @@ class DiscardWeakPlugin(BeetsPlugin):
             "log": "",
             "sources": [],
             "dry_run": False,
+            "path_check": False,
+            # On by default, unlike `dry_run`: a hand-written config that only
+            # adds `path_check: yes` previews the check before it deletes.
+            "path_check_dry_run": True,
+            "path_min_similarity": 0.8,
         })
         self._pending = []
         self.register_listener("import_task_choice", self.consider)
@@ -471,9 +788,21 @@ class DiscardWeakPlugin(BeetsPlugin):
                     sources):
                 self._log.debug("discard_weak: %s failed the path rails; parking", path)
                 return
-            if not should_discard(task, self._policy()):
-                return
-            self._pending.append((classify(task), path))
+            policy = self._policy()
+            verdict = None
+            path_dry = False
+            if self.config["path_check"].get(bool):
+                path_dry = self.config["path_check_dry_run"].get(bool)
+                text = fold(path_text(path, sources) or "")
+                # Clamped here as well as in Soularr's config loader, because the
+                # music server configures the plugin directly: above 1.0 no
+                # title could agree, and every parked album would be discarded.
+                min_similarity = min(1.0, max(
+                    0.0, self.config["path_min_similarity"].get(float)))
+                verdict = path_verdict(task, policy, path_agreement(
+                    task, text, min_similarity))
+            for tag, dry in decide(task, policy, verdict, path_dry):
+                self._pending.append((tag, path, dry))
         except Exception:
             self._log.debug("discard_weak: decision failed", exc_info=True)
 
@@ -499,8 +828,13 @@ class DiscardWeakPlugin(BeetsPlugin):
                 "successful import. %d album(s) park as usual.",
                 log_path, len(pending))
             return
-        for klass, path in pending:
+        for klass, path, entry_dry in pending:
             try:
+                dry = dry_run or entry_dry
+                if klass == SPARE:
+                    # A note, never a disposal: the album parks as usual.
+                    append_log(log_path, ("would-" if dry else "") + SPARE, path)
+                    continue
                 # Before the dry-run branch, so a dry run previews exactly what
                 # a live run would dispose of.
                 if holds_other_albums(path):
@@ -509,7 +843,7 @@ class DiscardWeakPlugin(BeetsPlugin):
                         "another album; it stays where it is and will be parked "
                         "as usual.", path)
                     continue
-                if dry_run:
+                if dry:
                     append_log(log_path, "would-" + klass, path)
                     self._log.info("discard_weak: would discard %s (%s)", path, klass)
                     continue

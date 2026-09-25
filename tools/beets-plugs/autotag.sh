@@ -533,8 +533,10 @@ imported_bytes=$(( before_bytes - after_bytes ))
 # bytes from what arrived in its dest, which a deletion never reaches.
 if [[ -n "$discard_log" && -f "$discard_log" ]]; then
     discard_lines="$(tail -c "+$(( discard_offset + 1 ))" -- "$discard_log")"
-    discarded_albums="$(grep -c -v '^would-' <<< "$discard_lines" || true)"
-    would_albums="$(grep -c '^would-' <<< "$discard_lines" || true)"
+    # `spare` / `would-spare` are the path check KEEPING an album: it parks,
+    # so it is neither a discard nor a would-discard.
+    discarded_albums="$(grep -c -v -E '^(would-|spare )' <<< "$discard_lines" || true)"
+    would_albums="$(grep -E '^would-' <<< "$discard_lines" | grep -c -v '^would-spare ' || true)"
     [[ -n "$discard_lines" ]] || discarded_albums=0
     if (( discarded_albums )); then
         read -r dest_tracks_after _ dest_bytes_after < <(survey "$discard_dest")
@@ -550,7 +552,8 @@ if [[ -n "$discard_log" && -f "$discard_log" ]]; then
         imported_albums=$(( imported_albums - discarded_albums ))
         imported_bytes=$(( imported_bytes - discarded_bytes ))
     fi
-    if (( discarded_albums || would_albums )); then
+    spared_albums="$(grep -c -E '^(would-)?spare ' <<< "$discard_lines" || true)"
+    if (( discarded_albums || would_albums || spared_albums )); then
         log "discard_weak this run, by verdict (see $discard_log):"
         while read -r count tag; do
             log "  $count  $tag"

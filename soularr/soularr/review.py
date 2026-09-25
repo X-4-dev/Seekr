@@ -210,8 +210,13 @@ def count_discards(path):
 
     A `would-` tag is a dry run — the plugin decided but disposed of nothing —
     so it is counted separately and never as a disposal.
+
+    `spare` / `would-spare` are the path check keeping an album for review
+    that the `distance` class would have discarded. Those are not discards of
+    any kind, so they have counts of their own.
     """
-    report = {"discarded": 0, "would_discard": 0, "by_class": {}}
+    report = {"discarded": 0, "would_discard": 0, "by_class": {},
+              "would_by_class": {}, "spared": 0, "would_spare": 0}
     for candidate in (path + ".1", path):
         try:
             with open(candidate, encoding="utf-8", errors="replace") as fh:
@@ -222,17 +227,21 @@ def count_discards(path):
             tag, _, rest = line.strip().partition(" ")
             if not rest.strip():
                 continue
-            if tag.startswith("would-"):
-                report["would_discard"] += 1
+            would = tag.startswith("would-")
+            klass = tag[len("would-"):] if would else tag
+            if klass == "spare":
+                report["would_spare" if would else "spared"] += 1
                 continue
             # The same set beets_import._assign_discards reads the log with, not
             # a second hand-written copy: a class missing from one and present in
             # the other means the dry-run readback counts `would-<class>` lines
             # that the real run then never reports at all.
-            if tag not in soularr.beets_import._DISCARD_TAGS:
+            if klass not in soularr.beets_import._DISCARD_TAGS:
                 continue
-            report["discarded"] += 1
-            report["by_class"][tag] = report["by_class"].get(tag, 0) + 1
+            count, by_class = (("would_discard", "would_by_class") if would
+                               else ("discarded", "by_class"))
+            report[count] += 1
+            report[by_class][klass] = report[by_class].get(klass, 0) + 1
     return report
 
 
@@ -359,7 +368,8 @@ def _print_discards(discard_log_path):
     if not discard_log_path:
         return
     discards = count_discards(discard_log_path)
-    if not discards["discarded"] and not discards["would_discard"]:
+    if not any(discards[key] for key in (
+            "discarded", "would_discard", "spared", "would_spare")):
         return
     if discards["discarded"]:
         by_class = ", ".join(
@@ -369,10 +379,26 @@ def _print_discards(discard_log_path):
         print(f"    These are counted in the parked figures above (beets logged "
               f"the skip), but their folders are gone. From {discard_log_path}.")
     if discards["would_discard"]:
-        print(f"\n  Would discard (discard_dry_run is ON, nothing was disposed "
-              f"of): {discards['would_discard']}")
+        by_class = ", ".join(
+            f"{name} {n}" for name, n in sorted(discards["would_by_class"].items()))
+        print(f"\n  Would discard (a dry run is ON — discard_dry_run, or "
+              f"discard_path_check_dry_run for path_mismatch — nothing was "
+              f"disposed of): {discards['would_discard']} — {by_class}")
         print("    Read these against the queue below before turning the dry "
-              "run off — this is the step that validates discard_max_distance.")
+              "run off — this is the step that validates discard_max_distance "
+              "and discard_path_min_similarity.")
+    if discards["spared"]:
+        print(f"\n  Spared by the path check (the folder name matched a "
+              f"candidate, so these parked instead of being discarded on "
+              f"distance): {discards['spared']}")
+    if discards["would_spare"]:
+        # Two dry runs write `would-spare`, with opposite outcomes: under
+        # discard_path_check_dry_run the distance class still discarded the
+        # album; under discard_dry_run nothing was disposed of at all.
+        print(f"\n  Would spare (a dry run is ON; the folder name matched a "
+              f"candidate): {discards['would_spare']}")
+        print("    Under discard_path_check_dry_run these were still discarded "
+              "on distance; under discard_dry_run they were left in place.")
 
 
 def run_summary(verdicts_path, log_path, discard_log_path=None):

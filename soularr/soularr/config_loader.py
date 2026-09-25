@@ -375,6 +375,16 @@ def load_settings(cfg):
         "Import", "discard_dry_run", fallback=False)
     soularr.discard_retention_days = max(0, cfg.getint(
         "Import", "discard_retention_days", fallback=14))
+    soularr.discard_path_check = cfg.getboolean(
+        "Import", "discard_path_check", fallback=False)
+    # Falls back to ON, unlike discard_dry_run: an existing config.ini that
+    # only adds discard_path_check = True must preview before it deletes.
+    soularr.discard_path_check_dry_run = cfg.getboolean(
+        "Import", "discard_path_check_dry_run", fallback=True)
+    # Clamped: above 1.0 no title could agree, so every parked album with a
+    # candidate would be discarded as a mismatch; below 0.0 every title agrees.
+    soularr.discard_path_min_similarity = min(1.0, max(0.0, cfg.getfloat(
+        "Import", "discard_path_min_similarity", fallback=0.8)))
     # A move with no destination is a deletion by another name: the plugin reads
     # an empty `dest` as "delete outright". Refusing here rather than there means
     # an operator who wanted a recoverable discard dir and mistyped the key gets

@@ -232,6 +232,14 @@ discard_track_count = true
 discard_no_candidates = false
 # Decide and log to discarded.log, but dispose of nothing. Use this first.
 discard_dry_run = false
+# Compare candidates with the staged folder's name, not the files' tags: discard
+# a parked album no candidate matches, spare a distance discard one does.
+discard_path_check = false
+# Log the path check's changes only; every other class keeps acting. Default
+# true, so the check previews first; set false to let it act.
+discard_path_check_dry_run = true
+# Album-title score a candidate needs to match the folder name (0.0-1.0).
+discard_path_min_similarity = 0.8
 # How long a discard survives in discard_dir before the reaper clears it (days).
 # Deliberately separate from [Maintenance] reap_min_age.
 discard_retention_days = 14
@@ -654,6 +662,41 @@ matters:**
 | `discard_no_candidates` | `False` | Discard albums beets found **no** candidate for. |
 | `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
 | `discard_retention_days` | `14` | How long a discard survives in `discard_dir` before the reaper clears it. Counted from the moment it was filed, not from when it was downloaded — each discard carries a `.discarded-at` stamp so the window holds for albums the reaper salvaged months later. `0` disables the sweep. |
+| `discard_path_check` | `False` | The path check (below). |
+| `discard_path_check_dry_run` | `True` | Log the path check's changes as `would-` lines and act on neither; every other class keeps discarding. **On by default**, unlike `discard_dry_run`, so turning the check on previews it first; set `False` to let it act. |
+| `discard_path_min_similarity` | `0.8` | Album-title score (0.0–1.0) a candidate needs to match the folder name. Clamped to that range. |
+
+**The path check** compares beets' candidates with the album's *folder name*
+rather than the files' tags. Soularr builds that name from the wanted record
+(`<Artist - Title (Year) [Type]>`), so it says what was asked for, while the tags
+say whatever the uploader wrote. A candidate matches when one of its artist names
+(credit, sort name, each joint artist) is a case-insensitive substring of the
+folder path below the download dir — or, failing that, a stretch of it scores at
+least `discard_path_min_similarity` against the name, so `P!nk` still matches a
+folder saying `Pink` — and its album title scores at least
+`discard_path_min_similarity` against it. Names under five characters get less
+give, so `Blur` does not match `Blue`. Punctuation and accents are folded
+first (`AC/DC`, `AC-DC` and the sanitized `ACDC` all match), and bracketed parts
+of a title are optional. "Various Artists" never counts against a candidate.
+It changes the answer in two ways only:
+
+- **`path_mismatch`** — beets parked the album (on distance, or on track count
+  under `discard_track_count = False`) and **no** candidate is the album that was
+  asked for. Discarded, whatever the distance.
+- **`spare`** — the `distance` class would discard it, but a candidate **is** the
+  album asked for, so it parks for review instead. `track_count` discards are
+  never spared: those are incomplete downloads of the right album, discarded so
+  they are fetched again.
+
+Where it cannot tell (no candidates, a name that folds to nothing) it changes
+nothing. Turning on `discard_path_check` previews it, because
+`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch` and
+`would-spare` counts in `python -m soularr.review --summary`, then set
+`discard_path_check_dry_run = False` to let it act. Its known blind
+spot is a folder title that is only *part* of the MusicBrainz title ("2001" vs
+"The Chronic 2001"), which scores low and would be discarded; a title that is a
+*prefix* of another ("Kid A" vs "Kid A Mnesia") matches, which only ever keeps an
+album.
 
 **Do not set `discard_max_distance` anywhere near `match.strong_rec_thresh`**
 (0.18 in `beets/config.yaml`). `import.quiet` applies a match only on a strong

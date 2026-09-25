@@ -6,6 +6,7 @@ on a confident match, leaving the audio in place on a skip). Outcome classificat
 keys off whether audio remains, so these fakes fully exercise the wrapper.
 """
 import os
+import sys
 import time
 import threading
 from types import SimpleNamespace
@@ -1581,6 +1582,25 @@ class TestDiscardOverlay:
         s.discard_track_count = False
         assert "  track_count: park\n" in s.discard_overlay_yaml()
 
+    def test_path_check_is_off_by_default(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        out = s.discard_overlay_yaml()
+        assert "  path_check: no\n" in out
+        assert "  path_check_dry_run: yes\n" in out
+        assert "  path_min_similarity: 0.8\n" in out
+
+    def test_path_check_switches_are_carried(self, s):
+        s.discard_weak_matches = True
+        s.discard_dir = "/discarded"
+        s.discard_path_check = True
+        s.discard_path_check_dry_run = False
+        s.discard_path_min_similarity = 0.9
+        out = s.discard_overlay_yaml()
+        assert "  path_check: yes\n" in out
+        assert "  path_check_dry_run: no\n" in out
+        assert "  path_min_similarity: 0.9\n" in out
+
     def test_overlay_file_carries_the_block(self, s, tmp_path):
         s.discard_weak_matches = True
         s.discard_dir = "/discarded"
@@ -1645,6 +1665,14 @@ class TestDiscardedOutcome:
         monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
         assert s.beets_import_album(str(staging)) == "imported"
 
+    def test_path_mismatch_class_is_carried_through(
+            self, s, tmp_path, monkeypatch):
+        staging = self._staged(tmp_path)
+        s.beets_config_dir = str(tmp_path / "beets")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            empties=True, discard_tags={"Artist - Album": "path_mismatch"}))
+        assert s.beets_import_album(str(staging)) == "discarded"
+
     def test_track_count_class_is_carried_through(
             self, s, tmp_path, monkeypatch):
         staging = self._staged(tmp_path)
@@ -1683,6 +1711,40 @@ class TestAssignDiscards:
         entry = self._entry(s, "/staging/8412/A")
         s.beets_import._assign_discards([entry], str(log), 0)
         assert entry.discarded == "no_candidates"
+
+    def test_matches_the_path_mismatch_class(self, s, tmp_path):
+        """Same trap as no_candidates: a class the plugin disposes under that
+        is missing here is a deletion recorded as a successful import."""
+        log = tmp_path / "discarded.log"
+        log.write_text("path_mismatch /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded == "path_mismatch"
+
+    def test_every_class_the_plugin_disposes_under_is_read(self, s):
+        """Against the plugin's own constants, not a copy of their spelling:
+        a class renamed on one side only is a deletion Soularr records as an
+        import."""
+        plugin_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "beets", "pluginpath")
+        sys.path.insert(0, plugin_dir)
+        try:
+            import discard_weak
+        finally:
+            sys.path.remove(plugin_dir)
+        disposed_under = {discard_weak.NO_CANDIDATES, discard_weak.TRACK_COUNT,
+                          discard_weak.DISTANCE, discard_weak.PATH_MISMATCH}
+        assert disposed_under <= s.beets_import._DISCARD_TAGS
+        assert discard_weak.SPARE not in s.beets_import._DISCARD_TAGS
+
+    def test_a_spare_line_is_not_a_discard(self, s, tmp_path):
+        # A spared album parks: its audio is still in staging.
+        log = tmp_path / "discarded.log"
+        log.write_text("spare /staging/8412/A\n", encoding="utf-8")
+        entry = self._entry(s, "/staging/8412/A")
+        s.beets_import._assign_discards([entry], str(log), 0)
+        assert entry.discarded is None
 
     def test_matches_a_disposal_under_the_entry_folder(self, s, tmp_path):
         """beets makes its own tasks out of what it finds BELOW the path it was

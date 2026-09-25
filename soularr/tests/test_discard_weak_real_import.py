@@ -45,7 +45,9 @@ from beets.metadata_plugins import MetadataSourcePlugin
 
 class FakeSrc(MetadataSourcePlugin):
     """One candidate per album. A folder named 'weak' gets a candidate with the
-    wrong album title and one track too many; 'Park Me' gets none."""
+    wrong album title and one track too many; 'Park Me' gets none. 'Mismatch
+    Album' gets a full, correctly titled candidate by ANOTHER artist, and
+    'Spare Album' the right artist and title with every track title wrong."""
 
     def candidates(self, items, artist, album, va_likely):
         if album == "Park Me":
@@ -58,11 +60,15 @@ class FakeSrc(MetadataSourcePlugin):
         if weak:
             tracks.append(TrackInfo(title="Bonus", track_id="tx",
                                     index=len(tracks) + 1, length=1.0))
+        if album == "Spare Album":
+            for t in tracks:
+                t.title = "Nothing Like " + t.title
         yield AlbumInfo(
             tracks=tracks,
             album="Something Else Entirely" if weak else album,
             album_id="fake-weak" if weak else "fake-strong",
-            artist=artist, artist_id="fake-artist",
+            artist="Someone Else" if album == "Mismatch Album" else artist,
+            artist_id="fake-artist",
             data_source=self.data_source,
         )
 
@@ -86,7 +92,9 @@ discard_weak:
   enabled: yes
   track_count: discard
   no_candidates: park
-  max_distance: 0.85
+  max_distance: {max_distance}
+  path_check: {path_check}
+{path_dry_line}  path_min_similarity: {min_similarity}
   dest: {dest}
   log: {log}
   sources: [{sources}]
@@ -119,8 +127,23 @@ def _write_track(path, n, album):
     f.save()
 
 
-def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None):
-    """Import one strong and one weak album. Returns (result, paths dict).
+def _path_dry_line(path_dry):
+    """The `path_check_dry_run` line, or none at all for None -- which is how
+    a hand-written music-server config that never mentions it reads."""
+    if path_dry is None:
+        return ""
+    return "  path_check_dry_run: %s\n" % ("yes" if path_dry else "no")
+
+
+_DEFAULT_ALBUMS = (("101", "Strong Folder", "Strong Album"),
+                   ("102", "Weak Folder", "Weak Album"))
+
+
+def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
+                albums=_DEFAULT_ALBUMS, max_distance=0.85, path_check=False,
+                path_dry=False, min_similarity=0.8):
+    """Import `albums` ((album id, folder, album tag), ...), by default one
+    strong and one weak album. Returns (result, paths dict).
 
     `directory` overrides beets' library root, which is what rail 1 guards.
     """
@@ -143,13 +166,16 @@ def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None)
             log=_posix(log),
             sources=_posix(downloads if sources is None else sources),
             dry_run="yes" if dry_run else "no",
+            max_distance=max_distance,
+            path_check="yes" if path_check else "no",
+            path_dry_line=_path_dry_line(path_dry),
+            min_similarity=min_similarity,
         ),
         encoding="utf-8",
     )
     # Soularr's staging layout: <download_dir>/.staging/<seekr album id>/<folder>.
     folders = {}
-    for album_id, folder, album in (("101", "Strong Folder", "Strong Album"),
-                                    ("102", "Weak Folder", "Weak Album")):
+    for album_id, folder, album in albums:
         d = downloads / ".staging" / album_id / folder
         d.mkdir(parents=True)
         for n in (1, 2):
@@ -294,6 +320,109 @@ class TestRailsUnderRealBeets:
         assert paths["folders"]["Weak Folder"].is_dir()
 
 
+# Folders named the way Soularr names them, from the wanted record: the
+# candidate's names are compared with THESE, never with the files' tags.
+_MISMATCH = ("103", "Discard Artist - Mismatch Album (2001)", "Mismatch Album")
+_SPARE = ("104", "Discard Artist - Spare Album (2002)", "Spare Album")
+
+
+def _lines(paths):
+    log = paths["log"]
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+class TestPathMismatchUnderRealBeets:
+    """The candidate is another artist's release: beets parks it on distance,
+    well inside max_distance, so without the path check it would sit in the
+    review queue."""
+
+    def test_off_it_parks(self, tmp_path):
+        _result, paths = _run_import(tmp_path / "off", albums=(_MISMATCH,))
+        assert _lines(paths) == []
+        assert paths["folders"][_MISMATCH[1]].is_dir()
+
+    def test_on_it_is_discarded(self, tmp_path):
+        _result, paths = _run_import(
+            tmp_path / "on", albums=(_MISMATCH,), path_check=True)
+        folder = paths["folders"][_MISMATCH[1]]
+        assert _lines(paths) == ["path_mismatch %s" % folder]
+        assert not folder.exists()
+        assert (paths["discarded"] / _MISMATCH[1] / "01.wav").exists()
+
+    def test_its_own_dry_run_previews_it(self, tmp_path):
+        _result, paths = _run_import(
+            tmp_path / "dry", albums=(_MISMATCH,), path_check=True, path_dry=True)
+        folder = paths["folders"][_MISMATCH[1]]
+        assert _lines(paths) == ["would-path_mismatch %s" % folder]
+        assert (folder / "01.wav").exists()
+
+    def test_its_dry_run_is_on_unless_the_config_turns_it_off(self, tmp_path):
+        """A music-server config.yaml is written by hand. One that adds only
+        `path_check: yes` must preview before it deletes anything."""
+        _result, paths = _run_import(
+            tmp_path / "default", albums=(_MISMATCH,), path_check=True,
+            path_dry=None)
+        folder = paths["folders"][_MISMATCH[1]]
+        assert _lines(paths) == ["would-path_mismatch %s" % folder]
+        assert (folder / "01.wav").exists()
+
+    def test_its_dry_run_leaves_the_existing_classes_acting(self, tmp_path):
+        """The point of a separate dry run: previewing the path check must not
+        switch off the discarding that is already live."""
+        _result, paths = _run_import(
+            tmp_path / "both", albums=_DEFAULT_ALBUMS + (_MISMATCH,),
+            path_check=True, path_dry=True)
+        weak = paths["folders"]["Weak Folder"]
+        mismatch = paths["folders"][_MISMATCH[1]]
+        assert sorted(_lines(paths)) == sorted([
+            "track_count %s" % weak, "would-path_mismatch %s" % mismatch])
+        assert not weak.exists()
+        assert (mismatch / "01.wav").exists()
+
+    def test_an_out_of_range_similarity_is_clamped_by_the_plugin(self, tmp_path):
+        """The music server configures the plugin directly, with no Soularr
+        loader to clamp it. `80` (a percentage typed where a fraction belongs)
+        unclamped means no title can ever agree, so a correctly named parked
+        album would be discarded as a mismatch."""
+        _result, paths = _run_import(
+            tmp_path / "clamp", albums=(_SPARE,), path_check=True,
+            min_similarity=80)
+        assert _lines(paths) == []
+        assert (paths["folders"][_SPARE[1]] / "01.wav").exists()
+
+    def test_a_matching_folder_is_left_to_the_existing_policy(self, tmp_path):
+        """'Weak Folder' names nobody, so it disagrees -- but track_count
+        already discards it, and keeps its own class."""
+        _result, paths = _run_import(tmp_path / "weak", path_check=True)
+        assert _lines(paths) == [
+            "track_count %s" % paths["folders"]["Weak Folder"]]
+
+
+class TestSpareUnderRealBeets:
+    """Right artist, right title, wrong track titles: a distance discard at a
+    low max_distance, which the folder name contradicts."""
+
+    def test_off_the_distance_class_discards_it(self, tmp_path):
+        _result, paths = _run_import(
+            tmp_path / "off", albums=(_SPARE,), max_distance=0.05)
+        assert _lines(paths) == ["distance %s" % paths["folders"][_SPARE[1]]]
+
+    def test_on_it_is_spared_and_parks(self, tmp_path):
+        _result, paths = _run_import(
+            tmp_path / "on", albums=(_SPARE,), max_distance=0.05, path_check=True)
+        folder = paths["folders"][_SPARE[1]]
+        assert _lines(paths) == ["spare %s" % folder]
+        assert (folder / "01.wav").exists()
+
+    def test_its_dry_run_notes_the_spare_and_still_discards(self, tmp_path):
+        _result, paths = _run_import(
+            tmp_path / "dry", albums=(_SPARE,), max_distance=0.05,
+            path_check=True, path_dry=True)
+        folder = paths["folders"][_SPARE[1]]
+        assert _lines(paths) == ["would-spare %s" % folder, "distance %s" % folder]
+        assert not folder.exists()
+
+
 def _import_inbox(root, layout):
     """One `beet import <inbox>` of a whole inbox, the way the music server's
     autotag.sh runs it -- not one folder per album, as Soularr does.
@@ -311,7 +440,8 @@ def _import_inbox(root, layout):
             directory=_posix(root / "music"), library=_posix(root / "lib.db"),
             plugins=_posix(_PLUGINPATH), fakedir=_posix(fakedir),
             dest=_posix(discarded), log=_posix(log), sources=_posix(inbox),
-            dry_run="no"),
+            dry_run="no", max_distance=0.85, path_check="no",
+            path_dry_line=_path_dry_line(False), min_similarity=0.8),
         encoding="utf-8")
     for rel, album in layout.items():
         folder = inbox / rel

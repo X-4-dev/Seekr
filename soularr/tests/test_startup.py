@@ -987,6 +987,31 @@ class TestDiscardWeakConfig:
         assert s.discard_no_candidates is False
         assert s.discard_dry_run is False
         assert s.discard_retention_days == 14
+        assert s.discard_path_check is False
+        # On by default: an existing config.ini that only adds
+        # discard_path_check = True must preview before it deletes.
+        assert s.discard_path_check_dry_run is True
+        assert s.discard_path_min_similarity == 0.8
+
+    def test_path_check_keys_are_read(self, s, monkeypatch):
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_weak_matches = True\ndelete_discards = True\n"
+            "discard_path_check = True\ndiscard_path_check_dry_run = False\n"
+            "discard_path_min_similarity = 0.9\n"
+        ))
+        assert s.discard_path_check is True
+        assert s.discard_path_check_dry_run is False
+        assert s.discard_path_min_similarity == 0.9
+
+    def test_path_min_similarity_is_clamped(self, s, monkeypatch):
+        """Above 1.0 nothing agrees, so every parked album with a candidate
+        would be discarded; below 0.0 every title agrees."""
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_path_min_similarity = 7\n"))
+        assert s.discard_path_min_similarity == 1.0
+        self._load(s, monkeypatch, (
+            "[Import]\ndiscard_path_min_similarity = -1\n"))
+        assert s.discard_path_min_similarity == 0.0
 
     def test_enabling_without_a_dir_is_refused(self, s, monkeypatch, caplog):
         # delete_discards off + no discard_dir would mean "move to nowhere",

@@ -1090,8 +1090,11 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
             + ("deleted" if soularr.delete_discards
                else f"moved to {soularr.discard_dir}")
             + f". It stays out of the review queue. If this album IS one you "
-            f"want, raise [Import] discard_max_distance or turn off "
-            f"discard_track_count, and re-add it."
+            f"want, check its class in {soularr.discarded_log_path()} "
+            f"-- raise [Import] discard_max_distance (distance), turn off "
+            f"discard_track_count (track_count), or lower "
+            f"discard_path_min_similarity / turn off discard_path_check "
+            f"(path_mismatch) -- and re-add it."
         )
         soularr.stats_record_grab(album_data, "discarded")
         soularr.clear_search_denylist_entry(album_data["album_id"])
