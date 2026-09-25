@@ -33,10 +33,11 @@ def resolve_ips(host: str) -> list[str]:
 
 def load_endpoints(path: str) -> list[str]:
     hosts = []
-    for line in open(path, encoding="utf-8"):
-        line = line.strip()
-        if line and not line.startswith("#"):
-            hosts.append(line)
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                hosts.append(line)
     return hosts
 
 

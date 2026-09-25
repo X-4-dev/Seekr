@@ -172,7 +172,8 @@ def load_config(yaml_path: str | None = None, env: dict[str, str] | None = None)
     values: dict[str, object] = {}
 
     if yaml_path and os.path.exists(yaml_path):
-        loaded = yaml.safe_load(open(yaml_path, encoding="utf-8").read()) or {}
+        with open(yaml_path, encoding="utf-8") as handle:
+            loaded = yaml.safe_load(handle.read()) or {}
         for key, raw in loaded.items():
             if key not in _FIELDS:
                 raise ValueError(f"unknown config key in {yaml_path}: {key}")
