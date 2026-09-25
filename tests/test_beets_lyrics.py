@@ -18,9 +18,11 @@ LRCLib entries without text, the lrcmux backend, the threaded path, and the
 Needs beets >= 2.13 (instrumental tracking lives in beets core) plus the
 plugin's own dependencies, which neither CI nor the server image installs:
 
-    pip install "beets[discogs]==2.14.1" beautifulsoup4 requests-mock trustme
+    pip install "beets[discogs]==2.14.1" beautifulsoup4 requests-mock trustme lyricsgenius
 
-Skipped where any of them is missing.
+Skipped where any of them is missing (lyricsgenius only gates the one test
+that builds a real Genius client; the Genius backend is optional and the
+image does not enable it).
 """
 from __future__ import annotations
 

@@ -1,14 +1,15 @@
-    # CI: run the stdlib unittest smoke suite on every push + PR.
+    # CI: run the test suite (pytest) on every push + PR.
     #
     # Path layout (.github/workflows/) is recognised by both GitHub Actions
     # and Gitea/Forgejo Actions, so this file works on either host without
     # modification.
     #
     # Python is pinned to 3.12 to match the runtime image (Dockerfile uses
-    # python:3.12-alpine). The tests have no third-party dependencies of
-    # their own; requirements.txt is installed because the project modules
-    # they import (sources/, sync.py, etc.) transitively need requests +
-    # fastapi.
+    # python:3.12-slim). requirements-dev.txt carries the runner and the
+    # test-only dependencies on top of requirements.txt.
+    #
+    # The job id stays `unittest` although the runner is pytest: a required
+    # status check on the host may name it.
     name: tests
     
     on:
@@ -56,8 +57,12 @@
               python -m pip install --upgrade pip
               pip install -r requirements-dev.txt
 
-          - name: Run smoke tests
-            run: python -m unittest discover -v
+          - name: Run tests
+            # pytest, not `unittest discover`: tests/conftest.py (PBKDF2 work
+            # factor, migrated-DB template, network guard) only runs under
+            # pytest. The beets tests skip themselves here -- CI does not
+            # install beets.
+            run: python -m pytest -q
     
       build:
         runs-on: ubuntu-latest
@@ -81,7 +86,7 @@
             run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.example -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
     
           - name: Build image
-            # --pull keeps the python:3.12-alpine base in sync with upstream
+            # --pull keeps the python:3.12-slim base in sync with upstream
             # security updates, matching the behaviour of build_seekr.sh.
             run: docker build --pull -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
     

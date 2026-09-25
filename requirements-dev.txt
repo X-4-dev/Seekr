@@ -9,14 +9,22 @@
 httpx>=0.27.0
 coverage>=7.0.0
 
+# The runner. tests/conftest.py is pytest-only and load-bearing: it lowers the
+# PBKDF2 work factor, copies a pre-migrated DB template (the
+# `real_migrations` marker opts out) and refuses stray network dials. Under
+# plain `unittest discover` none of that runs, the suite takes ~2x as long,
+# and test_db / test_beettiming / test_beets_lyrics fail on `import pytest`.
+# The same trap as mutagen below: the dev box had it, CI's clean install
+# did not.
+pytest>=8.0
+
 # Read by tests/ that build REAL tagged audio files (FLAC/MP3) and read them
 # back, rather than mocking the tag layer — test_cli_helpers, test_seekr_scan,
 # test_import_collection, test_diag_doctor.
 #
-# It is declared in requirements-cli.txt as a dependency of the host-side
-# `seekr` CLI, and NOT in requirements.txt: the server image does not need it
-# (diagnostics/checks/doctor.py imports it inside a try and degrades to a
-# warning). That is exactly why it was missing here — a dev machine has it via
-# beets, so the suite passed locally and 30 tests errored on CI's clean
+# requirements.txt has declared it too since the scan moved server-side, so
+# this line is now redundant; it stays so the tests' dependency does not hang
+# on a runtime one. It was first missing here because a dev machine had it
+# via beets: the suite passed locally and 30 tests errored on CI's clean
 # install the first time CI ever saw them.
 mutagen>=1.47.0
