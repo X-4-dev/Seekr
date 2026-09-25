@@ -40,17 +40,22 @@
   </span>
   {% endif %}
 </div>
+{# hx-disinherit: the confirm and the target are the remove's alone. htmx
+   attributes are inherited, and everything below that talks to the server --
+   the group loaders, "tracks", "view artist" (a request too, under
+   <body hx-boost>) -- would otherwise ask "Remove the selected releases?"
+   first, and a loader would swap its rows over the whole list. Opting the
+   descendants out here covers a control added later; unsetting it on each
+   one did not. #}
 <form class="wanted-form"
       hx-post="/ui/wanted/remove" hx-target="#queue-list" hx-swap="innerHTML"
-      hx-confirm="Remove the selected releases from your wanted list?">
+      hx-confirm="Remove the selected releases from your wanted list?"
+      hx-disinherit="hx-confirm hx-target">
   <div class="wanted-toolbar">
     <label class="inline">
       <input type="checkbox" id="select-all-wanted"> Select all
     </label>
-    {# hx-confirm="unset": "Show all" fetches the list with every group open
-       through htmx, and a request inherits the enclosing form's confirm. #}
     <button type="button" class="link" id="toggle-all-wanted" aria-expanded="{{ 'true' if expand_all else 'false' }}"
-            hx-confirm="unset"
             title="Show or hide every artist's wanted releases">{{ 'Hide all' if expand_all else 'Show all' }}</button>
     {# Quiet variant, and inert until something is actually selected — it was
        the brightest element on the page while it had nothing to act on.
@@ -93,22 +98,15 @@
       {% if show_live and live_here %}
       <span class="badge running queue-group__live">{{ live_here|length }} in flight</span>
       {% endif %}
-      {# hx-confirm="unset": <body hx-boost> makes this link an htmx request,
-         and it would inherit the remove form's confirm. #}
-      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}"
-         hx-confirm="unset">view artist</a>
+      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
     </h2>
     <ul{% if not expand_all %} hx-get="/ui/partials/queue-group/{{ albums[0].artistId }}"
-        hx-trigger="queue-expand" hx-target="this" hx-swap="innerHTML"
-        hx-confirm="unset"{% endif %}>
+        hx-trigger="queue-expand" hx-swap="innerHTML"{% endif %}>
       {# Rows load when the group opens -- see _queue_rows.html. Not `once`:
          _queue_scripts.html fires queue-expand only while the group has no
          rows, and `once` left a group whose first fetch failed on
-         "Loading…" for good. hx-confirm
-         and hx-target are reset because this sits inside the remove <form>,
-         whose attributes every descendant inherits: without them, opening a
-         group asked "Remove the selected releases?" and swapped its rows over
-         the whole list. #}
+         "Loading…" for good. It swaps itself: the form's hx-target is not
+         inherited (see hx-disinherit on the form). #}
       {% if expand_all %}
       {% include "_queue_rows.html" %}
       {% endif %}

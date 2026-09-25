@@ -154,7 +154,7 @@
           // Opening every group: one request for the lot, not one per group.
           // It re-renders the list, so it would drop a selection -- ask, in
           // the app's own confirm modal: htmx raises it for the source
-          // element's hx-confirm, which is otherwise "unset".
+          // element's hx-confirm, set per click ("unset" asks nothing).
           var wrap = document.getElementById("queue-list");
           all.setAttribute("hx-confirm", anySelected(wrap)
             ? "Showing every artist resets the current selection. Continue?"

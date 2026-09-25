@@ -9229,29 +9229,26 @@ class QueuePageTest(_RouteFixture):
         # The element, not the string: the page's script names the selector.
         self.assertIsNone(re.search(r'<input[^>]*name="album_ids"', r.text))
 
-    def test_a_group_loader_does_not_inherit_the_forms_confirm_or_target(self):
-        # It sits inside the remove <form>, whose hx-confirm and hx-target
-        # every descendant inherits: without these, opening a group would ask
-        # "Remove the selected releases?" and swap its rows over the list.
-        r = self._get(self._live())
-        loader = re.search(r'<ul[^>]*queue-group/[^>]*>', r.text).group(0)
-        self.assertIn('hx-confirm="unset"', loader)
-        self.assertIn('hx-target="this"', loader)
-
-    def test_a_link_in_the_list_does_not_inherit_the_forms_confirm(self):
-        # <body hx-boost="true"> makes every link an htmx request, and a link
-        # inside the remove <form> inherits its hx-confirm: "view artist" asked
-        # "Remove the selected releases?" before navigating.
+    def test_nothing_in_the_remove_form_inherits_its_confirm_or_target(self):
+        # htmx attributes are inherited, and everything inside the remove
+        # <form> that talks to the server -- the group loaders, "tracks",
+        # "view artist" (a request too, under <body hx-boost>) -- asked
+        # "Remove the selected releases?" first, and a loader swapped its rows
+        # over the whole list. The form opts its descendants out, once, so a
+        # control added later is covered without remembering an unset.
         for path in ("/ui/queue", "/ui/partials/queue?expand=all"):
             text = self._get(self._live(), path=path).text
             form = re.search(r'<form class="wanted-form".*?</form>', text,
                              re.S).group(0)
-            links = re.findall(r'<a\b[^>]*>', form)
-            self.assertTrue(links)
-            for link in links:
-                with self.subTest(path=path, link=link):
-                    self.assertTrue('hx-confirm="unset"' in link
-                                    or 'hx-boost="false"' in link)
+            opening = re.match(r'<form[^>]*>', form).group(0)
+            with self.subTest(path=path):
+                disinherit = re.search(r'hx-disinherit="([^"]*)"', opening)
+                self.assertIsNotNone(disinherit)
+                self.assertTrue({"hx-confirm", "hx-target"}
+                                <= set(disinherit.group(1).split()))
+                # The form's own request still asks, and still targets the list.
+                self.assertIn('hx-confirm="Remove the selected', opening)
+                self.assertIn('hx-target="#queue-list"', opening)
 
     def test_the_group_fragment_renders_that_artists_rows_with_live_state(self):
         other = self._artist("Portishead", sid="98")
