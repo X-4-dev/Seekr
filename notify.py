@@ -21,6 +21,8 @@ import logging
 
 import requests
 
+from settings import redact_url
+
 log = logging.getLogger("seekr.notify")
 
 # Short. This runs on a background thread and a hung notification would hold
@@ -73,14 +75,19 @@ def send(db, settings_catalog, title: str, message: str, *,
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
+    # An ntfy URL may carry user:password; the log line must not. The
+    # exception text is redacted too -- requests echoes the URL into it.
+    shown = redact_url(url)
     try:
         resp = requests.post(url, data=message.encode("utf-8"),
                              headers=headers, timeout=_TIMEOUT_SECONDS)
     except Exception as exc:                              # noqa: BLE001
-        log.warning("notification to %s failed: %s", url, exc)
+        log.warning("notification to %s failed: %s", shown,
+                    redact_url(str(exc)))
         return False
 
     if resp.status_code >= 400:
-        log.warning("notification to %s returned HTTP %s", url, resp.status_code)
+        log.warning("notification to %s returned HTTP %s", shown,
+                    resp.status_code)
         return False
     return True
