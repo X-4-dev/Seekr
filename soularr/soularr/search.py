@@ -2,7 +2,6 @@
 Search & enqueue: running Soulseek searches (per-album and broad per-artist),
 indexing responses, selecting least-loaded peers, and enqueueing downloads.
 """
-import os
 import re
 import time
 import random
@@ -475,9 +474,16 @@ def _folder_leaf(file_dir):
     because the download dir is one filesystem path and a case-insensitive mount
     makes 'cd01' and 'CD01' the same directory.
 
-    Mirrors importer.move_files_to_import_folder and tasks._claimed_folders.
+    casefold(), not os.path.normcase(): normcase folds only on Windows, and
+    Soularr runs on Linux, where the download dir can still be a
+    case-insensitive mount. This is a guard, so the two errors are not equal --
+    over-folding on a case-sensitive disk only skips one candidate peer;
+    under-folding on a case-insensitive one lets two albums share a folder.
+
+    The folder it names is the one importer.move_files_to_import_folder and
+    tasks._claimed_folders derive; only the comparison key is folded.
     """
-    return os.path.normcase(((file_dir or "").split("\\")[-1]).strip())
+    return ((file_dir or "").split("\\")[-1]).strip().casefold()
 
 
 def folder_available(file_dir, album_id):
