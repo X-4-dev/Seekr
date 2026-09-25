@@ -1305,6 +1305,21 @@ class TestSummaryReportsDiscards:
         assert "Spared" in out
         assert "Would spare" in out
 
+    def test_would_spare_does_not_claim_the_albums_were_discarded(
+            self, tmp_path, capsys):
+        """Two dry runs write `would-spare` with opposite outcomes. Under the
+        master discard_dry_run nothing was disposed of, so a line saying these
+        WERE discarded misleads the very step the dry run exists for."""
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /s/A - One\n", encoding="utf-8")
+        discarded = tmp_path / "discarded.log"
+        discarded.write_text("would-spare /s/C - Three\n", encoding="utf-8")
+        review.run_summary(str(self._verdicts(tmp_path)), str(log),
+                           discard_log_path=str(discarded))
+        out = capsys.readouterr().out
+        assert "WERE discarded" not in out
+        assert "discard_path_check_dry_run" in out and "discard_dry_run" in out
+
     def test_no_discard_log_prints_nothing_extra(self, tmp_path, capsys):
         log = tmp_path / "needs_review.log"
         log.write_text("skip /s/A - One\n", encoding="utf-8")

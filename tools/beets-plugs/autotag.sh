@@ -552,7 +552,8 @@ if [[ -n "$discard_log" && -f "$discard_log" ]]; then
         imported_albums=$(( imported_albums - discarded_albums ))
         imported_bytes=$(( imported_bytes - discarded_bytes ))
     fi
-    if (( discarded_albums || would_albums )); then
+    spared_albums="$(grep -c -E '^(would-)?spare ' <<< "$discard_lines" || true)"
+    if (( discarded_albums || would_albums || spared_albums )); then
         log "discard_weak this run, by verdict (see $discard_log):"
         while read -r count tag; do
             log "  $count  $tag"

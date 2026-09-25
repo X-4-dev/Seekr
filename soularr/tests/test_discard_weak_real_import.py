@@ -95,6 +95,7 @@ discard_weak:
   max_distance: {max_distance}
   path_check: {path_check}
   path_check_dry_run: {path_dry}
+  path_min_similarity: {min_similarity}
   dest: {dest}
   log: {log}
   sources: [{sources}]
@@ -133,7 +134,7 @@ _DEFAULT_ALBUMS = (("101", "Strong Folder", "Strong Album"),
 
 def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
                 albums=_DEFAULT_ALBUMS, max_distance=0.85, path_check=False,
-                path_dry=False):
+                path_dry=False, min_similarity=0.8):
     """Import `albums` ((album id, folder, album tag), ...), by default one
     strong and one weak album. Returns (result, paths dict).
 
@@ -161,6 +162,7 @@ def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
             max_distance=max_distance,
             path_check="yes" if path_check else "no",
             path_dry="yes" if path_dry else "no",
+            min_similarity=min_similarity,
         ),
         encoding="utf-8",
     )
@@ -360,6 +362,17 @@ class TestPathMismatchUnderRealBeets:
         assert not weak.exists()
         assert (mismatch / "01.wav").exists()
 
+    def test_an_out_of_range_similarity_is_clamped_by_the_plugin(self, tmp_path):
+        """The music server configures the plugin directly, with no Soularr
+        loader to clamp it. `80` (a percentage typed where a fraction belongs)
+        unclamped means no title can ever agree, so a correctly named parked
+        album would be discarded as a mismatch."""
+        _result, paths = _run_import(
+            tmp_path / "clamp", albums=(_SPARE,), path_check=True,
+            min_similarity=80)
+        assert _lines(paths) == []
+        assert (paths["folders"][_SPARE[1]] / "01.wav").exists()
+
     def test_a_matching_folder_is_left_to_the_existing_policy(self, tmp_path):
         """'Weak Folder' names nobody, so it disagrees -- but track_count
         already discards it, and keeps its own class."""
@@ -410,7 +423,8 @@ def _import_inbox(root, layout):
             directory=_posix(root / "music"), library=_posix(root / "lib.db"),
             plugins=_posix(_PLUGINPATH), fakedir=_posix(fakedir),
             dest=_posix(discarded), log=_posix(log), sources=_posix(inbox),
-            dry_run="no", max_distance=0.85, path_check="no", path_dry="no"),
+            dry_run="no", max_distance=0.85, path_check="no", path_dry="no",
+            min_similarity=0.8),
         encoding="utf-8")
     for rel, album in layout.items():
         folder = inbox / rel

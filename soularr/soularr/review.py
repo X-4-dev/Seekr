@@ -392,9 +392,13 @@ def _print_discards(discard_log_path):
               f"candidate, so these parked instead of being discarded on "
               f"distance): {discards['spared']}")
     if discards["would_spare"]:
+        # Two dry runs write `would-spare`, with opposite outcomes: under
+        # discard_path_check_dry_run the distance class still discarded the
+        # album; under discard_dry_run nothing was disposed of at all.
         print(f"\n  Would spare (a dry run is ON; the folder name matched a "
-              f"candidate, but these WERE discarded on distance): "
-              f"{discards['would_spare']}")
+              f"candidate): {discards['would_spare']}")
+        print("    Under discard_path_check_dry_run these were still discarded "
+              "on distance; under discard_dry_run they were left in place.")
 
 
 def run_summary(verdicts_path, log_path, discard_log_path=None):

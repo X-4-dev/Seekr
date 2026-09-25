@@ -39,7 +39,8 @@ Config keys (all under a top-level `discard_weak:` block):
     path_min_similarity album-title score needed to agree     (default 0.8)
 
 The path check compares every candidate's artist (a case-insensitive
-substring, after folding punctuation and accents) and album title (fuzzy) with
+substring, else a fuzzy match, after folding punctuation and accents) and album
+title (fuzzy) with
 the part of the album's folder path below its source root -- never with the
 files' tags. It changes the policy's answer in two ways and only these:
 `path_mismatch` discards an album the policy would park when NO candidate is
@@ -185,7 +186,8 @@ def fold(text):
 
     Removing rather than replacing punctuation is what lets "AC/DC", "AC-DC" and
     Soularr's sanitized "ACDC" all fold alike. Dropping spaces too makes the
-    artist test a plain substring test, as asked. That does let a short name
+    artist test's first step a plain substring test, as asked (artist_in_path
+    falls back to a fuzzy one). That does let a short name
     match inside a longer word ("Air" in "Chair"), and that error is accepted
     deliberately: a false AGREEMENT only ever keeps an album for review, while
     a word-boundary test would add false disagreements, and those delete.
@@ -225,8 +227,33 @@ def path_text(path, sources):
     for source in sources or ():
         root = _resolved(source)
         if root and real != root and _is_within(real, root):
-            return os.path.relpath(real, root)
+            rel = os.path.relpath(real, root)
+            if _may_be_truncated(rel):
+                return None
+            return rel
     return None
+
+
+# A folder name this long may have been cut short: Soularr's
+# sanitize_folder_name caps names at 255 BYTES and keeps the head, so a long
+# credit plus a long title loses the title's tail, and a filesystem refuses
+# anything longer anyway. A cut title scores low against the full MusicBrainz
+# title and would read as a DISAGREEMENT, which deletes the right album. The
+# margin below 255 covers the tidy-up after the cut (a trailing blank or dot)
+# and a multi-byte character split at the boundary.
+_TRUNCATION_SUSPECT_BYTES = 240
+
+
+def _may_be_truncated(rel):
+    """True when any component of `rel` is long enough to have been cut."""
+    for part in rel.split(os.sep):
+        try:
+            size = len(os.fsencode(part))
+        except (UnicodeError, ValueError):
+            return True
+        if size >= _TRUNCATION_SUSPECT_BYTES:
+            return True
+    return False
 
 
 _VARIOUS = fold("Various Artists")
@@ -254,9 +281,16 @@ def _artist_names(info):
     return names
 
 
-def artist_in_path(info, text):
+def artist_in_path(info, text, min_similarity=0.8):
     """True when one of the candidate's artist names appears in `text` (already
     folded), False when none does, None when there is no name to look for.
+
+    "Appears" is an exact substring first, then fuzzy: a stretch of `text`
+    scoring at least `min_similarity` against the name, with a character or
+    so of give in the stretch's length. Seekr's spelling and every MusicBrainz
+    spelling can differ by one character -- "P!nk" folds to "pnk", the folder
+    says "Pink" -- and an exact test reads that as a definite disagreement,
+    which deletes the right album however well its title matches.
 
     "Various Artists" answers True: it names nobody, and uploaders write it as
     "VA" or leave it out altogether, so only the title can tell a compilation
@@ -267,29 +301,51 @@ def artist_in_path(info, text):
         return None
     if _VARIOUS in names:
         return True
-    return any(name in text for name in names)
+    if any(name in text for name in names):
+        return True
+    return any(_partial_ratio(name, text, slack=max(1, len(name) // 5))
+               >= min_similarity for name in names)
 
 
 _BRACKETED = re.compile(r"\s*[\(\[\{][^\)\]\}]*[\)\]\}]")
 
 
-def _partial_ratio(short, long):
-    """Best difflib ratio of `short` against any same-length stretch of `long`.
+def _partial_ratio(short, long, slack=0):
+    """Best difflib ratio of `short` against any stretch of `long` lined up
+    with one of their shared runs.
 
     The folder name carries more than the title -- the artist, a year, a format
     tag -- so the title is scored against the stretch of the folder it lines up
     with, not the whole string.
+
+    `slack` lets that stretch start up to that many characters early or late
+    and be up to that many characters longer. Zero is a same-length window. A
+    short name needs the give: "pnk" against "pink" is one insertion, and no
+    three-character window of "pink" scores above 0.67.
+
+    The stretch may also be SHORTER than `short`, but only for strings of five
+    characters or more. Below that one dropped character is a quarter of the
+    name, and a shrinking window lets "blur" agree with "blu(e)" and "sia"
+    with "(variou)sa(rtists)".
     """
+    # autojunk=False throughout: from 200 characters on, difflib's heuristic
+    # treats every letter that recurs as junk, and a long title would score
+    # lower than its match deserves -- a false disagreement, which deletes.
     if len(short) >= len(long):
-        return difflib.SequenceMatcher(None, short, long).ratio()
+        return difflib.SequenceMatcher(None, short, long, autojunk=False).ratio()
     best = 0.0
+    shrink = slack if len(short) >= 5 else 0
     matcher = difflib.SequenceMatcher(None, short, long, autojunk=False)
     for block in matcher.get_matching_blocks():
-        start = max(0, min(block.b - block.a, len(long) - len(short)))
-        window = long[start:start + len(short)]
-        best = max(best, difflib.SequenceMatcher(None, short, window).ratio())
-        if best == 1.0:
-            break
+        aligned = block.b - block.a
+        for shift in range(-slack, slack + 1):
+            for size in range(len(short) - shrink, len(short) + slack + 1):
+                start = max(0, min(aligned + shift, len(long) - size))
+                window = long[start:start + size]
+                best = max(best, difflib.SequenceMatcher(
+                    None, short, window, autojunk=False).ratio())
+                if best == 1.0:
+                    return best
     return best
 
 
@@ -316,7 +372,7 @@ def candidate_agrees(info, text, min_similarity):
     Agreement needs both names. Either one definitely failing is a
     disagreement, even when the other could not be read.
     """
-    artist = artist_in_path(info, text)
+    artist = artist_in_path(info, text, min_similarity)
     similarity = album_similarity(getattr(info, "album", None), text)
     if artist is False:
         return False
@@ -736,8 +792,13 @@ class DiscardWeakPlugin(BeetsPlugin):
             if self.config["path_check"].get(bool):
                 path_dry = self.config["path_check_dry_run"].get(bool)
                 text = fold(path_text(path, sources) or "")
+                # Clamped here as well as in Soularr's config loader, because the
+                # music server configures the plugin directly: above 1.0 no
+                # title could agree, and every parked album would be discarded.
+                min_similarity = min(1.0, max(
+                    0.0, self.config["path_min_similarity"].get(float)))
                 verdict = path_verdict(task, policy, path_agreement(
-                    task, text, self.config["path_min_similarity"].get(float)))
+                    task, text, min_similarity))
             for tag, dry in decide(task, policy, verdict, path_dry):
                 self._pending.append((tag, path, dry))
         except Exception:

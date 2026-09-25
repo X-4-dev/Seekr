@@ -142,6 +142,29 @@ class TestPathText:
     def test_the_source_itself_is_unknown(self, tmp_path):
         assert discard_weak.path_text(str(tmp_path), [str(tmp_path)]) is None
 
+    def test_a_name_that_may_have_been_cut_short_is_unknown(self):
+        """sanitize_folder_name caps names at 255 BYTES and keeps the head, so
+        a long credit loses the title's tail. A cut title scores low and would
+        read as a disagreement -- deleting the right album. Pure path
+        arithmetic, so no directory is created: Windows could not hold it."""
+        src = os.path.join(os.sep, "downloads")
+        name = "Herbert von Karajan - " + "Symphony No. 9 " * 16
+        assert len(name.encode("utf-8")) >= 240
+        album = os.path.join(src, ".staging", "8412", name[:250])
+        assert discard_weak.path_text(album, [src]) is None
+
+    def test_the_cut_off_counts_bytes_not_characters(self):
+        # 130 characters, 260 bytes: over the limit only in bytes.
+        src = os.path.join(os.sep, "downloads")
+        album = os.path.join(src, "é" * 130)
+        assert discard_weak.path_text(album, [src]) is None
+
+    def test_a_name_under_the_cut_off_is_read(self):
+        src = os.path.join(os.sep, "downloads")
+        album = os.path.join(src, "8412", "A" * 200)
+        assert discard_weak.path_text(album, [src]) == os.path.join(
+            "8412", "A" * 200)
+
 
 class TestArtistInPath:
     def _text(self, folder):
@@ -207,6 +230,54 @@ class TestArtistInPath:
         assert discard_weak.artist_in_path(
             info, self._text("Now That's What I Call Music 42")) is True
 
+    # Fuzzy: Seekr's spelling of an artist and every MusicBrainz spelling can
+    # differ by a character, and an exact test reads that as a definite
+    # disagreement -- which deletes the right album, however well the title
+    # matches.
+    def test_a_symbol_standing_in_for_a_letter(self):
+        info = _named(artist="P!nk").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Pink - Funhouse (2008)")) is True
+
+    def test_a_dollar_for_an_s(self):
+        info = _named(artist="Ke$ha").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Kesha - Animal (2010)")) is True
+
+    def test_a_digit_for_a_letter(self):
+        info = _named(artist="deadmau5").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Deadmaus - For Lack of a Better Name")) is True
+
+    def test_an_abbreviated_word(self):
+        info = _named(artist="Guns N' Roses").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Guns and Roses - Appetite for Destruction")) is True
+
+    def test_fuzziness_follows_the_similarity_setting(self):
+        # At 1.0 only an exact (folded) substring agrees.
+        info = _named(artist="P!nk").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Pink - Funhouse (2008)"), 1.0) is False
+
+    def test_an_unrelated_artist_still_disagrees(self):
+        for artist in ("Aphex Twin", "Autechre", "Squarepusher", "Radiohead"):
+            info = _named(artist=artist).info
+            assert discard_weak.artist_in_path(
+                info, self._text("Boards of Canada - Geogaddi (2002)")) is False, artist
+
+    def test_a_short_name_does_not_match_a_shorter_stretch(self):
+        """Letting the window shrink below a three- or four-letter name makes
+        it agree with nearly anything: "Blur" with "Kind of BLUe", "Sia" with
+        "variouSArtists". A false agreement only keeps an album, but enough of
+        them make the mismatch class inert for short names."""
+        cases = (("Blur", "Miles Davis - Kind of Blue (1959)"),
+                 ("Sia", "Various Artists - Now 42"))
+        for artist, folder in cases:
+            info = _named(artist=artist).info
+            assert discard_weak.artist_in_path(
+                info, self._text(folder)) is False, artist
+
     def test_a_name_that_folds_to_nothing_is_unknown(self):
         info = _named(artist="!!!").info
         assert discard_weak.artist_in_path(info, self._text("Chk Chk Chk")) is None
@@ -235,6 +306,20 @@ class TestAlbumSimilarity:
         assert self._sim("Part 1", "X - Pt. 1") == 1.0
         assert self._sim("Greatest Hits, Vol. 2",
                          "ABBA - Greatest Hits Volume 2") == 1.0
+
+    def test_a_long_title_is_not_scored_as_junk(self):
+        """From 200 characters on, difflib's autojunk heuristic treats every
+        character that recurs often as junk, and a near-identical pair can
+        score 0.0 -- a false disagreement, which deletes. Contrived text, but
+        it is the mechanism; natural titles are hit less predictably."""
+        title = "ab" * 60 + "cdefghijklmnopqrstuvwxyz" * 4
+        assert len(title) >= 200
+        assert discard_weak.album_similarity(title, "x" + title[1:]) > 0.99
+
+    def test_a_long_title_inside_a_longer_folder_is_not_junk(self):
+        title = "ab" * 60 + "cdefghijklmnopqrstuvwxyz" * 4
+        folder = "artist" + "x" + title[1:] + "2001"
+        assert discard_weak.album_similarity(title, folder) > 0.99
 
     def test_an_empty_title_is_unknown(self):
         assert self._sim("", "Anything") is None
@@ -269,6 +354,11 @@ class TestPathAgreement:
         # Nothing may be discarded on a name we could not read.
         assert self._agreement(
             _named(artist="Aphex Twin"), _named(album="")) == "unknown"
+
+    def test_a_near_spelling_of_the_artist_agrees(self):
+        text = discard_weak.fold("8412/Pink - Funhouse (2008)")
+        task = _task(candidates=[_named(artist="P!nk", album="Funhouse")])
+        assert discard_weak.path_agreement(task, text, 0.8) == "agrees"
 
     def test_a_definite_mismatch_outweighs_an_unreadable_other_field(self):
         assert self._agreement(_named(artist="Aphex Twin", album="")) == "disagrees"

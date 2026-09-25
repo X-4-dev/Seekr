@@ -670,8 +670,11 @@ rather than the files' tags. Soularr builds that name from the wanted record
 (`<Artist - Title (Year) [Type]>`), so it says what was asked for, while the tags
 say whatever the uploader wrote. A candidate matches when one of its artist names
 (credit, sort name, each joint artist) is a case-insensitive substring of the
-folder path below the download dir, and its album title scores at least
-`discard_path_min_similarity` against it. Punctuation and accents are folded
+folder path below the download dir — or, failing that, a stretch of it scores at
+least `discard_path_min_similarity` against the name, so `P!nk` still matches a
+folder saying `Pink` — and its album title scores at least
+`discard_path_min_similarity` against it. Names under five characters get less
+give, so `Blur` does not match `Blue`. Punctuation and accents are folded
 first (`AC/DC`, `AC-DC` and the sanitized `ACDC` all match), and bracketed parts
 of a title are optional. "Various Artists" never counts against a candidate.
 It changes the answer in two ways only:

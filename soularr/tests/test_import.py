@@ -1598,6 +1598,20 @@ class TestDiscardedAccounting:
         s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
         assert seen["cleared"] == [8412]
 
+    def test_the_warning_names_the_setting_for_every_class(
+            self, s, monkeypatch, tmp_path, caplog):
+        """The operator reads this line to undo a discard they did not want.
+        A class it does not mention sends them to a setting that changes
+        nothing, and the next download of the same album goes the same way."""
+        self._wire(s, monkeypatch)
+        s.delete_discards = True
+        with caplog.at_level("WARNING"):
+            s._import_with_beets(_discard_album(), str(tmp_path / "staging"), "album")
+        for setting, klass in (("discard_max_distance", "distance"),
+                               ("discard_track_count", "track_count"),
+                               ("discard_path_check", "path_mismatch")):
+            assert setting in caplog.text and klass in caplog.text
+
     def test_a_needs_review_album_still_parks(self, s, monkeypatch, tmp_path):
         # Guards the guard: the discard branch must not have swallowed the
         # parking path it sits next to.

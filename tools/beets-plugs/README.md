@@ -155,7 +155,11 @@ beets read from the files — and changes the policy's answer in two ways only:
 
 A candidate matches when one of its artist names (`artist`, `artist_credit`,
 `artist_sort`, each of `artists`/`artists_credit`/`artists_sort`) is a
-case-insensitive substring of that path, and its album title scores at least
+case-insensitive substring of that path — or, failing that, a stretch of the
+path scores at least `path_min_similarity` against the name, with a character
+or so of give in the stretch's length (`P!nk` matches `Pink`, `Ke$ha` matches
+`Kesha`; under five characters the stretch may not be shorter than the name, so
+`Blur` does not match `Blue`) — and its album title scores at least
 `path_min_similarity` (default 0.8) against it. Both sides are folded first:
 accents via unidecode, `&` read as `and`, `Vol.`/`Pt.` spelled out, and every
 character but letters and digits removed — so `AC/DC`, `AC-DC` and `ACDC` agree.
