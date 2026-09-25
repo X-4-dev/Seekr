@@ -49,11 +49,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from PIL import Image
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import LocationParseError
+from urllib3.util import parse_url
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +88,11 @@ ARTIST_MAX_EDGE = 512
 WEBP_QUALITY = 80
 
 _TIMEOUT = (10, 30)
+
+# Redirect hops an art fetch follows, each one re-checked by the SSRF guard.
+# CDNs redirect once or twice (CAA -> archive.org -> a mirror); requests'
+# own default of 30 is for pages, not images.
+_MAX_REDIRECTS = 5
 
 # Only these image types are stored; anything else (HTML error pages served
 # with 200, SVG, octet-stream) becomes a negative marker rather than a file
@@ -223,6 +230,22 @@ def is_fetchable_url(url: str) -> bool:
     host = parts.hostname
     if not host:
         return False
+    # The host checked must be the host requests connects to. urlsplit and
+    # urllib3 disagree on a backslash: 'http://localhost\@cdn.example/' is
+    # cdn.example to urlsplit and localhost to urllib3, so it passed this
+    # guard and the fetch went to localhost. Image URLs never need userinfo,
+    # a backslash or whitespace, and urllib3 must agree on the host so a
+    # differential nobody has listed yet fails closed. (fleet.py's
+    # validate_checkin_base_url closes the same hole.)
+    if "@" in parts.netloc or any(
+            c == "\\" or c.isspace() or ord(c) < 0x20 for c in url):
+        return False
+    try:
+        connect_host = (parse_url(url).host or "").strip("[]").lower()
+    except LocationParseError:
+        return False
+    if connect_host != host:
+        return False
     return _addr_is_public(host)
 
 
@@ -312,6 +335,35 @@ class ArtCache:
                 return None
         return bytes(buf)
 
+    def _get_guarded(self, url: str) -> Optional[requests.Response]:
+        """GET `url`, following redirects by hand so every hop passes the
+        SSRF guard. None when a hop is refused or there are too many.
+
+        requests follows redirects itself by default, and it checks nothing:
+        a public URL answering 302 to http://169.254.169.254/ or a loopback
+        admin port was fetched, and cached if it looked like an image. Only
+        the first URL was ever guarded.
+
+        stream=True so the caller can reject by status/type/size before
+        pulling the whole body into memory (warming runs this on many threads
+        at once — an unbounded body per thread is the real memory hazard).
+        """
+        for _ in range(_MAX_REDIRECTS + 1):
+            resp = self._session.get(
+                url, timeout=_TIMEOUT, stream=True, allow_redirects=False)
+            if not resp.is_redirect:
+                return resp
+            target = urljoin(url, resp.headers.get("Location", ""))
+            resp.close()
+            if not is_fetchable_url(target):
+                log.warning("art fetch refused a redirect from %s to "
+                            "non-public/invalid %s", url, target)
+                return None
+            url = target
+        log.warning("art fetch gave up after %d redirects at %s",
+                    _MAX_REDIRECTS, url)
+        return None
+
     def fetch(self, url: str, *, max_edge: Optional[int] = None) -> Optional[CachedArt]:
         """Return the cached image for `url`, downloading it on first use.
 
@@ -341,12 +393,12 @@ class ArtCache:
 
         self._pace()
         try:
-            # stream=True so we can reject by status/type/size before pulling
-            # the whole body into memory (warming runs this on many threads at
-            # once — an unbounded body per thread is the real memory hazard).
-            resp = self._session.get(url, timeout=_TIMEOUT, stream=True)
+            resp = self._get_guarded(url)
         except requests.RequestException as exc:
             log.warning("art fetch failed for %s: %s", url, exc)
+            self._record_miss(url)
+            return None
+        if resp is None:
             self._record_miss(url)
             return None
 
