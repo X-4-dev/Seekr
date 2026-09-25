@@ -117,9 +117,10 @@ class Swapper:
         # The reason is what says whether the old endpoint was actually working.
         was_healthy = reason in ROLLBACK_REASONS
         conf_path = lane_conf_path(self.cfg.wg_dir, lane)
-        previous_conf = (
-            open(conf_path, encoding="utf-8").read() if os.path.exists(conf_path) else None
-        )
+        previous_conf = None
+        if os.path.exists(conf_path):
+            with open(conf_path, encoding="utf-8") as handle:
+                previous_conf = handle.read()
 
         self._drain(lane)
         lane_rec.state = "drain"

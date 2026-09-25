@@ -127,7 +127,8 @@ class State:
         state = cls()
         if not os.path.exists(path):
             return state
-        raw = json.loads(open(path, encoding="utf-8").read())
+        with open(path, encoding="utf-8") as handle:
+            raw = json.loads(handle.read())
 
         version = raw.get("version", cls.VERSION)
         if version != cls.VERSION:

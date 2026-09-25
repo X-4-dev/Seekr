@@ -113,7 +113,8 @@ def bootstrap(cfg, template: str, endpoints: list[str], state: State,
     for lane in range(1, cfg.lane_count + 1):
         path = lane_conf_path(cfg.wg_dir, lane)
         if os.path.exists(path):
-            existing = endpoint_of(open(path, encoding="utf-8").read())
+            with open(path, encoding="utf-8") as handle:
+                existing = endpoint_of(handle.read())
             if existing:
                 assigned.add(existing)
             continue
@@ -175,7 +176,8 @@ def reconcile_lanes(cfg, state: State) -> int:
         path = lane_conf_path(cfg.wg_dir, lane)
         if not os.path.exists(path):
             continue
-        host = endpoint_of(open(path, encoding="utf-8").read())
+        with open(path, encoding="utf-8") as handle:
+            host = endpoint_of(handle.read())
         if not host:
             continue
         rec = state.lane(lane)
@@ -216,7 +218,8 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, handlers=[handler])
 
     cfg = load_config(args.config)
-    template = open(cfg.template_path, encoding="utf-8").read()
+    with open(cfg.template_path, encoding="utf-8") as handle:
+        template = handle.read()
     state = State.load(cfg.state_path)
 
     if args.bootstrap:
