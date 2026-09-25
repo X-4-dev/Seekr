@@ -704,10 +704,22 @@ def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
         'C2'   -> (2, 2)   # side C of double LP
         '5'    -> (default_medium, 5)
         ''     -> (default_medium, None)  # caller assigns sequentially
+        'CD2-3' -> (2, 3)  # format-prefixed disc-track
+        'DVD4' -> (default_medium, 4)
+        'Video' -> (default_medium, None)
+
+    Only a SINGLE letter is a vinyl side. A longer run of letters is a format
+    label ('CD', 'DVD', 'BD', 'Video') on a multi-format release: reading its
+    first letter as a side put 'CD1-3' and 'CD2-3' both on medium 2, collapsing
+    a double CD into one disc, and put 'Video' on medium 11.
     """
     raw = (raw or "").strip()
     if not raw:
         return default_medium, None
+
+    m = _FORMAT_PREFIX_RE.match(raw)
+    if m:
+        return _parse_position(m.group(1), default_medium)
 
     if "-" in raw:
         parts = raw.split("-", 1)
@@ -717,7 +729,7 @@ def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
             except ValueError:
                 pass
 
-    if raw[0].isalpha():
+    if raw[0].isascii() and raw[0].isalpha():
         medium = _vinyl_side_to_medium(raw[0])
         rest = raw[1:].lstrip(".")
         try:
@@ -729,6 +741,11 @@ def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
         return default_medium, int(raw)
     except ValueError:
         return default_medium, None
+
+
+# Two or more leading letters: a format label, never a vinyl side. Group 1 is
+# what follows it, separators trimmed; empty for a bare label like 'Video'.
+_FORMAT_PREFIX_RE = re.compile(r"^[A-Za-z]{2,}[\s.\-]*(.*)$")
 
 
 # Depth bound for the sub_tracks walk below. Real Discogs data nests one
@@ -817,7 +834,10 @@ def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
         tracks.append(RemoteTrack(
             medium_number=medium,
             position=pos if pos is not None else 0,
-            title=entry.get("title", "Unknown"),
+            # `or`, not a .get default: a null title arrives as a present key,
+            # and tracks.title is NOT NULL, so None would fail the album's
+            # save_tracks on every sync.
+            title=entry.get("title") or "Unknown",
             duration_s=_duration_seconds(entry.get("duration")),
         ))
 
