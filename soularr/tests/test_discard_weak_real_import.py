@@ -94,8 +94,7 @@ discard_weak:
   no_candidates: park
   max_distance: {max_distance}
   path_check: {path_check}
-  path_check_dry_run: {path_dry}
-  path_min_similarity: {min_similarity}
+{path_dry_line}  path_min_similarity: {min_similarity}
   dest: {dest}
   log: {log}
   sources: [{sources}]
@@ -126,6 +125,14 @@ def _write_track(path, n, album):
     f.title = f"Song {n}"
     f.track = n
     f.save()
+
+
+def _path_dry_line(path_dry):
+    """The `path_check_dry_run` line, or none at all for None -- which is how
+    a hand-written music-server config that never mentions it reads."""
+    if path_dry is None:
+        return ""
+    return "  path_check_dry_run: %s\n" % ("yes" if path_dry else "no")
 
 
 _DEFAULT_ALBUMS = (("101", "Strong Folder", "Strong Album"),
@@ -161,7 +168,7 @@ def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
             dry_run="yes" if dry_run else "no",
             max_distance=max_distance,
             path_check="yes" if path_check else "no",
-            path_dry="yes" if path_dry else "no",
+            path_dry_line=_path_dry_line(path_dry),
             min_similarity=min_similarity,
         ),
         encoding="utf-8",
@@ -349,6 +356,16 @@ class TestPathMismatchUnderRealBeets:
         assert _lines(paths) == ["would-path_mismatch %s" % folder]
         assert (folder / "01.wav").exists()
 
+    def test_its_dry_run_is_on_unless_the_config_turns_it_off(self, tmp_path):
+        """A music-server config.yaml is written by hand. One that adds only
+        `path_check: yes` must preview before it deletes anything."""
+        _result, paths = _run_import(
+            tmp_path / "default", albums=(_MISMATCH,), path_check=True,
+            path_dry=None)
+        folder = paths["folders"][_MISMATCH[1]]
+        assert _lines(paths) == ["would-path_mismatch %s" % folder]
+        assert (folder / "01.wav").exists()
+
     def test_its_dry_run_leaves_the_existing_classes_acting(self, tmp_path):
         """The point of a separate dry run: previewing the path check must not
         switch off the discarding that is already live."""
@@ -423,8 +440,8 @@ def _import_inbox(root, layout):
             directory=_posix(root / "music"), library=_posix(root / "lib.db"),
             plugins=_posix(_PLUGINPATH), fakedir=_posix(fakedir),
             dest=_posix(discarded), log=_posix(log), sources=_posix(inbox),
-            dry_run="no", max_distance=0.85, path_check="no", path_dry="no",
-            min_similarity=0.8),
+            dry_run="no", max_distance=0.85, path_check="no",
+            path_dry_line=_path_dry_line(False), min_similarity=0.8),
         encoding="utf-8")
     for rel, album in layout.items():
         folder = inbox / rel

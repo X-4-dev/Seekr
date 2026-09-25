@@ -235,8 +235,9 @@ discard_dry_run = false
 # Compare candidates with the staged folder's name, not the files' tags: discard
 # a parked album no candidate matches, spare a distance discard one does.
 discard_path_check = false
-# Log the path check's changes only; every other class keeps acting.
-discard_path_check_dry_run = false
+# Log the path check's changes only; every other class keeps acting. Default
+# true, so the check previews first; set false to let it act.
+discard_path_check_dry_run = true
 # Album-title score a candidate needs to match the folder name (0.0-1.0).
 discard_path_min_similarity = 0.8
 # How long a discard survives in discard_dir before the reaper clears it (days).
@@ -662,7 +663,7 @@ matters:**
 | `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
 | `discard_retention_days` | `14` | How long a discard survives in `discard_dir` before the reaper clears it. Counted from the moment it was filed, not from when it was downloaded — each discard carries a `.discarded-at` stamp so the window holds for albums the reaper salvaged months later. `0` disables the sweep. |
 | `discard_path_check` | `False` | The path check (below). |
-| `discard_path_check_dry_run` | `False` | Log the path check's changes as `would-` lines and act on neither; every other class keeps discarding. |
+| `discard_path_check_dry_run` | `True` | Log the path check's changes as `would-` lines and act on neither; every other class keeps discarding. **On by default**, unlike `discard_dry_run`, so turning the check on previews it first; set `False` to let it act. |
 | `discard_path_min_similarity` | `0.8` | Album-title score (0.0–1.0) a candidate needs to match the folder name. Clamped to that range. |
 
 **The path check** compares beets' candidates with the album's *folder name*
@@ -688,9 +689,10 @@ It changes the answer in two ways only:
   they are fetched again.
 
 Where it cannot tell (no candidates, a name that folds to nothing) it changes
-nothing. Roll it out like the rest: `discard_path_check = True` with
-`discard_path_check_dry_run = True`, then read the `would-path_mismatch` and
-`would-spare` counts in `python -m soularr.review --summary`. Its known blind
+nothing. Turning on `discard_path_check` previews it, because
+`discard_path_check_dry_run` defaults to on: read the `would-path_mismatch` and
+`would-spare` counts in `python -m soularr.review --summary`, then set
+`discard_path_check_dry_run = False` to let it act. Its known blind
 spot is a folder title that is only *part* of the MusicBrainz title ("2001" vs
 "The Chronic 2001"), which scores low and would be discarded; a title that is a
 *prefix* of another ("Kid A" vs "Kid A Mnesia") matches, which only ever keeps an

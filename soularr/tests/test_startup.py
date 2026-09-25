@@ -988,17 +988,19 @@ class TestDiscardWeakConfig:
         assert s.discard_dry_run is False
         assert s.discard_retention_days == 14
         assert s.discard_path_check is False
-        assert s.discard_path_check_dry_run is False
+        # On by default: an existing config.ini that only adds
+        # discard_path_check = True must preview before it deletes.
+        assert s.discard_path_check_dry_run is True
         assert s.discard_path_min_similarity == 0.8
 
     def test_path_check_keys_are_read(self, s, monkeypatch):
         self._load(s, monkeypatch, (
             "[Import]\ndiscard_weak_matches = True\ndelete_discards = True\n"
-            "discard_path_check = True\ndiscard_path_check_dry_run = True\n"
+            "discard_path_check = True\ndiscard_path_check_dry_run = False\n"
             "discard_path_min_similarity = 0.9\n"
         ))
         assert s.discard_path_check is True
-        assert s.discard_path_check_dry_run is True
+        assert s.discard_path_check_dry_run is False
         assert s.discard_path_min_similarity == 0.9
 
     def test_path_min_similarity_is_clamped(self, s, monkeypatch):

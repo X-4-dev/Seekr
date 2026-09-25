@@ -1587,18 +1587,18 @@ class TestDiscardOverlay:
         s.discard_dir = "/discarded"
         out = s.discard_overlay_yaml()
         assert "  path_check: no\n" in out
-        assert "  path_check_dry_run: no\n" in out
+        assert "  path_check_dry_run: yes\n" in out
         assert "  path_min_similarity: 0.8\n" in out
 
     def test_path_check_switches_are_carried(self, s):
         s.discard_weak_matches = True
         s.discard_dir = "/discarded"
         s.discard_path_check = True
-        s.discard_path_check_dry_run = True
+        s.discard_path_check_dry_run = False
         s.discard_path_min_similarity = 0.9
         out = s.discard_overlay_yaml()
         assert "  path_check: yes\n" in out
-        assert "  path_check_dry_run: yes\n" in out
+        assert "  path_check_dry_run: no\n" in out
         assert "  path_min_similarity: 0.9\n" in out
 
     def test_overlay_file_carries_the_block(self, s, tmp_path):

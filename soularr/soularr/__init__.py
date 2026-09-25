@@ -114,8 +114,9 @@ discard_retention_days = 14
 discard_path_check = False
 # Log the path check's two changes as `would-` lines and act on neither, while
 # every other discard class goes on acting. Separate from discard_dry_run,
-# which covers everything.
-discard_path_check_dry_run = False
+# which covers everything. ON by default, so turning the check on previews it
+# first; set it False explicitly to let the check act.
+discard_path_check_dry_run = True
 # Album-title score (0.0-1.0) a candidate needs to agree with the folder name.
 discard_path_min_similarity = 0.8
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the

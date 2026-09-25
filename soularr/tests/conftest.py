@@ -160,7 +160,7 @@ _DEFAULT_GLOBALS = {
     "discard_dry_run": False,
     "discard_retention_days": 14,
     "discard_path_check": False,
-    "discard_path_check_dry_run": False,
+    "discard_path_check_dry_run": True,
     "discard_path_min_similarity": 0.8,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a

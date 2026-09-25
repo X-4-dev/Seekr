@@ -35,7 +35,7 @@ Config keys (all under a top-level `discard_weak:` block):
     sources        rail 2: only paths strictly below these     (default [])
     dry_run        decide and log, dispose nothing            (default no)
     path_check     compare candidates with the FOLDER PATH    (default no)
-    path_check_dry_run  log the path check's changes only      (default no)
+    path_check_dry_run  log the path check's changes only      (default YES)
     path_min_similarity album-title score needed to agree     (default 0.8)
 
 The path check compares every candidate's artist (a case-insensitive
@@ -738,7 +738,9 @@ class DiscardWeakPlugin(BeetsPlugin):
             "sources": [],
             "dry_run": False,
             "path_check": False,
-            "path_check_dry_run": False,
+            # On by default, unlike `dry_run`: a hand-written config that only
+            # adds `path_check: yes` previews the check before it deletes.
+            "path_check_dry_run": True,
             "path_min_similarity": 0.8,
         })
         self._pending = []

@@ -100,7 +100,7 @@ mind. Soularr generates the block into the run-time overlay on every import from
 | `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
 | `discard_retention_days` | `14` | How long a discard survives in `discard_dir`. Counted from disposal, not download — each discard carries a `.discarded-at` stamp the reaper ages it by. `0` disables the sweep. |
 | `discard_path_check` | `False` | The path check (below): `path_check` in the plugin block. |
-| `discard_path_check_dry_run` | `False` | Log the path check's changes only; every other class keeps acting. |
+| `discard_path_check_dry_run` | `True` | Log the path check's changes only; every other class keeps acting. On by default; `False` lets the check act. |
 | `discard_path_min_similarity` | `0.8` | Album-title score a candidate needs to match the folder. |
 
 Roll it out in this order, not all at once:
@@ -170,7 +170,9 @@ candidates, or a name that folds to nothing — it changes nothing.
 
 **Its own dry run.** `path_check_dry_run: yes` logs `would-path_mismatch` and
 `would-spare` and acts on neither, while every other class goes on disposing as
-configured. The master `dry_run` still covers everything.
+configured. The master `dry_run` still covers everything. It is **on by
+default** (unlike `dry_run`), so a config that adds only `path_check: yes`
+previews the check; write `path_check_dry_run: no` to let it act.
 
 **What the folder names have to be for it to be right.** Only the part below
 the source root is read, because the root's own name is not the album's
