@@ -106,6 +106,18 @@ discard_dry_run = False
 # it. Days, not seconds, and deliberately separate from Maintenance.reap_min_age
 # (24h): this window is the entire safety net for a wrong threshold.
 discard_retention_days = 14
+# The path check: compare every candidate's artist and album with the staged
+# folder's NAME ("Artist - Title (Year)", built from the wanted record) rather
+# than with the uploader's tags. Discards a parked album when no candidate is
+# the album that was asked for (`path_mismatch`), and keeps for review a
+# `distance` discard when one is (`spare`). Off by default.
+discard_path_check = False
+# Log the path check's two changes as `would-` lines and act on neither, while
+# every other discard class goes on acting. Separate from discard_dry_run,
+# which covers everything.
+discard_path_check_dry_run = False
+# Album-title score (0.0-1.0) a candidate needs to agree with the folder name.
+discard_path_min_similarity = 0.8
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.

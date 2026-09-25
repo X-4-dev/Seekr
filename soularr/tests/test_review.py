@@ -1228,7 +1228,25 @@ class TestCountDiscards:
 
     def test_missing_log_is_zero(self, tmp_path):
         out = review.count_discards(str(tmp_path / "nope.log"))
-        assert out == {"discarded": 0, "would_discard": 0, "by_class": {}}
+        assert out == {"discarded": 0, "would_discard": 0, "by_class": {},
+                       "would_by_class": {}, "spared": 0, "would_spare": 0}
+
+    def test_path_mismatch_is_a_discard_class(self, tmp_path):
+        log = tmp_path / "discarded.log"
+        log.write_text("path_mismatch /s/A\nwould-path_mismatch /s/B\n",
+                       encoding="utf-8")
+        out = review.count_discards(str(log))
+        assert out["by_class"] == {"path_mismatch": 1}
+        assert out["would_by_class"] == {"path_mismatch": 1}
+
+    def test_spares_are_not_discards(self, tmp_path):
+        """A spare is an album the path check KEPT. Counting `would-spare` as
+        a would-discard would inflate the very number the dry run is read by."""
+        log = tmp_path / "discarded.log"
+        log.write_text("spare /s/A\nwould-spare /s/B\n", encoding="utf-8")
+        out = review.count_discards(str(log))
+        assert out["discarded"] == 0 and out["would_discard"] == 0
+        assert out["spared"] == 1 and out["would_spare"] == 1
 
     def test_malformed_lines_are_skipped(self, tmp_path):
         log = tmp_path / "discarded.log"
@@ -1272,6 +1290,20 @@ class TestSummaryReportsDiscards:
         out = capsys.readouterr().out
         assert "Would discard" in out
         assert "dry_run" in out
+
+    def test_path_check_lines_are_reported(self, tmp_path, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /s/A - One\n", encoding="utf-8")
+        discarded = tmp_path / "discarded.log"
+        discarded.write_text(
+            "would-path_mismatch /s/B - Two\nwould-spare /s/C - Three\n"
+            "spare /s/D - Four\n", encoding="utf-8")
+        review.run_summary(str(self._verdicts(tmp_path)), str(log),
+                           discard_log_path=str(discarded))
+        out = capsys.readouterr().out
+        assert "Would discard" in out and "path_mismatch 1" in out
+        assert "Spared" in out
+        assert "Would spare" in out
 
     def test_no_discard_log_prints_nothing_extra(self, tmp_path, capsys):
         log = tmp_path / "needs_review.log"

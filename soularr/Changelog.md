@@ -899,3 +899,19 @@ Do not set `discard_max_distance` near `match.strong_rec_thresh` (0.18). `import
 - **Docker:** rebuild the soularr image (no Dockerfile change — `COPY beets/ ./beets/` is a whole-directory copy). **The feature is off by default and the rebuild changes nothing on its own.** To enable it, add a volume mount for `discard_dir` and set the `[Import]` keys; an existing `/data/beets/config.yaml` needs `discard_weak` added to its `plugins:` line by hand, which the preflight tells you about.
 - **Roll out in this order:** `discard_weak_matches = True` **with `discard_dry_run = True`** first. Read `discarded.log` against your real review queue via `--summary`. **That is the step that validates 0.85** — it was chosen conservatively, not measured. Only then turn the dry run off; `discard_dir` plus the 14-day retention window is the safety net.
 - **Verify:** with everything off, the run-time overlay must contain no `discard_weak:` block and behaviour is byte-for-byte unchanged.
+
+---
+
+### Feature: The discard filter checks candidates against the folder name (2026-09-25)
+
+**Why:** beets searches with the tags it reads from the files, and on Soulseek those are whatever the uploader wrote. The folder Soularr stages an album in is built from the wanted record (`<Artist - Title (Year) [Type]>`), so it says what was asked for. A parked album whose candidates are all some other artist's release is not reviewable, however close beets scored it; and a `distance` discard whose candidate *is* the requested album is one a human can still finish.
+
+**Changed:** `discard_weak` gains a path check. A candidate matches the folder when one of its artist names (credit, sort name, each joint artist) is a case-insensitive substring of the path below the source root, and its album title scores at least `path_min_similarity` against the same text (difflib, scoring only the stretch of the folder the title lines up with; bracketed parts of the title optional; accents, punctuation, `&`/`and`, `Vol.`/`Pt.` folded first). It changes the policy's answer in two ways only: **`path_mismatch`** discards a parked album no candidate matches, and **`spare`** keeps for review a `distance` discard one candidate does match. `track_count` discards are never spared, and where the check cannot tell (no candidates, a name that folds to nothing) it changes nothing. "Various Artists" never counts against a candidate.
+
+It has its own dry run, separate from `discard_dry_run`: `would-path_mismatch` / `would-spare` lines are logged while every existing class goes on acting, so the check can be validated without pausing the discarding that is already live.
+
+**The trap this closes:** `_DISCARD_TAGS` is the set Soularr reads `discarded.log` with, and a disposal whose tag is missing from it is accounted as a **successful import** (staging is empty either way). `path_mismatch` is added there, and a test now reads the plugin's own class constants against the set so a rename on one side fails the suite. `spare` is deliberately absent: a spared album parks. `review.count_discards` now counts `would-` lines per class and counts spares separately, so a `would-spare` is no longer read as a would-discard.
+
+- **Config:** `[Import] discard_path_check` (default `False`), `discard_path_check_dry_run` (default `False`), `discard_path_min_similarity` (default `0.8`, clamped to 0.0–1.0). All ride the existing overlay; no `config.yaml` edit.
+- **Roll out:** `discard_path_check = True` with `discard_path_check_dry_run = True`, then read the `would-path_mismatch` and `would-spare` counts via `--summary`. 0.8 is unmeasured. Known blind spot: a folder title that is only part of the MusicBrainz title ("2001" vs "The Chronic 2001") scores low and would be discarded.
+- **Docker:** rebuild the soularr image; no Dockerfile change. Off by default, so the rebuild changes nothing on its own.

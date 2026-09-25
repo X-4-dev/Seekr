@@ -99,6 +99,9 @@ mind. Soularr generates the block into the run-time overlay on every import from
 | `discard_no_candidates` | `False` | Discard albums beets found **no** candidate for. Leave it off. |
 | `discard_dry_run` | `False` | Decide and log; dispose of nothing. |
 | `discard_retention_days` | `14` | How long a discard survives in `discard_dir`. Counted from disposal, not download — each discard carries a `.discarded-at` stamp the reaper ages it by. `0` disables the sweep. |
+| `discard_path_check` | `False` | The path check (below): `path_check` in the plugin block. |
+| `discard_path_check_dry_run` | `False` | Log the path check's changes only; every other class keeps acting. |
+| `discard_path_min_similarity` | `0.8` | Album-title score a candidate needs to match the folder. |
 
 Roll it out in this order, not all at once:
 
@@ -126,7 +129,9 @@ it.
 - `<beets config dir>/discarded.log` — one `<tag> <path>` line per disposal,
   deliberately the shape of beets' own `-l` import log, so Soularr's offset-scoped
   reader applies to it unchanged. Tags: `track_count`, `distance`,
-  `no_candidates`, each with a `would-` twin under the dry run.
+  `no_candidates`, `path_mismatch`, each with a `would-` twin under the dry run,
+  plus `spare` / `would-spare` for an album the path check kept (it parks; it
+  is not a disposal).
 - The log is the **only** signal that separates a discarded album from an imported
   one — both leave staging empty. So an unwritable `discarded.log` disposes of
   nothing at all and parks every album instead; if you see that warning, fix the
@@ -136,6 +141,44 @@ it.
   timestamp it landed. Leave it there: `shutil.move` preserves the album's own
   mtimes, and that stamp is the only thing making the retention window measure
   time-since-disposal instead of time-since-download.
+
+### The path check
+
+Off unless `path_check: yes`. It compares every candidate's artist and album
+with the album's **folder path below its source root** — never with the tags
+beets read from the files — and changes the policy's answer in two ways only:
+
+- **`path_mismatch`**: the policy parks the album and **no** candidate matches
+  the folder. Discarded, whatever the distance.
+- **`spare`**: the `distance` class would discard it and a candidate **does**
+  match. It parks for review instead. `track_count` discards are never spared.
+
+A candidate matches when one of its artist names (`artist`, `artist_credit`,
+`artist_sort`, each of `artists`/`artists_credit`/`artists_sort`) is a
+case-insensitive substring of that path, and its album title scores at least
+`path_min_similarity` (default 0.8) against it. Both sides are folded first:
+accents via unidecode, `&` read as `and`, `Vol.`/`Pt.` spelled out, and every
+character but letters and digits removed — so `AC/DC`, `AC-DC` and `ACDC` agree.
+The title is scored against the stretch of the path it lines up with, so a year
+or `[FLAC]` costs nothing, and its bracketed parts are optional. "Various
+Artists" never counts against a candidate. Where it cannot tell — no
+candidates, or a name that folds to nothing — it changes nothing.
+
+**Its own dry run.** `path_check_dry_run: yes` logs `would-path_mismatch` and
+`would-spare` and acts on neither, while every other class goes on disposing as
+configured. The master `dry_run` still covers everything.
+
+**What the folder names have to be for it to be right.** Only the part below
+the source root is read, because the root's own name is not the album's
+(`uploaded_music` would make an artist called "Music" match everything). On
+Soularr the folder is built from the wanted record, so it is reliable. On the
+music server it is whatever the uploader called it: `Artist/Album/` and
+`Artist - Album/` both work, but an album folder that names neither the artist
+nor the title (`CD1/`, `Unknown Album/`, a catalogue number) disagrees with
+every candidate and **will be discarded**. Known blind spot on both: a folder
+title that is only *part* of the MusicBrainz title ("2001" vs "The Chronic
+2001") scores low. A short or prefix title ("Kid A" vs "Kid A Mnesia") matches,
+which only ever keeps an album.
 
 ### What it refuses to do
 
@@ -230,6 +273,9 @@ decide from the dry run's `would-` lines.
        no_candidates: park     # keep: an MB mirror outage would discard a whole run
        max_distance: 0.85      # never measured; the server's strong_rec_thresh is 0.2
        dry_run: yes
+       path_check: yes         # see "The path check": depends on folder names
+       path_check_dry_run: yes # keep until the would-path_mismatch lines look right
+       path_min_similarity: 0.8
    ```
 
    `dest` must be outside the inbox (the next import would pick the albums up

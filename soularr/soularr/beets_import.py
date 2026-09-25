@@ -658,8 +658,11 @@ def _assign_tags(entries, log_path, offset):
 # fires under the non-default `discard_no_candidates`: leaving it out does not
 # make that policy safe, it makes it SILENT -- the album is deleted, staging is
 # empty, no tag matches, and beets_import_album's audio check then accounts the
-# deletion as a successful import.
-_DISCARD_TAGS = frozenset({"no_candidates", "track_count", "distance"})
+# deletion as a successful import. `path_mismatch` is the path check's class
+# (discard_path_check). `spare` is deliberately NOT here: it marks an album the
+# path check kept, which parks with its audio still in staging.
+_DISCARD_TAGS = frozenset({"no_candidates", "track_count", "distance",
+                           "path_mismatch"})
 
 
 def _assign_discards(entries, log_path, offset):
@@ -945,6 +948,10 @@ def discard_overlay_yaml():
         "  dest: %s\n" % _yaml_quote(dest),
         "  log: %s\n" % _yaml_quote(discarded_log_path()),
         "  dry_run: %s\n" % ("yes" if soularr.discard_dry_run else "no"),
+        "  path_check: %s\n" % ("yes" if soularr.discard_path_check else "no"),
+        "  path_check_dry_run: %s\n" % (
+            "yes" if soularr.discard_path_check_dry_run else "no"),
+        "  path_min_similarity: %s\n" % float(soularr.discard_path_min_similarity),
     ]
     if soularr.slskd_download_dir:
         out.append("  sources:\n")

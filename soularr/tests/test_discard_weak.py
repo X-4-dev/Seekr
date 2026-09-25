@@ -110,6 +110,244 @@ class TestShouldDiscard:
         assert discard_weak.should_discard(_task(candidates=[bad]), _POLICY) is False
 
 
+def _named(artist="Boards of Canada", album="Geogaddi", distance=0.4,
+           missing=0, **info):
+    """A candidate carrying the names the path check reads."""
+    match = _match(distance=distance, missing=missing)
+    match.info.artist = artist
+    match.info.album = album
+    for key, value in info.items():
+        setattr(match.info, key, value)
+    return match
+
+
+class TestPathText:
+    """The path check reads only what sits BELOW the source root: the root's
+    own name is the operator's, not the album's, and `/mnt/data/uploaded_music`
+    would otherwise make an artist called "Music" agree with every album."""
+
+    def test_the_part_below_the_source(self, tmp_path):
+        src = tmp_path / "uploaded_music"
+        album = src / "Artist" / "Album"
+        album.mkdir(parents=True)
+        assert discard_weak.path_text(str(album), [str(src)]) == os.path.join(
+            "Artist", "Album")
+
+    def test_outside_every_source_is_unknown(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "other").mkdir()
+        assert discard_weak.path_text(
+            str(tmp_path / "other"), [str(tmp_path / "src")]) is None
+
+    def test_the_source_itself_is_unknown(self, tmp_path):
+        assert discard_weak.path_text(str(tmp_path), [str(tmp_path)]) is None
+
+
+class TestArtistInPath:
+    def _text(self, folder):
+        return discard_weak.fold(folder)
+
+    def test_case_insensitive_substring(self):
+        info = _named(artist="Boards of Canada").info
+        assert discard_weak.artist_in_path(
+            info, self._text("BOARDS OF CANADA - Geogaddi (2002)")) is True
+
+    def test_absent_artist(self):
+        info = _named(artist="Aphex Twin").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Boards of Canada - Geogaddi")) is False
+
+    def test_the_artist_may_be_a_parent_folder(self):
+        info = _named(artist="Boards of Canada").info
+        text = self._text(os.path.join("Boards of Canada", "2002 - Geogaddi"))
+        assert discard_weak.artist_in_path(info, text) is True
+
+    def test_characters_soularr_strips_from_folder_names(self):
+        # sanitize_folder_name removes <>:"/\|?* outright: AC/DC -> ACDC.
+        info = _named(artist="AC/DC").info
+        assert discard_weak.artist_in_path(
+            info, self._text("ACDC - Back in Black (1980)")) is True
+
+    def test_other_spellings_of_the_same_punctuation(self):
+        info = _named(artist="AC/DC").info
+        assert discard_weak.artist_in_path(
+            info, self._text("AC-DC - Back in Black")) is True
+
+    def test_accents(self):
+        info = _named(artist="Sigur Rós").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Sigur Ros - Takk")) is True
+
+    def test_ampersand_and_and(self):
+        info = _named(artist="Simon & Garfunkel").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Simon and Garfunkel - Bookends")) is True
+
+    def test_a_leading_the(self):
+        info = _named(artist="The Beatles").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Beatles - Abbey Road")) is True
+
+    def test_one_artist_of_a_joint_credit(self):
+        info = _named(artist="Prince and The Revolution",
+                      artists=["Prince", "The Revolution"]).info
+        assert discard_weak.artist_in_path(
+            info, self._text("Prince - Purple Rain")) is True
+
+    def test_the_sort_name(self):
+        info = _named(artist="坂本龍一", artist_sort="Sakamoto, Ryuichi",
+                      artists_credit=["Ryuichi Sakamoto"]).info
+        assert discard_weak.artist_in_path(
+            info, self._text("Ryuichi Sakamoto - async")) is True
+
+    def test_various_artists_is_no_basis_for_disagreement(self):
+        """"Various Artists" names nobody, and uploaders write it as "VA" or
+        leave it out. The album title carries a compilation."""
+        info = _named(artist="Various Artists").info
+        assert discard_weak.artist_in_path(
+            info, self._text("Now That's What I Call Music 42")) is True
+
+    def test_a_name_that_folds_to_nothing_is_unknown(self):
+        info = _named(artist="!!!").info
+        assert discard_weak.artist_in_path(info, self._text("Chk Chk Chk")) is None
+
+
+class TestAlbumSimilarity:
+    def _sim(self, title, folder):
+        return discard_weak.album_similarity(title, discard_weak.fold(folder))
+
+    def test_the_title_inside_a_longer_folder_name(self):
+        assert self._sim("OK Computer",
+                         "Radiohead - OK Computer (1997) [FLAC]") == 1.0
+
+    def test_small_differences_score_high(self):
+        assert self._sim("Geogaddi", "Boards of Canada - Geogadi") > 0.8
+
+    def test_an_unrelated_title_scores_low(self):
+        assert self._sim("Music Has the Right to Children",
+                         "Boards of Canada - Geogaddi (2002)") < 0.6
+
+    def test_edition_suffixes_are_optional(self):
+        assert self._sim("Abbey Road (Super Deluxe Edition)",
+                         "The Beatles - Abbey Road (2019)") == 1.0
+
+    def test_volume_and_part_abbreviations(self):
+        assert self._sim("Part 1", "X - Pt. 1") == 1.0
+        assert self._sim("Greatest Hits, Vol. 2",
+                         "ABBA - Greatest Hits Volume 2") == 1.0
+
+    def test_an_empty_title_is_unknown(self):
+        assert self._sim("", "Anything") is None
+        assert self._sim(None, "Anything") is None
+
+
+class TestPathAgreement:
+    def _agreement(self, *candidates):
+        text = discard_weak.fold("8412/Boards of Canada - Geogaddi (2002)")
+        return discard_weak.path_agreement(
+            _task(candidates=list(candidates)), text, 0.8)
+
+    def test_best_candidate_agrees(self):
+        assert self._agreement(_named()) == "agrees"
+
+    def test_wrong_artist_disagrees(self):
+        assert self._agreement(_named(artist="Aphex Twin")) == "disagrees"
+
+    def test_wrong_album_disagrees(self):
+        assert self._agreement(_named(album="Tomorrow's Harvest")) == "disagrees"
+
+    def test_any_candidate_agreeing_is_enough(self):
+        """A reviewer can pick a lower-ranked candidate, so one that matches
+        the folder is a reason to keep the album for review."""
+        assert self._agreement(
+            _named(artist="Aphex Twin"), _named()) == "agrees"
+
+    def test_no_candidates_is_unknown(self):
+        assert self._agreement() == "unknown"
+
+    def test_an_unjudgeable_candidate_blocks_disagreement(self):
+        # Nothing may be discarded on a name we could not read.
+        assert self._agreement(
+            _named(artist="Aphex Twin"), _named(album="")) == "unknown"
+
+    def test_a_definite_mismatch_outweighs_an_unreadable_other_field(self):
+        assert self._agreement(_named(artist="Aphex Twin", album="")) == "disagrees"
+
+    def test_no_path_text_is_unknown(self):
+        assert discard_weak.path_agreement(
+            _task(candidates=[_named()]), "", 0.8) == "unknown"
+        assert discard_weak.path_agreement(
+            _task(candidates=[_named()]), None, 0.8) == "unknown"
+
+
+class TestPathVerdict:
+    """What the path check changes about the existing policy's answer, and
+    nothing else: PATH_MISMATCH adds a discard, SPARE removes one, None leaves
+    the existing decision exactly as it was."""
+
+    def _verdict(self, agreement, *candidates, policy=_POLICY):
+        return discard_weak.path_verdict(
+            _task(candidates=list(candidates)), policy, agreement)
+
+    def test_a_mismatch_the_policy_would_park_is_discarded(self):
+        assert self._verdict("disagrees", _named(distance=0.4)) == "path_mismatch"
+
+    def test_a_mismatch_parked_on_track_count_is_discarded(self):
+        policy = dict(_POLICY, track_count="park")
+        assert self._verdict("disagrees", _named(distance=0.1, missing=1),
+                             policy=policy) == "path_mismatch"
+
+    def test_a_mismatch_the_policy_already_discards_keeps_its_class(self):
+        # The existing class names the disposal, so turning the path check on
+        # does not relabel what was already being discarded.
+        assert self._verdict("disagrees", _named(distance=0.9)) is None
+
+    def test_agreement_spares_a_distance_discard(self):
+        assert self._verdict("agrees", _named(distance=0.9)) == "spare"
+
+    def test_agreement_does_not_spare_a_track_count_discard(self):
+        """An incomplete download of the RIGHT album is what track_count
+        discards on purpose, so it gets downloaded again."""
+        assert self._verdict("agrees", _named(distance=0.1, missing=1)) is None
+
+    def test_unknown_changes_nothing(self):
+        assert self._verdict("unknown", _named(distance=0.9)) is None
+        assert self._verdict("unknown", _named(distance=0.4)) is None
+
+    def test_agreement_on_an_album_that_parks_anyway_changes_nothing(self):
+        assert self._verdict("agrees", _named(distance=0.4)) is None
+
+
+class TestDecide:
+    """(tag, dry) entries for dispose_pending. The path check's own dry run
+    must leave the existing classes acting exactly as they do without it."""
+
+    def _decide(self, candidate, verdict, path_dry=False):
+        return discard_weak.decide(
+            _task(candidates=[candidate]), _POLICY, verdict, path_dry)
+
+    def test_nothing_to_do(self):
+        assert self._decide(_named(distance=0.4), None) == []
+
+    def test_the_existing_policy_alone(self):
+        assert self._decide(_named(distance=0.9), None) == [("distance", False)]
+
+    def test_a_live_mismatch_is_disposed_of(self):
+        assert self._decide(_named(distance=0.4), "path_mismatch") == [
+            ("path_mismatch", False)]
+
+    def test_a_dry_mismatch_is_only_previewed(self):
+        assert self._decide(_named(distance=0.4), "path_mismatch", True) == [
+            ("path_mismatch", True)]
+
+    def test_a_live_spare_parks_the_album(self):
+        assert self._decide(_named(distance=0.9), "spare") == [("spare", False)]
+
+    def test_a_dry_spare_still_lets_the_existing_class_discard(self):
+        assert self._decide(_named(distance=0.9), "spare", True) == [
+            ("spare", True), ("distance", False)]
+
+
 class TestIsSkipped:
     """beets resolves duplicates AFTER import_task_choice, so an album it is
     about to skip as a duplicate still carries APPLY here. Considering only
@@ -447,7 +685,7 @@ class TestDisposePending:
         album.mkdir(parents=True)
         (album / "01.flac").write_text("audio", encoding="utf-8")
         plug = self._Plug(tmp_path, dest="", dry_run=True)
-        plug._pending = [("distance", str(album))]
+        plug._pending = [("distance", str(album), False)]
         self._run(plug)
         assert album.exists()                       # nothing disposed
         assert (tmp_path / "discarded.log").read_text(
@@ -457,7 +695,7 @@ class TestDisposePending:
         """A log line means the album is GONE. Writing one for a failed move
         would drop a still-staged album out of Soularr's accounting."""
         plug = self._Plug(tmp_path, dest="", dry_run=False)
-        plug._pending = [("distance", str(tmp_path / "does-not-exist"))]
+        plug._pending = [("distance", str(tmp_path / "does-not-exist"), False)]
         self._run(plug)
         assert not (tmp_path / "discarded.log").exists()
 
@@ -466,7 +704,7 @@ class TestDisposePending:
         album.mkdir(parents=True)
         (album / "01.flac").write_text("audio", encoding="utf-8")
         plug = self._Plug(tmp_path, dest="", dry_run=False)
-        plug._pending = [("track_count", str(album))]
+        plug._pending = [("track_count", str(album), False)]
         self._run(plug)
         assert not album.exists()
         assert (tmp_path / "discarded.log").read_text(
@@ -482,7 +720,7 @@ class TestDisposePending:
     def test_a_folder_holding_another_album_is_not_disposed_of(self, tmp_path):
         artist = self._artist_with_parked_album(tmp_path)
         plug = self._Plug(tmp_path, dest=str(tmp_path / "discarded"))
-        plug._pending = [("track_count", str(artist))]
+        plug._pending = [("track_count", str(artist), False)]
         self._run(plug)
         assert (artist / "01.flac").exists()
         assert (artist / "Parked Album" / "01.flac").exists()
@@ -493,7 +731,7 @@ class TestDisposePending:
         """The dry run exists to preview what a live run would do."""
         artist = self._artist_with_parked_album(tmp_path)
         plug = self._Plug(tmp_path, dest="", dry_run=True)
-        plug._pending = [("track_count", str(artist))]
+        plug._pending = [("track_count", str(artist), False)]
         self._run(plug)
         assert not (tmp_path / "discarded.log").exists()
 
@@ -503,7 +741,8 @@ class TestDisposePending:
         album.mkdir()
         (album / "01.flac").write_text("audio", encoding="utf-8")
         plug = self._Plug(tmp_path, dest="")
-        plug._pending = [("track_count", str(artist)), ("distance", str(album))]
+        plug._pending = [("track_count", str(artist), False),
+                         ("distance", str(album), False)]
         self._run(plug)
         assert artist.exists()
         assert not album.exists()
@@ -512,6 +751,64 @@ class TestDisposePending:
 
     def test_pending_is_cleared(self, tmp_path):
         plug = self._Plug(tmp_path, dest="", dry_run=True)
-        plug._pending = [("distance", str(tmp_path / "x"))]
+        plug._pending = [("distance", str(tmp_path / "x"), False)]
         self._run(plug)
         assert plug._pending == []
+
+    def _album(self, tmp_path, name):
+        album = tmp_path / "src" / name
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio", encoding="utf-8")
+        return album
+
+    def test_a_path_dry_run_entry_is_previewed_beside_a_live_one(self, tmp_path):
+        """The path check's own dry run: its entry is logged `would-` and left
+        alone, in the same run as an existing-class entry that is disposed of."""
+        mismatch = self._album(tmp_path, "Mismatch")
+        weak = self._album(tmp_path, "Weak")
+        plug = self._Plug(tmp_path, dest="")
+        plug._pending = [("path_mismatch", str(mismatch), True),
+                         ("distance", str(weak), False)]
+        self._run(plug)
+        assert mismatch.exists()
+        assert not weak.exists()
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8").splitlines() == [
+                "would-path_mismatch %s" % mismatch, "distance %s" % weak]
+
+    def test_a_spare_is_logged_and_never_disposed_of(self, tmp_path):
+        album = self._album(tmp_path, "Spared")
+        plug = self._Plug(tmp_path, dest="")
+        plug._pending = [("spare", str(album), False)]
+        self._run(plug)
+        assert album.exists()
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8") == "spare %s\n" % album
+
+    def test_a_spare_under_either_dry_run_is_would_spare(self, tmp_path):
+        album = self._album(tmp_path, "Spared")
+        for master, own in ((True, False), (False, True)):
+            log = tmp_path / "discarded.log"
+            if log.exists():
+                log.unlink()
+            plug = self._Plug(tmp_path, dest="", dry_run=master)
+            plug._pending = [("spare", str(album), own)]
+            self._run(plug)
+            assert log.read_text(encoding="utf-8") == "would-spare %s\n" % album
+
+    def test_the_master_dry_run_covers_live_path_entries(self, tmp_path):
+        album = self._album(tmp_path, "Mismatch")
+        plug = self._Plug(tmp_path, dest="", dry_run=True)
+        plug._pending = [("path_mismatch", str(album), False)]
+        self._run(plug)
+        assert album.exists()
+        assert (tmp_path / "discarded.log").read_text(
+            encoding="utf-8") == "would-path_mismatch %s\n" % album
+
+    def test_a_dry_path_entry_still_refuses_a_folder_holding_albums(self, tmp_path):
+        """A preview must show what a live run would do, refusals included."""
+        artist = self._artist_with_parked_album(tmp_path)
+        plug = self._Plug(tmp_path, dest="")
+        plug._pending = [("path_mismatch", str(artist), True)]
+        self._run(plug)
+        assert not (tmp_path / "discarded.log").exists()
