@@ -237,6 +237,23 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _similar_staleness(ttl_days: int) -> tuple[int, str]:
+    """(force, cutoff) for the similar-backfill queries' staleness test,
+    `(? OR s.newest IS NULL OR s.newest < ?)`.
+
+    force is 1 when ttl_days <= 0: every artist is stale, as
+    artist_similar_stale already says outright. Deriving that from a cutoff
+    of "now" instead relied on the clock having moved since the last write,
+    and one that has not (a 15.6 ms tick on Windows' Python 3.12) left a
+    just-fetched artist out of a forced sweep.
+    """
+    force = 1 if ttl_days <= 0 else 0
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
+    ).isoformat()
+    return force, cutoff
+
+
 # How long the duration backfill leaves an album it has already asked the
 # sources about (albums.durations_checked_at, m043) before asking again.
 DURATION_RECHECK_DAYS = 30
@@ -4918,9 +4935,7 @@ class Database:
         so a caller looping in batches always advances even when a batch's
         artists don't leave the stale set (ttl 0 re-fetches keep everything
         "stale" by definition). Returns id, name, mb_id."""
-        cutoff = (
-            datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
-        ).isoformat()
+        force, cutoff = _similar_staleness(ttl_days)
         with self._ro() as conn:
             rows = conn.execute(
                 """
@@ -4930,14 +4945,15 @@ class Database:
                     SELECT artist_id, MAX(fetched_at) AS newest
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
-                WHERE a.id > ? AND (s.newest IS NULL OR s.newest < ?)
+                WHERE a.id > ?
+                  AND (? OR s.newest IS NULL OR s.newest < ?)
                   -- Fetching neighbours is a source request like any other,
                   -- and a blocked artist may not cost one.
                   AND NOT {blocked}
                 ORDER BY a.id
                 LIMIT ?
                 """.format(blocked=_blocked_predicate("a")),
-                (max(0, int(after_id)), cutoff, max(1, int(limit))),
+                (max(0, int(after_id)), force, cutoff, max(1, int(limit))),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -4945,9 +4961,7 @@ class Database:
         """How many artists still have missing/stale similar edges — the
         backfill's remaining count. As above, ttl_days <= 0 counts every
         artist."""
-        cutoff = (
-            datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
-        ).isoformat()
+        force, cutoff = _similar_staleness(ttl_days)
         with self._ro() as conn:
             row = conn.execute(
                 """
@@ -4957,10 +4971,10 @@ class Database:
                     SELECT artist_id, MAX(fetched_at) AS newest
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
-                WHERE (s.newest IS NULL OR s.newest < ?)
+                WHERE (? OR s.newest IS NULL OR s.newest < ?)
                   AND NOT {blocked}
                 """.format(blocked=_blocked_predicate("a")),
-                (cutoff,),
+                (force, cutoff),
             ).fetchone()
         return int(row["n"]) if row else 0
 
