@@ -411,12 +411,17 @@ def find_matching_album(
     """
     Match a local album against a list of remote candidates.
 
-    Strategy (deterministic, in priority order):
+    Strategy (deterministic). The tiers keep their historical numbers, but are
+    tried in the order 1, 2, 4, 5, 3, 6: tiers 4 and 5 are equivalences
+    modulo spelling, stronger evidence than tier 3's containment, and ran
+    after it once let "Step II" bind to "Step" beside a real "Step 2".
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
       3. Substring match on TOKEN BOUNDARIES (shortest title wins — most
          specific). Aligned to whole tokens so a one-character title is not a
-         substring of every folder name; see _contains_token_run.
+         substring of every folder name; see _contains_token_run. Refused for
+         a numbered sibling ("Greatest Hits" vs "Greatest Hits Vol. 2"); see
+         _numbered_sibling.
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
          "Sunshine Part 3" ↔ "Sunshine 3", "Vol. 2" ↔ "Volume 2")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
@@ -461,6 +466,7 @@ def find_matching_album(
     exact_year: list[T] = []
     exact_title: list[T] = []
     substring: list[T] = []
+    local_folded_forms = [_fold_numbers(a) for a in local_forms]
 
     for candidate in candidates:
         title = candidate.get(title_key)
@@ -481,7 +487,8 @@ def find_matching_album(
             ):
                 exact_year.append(candidate)
         elif any(_contains_token_run(a, b)
-                 for a in local_forms
+                 and not _numbered_sibling(fa, _fold_numbers(b))
+                 for a, fa in zip(local_forms, local_folded_forms)
                  for b in _token_forms(title, remote_norm)):
             substring.append(candidate)
 
@@ -491,9 +498,48 @@ def find_matching_album(
     if exact_title:
         return min(exact_title, key=lambda c: (c.get(year_key) or 9999))
 
+    # Tiers 4 and 5 are equivalences modulo spelling, so they run BEFORE the
+    # substring tier, which is mere containment. In the opposite order,
+    # containment won whenever the catalogue also held the shorter title:
+    # "Greatest Hits Vol. 2" bound to "Greatest Hits" beside a real
+    # "Greatest Hits Volume 2", and "Step II" to "Step" beside "Step 2".
+    equivalent = _equivalent_tiers(local_norm, candidates, title_key, year_key)
+    if equivalent is not None:
+        return equivalent
+
     if substring:
         return min(substring, key=lambda c: len(c.get(title_key, "")))
 
+    folded_local = _fold_numbers(local_norm)
+    return _fuzzy_tier(folded_local, candidates, title_key, year_key)
+
+
+def _numbered_sibling(a_folded: str, b_folded: str) -> bool:
+    """True when the longer title is the shorter one plus ONLY a sequel number
+    (and optional unit/noise words): "greatest hits vol 2" vs "greatest hits",
+    "step 2" vs "step". Those are different releases in a series, so the
+    substring tier must not bind one to the other -- it did, marking volume 1
+    owned from a volume 2 folder, and leaving the real album unowned.
+
+    Numbers are short digit runs after roman folding. A four-digit run is a
+    year or an edition ("Dummy 1994"), not a sequel, so it does not count. The
+    number must TRAIL the shared title, as a sequel number does: a leading one
+    is a prefix, not a sequel -- "808_90" really is 808 State's "90".
+    """
+    a, b = a_folded.split(), b_folded.split()
+    if len(a) > len(b):
+        a, b = b, a
+    if not a or b[:len(a)] != a:
+        return False
+    extra = b[len(a):]
+    numbers = [t for t in extra if t.isdigit() and len(t) <= 3]
+    return bool(numbers) and all(t in _NOISE_TOKENS or t in numbers
+                                 for t in extra)
+
+
+def _equivalent_tiers(local_norm: str, candidates: list, title_key: str,
+                      year_key: str):
+    """Tiers 4 and 5 of find_matching_album, or None when neither matches."""
     # Tier 4: roman numeral folding + noise-token tolerance.
     # "Step I" ↔ "Step 1" (roman), "Sunshine Part 3" ↔ "Sunshine 3" (noise
     # token "part" dropped on one side) and "Vol. 2" ↔ "Volume 2" (the same
@@ -539,7 +585,12 @@ def find_matching_album(
             tier5,
             key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
         )
+    return None
 
+
+def _fuzzy_tier(folded_local: str, candidates: list, title_key: str,
+                year_key: str):
+    """Tier 6 of find_matching_album, or None."""
     # Tier 6: fuzzy. Typos and spelling drift ("Farewell Andromedia" vs
     # "Farewell Andromeda") survive every exact tier above. Accept a candidate
     # only when its roman-folded title is highly similar to the local one AND

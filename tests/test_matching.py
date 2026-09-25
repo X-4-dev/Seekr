@@ -229,6 +229,37 @@ class FindMatchingAlbumTest(unittest.TestCase):
         self.assertIsNone(
             find_matching_album("Some Album_Bonus", None, [{"title": "EP"}]))
 
+    def test_equivalence_tiers_beat_containment(self):
+        # The substring tier ran before the roman/unit/noise and space-fold
+        # tiers, so a shorter catalogue title won by containment over the
+        # release the folder actually is -- and was marked owned.
+        for local, titles, want in (
+            ("Greatest Hits Vol. 2", ["Greatest Hits", "Greatest Hits Volume 2"],
+             "Greatest Hits Volume 2"),
+            ("Sunshine Part 3", ["Sunshine", "Sunshine 3"], "Sunshine 3"),
+            ("Step II", ["Step", "Step 2"], "Step 2"),
+            ("Funzone", ["Fun", "Fun Zone"], "Fun Zone"),
+        ):
+            with self.subTest(local=local):
+                m = find_matching_album(
+                    local, None, [{"title": t} for t in titles])
+                self.assertEqual(m["title"], want)
+
+    def test_numbered_sibling_is_not_a_substring_match(self):
+        # A volume 2 folder must not mark volume 1 owned, in either direction.
+        self.assertIsNone(find_matching_album(
+            "Greatest Hits Vol. 2", None, [{"title": "Greatest Hits"}]))
+        self.assertIsNone(find_matching_album(
+            "Greatest Hits", None, [{"title": "Greatest Hits Vol. 2"}]))
+        self.assertIsNone(find_matching_album(
+            "Step II", None, [{"title": "Step"}]))
+
+    def test_a_year_or_edition_number_is_not_a_sibling(self):
+        for local in ("Dummy 1994", "Dummy (2014 Remaster)"):
+            with self.subTest(local=local):
+                m = find_matching_album(local, None, [{"title": "Dummy"}])
+                self.assertEqual(m["title"], "Dummy")
+
     def test_multi_token_substring_still_matches(self):
         m = find_matching_album(
             "Greatest Hits Deluxe Edition", None, [{"title": "Greatest Hits"}])
