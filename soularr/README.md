@@ -102,7 +102,8 @@ docker compose up -d
 
 ## Running without Docker
 
-Requires Python 3.11+.
+Requires Python 3.11+. Python 3.14 is the tested version: the Docker image and
+CI both run it.
 
 ```sh
 pip install -r requirements.txt
