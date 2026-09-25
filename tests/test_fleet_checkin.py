@@ -515,7 +515,12 @@ class TestDepartedConsumers(_DBFixture):
         # has done nothing wrong. Alerting on an intended state is how the
         # alert that matters stops being read.
         self.db.checkout_worker("stack2", instance_id="uuid-stack2")
-        stale = fleet.stale_workers(self.db, max_silence_seconds=0)
+        # A pinned future `now`, not max_silence_seconds=0 against the wall
+        # clock: silence must be strictly greater than the limit, and a clock
+        # that has not ticked since the check-in (15.6 ms on Windows' 3.12)
+        # measures zero -- stack1 then reads as present and the test fails.
+        stale = fleet.stale_workers(
+            self.db, now=datetime(2030, 1, 1, tzinfo=timezone.utc))
         self.assertNotIn("stack2", [w["name"] for w in stale])
         # ...and the present one IS still reported, or this test would pass
         # just as well against a stale_workers that reported nothing at all.
