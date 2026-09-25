@@ -338,6 +338,30 @@ class TestTailLog:
         assert collected[0] == "data: line0\n\n"
         assert collected[-1] == "data: line4\n\n"
 
+    def test_a_quiet_log_sends_a_keepalive(self, tmp_path, monkeypatch):
+        # With no keepalive a quiet log wrote nothing for hours, so a closed
+        # client was noticed only on the next log line -- here and in the
+        # Seekr thread proxying the stream.
+        log = tmp_path / "soularr.log"
+        log.write_bytes(b"line1\n")
+        clock = iter(range(0, 10_000, 10))  # 10 s per reading
+        monkeypatch.setattr(api.time, "monotonic", lambda: next(clock))
+        # Bounded: a generator with no keepalive would otherwise poll forever
+        # here and hang the suite rather than fail it.
+        polls = []
+
+        def _sleep(_n):
+            polls.append(_n)
+            if len(polls) > 5:
+                raise _TailDone()
+
+        monkeypatch.setattr(api.time, "sleep", _sleep)
+
+        gen = api._tail_log(str(log), tail=None)
+        assert next(gen) == "data: line1\n\n"
+        assert next(gen) == ": keepalive\n\n"
+        gen.close()
+
 
 # --------------------------------------------------------------------------- #
 # _open_log  (must not crash when the file is momentarily absent)

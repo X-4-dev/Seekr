@@ -238,6 +238,14 @@ def _tail_offset(f, n: int) -> int:
     return 0
 
 
+# Seconds of silence after which _tail_log sends an SSE comment. Without it a
+# quiet log (an idle or paused daemon) sends nothing for hours, and a
+# disconnected client is noticed only on the next WRITE: this generator, and
+# the thread proxying it in Seekr (a slot in its shared threadpool), stayed
+# blocked until the next log line arrived.
+_STREAM_KEEPALIVE_SECONDS = 15
+
+
 def _tail_log(log_path, tail=None):
     """
     Generator yielding SSE 'data:' frames for each log line: replays the existing
@@ -255,11 +263,16 @@ def _tail_log(log_path, tail=None):
             f.seek(_tail_offset(f, tail))
         for raw_line in f:
             yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
+        last_sent = time.monotonic()
         while True:
             raw_line = f.readline()
             if raw_line:
                 yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
+                last_sent = time.monotonic()
                 continue
+            if time.monotonic() - last_sent >= _STREAM_KEEPALIVE_SECONDS:
+                yield ": keepalive\n\n"  # SSE comment: EventSource ignores it
+                last_sent = time.monotonic()
             # No new data. Detect a RotatingFileHandler rollover: the active file
             # is renamed out (soularr.log -> soularr.log.1) and a fresh one created
             # under the same name. Our fd still points at the renamed (old) inode,
