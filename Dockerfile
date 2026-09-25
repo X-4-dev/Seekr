@@ -9,7 +9,7 @@
 # are needed here — if a future dependency falls back to an sdist, add
 # `apt-get install -y --no-install-recommends build-essential` to this stage.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 
 WORKDIR /build
 
@@ -25,7 +25,7 @@ RUN python -m venv /opt/venv \
 # Runtime stage: minimal image, non-root user, just the venv + app code
 # (plus the headless Chromium the Spotify playlist importer captures with).
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 # A fixed, world-readable browser location: `playwright install` defaults to
 # the invoking user's home cache, which the non-root `seekr` user could not

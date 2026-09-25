@@ -1144,7 +1144,7 @@ cd test-environment
 # (seekr runs as 1000; a root-owned volume => "attempt to write a readonly database").
 docker compose down
 docker volume rm seekr-profile-db && docker volume create seekr-profile-db
-MSYS_NO_PATHCONV=1 docker run --rm -v seekr-profile-db:/db python:3.12-slim chown -R 1000:1000 /db
+MSYS_NO_PATHCONV=1 docker run --rm -v seekr-profile-db:/db python:3.14-slim chown -R 1000:1000 /db
 
 # Boot ONLY seekr on the fresh DB (no soularr/slskd needed to import).
 # --build matters: the built image can lag your working tree, and a stale image

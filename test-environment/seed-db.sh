@@ -48,7 +48,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
   -e WANTED_TARGET="$WANTED_TARGET" \
   -v "$SRC_DATA":/src:ro \
   -v "$VOLUME":/db \
-  python:3.12-slim bash -c '
+  python:3.14-slim bash -c '
 set -e
 python - <<PY
 import os, shutil, sqlite3, sys
