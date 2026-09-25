@@ -28,7 +28,7 @@ import artistsplit
 import dedupe
 import migrations
 import settings as settings_catalog
-from matching import normalize_genre, normalize_title
+from matching import album_key, normalize_genre, normalize_title
 
 log = logging.getLogger(__name__)
 
@@ -895,7 +895,7 @@ class Database:
                 title = (rec.get("title") or "").strip()
                 if not title:
                     continue
-                normalized = normalize_title(title)
+                normalized = album_key(title)
                 release_type = rec.get("release_type") or "Album"
                 if release_type not in VALID_RELEASE_TYPES:
                     release_type = "Album"
@@ -2027,7 +2027,7 @@ class Database:
                 else:
                     year = y if 1900 <= y <= 2100 else None
 
-            norm = normalize_title(rec["title"])
+            norm = album_key(rec["title"])
             canonical_id = alias_map.get(norm)
             if canonical_id is not None:
                 # Known duplicate title: don't create a second row. Just fold

@@ -30,7 +30,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Callable
 
-from matching import normalize_title
+from matching import album_key, normalize_title
 
 log = logging.getLogger(__name__)
 
@@ -2027,6 +2027,27 @@ def _m044_player_state(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m045_symbol_album_keys(conn: sqlite3.Connection) -> None:
+    """Re-key albums whose title folded to the empty normalized_title.
+
+    normalize_title strips all punctuation, so every symbol-only title ("+",
+    "×", "÷") was stored under "" and, the albums table being UNIQUE on
+    (artist_id, normalized_title), an artist's symbol-only albums were upserted
+    into ONE row. matching.album_key now keeps the symbols. Such an artist has
+    at most one "" row; re-keying it from its current title lets the next sync
+    reattach that row and insert the albums it had swallowed, rather than
+    creating a duplicate of it. A title that still keys to "" is left alone.
+    """
+    rows = conn.execute(
+        "SELECT id, title FROM albums WHERE normalized_title = ''"
+    ).fetchall()
+    conn.executemany(
+        "UPDATE albums SET normalized_title = ? WHERE id = ?",
+        [(album_key(r[1] or ""), r[0]) for r in rows
+         if album_key(r[1] or "")],
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2075,6 +2096,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("042_track_search", _m042_track_search, False),
     ("043_album_durations_checked_at", _m043_album_durations_checked_at, False),
     ("044_player_state", _m044_player_state, False),
+    ("045_symbol_album_keys", _m045_symbol_album_keys, False),
 ]
 
 

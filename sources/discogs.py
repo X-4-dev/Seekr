@@ -15,7 +15,7 @@ import logging
 import re
 from typing import Iterator, Mapping, Optional
 
-from matching import normalize_title
+from matching import album_key, normalize_title
 
 from .lookupcache import cached_lookup
 
@@ -463,7 +463,7 @@ class DiscogsClient(BaseClient):
                 release_id = item.get("main_release") if is_master else item_id
                 title = item.get("title", "Unknown")
 
-                stored = (known_types or {}).get(normalize_title(title))
+                stored = (known_types or {}).get(album_key(title))
                 if is_master and stored:
                     release_type = stored
                 else:

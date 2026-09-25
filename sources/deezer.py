@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Iterator, Optional
 
-from matching import normalize_title
+from matching import album_key, normalize_title
 
 from .lookupcache import cached_lookup
 
@@ -478,7 +478,7 @@ class DeezerClient(BaseClient):
         catalog: dict[str, int] = {}
         for album, deezer_album_id in self.list_albums_with_catalog(deezer_artist_id):
             if deezer_album_id:
-                catalog[normalize_title(album.title)] = deezer_album_id
+                catalog[album_key(album.title)] = deezer_album_id
         return catalog
 
     # ------------------------------------------------------------------

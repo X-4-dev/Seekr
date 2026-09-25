@@ -9,10 +9,27 @@ import unittest
 
 from matching import (
     YEAR_DIR_RE,
+    album_key,
     find_matching_album,
     normalize_title,
     strip_disambiguation,
 )
+
+
+class AlbumKeyTest(unittest.TestCase):
+    def test_equals_normalize_title_when_that_is_non_empty(self):
+        for title in ("Dummy", "DUMMY!", "4:00 AM", "Ágætis byrjun", "#3"):
+            self.assertEqual(album_key(title), normalize_title(title))
+
+    def test_symbol_only_titles_get_distinct_keys(self):
+        # normalize_title folds all of these to "", which the albums table's
+        # UNIQUE(artist_id, normalized_title) turned into one row.
+        keys = [album_key(t) for t in ("+", "×", "÷", "=", "-", "!!!")]
+        self.assertNotIn("", keys)
+        self.assertEqual(len(set(keys)), len(keys))
+
+    def test_symbol_key_folds_whitespace(self):
+        self.assertEqual(album_key("( )"), album_key("()"))
 
 
 class StripDisambiguationTest(unittest.TestCase):

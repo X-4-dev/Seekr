@@ -343,5 +343,30 @@ class M020ReleaseKeyTest(unittest.TestCase):
         self.assertEqual(row["release_key"], "mb:rg-9")
 
 
+class M045SymbolAlbumKeysTest(unittest.TestCase):
+    """A symbol-only title was stored under normalized_title "" and upserted
+    every other such album of its artist into the same row. m045 re-keys that
+    row so the next sync reattaches it instead of duplicating it."""
+
+    def test_empty_key_rekeyed_from_title_and_resync_reattaches(self):
+        conn = _conn()
+        before = [m for m in migrations.MIGRATIONS
+                  if m[0] != "045_symbol_album_keys"]
+        with patch.object(migrations, "MIGRATIONS", before):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('deezer', '1', 'Ed Sheeran', 't')")
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, "
+                "release_type, source, source_priority, added_at) "
+                "VALUES (1, ?, ?, 'Album', 'deezer', 0, 't')",
+                [("-", ""), ("Dummy", "dummy")])
+        migrations.run(conn)
+        keys = dict(conn.execute("SELECT title, normalized_title FROM albums"))
+        self.assertEqual(keys, {"-": "-", "Dummy": "dummy"})
+
+
 if __name__ == "__main__":
     unittest.main()

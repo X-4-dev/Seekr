@@ -217,6 +217,20 @@ class ListAlbumsTest(unittest.TestCase):
         from matching import normalize_title
         self.assertEqual(catalog[normalize_title("Dummy!")], 50)
 
+    def test_build_catalog_keeps_symbol_only_titles_apart(self):
+        # All of these used to share the key "", so the last one won and a
+        # track fetch for "÷" could be handed the id of "-".
+        client = _make_client()
+        page = {"data": [
+            {"id": 1, "title": "÷", "record_type": "album"},
+            {"id": 2, "title": "-", "record_type": "album"},
+        ]}
+        with patch.object(client, "get", return_value=page):
+            catalog = client.build_catalog(123)
+        from matching import album_key
+        self.assertEqual(catalog[album_key("÷")], 1)
+        self.assertEqual(catalog[album_key("-")], 2)
+
 
 class FetchTracksTest(unittest.TestCase):
     def test_parses_tracks(self):

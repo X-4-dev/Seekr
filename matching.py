@@ -217,6 +217,20 @@ def _symbol_key(value: str) -> str:
     return value
 
 
+def album_key(title: str) -> str:
+    """The album's stored identity: ``albums.normalized_title``.
+
+    ``normalize_title``, except a title it empties out keeps its symbols via
+    ``_symbol_key``. The albums table is UNIQUE on (artist_id,
+    normalized_title), so with the bare fold every symbol-only title of an
+    artist shared the key "" and was upserted into ONE row — Ed Sheeran's
+    "+", "×", "÷", "=" and "-" became a single album. Anything that computes
+    a key to compare against the stored column must use this, not
+    ``normalize_title``. Titles with any letter or digit are unchanged.
+    """
+    return normalize_title(title) or _symbol_key(title)
+
+
 def strip_disambiguation(name: str) -> str:
     """Remove a Discogs-style numeric disambiguation suffix from an artist
     name, e.g. "Dubstar (2)" -> "Dubstar". Names without such a suffix are

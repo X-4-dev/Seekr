@@ -420,6 +420,26 @@ class UpsertAlbumsTest(_DBFixture):
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         )
 
+    def test_symbol_only_titles_stay_separate_albums(self):
+        # Every symbol-only title used to fold to normalized_title "" and
+        # upsert into ONE row: Ed Sheeran's five became a single "-".
+        titles = ["+", "×", "÷", "=", "-"]
+        records = [_album_record(t, 2011 + i) for i, t in enumerate(titles)]
+        self.db.upsert_albums(self.aid, records)
+        self.db.upsert_albums(self.aid, records)  # a re-sync adds nothing
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(sorted(a["title"] for a in albums), sorted(titles))
+
+    def test_symbol_title_still_dedups_with_itself(self):
+        self.db.upsert_albums(self.aid, [_album_record("÷", 2017)])
+        self.db.upsert_albums(self.aid, [
+            _album_record("÷", 2017, source="deezer", source_priority=2,
+                          deezer_album_id=15478674),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["deezer_album_id"], 15478674)
+
     def test_discogs_release_id_persisted_and_coalesced(self):
         self.db.upsert_albums(self.aid, [
             _album_record("Single", 1984, discogs_release_id=1469870),

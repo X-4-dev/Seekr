@@ -33,7 +33,7 @@ import settings
 import sourcelookup
 import trackbridge
 from db import LOCAL_SOURCE, Database
-from matching import normalize_title, strip_disambiguation
+from matching import album_key, normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
 from sources import (
     RemoteAlbum,
@@ -454,7 +454,7 @@ def _collect_deezer(
             "deezer_album_id": deezer_album_id,
         })
         if deezer_album_id:
-            catalog[normalize_title(album.title)] = deezer_album_id
+            catalog[album_key(album.title)] = deezer_album_id
     return out, catalog
 
 
@@ -690,7 +690,7 @@ def _fetch_tracks_from_source(
     if source_name == "deezer":
         deezer_album_id = album.get("deezer_album_id")
         if not deezer_album_id and deezer_catalog is not None:
-            normalized = normalize_title(album["title"])
+            normalized = album_key(album["title"])
             deezer_album_id = deezer_catalog.get(normalized)
             if deezer_album_id:
                 db.update_album_source_id(
