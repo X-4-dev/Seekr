@@ -126,5 +126,34 @@ class ZipStreamTest(unittest.TestCase):
             self.assertEqual(zf.namelist(), ["a.mp3"])
 
 
+class Zip64Test(unittest.TestCase):
+    """A member past zipfile's ZIP64_LIMIT (2 GiB) used to raise
+    RuntimeError("File size too large") after its bytes were streamed, so the
+    client got a truncated archive. The limit is shrunk here so the test does
+    not have to stream 2 GiB; zipfile reads the module global at run time."""
+
+    def _stream(self, listed_size: int, data: bytes) -> bytes:
+        member = storage.Member(arcname="big.flac", relpath="big.flac",
+                                size=listed_size, mtime=1_000_000_000.0)
+        with unittest.mock.patch.object(zipfile, "ZIP64_LIMIT", 1000), \
+                unittest.mock.patch.object(zipstream, "_ZIP64_MARGIN", 500):
+            return b"".join(zipstream.zip_stream(
+                [member], lambda m: iter([data])))
+
+    def test_member_over_the_limit_streams_a_valid_archive(self):
+        data = b"\x01" * 4000
+        blob = self._stream(len(data), data)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(zf.read("big.flac"), data)
+
+    def test_member_that_grew_past_the_limit_since_listing(self):
+        # Listed at 600 (over the margin, under the limit), then read at 4000.
+        data = b"\x02" * 4000
+        blob = self._stream(600, data)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertEqual(zf.read("big.flac"), data)
+
+
 if __name__ == "__main__":
     unittest.main()

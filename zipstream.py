@@ -27,6 +27,10 @@ log = logging.getLogger("seekr.zipstream")
 
 CHUNK_SIZE = 64 * 1024
 
+# Half of zipfile's ZIP64_LIMIT (2 GiB - 1): a member listed above this is
+# opened as ZIP64 outright. See the note in zip_stream.
+_ZIP64_MARGIN = zipfile.ZIP64_LIMIT // 2
+
 
 class _StreamBuffer(io.RawIOBase):
     """File-like sink zipfile writes into; the generator drains it between
@@ -92,10 +96,17 @@ def zip_stream(
                 dt = (2107, 12, 31, 23, 59, 59)
             info = zipfile.ZipInfo(member.arcname, date_time=dt)
             info.compress_type = zipfile.ZIP_STORED
+            # A streamed entry is sized only after it is written, and zipfile
+            # then refuses one past 2 GiB that was not opened as ZIP64 -- a
+            # RuntimeError mid-stream, so the client got a truncated archive.
+            # The size hint lets zipfile choose ZIP64 itself; forcing it well
+            # below the limit covers a file that grew since it was listed.
+            info.file_size = member.size or 0
+            force_zip64 = (member.size or 0) > _ZIP64_MARGIN
             # Match a regular file's mode bits (rw-r--r--) so extractors don't
             # treat entries as having no permissions.
             info.external_attr = 0o644 << 16
-            with zf.open(info, mode="w") as dest:
+            with zf.open(info, mode="w", force_zip64=force_zip64) as dest:
                 for chunk in src:
                     dest.write(chunk)
                     out = buf.drain()
