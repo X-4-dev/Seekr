@@ -2763,6 +2763,29 @@ class ImportActivitySortTest(_ImportActivityFixture):
                     re.findall(r"<td>(Blank|Old|Empty|New)</td>", text),
                     expected)
 
+    def test_a_zero_shown_as_a_dash_sorts_with_the_blanks(self):
+        # The table renders year 0 and size 0 as "—": sorting them ahead of
+        # every real value would put a column of dashes first.
+        rows = [{"artist": "Zero", "year": 0, "bytes": 0},
+                {"artist": "Old", "year": 1970, "bytes": 5},
+                {"artist": "New", "year": 2020, "bytes": 9}]
+        for key in ("year", "bytes"):
+            with self.subTest(key=key):
+                text = self._get(self._imports(rows),
+                                 f"?imports_sort={key}&imports_dir=asc")
+                self.assertEqual(
+                    re.findall(r"<td>(Zero|Old|New)</td>", text),
+                    ["Old", "New", "Zero"])
+
+    def test_no_sorting_by_a_stack_column_that_is_not_shown(self):
+        # One stack: no Stack column, so ?imports_sort=worker is junk -- it
+        # would order the table by something invisible, with no header marked.
+        text = self._get(self._stats(imports=60),
+                         "?imports_sort=worker&imports_dir=asc")
+        self.assertEqual(self._rows(text, "Import ")[0], "Import 0")
+        poll = re.search(r'<div id="import-activity"[^>]*>', text).group(0)
+        self.assertNotIn("imports_sort", poll)
+
     def test_junk_falls_back_to_the_default_order(self):
         for junk in ("?imports_sort=bogus&imports_dir=asc",
                      "?imports_sort=artist&imports_dir=sideways",

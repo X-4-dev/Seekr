@@ -51,9 +51,10 @@
    clicked. aria-sort goes on the one sorted column only. #}
 {% set active = order.key == key %}
 {% set next_dir = 'desc' if (active and order.dir == 'asc') else 'asc' %}
+{% set href = url(section, 1, key, next_dir) %}
 <th class="sortable{{ ' sorted' if active }}"{% if active %} aria-sort="{{ 'ascending' if order.dir == 'asc' else 'descending' }}"{% endif %}>
-  <a id="activity-sort-{{ section }}-{{ key }}" href="{{ url(section, 1, key, next_dir) }}"
-     hx-get="{{ url(section, 1, key, next_dir) }}"
+  <a id="activity-sort-{{ section }}-{{ key }}" href="{{ href }}"
+     hx-get="{{ href }}"
      hx-target="#import-activity" hx-swap="outerHTML">
     {{- order.columns[key][0] }}{% if active %} <span class="sort-arrow" aria-hidden="true">{{ '▲' if order.dir == 'asc' else '▼' }}</span>{% endif -%}
   </a>

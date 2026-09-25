@@ -6558,20 +6558,22 @@ _ACTIVITY_SECTIONS = ("imports", "review", "failures")
 #: swapped-away pager cannot make for itself.
 _ACTIVITY_LABELS = {"imports": "Recently imported", "review": "Needs review",
                     "failures": "Recent failures"}
-# Sortable columns per table shape: key -> (header label, "text"|"number").
+# Sortable columns per table shape: key -> (header label, kind). A "number"
+# compares as one; a "nonzero" number is one the table shows as a dash when it
+# is 0 (year, size), so a 0 sorts with the blanks rather than before them.
 # The review section renders one of two shapes -- the live folder listing or
 # the older stats history -- so its columns depend on which one the route
 # pages. Each table's date column, descending, is its default order: newest
 # first, the order the rows arrive in, so the default does not re-sort.
 _ACTIVITY_HISTORY_COLUMNS = {
     "artist": ("Artist", "text"), "title": ("Title", "text"),
-    "year": ("Year", "number"), "filetype": ("Format", "text"),
-    "bytes": ("Size", "number"), "recorded_at": ("When", "text"),
+    "year": ("Year", "nonzero"), "filetype": ("Format", "text"),
+    "bytes": ("Size", "nonzero"), "recorded_at": ("When", "text"),
     "worker": ("Stack", "text"),
 }
 _ACTIVITY_PARKED_COLUMNS = {
     "folder": ("Folder", "text"), "files": ("Files", "number"),
-    "audio_files": ("Audio", "number"), "bytes": ("Size", "number"),
+    "audio_files": ("Audio", "number"), "bytes": ("Size", "nonzero"),
     "parked_at": ("Parked", "text"), "worker": ("Stack", "text"),
 }
 _ACTIVITY_FAILURE_COLUMNS = {
@@ -6643,15 +6645,19 @@ def _activity_sort(request: Request, section: str, columns: dict,
 
 def _activity_sort_value(value, kind: str):
     """A cell's sort key, or None for a blank one. Numbers compare as numbers
-    (as text, 100 sorts between 10 and 9); text compares ignoring case."""
+    (as text, 100 sorts between 10 and 9); text compares ignoring case. A
+    "nonzero" 0 is blank: the template renders it as a dash, and a dash must
+    sort with the other blanks."""
     if value is None or isinstance(value, bool):
         return None
-    if kind == "number":
+    if kind in ("number", "nonzero"):
         try:
             number = float(value)
         except (TypeError, ValueError):
             return None
-        return number if math.isfinite(number) else None
+        if not math.isfinite(number) or (kind == "nonzero" and number == 0):
+            return None
+        return number
     text = str(value).strip().casefold()
     return text or None
 
@@ -6736,16 +6742,32 @@ def partial_import_activity(request: Request):
     # template treats it; page whichever of the two it will actually render.
     live = result.get("review_dir")
     live = live if isinstance(live, dict) else {}
+    # Same rule as the queue panel: name the stack only when there is more
+    # than one to name. A column of identical values is noise.
+    show_worker = (result.get("worker_count") or 0) > 1
+
+    def columns(shape: dict) -> dict:
+        # No Stack column on screen, no sorting by it: a table ordered by a
+        # column the operator cannot see, with no header marked, reads as
+        # shuffled -- and a fleet shrinking to one stack would leave the poll
+        # URL holding that order for good.
+        return shape if show_worker else {
+            k: v for k, v in shape.items() if k != "worker"}
+
     sorts = {
         "imports": _activity_sort(request, "imports",
-                                  _ACTIVITY_HISTORY_COLUMNS, "recorded_at"),
+                                  columns(_ACTIVITY_HISTORY_COLUMNS),
+                                  "recorded_at"),
         "review": (_activity_sort(request, "review",
-                                  _ACTIVITY_PARKED_COLUMNS, "parked_at")
+                                  columns(_ACTIVITY_PARKED_COLUMNS),
+                                  "parked_at")
                    if live.get("configured") else
                    _activity_sort(request, "review",
-                                  _ACTIVITY_HISTORY_COLUMNS, "recorded_at")),
+                                  columns(_ACTIVITY_HISTORY_COLUMNS),
+                                  "recorded_at")),
         "failures": _activity_sort(request, "failures",
-                                   _ACTIVITY_FAILURE_COLUMNS, "recorded_at"),
+                                   columns(_ACTIVITY_FAILURE_COLUMNS),
+                                   "recorded_at"),
     }
     if live.get("configured"):
         review_rows = _activity_rows(live.get("albums"))
@@ -6798,10 +6820,7 @@ def partial_import_activity(request: Request):
         _ctx(request, stats=result, human_bytes=_human_bytes, pages=pages,
              sorts=sorts, activity_url=_activity_url(pages, sorts),
              paused=paused,
-             announcement=announcement,
-             # Same rule as the queue panel: name the stack only when there is
-             # more than one to name. A column of identical values is noise.
-             show_worker=(result.get("worker_count") or 0) > 1),
+             announcement=announcement, show_worker=show_worker),
     )
 
 

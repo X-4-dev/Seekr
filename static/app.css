@@ -1947,7 +1947,8 @@ body:has(.player:not([hidden]):not(.player--mini)) { padding-bottom: 5.2rem; }
 }
 .player__queue[hidden] { display: none; }
 /* Still an <ol> for screen readers, but unnumbered: the cover marks each
-   row, and a number beside it was clutter. */
+   row, and a number beside it was clutter. WebKit drops the list role from a
+   list-style:none list, so _player.html gives it role="list" back. */
 .player__queue ol { margin: 0; padding: 0; list-style: none; }
 .player__queue-head {
   display: flex;

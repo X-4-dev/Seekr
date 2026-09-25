@@ -357,9 +357,9 @@
       return;
     }
     el.title.textContent = t.title || t.path;
-    el.sub.textContent = [t.artist, t.album].filter(Boolean).join(" · ");
+    el.sub.textContent = subline(t);
     // A background rather than an <img src>: see _player.html.
-    var art = t.artUrl ? 'url("' + t.artUrl + '")' : "";
+    var art = artCss(t);
     if (el.art.style.backgroundImage !== art) {
       el.art.style.backgroundImage = art;
     }
@@ -427,11 +427,10 @@
       play.className = "link player__queue-play";
       play.dataset.index = String(i);
       var art = span("player__queue-art");
-      if (t.artUrl) art.style.backgroundImage = 'url("' + t.artUrl + '")';
+      if (t.artUrl) art.style.backgroundImage = artCss(t);
       var text = span("player__queue-text");
       text.append(span("player__queue-title", t.title || t.path),
-                  span("player__queue-sub muted",
-                       [t.artist, t.album].filter(Boolean).join(" · ")));
+                  span("player__queue-sub muted", subline(t)));
       // Blank, not "0:00", for a track the index has not reached yet.
       var time = span("player__queue-time muted",
                       t.durationS > 0 ? mmss(t.durationS) : "");
@@ -445,6 +444,15 @@
       li.append(play, drop);
       el.queue.appendChild(li);
     });
+  }
+
+  // The bar and the queue rows describe an entry the same way.
+  function subline(t) {
+    return [t.artist, t.album].filter(Boolean).join(" · ");
+  }
+
+  function artCss(t) {
+    return t.artUrl ? 'url("' + t.artUrl + '")' : "";
   }
 
   function span(className, text) {
