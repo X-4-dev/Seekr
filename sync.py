@@ -2292,7 +2292,9 @@ def reverify_proved_ids(sources, db: Database, *, limit: int = 500) -> dict:
                 continue
             checked += 1
             try:
-                catalogue = {normalize_title(album.title)
+                # album_key, not normalize_title: `owned` is the stored
+                # albums.normalized_title, which keeps a symbol-only title.
+                catalogue = {album_key(album.title)
                              for album in client.list_albums(value)
                              if album.title}
             except SourceUnavailable as exc:
