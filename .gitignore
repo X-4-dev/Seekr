@@ -35,6 +35,7 @@ tools/pn-pipeline/config.psd1
 htmlcov/
 .vscode/
 .idea/
+Seekr.geany
 .claude/
 .DS_Store
 *.swp

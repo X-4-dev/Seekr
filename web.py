@@ -73,7 +73,7 @@ import settings as settings_catalog
 import storage
 import webauth
 import zipstream
-from db import album_year_sort_key
+from db import LastAdminError, album_year_sort_key
 from matching import display_name, normalize_title, strip_disambiguation
 from sourcelookup import InvalidSourceId
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
@@ -1322,8 +1322,12 @@ def partial_search(request: Request):
     panel never looks like a failed search."""
     db = request.app.state.db
     q = (request.query_params.get("q") or "").strip()
+    # A downloader sees owned albums only (see artist_detail), and this panel
+    # is on its allowlist, so it must not be the one place an unowned title
+    # reaches that role.
     results = (
-        db.search_catalogue(q, limit=_SEARCH_LIMIT)
+        db.search_catalogue(q, limit=_SEARCH_LIMIT,
+                            owned_only=not _is_member(request))
         if q else {"artists": [], "albums": []}
     )
     # Owned tracks, from the m041 index. A third section because the first
@@ -7421,18 +7425,15 @@ def users_set_role(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
     # Never demote the last admin who can still sign in — it would lock everyone
-    # out of admin. Enabled count so a disabled admin can't mask the last one.
-    if (
-        user["role"] == ROLE_ADMIN
-        and role != ROLE_ADMIN
-        and db.count_enabled_admins() <= 1
-    ):
+    # out of admin. db enforces it inside the write, atomically.
+    try:
+        db.update_user_role(user_id, role)
+    except LastAdminError:
         return _users_page(
             request,
             error="Can't change the role of the only admin.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    db.update_user_role(user_id, role)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 
@@ -7482,13 +7483,14 @@ def users_delete(request: Request, user_id: int, csrf: str = Form("")):
             error="You can't delete the account you're signed in as.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    if user["role"] == ROLE_ADMIN and db.count_enabled_admins() <= 1:
+    try:
+        db.delete_user(user_id)
+    except LastAdminError:
         return _users_page(
             request,
             error="Can't delete the only admin.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    db.delete_user(user_id)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 
@@ -7511,19 +7513,15 @@ def users_set_disabled(
         )
     want_disabled = disabled == "1"
     # Never suspend the last admin who can still sign in — it would leave no one
-    # able to administer the instance. Counts *enabled* admins so an already-
-    # disabled admin doesn't mask the last usable one.
-    if (
-        want_disabled
-        and user["role"] == ROLE_ADMIN
-        and db.count_enabled_admins() <= 1
-    ):
+    # able to administer the instance. db enforces it inside the write.
+    try:
+        db.set_user_disabled(user_id, want_disabled)
+    except LastAdminError:
         return _users_page(
             request,
             error="Can't disable the only admin.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    db.set_user_disabled(user_id, want_disabled)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

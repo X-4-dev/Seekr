@@ -95,6 +95,19 @@ class Forwarder:
                 start_response, 200, b'{"status":"ok"}', "application/json"
             )
 
+        # The mirror and upstream URLs are built as f"{base}{path}". A request
+        # target that does not start with "/" -- `GET @10.0.0.5:8080/x`, or
+        # `%40...`, which PATH_INFO arrives unquoted -- turned the configured
+        # base into userinfo and fetched from a host the CLIENT chose, returning
+        # its body: a full-read SSRF for anything on the tailnet. With a leading
+        # "/", base + path can only ever extend the path.
+        if not path.startswith("/"):
+            self._metrics.incr("requests", shape="rejected", route="bad_path")
+            return self._respond(
+                start_response, 400, b'{"error":"bad request path"}',
+                "application/json",
+            )
+
         params = parse_qs(query_string, keep_blank_values=True)
         shape = classify(path, params)
         if shape is Shape.SEARCH:

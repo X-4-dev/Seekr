@@ -371,6 +371,39 @@ class RedactUrlTest(unittest.TestCase):
             settings.redact_url("socks5://user@host"), "socks5://user@host",
         )
 
+    def test_later_at_or_double_slash_cannot_expose_the_password(self):
+        # Splitting on the LAST '@' used to skip past the credential here.
+        for url, want in (
+            ("http://u:secret@proxy:8080/a?next=http://b@c",
+             "http://u:••••@proxy:8080/a?next=http://b@c"),
+            ("http://u:secret@proxy:8080//x@y",
+             "http://u:••••@proxy:8080//x@y"),
+        ):
+            self.assertEqual(settings.redact_url(url), want)
+
+    def test_password_containing_at_is_masked_whole(self):
+        self.assertEqual(
+            settings.redact_url("http://u:p@ss@proxy:8080"),
+            "http://u:••••@proxy:8080")
+
+    def test_at_in_query_without_credentials_untouched(self):
+        url = "http://proxy:8080/?who=me@example"
+        self.assertEqual(settings.redact_url(url), url)
+
+    def test_empty_or_at_bearing_username_still_masks_the_password(self):
+        for url, want in (
+                ("http://:secret@proxy:3128", "http://:••••@proxy:3128"),
+                ("http://me@corp.com:secret@proxy:3128",
+                 "http://me@corp.com:••••@proxy:3128")):
+            with self.subTest(url=url):
+                self.assertEqual(settings.redact_url(url), want)
+
+    def test_url_inside_an_exception_message(self):
+        msg = ("ProxyError: Unable to connect to proxy "
+               "'http://u:secret@10.0.0.1:3128' (retries exhausted)")
+        self.assertNotIn("secret", settings.redact_url(msg))
+        self.assertIn("http://u:••••@10.0.0.1:3128", settings.redact_url(msg))
+
 
 
 

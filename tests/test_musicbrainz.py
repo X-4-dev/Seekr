@@ -958,6 +958,46 @@ class ReleaseByCatnoLabelTest(_CacheIsolated):
         self.assertEqual(
             seen["query"], 'catno:"WAP 300" AND label:"Warp Records"')
 
+    def test_escapes_quotes_and_backslashes(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            seen["query"] = params["query"]
+            return _SEARCH_BODY
+
+        with patch.object(client, "get", side_effect=fake):
+            client.release_by_catno_label('12"' + "\\", "Warp")
+        self.assertEqual(
+            seen["query"], 'catno:"12\\"\\\\" AND label:"Warp"')
+
+
+class ArtistQueryEscapingTest(unittest.TestCase):
+    """An artist name is embedded in a Lucene phrase. An unescaped quote
+    ('"Weird Al" Yankovic') ended the phrase early and garbled the query."""
+
+    def _queries(self, call):
+        client = _make_client()
+        seen = []
+
+        def fake(path, params=None):
+            seen.append(params["query"])
+            return {"artists": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            call(client)
+        return seen
+
+    def test_every_artist_search_escapes_the_name(self):
+        name = '"Weird Al" Yankovic'
+        want = 'artist:"\\"Weird Al\\" Yankovic"'
+        for call in (
+            lambda c: c.resolve_artist(name),
+            lambda c: c.search_artist_candidates(name),
+            lambda c: c.search_artists(name),
+        ):
+            self.assertEqual(self._queries(call), [want])
+
     def test_returns_the_normalized_release(self):
         client = _make_client()
         with patch.object(client, "get", return_value=_SEARCH_BODY):

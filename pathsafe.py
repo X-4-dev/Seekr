@@ -18,12 +18,17 @@ def is_safe_rel(rel: str) -> bool:
     """Whether ``rel`` is a syntactically safe collection-relative path.
 
     Rejects empty strings, absolute paths (leading ``/``), Windows-style
-    backslashes, and any ``..`` path segment. This is the cheap syntactic
-    gate; ``resolve_under`` adds the post-resolution containment check.
+    backslashes, NUL bytes, and any ``..`` path segment. This is the cheap
+    syntactic gate; ``resolve_under`` adds the post-resolution containment
+    check.
+
+    NUL matters because no filesystem call accepts it: on Linux
+    ``Path.resolve`` raises ValueError (``realpath`` swallows only OSError),
+    which escaped ``resolve_under`` and turned a hostile path into a 500.
     """
     if not rel:
         return False
-    if rel.startswith("/") or "\\" in rel:
+    if rel.startswith("/") or "\\" in rel or "\x00" in rel:
         return False
     return ".." not in rel.split("/")
 
@@ -42,6 +47,6 @@ def resolve_under(root: Path, rel: str) -> Optional[Path]:
         resolved = (root / rel).resolve()
         if not resolved.is_relative_to(root.resolve()):
             return None
-    except OSError:
+    except (OSError, ValueError):
         return None
     return resolved

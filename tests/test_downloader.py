@@ -583,6 +583,30 @@ class LogStreamTest(unittest.TestCase):
         chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
         self.assertIn(b"timed out", chunks)
 
+    def test_the_stream_has_a_read_timeout(self):
+        # No read timeout pinned a threadpool thread (shared with every sync
+        # route) on a silent upstream after the browser had gone.
+        http = _FakeHttp(_FakeResponse(200, chunks=[]))
+        self._drain(downloader.log_stream(_BASE, "k", http=http))
+        _, _, _, timeout = http.calls[0]
+        self.assertIsNotNone(timeout[1])
+
+    def test_silence_mid_stream_ends_quietly_so_the_browser_reconnects(self):
+        # requests raises a mid-stream read timeout as ConnectionError. Mapped
+        # to the fatal "connection refused" event, it would stop EventSource
+        # reconnecting for good; it must just end the stream.
+        resp = _FakeResponse(200)
+
+        def _chunks(chunk_size=None):
+            yield b"data: hi\n\n"
+            raise requests.ConnectionError("Read timed out.")
+
+        resp.iter_content = _chunks
+        chunks = self._drain(downloader.log_stream(
+            _BASE, "k", http=_FakeHttp(resp)))
+        self.assertEqual(chunks, b"data: hi\n\n")
+        self.assertTrue(resp.closed)
+
     def test_response_is_closed_on_normal_exit(self):
         resp = _FakeResponse(200, chunks=[b"data: hi\n\n"])
         http = _FakeHttp(resp)

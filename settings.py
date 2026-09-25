@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -932,13 +933,22 @@ def validate(name: str, raw: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# scheme://user:password@ -- the password runs to the last '@' before a '/' or
+# whitespace, so a password containing '@' is masked whole, while an '@' later
+# in the path or query is never mistaken for the end of the userinfo. The
+# username may be empty ('http://:token@proxy') or carry a raw '@'
+# ('http://me@corp.com:pw@proxy'); either must still have its password masked.
+_URL_CREDENTIAL_RE = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/]*):[^\s/]*@")
+
+
 def redact_url(value: str) -> str:
-    """Mask the password in scheme://user:pass@host URLs so a proxy
-    credential never reaches the page."""
-    head, at, tail = value.rpartition("@")
-    if not at:
-        return value
-    scheme, sep, userinfo = head.rpartition("//")
-    if ":" in userinfo:
-        userinfo = f"{userinfo.split(':', 1)[0]}:••••"
-    return f"{scheme}{sep}{userinfo}@{tail}"
+    """Mask the password in every scheme://user:pass@host URL in `value` so a
+    proxy credential never reaches the page. `value` may be a bare URL or an
+    exception message that embeds one.
+
+    This used to split on the LAST '@' and the '//' before it, so an '@' or
+    '//' later in the URL moved the split past the credential and printed the
+    password in the clear ('http://u:pw@proxy/a?next=http://b@c'), and a URL
+    with no credential but an '@' in its query came back mangled."""
+    return _URL_CREDENTIAL_RE.sub(r"\1:••••@", value)

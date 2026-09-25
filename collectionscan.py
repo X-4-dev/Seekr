@@ -221,6 +221,10 @@ def global_id_probes(obs) -> list:
         if collectioninv.classify_id(tag_id) == "numeric" and int(tag_id) != 0:
             add("deezer_album_id", tag_id, False)
             add("discogs_master_id", tag_id, False)
+            # beets writes a Discogs RELEASE id into this tag, and since m025 a
+            # standalone release (no master) is stored under exactly that id.
+            # Untrusted like the others: it must corroborate on title.
+            add("discogs_release_id", tag_id, False)
     return probes
 
 
@@ -714,7 +718,9 @@ def resolve_album_tag_id(
     """Tier 1b: resolve one beets-unified album id to the key seekr stores.
 
     Returns a single-key dict -- {"mb_release_group_id": ...},
-    {"discogs_master_id": ...} or {"deezer_album_id": ...} -- or None.
+    {"discogs_master_id": ...}, {"discogs_release_id": ...} (a standalone
+    Discogs release, which has no master) or {"deezer_album_id": ...} -- or
+    None.
 
     The mirror of :func:`resolve_tag_id` at album level, and it draws its
     namespace line the same way with one deliberate difference. When the id
@@ -762,10 +768,15 @@ def resolve_album_tag_id(
         def _discogs_key() -> Optional[dict]:
             master_id = (discogs_body or {}).get("master_id")
             if not master_id:
-                # A standalone Discogs release. Seekr stores masters, so there
-                # is nothing to match it against -- a real outcome, not a miss.
+                # A standalone Discogs release. This used to return None on
+                # the premise "seekr stores masters, so there is nothing to
+                # match against" -- true in May, false since m025 (August),
+                # which stores discogs_release_id precisely because a
+                # standalone release has no master. So its exact id is bound on
+                # the release column, never the master one: the two id spaces
+                # overlap and name unrelated records.
                 _bump(stats, "album_tag_resolve_discogs_standalone")
-                return None
+                return {"discogs_release_id": n}
             return {"discogs_master_id": int(master_id)}
 
         if deezer_body is not None and discogs_body is not None:

@@ -39,7 +39,7 @@ import settings as settings_catalog
 import collectionscan
 import sourcelookup
 import storage
-from db import Database, WorkerIdentityConflict
+from db import Database, LastAdminError, WorkerIdentityConflict
 from matching import normalize_title, strip_disambiguation
 from web import artist_rewrite_guard, router as web_router
 from webauth import (
@@ -2598,14 +2598,11 @@ def set_user_role(user_id: int, body: UserRoleRequest):
     if body.role not in ROLES:
         raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
     # Never demote the last admin who can still sign in — it would leave no one
-    # able to administer. Enabled count so a disabled admin can't mask the last.
-    if (
-        user["role"] == ROLE_ADMIN
-        and body.role != ROLE_ADMIN
-        and db.count_enabled_admins() <= 1
-    ):
+    # able to administer. db enforces it inside the write, atomically.
+    try:
+        db.update_user_role(user_id, body.role)
+    except LastAdminError:
         raise HTTPException(409, "cannot change the role of the only admin")
-    db.update_user_role(user_id, body.role)
     return {"status": "ok", "id": user_id, "role": body.role}
 
 
@@ -2625,9 +2622,10 @@ def delete_user(user_id: int):
     user = db.get_user(user_id)
     if user is None:
         raise HTTPException(404, "User not found")
-    if user["role"] == ROLE_ADMIN and db.count_enabled_admins() <= 1:
+    try:
+        db.delete_user(user_id)
+    except LastAdminError:
         raise HTTPException(409, "cannot delete the only admin")
-    db.delete_user(user_id)
     return {"status": "ok", "username": user["username"]}
 
 
@@ -2637,15 +2635,11 @@ def set_user_disabled(user_id: int, body: UserDisabledRequest):
     if user is None:
         raise HTTPException(404, "User not found")
     # Never suspend the last admin who can still sign in — it would leave no one
-    # able to administer. Enabled count so an already-disabled admin can't mask
-    # the last usable one.
-    if (
-        body.disabled
-        and user["role"] == ROLE_ADMIN
-        and db.count_enabled_admins() <= 1
-    ):
+    # able to administer. db enforces it inside the write, atomically.
+    try:
+        db.set_user_disabled(user_id, body.disabled)
+    except LastAdminError:
         raise HTTPException(409, "cannot disable the only admin")
-    db.set_user_disabled(user_id, body.disabled)
     return {"status": "ok", "id": user_id, "disabled": body.disabled}
 
 

@@ -420,6 +420,26 @@ class UpsertAlbumsTest(_DBFixture):
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         )
 
+    def test_symbol_only_titles_stay_separate_albums(self):
+        # Every symbol-only title used to fold to normalized_title "" and
+        # upsert into ONE row: Ed Sheeran's five became a single "-".
+        titles = ["+", "×", "÷", "=", "-"]
+        records = [_album_record(t, 2011 + i) for i, t in enumerate(titles)]
+        self.db.upsert_albums(self.aid, records)
+        self.db.upsert_albums(self.aid, records)  # a re-sync adds nothing
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(sorted(a["title"] for a in albums), sorted(titles))
+
+    def test_symbol_title_still_dedups_with_itself(self):
+        self.db.upsert_albums(self.aid, [_album_record("÷", 2017)])
+        self.db.upsert_albums(self.aid, [
+            _album_record("÷", 2017, source="deezer", source_priority=2,
+                          deezer_album_id=15478674),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["deezer_album_id"], 15478674)
+
     def test_discogs_release_id_persisted_and_coalesced(self):
         self.db.upsert_albums(self.aid, [
             _album_record("Single", 1984, discogs_release_id=1469870),
@@ -1875,6 +1895,52 @@ class UsersDisabledTest(_DBFixture):
         self.assertEqual(self.db.count_enabled_admins(), 1)
         self.assertEqual(self.db.count_admins(), 2)
 
+    def test_the_last_enabled_admin_cannot_be_removed(self):
+        from db import LastAdminError
+        admin = self.db.create_user("root", "h", "admin", "Root")
+        for write in (lambda: self.db.update_user_role(admin, "user"),
+                      lambda: self.db.set_user_disabled(admin, True),
+                      lambda: self.db.delete_user(admin)):
+            with self.assertRaises(LastAdminError):
+                write()
+        self.assertEqual(self.db.get_user(admin)["role"], "admin")
+        self.assertEqual(self.db.get_user(admin)["disabled"], 0)
+
+    def test_a_disabled_admin_can_go_while_one_enabled_admin_remains(self):
+        # The old caller-side guard counted enabled admins but fired for ANY
+        # admin target, so this was refused as "the only admin".
+        self.db.create_user("root", "h", "admin", "Root")
+        ghost = self.db.create_user("ghost", "h", "admin", "Ghost")
+        self.db.set_user_disabled(ghost, True)
+        self.db.update_user_role(ghost, "user")
+        self.db.delete_user(ghost)
+        self.assertIsNone(self.db.get_user(ghost))
+
+    def test_two_admins_demoting_each_other_at_once_leave_one(self):
+        # Count-then-write in the callers let both demotions pass the count.
+        # The guard now runs inside the write transaction, under the lock.
+        import threading
+        from db import LastAdminError
+        a = self.db.create_user("a", "h", "admin", "A")
+        b = self.db.create_user("b", "h", "admin", "B")
+        barrier = threading.Barrier(2)
+        refused = []
+
+        def demote(uid):
+            barrier.wait()
+            try:
+                self.db.update_user_role(uid, "user")
+            except LastAdminError:
+                refused.append(uid)
+
+        threads = [threading.Thread(target=demote, args=(u,)) for u in (a, b)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(self.db.count_enabled_admins(), 1)
+
 
 class DownloadLogTest(_DBFixture):
     """The download_log helpers: open/close a row, list + filter, the
@@ -2336,6 +2402,22 @@ class SearchCatalogueTest(_DBFixture):
         self.db.set_owned(rows["Live In Paris"], True)
         titles = [a["title"] for a in self.db.search_catalogue("live")["albums"]]
         self.assertEqual(titles[0], "Live In Paris")
+
+    def test_owned_only_finds_an_owned_album_past_the_candidate_cap(self):
+        # The downloader role's scope. The owned filter must apply inside the
+        # capped FTS slice: filtering after it returned nothing whenever the
+        # first _SEARCH_CANDIDATES matches were all unowned.
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Live At Wembley", 1990),
+            _album_record("Live At Reading", 1991),
+            _album_record("Live In Paris", 1992),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_owned(rows["Live In Paris"], True)
+        with patch.object(db_module, "_SEARCH_CANDIDATES", 1):
+            out = self.db.search_catalogue("live", owned_only=True)
+        self.assertEqual([a["title"] for a in out["albums"]], ["Live In Paris"])
 
     def test_wanted_albums_rank_before_plain_ones(self):
         self.db.upsert_albums(self.artist_id, [
@@ -2977,7 +3059,9 @@ class PlayerStateTest(_DBFixture):
 
     def setUp(self):
         super().setUp()
-        self.uid = self.db.create_user("pat", "x", "admin", "Pat")
+        # A plain user: an admin here would be the ONLY admin, which
+        # delete_user refuses (LastAdminError). The role is beside the point.
+        self.uid = self.db.create_user("pat", "x", "user", "Pat")
 
     def _state(self, n=2, index=0):
         return {"v": 1, "index": index, "loop": "off", "closed": False,

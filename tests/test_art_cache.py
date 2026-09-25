@@ -31,15 +31,24 @@ class _FakeResp:
     response as a context manager."""
 
     def __init__(self, status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg",
-                 clen="auto"):
+                 clen="auto", location=None):
         self.status_code = status
         self.headers = {"Content-Type": ctype}
         if clen == "auto":
             clen = str(len(body))
         if clen is not None:
             self.headers["Content-Length"] = clen
+        if location is not None:
+            self.headers["Location"] = location
+        # fetch() follows redirects itself (allow_redirects=False), so the
+        # fake must answer requests' own is_redirect test.
+        self.is_redirect = location is not None and status in (
+            301, 302, 303, 307, 308)
         self._body = body
         self.closed = False
+
+    def close(self):
+        self.closed = True
 
     def iter_content(self, chunk_size=65536):
         for i in range(0, len(self._body), chunk_size):
@@ -53,8 +62,10 @@ class _FakeResp:
         return False
 
 
-def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg", clen="auto"):
-    return _FakeResp(status=status, ctype=ctype, body=body, clen=clen)
+def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg", clen="auto",
+          location=None):
+    return _FakeResp(status=status, ctype=ctype, body=body, clen=clen,
+                     location=location)
 
 
 def _img_bytes(width=600, height=400, fmt="JPEG", mode="RGB"):
@@ -73,7 +84,7 @@ class _CacheFixture(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fetch(self, url, response, calls=None, max_edge=None):
-        def _get(u, timeout=None, stream=False):
+        def _get(u, timeout=None, stream=False, allow_redirects=True):
             if calls is not None:
                 calls.append(u)
             return response
@@ -140,7 +151,7 @@ class FetchTest(_CacheFixture):
     def test_transport_failure_negative_cached(self):
         import requests
 
-        def _boom(u, timeout=None, stream=False):
+        def _boom(u, timeout=None, stream=False, allow_redirects=True):
             raise requests.ConnectionError("down")
         with patch.object(self.cache._session, "get", side_effect=_boom):
             self.assertIsNone(self.cache.fetch("http://cdn/down"))
@@ -239,7 +250,7 @@ class WarmTest(_CacheFixture):
     def test_warm_skips_nones_dupes_and_cached(self):
         calls = []
         self._fetch("http://cdn/a.jpg", _resp(), calls)  # pre-cached
-        def _get(u, timeout=None, stream=False):
+        def _get(u, timeout=None, stream=False, allow_redirects=True):
             calls.append(u)
             return _resp()
         # Fake hosts + stubbed network: bypass the DNS-based SSRF guard, which
@@ -319,6 +330,57 @@ class SsrfGuardTest(_CacheFixture):
             self.assertTrue(
                 art_cache.is_fetchable_url("https://i.discogs.com/x.jpg")
             )
+
+    def test_host_parser_differential_is_rejected(self):
+        # urlsplit reads the host AFTER the '@'; urllib3, which connects,
+        # reads '\' as '/' and connects to localhost. DNS says the urlsplit
+        # host is public, so only the differential check can refuse this.
+        addrinfo = [(None, None, None, None, ("93.184.216.34", 0))]
+        with patch("art_cache.socket.getaddrinfo", return_value=addrinfo):
+            for url in ("http://localhost\\@i.discogs.com/x.jpg",
+                        "http://user@i.discogs.com/x.jpg",
+                        "http://i.discogs.com/a b.jpg"):
+                self.assertFalse(art_cache.is_fetchable_url(url), url)
+
+    def _redirect_chain(self, responses):
+        """Run fetch() over a scripted session; only cdn.example is public."""
+        seen = []
+
+        def _get(u, timeout=None, stream=False, allow_redirects=True):
+            self.assertFalse(allow_redirects,
+                             "requests must not follow redirects unchecked")
+            seen.append(u)
+            return responses.pop(0)
+
+        with patch.object(self.cache._session, "get", side_effect=_get), \
+                patch("art_cache._addr_is_public",
+                      side_effect=lambda h: h == "cdn.example"):
+            art = self.cache.fetch("http://cdn.example/start.jpg")
+        return art, seen
+
+    def test_redirect_to_an_internal_address_is_refused(self):
+        art, seen = self._redirect_chain([
+            _resp(status=302, location="http://169.254.169.254/latest/"),
+            _resp(),  # must never be requested
+        ])
+        self.assertIsNone(art)
+        self.assertEqual(seen, ["http://cdn.example/start.jpg"])
+
+    def test_redirect_to_a_public_address_is_followed(self):
+        art, seen = self._redirect_chain([
+            _resp(status=302, location="/real.jpg"),
+            _resp(),
+        ])
+        self.assertIsNotNone(art)
+        self.assertEqual(seen, ["http://cdn.example/start.jpg",
+                                "http://cdn.example/real.jpg"])
+
+    def test_redirect_loop_gives_up(self):
+        loop = [_resp(status=302, location="/again.jpg")
+                for _ in range(art_cache._MAX_REDIRECTS + 1)]
+        art, seen = self._redirect_chain(loop)
+        self.assertIsNone(art)
+        self.assertEqual(len(seen), art_cache._MAX_REDIRECTS + 1)
 
     def test_is_fetchable_url_rejects_ipv4_mapped_private(self):
         # A hostname that resolves to an IPv4-mapped IPv6 wrapper around an

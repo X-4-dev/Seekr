@@ -28,7 +28,7 @@ import artistsplit
 import dedupe
 import migrations
 import settings as settings_catalog
-from matching import normalize_genre, normalize_title
+from matching import album_key, normalize_genre, normalize_title
 
 log = logging.getLogger(__name__)
 
@@ -434,6 +434,12 @@ _CLAIM_SELECT_BODY = f"""
 
 # The whole-queue form, unchanged, and still the string QueryPlanTest pins.
 CLAIM_SELECT_SQL = _claim_select_sql()
+
+
+class LastAdminError(Exception):
+    """The write would leave no enabled admin: nobody could administer the
+    instance. Raised from inside the write transaction (see
+    Database._guard_last_admin), so the check and the write are atomic."""
 
 
 class WorkerIdentityConflict(Exception):
@@ -895,7 +901,7 @@ class Database:
                 title = (rec.get("title") or "").strip()
                 if not title:
                     continue
-                normalized = normalize_title(title)
+                normalized = album_key(title)
                 release_type = rec.get("release_type") or "Album"
                 if release_type not in VALID_RELEASE_TYPES:
                     release_type = "Album"
@@ -1143,7 +1149,8 @@ class Database:
         quoted[-1] = quoted[-1] + "*"
         return " ".join(quoted)
 
-    def search_catalogue(self, query: str, *, limit: int = 10) -> dict:
+    def search_catalogue(self, query: str, *, limit: int = 10,
+                         owned_only: bool = False) -> dict:
         """Artists and albums matching `query`, for the topbar search.
 
         Two different mechanisms on purpose. Artists reuse the same
@@ -1155,6 +1162,10 @@ class Database:
 
         Returns ``{"artists": [...], "albums": [...]}``; album rows carry
         their artist so a title alone is never ambiguous.
+
+        ``owned_only`` restricts the albums to owned ones inside the FTS
+        candidate slice, not after it, so the panel still fills. It is the downloader
+        role's scope: that role sees owned albums only, everywhere.
         """
         term = (query or "").strip()
         if not term:
@@ -1214,6 +1225,14 @@ class Database:
                 # stops early) and ranking only those bounds the work for any
                 # term. The trade is real: this ranks the best of the first
                 # _SEARCH_CANDIDATES matches by rowid, not the best overall.
+                #
+                # `owned_only` filters INSIDE the candidate slice. Filtering
+                # after it would leave a downloader with no albums whenever a
+                # broad term's first _SEARCH_CANDIDATES matches are all
+                # unowned. The `NOT ? OR` form keeps the IN list a per-row
+                # probe of a materialized set; a bare `rowid IN (...)` makes
+                # the planner drive FTS5 from the owned ids, measured at
+                # seconds on a broad term.
                 albums = conn.execute(
                     """
                     WITH candidates AS (
@@ -1221,6 +1240,8 @@ class Database:
                                bm25(album_search) AS score
                           FROM album_search
                          WHERE album_search MATCH ?
+                           AND (NOT ? OR rowid IN (
+                                   SELECT id FROM albums WHERE owned = 1))
                          LIMIT ?
                     )
                     SELECT a.id        AS id,
@@ -1236,7 +1257,7 @@ class Database:
                      ORDER BY a.owned DESC, a.wanted DESC, c.score, a.year
                      LIMIT ?
                     """,
-                    (match, _SEARCH_CANDIDATES, limit),
+                    (match, int(owned_only), _SEARCH_CANDIDATES, limit),
                 ).fetchall()
         return {"artists": list(artists), "albums": list(albums)}
 
@@ -2027,7 +2048,7 @@ class Database:
                 else:
                     year = y if 1900 <= y <= 2100 else None
 
-            norm = normalize_title(rec["title"])
+            norm = album_key(rec["title"])
             canonical_id = alias_map.get(norm)
             if canonical_id is not None:
                 # Known duplicate title: don't create a second row. Just fold
@@ -5589,8 +5610,37 @@ class Database:
                 "UPDATE users SET username = ? WHERE id = ?", (username, user_id)
             )
 
+    @staticmethod
+    def _guard_last_admin(conn, user_id: int) -> None:
+        """Raise LastAdminError if `user_id` is the only enabled admin.
+
+        Called inside the write transaction of every change that can take an
+        admin away (demote, disable, delete), because the callers used to count
+        first and write second: two admins demoting each other at once both
+        passed the count and left none. _tx holds the global write lock, so
+        here the read and the write cannot interleave with another writer.
+
+        Fires only for an ENABLED admin. The callers' old guard fired for any
+        admin, so a disabled admin could not be deleted or demoted while one
+        other admin remained -- "can't delete the only admin", about an
+        account that could not sign in anyway.
+        """
+        row = conn.execute(
+            "SELECT role, disabled FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None or row["role"] != "admin" or row["disabled"]:
+            return
+        enabled = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+        ).fetchone()[0]
+        if enabled <= 1:
+            raise LastAdminError(user_id)
+
     def update_user_role(self, user_id: int, role: str) -> None:
+        """Raises LastAdminError when demoting the only enabled admin."""
         with self._tx() as conn:
+            if role != "admin":
+                self._guard_last_admin(conn, user_id)
             conn.execute(
                 "UPDATE users SET role = ? WHERE id = ?", (role, user_id)
             )
@@ -5604,15 +5654,20 @@ class Database:
     def set_user_disabled(self, user_id: int, disabled: bool) -> None:
         """Suspend (disabled=True) or restore (False) an account. Suspended
         accounts can't log in and have their live sessions revoked on the next
-        request; nothing else about the row changes."""
+        request; nothing else about the row changes. Raises LastAdminError
+        when suspending the only enabled admin."""
         with self._tx() as conn:
+            if disabled:
+                self._guard_last_admin(conn, user_id)
             conn.execute(
                 "UPDATE users SET disabled = ? WHERE id = ?",
                 (1 if disabled else 0, user_id),
             )
 
     def delete_user(self, user_id: int) -> None:
+        """Raises LastAdminError when deleting the only enabled admin."""
         with self._tx() as conn:
+            self._guard_last_admin(conn, user_id)
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
     # ------------------------------------------------------------------

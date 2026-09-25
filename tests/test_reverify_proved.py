@@ -104,6 +104,14 @@ class ReverifyTest(unittest.TestCase):
         self.assertEqual(
             sync.reverify_proved_ids(sources, self.db)["findings"], [])
 
+    def test_a_symbol_only_owned_title_overlaps_its_catalogue_entry(self):
+        """The stored key keeps a symbol-only title (m045); the catalogue
+        side must key it the same way or "÷" never overlaps "÷"."""
+        self._own("÷")
+        sources = _Sources(deezer=_Deezer({"27": ["÷", "Other"]}))
+        self.assertEqual(
+            sync.reverify_proved_ids(sources, self.db)["findings"], [])
+
     def test_an_artist_owning_nothing_is_skipped_entirely(self):
         """With no owned album there is no files-backed reference to overlap
         against, so a zero overlap says nothing -- and reporting it would

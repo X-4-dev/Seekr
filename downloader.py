@@ -330,10 +330,18 @@ def command(
 
 
 # Stats and log-stream timeouts are more generous than the control timeouts:
-# stats triggers a DB query on Soularr's side, and the stream has no read
-# timeout by design (it's an indefinite SSE tail).
+# stats triggers a DB query on Soularr's side.
 _STATS_TIMEOUT = (3.05, 10)
 _STREAM_CONNECT_TIMEOUT = 5
+# The stream is an indefinite SSE tail, and it used to have no read timeout.
+# StreamingResponse iterates it on a threadpool thread -- the SAME pool (40
+# slots) every sync route uses -- and a thread blocked on a silent upstream
+# notices a closed browser tab only when the next chunk arrives. A quiet log
+# (idle or paused daemon) sends nothing for hours, so every closed panel pinned
+# a slot. Soularr now sends a keepalive every 15 s; this bound frees the slot
+# even against a stack that predates that, by ending the stream quietly so the
+# browser's EventSource simply reconnects.
+_STREAM_READ_TIMEOUT = 60
 
 
 def stats(
@@ -442,7 +450,7 @@ def log_stream(
             _stream_url(base_url, tail=200),
             headers=headers,
             stream=True,
-            timeout=(_STREAM_CONNECT_TIMEOUT, None),
+            timeout=(_STREAM_CONNECT_TIMEOUT, _STREAM_READ_TIMEOUT),
         )
         if resp.status_code == 401:
             yield _fatal("API key required for log stream: set SOULARR_API_KEY")
@@ -450,9 +458,16 @@ def log_stream(
         if resp.status_code != 200:
             yield _fatal(f"Soularr stream returned HTTP {resp.status_code}")
             return
-        for chunk in resp.iter_content(chunk_size=None):
-            if chunk:
-                yield chunk
+        try:
+            for chunk in resp.iter_content(chunk_size=None):
+                if chunk:
+                    yield chunk
+        except requests.RequestException:
+            # Mid-stream: the connection was up, so this is silence past
+            # _STREAM_READ_TIMEOUT (requests raises it as ConnectionError here,
+            # not Timeout) or a dropped link. Not fatal: end the stream and let
+            # EventSource reconnect, rather than tell the browser to give up.
+            return
     except requests.Timeout:
         yield _fatal("stream: connection timed out")
     except requests.ConnectionError:

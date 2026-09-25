@@ -16,6 +16,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, NamedTuple
 from urllib.parse import urlsplit
 
+from urllib3.exceptions import LocationParseError
+from urllib3.util import parse_url
+
 import downloader
 import notify
 
@@ -338,6 +341,29 @@ def validate_checkin_base_url(url: str, *, allowlist=()) -> str:
             f"base_url must be an http(s) URL with a host, got {url!r}. "
             f"Set [Seekr] advertise_url in the stack's config.ini to this "
             f"stack's tailnet address, e.g. http://100.64.10.12:8265")
+
+    # THE HOST CHECKED MUST BE THE HOST CONNECTED TO. urlsplit is not what
+    # sends the request -- urllib3 is -- and the two disagree on a backslash:
+    # 'http://evil.example\@100.64.0.9:8265' is 100.64.0.9 to urlsplit and
+    # evil.example to urllib3 (WHATWG reads '\' as '/'), so it passed this
+    # bound and downloader.py then sent the row's api_key to evil.example.
+    # A stack's own address never needs userinfo, a backslash or whitespace,
+    # so those are refused outright, and urllib3 must independently agree on
+    # the host so that a differential nobody has listed yet fails closed.
+    text = url.strip()
+    if ("@" in parts.netloc
+            or any(c == "\\" or c.isspace() or ord(c) < 0x20 for c in text)):
+        raise BaseUrlRejected(
+            f"base_url {url!r} contains userinfo, a backslash or whitespace. "
+            f"Use a plain http://<tailnet address>:<port>.")
+    try:
+        connect_host = (parse_url(text).host or "").strip("[]").lower()
+    except LocationParseError:
+        connect_host = ""
+    if connect_host != parts.hostname:
+        raise BaseUrlRejected(
+            f"base_url {url!r} is ambiguous: it does not name one host "
+            f"unambiguously. Use a plain http://<tailnet address>:<port>.")
 
     # urlsplit().hostname LOWER-CASES the host, so the allowlist has to be
     # folded too or an entry with a capital in it silently never matches --

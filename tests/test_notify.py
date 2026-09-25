@@ -57,6 +57,22 @@ class SendTest(unittest.TestCase):
             ok = notify.send(None, s, "t", "m")
         self.assertFalse(ok)
 
+    def test_failure_logs_never_carry_the_url_password(self):
+        url = "https://alerts:hunter2@ntfy.example/topic"
+        s = _FakeSettings(SEEKR_NTFY_URL=url)
+        for side_effect, status in ((OSError(f"cannot reach {url}"), None),
+                                    (None, 503)):
+            with patch("notify.requests.post") as post, \
+                    self.assertLogs("seekr.notify", "WARNING") as logs:
+                if side_effect is not None:
+                    post.side_effect = side_effect
+                else:
+                    post.return_value = MagicMock(status_code=status)
+                self.assertFalse(notify.send(None, s, "t", "m"))
+            text = "\n".join(logs.output)
+            self.assertNotIn("hunter2", text)
+            self.assertIn("alerts:", text)
+
     def test_an_http_error_status_is_a_failure_not_an_exception(self):
         s = _FakeSettings(SEEKR_NTFY_URL="https://ntfy.sh/x")
         with patch("notify.requests.post") as post:

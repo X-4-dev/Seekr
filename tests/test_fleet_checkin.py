@@ -263,6 +263,44 @@ class TestBaseUrlBound(unittest.TestCase):
                 fleet.validate_checkin_base_url(url)
 
 
+class TestBaseUrlParserDifferential(unittest.TestCase):
+    """The host the bound CHECKS must be the host downloader.py CONNECTS to.
+
+    urlsplit read 'http://evil.example\\@100.64.0.9:8265' as 100.64.0.9 and
+    accepted it; requests/urllib3 read the backslash as '/' and connected to
+    evil.example, carrying the row's api_key on the queue and command paths.
+    """
+
+    def test_backslash_userinfo_trick_is_rejected(self):
+        for url in ("http://evil.example\\@100.64.0.9:8265",
+                    "http://evil.example\\@100.64.0.9:8265/"):
+            with self.assertRaises(fleet.BaseUrlRejected, msg=url):
+                fleet.validate_checkin_base_url(url)
+
+    def test_the_rejected_url_really_would_have_reached_another_host(self):
+        # Pins the premise, so this test class cannot quietly go stale if a
+        # future urllib3 stops treating '\\' as '/'.
+        import requests
+        from urllib3.util import parse_url
+        prepared = requests.Request(
+            "GET", "http://evil.example\\@100.64.0.9:8265/api/queue",
+        ).prepare().url
+        self.assertEqual(parse_url(prepared).host, "evil.example")
+
+    def test_userinfo_whitespace_and_control_characters_are_rejected(self):
+        for url in ("http://user@100.64.0.9:8265",
+                    "http://user:pw@100.64.0.9:8265",
+                    "http://100.64.0.9:8265/a b",
+                    "http://100.64.0.9:8265/\x01"):
+            with self.assertRaises(fleet.BaseUrlRejected, msg=repr(url)):
+                fleet.validate_checkin_base_url(url)
+
+    def test_an_ordinary_path_is_still_accepted(self):
+        self.assertEqual(
+            fleet.validate_checkin_base_url("http://100.64.0.9:8265/soularr"),
+            "http://100.64.0.9:8265/soularr")
+
+
 class TestAllowlistIsCaseInsensitive(unittest.TestCase):
     """RFC 4343: hostnames do not have a case.
 

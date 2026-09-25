@@ -563,6 +563,20 @@ class ParsePositionTest(unittest.TestCase):
         # vinyl letter but junk after it -> medium known, position None
         self.assertEqual(_parse_position("A", 1), (1, None))
 
+    def test_format_prefix_is_not_a_vinyl_side(self):
+        # 'CD1-3' and 'CD2-3' used to BOTH land on medium 2 (the 'C' of
+        # 'CD' read as side C), collapsing a double CD into one disc.
+        self.assertEqual(_parse_position("CD1-3", 9), (1, 3))
+        self.assertEqual(_parse_position("CD2-03", 9), (2, 3))
+        self.assertEqual(_parse_position("DVD1-2", 9), (1, 2))
+        self.assertEqual(_parse_position("CD 2-1", 9), (2, 1))
+        self.assertEqual(_parse_position("DVD4", 9), (9, 4))
+
+    def test_bare_format_label_keeps_default_medium(self):
+        # 'Video' was medium 11 ('V' as the 22nd side).
+        self.assertEqual(_parse_position("Video", 1), (1, None))
+        self.assertEqual(_parse_position("BD", 3), (3, None))
+
 
 class VinylSideTest(unittest.TestCase):
     def test_side_to_medium(self):
@@ -587,6 +601,22 @@ class ParseTracklistTest(unittest.TestCase):
         tracks = _parse_tracklist(tl)
         self.assertEqual(len(tracks), 1)
         self.assertEqual(tracks[0].title, "Song")
+
+    def test_null_title_becomes_unknown(self):
+        # tracks.title is NOT NULL; a null used to fail save_tracks forever.
+        tracks = _parse_tracklist(
+            [{"type_": "track", "title": None, "position": "1"}])
+        self.assertEqual(tracks[0].title, "Unknown")
+
+    def test_double_cd_with_format_prefix_keeps_both_discs(self):
+        tl = [
+            {"type_": "track", "title": "a", "position": "CD1-1"},
+            {"type_": "track", "title": "b", "position": "CD1-2"},
+            {"type_": "track", "title": "c", "position": "CD2-1"},
+        ]
+        self.assertEqual(
+            [(t.medium_number, t.position) for t in _parse_tracklist(tl)],
+            [(1, 1), (1, 2), (2, 1)])
 
     def test_medium_derived_from_position(self):
         tl = [
