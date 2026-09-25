@@ -4,8 +4,8 @@
     # and Gitea/Forgejo Actions, so this file works on either host without
     # modification.
     #
-    # Python is pinned to 3.12 to match the runtime image (Dockerfile uses
-    # python:3.12-slim). requirements-dev.txt carries the runner and the
+    # Python is pinned to 3.14 to match the runtime image (Dockerfile uses
+    # python:3.14-slim). requirements-dev.txt carries the runner and the
     # test-only dependencies on top of requirements.txt.
     #
     # The job id stays `unittest` although the runner is pytest: a required
@@ -41,7 +41,7 @@
           - name: Set up Python
             uses: actions/setup-python@v5
             with:
-              python-version: "3.12"
+              python-version: "3.14"
               # pip cache deliberately omitted — Gitea Actions on this
               # instance doesn't have a cache server reachable from job
               # containers, so the post-step cache-save hangs the run.
@@ -86,7 +86,7 @@
             run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.example -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
     
           - name: Build image
-            # --pull keeps the python:3.12-slim base in sync with upstream
+            # --pull keeps the python:3.14-slim base in sync with upstream
             # security updates, matching the behaviour of build_seekr.sh.
             run: docker build --pull -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
     

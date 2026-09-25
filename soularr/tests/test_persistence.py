@@ -680,6 +680,66 @@ class TestGrabList:
         assert s.load_grab_list(str(path)) == {}
 
 
+class TestGrabListSnapshotRace:
+    """save_grab_list_locked takes its snapshot under grab_list_lock, but the lock
+    only excludes the admit INSERT. The poll loop edits entries in place without
+    it (all_succeeded_at, vanished_polls, retry counters...), so a snapshot taken
+    on any other thread -- the admit worker, an import thread, force import --
+    could meet an entry changing size mid-copy. On 2026-09-24 that raised
+    "dictionary changed size during iteration" out of enqueue_plan AFTER the album
+    was enqueued, the admit was read as a worker crash, and Young Dolph -
+    Bulletproof was un-wanted while it downloaded (downloader3, 11:19:38).
+
+    Reproduced with the real race rather than a patched deepcopy: a switch
+    interval of 1us makes the interleaving that took a day in production happen
+    within a few hundred saves."""
+
+    def test_a_snapshot_survives_the_poll_editing_an_entry(self, s, monkeypatch):
+        import sys
+        import threading
+        snapshots = []
+        monkeypatch.setattr(s, "save_grab_list",
+                            lambda path, snapshot: snapshots.append(snapshot))
+        grab_list = {
+            aid: {"title": f"T{aid}", "artist": "A", "vanished_polls": 0,
+                  "files": [{"filename": f"f{i}", "state": "InProgress"}
+                            for i in range(12)]}
+            for aid in range(20)}
+        entry = grab_list[7]
+        stop = threading.Event()
+
+        def poll_thread():
+            # The settle-wait bookkeeping: all_succeeded_at is set in one poll
+            # and popped in a LATER one, so the entry's size really differs across
+            # thread switches. (Setting and popping in one iteration never races:
+            # CPython only switches at the loop's back-edge, by which point the
+            # size is restored -- that version of this test passed on the bug.)
+            while not stop.is_set():
+                if "all_succeeded_at" in entry:
+                    del entry["all_succeeded_at"]
+                    entry["files"].pop()
+                else:
+                    entry["all_succeeded_at"] = 1.0
+                    entry["files"].append({"filename": "late", "state": "Queued"})
+
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        poller = threading.Thread(target=poll_thread, daemon=True)
+        poller.start()
+        try:
+            for _ in range(500):
+                s.save_grab_list_locked("unused", grab_list)
+        finally:
+            stop.set()
+            poller.join(5)
+            sys.setswitchinterval(old)
+        assert len(snapshots) == 500
+        # Still a real, independent copy: nothing the poll does reaches it.
+        entry["title"] = "changed after the snapshot"
+        assert all(snap[7]["title"] == "T7" for snap in snapshots)
+        assert all(len(snap[7]["files"]) in (12, 13) for snap in snapshots)
+
+
 class TestGrabListEncoding:
     def test_undecodable_journal_raises_with_the_actionable_message(self, s, tmp_path,
                                                                    monkeypatch):

@@ -264,7 +264,8 @@ def verdict_preflight(config_dir):
         "`python -m soularr.review --summary` will have no data. Add these two "
         "lines to it:\n"
         "    pluginpath: [/app/beets/pluginpath]\n"
-        "    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics",
+        "    plugins: scrub deezer musicbrainz discogs duplicates "
+        "soularr_verdict lyrics discard_weak indexedpaths",
         config_dir,
     )
 
@@ -308,7 +309,7 @@ def discard_preflight(config_dir):
         "not load the `discard_weak` plugin — so nothing is being discarded "
         "and every album still parks for review. Add it to the plugins line:\n"
         "    plugins: scrub deezer musicbrainz discogs duplicates "
-        "soularr_verdict lyrics discard_weak",
+        "soularr_verdict lyrics discard_weak indexedpaths",
         config_dir,
     )
 

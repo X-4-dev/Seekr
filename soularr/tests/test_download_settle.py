@@ -159,11 +159,13 @@ class TestAlbumBytesLanded:
         assert s._album_bytes_landed(1, entry) is True
         assert "all_succeeded_at" not in entry
 
-    def test_giving_up_names_the_file_stranded_in_the_incomplete_dir(
+    def test_a_stranded_file_is_named_and_marked_for_requeue(
             self, s, tmp_path, monkeypatch, caplog):
         # The Terri Walker case: slskd reported the transfer succeeded and left
-        # the bytes in its incomplete dir. Without this the operator sees only
-        # "Source file missing at import" and has no idea the file exists.
+        # the bytes in its incomplete dir. Without the log line the operator sees
+        # only "Source file missing at import" and has no idea the file exists.
+        # And the album is NOT handed to the importer short: the file is marked
+        # for the per-file retry ladder (TestStrandedFileIsRequeued).
         stranded = tmp_path / "incomplete" / "jrcjrc90" / "dir" / "song.flac"
         stranded.parent.mkdir(parents=True)
         stranded.write_bytes(b"x" * 3)
@@ -174,9 +176,34 @@ class TestAlbumBytesLanded:
         s._album_bytes_landed(1, entry)
         clock["t"] = 1121.0
         with caplog.at_level("WARNING"):
-            assert s._album_bytes_landed(1, entry) is True
+            assert s._album_bytes_landed(1, entry) is False
         assert "incomplete dir" in caplog.text
         assert str(stranded) in caplog.text
+        assert entry["files"][0]["stranded"] is True
+
+    def test_a_landed_disc_twin_is_not_marked_stranded(
+            self, s, tmp_path, monkeypatch):
+        # Multi-disc: CD1 and CD2 both carry "01.flac". CD2's landed; CD1's is
+        # stuck in the incomplete dir. Only CD1's may be re-downloaded -- the
+        # ladder clears the file's path first, which would delete CD2's good copy.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: clock["t"])
+        cd1 = dict(_file(tmp_path, name="01.flac"),
+                   filename="peer\\CD1\\01.flac", file_dir="peer\\CD1")
+        cd2 = dict(_file(tmp_path, name="01.flac"),
+                   filename="peer\\CD2\\01.flac", file_dir="peer\\CD2")
+        (tmp_path / "CD2").mkdir()
+        (tmp_path / "CD2" / "01.flac").write_bytes(b"x" * 10)
+        left = tmp_path / "incomplete" / "peer" / "CD1" / "01.flac"
+        left.parent.mkdir(parents=True)
+        left.write_bytes(b"x" * 10)
+        entry = {"title": "T", "artist": "A", "files": [cd1, cd2]}
+        s._album_bytes_landed(1, entry)
+        clock["t"] = 1121.0
+        assert s._album_bytes_landed(1, entry) is False
+        assert cd1.get("stranded") is True
+        assert "stranded" not in cd2
 
     def test_giving_up_without_the_incomplete_dir_still_warns(
             self, s, tmp_path, monkeypatch, caplog):
@@ -244,6 +271,139 @@ class TestPollCycleWaitsForBytes:
         clock["t"] = 1005.0
         s._poll_cycle(grab, [], s.ImportThreads(), threading.Lock())
         assert "all_succeeded_at" not in grab[1]
+
+
+# --------------------------------------------------------------------------- #
+# A file slskd stranded in its incomplete dir is re-downloaded ON ITS OWN
+# --------------------------------------------------------------------------- #
+class TestStrandedFileIsRequeued:
+    """slskd reported every transfer succeeded but never moved one file out of
+    its incomplete dir. Importing anyway rolled the album back ("Source file
+    missing at import"), the re-search picked the same peer -- nothing below the
+    blocklist threshold steers it -- and the WHOLE album downloaded a second time
+    into the folder the first copy still occupied, landing as ticks-suffixed
+    duplicates. Downloader1, 2026-09-25: Hemp Gru - Lojalnosc (jrcjrc90) and
+    Andre Nickatina - Midnight Machine Gun Rhymes and Alibis (delprimero). In
+    both the retry delivered the one missing file cleanly -- the residue folders
+    held exactly N-1 suffixed files -- so that file is all that needed fetching.
+
+    The stranded file now goes through the same per-file retry ladder as an
+    Errored one: cancel its transfer, clear its path, re-enqueue it alone, bounded
+    by max_file_retries."""
+
+    GRACE = 120
+    BACKOFF = 10
+
+    @pytest.fixture(autouse=True)
+    def _env(self, s, tmp_path, monkeypatch, mock_slskd):
+        monkeypatch.setattr(s, "slskd_download_dir", str(tmp_path))
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        monkeypatch.setattr(s, "files_settle_grace", self.GRACE)
+        monkeypatch.setattr(s, "file_retry_base_delay", self.BACKOFF)
+        monkeypatch.setattr(s, "max_file_retries", 3)
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: {})
+        monkeypatch.setattr(s, "slskd_download_status", lambda files, index=None: True)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        self.clock = {"t": 1000.0}
+        monkeypatch.setattr(s.time, "time", lambda: self.clock["t"])
+        self.launched = []
+        monkeypatch.setattr(s, "_launch_import", lambda *a, **k: self.launched.append(a))
+        self.enqueued = []
+
+        def enqueue(username, files, file_dir, keep_filenames=None, **k):
+            self.enqueued.append([f["filename"] for f in files])
+            return [{"filename": files[0]["filename"], "id": f"re-{len(self.enqueued)}"}]
+        monkeypatch.setattr(s, "slskd_do_enqueue", enqueue)
+        self.slskd = mock_slskd
+
+    def _album(self, tmp_path, names=("a.flac", "b.flac"), stranded="b.flac"):
+        files = []
+        for i, name in enumerate(names):
+            f = _file(tmp_path, name=name)
+            f["id"] = str(i)
+            files.append(f)
+            if name != stranded:
+                _write(tmp_path, name, 10)
+        left = tmp_path / "incomplete" / "peer" / "dir" / stranded
+        left.parent.mkdir(parents=True)
+        left.write_bytes(b"x" * 10)
+        return {1: {"title": "T", "artist": "A", "files": files}}
+
+    def _poll(self, s, grab, failed=None):
+        s._poll_cycle(grab, failed if failed is not None else [],
+                      s.ImportThreads(), threading.Lock())
+
+    def _strand(self, s, grab, failed=None):
+        """Poll through the settle grace until the wait gives up on the file."""
+        self._poll(s, grab, failed)                  # stamps the settle clock
+        self.clock["t"] += self.GRACE + 1
+        self._poll(s, grab, failed)                  # grace over: stranded
+
+    def _requeue(self, s, grab, failed=None):
+        """The ladder's own two steps, exactly as for an Errored file: the first
+        poll schedules the back-off, the first poll after it re-enqueues."""
+        self._poll(s, grab, failed)
+        self.clock["t"] += self.BACKOFF + 1
+        self._poll(s, grab, failed)
+
+    def test_the_stranded_file_alone_is_re_enqueued(self, s, tmp_path):
+        grab = self._album(tmp_path)
+        self._strand(s, grab)
+        assert self.launched == [], "a short album must not reach the importer"
+        assert 1 in grab
+        self._requeue(s, grab)
+        assert self.enqueued == [["peer\\dir\\b.flac"]]
+        # The old transfer is dropped, as for any requeue.
+        self.slskd.transfers.cancel_download.assert_called_with(
+            username="peer", id="1", remove=True)
+        # The file that DID land is left exactly where it is.
+        assert (tmp_path / "dir" / "a.flac").exists()
+        assert self.launched == []
+
+    def test_the_peer_is_not_charged(self, s, tmp_path, monkeypatch):
+        """The peer delivered; slskd failed to move the bytes."""
+        charged = []
+        monkeypatch.setattr(s, "block_album_user",
+                            lambda *a, **k: charged.append(a))
+        grab = self._album(tmp_path)
+        self._strand(s, grab)
+        self._requeue(s, grab)
+        assert charged == []
+
+    def test_the_album_imports_once_the_requeued_file_lands(self, s, tmp_path):
+        grab = self._album(tmp_path)
+        self._strand(s, grab)
+        self._requeue(s, grab)
+        assert grab[1]["files"][1]["id"] == "re-1"
+        _write(tmp_path, "b.flac", 10)
+        self._poll(s, grab)
+        assert len(self.launched) == 1
+
+    def test_a_single_track_release_is_requeued_too(self, s, tmp_path):
+        """The ladder fails an album outright when EVERY file is a problem --
+        right for a peer that vanished, wrong here: a stranded file says nothing
+        about the peer, and singles are one file."""
+        grab = self._album(tmp_path, names=("b.flac",))
+        failed = []
+        self._strand(s, grab, failed)
+        self._requeue(s, grab, failed)
+        assert self.enqueued == [["peer\\dir\\b.flac"]]
+        assert failed == [] and 1 in grab
+
+    def test_retries_are_bounded(self, s, tmp_path, monkeypatch):
+        """A file slskd strands every time must still end in the visible failure,
+        not hold a window slot for ever."""
+        monkeypatch.setattr(s, "max_file_retries", 1)
+        grab = self._album(tmp_path)
+        failed = []
+        self._strand(s, grab, failed)
+        self._requeue(s, grab, failed)               # requeued: attempt 1 of 1
+        assert self.enqueued == [["peer\\dir\\b.flac"]]
+        self._strand(s, grab, failed)                # stranded again
+        self._poll(s, grab, failed)                  # the ladder: out of retries
+        assert self.enqueued == [["peer\\dir\\b.flac"]], "no second requeue"
+        assert 1 not in grab
+        assert [f["id"] for f in failed] == [1]
 
 
 # --------------------------------------------------------------------------- #

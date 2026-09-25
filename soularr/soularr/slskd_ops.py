@@ -1213,6 +1213,13 @@ def downloads_all_done(downloads):
     all_done = True
     error_list = []
     for file in downloads:
+        if file.get("stranded"):
+            # slskd says Succeeded, but the bytes are stuck in its incomplete dir
+            # (monitor._album_bytes_landed). Not done, and a problem the per-file
+            # retry ladder re-downloads, whatever the transfer state claims.
+            all_done = False
+            error_list.append(file)
+            continue
         if file["status"] is None:
             # Status couldn't be read — not done, not a reportable error state.
             all_done = False
@@ -1238,7 +1245,12 @@ def find_in_incomplete(files):
     Returns {local basename: (full path, size in bytes)}; empty when none are
     there, when the dir is unset, or when anything at all goes wrong.
 
-    Purely diagnostic, and it answers the question the log could not. On nl3,
+    It also decides behaviour now: a file found here is re-downloaded on its own
+    (monitor._album_bytes_landed) instead of the album being imported short. The
+    empty answer on any error is therefore the SAFE one -- the album falls back
+    to the old path, a visible rollback -- never a reason to requeue.
+
+    It answers the question the log could not. On nl3,
     2026-09-19, an import reported "Source file missing at import" for
     `0106 - The Truth.flac`; two hours later the reaper removed that exact file
     from `slskd_incomplete/jrcjrc90/Musica/Terri Walker/Terri Walker - Album -

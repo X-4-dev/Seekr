@@ -964,7 +964,7 @@ class TestWindowedPipelineEndToEnd:
             return True
         monkeypatch.setattr(s, "slskd_download_status", fake_status)
         monkeypatch.setattr(s, "downloads_all_done", lambda files: (True, None))
-        monkeypatch.setattr(s, "process_completed_album", lambda data, failed: None)
+        monkeypatch.setattr(s, "process_completed_album", lambda data, failed, **_: None)
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         monkeypatch.setattr(s, "stats_record_grab", lambda *a, **k: None)
 

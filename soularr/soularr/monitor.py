@@ -241,6 +241,12 @@ def _album_bytes_landed(album_id, album_entry):
     generous against the 0.6-1.8s actually measured; its only cost when it fires
     is the delay before a failure that was going to happen anyway.
 
+    The one exception is a file found STRANDED in slskd's incomplete dir: the peer
+    delivered it and slskd never moved it. That file is marked `stranded` and
+    re-downloaded on its own through the poll loop's per-file retry ladder
+    (downloads_all_done reports it as a problem), rather than importing a short
+    album and re-downloading all of it.
+
     The wait clock lives on the grab-list entry, and is cleared in three places,
     all of them necessary:
 
@@ -285,24 +291,37 @@ def _album_bytes_landed(album_id, album_entry):
     # delivered leaves them in its incomplete dir, and naming that here is the
     # whole difference between a diagnosis and "Source file missing at import".
     # Unset incomplete_dir (the default) yields nothing and the clause is omitted.
-    stranded = soularr.find_in_incomplete(
-        [f for f in album_entry["files"]
-         if f["filename"].split("\\")[-1] in set(pending)])
+    # Judged per FILE, not by basename: a multi-disc album repeats basenames
+    # across its disc folders, and marking a landed twin stranded would make the
+    # retry ladder delete its good copy and download it again.
+    unlanded = [f for f in album_entry["files"] if soularr.unlanded_files([f])]
+    stranded = soularr.find_in_incomplete(unlanded)
     if stranded:
+        # slskd reported these transfers succeeded and never moved the bytes out
+        # of its incomplete dir. The PEER delivered -- so fetch just these files
+        # again through the per-file retry ladder (downloads_all_done now reports
+        # them as problems) instead of importing a short album. Importing it
+        # rolled the album back, the re-search went straight back to the same
+        # peer, and the whole album downloaded a second time on top of the first
+        # copy (downloader1, 2026-09-25: Hemp Gru, Andre Nickatina). Bounded by
+        # max_file_retries like any other file retry.
         name, (path, size) = sorted(stranded.items())[0]
-        detail = (
-            f" {len(stranded)} of them are still in slskd's incomplete dir "
-            f"(e.g. {path}, {size / 1048576:.1f} MB): slskd reported a transfer it "
-            f"never finished moving, so this album is short and the peer should be "
-            f"avoided for it, not retried."
+        for file in unlanded:
+            if file["filename"].split("\\")[-1] in stranded:
+                file["stranded"] = True
+        logger.warning(
+            f"{len(stranded)} file(s) of {soularr.album_label(album_entry, album_id)} "
+            f"were still in slskd's incomplete dir {waited:.0f}s after slskd reported "
+            f"every transfer succeeded (e.g. {path}, {size / 1048576:.1f} MB): slskd "
+            f"never finished moving them. Downloading just those file(s) again; "
+            f"the rest of the album stays where it is."
         )
-    else:
-        detail = ""
+        return False
     logger.warning(
         f"{len(pending)} file(s) of {soularr.album_label(album_entry, album_id)} were "
         f"still not whole in the download dir {waited:.0f}s after slskd reported every "
         f"transfer succeeded ({', '.join(pending[:3])}); importing anyway, which will "
-        f"fail the album for re-search if they really are gone.{detail}"
+        f"fail the album for re-search if they really are gone."
     )
     return True
 
@@ -540,12 +559,19 @@ def _run_threaded_import(album_data, grab_list, failed_grab, failed_grab_lock,
         soularr._import_owned.add(album_id)
     try:
         thread_failed = []
+
+        def on_beets_start():
+            # album_data is this worker's copy; the flag has to reach the journal.
+            soularr.journal_beets_started(grab_list, album_id)
+
         try:
             if recovering:
                 soularr.process_completed_album(
-                    album_data, thread_failed, recovering=True)
+                    album_data, thread_failed, recovering=True,
+                    on_beets_start=on_beets_start)
             else:
-                soularr.process_completed_album(album_data, thread_failed)
+                soularr.process_completed_album(
+                    album_data, thread_failed, on_beets_start=on_beets_start)
         except Exception as ex:                      # noqa: BLE001
             if isinstance(ex, soularr.claims.ClaimUnavailable):
                 # Seekr unreachable: nothing learned about the album, so it is
@@ -693,7 +719,11 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         back-off has elapsed.
         Returns True if the album was deleted and the outer loop should break.
         """
-        if len(problems) == len(grab_list[album_id]["files"]):
+        # Every file failing reads as a peer that went away -- but a stranded file
+        # (slskd never moved bytes the peer DID deliver) says nothing about the
+        # peer, and a single is one file, so it would never reach the retry below.
+        if (len(problems) == len(grab_list[album_id]["files"])
+                and not any(p.get("stranded") for p in problems)):
             delete_album("Failed grab of", block_users=[p["username"] for p in problems])
             return True
         max_retries = soularr.max_file_retries
@@ -738,6 +768,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 )
                 if requeue is not None:
                     download_file["id"] = requeue[0]["id"]
+                    # A fresh transfer: whatever stranded the old one, this one
+                    # is judged on its own state from here.
+                    download_file.pop("stranded", None)
                     _ = soularr.slskd_download_status(grab_list[album_id]["files"])
                 else:
                     # Re-enqueue failed (e.g. slskd timed out surfacing the new
@@ -1050,6 +1083,12 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 f"{soularr.album_label(grab_list.get(album_id), album_id)}")
             for file in problems:
                 logger.debug(f"Checking {file['filename']}")
+                if file.get("stranded"):
+                    # Its transfer reads Succeeded; the retry ladder is how the
+                    # file gets fetched again (see _album_bytes_landed).
+                    if handle_failed_file(file, problems):
+                        break
+                    continue
                 match file["status"]["state"]:
                     case ("Completed, Cancelled" | "Completed, Aborted"
                           | "Completed, TimedOut" | "Completed, Errored"):
@@ -1078,8 +1117,17 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # re-drive (the driver's orphan pass, or a discrete run's startup
                 # recovery) repeats the idempotent import, instead of the album being
                 # silently lost (the orphan-album race).
-                album_data["import_state"] = "importing"
-                album_data["import_started_at"] = soularr.time.time()
+                #
+                # Under the lock, and both keys in ONE step: the instant
+                # import_state reads "importing", force import
+                # (tasks.run_journal_half) may claim and copy this entry under the
+                # same lock. Added outside it, import_started_at could land
+                # mid-copy -- "dictionary changed size during iteration", raised
+                # after force import took ownership and before its release, which
+                # stranded the album owned by nobody until a restart.
+                with soularr.grab_list_lock:
+                    album_data["import_state"] = "importing"
+                    album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 # Hand the worker its OWN copy, never the journaled object. The
                 # importer adds keys to the entry (import_folder) and to every file
@@ -1092,15 +1140,17 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # dict while the import thread inserted into it, raising
                 # "dictionary changed size during iteration" out of the snapshot and
                 # killing the continuous daemon. With a copy the journaled entry is
-                # frozen from here until threaded_import's pop, so nothing can change
-                # size underneath the snapshot.
+                # changed from here until threaded_import's pop only under
+                # grab_list_lock, so nothing can change size underneath the snapshot.
                 #
                 # Nothing is lost by not journaling the worker's writes: import_path
                 # and beets_consumed are recomputed from scratch on every recovery
-                # pass, and the only field ever read back across a restart is
-                # import_folder, at the legacy-staging branch in
-                # process_completed_album — which is a migration shim for entries
-                # written before staging became album-id-scoped. Freezing the entry
+                # pass, and import_folder is read back only at the legacy-staging
+                # branch in process_completed_album — a migration shim for entries
+                # written before staging became album-id-scoped. The one worker
+                # write a restart DOES need, beets_import_started, is written into
+                # this entry under the lock by journal_beets_started, never through
+                # the copy. Freezing the entry
                 # also stops the importer's LATE import_folder rewrites (the
                 # processed / needs-review / duplicates destination, and for a beets
                 # import the processed_dir ROOT) from reaching the journal, where a

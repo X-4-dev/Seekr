@@ -3,7 +3,6 @@ On-disk persistence: search denylist, rejected users, per-user rejection
 timestamps, the peer folder cache, and the grab list.
 """
 import os
-import copy
 import json
 import logging
 import threading
@@ -45,7 +44,7 @@ def _atomic_write(file_path, write_fn):
     thread id + a per-process monotonic counter — otherwise two concurrent writers
     would share one ``{file}.{pid}.tmp`` path, truncating each other mid-write and
     leaving a corrupt/half-written file or losing a save to a failed os.replace.
-    The deepcopy snapshot is taken under grab_list_lock (save_grab_list_locked), so
+    The snapshot is taken under grab_list_lock (save_grab_list_locked), so
     each writer serializes the snapshot itself onto its own temp file.
     """
     tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
@@ -870,6 +869,27 @@ def save_grab_list(file_path, grab_list):
         logger.error(f"Error saving grab list: {ex}")
 
 
+def _snapshot_json(value):
+    """
+    An independent copy of a JSON-shaped structure that another thread may be
+    mutating in place, safe without that thread's cooperation.
+
+    Each container is first copied by ONE C-level call -- dict(value) or
+    list(value) -- which CPython completes without a thread switch (the journal's
+    keys are str/int, so no Python __hash__/__eq__ runs mid-copy). Only that
+    private copy is then walked, so no other thread can change a container while
+    it is being iterated. Consistency is per container, the same as deepcopy gave
+    when it did not raise; the poll's own next save writes the settled state.
+    """
+    if isinstance(value, dict):
+        return {k: _snapshot_json(v) for k, v in dict(value).items()}
+    if isinstance(value, list):
+        return [_snapshot_json(v) for v in list(value)]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_json(v) for v in value)
+    return value
+
+
 def save_grab_list_locked(file_path, grab_list, lock=None):
     """
     Thread-safe grab_list save for the windowed/pooled path (Phase 4.4).
@@ -878,21 +898,53 @@ def save_grab_list_locked(file_path, grab_list, lock=None):
     the file (and ``json.dump`` iterating the dict while it grows raises
     "dictionary changed size during iteration"). To serialize safely without
     holding a lock across the disk write, take ``lock`` only long enough to make a
-    deep copy of grab_list (the values are nested dicts the poll mutates in place,
+    full copy of grab_list (the values are nested dicts the poll mutates in place,
     so a shallow copy is not enough), then write the snapshot outside the lock.
     The admit insert (enqueue_plan) takes the same lock, so it is excluded for the
     duration of the snapshot and never lands mid-copy.
 
     lock defaults to soularr.grab_list_lock. In the inline (enqueue_workers == 1)
     path the lock is uncontended, so this behaves exactly like save_grab_list.
+
+    The lock does NOT exclude the poll loop, which edits entries in place without
+    it -- so the copy itself must survive an entry changing size underneath it.
+    copy.deepcopy did not: it walks each dict in Python, a thread switch can land
+    mid-walk, and on 2026-09-24 it raised "dictionary changed size during
+    iteration" out of an admit worker's save after the album was already
+    enqueued. See _snapshot_json.
     """
     if lock is None:
         lock = soularr.grab_list_lock
     with lock:
-        snapshot = copy.deepcopy(grab_list)
+        snapshot = _snapshot_json(grab_list)
     # Resolve through the package namespace so tests patching soularr.save_grab_list
     # still intercept the windowed/pooled path's writes.
     soularr.save_grab_list(file_path, snapshot)
+
+
+def journal_beets_started(grab_list, album_id, file_path=None):
+    """
+    Record on the LIVE journal entry that a beets import of `album_id` is about to
+    run, and write the journal before returning.
+
+    The importer cannot do this itself: every import path hands it a COPY of the
+    entry, so its own album_data["beets_import_started"] never reaches disk, and a
+    restart that killed beets mid-import found no evidence that beets had ever run.
+    The recovery guard in move_files_to_import_folder then read the files beets had
+    already moved into the library as lost, and re-downloaded the album.
+
+    The entry is mutated under grab_list_lock, which is what save_grab_list_locked
+    snapshots under, so a concurrent snapshot never sees it change size. A missing
+    entry (already popped by another path) is left alone rather than re-created.
+    """
+    if file_path is None:
+        file_path = soularr.grab_list_file_path
+    with soularr.grab_list_lock:
+        entry = grab_list.get(album_id)
+        if not isinstance(entry, dict):
+            return
+        entry["beets_import_started"] = True
+    soularr.save_grab_list_locked(file_path, grab_list)
 
 
 def load_grab_list(file_path):

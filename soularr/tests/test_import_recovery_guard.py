@@ -55,7 +55,7 @@ class TestRecoveryFailureCeiling:
                             lambda: [f"process-{next(starts)}", 0])
 
     def _always_fails(self, s, monkeypatch, exc=None):
-        def boom(entry, failed, recovering=False):
+        def boom(entry, failed, recovering=False, **_):
             raise exc or OSError(36, "File name too long")
         monkeypatch.setattr(s, "process_completed_album", boom)
 
@@ -133,7 +133,7 @@ class TestRecoveryFailureCeiling:
         """run-once invocations and embedded uses never resolve a var_dir."""
         s.parked_imports_file_path = None
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda entry, failed, recovering=False: None)
+                            lambda entry, failed, recovering=False, **_: None)
         assert s.recover_pending_imports({1: _entry()}) == {}
 
     def test_parked_albums_are_named_on_every_start(self, s, monkeypatch, caplog):
@@ -174,7 +174,7 @@ class TestRecoveryFailureCeiling:
     def test_a_recovered_album_still_leaves_the_journal(self, s, monkeypatch):
         """The ceiling must not change the happy path."""
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda entry, failed, recovering=False: None)
+                            lambda entry, failed, recovering=False, **_: None)
         assert s.recover_pending_imports({1: _entry()}) == {}
 
 
@@ -184,7 +184,7 @@ class TestRecoveryFailureCeiling:
 class TestSeekrOutageDuringRecovery:
     @pytest.fixture(autouse=True)
     def _unreachable(self, s, monkeypatch):
-        def boom(entry, failed, recovering=False):
+        def boom(entry, failed, recovering=False, **_):
             raise s.claims.ClaimUnavailable("seekr down")
         monkeypatch.setattr(s, "process_completed_album", boom)
 
@@ -212,7 +212,7 @@ class TestSeekrOutageDuringRecovery:
         non-answer. Two albums cost sixty seconds in production on 2026-09-02."""
         seen = []
 
-        def boom(entry, failed, recovering=False):
+        def boom(entry, failed, recovering=False, **_):
             seen.append(entry["album_id"])
             raise s.claims.ClaimUnavailable("seekr down")
         monkeypatch.setattr(s, "process_completed_album", boom)
@@ -295,6 +295,120 @@ class TestBeetsConsumedPrecondition:
 
 
 # --------------------------------------------------------------------------- #
+# The flag must reach the JOURNAL ON DISK before beets runs
+# --------------------------------------------------------------------------- #
+class TestBeetsStartedReachesTheJournal:
+    """Setting the flag on album_data is not enough: every import path hands the
+    importer a COPY of the journal entry (so the poll loop's snapshot never sees
+    it change size), and the copy is never saved. So for months the flag existed
+    only in the worker's memory, the recovery guard above could never fire, and
+    every restart that killed a beets run re-searched and re-downloaded the albums
+    that run had already imported (2026-09-24 23:09: the Grieves pair on
+    downloader1, "We're In The Mood" on downloader2).
+
+    The property that matters is the one a restart sees: at the moment beets is
+    invoked, grab_list.json on disk says so. Each entry point is driven through
+    the REAL process_completed_album; only beets itself is faked, and it dies
+    mid-import like the SIGTERM'd batch did."""
+
+    ALBUM_ID = 7
+
+    @pytest.fixture(autouse=True)
+    def _beets_dies_mid_import(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path / "downloads")
+        s.processed_dir = str(tmp_path / "done")
+        s.needs_review_dir = str(tmp_path / "review")
+        s.use_beets = True
+        monkeypatch.setattr(s, "_remove_album_downloads", lambda files: None)
+        src = tmp_path / "downloads" / "SrcFolder"
+        src.mkdir(parents=True)
+        for i in range(2):
+            (src / f"t{i}.flac").write_text("audio")
+        self.on_disk_at_beets_time = "beets never ran"
+
+        def beets(folder):
+            journal = s.load_grab_list(s.grab_list_file_path)
+            entry = journal.get(self.ALBUM_ID) or {}
+            self.on_disk_at_beets_time = entry.get("beets_import_started")
+            raise RuntimeError("beet exited -15")
+        monkeypatch.setattr(s, "beets_import_album", beets)
+
+    def _journal(self, s):
+        entry = _entry(
+            album_id=self.ALBUM_ID, year="2020", filetype="flac",
+            files=[{"file_dir": "remote\\SrcFolder",
+                    "filename": f"remote\\SrcFolder\\t{i}.flac",
+                    "username": "peer"} for i in range(2)])
+        grab_list = {self.ALBUM_ID: entry}
+        s.save_grab_list(s.grab_list_file_path, grab_list)
+        return grab_list
+
+    @pytest.mark.parametrize("recovering", [False, True],
+                             ids=["first_import", "orphan_re_drive"])
+    def test_windowed_import_thread(self, s, recovering):
+        # The re-drive is the path the 2026-09-24 restart took ("Re-driving 24
+        # import(s) left journaled"), and a second kill during it is just as real.
+        import threading
+        grab_list = self._journal(s)
+        s.monitor._run_threaded_import(
+            dict(grab_list[self.ALBUM_ID]), grab_list, [], threading.Lock(),
+            recovering)
+        assert self.on_disk_at_beets_time is True
+
+    def test_force_import(self, s):
+        from soularr import tasks
+        grab_list = self._journal(s)
+        tasks.run_journal_half(grab_list)
+        assert self.on_disk_at_beets_time is True
+
+    def test_discrete_restart_recovery(self, s):
+        self._journal(s)
+        s.recover_pending_imports(s.load_grab_list(s.grab_list_file_path))
+        assert self.on_disk_at_beets_time is True
+
+    def test_a_restart_after_beets_died_is_not_re_downloaded(self, s, monkeypatch):
+        """The production sequence end to end: beets moves every file into the
+        library, is killed before Soularr unjournals the album, and the next
+        start re-drives it from the journal ON DISK. It used to read the moved
+        files as lost -- "Source file missing at import ... Rolling back and
+        failing album for re-search" -- and download the album again."""
+        import shutil
+        import threading
+
+        def beets_consumes_then_dies(folder):
+            shutil.rmtree(folder)            # into the library, as far as we care
+            raise RuntimeError("beet exited -15")
+        monkeypatch.setattr(s, "beets_import_album", beets_consumes_then_dies)
+        grab_list = self._journal(s)
+        s.monitor._run_threaded_import(
+            dict(grab_list[self.ALBUM_ID]), grab_list, [], threading.Lock())
+
+        # Restart: nothing survives but the journal file.
+        entry = s.load_grab_list(s.grab_list_file_path)[self.ALBUM_ID]
+        entry["album_id"] = self.ALBUM_ID
+        failed_grab = []
+        _rm_dirs, ok = s.move_files_to_import_folder(
+            entry, s.staging_folder_for(entry), failed_grab, recovering=True)
+        assert ok is True
+        assert failed_grab == [], "it must not be failed for re-search"
+        assert all(f.get("beets_consumed") for f in entry["files"])
+
+    def test_a_failed_journal_write_does_not_hold_the_import_back(
+            self, s, monkeypatch):
+        """Without the flag on disk an interrupted import is re-downloaded -- the
+        pre-fix behaviour, wasteful but safe. Not importing at all would be worse."""
+        import threading
+
+        def journal_fails(grab_list, album_id, file_path=None):
+            raise RuntimeError("dictionary changed size during iteration")
+        monkeypatch.setattr(s, "journal_beets_started", journal_fails)
+        grab_list = self._journal(s)
+        s.monitor._run_threaded_import(
+            dict(grab_list[self.ALBUM_ID]), grab_list, [], threading.Lock())
+        assert self.on_disk_at_beets_time is None, "beets must still have run"
+
+
+# --------------------------------------------------------------------------- #
 # A force import is the un-park button
 # --------------------------------------------------------------------------- #
 class TestForceImportUnparks:
@@ -305,7 +419,7 @@ class TestForceImportUnparks:
         from soularr import tasks
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda e, f, recovering=False: driven.append(e["album_id"]))
+                            lambda e, f, recovering=False, **_: driven.append(e["album_id"]))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda *a, **k: None)
         s.save_parked_imports(s.parked_imports_file_path, {
             1: _entry(import_state=s.IMPORT_STATE_FAILED,
@@ -327,7 +441,7 @@ class TestForceImportUnparks:
         from soularr import tasks
         driven = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda e, f, recovering=False: driven.append(e["files"]))
+                            lambda e, f, recovering=False, **_: driven.append(e["files"]))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda *a, **k: None)
         s.save_parked_imports(s.parked_imports_file_path, {
             1: _entry(files=[{"filename": "STALE.flac"}],
@@ -350,7 +464,7 @@ class TestForceImportUnparks:
         seen = {}
         monkeypatch.setattr(
             s, "process_completed_album",
-            lambda e, f, recovering=False: seen.update(e))
+            lambda e, f, recovering=False, **_: seen.update(e))
         monkeypatch.setattr(s, "save_grab_list_locked", lambda *a, **k: None)
         s.save_parked_imports(s.parked_imports_file_path, {
             1: _entry(import_state=s.IMPORT_STATE_FAILED,

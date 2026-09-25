@@ -72,9 +72,13 @@ class IndexedPaths(BeetsPlugin):
 
 
 def _has_path_index(tx):
-    """Whether `items` already has an index on `path` alone, under any name."""
+    """Whether `items` already has an index on `path` alone, under any name, that the
+    rewritten query can use: in SQLite's default BINARY collation. An index on
+    `path COLLATE NOCASE` names the same column but SQLite will not search it for a
+    BINARY comparison, so it does not count."""
     for (name,) in tx.query("SELECT name FROM pragma_index_list('items') WHERE NOT partial"):
-        cols = [col for (col,) in tx.query("SELECT name FROM pragma_index_info(?)", (name,))]
-        if cols == ["path"]:
+        cols = [(col, (coll or "").upper()) for (col, coll) in tx.query(
+            "SELECT name, coll FROM pragma_index_xinfo(?) WHERE key", (name,))]
+        if cols == [("path", "BINARY")]:
             return True
     return False

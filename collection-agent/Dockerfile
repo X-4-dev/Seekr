@@ -11,7 +11,7 @@
 # Debian slim (glibc) to match the Seekr server image, which matters because
 # collectioninv.py and matching.py are the SAME files on both sides; every dep
 # ships a manylinux wheel so no compilers are needed.
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 
