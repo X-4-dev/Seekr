@@ -1071,7 +1071,7 @@ afterwards, so a config seeded before this feature will not load the plugin. Add
 both lines to `<beets_config_dir>/config.yaml`:
 
     pluginpath: [/app/beets/pluginpath]
-    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict
+    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict lyrics discard_weak indexedpaths
 
 Soularr checks this at the first beets import of each run and logs a WARNING
 naming these exact lines when the plugin is not loaded.

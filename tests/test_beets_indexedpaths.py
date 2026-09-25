@@ -40,6 +40,12 @@ SERVER_COPY = REPO / "tools" / "beets-plugs" / "indexedpaths.py"
 SOULARR_CONFIG = REPO / "soularr" / "beets" / "config.yaml"
 
 
+def _yaml_path(p):
+    """p as a YAML scalar with forward slashes. JSON strings are valid YAML
+    double-quoted scalars, so odd temp paths stay one value."""
+    return json.dumps(str(p).replace("\\", "/"))
+
+
 class BeetsPathQuery(dbquery.PathQuery):
     """beets' PathQuery with its own SQL, captured before any test loads the plugin."""
 
@@ -181,7 +187,24 @@ def test_a_failed_index_build_does_not_fail_the_command(plugin, lib, monkeypatch
 
     # The plugin module is loaded from a file path, not sys.modules: patch its globals.
     monkeypatch.setitem(type(plugin).create_index.__globals__, "_has_path_index", locked)
+    warnings = []
+    monkeypatch.setattr(plugin._log, "warning", lambda msg, *args: warnings.append(msg.format(*args)))
     plugin.create_index(lib)
+
+    assert warnings == ["could not create idx_items_path: database is locked"], warnings
+
+
+def test_a_nocase_path_index_is_not_mistaken_for_a_usable_one(plugin, lib):
+    # SQLite will not search a NOCASE index for the plugin's BINARY comparisons, so
+    # reusing it would leave every path lookup a full scan.
+    with lib.transaction() as tx:
+        tx.mutate("CREATE INDEX nocase_path ON items (path COLLATE NOCASE)")
+
+    plugin.create_index(lib)
+
+    names = [r[0] for r in lib._connection().execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'items'")]
+    assert "idx_items_path" in names, names
 
 
 def test_a_real_beet_command_creates_the_index(tmp_path):
@@ -189,11 +212,9 @@ def test_a_real_beet_command_creates_the_index(tmp_path):
     beetsdir = tmp_path / "beetsdir"
     beetsdir.mkdir()
     db = tmp_path / "lib.db"
-    # JSON strings are valid YAML double-quoted scalars, so odd temp paths stay one value.
-    posix = lambda p: json.dumps(str(p).replace("\\", "/"))  # noqa: E731
     (beetsdir / "config.yaml").write_text(
-        f"library: {posix(db)}\ndirectory: {posix(tmp_path / 'music')}\n"
-        f"pluginpath: [{posix(PLUGIN.parent)}]\nplugins: indexedpaths\n",
+        f"library: {_yaml_path(db)}\ndirectory: {_yaml_path(tmp_path / 'music')}\n"
+        f"pluginpath: [{_yaml_path(PLUGIN.parent)}]\nplugins: indexedpaths\n",
         encoding="utf-8",
     )
     env = {**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"}
@@ -290,10 +311,9 @@ def _import_then_reimport(tmp_path, plugins):
     (fakedir / "casesensitive.py").write_text(CASE_SENSITIVE_PLUGIN, encoding="utf-8")
     db = tmp_path / "lib.db"
     processed = tmp_path / "processed"
-    posix = lambda p: json.dumps(str(p).replace("\\", "/"))  # noqa: E731
     (beetsdir / "config.yaml").write_text(
-        f"library: {posix(db)}\ndirectory: {posix(processed)}\n"
-        f"pluginpath: [{posix(PLUGIN.parent)}, {posix(fakedir)}]\nplugins: {plugins}\n"
+        f"library: {_yaml_path(db)}\ndirectory: {_yaml_path(processed)}\n"
+        f"pluginpath: [{_yaml_path(PLUGIN.parent)}, {_yaml_path(fakedir)}]\nplugins: {plugins}\n"
         "import: {move: yes, quiet: yes, resume: no, incremental: no}\n",
         encoding="utf-8",
     )
