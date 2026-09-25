@@ -935,9 +935,11 @@ def validate(name: str, raw: str) -> str:
 
 # scheme://user:password@ -- the password runs to the last '@' before a '/' or
 # whitespace, so a password containing '@' is masked whole, while an '@' later
-# in the path or query is never mistaken for the end of the userinfo.
+# in the path or query is never mistaken for the end of the userinfo. The
+# username may be empty ('http://:token@proxy') or carry a raw '@'
+# ('http://me@corp.com:pw@proxy'); either must still have its password masked.
 _URL_CREDENTIAL_RE = re.compile(
-    r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s/]*@")
+    r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/]*):[^\s/]*@")
 
 
 def redact_url(value: str) -> str:

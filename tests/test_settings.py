@@ -390,6 +390,14 @@ class RedactUrlTest(unittest.TestCase):
         url = "http://proxy:8080/?who=me@example"
         self.assertEqual(settings.redact_url(url), url)
 
+    def test_empty_or_at_bearing_username_still_masks_the_password(self):
+        for url, want in (
+                ("http://:secret@proxy:3128", "http://:••••@proxy:3128"),
+                ("http://me@corp.com:secret@proxy:3128",
+                 "http://me@corp.com:••••@proxy:3128")):
+            with self.subTest(url=url):
+                self.assertEqual(settings.redact_url(url), want)
+
     def test_url_inside_an_exception_message(self):
         msg = ("ProxyError: Unable to connect to proxy "
                "'http://u:secret@10.0.0.1:3128' (retries exhausted)")
