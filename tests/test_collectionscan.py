@@ -1242,12 +1242,14 @@ class GlobalIdTierTest(unittest.TestCase):
             _obs("X", mb_release_group_ids=["0"], tag_album_ids=["0"]))
         self.assertEqual(probes, [])
 
-    def test_a_numeric_tag_is_probed_against_both_integer_columns(self):
+    def test_a_numeric_tag_is_probed_against_every_integer_column(self):
         """The lookup IS the namespace disambiguation: whichever column
-        answers tells us what the id was."""
+        answers tells us what the id was. discogs_release_id is among them
+        since m025 stores standalone releases under it."""
         columns = {c for c, _v, _t in collectionscan.global_id_probes(
             _obs("X", tag_album_ids=["4242"]))}
-        self.assertEqual(columns, {"deezer_album_id", "discogs_master_id"})
+        self.assertEqual(columns, {"deezer_album_id", "discogs_master_id",
+                                   "discogs_release_id"})
 
     def test_a_musicbrainz_probe_is_marked_trusted_and_numeric_ones_are_not(self):
         probes = collectionscan.global_id_probes(
@@ -1309,15 +1311,29 @@ class AlbumTagIdResolverTest(unittest.TestCase):
             collectionscan.resolve_album_tag_id(lookups, "77", "Kid A"),
             {"discogs_master_id": 4242})
 
-    def test_a_standalone_discogs_release_resolves_to_nothing(self):
-        """Seekr stores masters, so a release with none has nothing to bind
-        to. Counted, because it is a real population and not a failure."""
+    def test_a_standalone_discogs_release_resolves_to_its_release_id(self):
+        """A release with no master used to resolve to nothing ("seekr stores
+        masters"), but since m025 seekr stores discogs_release_id exactly for
+        these -- so the id binds on the RELEASE column, never the master one.
+        Still counted: it is a real population."""
         stats = {}
         lookups = self._Lookups(
             discogs={77: {"id": 77, "title": "X", "master_id": None}})
-        self.assertIsNone(collectionscan.resolve_album_tag_id(
-            lookups, "77", "X", stats=stats))
+        self.assertEqual(collectionscan.resolve_album_tag_id(
+            lookups, "77", "X", stats=stats), {"discogs_release_id": 77})
         self.assertEqual(stats.get("album_tag_resolve_discogs_standalone"), 1)
+
+    def test_a_standalone_release_binds_its_row_by_id_despite_the_title(self):
+        # The point of an id tier: the row's title differs from the folder's.
+        lookups = self._Lookups(
+            discogs={77: {"id": 77, "title": "X", "master_id": None}})
+        rows = [{"id": 1, "title": "Something Else", "discogs_release_id": 5},
+                {"id": 2, "title": "Unrelated Name", "discogs_release_id": 77}]
+        got = collectionscan.match_album(
+            _obs("Folder Title", tag_album_ids=["77"]), rows,
+            resolve_album_id=lambda tag, title: collectionscan.resolve_album_tag_id(
+                lookups, tag, title))
+        self.assertEqual((got[0]["id"], got[1]), (2, "tag_id"))
 
     def test_an_integer_valid_in_both_spaces_is_broken_by_the_title(self):
         lookups = self._Lookups(
