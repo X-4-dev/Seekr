@@ -3318,6 +3318,51 @@ class PlannerStatsTest(_DBFixture):
         self.assertIn("idx_albums_artist_owned_monitored", plan)
         self.assertNotIn("idx_albums_owned_release_key", plan)
 
+    def _stat1_elsewhere(self) -> list:
+        """sqlite_stat1 as a fresh connection sees it: what was committed."""
+        other = sqlite3.connect(self.db_path)
+        try:
+            if not other.execute("SELECT 1 FROM sqlite_master"
+                                 " WHERE name = 'sqlite_stat1'").fetchone():
+                return []
+            return sorted(other.execute("SELECT * FROM sqlite_stat1"), key=str)
+        finally:
+            other.close()
+
+    def _refresh_with_failing_restatement(self) -> None:
+        with patch.object(self.db, "_restate_flag_led_index",
+                          side_effect=RuntimeError("restatement failed")):
+            with self.assertRaises(RuntimeError):
+                self.db.refresh_planner_stats()
+
+    def test_a_failed_restatement_keeps_the_previous_statistics(self):
+        # ANALYZE commits on its own in the legacy transaction mode; a
+        # restatement failing after it must not leave the sample -- 600x
+        # wrong on `owned` -- as the statistics. Previous statistics under
+        # which the owned index looks perfect, so a plan shows which set this
+        # connection holds: the failed ANALYZE loaded its sample into it.
+        with self.db._tx() as conn:
+            conn.execute("ANALYZE")
+            conn.execute("DELETE FROM sqlite_stat1")
+            conn.executemany("INSERT INTO sqlite_stat1 VALUES (?, ?, ?)", [
+                ("albums", "idx_albums_owned_release_key", "2400 1 1"),
+                ("albums", "idx_albums_artist_owned_monitored",
+                 "2400 2400 2400 2400"),
+            ])
+            conn.execute("ANALYZE sqlite_schema")
+        before = self._stat1_elsewhere()
+        self._refresh_with_failing_restatement()
+        self.assertEqual(self._stat1_elsewhere(), before)
+        self.assertIn("idx_albums_owned_release_key",
+                      self._plan_of_owned_only_fetch())
+
+    def test_a_failed_first_refresh_leaves_no_statistics_loaded(self):
+        # Nor may the failed ANALYZE's sample stay loaded in this connection.
+        self._refresh_with_failing_restatement()
+        self.assertEqual(self._stat1_elsewhere(), [])
+        self.assertIn("idx_albums_owned_release_key",
+                      self._plan_of_owned_only_fetch())
+
 
 class WantedQueueUnderStartupStatsTest(_DBFixture):
     """The wanted queue under the statistics startup really gathers, on a

@@ -750,13 +750,27 @@ class Database:
         `ANALYZE sqlite_schema` is SQLite's documented reload. Connections
         opened before this keep the old statistics; at startup there are none
         but this thread's.
+
+        All or nothing, in one savepoint: the legacy transaction mode opens
+        no transaction for ANALYZE, which would commit on its own, and a
+        restatement failing after it would leave the sample -- 600x wrong on
+        `owned` -- as the statistics. On failure the previous statistics are
+        kept, and reloaded, since the failed ANALYZE loaded its own.
         """
         with self._tx() as conn:
-            conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
-            conn.execute("ANALYZE")
-            for index in self._FLAG_LED_INDEXES:
-                self._restate_flag_led_index(conn, index)
+            conn.execute("SAVEPOINT planner_stats")
+            try:
+                conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
+                conn.execute("ANALYZE")
+                for index in self._FLAG_LED_INDEXES:
+                    self._restate_flag_led_index(conn, index)
+            except BaseException:
+                conn.execute("ROLLBACK TO planner_stats")
+                conn.execute("RELEASE planner_stats")
+                conn.execute("ANALYZE sqlite_schema")
+                raise
             conn.execute("ANALYZE sqlite_schema")
+            conn.execute("RELEASE planner_stats")
 
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
