@@ -6268,6 +6268,11 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         # gate, which render as they did before.
         "disk_paused": disk_paused,
         "disk_free_gb": result.get("disk_free_gb"),
+        # Overflow offload (spec §4). `offload` is the scoped/single stack's
+        # own block; `overflow_backlog` is the fleet total over distinct boxes.
+        # Both absent on Soularr builds that predate the feature.
+        "offload": result.get("offload"),
+        "overflow_backlog": result.get("overflow_backlog"),
         "can_command": has_key,
         "heartbeat_age_text": _downloader_age_text(result.get("heartbeat_age")),
         "error": result.get("error"),
@@ -6304,6 +6309,30 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         # None means the whole pool.
         "selected_worker": result.get("selected_worker"),
         "selectable_workers": result.get("selectable_workers") or [],
+    }
+
+
+def _overflow_backlog(sources: list) -> Optional[dict]:
+    """Albums and GB waiting on storage boxes, over DISTINCT boxes.
+
+    Spec O10: a wanted-list batch is done only when the stacks are idle AND this
+    is 0. Keyed on offload.key (fingerprint digest + normalised path), so a box
+    two stacks share is counted once; both report the same figures for it.
+    None when no source reports figures -- a fleet without offload says nothing.
+    """
+    boxes = {}
+    for src in sources or []:
+        off = (src or {}).get("offload") or {}
+        key = off.get("key")
+        if not key or off.get("held_albums") is None:
+            continue
+        boxes[key] = off
+    if not boxes:
+        return None
+    return {
+        "albums": sum(int(o.get("held_albums") or 0) for o in boxes.values()),
+        "gb": round(sum(float(o.get("held_gb") or 0) for o in boxes.values()), 1),
+        "boxes": len(boxes),
     }
 
 
@@ -6345,6 +6374,7 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
             "paused": (status.get("state") or "").lower() == "paused",
             "disk_paused": _disk_paused(status),
             "disk_free_gb": status.get("disk_free_gb"),
+            "offload": status.get("offload"),
             "heartbeat_age": status.get("heartbeat_age"),
             "claims": claims.get(name, 0),
             "last_seen": row["last_seen"],
@@ -6366,6 +6396,7 @@ def _fleet_worker_rows(db, result: dict) -> list[dict]:
                 "paused": (status.get("state") or "").lower() == "paused",
                 "disk_paused": _disk_paused(status),
                 "disk_free_gb": status.get("disk_free_gb"),
+                "offload": status.get("offload"),
                 "heartbeat_age": status.get("heartbeat_age"),
                 "claims": claims.get(name, 0),
                 # Never departed: it has no registry row to depart, so there is
@@ -6392,7 +6423,8 @@ def _downloader_config(request: Request) -> tuple[Optional[str], Optional[str]]:
 # would otherwise replace seekr's. downloader.py states the same rule for its
 # transport envelope -- seekr's answer wins over the upstream body's.
 _FLEET_ONLY_KEYS = ("workers", "worker_count", "workers_up", "workers_down",
-                    "stale_workers", "selectable_workers", "worker_rows")
+                    "stale_workers", "selectable_workers", "worker_rows",
+                    "overflow_backlog")
 
 
 def _scope_to_worker(result: dict, worker: str, rows: list) -> dict:
@@ -6432,6 +6464,9 @@ def _downloader_status_response(request: Request, *,
     result = fleet.status(db, settings_catalog)
     rows = _fleet_worker_rows(db, result)
     result["worker_rows"] = rows
+    # Over the rows when there is a fleet, else over the one stack's own payload
+    # (a single-stack deployment has no registry rows).
+    result["overflow_backlog"] = _overflow_backlog(rows or [result])
     # Every stack the fan-out QUERIED, reachable or not. An unreachable one
     # belongs in the switcher above all: scoping to it is how an operator reads
     # its error and tries a Run against it. Rows the fan-out cannot query at all
