@@ -52,6 +52,14 @@
     # from the rest. A stack that quietly stops answering is the one fleet failure
     # with no other symptom, so that line is worth watching for.
     #
+    # OVERFLOW STORAGE BOXES need nothing here either. A stack with an [Offload]
+    # section declares its box to Seekr, and PN builds one source per DISTINCT box
+    # (keyed on the host-key digest + path, so two stacks sharing a box give one
+    # source), named ovf-<8 hex>. PN connects with the SshKeyPath above and the user
+    # the stack declared. Those sources are TIER 1: a batch takes from them only
+    # what the stacks cannot fill. Before relying on a box, run verify-claims.ps1
+    # against it -- claims need GNU find/stat/mv and one filesystem under the path.
+    #
     # SeekrUrl            = 'http://100.64.10.10:8001'
     # SeekrApiKey         = 'CHANGE-ME'         # the same key the stacks use
     # SeekrTimeoutSeconds = 10

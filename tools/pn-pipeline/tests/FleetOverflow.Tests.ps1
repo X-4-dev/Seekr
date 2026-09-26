@@ -108,3 +108,63 @@ Describe 'New-PnFleetResult builds overflow sources' {
         @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
     }
 }
+
+Describe 'Selection drains the stacks before the overflow (O7)' {
+    BeforeAll {
+        function New-PnFakeSource {
+            param([string]$Name, [hashtable]$Units = @{})
+            $t = [PSCustomObject]@{ Name = $Name; Units = $Units }
+            $t | Add-Member ScriptMethod BeginSourceScan { }
+            $t | Add-Member ScriptMethod EndSourceScan { }
+            $t | Add-Member ScriptMethod ListUnitNames { return @($this.Units.Keys) }
+            $t | Add-Member ScriptMethod ListUnitAlbums { param($n) return @($this.Units[$n]) }
+            return $t
+        }
+        function New-PnFakeSet {
+            param([System.Collections.Specialized.OrderedDictionary]$Sources)
+            $s = [PSCustomObject]@{ Map = $Sources }
+            $s | Add-Member ScriptMethod SourceNames { return @($this.Map.Keys) }
+            $s | Add-Member ScriptMethod Source { param($n) return $this.Map[$n] }
+            $s | Add-Member ScriptMethod Destination { return $null }
+            $s | Add-Member ScriptMethod Dispose { }
+            return $s
+        }
+        function New-PnAlbumRow {
+            param([string]$RelPath, [int]$Tracks = 10, [int]$DaysOld = 0)
+            return [PSCustomObject]@{ RelPath = $RelPath; TrackCount = $Tracks; Bytes = 10
+                                      LastWriteTime = (Get-Date).AddDays(-$DaysOld) }
+        }
+        $script:SelCfg = @{
+            BatchTargetTracks = 10; BatchMaxGB = 60; StateDir = $env:TEMP
+            Sources = @(@{ Name = 'stack1'; Tier = 0 }, @{ Name = 'ovf-74f2f1bb'; Tier = 1 })
+        }
+    }
+
+    It 'takes a NEWER stack unit over an OLDER overflow unit when only one fits' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            'ovf-74f2f1bb' = (New-PnFakeSource -Name 'ovf-74f2f1bb' -Units @{ 'Old' = @((New-PnAlbumRow -RelPath 'Old/A' -DaysOld 30)) })
+            stack1         = (New-PnFakeSource -Name 'stack1' -Units @{ 'New' = @((New-PnAlbumRow -RelPath 'New/B' -DaysOld 0)) })
+        })
+        $sel = InModuleScope PnPipeline -Parameters @{ c = $script:SelCfg; s = $set } {
+            param($c, $s) Get-PnBatchSelection -Config $c -TransferSet $s
+        }
+        @(@($sel.Units).Albums.RelPath) | Should -Be @('New/B')
+    }
+
+    It 'fills from the overflow once the stacks are empty' {
+        $set = New-PnFakeSet -Sources ([ordered]@{
+            stack1         = (New-PnFakeSource -Name 'stack1' -Units @{})
+            'ovf-74f2f1bb' = (New-PnFakeSource -Name 'ovf-74f2f1bb' -Units @{ 'Old' = @((New-PnAlbumRow -RelPath 'Old/A' -DaysOld 30)) })
+        })
+        $sel = InModuleScope PnPipeline -Parameters @{ c = $script:SelCfg; s = $set } {
+            param($c, $s) Get-PnBatchSelection -Config $c -TransferSet $s
+        }
+        @(@($sel.Units).Albums.RelPath) | Should -Be @('Old/A')
+    }
+
+    It 'reads an unknown source as tier 0' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:SelCfg } {
+            param($c) Get-PnSourceTier -Config $c -Name 'nobody' | Should -Be 0
+        }
+    }
+}

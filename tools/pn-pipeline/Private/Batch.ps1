@@ -310,6 +310,7 @@ function Get-PnBatchSelection {
             [void]$routes.Add([string]$picked.Source)
         }
         $at = 0
+        $tier = Get-PnSourceTier -Config $Config -Name ([string]$name)
         foreach ($u in @($picked.Units)) {
             if ($ExcludeAlbums.Count -gt 0) {
                 $keepAlbums = @(@($u.Albums) | Where-Object {
@@ -320,7 +321,7 @@ function Get-PnBatchSelection {
             $at++
             [void]$candidates.Add([PSCustomObject]@{
                 Unit = $u; Retry = $isRetry; SourceIndex = $sourceIndex; Index = $at
-                OldestWrite = $u.OldestWrite })
+                OldestWrite = $u.OldestWrite; Tier = $tier })
         }
         foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
 
@@ -390,11 +391,13 @@ function Get-PnBatchSelection {
     }
 
     # THE MERGE. Retry candidates first, in their own order; then every stack's, oldest
-    # first. Sort-Object is not stable in Windows PowerShell 5.1, so source and position
-    # break ties explicitly and a tie can never reorder between two Assembles.
+    # first -- but TIER FIRST (overflow offload spec O7): an overflow box's unit enters
+    # only a batch the stacks cannot fill, however old it is. Sort-Object is not stable
+    # in Windows PowerShell 5.1, so source and position break ties explicitly and a tie
+    # can never reorder between two Assembles.
     $ordered = @(@($candidates | Where-Object { $_.Retry }) +
                  @($candidates | Where-Object { -not $_.Retry } |
-                   Sort-Object -Property OldestWrite, SourceIndex, Index))
+                   Sort-Object -Property Tier, OldestWrite, SourceIndex, Index))
 
     # An oversized unit comes in only as the FIRST thing in the batch. A refill round
     # (claims spec 5.4 step 7) starts from what the first round won, so it never can.

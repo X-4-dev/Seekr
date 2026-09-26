@@ -266,6 +266,24 @@ ship into the same `/music_download` and take `Album` / `Album (2)`, exactly as 
 releases would. Putting the source name into the destination path would file the library
 differently depending on which stack won a download.
 
+#### Overflow storage boxes
+
+A stack with an `[Offload]` section moves completed albums to an SFTP storage box while its
+disk is full (see `soularr/README.md`). PN gathers from those boxes with **no config here**:
+
+- **Derived from the registry.** The stack declares its box at check-in; PN reads the
+  `overflow_*` fields off `GET /downloader/workers`, including departed rows, because a
+  box still holds albums after its stack has gone.
+- **Deduplicated.** One source per distinct box, keyed on the host-key digest plus the
+  normalised path — never the host name, which may be an IP on one stack and a name on
+  another. The source is named `ovf-<8 hex>`, stable across runs.
+- **Tier 1.** A batch takes overflow albums only when the stacks cannot fill it
+  (`Get-PnSourceTier`; the selection sorts by tier before age).
+- **PN's own key.** The source uses `SshKeyPath` from this config and the user the stack
+  declared, so the box's `authorized_keys` must hold PN's public key.
+- **Verify the box first.** Claims need GNU `find`/`stat`/`mv` and one filesystem under
+  the overflow path: run `verify-claims.ps1` against it before anything depends on it.
+
 ### Platinum Notes settings the pipeline depends on
 
 Set these in Platinum Notes' own **Personalize** tab. Each one fails silently at runtime

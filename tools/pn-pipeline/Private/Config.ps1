@@ -444,6 +444,24 @@ function Get-PnSourceSummary {
     return [string]$Config['CompletedPath']
 }
 
+function Get-PnSourceTier {
+    <#
+        The selection tier of a source: 0 = a download stack, 1 = an overflow box.
+        Anything unknown is 0 -- the retry source, a hand-written inventory, a test
+        fake -- which is exactly the ordering every deployment had before tiers.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Name)
+    if (-not $Config.ContainsKey('Sources')) { return 0 }
+    foreach ($s in @($Config['Sources'])) {
+        if ($null -eq $s) { continue }
+        if ([string]$s['Name'] -ne $Name) { continue }
+        if ($s.ContainsKey('Tier') -and $null -ne $s['Tier']) { return [int]$s['Tier'] }
+        return 0
+    }
+    return 0
+}
+
 function Get-PnDestinationPath {
     <#
         Where albums ship to. Under Destination in a fleet config, at the top level in a
