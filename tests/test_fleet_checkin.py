@@ -972,5 +972,62 @@ class TestInstanceIdIsNotPublished(_APIFixture):
         self.assertTrue(row["has_api_key"])
 
 
+_OVERFLOW = {"host": "box.example.net", "port": 23, "user": "u123",
+             "path": "/home/overflow",
+             "host_key": "ssh-ed25519 255 SHA256:BBBB"}
+
+
+class TestM046(unittest.TestCase):
+    def test_m046_adds_the_overflow_columns_with_empty_defaults(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        migrations.run(conn)
+        cols = {r["name"]: r for r in
+                conn.execute("PRAGMA table_info(download_workers)").fetchall()}
+        for name in ("overflow_host", "overflow_user", "overflow_path",
+                     "overflow_host_key"):
+            self.assertIn(name, cols)
+            self.assertEqual(cols[name]["notnull"], 1)
+            self.assertEqual(cols[name]["dflt_value"], "''")
+        self.assertEqual(cols["overflow_port"]["notnull"], 1)
+        self.assertEqual(cols["overflow_port"]["dflt_value"], "0")
+
+
+class TestCheckinOverflow(_DBFixture):
+    def _checkin(self, instance_id="uuid-a", overflow=None):
+        return self.db.checkin_worker(
+            "stack1", instance_id=instance_id,
+            base_url="http://100.64.10.12:8265", api_key="k",
+            host_key="ssh-ed25519 255 SHA256:AAA", overflow=overflow)
+
+    def test_a_first_checkin_stores_the_overflow(self):
+        self._checkin(overflow=_OVERFLOW)
+        row = self.row()
+        self.assertEqual(row["overflow_host"], "box.example.net")
+        self.assertEqual(row["overflow_port"], 23)
+        self.assertEqual(row["overflow_user"], "u123")
+        self.assertEqual(row["overflow_path"], "/home/overflow")
+        self.assertEqual(row["overflow_host_key"],
+                         "ssh-ed25519 255 SHA256:BBBB")
+
+    def test_a_checkin_without_overflow_clears_a_stored_one(self):
+        # A check-in states everything about the stack at once. A stack that
+        # stopped declaring its box must not leave PN gathering from it on the
+        # strength of an old row.
+        self._checkin(overflow=_OVERFLOW)
+        self._checkin(overflow=None)
+        row = self.row()
+        self.assertEqual(row["overflow_host"], "")
+        self.assertEqual(row["overflow_port"], 0)
+        self.assertEqual(row["overflow_path"], "")
+
+    def test_a_refused_checkin_writes_no_overflow(self):
+        self._checkin(overflow=_OVERFLOW)
+        with self.assertRaises(db_module.WorkerIdentityConflict):
+            self._checkin(instance_id="uuid-b",
+                          overflow=dict(_OVERFLOW, host="evil.example.net"))
+        self.assertEqual(self.row()["overflow_host"], "box.example.net")
+
+
 if __name__ == "__main__":
     unittest.main()
