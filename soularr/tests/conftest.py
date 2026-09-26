@@ -429,6 +429,9 @@ def reset_state(monkeypatch, tmp_path):
     # The offloader keeps a worker thread, a status dict and latches at module
     # level; a pass started by one test must not report into the next.
     soularr.offload.reset()
+    # Seekr's acknowledgement of the overflow box gates offloading; one test's
+    # ack must not let a later test's offloader through.
+    soularr.registration._state["overflow_ack"] = False
     # The refresher's "paused, not reading the wanted list" notice is latched per
     # pause, so a test that pauses would otherwise leave it armed and silence the
     # line in every later test that pauses.

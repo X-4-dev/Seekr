@@ -672,3 +672,45 @@ class _StubBacklog:
 
     def __len__(self):
         return 0
+
+
+class TestOverflowDeclaration:
+    """Overflow offload spec section 4: the stack declares its storage box at
+    check-in, and offloads only once Seekr has said it stored it."""
+
+    def _post(self, monkeypatch, response):
+        rec = _Recorder(response)
+        monkeypatch.setattr(registration.requests, "post", rec)
+        return rec
+
+    def _box(self, monkeypatch):
+        monkeypatch.setattr(soularr, "offload_sftp_host", "box.example.net")
+        monkeypatch.setattr(soularr, "offload_sftp_user", "u123")
+        monkeypatch.setattr(soularr, "offload_path", "/home/overflow")
+        monkeypatch.setattr(soularr, "offload_host_key_fingerprint",
+                            "ssh-ed25519 255 SHA256:BBBB")
+
+    def test_the_box_is_declared_even_while_offloading_is_disabled(self, fleet_cfg, monkeypatch):
+        self._box(monkeypatch)
+        monkeypatch.setattr(soularr, "offload_enabled", False)
+        rec = self._post(monkeypatch, _FakeResponse(200, {"overflow_registered": True}))
+        registration.check_in()
+        assert rec.calls[0]["json"]["overflow"]["host"] == "box.example.net"
+
+    def test_no_box_is_declared_as_none(self, fleet_cfg, monkeypatch):
+        rec = self._post(monkeypatch, _FakeResponse(200, {}))
+        registration.check_in()
+        assert rec.calls[0]["json"]["overflow"] is None
+        assert registration.overflow_acknowledged() is False
+
+    def test_the_ack_is_recorded(self, fleet_cfg, monkeypatch):
+        self._box(monkeypatch)
+        self._post(monkeypatch, _FakeResponse(200, {"overflow_registered": True}))
+        registration.check_in()
+        assert registration.overflow_acknowledged() is True
+
+    def test_an_old_seekr_that_says_nothing_is_NOT_an_ack(self, fleet_cfg, monkeypatch):
+        self._box(monkeypatch)
+        self._post(monkeypatch, _FakeResponse(200, {"status": "ok"}))
+        registration.check_in()
+        assert registration.overflow_acknowledged() is False
