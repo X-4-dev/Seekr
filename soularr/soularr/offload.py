@@ -233,8 +233,14 @@ class SshRemote:
     def copy(self, local_dir, oid, unit, should_stop):
         """rclone copy local_dir into the box's hidden incoming dir. Raises
         RemoteError on failure or when should_stop() turns true mid-copy."""
+        # The incoming dir is keyed on the unit NAME, so every claim of that name
+        # reuses it (final review C1/C2). prepare clears a stale receipt and any
+        # sibling a failed earlier claim left; SYNC (not copy) then makes the
+        # unit's dir match this claim exactly -- resuming what is already there,
+        # deleting what is not ours any more (an album PN took meanwhile).
+        self.helper("prepare", oid, unit)
         dest = f":sftp:{self.path}/{INCOMING_DIR}/{oid}/{unit}"
-        argv = ["rclone", "copy", local_dir, dest, "--transfers", "4",
+        argv = ["rclone", "sync", local_dir, dest, "--transfers", "4",
                 "--retries", "3", "--low-level-retries", "10",
                 "--stats", "0", "--log-level", "NOTICE"]
         env = dict(os.environ,
@@ -448,6 +454,13 @@ def _free_name(path):
     raise OSError(f"no free name for {path} after {_MAX_SUFFIX} tries")
 
 
+def _holds_files(path):
+    for _dirpath, _dirnames, filenames in os.walk(path):
+        if filenames:
+            return True
+    return False
+
+
 def _has_files(path):
     return any(e.is_file(follow_symlinks=False) for e in os.scandir(path))
 
@@ -518,6 +531,12 @@ def move_unit(remote, unit, should_stop):
     if oid is None:
         return "gone"
     claimed = os.path.join(offload_dir(), oid, unit.name)
+    if not _holds_files(claimed):
+        # PN emptied it between our listing and our claim (final review I3). An
+        # empty unit copies nothing and finalizes nothing -- claimed, it would be
+        # stuck for ever. Hand the shell back; PN's sweep removes it.
+        restore(oid)
+        return "gone"
     try:
         _write_state(oid, unit.name, "copying")
         remote.copy(claimed, oid, unit.name, should_stop)
@@ -726,12 +745,15 @@ def _work():
                 _invalid_logged[0] = problem
                 logger.error("offload is OFF: %s", problem)
             _set_status(state="invalid" if configured() else "off", detail=problem)
-            _last_kind[0] = "refresh"
+            # "held", not "refresh": only a HEALTHY refresh arms the immediate
+            # re-run on a pause, or an invalid/stuck offloader would ssh to the
+            # box on every 5s poll for as long as the stack is paused (review I1).
+            _last_kind[0] = "held"
             return
         _invalid_logged[0] = ""
         if stuck:
             _set_status(state="stuck")
-            _last_kind[0] = "refresh"
+            _last_kind[0] = "held"
         elif soularr.offload_enabled and soularr.disk_pause_event.is_set():
             _last_kind[0] = "move"
             run_pass(remote)
@@ -783,9 +805,15 @@ def join(timeout=None):
         worker.join(timeout)
 
 
-def shutdown(timeout=60):
+def shutdown(timeout=10):
     """Stop at the next safe point. An in-flight copy is killed and its unit
-    restored before the worker exits (move_unit's except path)."""
+    restored before the worker exits (move_unit's except path).
+
+    A SHORT wait (final review I2): cli calls this first, and the container's
+    stop grace is 60s -- waiting that long here would let Docker SIGKILL the
+    process before claims are released and the stack checks out. A worker
+    still inside a helper call or waiting on _beets_lock is simply abandoned
+    (a daemon thread); every phase it can be in is recovered by reconcile()."""
     _stop.set()
     join(timeout)
 

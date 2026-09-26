@@ -205,3 +205,27 @@ def test_status_fields_shape(valid):
     st = offload.status_fields()["offload"]
     assert st["state"] in ("off", "idle", "offloading", "overflow_full",
                            "unreachable", "stuck", "invalid")
+
+
+def test_a_stuck_or_invalid_pass_waits_the_interval_even_while_paused(valid, monkeypatch, s):
+    # Final review I1: stuck/invalid are exactly when the stack IS paused; they
+    # must not re-run ssh finalize + sweep + du on every 5s poll.
+    s.offload_enabled = True
+    s.disk_pause_event.set()
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 1)     # stuck
+    monkeypatch.setattr(offload, "make_remote", lambda: types.SimpleNamespace(
+        sweep=lambda *a: 0, held=lambda: (0, 0), free_bytes=lambda: 0))
+    assert offload.service(now=1000) is True
+    offload.join(5)
+    assert offload.status_fields()["offload"]["state"] == "stuck"
+    assert offload.service(now=1005) is False
+
+
+def test_shutdown_does_not_hold_the_stop_grace_period(monkeypatch):
+    # Final review I2: cli stops the offloader FIRST; waiting 60s there would
+    # let Docker SIGKILL the process before claims are released and the stack
+    # checks out. Crash recovery covers every phase, so the wait is short.
+    seen = {}
+    monkeypatch.setattr(offload, "join", lambda timeout=None: seen.update(t=timeout))
+    offload.shutdown()
+    assert seen["t"] is not None and seen["t"] <= 10

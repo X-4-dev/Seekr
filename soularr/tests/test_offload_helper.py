@@ -180,3 +180,29 @@ def test_held_counts_albums_and_bytes_visible_to_pn(box):
     assert lines[-1] == "OFFLOAD_OK"
     assert "ALBUMS 3" in lines
     assert int([l for l in lines if l.startswith("BYTES ")][0].split()[1]) >= 15
+
+
+# --- final review C1/C2: one incoming dir is reused by every claim of a name ---
+def test_finalize_after_a_stale_receipt_still_places_new_albums(box):
+    # C1: a lost ack left `.done` behind; the NEXT claim of the same unit must
+    # not be waved through by it, or Soularr deletes the only local copy.
+    mk(str(incoming(box, "s+1", "A") / "Old" / "01.flac"))
+    run("finalize", box, "s+1")                       # writes the receipt
+    mk(str(incoming(box, "s+1", "A") / "New" / "01.flac"))
+    assert run("finalize", box, "s+1")[-1] == "OFFLOAD_OK"
+    assert (box / "A" / "New" / "01.flac").exists()
+
+
+def test_prepare_clears_the_receipt_and_stale_siblings_but_keeps_the_unit(box):
+    # C2: leftovers from an earlier claim of the same name must not ride along.
+    mk(str(incoming(box, "s+1", "A") / "Partial" / "01.flac"))
+    mk(str(box / ".pn-incoming" / "s+1" / "OtherUnit" / "x.flac"))
+    (box / ".pn-incoming" / "s+1" / ".done").write_text("")
+    assert run("prepare", box, "s+1", "A")[-1] == "OFFLOAD_OK"
+    assert sorted(os.listdir(box / ".pn-incoming" / "s+1")) == ["A"]
+    assert (incoming(box, "s+1", "A") / "Partial" / "01.flac").exists()  # resume
+
+
+def test_prepare_creates_the_incoming_dir(box):
+    assert run("prepare", box, "s+2", "B")[-1] == "OFFLOAD_OK"
+    assert (box / ".pn-incoming" / "s+2").is_dir()

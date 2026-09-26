@@ -79,6 +79,10 @@ def test_a_timeout_is_a_remote_error():
         _remote(run=run).free_bytes()
 
 
+def _ok_run(argv, **kw):
+    return types.SimpleNamespace(stdout=b"OFFLOAD_OK\n", stderr=b"", returncode=0)
+
+
 class _Proc:
     def __init__(self, polls, rc):
         self._polls, self.returncode, self.terminated = polls, None, False
@@ -109,9 +113,11 @@ def test_copy_runs_rclone_into_the_hidden_incoming_dir():
         seen["argv"], seen["env"] = argv, kw["env"]
         return _Proc(polls=1, rc=0)
 
-    _remote(popen=popen).copy("/c/.pn-offload/s+1/Björk", "s+1", "Björk",
-                              lambda: False)
-    assert seen["argv"][:3] == ["rclone", "copy", "/c/.pn-offload/s+1/Björk"]
+    _remote(run=_ok_run, popen=popen).copy("/c/.pn-offload/s+1/Björk", "s+1", "Björk",
+                                           lambda: False)
+    # SYNC, not copy (final review C2): files a failed earlier claim of the same
+    # name left in the incoming dir must not be published with this one.
+    assert seen["argv"][:3] == ["rclone", "sync", "/c/.pn-offload/s+1/Björk"]
     assert seen["argv"][3] == ":sftp:/home/overflow/.pn-incoming/s+1/Björk"
     assert seen["env"]["RCLONE_SFTP_HOST"] == "box.example.net"
     assert seen["env"]["RCLONE_SFTP_KNOWN_HOSTS_FILE"] == "/k/kh"
@@ -119,14 +125,14 @@ def test_copy_runs_rclone_into_the_hidden_incoming_dir():
 
 def test_a_failed_copy_raises():
     with pytest.raises(offload.RemoteError, match="rclone exited 1"):
-        _remote(popen=lambda argv, **kw: _Proc(polls=0, rc=1)).copy(
+        _remote(run=_ok_run, popen=lambda argv, **kw: _Proc(polls=0, rc=1)).copy(
             "/x", "s+1", "U", lambda: False)
 
 
 def test_a_copy_stops_when_asked():
     proc = _Proc(polls=10**6, rc=0)
     with pytest.raises(offload.RemoteError, match="stopped"):
-        _remote(popen=lambda argv, **kw: proc).copy("/x", "s+1", "U", lambda: True)
+        _remote(run=_ok_run, popen=lambda argv, **kw: proc).copy("/x", "s+1", "U", lambda: True)
     assert proc.terminated
 
 
@@ -207,4 +213,21 @@ def test_a_known_hosts_type_mismatch_names_the_fix():
         return Proc(polls=0, rc=1)
 
     with pytest.raises(offload.RemoteError, match="every host key"):
-        _remote(popen=popen).copy("/x", "s+1", "U", lambda: False)
+        _remote(run=_ok_run, popen=popen).copy("/x", "s+1", "U", lambda: False)
+
+
+def test_copy_prepares_the_incoming_dir_before_rclone_runs():
+    order = []
+
+    def run(argv, **kw):
+        order.append(("helper", argv[-1]))
+        return types.SimpleNamespace(stdout=b"OFFLOAD_OK\n", stderr=b"", returncode=0)
+
+    def popen(argv, **kw):
+        order.append(("rclone", argv[1]))
+        return _Proc(polls=0, rc=0)
+
+    _remote(run=run, popen=popen).copy("/x", "s+1", "Guns N' Roses", lambda: False)
+    assert order[0][0] == "helper" and order[0][1].startswith("bash -s -- prepare ")
+    assert "'s+1'" in order[0][1] or " s+1 " in order[0][1]
+    assert order[1] == ("rclone", "sync")

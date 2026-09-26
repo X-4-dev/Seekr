@@ -61,11 +61,29 @@ case "$cmd" in
     fi
     ok ;;
 
+  prepare)
+    # Before every copy. The incoming dir is keyed on the unit NAME, so it is
+    # reused by every claim of that name: a receipt a lost ack left behind, or
+    # a sibling a failed copy left, must not ride along with THIS claim. The
+    # unit's own dir is kept so an interrupted copy resumes; rclone sync then
+    # makes it match the local unit exactly.
+    oid="${3:-}"; unit="${4:-}"
+    [ -n "$oid" ] && [ -n "$unit" ] || err "usage: prepare ROOT ID UNIT"
+    d="$inc/$oid"
+    mkdir -p -- "$d" || err "cannot create $d"
+    while IFS= read -r -d '' e; do
+        [ "${e##*/}" = "$unit" ] && continue
+        rm -rf -- "$e" || err "cannot clear $e"
+    done < <(find "$d" -mindepth 1 -maxdepth 1 -print0)
+    ok ;;
+
   finalize)
+    # NO short-circuit on an existing receipt: a stale one must never wave
+    # through a claim whose albums were never placed. Idempotent anyway --
+    # placed albums leave the incoming dir.
     oid="${3:-}"; [ -n "$oid" ] || err "no id"
     d="$inc/$oid"
     [ -d "$d" ] || err "nothing to finalize for $oid"
-    [ -e "$d/.done" ] && ok
     while IFS= read -r -d '' unitdir; do
         unit="${unitdir##*/}"
         if has_files "$unitdir"; then

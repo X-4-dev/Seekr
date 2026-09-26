@@ -159,3 +159,16 @@ def test_unit_ids_are_stable_and_prefixed(s):
     a = offload.unit_id("Björk")
     assert a == offload.unit_id("Björk")
     assert a.startswith("stack1+") and len(a.split("+")[1]) == 12
+
+
+def test_a_unit_pn_emptied_before_the_claim_is_gone_not_stuck(stack):
+    # Final review I3: PN claims every album out of Artist/ between our listing
+    # and our claim, leaving an empty shell (PN sweeps shells later). Claiming
+    # it would copy nothing, finalize would find nothing, and the claim would be
+    # stuck for ever.
+    unit = _album(stack, "Artist", "Album")
+    shutil.rmtree(stack / "completed" / "Artist" / "Album")
+    box = FakeBox(str(stack / "box"))
+    assert offload.move_unit(box, unit, _never) == "gone"
+    assert box.calls == []
+    assert os.listdir(offload.offload_dir()) == []
