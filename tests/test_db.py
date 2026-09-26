@@ -3292,19 +3292,24 @@ class PlannerStatsTest(_DBFixture):
                 " 'now')",
                 [(a, t, t, y, o) for a, t, y, o in rows])
 
-    def _plan_of_owned_only_fetch(self) -> str:
+    def _plan_of_owned_only_fetch(self, db: Database | None = None) -> str:
         """The plan of the SQL get_albums_for_artist(owned_only=True) really
         runs -- captured, never copied, so a reworded query is still tested."""
+        db = db or self.db
         seen = []
-        conn = self.db._connect()
+        conn = db._connect()
         conn.set_trace_callback(seen.append)
         try:
-            self.db.get_albums_for_artist(3, owned_only=True)
+            db.get_albums_for_artist(3, owned_only=True)
         finally:
             conn.set_trace_callback(None)
         sql = next(s for s in seen if "FROM albums" in s)
+        # A fresh text each time: sqlite3 caches statements by text, and a
+        # cached EXPLAIN keeps the plan it was prepared with -- it starts no
+        # transaction, so it never notices a schema (and statistics) reload.
+        self._explained = getattr(self, "_explained", 0) + 1
         return " / ".join(r[3] for r in conn.execute(
-            "EXPLAIN QUERY PLAN " + sql))
+            f"EXPLAIN QUERY PLAN {sql} /* {self._explained} */"))
 
     def test_without_stats_the_owned_index_is_chosen(self):
         # The trap, pinned: if this starts failing, SQLite's defaults changed
@@ -3335,12 +3340,9 @@ class PlannerStatsTest(_DBFixture):
             with self.assertRaises(RuntimeError):
                 self.db.refresh_planner_stats()
 
-    def test_a_failed_restatement_keeps_the_previous_statistics(self):
-        # ANALYZE commits on its own in the legacy transaction mode; a
-        # restatement failing after it must not leave the sample -- 600x
-        # wrong on `owned` -- as the statistics. Previous statistics under
-        # which the owned index looks perfect, so a plan shows which set this
-        # connection holds: the failed ANALYZE loaded its sample into it.
+    def _install_owned_favouring_stats(self) -> None:
+        """Statistics under which the owned index looks perfect, so a plan
+        shows which set a connection holds."""
         with self.db._tx() as conn:
             conn.execute("ANALYZE")
             conn.execute("DELETE FROM sqlite_stat1")
@@ -3350,11 +3352,43 @@ class PlannerStatsTest(_DBFixture):
                  "2400 2400 2400 2400"),
             ])
             conn.execute("ANALYZE sqlite_schema")
+
+    def test_a_failed_restatement_keeps_the_previous_statistics(self):
+        # ANALYZE commits on its own in the legacy transaction mode; a
+        # restatement failing after it must not leave the sample -- 600x
+        # wrong on `owned` -- as the statistics. The failed ANALYZE loaded
+        # its sample into this connection, so the plan must show the old set.
+        self._install_owned_favouring_stats()
         before = self._stat1_elsewhere()
         self._refresh_with_failing_restatement()
         self.assertEqual(self._stat1_elsewhere(), before)
         self.assertIn("idx_albums_owned_release_key",
                       self._plan_of_owned_only_fetch())
+
+    def test_connections_already_open_plan_with_the_new_statistics(self):
+        # Every thread caches a connection, and SQLite reloads statistics
+        # only with the schema: without the refresh's schema change, one
+        # opened before it plans on the old statistics until it is closed.
+        # Over EXISTING statistics: the first ANALYZE creates sqlite_stat1,
+        # a schema change of its own, and would hide the missing one.
+        self._install_owned_favouring_stats()
+        other = Database(str(self.db_path))
+        try:
+            self.assertIn("idx_albums_owned_release_key",
+                          self._plan_of_owned_only_fetch(other))
+            self.db.refresh_planner_stats()
+            plan = self._plan_of_owned_only_fetch(other)
+            self.assertIn("idx_albums_artist_owned_monitored", plan)
+            self.assertNotIn("idx_albums_owned_release_key", plan)
+        finally:
+            other.close()
+
+    def test_the_refresh_leaves_no_trace_in_the_schema(self):
+        self.db.refresh_planner_stats()
+        with self.db._ro() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE name = '_planner_stats_reload'").fetchone())
 
     def test_a_failed_first_refresh_leaves_no_statistics_loaded(self):
         # Nor may the failed ANALYZE's sample stay loaded in this connection.
@@ -3533,3 +3567,175 @@ class WantedQueueUnderStartupStatsTest(_DBFixture):
                 self.assertTrue(statements)
                 for sql in statements:
                     self.assertNotIn("INDEXED BY", sql)
+
+
+class PlannerStatsGrowthTest(_DBFixture):
+    """Database.planner_stats_outgrown / refresh_planner_stats_if_outgrown.
+
+    Statistics are gathered at startup. A restart early in an import leaves
+    statistics of an almost empty library in force while it grows: on the
+    production snapshot, SQLite 3.46 then put 25k artists on the outside of
+    the claim (4-5 s a call, holding the write lock), and 43 statement shapes
+    went past seconds. The startup here is one artist with 20 albums, all
+    wanted; the import grows it to 120 artists, 12,000 albums.
+    """
+
+    _statements_of = WantedQueueUnderStartupStatsTest._statements_of
+    _plans_of = WantedQueueUnderStartupStatsTest._plans_of
+    _assert_whole_queue_plans = (
+        WantedQueueUnderStartupStatsTest._assert_whole_queue_plans)
+
+    def setUp(self):
+        super().setUp()
+        self._add_artist_albums(1, range(20), wanted=True)
+        self.db.refresh_planner_stats()
+
+    def _add_artist_albums(self, artist: int, numbers, *, wanted=False):
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO artists (id, source, source_artist_id,"
+                " name, normalized_name, monitor_mode, added_at)"
+                " VALUES (?, 'musicbrainz', ?, ?, ?, 'all', 'now')",
+                (artist, str(artist), f"A{artist}", f"a{artist}"))
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, year,"
+                " release_type, owned, monitored, wanted, source,"
+                " source_priority, added_at) VALUES (?, ?, ?, 2000, 'Album',"
+                " 0, 1, ?, 'musicbrainz', 0, 'now')",
+                [(artist, f"T{artist}-{n}", f"t{artist}-{n}",
+                  1 if wanted or n == 1 and artist % 4 == 0 else 0)
+                 for n in numbers])
+
+    def _import(self):
+        for artist in range(2, 121):
+            self._add_artist_albums(artist, range(100))
+
+    def _described_rows(self, table: str) -> int:
+        # The largest first field: a partial index's counts only its rows.
+        with self.db._ro() as conn:
+            return max(int(stat.split()[0]) for (stat,) in conn.execute(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = ?", (table,)))
+
+    def test_a_library_that_outgrew_its_statistics_is_regathered(self):
+        self._import()
+        grown = self.db.refresh_planner_stats_if_outgrown()
+        self.assertIn("albums", grown)
+        self.assertEqual(self._described_rows("albums"), 20 + 119 * 100)
+
+    def test_the_queue_plans_for_the_library_it_grew_into(self):
+        self._import()
+        self.db.refresh_planner_stats_if_outgrown()
+        self._assert_whole_queue_plans("after the import")
+
+    def test_the_rows_described_are_the_tables_not_a_partial_indexes(self):
+        # idx_albums_wanted holds only the queue: its sqlite_stat1 row counts
+        # 20 albums of 3,000. Taken for the table's, 500 new albums would
+        # look like 25x growth.
+        self._add_artist_albums(2, range(2980))
+        self.db.refresh_planner_stats()
+        self.assertEqual(self.db._planner_stats_marks["albums"][2], 3000)
+        # ANALYZE happens to write the full autoindex last; nothing promises
+        # it. With the partial index's row last:
+        with self.db._tx() as conn:
+            (stat,) = conn.execute(
+                "SELECT stat FROM sqlite_stat1"
+                " WHERE idx = 'idx_albums_wanted'").fetchone()
+            self.assertEqual(stat.split()[0], "20")
+            conn.execute(
+                "DELETE FROM sqlite_stat1 WHERE idx = 'idx_albums_wanted'")
+            conn.execute("INSERT INTO sqlite_stat1 VALUES"
+                         " ('albums', 'idx_albums_wanted', ?)", (stat,))
+            self.assertEqual(
+                Database._planner_stats_marks_of(conn)["albums"][2], 3000)
+
+    def test_growth_under_the_row_floor_is_not_enough(self):
+        # 20 -> 520 albums is 26x, but not _STATS_GROWTH_MIN_ROWS more rows.
+        self._add_artist_albums(1, range(20, 520))
+        self.assertEqual(self.db.refresh_planner_stats_if_outgrown(), [])
+        self.assertEqual(self._described_rows("albums"), 20)
+
+    def test_churn_is_not_growth_and_is_counted_once(self):
+        # Rows inserted and deleted again, as claims are, raise the rowid
+        # high-water mark without growing the table. The newest survives, so
+        # the mark stays up.
+        self._add_artist_albums(1, range(1000, 4000))
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM albums WHERE title LIKE 'T1-%'"
+                         " AND CAST(substr(title, 4) AS INTEGER)"
+                         " BETWEEN 1000 AND 3998")
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.assertEqual(self.db.refresh_planner_stats_if_outgrown(), [])
+        finally:
+            conn.set_trace_callback(None)
+        self.assertTrue([s for s in seen if 'count(*) FROM "albums"' in s])
+        self.assertEqual(self._described_rows("albums"), 20)
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.assertEqual(self.db.refresh_planner_stats_if_outgrown(), [])
+        finally:
+            conn.set_trace_callback(None)
+        self.assertFalse([s for s in seen if "count(*)" in s], seen)
+
+    def test_a_process_whose_startup_refresh_failed_gathers_them(self):
+        fresh = Database(str(self.db_path))
+        try:
+            self.assertEqual(fresh.refresh_planner_stats_if_outgrown(),
+                             ["(never gathered)"])
+            self.assertTrue(fresh._planner_stats_marks)
+        finally:
+            fresh.close()
+
+
+class PlannerStatsLoopTest(_DBFixture):
+    """main._planner_stats_once: the background check's body."""
+
+    def test_it_refreshes_what_outgrew_its_statistics(self):
+        import main
+        self.db.refresh_planner_stats()
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO artists (id, source, source_artist_id, name,"
+                " normalized_name, monitor_mode, added_at)"
+                " VALUES (1, 'musicbrainz', '1', 'A', 'a', 'all', 'now')")
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, year,"
+                " release_type, owned, monitored, wanted, source,"
+                " source_priority, added_at) VALUES (1, ?, ?, 2000, 'Album',"
+                " 0, 1, 0, 'musicbrainz', 0, 'now')",
+                [(f"T{n}", f"t{n}") for n in range(1500)])
+        saved, main.db = main.db, self.db
+        try:
+            self.assertIn("albums", main._planner_stats_once())
+        finally:
+            main.db = saved
+
+    def test_it_survives_a_db_error(self):
+        # A background thread that raises dies, and the check with it, for
+        # the life of the process.
+        import main
+
+        class Boom:
+            def refresh_planner_stats_if_outgrown(self):
+                raise sqlite3.OperationalError("database is locked")
+
+        saved, main.db = main.db, Boom()
+        try:
+            self.assertEqual(main._planner_stats_once(), [])
+        finally:
+            main.db = saved
+
+    def test_the_loop_stops_promptly_when_signalled(self):
+        import threading
+
+        import main
+        main._planner_stats_stop.clear()
+        thread = threading.Thread(target=main._planner_stats_loop, daemon=True)
+        thread.start()
+        main._planner_stats_stop.set()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())

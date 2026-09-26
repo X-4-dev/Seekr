@@ -578,6 +578,10 @@ class Database:
         # while this process wasn't running.
         self._artist_genres_gen = 0
         self._artist_genres_built = -1
+        # Per table, as of the last refresh_planner_stats: (max rowid seen,
+        # rows at that rowid, rows the statistics describe). See
+        # planner_stats_outgrown.
+        self._planner_stats_marks: dict[str, tuple[int, int, int]] = {}
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -743,13 +747,21 @@ class Database:
 
         Run at every startup, not once in a migration: a new install
         migrates an empty database, and statistics gathered then describe
-        nothing; the library grows into the trap afterwards.
+        nothing; the library grows into the trap afterwards. Startup alone
+        is not enough either -- see planner_stats_outgrown.
 
         The sample is corrected for _FLAG_LED_INDEXES (see there), then
         reloaded: ANALYZE loads what it wrote, not a later edit, and
-        `ANALYZE sqlite_schema` is SQLite's documented reload. Connections
-        opened before this keep the old statistics; at startup there are none
-        but this thread's.
+        `ANALYZE sqlite_schema` is SQLite's documented reload.
+
+        Other connections -- every thread caches one -- never see a new
+        sqlite_stat1 by themselves: SQLite loads statistics with the schema,
+        and reloads them only when the schema changes. So the refresh makes
+        one: an empty table created and dropped, which moves the schema
+        cookie, and each connection reloads on its next statement, without
+        a lock and without disturbing a cursor it has open.
+        (`ANALYZE sqlite_schema` would not do: it takes the write lock, so a
+        reader would wait out busy_timeout behind any writer.)
 
         All or nothing, in one savepoint: the legacy transaction mode opens
         no transaction for ANALYZE, which would commit on its own, and a
@@ -764,6 +776,8 @@ class Database:
                 conn.execute("ANALYZE")
                 for index in self._FLAG_LED_INDEXES:
                     self._restate_flag_led_index(conn, index)
+                conn.execute("CREATE TABLE _planner_stats_reload (x)")
+                conn.execute("DROP TABLE _planner_stats_reload")
             except BaseException:
                 conn.execute("ROLLBACK TO planner_stats")
                 conn.execute("RELEASE planner_stats")
@@ -771,6 +785,90 @@ class Database:
                 raise
             conn.execute("ANALYZE sqlite_schema")
             conn.execute("RELEASE planner_stats")
+            # Still under the write lock: nothing has grown since the ANALYZE.
+            self._planner_stats_marks = self._planner_stats_marks_of(conn)
+
+    # When a table holds this many times the rows its statistics describe,
+    # they are gathered again. Measured on the production snapshot under
+    # SQLite 3.46: statistics describing a library 2-20x smaller than the
+    # real one cost at most 1.3 s (against 0.4 s) on any statement the suite
+    # runs (bar queue_tracks' similar-artist form, fragile under any drift);
+    # statistics from a near-empty one -- what a restart early in an import
+    # leaves until the next restart -- sent 43 statement shapes past seconds,
+    # many past 30 s: /wanted, the claim, the artists pages, search.
+    _STATS_GROWTH_FACTOR = 2
+    # ...and has gained at least this many rows, so a small table's normal
+    # churn is no reason to re-gather everything.
+    _STATS_GROWTH_MIN_ROWS = 1000
+
+    @staticmethod
+    def _planner_stats_marks_of(conn: sqlite3.Connection) -> dict:
+        """Per ordinary table: (max rowid, rows, rows the statistics
+        describe) as of now. The first field of a sqlite_stat1 row is the
+        rows its index holds: the table's exact count for a full index, fewer
+        for a partial one -- hence the largest. An empty table has no row."""
+        described: dict[str, int] = {}
+        for tbl, stat in conn.execute(
+                "SELECT tbl, stat FROM sqlite_stat1 WHERE stat <> ''"):
+            described[tbl] = max(described.get(tbl, 0), int(stat.split()[0]))
+        marks = {}
+        for (table,) in conn.execute(
+                "SELECT name FROM pragma_table_list"
+                " WHERE schema = 'main' AND type = 'table' AND wr = 0"
+                " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").fetchall():
+            top = conn.execute(
+                f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
+            rows = described.get(table, 0)
+            marks[table] = (top, rows, rows)
+        return marks
+
+    def planner_stats_outgrown(self) -> list[str]:
+        """Tables that now hold _STATS_GROWTH_FACTOR times the rows their
+        statistics describe (and _STATS_GROWTH_MIN_ROWS more).
+
+        Statistics are gathered at startup and describe the library as it
+        was then. A restart early in an import leaves statistics of an
+        almost empty library in force while it grows to millions of rows,
+        and SQLite 3.46 plans for the small one: one artist in the
+        statistics put 25k real artists on the outside of the claim, 4-5 s a
+        call holding the write lock.
+
+        Cheap to call every minute: rows now are estimated from the rowid
+        high-water mark (one index seek per table), and only a table the
+        estimate says has grown is counted exactly. A count that disagrees
+        -- rows inserted and deleted again, as claims are -- moves the mark
+        up instead, so the same churn is not counted twice.
+        """
+        marks = self._planner_stats_marks
+        grown = []
+        with self._ro() as conn:
+            for table, (mark, rows_at_mark, described) in list(marks.items()):
+                limit = max(described * self._STATS_GROWTH_FACTOR,
+                            described + self._STATS_GROWTH_MIN_ROWS)
+                try:
+                    top = conn.execute(
+                        f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
+                    if rows_at_mark + max(0, top - mark) < limit:
+                        continue
+                    rows = conn.execute(
+                        f'SELECT count(*) FROM "{table}"').fetchone()[0]
+                except sqlite3.OperationalError:
+                    continue  # dropped since the refresh
+                if rows >= limit:
+                    grown.append(table)
+                else:
+                    marks[table] = (top, rows, described)
+        return grown
+
+    def refresh_planner_stats_if_outgrown(self) -> list[str]:
+        """refresh_planner_stats when planner_stats_outgrown names a table,
+        or when no refresh has succeeded in this process yet (the startup one
+        failed); returns the tables that set it off, or ["(never gathered)"]."""
+        grown = (self.planner_stats_outgrown() if self._planner_stats_marks
+                 else ["(never gathered)"])
+        if grown:
+            self.refresh_planner_stats()
+        return grown
 
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
