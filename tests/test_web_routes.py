@@ -6542,6 +6542,34 @@ class RoleAccessTest(_RouteFixture):
             r = self.client.get("/ui/partials/downloader-stats")
         self.assertIn("<strong>1</strong>", r.text)
 
+    def _stats_with_totals(self, totals):
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "window": window, "totals": totals,
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+            }
+        return _fake_stats
+
+    def test_corrupt_downloads_shown_when_nonzero(self):
+        self._login("admin", "adminpass1")
+        totals = {"imported": 3, "failed": 1, "corrupt": 4, "bytes_downloaded": 1}
+        with patch.object(web.downloader, "stats", self._stats_with_totals(totals)):
+            r = self.client.get("/ui/partials/downloader-stats")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Corrupt downloads", r.text)
+        self.assertIn("<strong>4</strong>", r.text)
+
+    def test_corrupt_downloads_hidden_when_zero_or_absent(self):
+        self._login("admin", "adminpass1")
+        for totals in ({"imported": 3, "failed": 1, "corrupt": 0, "bytes_downloaded": 1},
+                       {"imported": 3, "failed": 1, "bytes_downloaded": 1}):
+            with patch.object(web.downloader, "stats", self._stats_with_totals(totals)):
+                r = self.client.get("/ui/partials/downloader-stats")
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("Corrupt downloads", r.text)
+
     def test_downloader_stats_rejects_invalid_window(self):
         self._login("admin", "adminpass1")
         seen = {}
