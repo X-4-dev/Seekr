@@ -345,6 +345,15 @@ rejection_decay_hours = None
 # again. The ban is global (that peer is skipped for every album), so without
 # decay a single bad spell wrote a peer off permanently. 0 = never decay.
 rejection_ban_decay_hours = None
+# Corrupt-file tally (audio validation, enforce mode): the mirror of the
+# rejection tally above. max_user_corruptions strikes inside
+# corruption_decay_hours ban a peer from every album for
+# corruption_ban_decay_hours. Strikes are recorded on import threads.
+max_user_corruptions = None
+corruption_decay_hours = None
+corruption_ban_decay_hours = None
+user_corruptions = {}
+user_corruptions_lock = threading.Lock()
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None
@@ -568,6 +577,8 @@ download_blocklist_lock = threading.RLock()
 _last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None
+corrupt_users_path = None
+corruptions_path = None
 chat_captcha_path = None
 folder_cache_path = None
 grab_list_file_path = None

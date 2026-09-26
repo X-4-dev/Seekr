@@ -518,7 +518,7 @@ def block_album_user(blocklist, album_id, username, threshold=1, failures=1):
 REJECTED_USER_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
-def prune_expired_bans(bans, decay_hours):
+def prune_expired_bans(bans, decay_hours, label="Rejected users"):
     """
     Returns only the auto-bans whose banned_at falls within the decay window
     (now - decay_hours). decay_hours <= 0 disables decay and keeps every ban
@@ -551,15 +551,15 @@ def prune_expired_bans(bans, decay_hours):
             expired.append(username)
     if expired:
         logger.info(
-            f"Rejected users: {len(expired)} auto-ban(s) aged out past {decay_hours}h "
+            f"{label}: {len(expired)} auto-ban(s) aged out past {decay_hours}h "
             f"— eligible for downloads again: {', '.join(sorted(expired))}"
         )
     return kept
 
 
-def load_rejected_users(file_path, decay_hours=0):
+def _load_ban_file(file_path, decay_hours, what, label):
     """
-    Load the auto-banned peers as {username: banned_at}, dropping bans that have
+    Load auto-banned peers as {username: banned_at}, dropping bans that have
     decayed past decay_hours.
 
     The on-disk format is one ``username<TAB>banned_at`` line per ban, so the file
@@ -580,13 +580,13 @@ def load_rejected_users(file_path, decay_hours=0):
     # guard.
     state, text, error = read_text_file(file_path)
     if state == UNREADABLE:
-        _mark_unread(file_path, "rejected users list")
-        logger.warning(f"Error loading rejected users: {error}")
+        _mark_unread(file_path, what)
+        logger.warning(f"Error loading the {what}: {error}")
         return {}
     _clear_unread(file_path)
     if state != OK:
         if state == CORRUPT:
-            logger.warning(f"Could not decode the rejected users list at {file_path}: {error}.")
+            logger.warning(f"Could not decode the {what} at {file_path}: {error}.")
         return {}
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     bans = {}
@@ -604,16 +604,16 @@ def load_rejected_users(file_path, decay_hours=0):
         bans[username] = banned_at
     if legacy:
         logger.info(
-            f"Rejected users: {len(legacy)} legacy permanent ban(s) stamped with the "
+            f"{label}: {len(legacy)} legacy permanent ban(s) stamped with the "
             f"current time and will now decay like any other auto-ban "
             f"({', '.join(sorted(legacy))}). Delete a line from {file_path} to "
             f"release a peer sooner."
         )
-        save_rejected_users(file_path, bans)
-    return soularr.prune_expired_bans(bans, decay_hours)
+        _save_ban_file(file_path, bans, what)
+    return soularr.prune_expired_bans(bans, decay_hours, label=label)
 
 
-def save_rejected_users(file_path, bans):
+def _save_ban_file(file_path, bans, what):
     """
     Persist auto-banned peers as ``username<TAB>banned_at`` lines.
 
@@ -621,7 +621,7 @@ def save_rejected_users(file_path, bans):
     iterable of usernames is also accepted and stamped with the current time, so a
     caller that only knows *who* to ban doesn't have to build timestamps.
     """
-    if _save_refused(file_path, "rejected users list"):
+    if _save_refused(file_path, what):
         return
     if not isinstance(bans, dict):
         now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
@@ -633,7 +633,28 @@ def save_rejected_users(file_path, bans):
     try:
         _atomic_write(file_path, _write)
     except OSError as ex:
-        logger.error(f"Error saving rejected users: {ex}")
+        logger.error(f"Error saving the {what}: {ex}")
+
+
+def load_rejected_users(file_path, decay_hours=0):
+    """Auto-banned peers (rejections) as {username: banned_at}; see _load_ban_file."""
+    return _load_ban_file(file_path, decay_hours, "rejected users list", "Rejected users")
+
+
+def load_corrupt_users(file_path, decay_hours=0):
+    """Peers banned for serving corrupt files, as {username: banned_at}. Same
+    format and guard as rejected_users.txt; decays per corruption_ban_decay_hours."""
+    return _load_ban_file(file_path, decay_hours, "corrupt users list", "Corrupt users")
+
+
+def save_rejected_users(file_path, bans):
+    """Persist auto-banned peers (rejections); see _save_ban_file."""
+    _save_ban_file(file_path, bans, "rejected users list")
+
+
+def save_corrupt_users(file_path, bans):
+    """Persist peers banned for serving corrupt files; see _save_ban_file."""
+    _save_ban_file(file_path, bans, "corrupt users list")
 
 
 REJECTION_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
@@ -666,19 +687,19 @@ def prune_old_rejections(timestamps, decay_hours):
     return kept
 
 
-def load_rejections(file_path, decay_hours):
+def _load_strike_file(file_path, decay_hours, what, label):
     """
-    Loads the persisted per-user rejection timestamps so a user's tally
+    Loads the persisted per-user strike (rejection / corruption) timestamps so a user's tally
     accumulates across runs rather than resetting each invocation, while old
     rejections outside the decay window age out. Returns {} on a missing/corrupt
     file. Each value is a list of ISO timestamps; an int value from the older
     countonly format is accepted and treated as that many rejections "now".
     """
-    data = _load_guarded_json(file_path, "rejection history")
+    data = _load_guarded_json(file_path, what)
     if data is None:
         return {}
     if not isinstance(data, dict):
-        logger.warning("Rejections file had unexpected shape; starting with no rejections.")
+        logger.warning(f"The {what} had unexpected shape; starting empty.")
         return {}
     rejections = {}
     expired = 0
@@ -688,7 +709,7 @@ def load_rejections(file_path, decay_hours):
             now = datetime.now().strftime(REJECTION_TS_FORMAT)
             value = [now] * value
         if not isinstance(value, list):
-            logger.warning(f"Ignoring malformed rejection entry for user {user!r}: {value!r}")
+            logger.warning(f"Ignoring malformed {what} entry for user {user!r}: {value!r}")
             continue
         kept = soularr.prune_old_rejections(value, decay_hours)
         if kept:
@@ -696,17 +717,88 @@ def load_rejections(file_path, decay_hours):
         elif value:
             expired += 1
     if expired:
-        logger.info(f"Rejections: aged out all entries for {expired} user(s) outside the decay window")
+        logger.info(f"{label}: aged out all entries for {expired} user(s) outside the decay window")
     return rejections
 
 
-def save_rejections(file_path, rejections):
-    if _save_refused(file_path, "rejection history"):
+def _save_strike_file(file_path, data, what):
+    if _save_refused(file_path, what):
         return
     try:
-        _atomic_write(file_path, lambda f: json.dump(rejections, f, indent=2))
+        _atomic_write(file_path, lambda f: json.dump(data, f, indent=2))
     except OSError as ex:
-        logger.error(f"Error saving rejections: {ex}")
+        logger.error(f"Error saving the {what}: {ex}")
+
+
+def load_rejections(file_path, decay_hours):
+    """Per-user rejection timestamps backing max_user_rejections."""
+    return _load_strike_file(file_path, decay_hours, "rejection history", "Rejections")
+
+
+def save_rejections(file_path, rejections):
+    _save_strike_file(file_path, rejections, "rejection history")
+
+
+def load_corruptions(file_path, decay_hours):
+    """Per-user corrupt-file strike timestamps backing max_user_corruptions."""
+    return _load_strike_file(file_path, decay_hours, "corruption history", "Corruptions")
+
+
+def save_corruptions(file_path, corruptions):
+    _save_strike_file(file_path, corruptions, "corruption history")
+
+
+def record_corrupt_peers(usernames, album_label=""):
+    """
+    Charge each peer that served a corrupt file one strike on the global corrupt
+    tally, and ban (ignored_users + corrupt_users.txt, decaying after
+    corruption_ban_decay_hours) any peer that reaches max_user_corruptions
+    strikes inside corruption_decay_hours. The same sequence as handle_rejected's
+    rejection tally (spec D4): one bad file is not proof of a bad peer; a peer
+    serving corrupt files across several albums is.
+
+    One strike per peer per call: the caller passes the peers of ONE album, so
+    two corrupt files from one peer in one album are one strike.
+
+    Runs on import threads, several at once, so the read-modify-save is under
+    user_corruptions_lock. The save is inside the lock too: json.dump with
+    indent=2 iterates in pure Python and would otherwise race a mutation.
+    """
+    peers = sorted({u for u in usernames if u})
+    if not peers:
+        return
+    where = f" ({album_label})" if album_label else ""
+    with soularr.user_corruptions_lock:
+        to_ban = []
+        for username in peers:
+            recent = soularr.prune_old_rejections(
+                soularr.user_corruptions.get(username, []), soularr.corruption_decay_hours)
+            recent.append(datetime.now().strftime(REJECTION_TS_FORMAT))
+            soularr.user_corruptions[username] = recent
+            logger.info(
+                f"User {username} served a corrupt file{where} "
+                f"({len(recent)}/{soularr.max_user_corruptions})")
+            if (len(recent) >= soularr.max_user_corruptions
+                    and username not in soularr.ignored_users):
+                to_ban.append(username)
+        soularr.save_corruptions(soularr.corruptions_path, soularr.user_corruptions)
+        if not to_ban:
+            return
+        # Reload first so a ban recorded elsewhere -- and any that has since
+        # decayed -- is reconciled, not clobbered (as handle_rejected does).
+        bans = soularr.load_corrupt_users(
+            soularr.corrupt_users_path, soularr.corruption_ban_decay_hours)
+        now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
+        decay = soularr.corruption_ban_decay_hours
+        for username in to_ban:
+            soularr.ignored_users.append(username)
+            bans[username] = now
+            logger.warning(
+                f"User {username} has been auto-added to ignored_users after "
+                f"{soularr.max_user_corruptions} corrupt download(s); "
+                + (f"the ban lifts after {decay}h" if decay and decay > 0
+                   else "the ban is permanent (corruption_ban_decay_hours = 0)"))
+        soularr.save_corrupt_users(soularr.corrupt_users_path, bans)
 
 
 def load_chat_captcha_state(file_path):
