@@ -31,6 +31,7 @@ from soularr import diskguard
 # Imported, not re-implemented: the claim rename and Soularr's own publish into
 # processed_dir must be mutually exclusive, and publish holds exactly this lock.
 from soularr.beets_import import _beets_lock
+from soularr.persistence import _atomic_write
 
 logger = logging.getLogger("soularr")
 
@@ -304,3 +305,173 @@ def target_free_bytes():
     it, plus margin_gb (spec O4)."""
     resume_gb = max(soularr.disk_resume_gb or 0, soularr.disk_headroom_gb or 0)
     return int((resume_gb + (soularr.offload_margin_gb or 0)) * _GB)
+
+
+# --------------------------------------------------------------------------- #
+# Moving one unit
+# --------------------------------------------------------------------------- #
+_MAX_SUFFIX = 20
+_status_lock = threading.Lock()
+_status = {"state": "off"}
+
+
+def _set_status(**fields):
+    with _status_lock:
+        _status.update(fields)
+
+
+def offload_dir():
+    return os.path.join(soularr.processed_dir, OFFLOAD_DIR)
+
+
+def unit_id(name):
+    """<worker_name>+<12 hex>. Derived from the unit NAME so a retry of the same
+    unit resumes into the same incoming dir. '+' is the separator because names
+    may contain '-' (PN's rule)."""
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    return f"{soularr.worker_name}+{digest}"
+
+
+def _state_path(oid):
+    # A SIBLING of the claim dir, not inside it: a unit could be called state.json.
+    return os.path.join(offload_dir(), oid + ".json")
+
+
+def _write_state(oid, unit, phase):
+    _atomic_write(_state_path(oid),
+                  lambda fh: json.dump({"id": oid, "unit": unit, "phase": phase}, fh))
+
+
+def _read_state(oid):
+    try:
+        with open(_state_path(oid), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) and data.get("unit") else None
+    except (OSError, ValueError):
+        return None
+
+
+def _discard_claim(oid):
+    try:
+        os.rmdir(os.path.join(offload_dir(), oid))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.error("offload: %s still holds files; leaving it for the operator",
+                     os.path.join(offload_dir(), oid))
+        return
+    try:
+        os.remove(_state_path(oid))
+    except FileNotFoundError:
+        pass
+
+
+def claim(unit):
+    """Rename the unit into .pn-offload/<oid>/. Returns oid, or None if it is
+    already gone (PN, or anything else, took it first). The state file is written
+    BEFORE the rename, so a crash never leaves a claimed unit without one."""
+    oid = unit_id(unit.name)
+    parent = os.path.join(offload_dir(), oid)
+    with _beets_lock:
+        if not os.path.isdir(unit.path):
+            return None
+        os.makedirs(parent, exist_ok=True)
+        _write_state(oid, unit.name, "claimed")
+        try:
+            os.rename(unit.path, os.path.join(parent, unit.name))
+        except FileNotFoundError:
+            _discard_claim(oid)
+            return None
+    return oid
+
+
+def _free_name(path):
+    for n in range(2, _MAX_SUFFIX + 1):
+        cand = f"{path} ({n})"
+        if not os.path.exists(cand):
+            return cand
+    raise OSError(f"no free name for {path} after {_MAX_SUFFIX} tries")
+
+
+def _has_files(path):
+    return any(e.is_file(follow_symlinks=False) for e in os.scandir(path))
+
+
+def restore(oid):
+    """Put a claimed unit back into processed_dir. Only ever called before
+    finalize began, so the local copy is whole. A name published meanwhile is
+    merged album by album, the same ' (n)' rule Soularr's publish uses."""
+    st = _read_state(oid)
+    if st is None:
+        logger.error("offload: cannot restore %s: its state file is unreadable", oid)
+        return
+    unit = st["unit"]
+    claimed = os.path.join(offload_dir(), oid, unit)
+    target = os.path.join(soularr.processed_dir, unit)
+    with _beets_lock:
+        if os.path.isdir(claimed):
+            if not os.path.exists(target):
+                os.rename(claimed, target)
+            elif _has_files(claimed):
+                os.rename(claimed, _free_name(target))
+            else:
+                for entry in os.listdir(claimed):
+                    dest = os.path.join(target, entry)
+                    if os.path.exists(dest):
+                        dest = _free_name(dest)
+                    os.rename(os.path.join(claimed, entry), dest)
+                os.rmdir(claimed)
+    _discard_claim(oid)
+
+
+def _delete_local(oid):
+    """Delete a claim whose unit the box holds (phase finalized)."""
+    path = os.path.join(offload_dir(), oid)
+    if os.path.isdir(path):
+        if not soularr._safe_to_delete(path):
+            logger.error("offload: refusing to delete %s", path)
+            return
+        shutil.rmtree(path)
+    try:
+        os.remove(_state_path(oid))
+    except FileNotFoundError:
+        pass
+
+
+def finish(remote, oid, unit_name):
+    """finalize -> finalized -> delete local -> ack. Idempotent, so a stuck unit
+    is simply finished again on the next pass."""
+    try:
+        remote.finalize(oid)
+    except Exception as exc:                              # noqa: BLE001
+        logger.warning("offload: finalizing %s on the box failed (%s); it stays "
+                       "claimed and is retried next pass.", unit_name, exc)
+        _set_status(state="stuck", detail=f"{unit_name}: {exc}")
+        return "stuck"
+    _write_state(oid, unit_name, "finalized")
+    _delete_local(oid)
+    try:
+        remote.ack(oid)
+    except Exception as exc:                              # noqa: BLE001
+        logger.info("offload: ack of %s failed (%s); the box keeps a receipt only",
+                    oid, exc)
+    return "moved"
+
+
+def move_unit(remote, unit, should_stop):
+    oid = claim(unit)
+    if oid is None:
+        return "gone"
+    claimed = os.path.join(offload_dir(), oid, unit.name)
+    try:
+        _write_state(oid, unit.name, "copying")
+        remote.copy(claimed, oid, unit.name, should_stop)
+    except Exception as exc:                              # noqa: BLE001
+        # COPY, NOT MOVE: the local unit is still whole, so undo is one rename.
+        logger.warning("offload: copying %s failed (%s); returning it to %s",
+                       unit.name, exc, soularr.processed_dir)
+        restore(oid)
+        return "restored"
+    # Written BEFORE finalize is called: from here on, never restore locally.
+    _write_state(oid, unit.name, "finalizing")
+    return finish(remote, oid, unit.name)
