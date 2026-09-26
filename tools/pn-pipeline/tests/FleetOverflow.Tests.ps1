@@ -73,6 +73,32 @@ Describe 'New-PnFleetResult builds overflow sources' {
         $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvKey 'ssh-ed25519 255 BOXKEY'))
         @($r.Sources | Where-Object { $_.Tier -eq 1 })[0].SshHostKeyFingerprint | Should -Be 'ssh-ed25519 255 BOXKEY'
     }
+    It 'never hands an overflow host PN''s password or a saved session' {
+        # Final review I4: the host is the STACK's choice. A password would be sent
+        # to it, and a WinSCP saved session would silently replace it altogether.
+        $cfg = $script:Cfg.Clone()
+        $cfg['SshPassword'] = 'pn-secret'
+        $cfg['DownloadSession'] = 'saved-session'
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; w = @((New-Row -Name 'stack1' -OvHost 'box.example.net')) } {
+            param($c, $w) New-PnFleetResult -Config $c -Workers $w -Ok $true -FromCache $false -FailureReason ''
+        }
+        $ov = @($r.Sources | Where-Object { $_.Tier -eq 1 })[0]
+        $ov.ContainsKey('SshPassword') | Should -BeFalse
+        $ov.ContainsKey('DownloadSession') | Should -BeFalse
+        $ov.SshKeyPath | Should -Be 'C:\pn\key.ppk'
+    }
+    It 'skips an overflow box when PN has no key of its own to offer it' {
+        # A DownloadSession-only config: the session cannot be used for a host the
+        # stack chose, and a source with no credentials would fail the transfer
+        # set's up-front validation and stop the watcher.
+        $cfg = $script:Cfg.Clone()
+        $cfg.Remove('SshKeyPath')
+        $cfg['DownloadSession'] = 'saved-session'
+        $r = InModuleScope PnPipeline -Parameters @{ c = $cfg; w = @((New-Row -Name 'stack1' -OvHost 'box.example.net')) } {
+            param($c, $w) New-PnFleetResult -Config $c -Workers $w -Ok $true -FromCache $false -FailureReason ''
+        }
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
     It 'gives stack sources tier 0' {
         $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net'))
         @($r.Sources | Where-Object { $_.Name -eq 'stack1' })[0].Tier | Should -Be 0

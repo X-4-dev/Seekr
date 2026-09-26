@@ -363,13 +363,30 @@ function New-PnFleetResult {
         $port = 0
         if ($null -ne $w.overflow_port) { $port = [int]$w.overflow_port }
         if ($port -gt 0) { $source['SshPort'] = $port }
-        # Everything else -- SshKeyPath above all -- is PN's own (spec O9).
+        # Everything else -- SshKeyPath above all -- is PN's own (spec O9). EXCEPT
+        # two keys, because the host is the STACK's choice (final review I4): a
+        # password would be sent to it, and a WinSCP saved session would replace
+        # the host altogether.
         foreach ($k in $script:PnConnectionKeys) {
+            if (@('SshPassword', 'DownloadSession') -contains $k) { continue }
             if (-not $source.ContainsKey($k) -and $Config.ContainsKey($k)) {
                 $source[$k] = $Config[$k]
             }
         }
         $source = Merge-PnSourceOverride -Config $Config -Source $source
+
+        # No key of PN's own to offer (a DownloadSession-only config, whose session
+        # cannot serve a host the stack chose): skip the box, loudly. A source with
+        # no credentials would fail New-PnTransferSet's up-front validation and
+        # stop the watcher over one stack's declaration.
+        if ([string]::IsNullOrWhiteSpace([string]$source['SshKeyPath']) -and
+            [string]::IsNullOrWhiteSpace([string]$source['SshPassword'])) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message (
+                "overflow box of '$wname' ($ovHost) cannot be gathered from: this " +
+                "config has no SshKeyPath to offer it. Set SshKeyPath, or a Sources " +
+                "override for '$name'.")
+            continue
+        }
 
         $seen[$name.ToLowerInvariant()] = $true
         [void]$sources.Add($source)
