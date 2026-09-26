@@ -1,0 +1,207 @@
+"""The pass: target, caps, box full, unreachable; service gating; validation."""
+import base64
+import hashlib
+import os
+import threading
+import types
+
+import pytest
+
+from soularr import offload
+
+
+@pytest.fixture(autouse=True)
+def _no_thread_outlives_a_test():
+    yield
+    offload.join(5)
+
+
+class Box:
+    """A fake box whose copy frees local space by the unit's size."""
+    def __init__(self, free, disk, fail=None, free_after=None):
+        self.free, self.disk, self.fail = free, disk, fail or set()
+        self.free_after = list(free_after or [])
+        self.moved = []
+
+    def free_bytes(self):
+        if "df" in self.fail:
+            raise offload.RemoteError("unreachable")
+        if self.free_after:
+            self.free = self.free_after.pop(0)
+        return self.free
+
+    def copy(self, local_dir, oid, unit, should_stop):
+        size = sum(os.path.getsize(os.path.join(d, f))
+                   for d, _, fs in os.walk(local_dir) for f in fs)
+        self.disk["free"] += size
+        self.moved.append(unit)
+
+    def finalize(self, oid):
+        return []
+
+    def ack(self, oid):
+        pass
+
+    def held(self):
+        return (len(self.moved), 0)
+
+    def sweep(self, prefix, keep, age):
+        return 0
+
+
+@pytest.fixture
+def stack(s, tmp_path, monkeypatch):
+    s.processed_dir = str(tmp_path / "completed")
+    s.slskd_download_dir = str(tmp_path)
+    s.worker_name = "stack1"
+    s.disk_headroom_gb, s.disk_resume_gb = 1, 1
+    s.offload_margin_gb = 0
+    s.offload_max_gb_per_pass = 25
+    s.offload_remote_min_free_gb = 0
+    os.makedirs(s.processed_dir)
+    disk = {"free": 0}
+    monkeypatch.setattr(offload.diskguard, "disk_free_bytes", lambda p: disk["free"])
+    # The target is in GB; make each test unit "1GB" by scaling the GB constant.
+    monkeypatch.setattr(offload, "_GB", 100)
+    return types.SimpleNamespace(root=tmp_path, disk=disk)
+
+
+def _unit(stack, name, size, age):
+    d = stack.root / "completed" / name / "A"
+    d.mkdir(parents=True)
+    (d / "01.flac").write_bytes(b"x" * size)
+    t = 1_000_000 + age
+    for p in (d / "01.flac", d, stack.root / "completed" / name):
+        os.utime(p, (t, t))
+
+
+def test_moves_newest_first_until_the_target_is_reached(stack):
+    _unit(stack, "Oldest", 100, 1)
+    _unit(stack, "Middle", 100, 2)
+    _unit(stack, "Newest", 100, 3)
+    stack.disk["free"] = 0          # target = (1 + 0) * 100 = 100 bytes
+    box = Box(free=10**9, disk=stack.disk)
+    offload.run_pass(box)
+    assert box.moved == ["Newest"]
+    assert offload.status_fields()["offload"]["state"] == "idle"
+
+
+def test_stops_at_the_per_pass_cap(stack, s):
+    s.disk_resume_gb = 10           # wants 1000 bytes
+    s.offload_max_gb_per_pass = 2   # cap 200 bytes
+    for i in range(5):
+        _unit(stack, f"U{i}", 100, i)
+    box = Box(free=10**9, disk=stack.disk)
+    offload.run_pass(box)
+    assert len(box.moved) == 2
+
+
+def test_a_full_box_moves_nothing_and_says_so(stack, s):
+    s.offload_remote_min_free_gb = 50   # 5000 bytes
+    _unit(stack, "A", 100, 1)
+    box = Box(free=4000, disk=stack.disk)
+    offload.run_pass(box)
+    assert box.moved == []
+    assert offload.status_fields()["offload"]["state"] == "overflow_full"
+
+
+def test_the_box_is_re_measured_before_every_unit(stack, s):
+    # Another stack sharing the box fills it mid-pass.
+    s.disk_resume_gb = 10
+    s.offload_remote_min_free_gb = 1    # 100 bytes
+    for i in range(3):
+        _unit(stack, f"U{i}", 100, i)
+    box = Box(free=10**6, disk=stack.disk, free_after=[10**6, 50])
+    offload.run_pass(box)
+    assert len(box.moved) == 1
+    assert offload.status_fields()["offload"]["state"] == "overflow_full"
+
+
+def test_an_unreachable_box_is_reported(stack):
+    _unit(stack, "A", 100, 1)
+    offload.run_pass(Box(free=0, disk=stack.disk, fail={"df"}))
+    st = offload.status_fields()["offload"]
+    assert st["state"] == "unreachable" and "unreachable" in st["detail"]
+
+
+# --- validation --------------------------------------------------------------
+@pytest.fixture
+def valid(s, tmp_path, monkeypatch):
+    blob = b"\x00\x00\x00\x0bssh-ed25519" + bytes(32)
+    kh = tmp_path / "kh"
+    kh.write_text(f"box ssh-ed25519 {base64.b64encode(blob).decode()}\n")
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    s.offload_sftp_host, s.offload_sftp_user = "box", "u"
+    s.offload_sftp_key_file, s.offload_known_hosts_file = str(tmp_path / "id"), str(kh)
+    s.offload_host_key_fingerprint = f"ssh-ed25519 255 SHA256:{digest}"
+    s.offload_path = "/home/overflow"
+    s.processed_dir = str(tmp_path / "completed")
+    s.slskd_download_dir = str(tmp_path)
+    os.makedirs(s.processed_dir)
+    s.disk_headroom_gb = 10
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: True)
+    return s
+
+
+def test_a_valid_configuration_validates(valid):
+    assert offload.validate() == ""
+
+
+def test_validation_names_each_cause(valid):
+    valid.disk_headroom_gb = 0
+    assert "disk_headroom_gb" in offload.validate()
+    valid.disk_headroom_gb = 10
+    valid.offload_host_key_fingerprint = "ssh-ed25519 255 SHA256:WRONG"
+    assert "known_hosts" in offload.validate()
+
+
+def test_no_ack_from_seekr_means_no_offload(valid, monkeypatch):
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: False)
+    assert "acknowledge" in offload.validate()
+
+
+def test_different_devices_are_refused(valid, monkeypatch):
+    monkeypatch.setattr(offload, "_same_device", lambda a, b: False)
+    assert "device" in offload.validate()
+
+
+# --- service -----------------------------------------------------------------
+def test_service_does_nothing_when_unconfigured_and_nothing_is_left(s, tmp_path):
+    s.processed_dir = str(tmp_path)
+    assert offload.service(now=1000) is False
+
+
+def test_service_runs_one_pass_at_a_time_and_respects_the_interval(valid, monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(offload, "_work", lambda: gate.wait(5))
+    assert offload.service(now=1000) is True
+    assert offload.service(now=1001) is False        # still running
+    gate.set()
+    offload.join(5)
+    assert offload.service(now=1002) is False        # inside retry_interval
+    assert offload.service(now=1000 + 600) is True
+    offload.join(5)
+
+
+def test_a_pause_after_a_refresh_starts_a_pass_at_once(valid, monkeypatch, s):
+    s.offload_enabled = True
+    monkeypatch.setattr(offload, "_work", lambda: None)
+    offload.service(now=1000)
+    offload.join(5)
+    offload._last_kind[0] = "refresh"
+    s.disk_pause_event.set()
+    assert offload.service(now=1001) is True
+    offload.join(5)
+
+
+def test_declaration_is_sent_even_while_disabled(valid):
+    valid.offload_enabled = False
+    d = offload.declaration()
+    assert d == {"host": "box", "port": 22, "user": "u", "path": "/home/overflow",
+                 "host_key": valid.offload_host_key_fingerprint}
+
+
+def test_status_fields_shape(valid):
+    st = offload.status_fields()["offload"]
+    assert st["state"] in ("off", "idle", "offloading", "overflow_full",
+                           "unreachable", "stuck", "invalid")

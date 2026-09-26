@@ -475,3 +475,266 @@ def move_unit(remote, unit, should_stop):
     # Written BEFORE finalize is called: from here on, never restore locally.
     _write_state(oid, unit.name, "finalizing")
     return finish(remote, oid, unit.name)
+
+
+# --------------------------------------------------------------------------- #
+# Validation, status, the pass, service
+# --------------------------------------------------------------------------- #
+_lock = threading.Lock()
+_worker = None
+_last_pass_at = None
+_last_kind = ["refresh"]          # list: mutated by the worker thread
+_stop = threading.Event()
+_full_logged = [False]
+_invalid_logged = [""]
+
+
+def reset():
+    """A new process's state (test hook)."""
+    global _worker, _last_pass_at
+    with _lock:
+        _worker = None
+        _last_pass_at = None
+    _last_kind[0] = "refresh"
+    _stop.clear()
+    _full_logged[0] = False
+    _invalid_logged[0] = ""
+    _oversize_logged.clear()
+    with _status_lock:
+        _status.clear()
+        _status["state"] = "off"
+
+
+def configured():
+    return bool(soularr.offload_sftp_host)
+
+
+def declaration():
+    """What check-in declares to Seekr. Sent whenever a host is configured,
+    REGARDLESS of `enabled`, so a retired box keeps being drained by PN."""
+    if not configured():
+        return None
+    return {"host": soularr.offload_sftp_host,
+            "port": int(soularr.offload_sftp_port or 22),
+            "user": soularr.offload_sftp_user or "",
+            "path": soularr.offload_path or "",
+            "host_key": soularr.offload_host_key_fingerprint or ""}
+
+
+def _overflow_acknowledged():
+    return soularr.registration.overflow_acknowledged()
+
+
+def _same_device(a, b):
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
+def validate():
+    """'' when offloading may run, else the reason, naming the fix. Fail-closed."""
+    if not configured():
+        return "no [Offload] sftp_host"
+    for key in ("sftp_user", "sftp_key_file", "known_hosts_file",
+                "host_key_fingerprint", "path"):
+        if not getattr(soularr, "offload_" + key):
+            return f"[Offload] {key} is not set"
+    if not normalise_path(soularr.offload_path).startswith("/"):
+        return "[Offload] path must be absolute"
+    if not soularr.processed_dir:
+        return "[Slskd] processed_dir is not set; there is nothing to offload from"
+    if (soularr.disk_headroom_gb or 0) <= 0:
+        return ("[Download Settings] disk_headroom_gb is 0, so there is no disk "
+                "pause and nothing would ever start a pass")
+    try:
+        if not _same_device(soularr.processed_dir, soularr.slskd_download_dir):
+            return ("processed_dir and download_dir are on different devices; "
+                    "freeing one would not move the free space the gate measures")
+    except OSError as exc:
+        return f"cannot stat processed_dir/download_dir: {exc}"
+    try:
+        pinned = known_hosts_digests(soularr.offload_known_hosts_file)
+    except OSError as exc:
+        return f"cannot read [Offload] known_hosts_file: {exc}"
+    if fingerprint_digest(soularr.offload_host_key_fingerprint) not in pinned:
+        return ("[Offload] host_key_fingerprint does not match any key in "
+                "known_hosts_file; Soularr and PN would pin different machines")
+    if not _overflow_acknowledged():
+        return ("Seekr has not acknowledged this stack's overflow box at check-in "
+                "(an older Seekr, or this stack has not joined the fleet); PN "
+                "could not see anything moved there")
+    return ""
+
+
+def make_remote():
+    return SshRemote(host=soularr.offload_sftp_host, port=soularr.offload_sftp_port,
+                     user=soularr.offload_sftp_user,
+                     key_file=soularr.offload_sftp_key_file,
+                     known_hosts_file=soularr.offload_known_hosts_file,
+                     path=soularr.offload_path)
+
+
+def status_fields():
+    """Merged into the drivers' update_status calls, like disk_pause_fields."""
+    with _status_lock:
+        return {"offload": dict(_status)}
+
+
+def _stopping():
+    return _stop.is_set() or soularr.shutdown_event.is_set()
+
+
+def run_pass(remote):
+    """Move units, newest first, until free space reaches the target, the cap is
+    spent, the box has no room, or nothing else fits."""
+    target = target_free_bytes()
+    cap = int(soularr.offload_max_gb_per_pass * _GB)
+    min_free = int(soularr.offload_remote_min_free_gb * _GB)
+    units = list_units(soularr.processed_dir)
+    moved, skip = 0, set()
+    pass_target = None
+    while not _stopping():
+        free = diskguard.disk_free_bytes(soularr.slskd_download_dir)
+        if free is None:
+            _set_status(state="idle", detail="local free space cannot be measured")
+            return
+        need = target - free
+        if need <= 0:
+            break
+        if pass_target is None:
+            pass_target = min(need, cap)
+        try:
+            room = remote.free_bytes() - min_free
+        except RemoteError as exc:
+            _set_status(state="unreachable", detail=str(exc))
+            logger.warning("offload: the storage box is unreachable: %s", exc)
+            return
+        if room <= 0:
+            _set_status(state="overflow_full", detail="")
+            if not _full_logged[0]:
+                _full_logged[0] = True
+                logger.info("offload: the storage box is below remote_min_free_gb; "
+                            "not offloading until PN drains it.")
+            return
+        _full_logged[0] = False
+        _set_status(state="offloading", detail="",
+                    pass_target_gb=round(pass_target / _GB, 1),
+                    pass_moved_gb=round(moved / _GB, 1))
+        unit = next_unit(units, moved=moved, cap=cap, remote_room=room, skip=skip)
+        if unit is None:
+            break
+        skip.add(unit.name)
+        outcome = move_unit(remote, unit, _stopping)
+        if outcome == "moved":
+            moved += unit.bytes
+            logger.info("offload: moved %s (%.1fGB) to the storage box", unit.name,
+                        unit.bytes / _GB)
+        elif outcome in ("stuck", "restored"):
+            return            # the box is failing; retry after retry_interval
+    _set_status(state="idle", pass_moved_gb=round(moved / _GB, 1))
+
+
+def _refresh_figures(remote):
+    try:
+        albums, nbytes = remote.held()
+        free = remote.free_bytes()
+    except RemoteError as exc:
+        with _status_lock:
+            if _status.get("state") not in ("stuck",):
+                _status.update(state="unreachable", detail=str(exc))
+        return
+    _set_status(held_albums=albums, held_gb=round(nbytes / _GB, 1),
+                remote_free_gb=round(free / _GB, 1),
+                key=overflow_key(soularr.offload_host_key_fingerprint,
+                                 soularr.offload_path))
+
+
+def _leftovers():
+    try:
+        return bool(soularr.processed_dir) and bool(os.listdir(offload_dir()))
+    except OSError:
+        return False
+
+
+def _local_ids():
+    try:
+        return {n[:-5] for n in os.listdir(offload_dir()) if n.endswith(".json")}
+    except OSError:
+        return set()
+
+
+def _work():
+    try:
+        remote = make_remote() if configured() else None
+        stuck = reconcile(remote)
+        problem = validate()
+        if problem:
+            if problem != _invalid_logged[0]:
+                _invalid_logged[0] = problem
+                logger.error("offload is OFF: %s", problem)
+            _set_status(state="invalid" if configured() else "off", detail=problem)
+            _last_kind[0] = "refresh"
+            return
+        _invalid_logged[0] = ""
+        if stuck:
+            _set_status(state="stuck")
+            _last_kind[0] = "refresh"
+        elif soularr.offload_enabled and soularr.disk_pause_event.is_set():
+            _last_kind[0] = "move"
+            run_pass(remote)
+        else:
+            _last_kind[0] = "refresh"
+            _set_status(state="idle", detail="")
+        try:
+            remote.sweep(f"{soularr.worker_name}+", _local_ids(), 1440)
+        except RemoteError as exc:
+            logger.info("offload: sweep of stale incoming copies failed: %s", exc)
+        _refresh_figures(remote)
+    except Exception:                                     # noqa: BLE001
+        logger.exception("offload: pass failed; the daemon is unaffected")
+
+
+def service(now=None):
+    """Start a pass if one is due. Non-blocking; never raises. Same shape as
+    reaper.service: the clock is stamped BEFORE the pass so a raising pass
+    cannot hot-loop."""
+    global _worker, _last_pass_at
+    try:
+        if not (configured() or _leftovers()):
+            return False
+        now = time.time() if now is None else now
+        interval = max(60, soularr.offload_retry_interval or 600)
+        with _lock:
+            if _worker is not None and _worker.is_alive():
+                return False
+            due = (_last_pass_at is None or now - _last_pass_at >= interval
+                   or (soularr.disk_pause_event.is_set()
+                       and soularr.offload_enabled
+                       and _last_kind[0] == "refresh"))
+            if not due:
+                return False
+            _last_pass_at = now
+            _worker = threading.Thread(target=_work, name="offload", daemon=True)
+            worker = _worker
+        worker.start()
+        return True
+    except Exception:                                     # noqa: BLE001
+        logger.exception("offload: service failed; the daemon is unaffected")
+        return False
+
+
+def join(timeout=None):
+    with _lock:
+        worker = _worker
+    if worker is not None:
+        worker.join(timeout)
+
+
+def shutdown(timeout=60):
+    """Stop at the next safe point. An in-flight copy is killed and its unit
+    restored before the worker exits (move_unit's except path)."""
+    _stop.set()
+    join(timeout)
+
+
+def reconcile(remote):
+    # Replaced in Task 12 (reconciliation by phase).
+    return 0
