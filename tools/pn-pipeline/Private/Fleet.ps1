@@ -345,11 +345,16 @@ function New-PnFleetResult {
             continue
         }
 
+        # WinSCP's form has no 'SHA256:' before the digest -- it is what scan-hostkey
+        # prints (ScanFingerprint 'SHA-256') -- and WinSCP's .NET pattern REJECTS the
+        # prefixed form a stack may have declared (measured against the test-env box,
+        # WinSCPnet 1.15). The dedupe key above already reads either spelling.
+        $winscpKey = ($ovKey.Trim() -replace '\sSHA256:', ' ')
         $source = @{
             Name                  = $name
             SshHost               = $ovHost
             SshUser               = [string]$w.overflow_user
-            SshHostKeyFingerprint = $ovKey
+            SshHostKeyFingerprint = $winscpKey
             AcceptAnySshHostKey   = $false
             CompletedPath         = $ovPath
             Tier                  = 1

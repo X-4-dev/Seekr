@@ -63,9 +63,15 @@ Describe 'New-PnFleetResult builds overflow sources' {
         $ov[0].SshPort | Should -Be 23
         $ov[0].SshUser | Should -Be 'u123'
         $ov[0].CompletedPath | Should -Be '/home/overflow'
-        $ov[0].SshHostKeyFingerprint | Should -Be 'ssh-ed25519 255 SHA256:BOXKEY'
+        # WinSCP's own form, which is what scan-hostkey prints: no 'SHA256:' prefix.
+        # WinSCP's .NET pattern REJECTS the prefixed form (measured, assembly 1.15).
+        $ov[0].SshHostKeyFingerprint | Should -Be 'ssh-ed25519 255 BOXKEY'
         $ov[0].SshKeyPath | Should -Be 'C:\pn\key.ppk'   # PN's own key (O9)
         $ov[0].Name | Should -Match '^ovf-[0-9a-f]{8}$'
+    }
+    It 'keeps a fingerprint given without the prefix as it is' {
+        $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvKey 'ssh-ed25519 255 BOXKEY'))
+        @($r.Sources | Where-Object { $_.Tier -eq 1 })[0].SshHostKeyFingerprint | Should -Be 'ssh-ed25519 255 BOXKEY'
     }
     It 'gives stack sources tier 0' {
         $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net'))
