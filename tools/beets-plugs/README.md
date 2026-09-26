@@ -30,6 +30,11 @@ copying into the install's `pluginpath` directory and listing them in `plugins:`
   copy here is byte-identical (a test enforces it). See
   [Deploying `indexedpaths`](#deploying-indexedpaths) below.
   Tests: `tests/test_beets_indexedpaths.py`.
+- `discogspacer.py`: keeps beets' Discogs requests inside Discogs' 60-a-minute
+  limit instead of hitting it and sitting in discogs_client's backoff, which
+  beettiming measured at 30% of an import's wall time. See
+  [Deploying `discogspacer`](#deploying-discogspacer) below.
+  Tests: `tests/test_beets_discogspacer.py`.
 - `music-server-beets-config.yml`: copy of the server's config (tokens redacted).
 
 ## Upgrading the server to beets 2.14.1
@@ -467,6 +472,41 @@ per-track scan. Their image ships the plugin and loads it; see Soularr's README.
    ~18s to well under 1s per album. The expected bottleneck after that is the
    metadata lookup (~5.7s per album), then fetchart. That is when Deezer's and
    Discogs' `search_limit` start to matter.
+
+## Deploying `discogspacer`
+
+Discogs allows 60 requests per rolling minute per source IP. Over that it answers
+429, and discogs_client sleeps a random 0..2^n seconds and retries, doubling n each
+time. The beettiming recording of 2026-09-26 (2,450 albums, 3.24h, `indexedpaths`
+deployed) showed:
+
+- the metadata lookup busy 99.9% of the run: it is the bottleneck now;
+- 2,400 429s from Discogs and 59 minutes of backoff sleep, 30% of wall time;
+- Discogs' own `X-Discogs-Ratelimit-Used` matching this process's request count,
+  so nothing else was spending that IP's budget.
+
+The plugin counts discogs_client's requests (retries included) in a rolling
+minute and holds back only the one that would go over the limit, for only as long
+as it must. The limit comes from Discogs' response headers, and a higher count
+from Discogs (a run that just ended) is taken into account. The backoff stays for
+any 429 that still gets through.
+
+Expected: from ~757 to ~1,060 albums/hour on that run's mix. Past that, 60
+requests a minute at ~3.2 Discogs requests per album caps a run at ~1,100
+albums/hour from one IP.
+
+1. Copy `discogspacer.py` into `/home/debian/beets/plugins`.
+2. Add `discogspacer` to `plugins:` (order does not matter). Optional:
+   `discogspacer: {headroom: 2}`, the requests per minute kept spare (default 2).
+3. `beet version` lists `discogspacer`.
+4. Import as usual. In the beettiming report, `api.discogs.com` should show few or
+   no 429s, `discogs_client.backoff` should all but vanish from the deliberate
+   sleeps, and the pacer's own waits appear as
+   `beetsplug.discogspacer.acquire`.
+
+If Discogs traffic is ever sent through the proxy rotator (each exit has its own
+60 a minute), take `discogspacer` out of `plugins:`: it would hold the whole run to
+one IP's budget.
 
 ## Running `autotag.sh` automatically
 
