@@ -4,9 +4,20 @@ The mp3val fixtures below are REAL mp3val output captured on 2026-09-26 in
 python:3.14-slim (Debian) against a 45-minute 320k CBR file and damaged copies
 of it. mp3val always exits 0, so these strings are the whole verdict.
 """
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import wave
+
+import mutagen
 import pytest
 
 from soularr import audio_check
+
+FIXTURE_MP3 = os.path.join(os.path.dirname(__file__), "fixtures", "sine_10s_128k.mp3")
 
 CLEAN = (
     'Analyzing file "a.mp3"...\n'
@@ -99,3 +110,321 @@ class TestParseMp3val:
         # Review Focus 4: mp3val exits 0 even when it analysed nothing. No INFO
         # summary means we learned nothing about the music.
         assert audio_check.parse_mp3val(out, 0)[0] == "unknown"
+
+
+def _flac_file(tmp_path, name="t.flac"):
+    """A real FLAC (3 s, 16/44.1 stereo, noise-like) encoded by the flac binary."""
+    wav = tmp_path / "src.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        frames = bytearray()
+        x = 12345
+        for _ in range(44100 * 3):
+            x = (1103515245 * x + 12345) & 0x7FFFFFFF
+            sample = (x >> 16) - 16384
+            frames += struct.pack("<hh", sample, sample // 2)
+        w.writeframes(bytes(frames))
+    out = tmp_path / name
+    subprocess.run(["flac", "-s", "-f", "-o", str(out), str(wav)], check=True)
+    return out
+
+
+def _parsed(cls, length):
+    """An instance of mutagen type `cls` (isinstance holds) with info.length set.
+
+    FLAC.info is a read-only property in mutagen 1.48, so the fake is a
+    subclass that shadows it with a plain attribute."""
+    class Info:
+        pass
+
+    info = Info()
+    info.length = length
+    fake = type(f"Fake{cls.__name__}", (cls,), {"info": None})
+    obj = fake.__new__(fake)
+    obj.info = info
+    return obj
+
+
+def _zero_middle(path, count=65536):
+    data = bytearray(path.read_bytes())
+    mid = len(data) // 2
+    data[mid:mid + count] = b"\x00" * count
+    path.write_bytes(bytes(data))
+
+
+class TestCheckFileHeader:
+    def test_missing_file_is_unknown_not_corrupt(self, tmp_path):
+        # Review Focus 2: mutagen.File(path) wraps FileNotFoundError in
+        # MutagenError; check_file must open the file itself.
+        result = audio_check.check_file(str(tmp_path / "gone.flac"), 10)
+        assert result.verdict == "unknown"
+        assert result.stage == "header"
+
+    def test_garbage_flac_is_corrupt(self, tmp_path):
+        path = tmp_path / "x.flac"
+        path.write_bytes(b"x" * 5000)
+        result = audio_check.check_file(str(path), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "header")
+
+    def test_garbage_mp3_is_corrupt(self, tmp_path):
+        path = tmp_path / "x.mp3"
+        path.write_bytes(b"x" * 5000)
+        assert audio_check.check_file(str(path), 10).verdict == "corrupt"
+
+    def test_unrecognised_format_is_corrupt(self, tmp_path):
+        # Whether mutagen returns None or picks a parser that raises depends on
+        # its format scoring; either way the header stage must call it corrupt.
+        path = tmp_path / "x.ogg"
+        path.write_bytes(b"x" * 5000)
+        result = audio_check.check_file(str(path), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "header")
+
+    def test_none_from_mutagen_is_corrupt(self, tmp_path, monkeypatch):
+        path = tmp_path / "x.ogg"
+        path.write_bytes(b"x" * 100)
+        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: None)
+        result = audio_check.check_file(str(path), 10)
+        assert result.verdict == "corrupt"
+        assert "not a recognised audio format" in result.detail
+
+    def test_mp3_content_in_flac_extension_is_corrupt(self, tmp_path):
+        # mutagen scores .flac by extension, so it may raise FLACNoHeaderError
+        # ("header unreadable") rather than return an MP3 ("extension .flac,
+        # content MP3"). Both are the header stage calling it corrupt.
+        path = tmp_path / "lies.flac"
+        shutil.copy(FIXTURE_MP3, path)
+        result = audio_check.check_file(str(path), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "header")
+
+    def test_content_type_mismatch_is_corrupt(self, tmp_path, monkeypatch):
+        path = tmp_path / "lies.flac"
+        path.write_bytes(b"x" * 100)
+        mp3 = audio_check.mutagen.mp3.MP3.__new__(audio_check.mutagen.mp3.MP3)
+        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: mp3)
+        result = audio_check.check_file(str(path), 10)
+        assert result.verdict == "corrupt"
+        assert "extension .flac, content MP3" in result.detail
+
+    def test_mutagen_error_caused_by_oserror_is_unknown(self, tmp_path, monkeypatch):
+        path = tmp_path / "x.flac"
+        path.write_bytes(b"x" * 100)
+
+        def boom(fileobj):
+            try:
+                raise OSError(5, "Input/output error")
+            except OSError as exc:
+                raise mutagen.MutagenError(exc) from exc
+
+        monkeypatch.setattr(audio_check.mutagen, "File", boom)
+        assert audio_check.check_file(str(path), 10).verdict == "unknown"
+
+    def test_zero_length_is_corrupt(self, tmp_path, monkeypatch):
+        path = tmp_path / "x.flac"
+        path.write_bytes(b"x" * 100)
+
+        flac = _parsed(audio_check.mutagen.flac.FLAC, 0)
+        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: flac)
+        result = audio_check.check_file(str(path), 10)
+        assert result.verdict == "corrupt"
+        assert "zero length" in result.detail
+
+
+class TestCheckFileDecoders:
+    """_tool_path and _run are patched: no binaries needed."""
+
+    @pytest.fixture
+    def header_ok(self, monkeypatch):
+        def fake_file(fileobj):
+            cls = (audio_check.mutagen.mp3.MP3 if fileobj.name.endswith(".mp3")
+                   else audio_check.mutagen.flac.FLAC)
+            return _parsed(cls, 200.0)
+
+        monkeypatch.setattr(audio_check.mutagen, "File", fake_file)
+
+    def _file(self, tmp_path, name):
+        path = tmp_path / name
+        path.write_bytes(b"x" * 100)
+        return str(path)
+
+    def test_missing_decoder_is_unknown(self, tmp_path, monkeypatch, header_ok):
+        # Review Focus 1: never spawn `nice flac` for a flac that isn't there --
+        # nice would exit 127 and that would read as corrupt.
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: None)
+        calls = []
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: calls.append(argv))
+        result = audio_check.check_file(self._file(tmp_path, "a.flac"), 10)
+        assert (result.verdict, result.stage) == ("unknown", "flac")
+        assert "not installed" in result.detail
+        assert calls == []
+
+    def test_flac_rc_nonzero_is_corrupt(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        monkeypatch.setattr(
+            audio_check, "_run",
+            lambda argv, timeout: (1, "", "a.flac: ERROR while decoding\n  state = ABORTED\n"))
+        result = audio_check.check_file(self._file(tmp_path, "a.flac"), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "flac")
+        assert "ABORTED" in result.detail
+
+    def test_flac_rc_zero_is_ok_and_uses_resolved_path(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        seen = []
+        monkeypatch.setattr(audio_check, "_run",
+                            lambda argv, timeout: seen.append(argv) or (0, "", ""))
+        path = self._file(tmp_path, "a.flac")
+        assert audio_check.check_file(path, 10).verdict == "ok"
+        assert seen == [["/usr/bin/flac", "-t", "-s", os.path.abspath(path)]]
+
+    def test_timeout_is_unknown(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+
+        def slow(argv, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        monkeypatch.setattr(audio_check, "_run", slow)
+        result = audio_check.check_file(self._file(tmp_path, "a.flac"), 10)
+        assert result.verdict == "unknown"
+        assert "timed out" in result.detail
+
+    def test_spawn_oserror_is_unknown(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+
+        def denied(argv, timeout):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(audio_check, "_run", denied)
+        assert audio_check.check_file(self._file(tmp_path, "a.flac"), 10).verdict == "unknown"
+
+    def test_mp3val_nonzero_rc_is_unknown(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/mp3val")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (2, "", "boom"))
+        result = audio_check.check_file(self._file(tmp_path, "a.mp3"), 10)
+        assert (result.verdict, result.stage) == ("unknown", "mp3val")
+
+    def test_mp3val_output_is_parsed(self, tmp_path, monkeypatch, header_ok):
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/mp3val")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (0, OVERWRITTEN, ""))
+        result = audio_check.check_file(self._file(tmp_path, "a.mp3"), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "mp3val")
+
+    def test_other_formats_stop_after_header(self, tmp_path, monkeypatch):
+        class Info:
+            length = 200.0
+
+        class Obj:
+            info = Info()
+
+        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: Obj())
+        monkeypatch.setattr(audio_check, "_run",
+                            lambda argv, timeout: pytest.fail("no decoder for .m4a"))
+        result = audio_check.check_file(self._file(tmp_path, "a.m4a"), 10)
+        assert (result.verdict, result.stage) == ("ok", "header")
+
+
+class TestRunAndConcurrency:
+    def test_run_survives_undecodable_output(self):
+        # Tool output and filenames are not guaranteed UTF-8.
+        rc, out, _err = audio_check._run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe ok')"], 30)
+        assert rc == 0
+        assert "ok" in out
+
+    def test_semaphore_bounds_concurrent_decoders(self, monkeypatch):
+        # Drive the REAL _run from six threads; only the process spawn is faked.
+        audio_check.configure(2)
+        inside, peak, lock = [0], [0], threading.Lock()
+
+        class Done:
+            returncode, stdout, stderr = 0, "", ""
+
+        def fake_subprocess_run(argv, **kwargs):
+            with lock:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            # Not time.sleep: conftest stubs it to a no-op suite-wide.
+            threading.Event().wait(0.05)
+            with lock:
+                inside[0] -= 1
+            return Done()
+
+        monkeypatch.setattr(audio_check.subprocess, "run", fake_subprocess_run)
+        threads = [threading.Thread(target=audio_check._run, args=(["x"], 1)) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        audio_check.configure(1)
+        assert peak[0] == 2
+
+    def test_configure_clamps(self):
+        audio_check.configure(0)
+        assert audio_check._slots._value == 1
+        audio_check.configure(99)
+        assert audio_check._slots._value == 8
+        audio_check.configure(1)
+
+    def test_check_files_preserves_order(self, monkeypatch):
+        monkeypatch.setattr(audio_check, "check_file",
+                            lambda p, t: audio_check.FileResult(p, "ok", "header"))
+        paths = ["/b.flac", "/a.flac", "/c.mp3"]
+        assert [r.path for r in audio_check.check_files(paths, 10)] == paths
+
+    def test_preflight_reports_each_tool(self, monkeypatch):
+        monkeypatch.setattr(audio_check, "_tool_path",
+                            lambda tool: "/usr/bin/flac" if tool == "flac" else None)
+        assert audio_check.preflight() == {"flac": True, "mp3val": False}
+
+
+needs_flac = pytest.mark.skipif(shutil.which("flac") is None, reason="flac not installed")
+needs_mp3val = pytest.mark.skipif(shutil.which("mp3val") is None, reason="mp3val not installed")
+
+
+@needs_flac
+class TestRealFlac:
+    def test_clean_flac_is_ok(self, tmp_path):
+        result = audio_check.check_file(str(_flac_file(tmp_path)), 60)
+        assert (result.verdict, result.stage) == ("ok", "flac")
+
+    def test_zeroed_block_is_corrupt(self, tmp_path):
+        path = _flac_file(tmp_path)
+        _zero_middle(path)
+        result = audio_check.check_file(str(path), 60)
+        assert (result.verdict, result.stage) == ("corrupt", "flac")
+
+    def test_id3_prefixed_flac_is_ok(self, tmp_path):
+        # Review Focus 3: header type check AND flac -t must both accept it.
+        import mutagen.id3 as id3
+        path = _flac_file(tmp_path)
+        tag = id3.ID3()
+        tag.add(id3.TIT2(encoding=3, text="x"))
+        tag_file = tmp_path / "tag.bin"
+        tag.save(str(tag_file))
+        prefixed = tmp_path / "prefixed.flac"
+        prefixed.write_bytes(tag_file.read_bytes() + path.read_bytes())
+        assert audio_check.check_file(str(prefixed), 60).verdict == "ok"
+
+
+@needs_mp3val
+class TestRealMp3val:
+    def test_clean_fixture_is_ok(self):
+        # Also pins that real mp3val output carries the INFO summary line the
+        # parser requires.
+        result = audio_check.check_file(FIXTURE_MP3, 60)
+        assert (result.verdict, result.stage) == ("ok", "mp3val")
+
+    def test_zeroed_block_is_corrupt(self, tmp_path):
+        # Pins the two mp3val message strings against the installed binary.
+        path = tmp_path / "z.mp3"
+        shutil.copy(FIXTURE_MP3, path)
+        _zero_middle(path)
+        result = audio_check.check_file(str(path), 60)
+        assert (result.verdict, result.stage) == ("corrupt", "mp3val")
+
+    def test_junk_before_first_frame_is_not_corrupt(self, tmp_path):
+        data = open(FIXTURE_MP3, "rb").read()
+        end = audio_check.id3v2_end(data[:10])
+        path = tmp_path / "junk.mp3"
+        path.write_bytes(data[:end] + b"\x00" * 1500 + b"JUNKJUNK" * 50 + data[end:])
+        assert audio_check.check_file(str(path), 60).verdict != "corrupt"

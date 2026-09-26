@@ -86,6 +86,11 @@
               python-version: "3.14"
               # No pip cache -- see the unittest job.
 
+          - name: Install audio decoders
+            # tests/test_audio_check.py's real-binary classes skip without
+            # these, and this box is the only place they run outside the image.
+            run: sudo apt-get update && sudo apt-get install -y flac mp3val
+
           - name: Install dependencies
             # requirements-dev.txt pulls in requirements.txt (so the real,
             # pinned beets: the beets_subprocess tests drive `beet import`)

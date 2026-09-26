@@ -20,7 +20,16 @@ Pure checking. It knows nothing about grab entries, peers or rollback; the calle
 
 Measured basis and traps: the spec, section 2.
 """
+import os
 import re
+import shutil
+import subprocess
+import threading
+from dataclasses import dataclass
+
+import mutagen
+import mutagen.flac
+import mutagen.mp3
 
 # mp3val reports junk between the ID3v2 tag and the first frame as a "stream
 # error" on files that play perfectly well; errors this close to the start of
@@ -71,3 +80,136 @@ def parse_mp3val(output, leading_end):
             if match and int(match.group(1), 16) > leading_end + MP3VAL_LEADING_REGION:
                 return "corrupt", line
     return "warning", warnings[0]
+
+
+@dataclass(frozen=True)
+class FileResult:
+    path: str
+    verdict: str   # "ok" | "corrupt" | "warning" | "unknown"
+    stage: str     # "header" | "flac" | "mp3val"
+    detail: str = ""
+
+
+_TOOLS = ("flac", "mp3val")
+# Container type mutagen must report for these extensions. Only enforced for
+# FLAC and MP3: other extensions have legitimate container aliases
+# (.m4a/.alac, .ogg/.oga/.opus).
+_HEADER_TYPES = {".flac": mutagen.flac.FLAC, ".mp3": mutagen.mp3.MP3}
+_DECODERS = {".flac": "flac", ".mp3": "mp3val"}
+
+# Bounds decoder subprocesses across ALL import threads: several albums
+# finishing together must not run a decoder each. Held around the subprocess
+# only; the mutagen stage is milliseconds.
+_slots = threading.BoundedSemaphore(1)
+
+
+def configure(workers):
+    """(Re)build the decoder semaphore. Clamped to 1..8."""
+    global _slots
+    _slots = threading.BoundedSemaphore(min(8, max(1, int(workers))))
+
+
+def _tool_path(tool):
+    return shutil.which(tool)
+
+
+def preflight():
+    """{tool: installed?} for every decoder this module uses."""
+    return {tool: _tool_path(tool) is not None for tool in _TOOLS}
+
+
+def _nice_prefix():
+    # `nice` via argv, not preexec_fn (unsafe in a threaded process). POSIX only.
+    if os.name == "posix" and shutil.which("nice"):
+        return ["nice", "-n", "10"]
+    return []
+
+
+def _run(argv, timeout):
+    """(returncode, stdout, stderr). Raises OSError / TimeoutExpired, which
+    check_file turns into `unknown`. subprocess.run kills the child on timeout."""
+    with _slots:
+        proc = subprocess.run(
+            _nice_prefix() + argv, capture_output=True, text=True,
+            errors="replace", timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _caused_by_oserror(exc):
+    return isinstance(exc.__cause__, OSError) or isinstance(exc.__context__, OSError)
+
+
+def _header(path, ext):
+    """(FileResult or None, first 10 bytes). None = the header is fine.
+
+    Opens the file itself rather than handing mutagen the path: mutagen wraps a
+    FileNotFoundError in MutagenError (measured, 1.48.1), which would read as
+    corrupt. The file object's .name keeps mutagen's extension-based scoring.
+    """
+    try:
+        fh = open(path, "rb")
+    except OSError as exc:
+        return FileResult(path, "unknown", "header", f"could not open: {exc}"), b""
+    with fh:
+        try:
+            head = fh.read(10)
+            fh.seek(0)
+            audio = mutagen.File(fh)
+        except OSError as exc:
+            return FileResult(path, "unknown", "header", f"could not read: {exc}"), b""
+        except mutagen.MutagenError as exc:
+            # mutagen wraps I/O failures in MutagenError too: those are not a
+            # finding about the file's contents.
+            if _caused_by_oserror(exc):
+                return FileResult(path, "unknown", "header", f"could not read: {exc}"), b""
+            return FileResult(path, "corrupt", "header", f"header unreadable: {exc}"), b""
+    if audio is None:
+        return FileResult(path, "corrupt", "header", "not a recognised audio format"), head
+    expected = _HEADER_TYPES.get(ext)
+    if expected is not None and not isinstance(audio, expected):
+        return FileResult(path, "corrupt", "header",
+                          f"extension {ext}, content {type(audio).__name__}"), head
+    length = getattr(getattr(audio, "info", None), "length", None)
+    if not length or length <= 0:
+        return FileResult(path, "corrupt", "header", "zero length"), head
+    return None, head
+
+
+def check_file(path, timeout):
+    """Check one AUDIO file (the caller filters non-audio). Stops at the first
+    corrupt or unknown stage."""
+    ext = os.path.splitext(path)[1].lower()
+    failed, head = _header(path, ext)
+    if failed is not None:
+        return failed
+    tool = _DECODERS.get(ext)
+    if tool is None:
+        return FileResult(path, "ok", "header")
+    # Resolved BEFORE spawning: `nice <missing tool>` exits 127, which a
+    # return-code check would read as corrupt.
+    exe = _tool_path(tool)
+    if exe is None:
+        return FileResult(path, "unknown", tool, f"{tool} not installed")
+    target = os.path.abspath(path)  # absolute, so it can never parse as an option
+    argv = [exe, "-t", "-s", target] if tool == "flac" else [exe, target]
+    try:
+        rc, out, err = _run(argv, timeout)
+    except subprocess.TimeoutExpired:
+        return FileResult(path, "unknown", tool, f"timed out after {timeout}s")
+    except OSError as exc:
+        return FileResult(path, "unknown", tool, f"could not run {tool}: {exc}")
+    if tool == "flac":
+        if rc == 0:
+            return FileResult(path, "ok", "flac")
+        lines = [line.strip() for line in err.splitlines() if line.strip()]
+        return FileResult(path, "corrupt", "flac",
+                          " / ".join(lines[-2:]) if lines else f"flac -t exited {rc}")
+    if rc != 0:
+        return FileResult(path, "unknown", "mp3val", f"mp3val exited {rc}")
+    verdict, detail = parse_mp3val(out, id3v2_end(head))
+    return FileResult(path, verdict, "mp3val", detail)
+
+
+def check_files(paths, timeout):
+    """check_file for each path, in order."""
+    return [check_file(path, timeout) for path in paths]

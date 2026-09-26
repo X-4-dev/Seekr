@@ -5,8 +5,11 @@ WORKDIR /app
 # Dependencies first so source changes don't invalidate the install layers.
 COPY requirements.txt .
 
+# flac + mp3val: decode checks for downloaded audio before import
+# (soularr/audio_check.py). ~1 MB together; ffmpeg was measured at +434 MB and
+# 35 s per MP3 album, and is deliberately not used.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini \
+    && apt-get install -y --no-install-recommends tini flac mp3val \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 

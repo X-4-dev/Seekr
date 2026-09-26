@@ -1,0 +1,6 @@
+Synthetic 10 s 440 Hz stereo sine, 128k CBR, with an ID3v2 tag and a LAME
+Info (Xing) header. Generated 2026-09-26 in python:3.14-slim with:
+  ffmpeg -f lavfi -i 'sine=frequency=440:duration=10' -ac 2 -ar 44100 \
+    -c:a libmp3lame -b:a 128k -metadata title=fixture sine_10s_128k.mp3
+Used by tests/test_audio_check.py real-binary tests; damaged copies are made
+at test time.
