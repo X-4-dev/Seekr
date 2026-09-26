@@ -736,5 +736,58 @@ def shutdown(timeout=60):
 
 
 def reconcile(remote):
-    # Replaced in Task 12 (reconciliation by phase).
-    return 0
+    """Resolve every claim left in .pn-offload. Returns how many are still stuck.
+
+    By PHASE (plan deviation 1):
+      claimed / copying -> restore: the local copy is whole (copy, not move)
+      finalizing        -> finish: some albums may already be visible to PN on
+                           the box, so restoring would duplicate them
+      finalized         -> delete the local copy; ack if the box answers
+    Runs at the start of EVERY pass, so a stuck unit is retried each pass.
+    """
+    if not soularr.processed_dir:
+        return 0
+    try:
+        names = os.listdir(offload_dir())
+    except FileNotFoundError:
+        return 0
+    stuck = 0
+    for name in sorted(names):
+        if not name.endswith(".json"):
+            continue
+        oid = name[:-5]
+        st = _read_state(oid)
+        if st is None:
+            logger.error("offload: %s is unreadable; leaving %s for the operator",
+                         name, os.path.join(offload_dir(), oid))
+            stuck += 1
+            continue
+        phase, unit = st.get("phase"), st["unit"]
+        if phase in ("claimed", "copying"):
+            restore(oid)
+        elif phase == "finalizing":
+            if remote is None:
+                _set_status(state="stuck",
+                            detail=f"{unit}: no storage box configured to finish it")
+                logger.warning("offload: %s was being finalized and no box is "
+                               "configured to finish it; it stays claimed.", unit)
+                stuck += 1
+            elif finish(remote, oid, unit) == "stuck":
+                stuck += 1
+        elif phase == "finalized":
+            _delete_local(oid)
+            if remote is not None:
+                try:
+                    remote.ack(oid)
+                except Exception:                         # noqa: BLE001
+                    pass
+        else:
+            logger.error("offload: %s has unknown phase %r; leaving it", name, phase)
+            stuck += 1
+    # A claim directory with no state file cannot come from this module (the
+    # state is written first); name it rather than touch it.
+    for name in names:
+        if not name.endswith(".json") and f"{name}.json" not in names:
+            logger.error("offload: %s has no state file; leaving it for the operator",
+                         os.path.join(offload_dir(), name))
+    return stuck
