@@ -446,7 +446,8 @@ _CLAIM_SELECT_BODY = f"""
                         AND a2.normalized_title = al.normalized_title
                   )"""
 
-# The whole-queue form, unchanged, and still the string QueryPlanTest pins.
+# The whole-queue form (pinned to idx_albums_wanted), and still the string
+# QueryPlanTest pins.
 CLAIM_SELECT_SQL = _claim_select_sql()
 
 
@@ -688,7 +689,11 @@ class Database:
                                 index: str) -> None:
         """Rewrite `index`'s second sqlite_stat1 field (rows per leading
         value) as ceil(rows / distinct values) -- what an unsampled ANALYZE
-        writes -- counting the distinct values with one index seek each."""
+        writes -- counting the distinct values with one index seek each.
+
+        ANALYZE counts NULL as one value, so a NULL group counts too. A
+        partial index is left alone: its rows are not the table's, and the
+        seeks below read the table's values."""
         row = conn.execute(
             "SELECT tbl, stat FROM sqlite_stat1 WHERE idx = ?", (index,)
         ).fetchone()
@@ -700,14 +705,24 @@ class Database:
         table, fields, column = row[0], row[1].split(), info[0]
         if len(fields) < 2 or int(fields[0]) == 0:
             return
-        distinct = 0
-        value = conn.execute(f'SELECT MIN("{column}") FROM "{table}"').fetchone()[0]
+        partial = conn.execute(
+            "SELECT partial FROM pragma_index_list(?) WHERE name = ?",
+            (table, index)).fetchone()
+        if partial is None or partial[0]:
+            return
+        # Pinned to `index`: its leading column is `column`, so each MIN is
+        # one seek whatever the statistics just written say.
+        source = f'"{table}" INDEXED BY "{index}"'
+        distinct = 0 if conn.execute(
+            f'SELECT 1 FROM {source} WHERE "{column}" IS NULL LIMIT 1'
+        ).fetchone() is None else 1
+        value = conn.execute(f'SELECT MIN("{column}") FROM {source}').fetchone()[0]
         while value is not None:
             distinct += 1
             if distinct > self._FLAG_MAX_VALUES:
                 return
             value = conn.execute(
-                f'SELECT MIN("{column}") FROM "{table}" WHERE "{column}" > ?',
+                f'SELECT MIN("{column}") FROM {source} WHERE "{column}" > ?',
                 (value,)).fetchone()[0]
         if distinct == 0:
             return
