@@ -1198,10 +1198,16 @@ half-published on the box is finished on the next pass, never returned.
 2. Its `authorized_keys` holds **this stack's** public key (for rclone and ssh) and **each PN
    pipeline's** public key (PN gathers with its own key).
 3. Mount the private key and a `known_hosts` file into the container, e.g. `/data/offload/`,
-   and point `sftp_key_file` / `known_hosts_file` at them. Get the `known_hosts` line with
-   `ssh-keyscan -p <port> <box>` and check it against the box.
+   and point `sftp_key_file` / `known_hosts_file` at them. Build `known_hosts` with
+   `ssh-keyscan -p <port> <box>` **without `-t`**, so it holds every key type the box
+   offers: rclone's Go ssh negotiates its own preferred type and fails with
+   `knownhosts: key mismatch` if that type is missing. Check the keys against the box.
+   The key file must be mode 600 (OpenSSH refuses a readable one).
 4. `host_key_fingerprint` is the same key in WinSCP form, for PN: run
-   `pn-pipeline.ps1 scan-hostkey -SshHost <box>` and paste the value, with no quotes.
+   `pn-pipeline.ps1 scan-hostkey -SshHost <box>` and paste the value, with no quotes
+   (`ssh-ed25519 255 <digest>`, no `SHA256:` before the digest).
+   PN's WinSCP also needs its private key as a `.ppk`: convert it with
+   `WinSCP.com /keygen <key> /output=<key>.ppk`.
 5. Run PN's `verify-claims.ps1` against the box before anything depends on it.
 
 **A full box.** Below `remote_min_free_gb` free, the stack stops offloading and waits to be

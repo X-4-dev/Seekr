@@ -128,3 +128,83 @@ def test_a_copy_stops_when_asked():
     with pytest.raises(offload.RemoteError, match="stopped"):
         _remote(popen=lambda argv, **kw: proc).copy("/x", "s+1", "U", lambda: True)
     assert proc.terminated
+
+
+# --- a uid with no passwd entry (found by the test-environment drive) --------
+# OpenSSH exits "No user exists for uid 1000" when the container runs as a uid
+# /etc/passwd does not name -- which is how compose runs Soularr (`user:`).
+class _FakePwd:
+    def __init__(self, known):
+        self.known = known
+
+    def getpwuid(self, uid):
+        if uid not in self.known:
+            raise KeyError(uid)
+        return ("someone",)
+
+
+def _capture_env():
+    seen = {}
+
+    def run(argv, **kw):
+        seen["env"] = kw.get("env")
+        return types.SimpleNamespace(stdout=b"123\nOFFLOAD_OK\n", stderr=b"",
+                                     returncode=0)
+    return seen, run
+
+
+def test_a_uid_without_a_passwd_entry_runs_ssh_under_nss_wrapper(monkeypatch, tmp_path):
+    import os
+    import sys
+    monkeypatch.setattr(os, "getuid", lambda: 4242, raising=False)
+    monkeypatch.setattr(os, "getgid", lambda: 4343, raising=False)
+    monkeypatch.setitem(sys.modules, "pwd", _FakePwd(known=set()))
+    monkeypatch.setattr(offload, "_nss_wrapper_lib", lambda: "/usr/lib/x/libnss_wrapper.so")
+    monkeypatch.setattr(offload.tempfile, "gettempdir", lambda: str(tmp_path))
+    seen, run = _capture_env()
+    assert _remote(run=run).free_bytes() == 123
+    env = seen["env"]
+    assert env["LD_PRELOAD"] == "/usr/lib/x/libnss_wrapper.so"
+    with open(env["NSS_WRAPPER_PASSWD"], encoding="utf-8") as fh:
+        assert ":4242:4343:" in fh.read()
+    with open(env["NSS_WRAPPER_GROUP"], encoding="utf-8") as fh:
+        assert ":4343:" in fh.read()
+
+
+def test_a_uid_with_a_passwd_entry_runs_ssh_unchanged(monkeypatch):
+    import os
+    import sys
+    monkeypatch.setattr(os, "getuid", lambda: 4242, raising=False)
+    monkeypatch.setattr(os, "getgid", lambda: 4343, raising=False)
+    monkeypatch.setitem(sys.modules, "pwd", _FakePwd(known={4242}))
+    seen, run = _capture_env()
+    _remote(run=run).free_bytes()
+    assert "LD_PRELOAD" not in (seen["env"] or {})
+
+
+def test_no_passwd_entry_and_no_wrapper_names_the_fix(monkeypatch):
+    import os
+    import sys
+    monkeypatch.setattr(os, "getuid", lambda: 4242, raising=False)
+    monkeypatch.setattr(os, "getgid", lambda: 4343, raising=False)
+    monkeypatch.setitem(sys.modules, "pwd", _FakePwd(known=set()))
+    monkeypatch.setattr(offload, "_nss_wrapper_lib", lambda: None)
+    seen, run = _capture_env()
+    with pytest.raises(offload.RemoteError, match="passwd"):
+        _remote(run=run).free_bytes()
+
+
+def test_a_known_hosts_type_mismatch_names_the_fix():
+    # Found by the test-environment drive: Go's ssh (rclone) negotiates its own
+    # preferred host-key type, so a known_hosts holding only the ed25519 key
+    # fails with "knownhosts: key mismatch" although that key is right.
+    class Proc(_Proc):
+        pass
+
+    def popen(argv, **kw):
+        kw["stderr"].write(b"NewFs: couldn't connect SSH: ssh: handshake failed: "
+                           b"knownhosts: key mismatch\n")
+        return Proc(polls=0, rc=1)
+
+    with pytest.raises(offload.RemoteError, match="every host key"):
+        _remote(popen=popen).copy("/x", "s+1", "U", lambda: False)

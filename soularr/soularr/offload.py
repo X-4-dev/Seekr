@@ -118,6 +118,14 @@ def parse_reply(text, command):
 # --------------------------------------------------------------------------- #
 # The remote
 # --------------------------------------------------------------------------- #
+def _nss_wrapper_lib():
+    """Path of libnss_wrapper.so (Debian package libnss-wrapper), or None."""
+    import glob
+    hits = sorted(glob.glob("/usr/lib/*/libnss_wrapper.so")
+                  + glob.glob("/usr/lib/libnss_wrapper.so"))
+    return hits[0] if hits else None
+
+
 class SshRemote:
     """The storage box, over ssh (control) and rclone (bytes)."""
 
@@ -135,6 +143,44 @@ class SshRemote:
                 "-o", f"UserKnownHostsFile={self.known_hosts_file}",
                 "-o", "ConnectTimeout=20", f"{self.user}@{self.host}"]
 
+    def _ssh_env(self):
+        """The environment for the ssh CLI.
+
+        OpenSSH EXITS ("No user exists for uid 1000") when the running uid has
+        no passwd entry -- and compose runs Soularr as a bare `user: 1000:1000`
+        that the image does not name. Found by the test-environment drive; every
+        unit test mocks subprocess and could not see it. rclone is unaffected (Go
+        ssh never asks). So for such a uid, and only for the ssh subprocess, a
+        one-line passwd/group pair is served through nss_wrapper.
+        """
+        env = dict(os.environ)
+        getuid = getattr(os, "getuid", None)
+        if getuid is None:                       # Windows: no uid, nothing to do
+            return env
+        uid, gid = os.getuid(), os.getgid()
+        import pwd
+        try:
+            pwd.getpwuid(uid)
+            return env
+        except KeyError:
+            pass
+        lib = _nss_wrapper_lib()
+        if lib is None:
+            raise RemoteError(
+                f"uid {uid} has no passwd entry, so ssh refuses to run, and "
+                f"libnss_wrapper is not installed to supply one. Rebuild the "
+                f"image (it installs libnss-wrapper) or run as a named user.")
+        tmp = tempfile.gettempdir()
+        passwd = os.path.join(tmp, f"soularr-offload-passwd-{uid}")
+        group = os.path.join(tmp, f"soularr-offload-group-{gid}")
+        with open(passwd, "w", encoding="utf-8") as fh:
+            fh.write(f"soularr:x:{uid}:{gid}:soularr:{tmp}:/usr/sbin/nologin\n")
+        with open(group, "w", encoding="utf-8") as fh:
+            fh.write(f"soularr:x:{gid}:\n")
+        env.update(LD_PRELOAD=lib, NSS_WRAPPER_PASSWD=passwd,
+                   NSS_WRAPPER_GROUP=group, HOME=tmp)
+        return env
+
     def helper(self, command, *args, timeout=_SSH_TIMEOUT):
         # ssh joins its remote argv into ONE string that the remote shell parses,
         # so every argument is quoted for that shell.
@@ -145,7 +191,8 @@ class SshRemote:
             script = fh.read().replace(b"\r\n", b"\n")
         try:
             proc = self._run(self._ssh_argv() + [remote], input=script,
-                             capture_output=True, timeout=timeout)
+                             capture_output=True, timeout=timeout,
+                             env=self._ssh_env())
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RemoteError(f"{command}: {exc}") from None
         text = proc.stdout.decode("utf-8", "replace")
@@ -218,7 +265,15 @@ class SshRemote:
             if proc.returncode != 0:
                 errlog.seek(0)
                 tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
-                raise RemoteError(f"rclone exited {proc.returncode}: {tail}")
+                hint = ""
+                if "knownhosts: key mismatch" in tail:
+                    # Go's ssh negotiates its OWN preferred host-key type, unlike
+                    # OpenSSH, so a known_hosts pinning only one type fails here
+                    # even when that key is right.
+                    hint = (" -- known_hosts_file must hold every host key the "
+                            "box offers: use `ssh-keyscan -p <port> <box>` "
+                            "without -t")
+                raise RemoteError(f"rclone exited {proc.returncode}: {tail}{hint}")
 
 
 # --------------------------------------------------------------------------- #

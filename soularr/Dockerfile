@@ -10,8 +10,10 @@ COPY requirements.txt .
 # 35 s per MP3 album, and is deliberately not used.
 # rclone + openssh-client: overflow offload (soularr/offload.py) copies units to a
 # storage box with rclone and runs offload_helper.sh there over plain ssh.
+# libnss-wrapper: ssh exits for a uid with no passwd entry, which is how compose
+# runs this image (user: 1000:1000); offload serves one entry through it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini flac mp3val rclone openssh-client \
+    && apt-get install -y --no-install-recommends tini flac mp3val rclone openssh-client libnss-wrapper \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 
