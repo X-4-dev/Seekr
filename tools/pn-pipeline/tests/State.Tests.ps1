@@ -84,4 +84,28 @@ Describe 'PnPipeline state' {
         }
         $r | Should -Be 0
     }
+
+    It 'counts a key holding a typographic apostrophe, which PowerShell reads as a quote' {
+        # MEASURED 2026-09-25 on both PN boxes: 'Al<U+2019>Tarba & Senbe<U+EF>\Rogue
+        # M<U+F8>nsters' and 'mc chris\Life<U+2019>s a Bitch...' were quarantined ~13 times
+        # each, every 4.5 minutes, against MaxQuarantineAttempts = 2. The tokenizer treats
+        # U+2018..U+201B as single quotes, so a ' '-quoted value escaped for the ASCII quote
+        # alone ended early, the counter file failed to parse, and every read came back 0.
+        # Built from [char] so this file stays ASCII under 5.1.
+        $key = "quarantine|Al$([char]0x2019)Tarba $([char]0x2018)x$([char]0x201A)y$([char]0x201B) O'Neil\Album"
+        $why = "expected 14, found 12 in Life$([char]0x2019)s"
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; k = $key; w = $why } {
+            param($c, $k, $w)
+            Add-PnAttempt -Config $c -Key $k -Phase 'quarantine' -Release 't14b1' -Reason $w | Out-Null
+            $n = Add-PnAttempt -Config $c -Key $k -Phase 'quarantine' -Release 't14b1' -Reason $w
+            @($n,
+              (Get-PnAttempt -Config $c -Key $k -Phase 'quarantine' -Release 't14b1'),
+              (Get-PnAttemptReason -Config $c -Key $k -Release 't14b1'),
+              [string](Get-PnAttemptTable -Config $c -Key $k)['Key'])
+        }
+        $r[0] | Should -Be 2
+        $r[1] | Should -Be 2
+        $r[2] | Should -BeExactly $why
+        $r[3] | Should -BeExactly $key
+    }
 }
