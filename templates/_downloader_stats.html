@@ -58,6 +58,12 @@
     <ul class="results dl-stats dl-stats--overview">
       <li class="result"><span class="rname">Imported</span><strong>{{ t.imported }}</strong></li>
       <li class="result"><span class="rname">Failed albums</span><strong>{{ t.failed }}</strong></li>
+      {# Albums rejected by Soularr's audio validation (enforce mode): downloaded
+         in full, a file failed to decode, the album went back to wanted. Only
+         shown when non-zero; an older Soularr sends no key. #}
+      {% if t.corrupt %}
+      <li class="result"><span class="rname">Corrupt downloads</span><strong>{{ t.corrupt }}</strong></li>
+      {% endif %}
       {# Beets review queue. Prefer the LIVE count (actual needs_review_dir
          contents — clears as albums are manually imported) over the lifetime
          needs_review outcome total; older Soularr payloads have neither or only

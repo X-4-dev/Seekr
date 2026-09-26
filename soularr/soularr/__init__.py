@@ -50,6 +50,15 @@ slskd_incomplete_dir = None
 # so it's clear which albums have been completely processed. None = leave the
 # finished album in slskd_download_dir (original behaviour).
 processed_dir = None
+# === [Import] audio validation (soularr/audio_check.py) ===
+# off / log / enforce. log: check every staged audio file and record verdicts in
+# <beets_config_dir>/audio_validation.jsonl, changing no outcome. enforce: also
+# reject an album with a corrupt file (rollback, delete, re-search). Default log.
+validate_audio = "log"
+# Max concurrent decoder subprocesses across all import threads (1..8).
+validate_audio_workers = 1
+# Seconds per file before a check is abandoned as "unknown" (>= 10).
+validate_audio_timeout = 120
 # === [Import] optional beets backend ===
 # When use_beets is True, process_completed_album drives `beet import -q` to
 # autotag/rename each completed album (writing the MusicBrainz IDs Seekr's scan
@@ -336,6 +345,15 @@ rejection_decay_hours = None
 # again. The ban is global (that peer is skipped for every album), so without
 # decay a single bad spell wrote a peer off permanently. 0 = never decay.
 rejection_ban_decay_hours = None
+# Corrupt-file tally (audio validation, enforce mode): the mirror of the
+# rejection tally above. max_user_corruptions strikes inside
+# corruption_decay_hours ban a peer from every album for
+# corruption_ban_decay_hours. Strikes are recorded on import threads.
+max_user_corruptions = None
+corruption_decay_hours = None
+corruption_ban_decay_hours = None
+user_corruptions = {}
+user_corruptions_lock = threading.Lock()
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None
@@ -559,6 +577,8 @@ download_blocklist_lock = threading.RLock()
 _last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None
+corrupt_users_path = None
+corruptions_path = None
 chat_captcha_path = None
 folder_cache_path = None
 grab_list_file_path = None
@@ -608,6 +628,9 @@ from soularr import tasks  # noqa: E402,F401
 # Same reasoning as tasks: reached as soularr.reaper.x. Imported AFTER tasks
 # because the reaper drives the download sweep through it.
 from soularr import reaper  # noqa: E402,F401
+# Audio validation. A pure module (no soularr imports), exposed as an attribute
+# so config_loader and importer call soularr.audio_check.* and tests can patch it.
+from soularr import audio_check  # noqa: E402,F401
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
@@ -626,6 +649,7 @@ from soularr.importer import (  # noqa: E402,F401
     _block_rollback_peers,
     _relocate_album_folder,
     _coverage_ok,
+    _validation_ok,
     _discard_downloaded_sources,
     _import_with_music_tag,
     _import_with_beets,

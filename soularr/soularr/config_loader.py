@@ -251,6 +251,8 @@ def setup_file_paths(args):
     soularr.download_blocklist_path = os.path.join(args.var_dir, "download_blocklist.json")
     soularr.rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
     soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")
+    soularr.corrupt_users_path = os.path.join(args.var_dir, "corrupt_users.txt")
+    soularr.corruptions_path = os.path.join(args.var_dir, "corruptions.json")
     soularr.chat_captcha_path = os.path.join(args.var_dir, "chat_captcha.json")
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
@@ -385,6 +387,31 @@ def load_settings(cfg):
     # candidate would be discarded as a mismatch; below 0.0 every title agrees.
     soularr.discard_path_min_similarity = min(1.0, max(0.0, cfg.getfloat(
         "Import", "discard_path_min_similarity", fallback=0.8)))
+    # === Audio validation before import (spec 2026-09-26) ===
+    # Default log: it cannot change an album's outcome, only spend ~2.4 s of CPU
+    # per FLAC album. An unknown value becomes log, loudly -- a typo of
+    # "enforce" must not silently switch checking off.
+    _mode = cfg.get("Import", "validate_audio", fallback="log").strip().lower()
+    if _mode not in ("off", "log", "enforce"):
+        logger.error(
+            f"[Import] validate_audio = {_mode!r} is not one of off / log / "
+            f"enforce; using log (verdicts recorded, nothing rejected).")
+        _mode = "log"
+    soularr.validate_audio = _mode
+    soularr.validate_audio_workers = min(8, max(1, cfg.getint(
+        "Import", "validate_audio_workers", fallback=1)))
+    soularr.validate_audio_timeout = max(10, cfg.getint(
+        "Import", "validate_audio_timeout", fallback=120))
+    soularr.audio_check.configure(soularr.validate_audio_workers)
+    if soularr.validate_audio != "off":
+        _formats = {"flac": "FLAC", "mp3val": "MP3"}
+        for _tool, _present in soularr.audio_check.preflight().items():
+            if not _present:
+                logger.error(
+                    f"[Import] validate_audio is {soularr.validate_audio}, but "
+                    f"`{_tool}` is not installed: {_formats[_tool]} files get "
+                    f"header-only checks and their decode stage reads 'unknown'. "
+                    f"The Soularr image installs it; a local run needs it on PATH.")
     # A move with no destination is a deletion by another name: the plugin reads
     # an empty `dest` as "delete outright". Refusing here rather than there means
     # an operator who wanted a recoverable discard dir and mistyped the key gets
@@ -596,25 +623,42 @@ def load_settings(cfg):
     # peer is still near the threshold and one more rejection re-bans it.
     soularr.rejection_ban_decay_hours = cfg.getint(
         "Search Settings", "rejection_ban_decay_hours", fallback=720)
+    # The corrupt-file ban's cool-off, read before the ignored_users merge below
+    # for the same reason. Mirrors rejection_ban_decay_hours; 0 = permanent.
+    soularr.corruption_ban_decay_hours = cfg.getint(
+        "Search Settings", "corruption_ban_decay_hours", fallback=720)
     # Strip each entry (like every other comma-separated setting): "alice, bob"
     # must yield "bob", not " bob", which would never match a peer's username.
     raw_ignored = [u.strip() for u in cfg.get("Search Settings", "ignored_users", fallback="").split(",")]
     persisted_rejected = soularr.load_rejected_users(
         soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+    persisted_corrupt = soularr.load_corrupt_users(
+        soularr.corrupt_users_path, soularr.corruption_ban_decay_hours)
     # dict.fromkeys dedupes while preserving order, so config-listed users come
     # first and the merged list is stable run to run (a set() was not).
     soularr.ignored_users = [
-        u for u in dict.fromkeys(raw_ignored + list(persisted_rejected)) if u
+        u for u in dict.fromkeys(
+            raw_ignored + list(persisted_rejected) + list(persisted_corrupt)) if u
     ]
     if persisted_rejected:
         logger.info(
             f"Loaded {len(persisted_rejected)} previously rejected user(s): "
             f"{sorted(persisted_rejected)}")
+    if persisted_corrupt:
+        logger.info(
+            f"Loaded {len(persisted_corrupt)} user(s) banned for corrupt files: "
+            f"{sorted(persisted_corrupt)}")
 
     soularr.max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
     # How long (in hours) a rejection counts toward max_user_rejections before it
     # ages out. 0 disables decay (rejections accumulate forever). Default: 7 days.
     soularr.rejection_decay_hours = cfg.getint("Search Settings", "rejection_decay_hours", fallback=168)
+    # Corrupt-file tally threshold and window; mirrors max_user_rejections /
+    # rejection_decay_hours. Floor 1: a 0 threshold would ban on no evidence.
+    soularr.max_user_corruptions = max(1, cfg.getint(
+        "Search Settings", "max_user_corruptions", fallback=3))
+    soularr.corruption_decay_hours = cfg.getint(
+        "Search Settings", "corruption_decay_hours", fallback=168)
     soularr.search_blacklist = [w.strip() for w in cfg.get("Search Settings", "search_blacklist", fallback="").split(",") if w.strip()]
     soularr.title_blacklist = [w.strip().lower() for w in cfg.get("Search Settings", "title_blacklist", fallback="").split(",") if w.strip()]
     soularr.download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
@@ -877,8 +921,10 @@ def refresh_ignored_users():
         ]
         bans = soularr.load_rejected_users(
             soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+        corrupt = soularr.load_corrupt_users(
+            soularr.corrupt_users_path, soularr.corruption_ban_decay_hours)
         soularr.ignored_users = [
-            u for u in dict.fromkeys(raw_ignored + list(bans)) if u
+            u for u in dict.fromkeys(raw_ignored + list(bans) + list(corrupt)) if u
         ]
     except Exception:
         logger.debug("Could not refresh ignored users", exc_info=True)
@@ -898,6 +944,9 @@ def initialize_runtime_state(cfg):
     # rather than resetting every invocation; entries outside the decay window
     # are pruned on load so old rejections age out.
     soularr.user_rejections = soularr.load_rejections(soularr.rejections_path, soularr.rejection_decay_hours)
+    # The corrupt-file tally, same shape and pruning (audio validation).
+    soularr.user_corruptions = soularr.load_corruptions(
+        soularr.corruptions_path, soularr.corruption_decay_hours)
     # Temporary album+peer download blocks, pruned to the decay window on load so
     # peers that failed long ago become eligible again.
     soularr.download_blocklist = soularr.load_download_blocklist(

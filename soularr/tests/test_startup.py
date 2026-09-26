@@ -445,6 +445,54 @@ class TestLoadSettings:
         assert s.needs_review_dir is None
         assert s.use_beets is False
 
+    def _with_import(self, **keys):
+        cfg = self._full_config()
+        cfg["Import"] = {k: str(v) for k, v in keys.items()}
+        return cfg
+
+    def test_validate_audio_defaults_to_log(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.load_settings(self._full_config())
+        assert s.validate_audio == "log"
+        assert s.validate_audio_workers == 1
+        assert s.validate_audio_timeout == 120
+
+    @pytest.mark.parametrize("value", ["off", "log", "enforce", " Enforce "])
+    def test_validate_audio_accepts_modes(self, s, monkeypatch, value):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.load_settings(self._with_import(validate_audio=value))
+        assert s.validate_audio == value.strip().lower()
+
+    def test_invalid_mode_falls_back_to_log_loudly(self, s, monkeypatch, caplog):
+        # A typo of "enforce" must not silently switch checking off.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        s.load_settings(self._with_import(validate_audio="enforec"))
+        assert s.validate_audio == "log"
+        assert any("validate_audio" in r.message and r.levelname == "ERROR"
+                   for r in caplog.records)
+
+    def test_workers_and_timeout_clamped(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        seen = []
+        monkeypatch.setattr(s.audio_check, "configure", seen.append)
+        s.load_settings(self._with_import(validate_audio_workers=99, validate_audio_timeout=1))
+        assert s.validate_audio_workers == 8
+        assert s.validate_audio_timeout == 10
+        assert seen == [8]
+
+    def test_preflight_logs_missing_decoders(self, s, monkeypatch, caplog):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        monkeypatch.setattr(s.audio_check, "preflight", lambda: {"flac": False, "mp3val": True})
+        s.load_settings(self._full_config())
+        errors = [r.message for r in caplog.records if r.levelname == "ERROR"]
+        assert any("flac" in m and "header-only" in m for m in errors)
+
+    def test_preflight_skipped_when_off(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        monkeypatch.setattr(s.audio_check, "preflight",
+                            lambda: pytest.fail("preflight must not run when off"))
+        s.load_settings(self._with_import(validate_audio="off"))
+
 
 # --------------------------------------------------------------------------- #
 # refresh_ignored_users

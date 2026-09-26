@@ -241,6 +241,11 @@ discard_path_check = false
 discard_path_check_dry_run = true
 # Album-title score a candidate needs to match the folder name (0.0-1.0).
 discard_path_min_similarity = 0.8
+# Check every staged audio file before import: off / log / enforce. Default log
+# (record to audio_validation.jsonl, change nothing). See config.ini.
+validate_audio = log
+validate_audio_workers = 1
+validate_audio_timeout = 120
 # How long a discard survives in discard_dir before the reaper clears it (days).
 # Deliberately separate from [Maintenance] reap_min_age.
 discard_retention_days = 14
@@ -363,6 +368,12 @@ ignored_users =
 max_user_rejections = 3
 rejection_decay_hours = 168
 rejection_ban_decay_hours = 720
+
+# The same tally for peers that serve corrupt files (validate_audio = enforce):
+# one strike per album, banned to corrupt_users.txt at the threshold.
+max_user_corruptions = 3
+corruption_decay_hours = 168
+corruption_ban_decay_hours = 720
 
 # remove_wanted_on_failure: remove an album from Seekr's wanted list after
 # repeated failures (see max_search_failures / max_download_failures). No
@@ -1302,6 +1313,8 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `folder_cache.json` | Cached peer directory listings. Entries expire per `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`, one `username<TAB>banned_at` line each. Loaded on startup and merged with `ignored_users` from config; bans older than `rejection_ban_decay_hours` are ignored. Delete a line to release a peer early. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` / `rejection_decay_hours`. Entries age out automatically. |
+| `corrupt_users.txt` | Peers auto-blocked after `max_user_corruptions` corrupt downloads, one `username<TAB>banned_at` line each; merged into `ignored_users` until `corruption_ban_decay_hours` pass. Delete a line to release a peer early. |
+| `corruptions.json` | Per-user corrupt-download timestamps backing `max_user_corruptions` / `corruption_decay_hours`. Entries age out automatically. |
 | `search_denylist.json` | Albums with too many search failures. Only consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. |
 | `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Reset at the start of each process invocation. |

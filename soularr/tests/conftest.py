@@ -162,6 +162,13 @@ _DEFAULT_GLOBALS = {
     "discard_path_check": False,
     "discard_path_check_dry_run": True,
     "discard_path_min_similarity": 0.8,
+    # Audio validation is OFF in the suite (production default is log): the
+    # existing tests stage text files named .flac, which mutagen would call
+    # corrupt, and they must see the pre-validation behaviour byte-for-byte.
+    # The validation tests set these explicitly.
+    "validate_audio": "off",
+    "validate_audio_workers": 1,
+    "validate_audio_timeout": 120,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a
     # leaked staging root makes the run-time overlay appear in tests that assert
@@ -267,6 +274,9 @@ _DEFAULT_GLOBALS = {
     # Auto-ban decay mirrors production (30 days), so bans recorded during a test
     # are still in force when it asserts on them.
     "rejection_ban_decay_hours": 720,
+    "max_user_corruptions": 3,
+    "corruption_decay_hours": 168,
+    "corruption_ban_decay_hours": 720,
     "allowed_filetypes": ["flac", "mp3"],
     "search_blacklist": [],
     "title_blacklist": [],
@@ -354,6 +364,8 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "folder_claims", {})
     monkeypatch.setattr(soularr, "user_rejections", {})
+    monkeypatch.setattr(soularr, "user_corruptions", {})
+    monkeypatch.setattr(soularr, "user_corruptions_lock", threading.Lock())
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)
     # Phase 4.4: a fresh grab_list_lock per test so a pooled-enqueue test that holds
@@ -376,6 +388,8 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))
     monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
     monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
+    monkeypatch.setattr(soularr, "corrupt_users_path", str(tmp_path / "corrupt_users.txt"))
+    monkeypatch.setattr(soularr, "corruptions_path", str(tmp_path / "corruptions.json"))
     monkeypatch.setattr(soularr, "chat_captcha_path", str(tmp_path / "chat_captcha.json"))
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
