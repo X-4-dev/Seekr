@@ -220,15 +220,73 @@ class TestCheckFileHeader:
         monkeypatch.setattr(audio_check.mutagen, "File", boom)
         assert audio_check.check_file(str(path), 10).verdict == "unknown"
 
-    def test_zero_length_is_corrupt(self, tmp_path, monkeypatch):
-        path = tmp_path / "x.flac"
+    def test_zero_length_is_corrupt_for_header_only_formats(self, tmp_path, monkeypatch):
+        # No decoder checks an .m4a, so the header's length is all we have.
+        path = tmp_path / "x.m4a"
         path.write_bytes(b"x" * 100)
 
-        flac = _parsed(audio_check.mutagen.flac.FLAC, 0)
-        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: flac)
+        class Info:
+            length = 0
+
+        class Obj:
+            info = Info()
+
+        monkeypatch.setattr(audio_check.mutagen, "File", lambda f: Obj())
         result = audio_check.check_file(str(path), 10)
         assert result.verdict == "corrupt"
         assert "zero length" in result.detail
+
+    def test_zero_length_flac_is_left_to_the_decoder(self, tmp_path, monkeypatch):
+        # Final review #4: STREAMINFO total_samples = 0 means "unknown length"
+        # (streamed/piped encodes). Valid FLAC; flac -t decides, not the header.
+        path = tmp_path / "x.flac"
+        path.write_bytes(b"x" * 100)
+        monkeypatch.setattr(audio_check.mutagen, "File",
+                            lambda f: _parsed(audio_check.mutagen.flac.FLAC, 0))
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (0, "", ""))
+        assert audio_check.check_file(str(path), 10).verdict == "ok"
+
+    def _short_read(self, monkeypatch):
+        # mutagen's read_full raises a bare IOError() (no errno) when a tag's
+        # declared size runs past EOF: a content defect, not an I/O failure.
+        def short(fileobj):
+            try:
+                raise IOError()
+            except OSError as exc:
+                raise mutagen.MutagenError(exc) from exc
+        monkeypatch.setattr(audio_check.mutagen, "File", short)
+
+    def test_short_read_goes_on_to_the_decoder(self, tmp_path, monkeypatch):
+        # Final review #5: must not stop at "unknown" and skip the decode.
+        path = tmp_path / "x.mp3"
+        path.write_bytes(b"x" * 100)
+        self._short_read(monkeypatch)
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/mp3val")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (0, OVERWRITTEN, ""))
+        result = audio_check.check_file(str(path), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "mp3val")
+
+    def test_short_read_is_corrupt_for_header_only_formats(self, tmp_path, monkeypatch):
+        path = tmp_path / "x.m4a"
+        path.write_bytes(b"x" * 100)
+        self._short_read(monkeypatch)
+        result = audio_check.check_file(str(path), 10)
+        assert (result.verdict, result.stage) == ("corrupt", "header")
+        assert "short read" in result.detail
+
+    def test_unexpected_checker_exception_is_unknown(self, tmp_path, monkeypatch):
+        # Final review #3: a checker bug must never escape or become a verdict.
+        path = tmp_path / "x.flac"
+        path.write_bytes(b"x" * 100)
+
+        def bug(fileobj):
+            raise ValueError("mutagen bug")
+
+        monkeypatch.setattr(audio_check.mutagen, "File", bug)
+        result = audio_check.check_file(str(path), 10)
+        assert result.verdict == "unknown"
+        assert "mutagen bug" in result.detail
 
 
 class TestCheckFileDecoders:
@@ -276,6 +334,58 @@ class TestCheckFileDecoders:
         path = self._file(tmp_path, "a.flac")
         assert audio_check.check_file(path, 10).verdict == "ok"
         assert seen == [["/usr/bin/flac", "-t", "-s", os.path.abspath(path)]]
+
+    @pytest.mark.parametrize("rc", [-15, -10, -9])
+    def test_flac_killed_by_signal_is_unknown(self, tmp_path, monkeypatch, header_ok, rc):
+        # Final review #1: tini -g signals the whole group, so every docker stop
+        # or USR1 wake kills an in-flight flac -t. That is not a finding.
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (rc, "", ""))
+        result = audio_check.check_file(self._file(tmp_path, "a.flac"), 10)
+        assert result.verdict == "unknown"
+        assert f"signal {-rc}" in result.detail
+
+    @pytest.mark.parametrize("rc", [2, 126, 127])
+    def test_flac_exit_other_than_one_is_unknown(self, tmp_path, monkeypatch, header_ok, rc):
+        # 126/127: nice could not exec the tool. Only 1 is flac's failure code.
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (rc, "", "nice: boom"))
+        assert audio_check.check_file(self._file(tmp_path, "a.flac"), 10).verdict == "unknown"
+
+    def test_file_vanishing_before_the_decoder_is_unknown(self, tmp_path, monkeypatch, header_ok):
+        # Final review #2: the file can go while the thread waits on the
+        # decoder semaphore; flac then exits 1 with "can't open input file".
+        path = self._file(tmp_path, "a.flac")
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+
+        def gone(argv, timeout):
+            os.remove(path)
+            return 1, "", "ERROR: can't open input file a.flac"
+
+        monkeypatch.setattr(audio_check, "_run", gone)
+        result = audio_check.check_file(path, 10)
+        assert result.verdict == "unknown"
+        assert "vanished" in result.detail
+
+    def test_flac_detail_is_the_error_not_the_footer(self, tmp_path, monkeypatch, header_ok):
+        # Final review #7: some flac error types end with a generic help footer.
+        stderr = (
+            "a.flac: *** Got error code 0:FLAC__STREAM_DECODER_ERROR_STATUS_LOST_SYNC after processing 4067328 samples\n"
+            "a.flac: *** Got error code 0:FLAC__STREAM_DECODER_ERROR_STATUS_LOST_SYNC after processing 4067328 samples\n"
+            "\n"
+            "a.flac: ERROR while decoding data\n"
+            "       state = FLAC__STREAM_DECODER_ABORTED\n"
+            "If you think this is a bug, please report it at\n"
+            "https://github.com/xiph/flac/issues\n"
+            'Make sure to use the "Monitor" feature to monitor the bug status.\n'
+        )
+        monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")
+        monkeypatch.setattr(audio_check, "_run", lambda argv, timeout: (1, "", stderr))
+        result = audio_check.check_file(self._file(tmp_path, "a.flac"), 10)
+        assert result.verdict == "corrupt"
+        assert "LOST_SYNC" in result.detail
+        assert "ABORTED" in result.detail
+        assert "github" not in result.detail and "Monitor" not in result.detail
 
     def test_timeout_is_unknown(self, tmp_path, monkeypatch, header_ok):
         monkeypatch.setattr(audio_check, "_tool_path", lambda tool: "/usr/bin/flac")

@@ -160,6 +160,48 @@ class TestValidationLog:
         assert s.move_files_to_import_folder(album, str(folder), [])[1] is True
 
 
+class TestNeverRaises:
+    """Final review #3: validation is telemetry in log mode and a verdict only
+    on `corrupt`; an unexpected failure anywhere in it must not escape, leave
+    files staged, or change the album's outcome."""
+
+    @pytest.mark.parametrize("mode", ["log", "enforce"])
+    def test_checker_exception_lets_the_album_through(self, s, monkeypatch, staged, mode):
+        s.validate_audio = mode
+
+        def boom(paths, timeout):
+            raise RuntimeError("checker bug")
+
+        monkeypatch.setattr(s.audio_check, "check_files", boom)
+        album, folder = staged
+        assert s.move_files_to_import_folder(album, str(folder), [])[1] is True
+
+    def test_unencodable_log_line_changes_nothing(self, s, monkeypatch, staged):
+        # A surrogate-escaped filename (undecodable bytes on disk) cannot be
+        # written as UTF-8 with ensure_ascii=False: UnicodeEncodeError, not OSError.
+        s.validate_audio = "log"
+
+        def fake(paths, timeout):
+            return [FileResult(p.replace("t2", "t2\udcff"), "corrupt" if "t2" in p else "ok",
+                               "flac", "boom") for p in paths]
+
+        monkeypatch.setattr(s.audio_check, "check_files", fake)
+        album, folder = staged
+        assert s.move_files_to_import_folder(album, str(folder), [])[1] is True
+
+    def test_charging_failure_still_rejects(self, s, monkeypatch, staged):
+        s.validate_audio = "enforce"
+        _verdicts(s, monkeypatch, bad={"t2.flac"})
+
+        def boom(*a, **k):
+            raise RuntimeError("tally bug")
+
+        monkeypatch.setattr(s, "record_corrupt_peers", boom)
+        album, folder = staged
+        assert s.move_files_to_import_folder(album, str(folder), [])[1] is False
+        assert album["validation_rejected"] is True
+
+
 class TestOutcome:
     def test_rejected_album_is_recorded_corrupt(self, s, monkeypatch, staged):
         s.validate_audio = "enforce"

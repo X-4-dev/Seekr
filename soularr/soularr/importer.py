@@ -519,8 +519,10 @@ def _append_validation_log(album_data, mode, pairs, seconds, action):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        logger.warning(f"Could not append to the audio validation log {path}: {exc}")
+    except Exception as exc:  # noqa: BLE001 -- telemetry must never gate an import
+        # Not only OSError: a surrogate-escaped filename (undecodable bytes on
+        # disk) raises UnicodeEncodeError writing UTF-8 with ensure_ascii=False.
+        logger.warning(f"Could not append to the audio validation log {path}: {exc!r}")
 
 
 def _validation_ok(album_data):
@@ -550,8 +552,16 @@ def _validation_ok(album_data):
         return True
     label = soularr.album_label(album_data, album_data.get("album_id"))
     started = time.monotonic()
-    results = soularr.audio_check.check_files(
-        [f["import_path"] for f in audio], soularr.validate_audio_timeout)
+    try:
+        results = soularr.audio_check.check_files(
+            [f["import_path"] for f in audio], soularr.validate_audio_timeout)
+    except Exception:  # noqa: BLE001 -- "could not check" is never "corrupt" (D5)
+        # check_file already turns its own failures into `unknown`; this guards
+        # the rest. Escaping here would leave the album staged but un-imported,
+        # and every re-drive would raise again until it was parked.
+        logger.exception(
+            f"Audio validation of {label} failed unexpectedly; letting it through unchecked")
+        return True
     pairs = list(zip(audio, results))
     corrupt = [(f, r) for f, r in pairs if r.verdict == "corrupt"]
     for file, result in pairs:
@@ -578,15 +588,24 @@ def _validation_ok(album_data):
         f"audio file(s) are corrupt"
         f"{' (from ' + ', '.join(peers) + ')' if peers else ''}. Rolling it back, "
         f"deleting its files and failing it for re-search.")
-    if peers and soularr.enable_download_blocklist:
-        for username in peers:
-            soularr.block_album_user(
-                soularr.download_blocklist, album_data.get("album_id"), username,
-                soularr.max_peer_download_failures, failures=1)
-        soularr.save_download_blocklist(
-            soularr.download_blocklist_path, soularr.download_blocklist)
-    soularr.record_corrupt_peers(peers, album_label=label)
+    # The album is rejected whatever happens below: charging peers is
+    # bookkeeping, and a failure in it must neither escape (leaving the album
+    # staged, re-driven and re-charged every cycle) nor un-reject the album.
     album_data["validation_rejected"] = True
+    try:
+        if peers and soularr.enable_download_blocklist:
+            for username in peers:
+                soularr.block_album_user(
+                    soularr.download_blocklist, album_data.get("album_id"), username,
+                    soularr.max_peer_download_failures, failures=1)
+            soularr.save_download_blocklist(
+                soularr.download_blocklist_path, soularr.download_blocklist)
+    except Exception:  # noqa: BLE001
+        logger.exception(f"Could not record the per-album failure for {label}'s corrupt peers")
+    try:
+        soularr.record_corrupt_peers(peers, album_label=label)
+    except Exception:  # noqa: BLE001
+        logger.exception(f"Could not record corrupt-file strikes for {label}'s peers")
     return False
 
 
