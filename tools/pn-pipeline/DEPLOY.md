@@ -1075,6 +1075,16 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.47.1.** Nothing to do, and no new required keys. One fix:
+
+- **An album whose path holds a typographic apostrophe (’) is now counted.** PowerShell
+  reads U+2018..U+201B as single quotes, so the attempt counter for such an album was saved
+  as a file that did not parse, and every read came back 0. Its quarantines never added up
+  to `MaxQuarantineAttempts`, and the retry source offered it again every batch, for ever.
+  MEASURED 2026-09-25 on both boxes: ~13 passes each, one every 4.5 minutes. Pull counters
+  for such paths never added up either. The broken counter files are overwritten on the next
+  write, so an album looping at upgrade time gets at most one more pass.
+
 **Upgrading to 2.47.0.** Nothing to do, and no new required keys. Three behaviours change,
 all of them from the first live Platinum Notes drive (2026-09-23):
 

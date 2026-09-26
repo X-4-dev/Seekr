@@ -92,9 +92,14 @@ function Save-PnAttemptTable {
     # Counts are integers; the reserved 'Release' field is a STRING, and writing it with
     # the [int] cast every value used to get would have stored 0 for every release --
     # making all of them look identical, which is the exact bug the field exists to fix.
+    #
+    # ESCAPED BY THE LANGUAGE'S OWN RULE, not by doubling the ASCII quote. The tokenizer
+    # also closes a '...' string on U+2018..U+201B, so 'Al<U+2019>Tarba' ended early, the
+    # file failed to parse, and the counter read back 0 on every quarantine -- measured
+    # 2026-09-25 as two albums retried ~13 times each against a budget of 2.
     $lines = foreach ($k in $Table.Keys) {
         $v = $Table[$k]
-        if ($v -is [string]) { "    $k = '$($v -replace "'", "''")'" }
+        if ($v -is [string]) { "    $k = '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($v))'" }
         else                 { "    $k = $([int]$v)" }
     }
     $body  = "@{`n" + ($lines -join "`n") + "`n}"

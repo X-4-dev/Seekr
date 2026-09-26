@@ -2,10 +2,10 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **316 mutations across 31 files** at 2.47.0, heaviest first --
+        SCOPE, kept honest: **317 mutations across 31 files** at 2.47.1, heaviest first --
         Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 17,
         Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
-        StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 7,
+        StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 8,
         Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5, ClaimsLocal 5,
         pn-control 4, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
         Register-PnReconnectTask 1, drive-pn-live 1.
@@ -850,6 +850,7 @@ $mutations = @(
     @{ F=$CF; N='resume: adoption counts every file'; From='                if (Test-PnLocalCopyComplete -LocalDir $legacyLocal -TrackCount ([int]$a.TrackCount)) {'; To='                if ((Test-Path -LiteralPath $legacyLocal) -and @(Get-ChildItem -LiteralPath $legacyLocal -File).Count -ge [int]$a.TrackCount) {'; Tests=$tPull }
     @{ F=$ST; N='counters: pull counters shared across stacks'; From='    return "pull|$Source|$RelPath"'; To='    return $RelPath'; Tests=$tPull }
     @{ F=$ST; N='counters: retry -Album leaves the per-stack counters'; From='            Remove-Item -LiteralPath $f.FullName -Force'; To='            $null = $null'; Tests=@(Join-Path $mod 'tests\Command.Tests.ps1') }
+    @{ F=$ST; N='counters: a typographic apostrophe ends the saved string'; From='        if ($v -is [string]) { "    $k = ''$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($v))''" }'; To='        if ($v -is [string]) { "    $k = ''$($v -replace "''", "''''")''" }'; Tests=@(Join-Path $mod 'tests\State.Tests.ps1') }
     @{ F=$P;  N='chunk: a thrown pull ends the phase'; From='                $chunkThrew[$srcName] = [string]$_.Exception.Message'; To='                return (New-PnPhaseResult -Success $false -Outcome ''transient'' -Message ''mutated'')'; Tests=$tPull }
 
     # ------------------------------------------- long-path preflight (2026-09-15)
