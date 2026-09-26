@@ -488,29 +488,41 @@ def album_year_sort_key(album: Mapping) -> tuple:
             (album["title"] or "").lower(), album["id"])
 
 
-# "An owned artist similar to the seed": the identity rule shared by the
-# player's similar seed (queue_tracks) and auto-continue (next_owned_album),
-# and the same one get_owned_similar_artists uses. A neighbour matches when
-# its mbid matches an artist's mb_id OR its folded name matches
-# normalized_name. Expects the candidate artist aliased `ar`; binds the seed
-# artist id TWICE (its neighbour list, then "never the seed itself").
+# "An artist similar to the seed": the identity rule shared by the player's
+# similar seed (queue_tracks) and auto-continue (next_owned_album), and the
+# same join get_owned_related uses. A neighbour matches when its mbid matches
+# an artist's mb_id OR its folded name matches normalized_name. Binds the
+# seed artist id TWICE (its neighbour list, then "never the seed itself").
 #
-# EXISTS, not a JOIN onto artist_similar, and not for style: an artist can
-# satisfy BOTH arms (one neighbour row carrying its mbid, another carrying
-# its name) and a join then emits it once per matching row. m018 stores
-# neighbours by NAME, not by id, so the match runs outward from the seed's
-# neighbour list onto whichever artists match.
-_SIMILAR_TO_SEED_SQL = (
-    "EXISTS (SELECT 1 FROM artist_similar sim"
-    "         WHERE sim.artist_id = ?"
-    "           AND ((sim.neighbor_mbid IS NOT NULL"
-    "                 AND sim.neighbor_mbid <> ''"
-    "                 AND ar.mb_id = sim.neighbor_mbid)"
-    "             OR (sim.neighbor_norm <> ''"
-    "                 AND ar.normalized_name ="
-    "                     sim.neighbor_norm)))"
-    " AND ar.id <> ?"
-)
+# DISTINCT: an artist can satisfy BOTH arms (one neighbour row carrying its
+# mbid, another carrying its name), and the join emits it once per matching
+# row. The callers' `IN (...)` would absorb a repeat anyway -- a join onto
+# this once queued every track twice -- so it only keeps the list short.
+#
+# Resolved ON ITS OWN, before the albums are read, and not as a predicate
+# inside the album query. That predicate (an EXISTS per album) left the
+# planner to start from albums or files: 4.1 s on the production snapshot
+# under exact statistics, scanning all 1.9M albums, and past 30 s when the
+# statistics were 2x out of date, where it scanned 1.28M files and the
+# ORDER BY defeated the LIMIT. From the seed outward it is the seed's
+# neighbour list (40 rows at most in production) and an index seek per
+# neighbour; the album query then reads those artists' albums by artist id.
+_SIMILAR_ARTIST_IDS_SQL = """
+    SELECT DISTINCT a.id
+      FROM artist_similar s
+      JOIN artists a
+        ON (s.neighbor_mbid IS NOT NULL AND s.neighbor_mbid <> ''
+            AND a.mb_id = s.neighbor_mbid)
+        OR (s.neighbor_norm <> ''
+            AND a.normalized_name = s.neighbor_norm)
+     WHERE s.artist_id = ? AND a.id <> ?
+     ORDER BY a.id
+"""
+# ...and the album read it feeds goes by artist, pinned. Without statistics
+# SQLite prefers idx_albums_owned_release_key for any "these artists' owned
+# albums" read (see Database.refresh_planner_stats), and here that is every
+# owned album in the library, filtered afterwards.
+_SIMILAR_ALBUMS_INDEX = "INDEXED BY idx_albums_artist_owned_monitored"
 
 
 class Database:
@@ -5316,6 +5328,14 @@ class Database:
             ).fetchall()
         return {r["relpath"]: dict(r) for r in rows}
 
+    def _similar_artist_ids(self, seed: int) -> list[int]:
+        """Ids of the artists similar to `seed`, never `seed` itself (see
+        _SIMILAR_ARTIST_IDS_SQL). Any artist row: callers keep to owned
+        albums themselves."""
+        with self._ro() as conn:
+            return [r[0] for r in conn.execute(
+                _SIMILAR_ARTIST_IDS_SQL, (seed, seed))]
+
     def queue_tracks(
         self,
         *,
@@ -5355,6 +5375,7 @@ class Database:
         where = ["al.owned = 1"]
         params: list = []
         join = ""
+        albums_index = ""
         if album_id is not None:
             where.append("al.id = ?")
             params.append(album_id)
@@ -5375,11 +5396,14 @@ class Database:
             where.append("g.name = ?")
             params.append(genre)
         elif similar_to is not None:
-            # See _SIMILAR_TO_SEED_SQL for the identity rule and why it is
-            # EXISTS rather than a join. `ar` is already joined on
-            # al.artist_id, so no second copy of `artists` is needed.
-            where.append(_SIMILAR_TO_SEED_SQL)
-            params.extend([similar_to, similar_to])
+            # Resolved first; see _SIMILAR_ARTIST_IDS_SQL for why.
+            similar = self._similar_artist_ids(similar_to)
+            if not similar:
+                return []
+            where.append(
+                f"al.artist_id IN ({','.join('?' * len(similar))})")
+            params.extend(similar)
+            albums_index = _SIMILAR_ALBUMS_INDEX
         elif random_albums > 0:
             where.append(
                 "al.id IN (SELECT id FROM albums WHERE owned = 1 "
@@ -5407,7 +5431,7 @@ class Database:
                    COALESCE(t.track_artist, ar.name) AS artist,
                    al.title     AS album
               FROM album_files f
-              JOIN albums  al ON al.id = f.album_id
+              JOIN albums  al {albums_index} ON al.id = f.album_id
               JOIN artists ar ON ar.id = al.artist_id
               {join}
               LEFT JOIN album_track_tags t
@@ -5447,15 +5471,16 @@ class Database:
             if later:
                 return int(later[0]["id"])
         marks = ",".join("?" * len(skip))
+        similar = (self._similar_artist_ids(anchor["artist_id"])
+                   if anchor is not None else [])
         with self._ro() as conn:
-            if anchor is not None:
+            if similar:
                 row = conn.execute(
-                    "SELECT al.id FROM albums al"
-                    "  JOIN artists ar ON ar.id = al.artist_id"
-                    f" WHERE al.owned = 1 AND al.id NOT IN ({marks})"
-                    f"   AND {_SIMILAR_TO_SEED_SQL}"
+                    f"SELECT id FROM albums {_SIMILAR_ALBUMS_INDEX}"
+                    f" WHERE artist_id IN ({','.join('?' * len(similar))})"
+                    f"   AND owned = 1 AND id NOT IN ({marks})"
                     " ORDER BY RANDOM() LIMIT 1",
-                    [*skip, anchor["artist_id"], anchor["artist_id"]],
+                    [*similar, *skip],
                 ).fetchone()
                 if row is not None:
                     return int(row[0])

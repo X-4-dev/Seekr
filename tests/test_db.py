@@ -6,6 +6,7 @@ and :memory: instances aren't shared across connections."""
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -3040,6 +3041,123 @@ class QueueTracksTest(_DBFixture):
         q = self.db.queue_tracks(random_albums=1)
         self.assertTrue(q)
         self.assertEqual(len({t["album_id"] for t in q}), 1)
+
+
+class SimilarSeedPlanTest(_DBFixture):
+    """The similar-artist reads -- queue_tracks(similar_to=) and
+    next_owned_album's similar step -- read albums by artist id, whatever the
+    statistics.
+
+    They used to test every owned album against the seed's neighbour list (an
+    EXISTS per album): 4.1 s on the production snapshot under exact
+    statistics, scanning all 1.9M albums, and past 30 s under statistics 2x
+    out of date, scanning 1.28M files with the ORDER BY defeating the LIMIT.
+    """
+
+    _owned_album = QueueTracksTest._owned_album
+
+    # sqlite_stat1 measured on the production snapshot (2026-09-26: 1.92M
+    # albums, 25k artists, 1.28M files) for the tables these reads touch.
+    PRODUCTION_STATS = [
+        ("album_files", "idx_album_files_album", "1278385 10"),
+        ("album_files", "sqlite_autoindex_album_files_1", "1278385 10 1"),
+        ("album_track_tags", "sqlite_autoindex_album_track_tags_1",
+         "225275 9 1"),
+        ("albums", "idx_albums_artist_owned_monitored", "1918711 77 40 38"),
+        ("albums", "idx_albums_owned_release_key", "1918711 959356 1"),
+        ("albums", "idx_albums_release_key", "1918711 1"),
+        ("albums", "idx_albums_wanted", "300 300 300 300"),
+        ("albums", "sqlite_autoindex_albums_1", "1918711 77 1"),
+        ("artist_similar", "idx_artist_similar_mbid", "813827 9"),
+        ("artist_similar", "idx_artist_similar_norm", "813827 8"),
+        ("artist_similar", "sqlite_autoindex_artist_similar_1", "813827 33 1"),
+        ("artists", "idx_artists_mb_id", "24645 1"),
+        ("artists", "idx_artists_name", "25213 1"),
+        ("artists", "idx_artists_normalized_name", "25213 1 1"),
+        ("artists", "sqlite_autoindex_artists_1", "25213 6304 1"),
+    ]
+
+    @staticmethod
+    def _halved(rows):
+        """The same library at half its size: what the statistics say an
+        import later, before the refresh catches up."""
+        out = []
+        for tbl, idx, stat in rows:
+            f = [int(x) for x in stat.split()]
+            n = max(1, f[0] // 2)
+            out.append((tbl, idx, " ".join(str(min(n, x)) for x in [n] + f[1:])))
+        return out
+
+    def setUp(self):
+        super().setUp()
+        self.seed, _ = self.db.add_local_artist("Radiohead")
+        self.anchor = self._owned_album(
+            "Kid A", [("01 Everything.flac", 1, 1.0)], artist_id=self.seed)
+        for name in ("Portishead", "Massive Attack", "Tricky"):
+            other, _ = self.db.add_local_artist(name)
+            self._owned_album(f"{name} LP", [("01 a.flac", 1, 1.0)],
+                              artist_id=other)
+        self.db.replace_artist_similar(self.seed, [
+            {"name": n, "mbid": None}
+            for n in ("Portishead", "Massive Attack", "Tricky")])
+
+    def _install_stats(self, rows) -> None:
+        with self.db._tx() as conn:
+            conn.execute("ANALYZE")
+            conn.execute("DELETE FROM sqlite_stat1")
+            conn.executemany("INSERT INTO sqlite_stat1 VALUES (?, ?, ?)", rows)
+            conn.execute("ANALYZE sqlite_schema")
+
+    def _plans_of(self, call) -> list[tuple[str, str]]:
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            call()
+        finally:
+            conn.set_trace_callback(None)
+        # The similar step's statements only: the resolution (or, before,
+        # the one statement doing both) and the album read it feeds.
+        return [(sql, " / ".join(r[3] for r in conn.execute(
+                    f"EXPLAIN QUERY PLAN {sql} /* {n} */")))
+                for n, sql in enumerate(seen)
+                if "artist_similar" in sql or "artist_id IN (" in sql]
+
+    def test_the_reads_go_by_artist_under_any_statistics(self):
+        for stats_name, rows in (
+                ("production", self.PRODUCTION_STATS),
+                ("production at half size", self._halved(
+                    self.PRODUCTION_STATS)),
+                ("none", [])):
+            self._install_stats(rows)
+            for name, call in (
+                    ("queue_tracks", lambda: self.db.queue_tracks(
+                        similar_to=self.seed)),
+                    ("next_owned_album", lambda: self.db.next_owned_album(
+                        self.anchor))):
+                with self.subTest(stats=stats_name, query=name):
+                    plans = self._plans_of(call)
+                    self.assertTrue(
+                        any("artist_similar" in sql for sql, _ in plans))
+                    for sql, plan in plans:
+                        self.assertNotRegex(plan, r"\bSCAN (al|albums|f)\b",
+                                            sql)
+                        if "artist_similar" in sql:
+                            self.assertNotRegex(plan, r"\bSCAN s\b", sql)
+                        if re.search(r"\b(FROM|JOIN)\s+albums\b", sql):
+                            # Not merely "no scan": the old auto-continue
+                            # step searched every OWNED album (owned=?).
+                            self.assertRegex(
+                                plan, r"SEARCH (al|albums) USING (COVERING )?"
+                                      r"INDEX \w+ \(artist_id=\?", sql)
+
+    def test_both_reach_the_same_similar_artists(self):
+        queued = {t["artist_id"]
+                  for t in self.db.queue_tracks(similar_to=self.seed)}
+        self.assertEqual(len(queued), 3)
+        picked = {self.db.get_album(self.db.next_owned_album(self.anchor))
+                  ["artist_id"] for _ in range(40)}
+        self.assertEqual(picked, queued)
 
 
 class PlayableExtensionParityTest(unittest.TestCase):
