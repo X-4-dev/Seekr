@@ -458,6 +458,28 @@ and clearing it there would resume SSH to a machine PN had finished with.
 
 ---
 
+## Adding an overflow storage box to a stack
+
+Order matters; each step is the precondition for the next. Details and the reasons are in
+`README.md` → *Overflow offload*.
+
+1. **Seekr first, then PN.** Seekr must acknowledge the box at check-in, and PN must know
+   about tiers, before any stack moves an album there.
+2. **Verify the box** with PN's `verify-claims.ps1`, using a scratch root on the SAME
+   filesystem as the overflow path. Do not continue on a failure.
+3. **Keys.** Put the stack's public key and every PN pipeline's public key in the box's
+   `authorized_keys`. Mount the stack's private key and a checked `known_hosts` into the
+   container.
+4. **Configure `[Offload]` with `enabled = false`**, all connection keys set.
+5. **Rebuild and restart the stack.** In the log, confirm there is **no**
+   `offload is OFF:` line (the fingerprint cross-check, one-device check and Seekr's
+   acknowledgement all passed), and on the Seekr panel that the stack reports its offload
+   state.
+6. **Set `enabled = true`.** The next disk pause starts a pass; watch for
+   `offload: moved <folder>` and the panel's `offloading x/yGB`.
+
+---
+
 ## What NOT to do
 
 - **Do not point two stacks at one Soulseek account.** They disconnect each other in a

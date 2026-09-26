@@ -8,8 +8,10 @@ COPY requirements.txt .
 # flac + mp3val: decode checks for downloaded audio before import
 # (soularr/audio_check.py). ~1 MB together; ffmpeg was measured at +434 MB and
 # 35 s per MP3 album, and is deliberately not used.
+# rclone + openssh-client: overflow offload (soularr/offload.py) copies units to a
+# storage box with rclone and runs offload_helper.sh there over plain ssh.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini flac mp3val \
+    && apt-get install -y --no-install-recommends tini flac mp3val rclone openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 

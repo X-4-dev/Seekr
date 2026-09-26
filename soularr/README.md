@@ -1166,6 +1166,59 @@ the stacks that can work it. See **Disk headroom** under [Daemon Mode](#daemon-m
 A paused, disabled or disk-gated stack is still **gathered from** by the PN pipeline: none
 of those stop it downloading, so it still holds completed albums only PN can move.
 
+### Overflow offload (`[Offload]`)
+
+While the disk-headroom pause is set, Soularr moves **just enough** of `processed_dir`
+(the stack's `completed/`) to an SFTP storage box to reach `disk_resume_gb + margin_gb`:
+newest albums first, at most `max_gb_per_pass` per pass, whole top-level folders only (PN
+never splits an artist, and neither does this). PN gathers from the box too, but only once
+the stacks themselves cannot fill a batch. Off unless `sftp_host` is set and `enabled = true`.
+
+**How it stays out of PN's way.** A folder is *claimed by rename* into
+`completed/.pn-offload/<id>/` before anything is copied — the same trick PN's own claims
+use, so exactly one of the two gets it (PN records the loser as `lost` and refills). rclone
+**copies** it to the box's hidden `.pn-incoming/`, and a small script piped over ssh then
+makes each album visible with one rename. The local copy is deleted only after that. A
+failure before the box has it returns the folder to `completed/` at once; a folder that is
+half-published on the box is finished on the next pass, never returned.
+
+**Requirements** — offloading stays OFF, with an `offload is OFF: <reason>` line, until all hold:
+
+- `[Download Settings] disk_headroom_gb` > 0 (nothing else starts a pass);
+- the stack has joined the fleet (`[Seekr] advertise_url`) and Seekr **acknowledged the box**
+  at check-in (an older Seekr cannot, so upgrade Seekr first);
+- `processed_dir` and `download_dir` are on **one device** (else freeing one does not move
+  the free space the gate measures);
+- the key in `known_hosts_file` matches `host_key_fingerprint`.
+
+**Setting up a storage box:**
+
+1. A login user with bash, coreutils and findutils (GNU `find`/`stat`/`mv`), and the overflow
+   `path` created under it, on one filesystem. Nothing else is installed there.
+2. Its `authorized_keys` holds **this stack's** public key (for rclone and ssh) and **each PN
+   pipeline's** public key (PN gathers with its own key).
+3. Mount the private key and a `known_hosts` file into the container, e.g. `/data/offload/`,
+   and point `sftp_key_file` / `known_hosts_file` at them. Get the `known_hosts` line with
+   `ssh-keyscan -p <port> <box>` and check it against the box.
+4. `host_key_fingerprint` is the same key in WinSCP form, for PN: run
+   `pn-pipeline.ps1 scan-hostkey -SshHost <box>` and paste the value, with no quotes.
+5. Run PN's `verify-claims.ps1` against the box before anything depends on it.
+
+**A full box.** Below `remote_min_free_gb` free, the stack stops offloading and waits to be
+drained normally; a box may stay full. When several stacks **share** a box, raise it to at
+least (stacks sharing it) × `max_gb_per_pass`, because each checks free space on its own.
+
+**Retiring a box.** Set `enabled = false` and **keep the connection keys**: the stack keeps
+declaring the box to Seekr, so PN keeps draining it. Deleting the keys (or forgetting the
+worker row in Seekr) strands whatever the box still holds.
+
+**On the panel.** Each stack's row adds `offloading x/yGB`, `overflow full`,
+`overflow unreachable`, `offload stuck: …` or `offload off: …`, and the page shows the
+**overflow backlog** — albums on storage boxes, summed over distinct boxes. Those albums are
+neither wanted nor owned yet: **a wanted-list batch is done only when the stacks are idle and
+the overflow backlog is 0**. Load the next batch before that and the in-transit albums are
+downloaded again.
+
 ---
 
 ## Daemon Mode
