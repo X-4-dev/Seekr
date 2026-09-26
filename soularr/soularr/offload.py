@@ -1,0 +1,220 @@
+"""
+Overflow offload: while the disk-headroom pause is set, move just enough of
+processed_dir to an SFTP storage box that PN gathers from at a lower priority.
+
+Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md.
+Plan deviations (phases instead of album comparison) are recorded in
+docs/superpowers/plans/2026-09-26-soularr-overflow-offload.md.
+
+THE CLAIM IS A RENAME, exactly as PN's is: a unit is renamed into
+processed_dir/.pn-offload/<id>/ before anything is copied, so PN and this module
+can never both own it. PN never lists a top-level .pn-* entry.
+
+COPY, NEVER MOVE. The local copy stays whole until the box holds a verified copy,
+so every failure before finalize can be undone by one rename back.
+"""
+import base64
+import hashlib
+import json
+import logging
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections import namedtuple
+
+import soularr
+from soularr import diskguard
+# Imported, not re-implemented: the claim rename and Soularr's own publish into
+# processed_dir must be mutually exclusive, and publish holds exactly this lock.
+from soularr.beets_import import _beets_lock
+
+logger = logging.getLogger("soularr")
+
+_GB = 1024 ** 3
+OFFLOAD_DIR = ".pn-offload"
+INCOMING_DIR = ".pn-incoming"
+HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "offload_helper.sh")
+_SSH_TIMEOUT = 120
+# held walks the whole overflow root with du; give it longer.
+_HELD_TIMEOUT = 600
+
+
+class RemoteError(Exception):
+    """The storage box did not give a usable answer."""
+
+
+# --------------------------------------------------------------------------- #
+# Keys
+# --------------------------------------------------------------------------- #
+def fingerprint_digest(fingerprint):
+    """The SHA256 digest part of a WinSCP fingerprint, without 'SHA256:'."""
+    tokens = (fingerprint or "").split()
+    if not tokens:
+        return ""
+    digest = tokens[-1]
+    return digest[7:] if digest.startswith("SHA256:") else digest
+
+
+def normalise_path(path):
+    p = (path or "").strip()
+    while "//" in p:
+        p = p.replace("//", "/")
+    if len(p) > 1:
+        p = p.rstrip("/")
+    return p
+
+
+def overflow_key(fingerprint, path):
+    """A box's identity: host-key digest + normalised path, never the host name.
+
+    Must match PN's Get-PnOverflowKey exactly; the parity vector is in both
+    suites. Seekr's panel dedupes the overflow backlog on it.
+    """
+    return f"{fingerprint_digest(fingerprint)}|{normalise_path(path)}"
+
+
+def known_hosts_digests(path):
+    """SHA256 digests (unpadded base64, as ssh and WinSCP print them) of every
+    key PINNED in a known_hosts file. @revoked / @cert-authority lines are not
+    pins and are skipped."""
+    out = set()
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text or text.startswith("#") or text.startswith("@"):
+                continue
+            parts = text.split()
+            if len(parts) < 3:
+                continue
+            try:
+                blob = base64.b64decode(parts[2], validate=True)
+            except ValueError:
+                continue
+            out.add(base64.b64encode(hashlib.sha256(blob).digest())
+                    .decode("ascii").rstrip("="))
+    return out
+
+
+def parse_reply(text, command):
+    """The helper's output lines before its sentinel. A reply with no sentinel
+    is a FAILURE -- a truncated answer must never read as an empty one."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        raise RemoteError(f"{command}: no sentinel (empty reply)")
+    last = lines[-1].strip()
+    if last == "OFFLOAD_OK":
+        return lines[:-1]
+    if last.startswith("OFFLOAD_ERR"):
+        raise RemoteError(f"{command}: {last[len('OFFLOAD_ERR'):].strip()}")
+    raise RemoteError(f"{command}: no sentinel in reply {last[:200]!r}")
+
+
+# --------------------------------------------------------------------------- #
+# The remote
+# --------------------------------------------------------------------------- #
+class SshRemote:
+    """The storage box, over ssh (control) and rclone (bytes)."""
+
+    def __init__(self, *, host, port, user, key_file, known_hosts_file, path,
+                 run=None, popen=None):
+        self.host, self.port, self.user = host, int(port or 22), user
+        self.key_file, self.known_hosts_file = key_file, known_hosts_file
+        self.path = normalise_path(path)
+        self._run = run or subprocess.run
+        self._popen = popen or subprocess.Popen
+
+    def _ssh_argv(self):
+        return ["ssh", "-i", self.key_file, "-p", str(self.port),
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={self.known_hosts_file}",
+                "-o", "ConnectTimeout=20", f"{self.user}@{self.host}"]
+
+    def helper(self, command, *args, timeout=_SSH_TIMEOUT):
+        # ssh joins its remote argv into ONE string that the remote shell parses,
+        # so every argument is quoted for that shell.
+        remote = "bash -s -- " + " ".join(
+            shlex.quote(str(a)) for a in (command, self.path, *args))
+        with open(HELPER_PATH, "rb") as fh:
+            # A CRLF checkout on Windows must not reach bash as '\r' in every line.
+            script = fh.read().replace(b"\r\n", b"\n")
+        try:
+            proc = self._run(self._ssh_argv() + [remote], input=script,
+                             capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RemoteError(f"{command}: {exc}") from None
+        text = proc.stdout.decode("utf-8", "replace")
+        try:
+            return parse_reply(text, command)
+        except RemoteError as exc:
+            err = proc.stderr.decode("utf-8", "replace").strip()[-300:]
+            raise RemoteError(f"{exc}{' -- ' + err if err else ''}") from None
+
+    def free_bytes(self):
+        lines = self.helper("df")
+        try:
+            return int(lines[0])
+        except (IndexError, ValueError):
+            raise RemoteError(f"df: unreadable answer {lines!r}") from None
+
+    def state(self, oid):
+        return self.helper("state", oid)[0]
+
+    def finalize(self, oid):
+        return self.helper("finalize", oid)
+
+    def ack(self, oid):
+        self.helper("ack", oid)
+
+    def sweep(self, prefix, keep, age_minutes):
+        return int(self.helper("sweep", prefix, str(int(age_minutes)),
+                               *sorted(keep))[0])
+
+    def held(self):
+        lines = self.helper("held", timeout=_HELD_TIMEOUT)
+        vals = dict(l.split(None, 1) for l in lines if " " in l)
+        try:
+            return int(vals["ALBUMS"]), int(vals["BYTES"])
+        except (KeyError, ValueError):
+            raise RemoteError(f"held: unreadable answer {lines!r}") from None
+
+    def copy(self, local_dir, oid, unit, should_stop):
+        """rclone copy local_dir into the box's hidden incoming dir. Raises
+        RemoteError on failure or when should_stop() turns true mid-copy."""
+        dest = f":sftp:{self.path}/{INCOMING_DIR}/{oid}/{unit}"
+        argv = ["rclone", "copy", local_dir, dest, "--transfers", "4",
+                "--retries", "3", "--low-level-retries", "10",
+                "--stats", "0", "--log-level", "NOTICE"]
+        env = dict(os.environ,
+                   RCLONE_CONFIG=os.devnull,
+                   RCLONE_SFTP_HOST=self.host,
+                   RCLONE_SFTP_PORT=str(self.port),
+                   RCLONE_SFTP_USER=self.user,
+                   RCLONE_SFTP_KEY_FILE=self.key_file,
+                   RCLONE_SFTP_KNOWN_HOSTS_FILE=self.known_hosts_file)
+        # stderr to a FILE, not a pipe: a long copy that logs retries would fill
+        # a pipe's buffer and block rclone for ever.
+        with tempfile.TemporaryFile() as errlog:
+            try:
+                proc = self._popen(argv, env=env, stdout=subprocess.DEVNULL,
+                                   stderr=errlog)
+            except OSError as exc:
+                raise RemoteError(f"cannot start rclone: {exc}") from None
+            while proc.poll() is None:
+                if should_stop():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    raise RemoteError("copy stopped: shutting down")
+                time.sleep(1)
+            if proc.returncode != 0:
+                errlog.seek(0)
+                tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
+                raise RemoteError(f"rclone exited {proc.returncode}: {tail}")

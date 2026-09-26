@@ -642,6 +642,9 @@ from soularr import tasks  # noqa: E402,F401
 # Same reasoning as tasks: reached as soularr.reaper.x. Imported AFTER tasks
 # because the reaper drives the download sweep through it.
 from soularr import reaper  # noqa: E402,F401
+# Overflow offload. Reached as soularr.offload.x like tasks and reaper. Imported
+# after them because it takes beets_import._beets_lock for its claim rename.
+from soularr import offload  # noqa: E402,F401
 # Audio validation. A pure module (no soularr imports), exposed as an attribute
 # so config_loader and importer call soularr.audio_check.* and tests can patch it.
 from soularr import audio_check  # noqa: E402,F401
