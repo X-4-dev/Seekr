@@ -33,7 +33,7 @@ import soularr
 logger = logging.getLogger("soularr")
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Wall-clock windows the /api/stats read API buckets by (rolling back from now).
 # "all" means no cutoff (lifetime). Unknown windows fall back to DEFAULT_WINDOW.
@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS runs (
     needs_review_count   INTEGER,
     duplicate_count      INTEGER,
     discarded_count      INTEGER,
+    corrupt_count        INTEGER,
     bytes_downloaded     INTEGER,
     search_seconds       REAL,
     monitor_seconds      REAL,
@@ -166,6 +167,10 @@ _OUTCOME_COLUMNS = {
     # `needs_review` there is no folder left to find it in, so the count here
     # is the only record that it happened.
     "discarded": "discarded_count",
+    # Downloaded in full, but a file failed audio validation (importer.
+    # _validation_ok, enforce mode), so the album was rolled back, its files
+    # deleted, and it went back to wanted. Bandwidth paid for and thrown away.
+    "corrupt": "corrupt_count",
 }
 
 # EVERY outcome string written by stats_record_grab / stats_record_wanted must be
@@ -408,6 +413,9 @@ def init_stats_db(path):
     # v3 -> v4: same treatment for discarded_count.
     if "discarded_count" not in existing:
         conn.execute("ALTER TABLE runs ADD COLUMN discarded_count INTEGER")
+    # v4 -> v5: same treatment for corrupt_count.
+    if "corrupt_count" not in existing:
+        conn.execute("ALTER TABLE runs ADD COLUMN corrupt_count INTEGER")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
     return conn
@@ -712,6 +720,9 @@ def stats_recent_runs(db, limit=50):
         "COALESCE(r.discarded_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'discarded')"
         ") AS discarded_count, "
+        "COALESCE(r.corrupt_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'corrupt')"
+        ") AS corrupt_count, "
         "COALESCE(r.bytes_downloaded, "
         "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS bytes_downloaded, "
@@ -739,7 +750,7 @@ def stats_totals(db, cutoff=None):
         "(SELECT COUNT(*) FROM albums WHERE outcome = 'imported' "
         "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS imported, "
         "(SELECT COUNT(DISTINCT album_id) FROM albums "
-        " WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
+        " WHERE outcome IN ('search_failed', 'no_match', 'download_failed', 'corrupt') "
         " AND album_id IS NOT NULL "
         " AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS failed, "
         # needs_review: download succeeded, only the autotag is pending — not
@@ -751,6 +762,10 @@ def stats_totals(db, cutoff=None):
         # only surviving record that the album was ever here.
         "(SELECT COUNT(*) FROM albums WHERE outcome = 'discarded' "
         "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS discarded, "
+        # corrupt: rejected by audio validation. COUNT(*), not DISTINCT: every
+        # rejection is a separate download that was thrown away.
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'corrupt' "
+        "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS corrupt, "
         "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported' "
         "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS bytes_downloaded",
         {"cutoff": cutoff},
@@ -816,7 +831,7 @@ def stats_recent_failures(db, limit=50):
     return _read_rows(
         db,
         "SELECT run_id, album_id, artist, title, outcome, recorded_at FROM albums "
-        "WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
+        "WHERE outcome IN ('search_failed', 'no_match', 'download_failed', 'corrupt') "
         "ORDER BY id DESC LIMIT ?",
         (limit,),
     )

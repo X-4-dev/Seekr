@@ -427,6 +427,61 @@ class TestReadApi:
         assert run["needs_review_count"] == 1
         assert s.stats_totals(s.stats_db_path)["needs_review"] == 1
 
+    def test_v4_db_gains_corrupt_column(self, s):
+        conn = s.init_stats_db(s.stats_db_path)
+        conn.execute("ALTER TABLE runs DROP COLUMN corrupt_count")
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+        conn.close()
+
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "corrupt")
+        s.stats_finish_run()
+        s.stats_close()
+
+        assert s.stats_recent_runs(s.stats_db_path)[0]["corrupt_count"] == 1
+
+    def test_corrupt_counts_every_rejection_and_is_a_failed_album(self, s):
+        # Each rejection is a download paid for and thrown away, so repeats of
+        # one album count; the distinct-album "failed" figure counts it once.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(7), "corrupt")
+        s.stats_record_grab(_imported_album(7), "corrupt")
+        s.stats_finish_run()
+        s.stats_close()
+
+        totals = s.stats_totals(s.stats_db_path)
+        assert totals["corrupt"] == 2
+        assert totals["failed"] == 1
+
+    def test_recent_runs_coalesces_corrupt_for_old_rows(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "corrupt")
+        s.stats_finish_run()
+        s.stats_close()
+        conn = s.init_stats_db(s.stats_db_path)
+        conn.execute("UPDATE runs SET corrupt_count = NULL")
+        conn.commit()
+        conn.close()
+
+        assert s.stats_recent_runs(s.stats_db_path)[0]["corrupt_count"] == 1
+
+    def test_corrupt_rejection_is_listed_among_recent_failures(self, s):
+        # Before the corrupt outcome existed a rejection recorded as
+        # download_failed and was listed here; the new outcome must not
+        # silently drop it from the failures list.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(3), "corrupt")
+        s.stats_finish_run()
+        s.stats_close()
+
+        failures = s.stats_recent_failures(s.stats_db_path)
+        assert [(f["album_id"], f["outcome"]) for f in failures] == [(3, "corrupt")]
+
 
 class TestOutcomeCoverage:
     """Every outcome the code writes must have a rollup column.
