@@ -218,3 +218,89 @@ class SshRemote:
                 errlog.seek(0)
                 tail = errlog.read().decode("utf-8", "replace").strip()[-500:]
                 raise RemoteError(f"rclone exited {proc.returncode}: {tail}")
+
+
+# --------------------------------------------------------------------------- #
+# Planning
+# --------------------------------------------------------------------------- #
+Unit = namedtuple("Unit", "name path bytes newest")
+
+# Unit names already reported as larger than a whole pass may move.
+_oversize_logged = set()
+
+
+def _raise(exc):
+    raise exc
+
+
+def _measure(path):
+    """(bytes, newest mtime) of a tree, or (None, None) when any part cannot be
+    read. Unreadable is NOT empty: a unit we cannot measure is never moved."""
+    try:
+        newest = os.lstat(path).st_mtime
+        total = 0
+        for dirpath, dirnames, filenames in os.walk(path, onerror=_raise):
+            for n in dirnames:
+                newest = max(newest, os.lstat(os.path.join(dirpath, n)).st_mtime)
+            for n in filenames:
+                st = os.lstat(os.path.join(dirpath, n))
+                newest = max(newest, st.st_mtime)
+                total += st.st_size
+        return total, newest
+    except OSError:
+        return None, None
+
+
+def list_units(root):
+    """processed_dir's top-level entries that could be moved, NEWEST FIRST.
+
+    A unit is a top-level directory -- PN's packing unit, which PN never splits --
+    so moving whole units keeps that rule intact on both sides. Dot-entries are
+    claim state (.pn-claim, .pn-offload), never units.
+    """
+    try:
+        names = os.listdir(root)
+    except OSError:
+        logger.exception("offload: cannot list %s", root)
+        return []
+    units = []
+    for name in names:
+        if name.startswith("."):
+            continue
+        path = os.path.join(root, name)
+        if os.path.islink(path) or not os.path.isdir(path):
+            continue
+        size, newest = _measure(path)
+        if not size:
+            continue
+        units.append(Unit(name, path, size, newest))
+    units.sort(key=lambda u: (-u.newest, u.name))
+    return units
+
+
+def next_unit(units, *, moved, cap, remote_room, skip):
+    """The newest unit that fits this pass's cap and the box's room, or None.
+
+    SKIPS, never stops, at a unit that does not fit: the goal is space, not order.
+    """
+    for u in units:
+        if u.name in skip:
+            continue
+        if u.bytes > cap:
+            if u.name not in _oversize_logged:
+                _oversize_logged.add(u.name)
+                logger.info("offload: %s (%.1fGB) is larger than max_gb_per_pass "
+                            "and is never offloaded; PN gathers it from this stack.",
+                            u.name, u.bytes / _GB)
+            continue
+        if moved + u.bytes > cap or u.bytes > remote_room:
+            continue
+        return u
+    return None
+
+
+def target_free_bytes():
+    """disk_resume_gb, clamped up to disk_headroom_gb exactly as the gate clamps
+    it, plus margin_gb (spec O4)."""
+    resume_gb = max(soularr.disk_resume_gb or 0, soularr.disk_headroom_gb or 0)
+    return int((resume_gb + (soularr.offload_margin_gb or 0)) * _GB)
