@@ -86,6 +86,13 @@ function Get-PnBatchBudget {
                 # Absent from a counter written before tracks were counted: none yet.
                 $t = ConvertTo-PnBudgetCount -Value $spentObj.Tracks
                 if ($null -ne $t) { $tracks = $t }
+                elseif ($null -ne $spentObj.Tracks -and -not $script:PnBudgetSpentWarned) {
+                    # Present but not a count: the next batch rewrites it from 0, and under a
+                    # track budget the floor at SpentAtSet quietly hands tracks back.
+                    $script:PnBudgetSpentWarned = $true
+                    Write-PnBudgetWarning -Config $Config -Message ("the track count in '$spentPath' could not be read; " +
+                        'counting tracks from 0, which lets extra tracks run under a track budget')
+                }
             }
         }
         catch { $spentOk = $false }
@@ -124,7 +131,7 @@ function Get-PnBatchBudget {
         catch { $active = $false }
         if (-not $active -and -not $script:PnBudgetWarned) {
             $script:PnBudgetWarned = $true
-            Write-PnBudgetWarning -Config $Config -Message ("the batch budget '$budgetPath' could not be read; treating it " +
+            Write-PnBudgetWarning -Config $Config -Message ("the budget file '$budgetPath' could not be read; treating it " +
                 "as NO budget (unlimited). Fix it with: pn-control.ps1 budget -Batches N or -Tracks N, or budget -Clear")
         }
     }
@@ -236,6 +243,32 @@ function Get-PnBudgetBatchTarget {
     return $target
 }
 
+function Get-PnManifestProcessedTracks {
+    <#
+        The tracks of a finished batch that Platinum Notes actually SAW -- what a track budget
+        is spent on, because the budget stands in for CPU time. Counted: shipped albums, and
+        albums quarantined after mastering (Collect, Ship). Not counted: ceded albums (another
+        pipeline took them during Pull, and the local copy was discarded) and albums
+        quarantined at Pull or Stage, before Platinum Notes ran.
+
+        An album quarantined in a manifest written before 2.48.0 carries no phase and IS
+        counted: not knowing must not let the box run past its allowance.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest)
+    $sum = 0
+    foreach ($a in @($Manifest.Albums)) {
+        $status = [string]$a.Status
+        if ($status -eq 'ceded') { continue }
+        if ($status -eq 'quarantined') {
+            $after = $(if ($a.PSObject.Properties['QuarantinedAfterPhase']) { [string]$a.QuarantinedAfterPhase } else { '' })
+            if (@('assembled', 'pulled') -contains $after) { continue }
+        }
+        $sum += [int]$a.TrackCount
+    }
+    return $sum
+}
+
 function Get-PnBudgetName {
     # 'batch budget' or 'track budget', for log lines, alerts and status.
     param([object]$Budget)
@@ -276,8 +309,7 @@ function Add-PnBatchSpent {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$BatchId,
-        # The batch's tracks: every album its manifest took, quarantined or not, because the
-        # box spent the time on them either way.
+        # The batch's tracks that Platinum Notes saw: Get-PnManifestProcessedTracks.
         [ValidateRange(0, [int]::MaxValue)][int]$Tracks = 0
     )
     $before = Get-PnBatchBudget -Config $Config

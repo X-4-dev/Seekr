@@ -1082,7 +1082,17 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   day. Each batch is still at most `BatchTargetTracks`; the last is cut to what is left and
   can overshoot by one artist. See README, "Running a fixed number of tracks". Existing
   `batch-budget` files carry on as batch budgets. The watcher's counter starts counting
-  tracks from the upgrade, so `budget`'s lifetime track total begins at 0.
+  tracks from the upgrade, so `budget`'s lifetime track total begins at 0. Only tracks
+  Platinum Notes saw are spent: ceded albums and Pull/Stage quarantines are not. A quarantine
+  now records the phase it happened after (`QuarantinedAfterPhase` in the manifest); one in a
+  batch that was in flight at the upgrade has none, and is counted.
+
+One fix: **batch ids now carry seconds**, `2026-09-26T140512` rather than `2026-09-26T1405`.
+A batch that finished inside the minute it started (one album, or every album ceded at Pull)
+handed its id to the next batch. That batch then wrote into the old batch directory, shared
+its claim directory on every stack, and was never counted against a budget. An id that is
+already taken now steps forward a second. Older batch directories keep their names and sort
+in time order alongside the new ones. Pass the full new id to `retry -Batch`.
 
 **Upgrading to 2.47.1.** Nothing to do, and no new required keys. One fix:
 

@@ -142,7 +142,7 @@ function Get-PnStatusVerdict {
 
     # ---- the headline -------------------------------------------------------------
     $budgetSpent = ($Status.BudgetActive -and [int]$Status.BudgetRemaining -le 0)
-    $budgetName  = $(if ([string]$Status.BudgetUnit -eq 'tracks') { 'track budget' } else { 'batch budget' })
+    $budgetName  = Get-PnBudgetName -Budget ([PSCustomObject]@{ Unit = [string]$Status.BudgetUnit })
 
     if ($WatcherCount -eq 0 -and $budgetSpent) {
         [void]$out.Add((New-PnVerdict -Kind 'STOPPED' -Severity 'info' `

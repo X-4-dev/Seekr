@@ -561,7 +561,15 @@ function Start-PnPipeline {
             # written costs, at worst, one extra batch -- never a stopped pipeline.
             if ($r.Success) {
                 try {
-                    $batchTracks = [int](@($manifest.Albums) | Measure-Object -Property TrackCount -Sum).Sum
+                    # Read back from DISK, which is what the batch RECORDED. Today every phase
+                    # mutates the object this loop holds, so the two agree; the disk copy keeps
+                    # the count right if a phase ever works on its own copy (the test double does),
+                    # and the in-memory one is the fallback. Only the tracks Platinum Notes saw
+                    # are spent (Get-PnManifestProcessedTracks).
+                    $finished = $null
+                    try { $finished = Get-PnManifest -Config $Config -BatchId ([string]$manifest.BatchId) } catch { $finished = $null }
+                    if ($null -eq $finished) { $finished = $manifest }
+                    $batchTracks = Get-PnManifestProcessedTracks -Manifest $finished
                     $spend = Add-PnBatchSpent -Config $Config -BatchId ([string]$manifest.BatchId) -Tracks $batchTracks
                     if ($spend.JustSpent) {
                         $budgetName = Get-PnBudgetName -Budget $spend.Budget
@@ -574,7 +582,7 @@ function Start-PnPipeline {
                 }
                 catch {
                     Write-PnLog -Config $Config -Level 'WARN' -Event 'budget' -Batch $manifest.BatchId `
-                        -Message "could not count batch $($manifest.BatchId) against the batch budget: $($_.Exception.Message)"
+                        -Message "could not count batch $($manifest.BatchId) against the budget: $($_.Exception.Message)"
                 }
             }
 

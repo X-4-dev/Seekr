@@ -368,7 +368,7 @@ function Invoke-PnAssemblePhase {
         return (New-PnPhaseResult -Success $false -Outcome 'transient' -Message 'insufficient disk headroom')
     }
 
-    $batchId = New-PnBatchId -Now $Now
+    $batchId = New-PnBatchId -Now $Now -Config $Config
 
     # CLAIM what was selected (claims spec 5.4 steps 5-7). Only a won album enters the
     # manifest; an unclaimed source (the retry source, a transfer without claims) passes

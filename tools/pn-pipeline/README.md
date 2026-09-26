@@ -372,7 +372,7 @@ The raw commands, which the above wrap:
 .\pn-pipeline.ps1 drain             # finish the batch in flight, then exit cleanly
 .\pn-pipeline.ps1 drain -Phase      # exit when the current phase returns, holding the batch
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
-.\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
+.\pn-pipeline.ps1 retry -Batch '2026-08-27T072814'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
@@ -511,8 +511,10 @@ budget** says how many tracks (files) to process, however many batches that take
   whole: 30 tracks left and a 45-track artist is a 45-track batch. `budget` and the log then
   say e.g. `SPENT (1215 of 1200 track(s))`. (An artist larger than `BatchTargetTracks` still
   gets a batch of its own, budget or not, as it always did.)
-- **Every track the batch took counts**, including albums later quarantined: the box spent the
-  time on them. Counted when the batch reaches `done`, like the batch budget, and checked only
+- **Only tracks Platinum Notes saw count**, because the budget stands in for CPU time: shipped
+  albums, and albums quarantined after mastering (at Collect or Ship). Albums ceded to another
+  pipeline and albums quarantined at Pull or Stage never reached Platinum Notes, so they spend
+  nothing. Counted when the batch reaches `done`, like the batch budget, and checked only
   between batches, so a batch in flight always finishes.
 - **One budget at a time.** `-Tracks` replaces a batch budget and `-Batches` replaces a track
   budget. Everything else is the batch budget's behaviour above: `start` after a spent budget

@@ -2,9 +2,9 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **332 mutations across 31 files** at 2.48.0, heaviest first --
-        Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 20,
-        Budget 17, Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12,
+        SCOPE, kept honest: **338 mutations across 31 files** at 2.48.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 30, ClaimFlow 23, Start-PnPipeline 21,
+        Budget 19, Atomic 13, PnWorker 17, Disk 13, Batch 15, Fleet 12,
         Reconnect-PnConsole 10, StatusVerdict 10, Claims 9, Invoke-PnCommand 8, Config 7,
         State 8, Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5,
         ClaimsLocal 5, pn-control 5, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2,
@@ -798,7 +798,9 @@ $mutations = @(
     @{ F=$SP; N='budget: a failed batch is counted';            From='if ($r.Success) {'; To='if ($true) {'; Tests=$tBudget }
     @{ F=$SP; N='budget: every restart alerts';                 From='-Message "$(Get-PnBudgetName -Budget $budget) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"'; To='-Message "$(Get-PnBudgetName -Budget $budget) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
     @{ F=$BU; N='budget: the same batch is counted twice';      From='if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {'; To='if ($false) {'; Tests=$tBudget }
-    @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)'; To='JustSpent = $false'; Tests=$tBudget }
+    @{ F=$BT; N='batch id: a taken id is reused';               From='if (-not (Test-Path -LiteralPath (Get-PnBatchDir -Config $Config -BatchId $id))) { return $id }'; To='return $id'; Tests=(@(Join-Path $mod 'tests\Batch.Tests.ps1') + $tBudget) }
+    @{ F=$P;  N='batch id: Assemble does not ask for a free id'; From='$batchId = New-PnBatchId -Now $Now -Config $Config'; To='$batchId = New-PnBatchId -Now $Now'; Tests=$tBudget }
+    @{ F=$BU; N='budget: JustSpent never fires';               From='JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)'; To='JustSpent = $false'; Tests=$tBudget }
     @{ F=$BU; N='budget: an already-spent budget alerts again'; From=' -and $before.Active -and $before.Remaining -gt 0)'; To=')'; Tests=$tBudget }
     @{ F=$BU; N='budget: a corrupt counter hands back every batch'; From='if ($active -and $unit -eq ''batches'' -and $spent -lt $atSet)  { $spent = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
     @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
@@ -828,7 +830,11 @@ $mutations = @(
     @{ F=$BU; N='tracks: the lifetime count is not accumulated'; From='Tracks = $before.TracksSpent + $Tracks'; To='Tracks = $Tracks'; Tests=$tBudget }
     @{ F=$BU; N='tracks: Set ignores the lifetime count';        From='-Granted ($now.TracksSpent + $Tracks) -SpentAtSet $now.TracksSpent'; To='-Granted $Tracks -SpentAtSet 0'; Tests=$tBudget }
     @{ F=$CT; N='tracks: -Add on a track budget adds batches';   From='$addUnit = $(if ((Get-PnBudgetNow).Unit -eq ''tracks'') { ''track'' } else { ''batch'' })'; To='$addUnit = ''batch'''; Tests=$tBudget }
-    @{ F=$SV; N='tracks: the verdict always says batch budget';  From='$budgetName  = $(if ([string]$Status.BudgetUnit -eq ''tracks'') { ''track budget'' } else { ''batch budget'' })'; To='$budgetName  = ''batch budget'''; Tests=$tBudget }
+    @{ F=$BU; N='tracks: ceded albums spend the budget';         From='if ($status -eq ''ceded'') { continue }'; To=''; Tests=$tBudget }
+    @{ F=$BU; N='tracks: Pull and Stage quarantines spend it';   From='if (@(''assembled'', ''pulled'') -contains $after) { continue }'; To=''; Tests=$tBudget }
+    @{ F=$BT; N='tracks: a quarantine records no phase';         From='$a | Add-Member -NotePropertyName QuarantinedAfterPhase -NotePropertyValue ([string]$Manifest.Phase) -Force'; To='$null = $a'; Tests=$tBudget }
+    @{ F=$SP; N='tracks: counted from the in-memory manifest';   From='try { $finished = Get-PnManifest -Config $Config -BatchId ([string]$manifest.BatchId) } catch { $finished = $null }'; To='$finished = $null'; Tests=$tBudget }
+    @{ F=$SV; N='tracks: the verdict always says batch budget';  From='$budgetName  = Get-PnBudgetName -Budget ([PSCustomObject]@{ Unit = [string]$Status.BudgetUnit })'; To='$budgetName  = ''batch budget'''; Tests=$tBudget }
 
     # ------------------------------------------------ pipeline identity (2026-09-14)
     @{ F=$CL; N='identity: the token ignores the hostname';    From='("pn-pipeline-token:$machine")'; To='("pn-pipeline-token:")'; Tests=$tIdentity }

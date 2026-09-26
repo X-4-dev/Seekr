@@ -51,12 +51,19 @@ BeforeAll {
     # repeats), and 0 means "exactly the target Assemble was handed", i.e. a full batch. Without
     # it a batch holds no albums, as before. -TopUpTracks N adds N to a TRACK budget during the
     # first cycle, as -TopUpOnFirstCycle adds a batch.
+    #
+    # -Albums gives every batch these albums instead: each @{ Tracks; Status; After }. The cycle
+    # then does what the phases do -- loads its OWN copy of the manifest from disk, and sets each
+    # album's Status while the manifest's Phase says After (the last phase that finished) -- so
+    # the watcher only sees the fates if it reads the manifest back.
     function Invoke-BudgetWatcher {
         param([string]$ConfigPath, [string[]]$Outcomes = @('ok'), [int]$MaxTicks = 6,
-              [switch]$Idle, [switch]$TopUpOnFirstCycle, [int[]]$Tracks = @(), [int]$TopUpTracks = 0)
+              [switch]$Idle, [switch]$TopUpOnFirstCycle, [int[]]$Tracks = @(), [int]$TopUpTracks = 0,
+              [object[]]$Albums = @())
         InModuleScope PnPipeline -Parameters @{ p = $ConfigPath; o = $Outcomes; mt = $MaxTicks; idle = [bool]$Idle; top = [bool]$TopUpOnFirstCycle
-                                                tr = $Tracks; topT = $TopUpTracks } {
-            param($p, $o, $mt, $idle, $top, $tr, $topT)
+                                                tr = $Tracks; topT = $TopUpTracks; al = $Albums } {
+            param($p, $o, $mt, $idle, $top, $tr, $topT, $al)
+            $script:bwAlbums = @($al)
             Mock Invoke-RestMethod { }
             $script:bwCfg = Get-PnConfig -Path $p
             Initialize-PnDirectories -Config $script:bwCfg
@@ -73,7 +80,13 @@ BeforeAll {
                 if ($script:bwIdle) { return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble') }
                 $script:bw.Assembled++
                 $units = @()
-                if ($script:bwTracks.Count -gt 0) {
+                if ($script:bwAlbums.Count -gt 0) {
+                    $i = 0
+                    $units = @([PSCustomObject]@{ Albums = @($script:bwAlbums | ForEach-Object {
+                        $i++
+                        [PSCustomObject]@{ RelPath = "Artist$($script:bw.Assembled)\Album$i"; TrackCount = [int]$_.Tracks; Bytes = [long]1MB } }) })
+                }
+                elseif ($script:bwTracks.Count -gt 0) {
                     $n = [int]$script:bwTracks[[math]::Min($script:bw.Assembled, $script:bwTracks.Count) - 1]
                     if ($n -eq 0) { $n = [int]$Config.BatchTargetTracks }
                     $units = @([PSCustomObject]@{ Albums = @([PSCustomObject]@{
@@ -90,6 +103,17 @@ BeforeAll {
                 $out = [string]$script:bwOutcomes[$i]
                 if ($script:bwTop -and $script:bw.Cycles -eq 1) { $null = Add-PnBatchBudget -Config $script:bwCfg -Batches 1 }
                 if ($script:bwTopTracks -gt 0 -and $script:bw.Cycles -eq 1) { $null = Add-PnBatchBudget -Config $script:bwCfg -Tracks $script:bwTopTracks }
+                if ($out -eq 'ok' -and $script:bwAlbums.Count -gt 0) {
+                    $own = Get-PnManifest -Config $script:bwCfg -BatchId $Manifest.BatchId
+                    $i = 0
+                    foreach ($spec in $script:bwAlbums) {
+                        $i++
+                        $own.Phase = [string]$spec.After
+                        Set-PnAlbumStatus -Config $script:bwCfg -Manifest $own -RelPath "Artist$($script:bw.Assembled)\Album$i" -Status ([string]$spec.Status)
+                    }
+                    Set-PnManifestPhase -Config $script:bwCfg -Manifest $own -Phase 'done'
+                    return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = 'complete' }
+                }
                 if ($out -eq 'ok') {
                     Set-PnManifestPhase -Config $script:bwCfg -Manifest $Manifest -Phase 'done'
                     return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = 'complete' }
@@ -281,6 +305,24 @@ Describe 'Batch budget state' {
         $b.Spent | Should -Be 0
         $b.Active | Should -BeTrue
         $warns = @((Get-BudgetLog -Root $script:cfg.Root) -split "`n" | Where-Object { $_ -match "`tWARN`t" -and $_ -match 'budget' })
+        $warns.Count | Should -Be 1
+    }
+
+    It 'warns once when only the track count is malformed, and keeps the batch count' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $script:PnBudgetSpentWarned = $false
+            $null = Set-PnBatchBudget -Config $c -Tracks 50
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent'),
+                '{ "Spent": 4, "Tracks": "lots", "LastBatchId": "B4" }')
+            $null = Get-PnBatchBudget -Config $c
+            Get-PnBatchBudget -Config $c
+        }
+        $b.Spent | Should -Be 4
+        $b.TracksSpent | Should -Be 0
+        $warns = @((Get-BudgetLog -Root $script:cfg.Root) -split "`n" | Where-Object { $_ -match "`tWARN`t" -and $_ -match 'track count' })
         $warns.Count | Should -Be 1
     }
 
@@ -560,6 +602,45 @@ Describe 'Track budget state' {
         $st.BatchesCompleted | Should -Be 1
     }
 
+    It 'a quarantine records the last phase that finished, and nothing else does' {
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $units = @([PSCustomObject]@{ Albums = @(
+                [PSCustomObject]@{ RelPath = 'A\One'; TrackCount = 5; Bytes = 1 },
+                [PSCustomObject]@{ RelPath = 'A\Two'; TrackCount = 5; Bytes = 1 }) })
+            $m = New-PnManifest -BatchId 'Q1' -Units $units -Now (Get-Date)
+            Save-PnManifest -Config $c -Manifest $m
+            Set-PnManifestPhase -Config $c -Manifest $m -Phase 'pulled'
+            Set-PnAlbumStatus -Config $c -Manifest $m -RelPath 'A\One' -Status 'quarantined'
+            Set-PnAlbumStatus -Config $c -Manifest $m -RelPath 'A\Two' -Status 'shipped'
+            $back = Get-PnManifest -Config $c -BatchId 'Q1'
+            [PSCustomObject]@{
+                One = [string]($back.Albums | Where-Object RelPath -eq 'A\One').QuarantinedAfterPhase
+                Two = @($back.Albums | Where-Object RelPath -eq 'A\Two')[0].PSObject.Properties['QuarantinedAfterPhase']
+            }
+        }
+        $r.One | Should -Be 'pulled' -Because 'it is on disk, where the watcher reads it back'
+        $r.Two | Should -BeNullOrEmpty
+    }
+
+    It 'counts only tracks Platinum Notes saw: not ceded albums, not Pull or Stage quarantines' {
+        $n = InModuleScope PnPipeline {
+            $a = @(
+                [PSCustomObject]@{ TrackCount = 10; Status = 'shipped' }
+                [PSCustomObject]@{ TrackCount = 5;  Status = 'quarantined'; QuarantinedAfterPhase = 'processed' }   # Collect
+                [PSCustomObject]@{ TrackCount = 3;  Status = 'quarantined'; QuarantinedAfterPhase = 'collected' }   # Ship
+                [PSCustomObject]@{ TrackCount = 7;  Status = 'quarantined'; QuarantinedAfterPhase = 'pulled' }      # Stage
+                [PSCustomObject]@{ TrackCount = 4;  Status = 'quarantined'; QuarantinedAfterPhase = 'assembled' }   # Pull
+                [PSCustomObject]@{ TrackCount = 20; Status = 'ceded' }
+                [PSCustomObject]@{ TrackCount = 2;  Status = 'quarantined' }   # a pre-2.48 manifest: counted
+            )
+            Get-PnManifestProcessedTracks -Manifest ([PSCustomObject]@{ Albums = $a })
+        }
+        $n | Should -Be 20 -Because '10 shipped + 5 + 3 quarantined after mastering + 2 of unknown phase'
+    }
+
     It 'the stopped verdict names the unit that was spent' {
         $v = InModuleScope PnPipeline {
             $st = [PSCustomObject]@{ BudgetActive = $true; BudgetRemaining = 0; BudgetUnit = 'tracks'; Enabled = $true; BatchId = $null
@@ -609,11 +690,97 @@ Describe 'The watcher honours a track budget' {
         $r.Budget.TracksSpent | Should -Be 1000
     }
 
+    It 'spends only the tracks Platinum Notes saw, read back from the manifest on disk' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 1000
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -MaxTicks 1 -Albums @(
+            @{ Tracks = 100; Status = 'shipped';     After = 'collected' }
+            @{ Tracks = 50;  Status = 'quarantined'; After = 'processed' }
+            @{ Tracks = 70;  Status = 'quarantined'; After = 'pulled' }
+            @{ Tracks = 30;  Status = 'quarantined'; After = 'assembled' }
+            @{ Tracks = 40;  Status = 'ceded';       After = 'assembled' })
+        $r.Assembled | Should -Be 1
+        $r.Budget.TracksSpent | Should -Be 150
+        $r.Budget.Remaining | Should -Be 850
+    }
+
     It 'the alert names the track budget and how to top it up' {
         Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 300
         $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(0) -MaxTicks 6
         ($r.Alerts -join "`n") | Should -Match 'Track budget spent \(300 of 300 track\(s\)\)'
         ($r.Alerts -join "`n") | Should -Match 'budget -Add N'
+    }
+}
+
+Describe 'A track budget through the REAL phases' {
+    # Nothing mocked but the network: real Assemble selection over a Local transfer, the Mock
+    # worker for Platinum Notes, real Pull through Housekeep. The other watcher tests prove
+    # Assemble is HANDED the cap; this one proves the selection honours it.
+    BeforeEach {
+        $id = [guid]::NewGuid().ToString('n').Substring(0, 8)
+        $script:e2e = Join-Path $TestDrive "e2e$id"
+        $script:e2eCompleted = Join-Path $script:e2e 'completed'
+        $script:e2eShipped   = Join-Path $script:e2e 'music_download'
+        New-Item -ItemType Directory -Path $script:e2eShipped -Force | Out-Null
+        $script:e2eCfg = Join-Path $script:e2e 'cfg.psd1'
+        @"
+@{
+    Root                   = '$(Join-Path $script:e2e 'pipe')'
+    DownloadSession        = 'x'
+    CompletedPath          = '/completed'
+    MusicDownloadPath      = '/music_download'
+    PnExePath              = 'C:\nope.exe'
+    PnInputDir             = '$(Join-Path $script:e2e 'pipe\2process')'
+    PnOutputDir            = '$(Join-Path $script:e2e 'pipe\processed')'
+    LocalCompletedRoot     = '$script:e2eCompleted'
+    LocalMusicDownloadRoot = '$script:e2eShipped'
+    NtfyUrl                = 'http://127.0.0.1:9/x'
+    PollIntervalSeconds    = 1
+    BatchTargetTracks      = 5
+    DiskMarginGB           = 0
+    StallTimeoutSeconds    = 5
+}
+"@ | Set-Content -Path $script:e2eCfg -Encoding UTF8
+
+        # Four artists of two tracks each, A oldest, so selection order is A, B, C, D.
+        $when = (Get-Date).AddDays(-10)
+        foreach ($artist in 'A', 'B', 'C', 'D') {
+            $dir = Join-Path $script:e2eCompleted "$artist\Album"
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            foreach ($n in '01', '02') {
+                $f = Join-Path $dir "$n.flac"
+                'a' | Set-Content -LiteralPath $f -NoNewline
+                (Get-Item -LiteralPath $f).LastWriteTime = $when
+            }
+            $when = $when.AddHours(1)
+        }
+    }
+
+    It 'cuts the first batch to the budget, lets the last take one whole artist, then stops' {
+        Set-TestBudget -ConfigPath $script:e2eCfg -Tracks 3
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:e2eCfg } {
+            param($p)
+            Mock Invoke-RestMethod { }
+            # Batch ids are NOT mocked: these batches take seconds, so the real ids share a
+            # minute, and New-PnBatchId must still hand each its own id or the once-per-id
+            # count spends only the first (measured before the fix: all four artists ran
+            # against a budget of 3).
+            $c = Get-PnConfig -Path $p
+            Set-PnEnabled -Config $c -Enabled $true
+            Start-PnPipeline -ConfigPath $p -TransferKind 'Local' -WorkerKind 'Mock' -MaxTicks 6
+            $batches = @(Get-ChildItem -LiteralPath $c.BatchesDir -Directory | Sort-Object Name |
+                ForEach-Object { Get-PnManifest -Config $c -BatchId $_.Name })
+            [PSCustomObject]@{
+                Albums = @($batches | ForEach-Object { (@($_.Albums | ForEach-Object { $_.RelPath }) -join ',') })
+                Phases = @($batches | ForEach-Object { [string]$_.Phase })
+                Budget = (Get-PnBatchBudget -Config $c)
+            }
+        }
+        @($r.Phases) | Should -Be @('done', 'done')
+        @($r.Albums) | Should -Be @('A\Album', 'B\Album') -Because 'a cap of 3 keeps B (4 tracks with A) out of the first batch'
+        $r.Budget.Used | Should -Be 4 -Because 'the last batch took B whole: the one-artist overshoot'
+        $r.Budget.Remaining | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $script:e2eCompleted 'C\Album') | Should -BeTrue -Because 'the watcher stopped'
+        Test-Path -LiteralPath (Join-Path $script:e2eShipped 'B\Album\01_pn.mp3') | Should -BeTrue
     }
 }
 

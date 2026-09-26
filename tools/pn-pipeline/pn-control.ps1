@@ -107,9 +107,9 @@
     about 2000 tracks, then stop", for a box that may only burst on the CPU for so long a day.
 
     Each batch is still at most BatchTargetTracks, and the last one is cut to what is left.
-    An artist is never split, so that last batch can overshoot by one artist. Every track a
-    finished batch took counts, quarantined or not. It replaces a batch budget; 0 means the
-    same as -Batches 0.
+    An artist is never split, so that last batch can overshoot by one artist. Only tracks
+    Platinum Notes saw are counted: not albums ceded to another pipeline, nor albums
+    quarantined at Pull or Stage. It replaces a batch budget; 0 means the same as -Batches 0.
 
 .PARAMETER Add
     budget only: top the budget up by N, in its own unit -- tracks for a track budget, batches
@@ -342,7 +342,8 @@ function Format-PnBudgetText {
     $noun = $(if ($Unit -eq 'tracks') { 'track(s)' } else { 'batch(es)' })
     if ([int]$Remaining -le 0) {
         # Used, not Allotted twice: a track budget's last batch can overshoot (a whole artist).
-        $of = $(if ($Unit -eq 'tracks') { "{0} of {1} track(s)" -f $Used, $Allotted } else { "{0} of {1}" -f $Used, $Allotted })
+        # The module's wording, so this, the log and the alert cannot drift apart.
+        $of = & $script:pnModule { param($b) Format-PnBudgetUsage -Budget $b } ([PSCustomObject]@{ Unit = $Unit; Used = $Used; Allotted = $Allotted })
         return ("SPENT ({0}) - no new batch will start" -f $of)
     }
     return ("{0} of {1} {2} remaining" -f $Remaining, $Allotted, $noun)
@@ -679,6 +680,11 @@ switch ($Action) {
             # In the unit of the budget that is active: -Add on a track budget adds tracks.
             # With no budget it is a batch budget, as it always was.
             $addUnit = $(if ((Get-PnBudgetNow).Unit -eq 'tracks') { 'track' } else { 'batch' })
+            # -Add takes up to a track budget's range; in batches it gets -Batches' own limit,
+            # said plainly rather than as the module's parameter-binding error.
+            if ($addUnit -eq 'batch' -and $Add -gt 100000) {
+                throw "-Add $Add is in BATCHES here (there is no track budget to top up), and at most 100000 batches can be added. For tracks, set a track budget: budget -Tracks N."
+            }
             if ($PSCmdlet.ShouldProcess("$addUnit budget", "top up by $Add")) {
                 if ($addUnit -eq 'track') {
                     $null = & $script:pnModule { param($p, $n) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Add

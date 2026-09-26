@@ -114,6 +114,8 @@ Describe 'Stage refuses an album Platinum Notes could never finish' {
 
         @($manifest.Albums | Where-Object { $_.RelPath -eq 'A\TooLong' })[0].Status | Should -Be 'quarantined'
         @($manifest.Albums | Where-Object { $_.RelPath -eq 'A\Fits'    })[0].Status | Should -Be 'pending'
+        # A STAGE quarantine: Platinum Notes never saw it, so a track budget must not spend it.
+        @($manifest.Albums | Where-Object { $_.RelPath -eq 'A\TooLong' })[0].QuarantinedAfterPhase | Should -Be 'pulled'
 
         $log = Get-ChildItem (Join-Path $script:root 'logs') -Filter 'pipeline-*.log' | Select-Object -First 1
         $text = Get-Content $log.FullName -Raw
