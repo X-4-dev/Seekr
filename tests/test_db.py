@@ -3317,3 +3317,174 @@ class PlannerStatsTest(_DBFixture):
         plan = self._plan_of_owned_only_fetch()
         self.assertIn("idx_albums_artist_owned_monitored", plan)
         self.assertNotIn("idx_albums_owned_release_key", plan)
+
+
+class WantedQueueUnderStartupStatsTest(_DBFixture):
+    """The wanted queue under the statistics startup really gathers, on a
+    library with more unowned albums than ANALYZE samples.
+
+    The sample reads an index from its first entry, so on
+    idx_albums_owned_release_key (owned, release_key) it saw only owned=0
+    and recorded ~1,001 rows per value: `1274643 1001 2` on the production
+    snapshot, where the truth is 637322. SQLite 3.46 (the image's) then drove
+    the claim SELECT and /wanted through that index: 124 s and 93 s, the
+    claim holding the write lock, so leases lapsed and nothing imported.
+    PlannerStatsTest's 2,400 albums are too few to show it.
+    """
+
+    ARTISTS, PER_ARTIST = 120, 100
+
+    def setUp(self):
+        super().setUp()
+        rows = []
+        with self.db._tx() as conn:
+            for a in range(1, self.ARTISTS + 1):
+                conn.execute(
+                    "INSERT INTO artists (id, source, source_artist_id, name,"
+                    " normalized_name, monitor_mode, added_at)"
+                    " VALUES (?, 'discogs', ?, ?, ?, 'all', 'now')",
+                    (a, str(a), f"A{a}", f"a{a}"))
+                for n in range(self.PER_ARTIST):
+                    # 5% owned; one unowned album wanted per fourth artist.
+                    rows.append((a, f"T{a}-{n}", 1 if n % 20 == 0 else 0,
+                                 1 if n == 1 and a % 4 == 0 else 0))
+            conn.executemany(
+                "INSERT INTO albums (artist_id, title, normalized_title, year,"
+                " release_type, owned, monitored, wanted, source,"
+                " source_priority, added_at)"
+                " VALUES (?, ?, lower(?), 2000, 'Album', ?, 1, ?, 'discogs',"
+                " 0, 'now')",
+                [(a, t, t, o, w) for a, t, o, w in rows])
+        self.db.refresh_planner_stats()
+
+    @staticmethod
+    def _owned_index_stat(conn) -> str:
+        return conn.execute(
+            "SELECT stat FROM sqlite_stat1"
+            " WHERE idx = 'idx_albums_owned_release_key'").fetchone()[0]
+
+    def test_the_owned_estimate_is_what_an_unsampled_analyze_writes(self):
+        with self.db._ro() as conn:
+            gathered = self._owned_index_stat(conn)
+        with self.db._tx() as conn:
+            conn.execute("PRAGMA analysis_limit=0")
+            conn.execute("ANALYZE")
+            exact = self._owned_index_stat(conn)
+        # 12,000 albums over two owned values: 6,000 each, not 1,001.
+        self.assertEqual(exact.split()[:2], ["12000", "6000"])
+        self.assertEqual(gathered, exact)
+
+    def _statements_of(self, call) -> list[str]:
+        """The album statements `call` really runs -- captured, never copied,
+        so a reworded query is still tested."""
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            call()
+        finally:
+            conn.set_trace_callback(None)
+        return [s for s in seen if "albums al" in s]
+
+    def _plans_of(self, call) -> list[str]:
+        conn = self.db._connect()
+        return [" / ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + s))
+                for s in self._statements_of(call)]
+
+    # sqlite_stat1 measured on the production snapshot (1,274,643 albums,
+    # 16,080 artists, 11.2M tracks) with 300 albums wanted, as in the test
+    # env. SQLite plans from these rows, not from the rows in the tables, so
+    # installing them here reproduces production's plans on a small fixture.
+    _PRODUCTION_STATS_COMMON = [
+        ("albums", "idx_albums_deezer_album_id", "658382 1"),
+        ("albums", "idx_albums_mb_release_group_id", "653978 2"),
+        ("albums", "idx_albums_release_key", "1274643 2"),
+        ("albums", "idx_albums_wanted", "300 300 300 300"),
+        ("artist_blocks", "idx_artist_blocks_match_key", "9 1"),
+        ("artist_blocks", "idx_artist_blocks_mb_id", "1 1"),
+        ("artist_blocks", None, "10"),
+        ("artists", "idx_artists_dead_probe", "15887 1"),
+        ("artists", "idx_artists_deezer_id", "15941 1"),
+        ("artists", "idx_artists_discogs_id", "15115 1"),
+        ("artists", "idx_artists_mb_id", "16002 1"),
+        ("artists", "idx_artists_name", "16080 1"),
+        ("artists", "idx_artists_normalized_name", "16080 1 1"),
+    ]
+    # What 97fd8c7's `analysis_limit=1000; ANALYZE` wrote.
+    PRODUCTION_SAMPLED_STATS = _PRODUCTION_STATS_COMMON + [
+        ("albums", "idx_albums_artist_owned_monitored", "1274643 44 22 22"),
+        ("albums", "idx_albums_discogs_master_id", "426661 1"),
+        ("albums", "idx_albums_owned_release_key", "1274643 1001 2"),
+        ("albums", "sqlite_autoindex_albums_1", "1274643 44 1"),
+        ("artists", "sqlite_autoindex_artists_1", "16080 334 1"),
+        ("tracks", "idx_tracks_album_id", "11166462 4"),
+        ("tracks", "sqlite_autoindex_tracks_1", "11166462 4 4 1"),
+    ]
+    # What an unsampled ANALYZE writes. SQLite 3.46 walks every artist even
+    # under these (0.4-0.8 s), because the queue's window and GROUP BY
+    # reward artist order.
+    PRODUCTION_EXACT_STATS = _PRODUCTION_STATS_COMMON + [
+        ("albums", "idx_albums_artist_owned_monitored", "1274643 80 42 40"),
+        ("albums", "idx_albums_discogs_master_id", "426661 2"),
+        ("albums", "idx_albums_owned_release_key", "1274643 637322 2"),
+        ("albums", "sqlite_autoindex_albums_1", "1274643 80 1"),
+        ("artists", "sqlite_autoindex_artists_1", "16080 5360 1"),
+        ("tracks", "idx_tracks_album_id", "11166462 10"),
+        ("tracks", "sqlite_autoindex_tracks_1", "11166462 10 8 1"),
+    ]
+
+    def _install_stats(self, rows) -> None:
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM sqlite_stat1")
+            conn.executemany("INSERT INTO sqlite_stat1 VALUES (?, ?, ?)", rows)
+            conn.execute("ANALYZE sqlite_schema")
+
+    def test_whole_queue_reads_go_through_the_wanted_index(self):
+        """Under ANY statistics: the plan is pinned, not left to them."""
+        with self.db._ro() as conn:
+            gathered = conn.execute(
+                "SELECT tbl, idx, stat FROM sqlite_stat1").fetchall()
+        for stats_name, rows in (
+                ("gathered at startup", [tuple(r) for r in gathered]),
+                ("production, sampled", self.PRODUCTION_SAMPLED_STATS),
+                ("production, exact", self.PRODUCTION_EXACT_STATS),
+                ("none", [])):
+            self._install_stats(rows)
+            self._assert_whole_queue_plans(stats_name)
+
+    def _assert_whole_queue_plans(self, stats_name: str) -> None:
+        for name, call in (
+            ("get_all_wanted_missing",
+             lambda: self.db.get_all_wanted_missing(with_tracks=False)),
+            ("get_wanted_artists", self.db.get_wanted_artists),
+            ("albums_needing_durations",
+             lambda: self.db.albums_needing_durations(50)),
+            ("claim_wanted_albums",
+             lambda: self.db.claim_wanted_albums("w", 5)),
+            ("claim_wanted_albums exclude",
+             lambda: self.db.claim_wanted_albums("w2", 5, exclude=[1])),
+        ):
+            with self.subTest(stats=stats_name, query=name):
+                plans = self._plans_of(call)
+                self.assertTrue(plans)
+                for plan in plans:
+                    self.assertIn("idx_albums_wanted", plan)
+                    self.assertNotIn("idx_albums_owned_release_key", plan)
+                    self.assertNotIn("SCAN ar", plan)
+
+    def test_by_id_and_per_artist_reads_are_not_pinned(self):
+        # Forcing the wanted index on these would read the whole queue to
+        # find a few albums; the planner has a better index for each.
+        wanted = self.db.get_all_wanted_missing(with_tracks=False)
+        for name, call in (
+            ("claim_specific_albums",
+             lambda: self.db.claim_specific_albums("w", [wanted[0]["id"]])),
+            ("get_all_wanted_missing artist",
+             lambda: self.db.get_all_wanted_missing(
+                 with_tracks=False, artist_id=wanted[0]["artistId"])),
+        ):
+            with self.subTest(name):
+                statements = self._statements_of(call)
+                self.assertTrue(statements)
+                for sql in statements:
+                    self.assertNotIn("INDEXED BY", sql)

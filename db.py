@@ -330,6 +330,18 @@ _WANTED_ORDER_BY = """
                  al.added_at ASC, al.year ASC, al.title ASC
 """
 
+# Pins a WHOLE-queue read to the partial index that holds exactly the queue.
+# Left to itself, SQLite 3.46 (the image's) reaches the wanted rows artist by
+# artist -- the window's PARTITION BY artist_id, or a GROUP BY ar.id, rewards
+# artist order -- walking all 16k artists through
+# idx_albums_artist_owned_monitored: 0.4-0.8 s on the production snapshot
+# even with exact statistics, and 124 s through idx_albums_owned_release_key
+# with sampled ones (see Database._FLAG_LED_INDEXES). Through this index:
+# 0.005 s. INDEXED BY is SQLite's tool for a time-sensitive plan: if the
+# index were ever dropped the statement fails to prepare instead of slowing
+# down. Not for the per-artist or by-id forms, which have a better index.
+_WANTED_INDEX = "INDEXED BY idx_albums_wanted"
+
 def _claim_select_sql(id_count: int = 0, exclude_count: int = 0) -> str:
     """The claim SELECT, optionally narrowed to specific album ids.
 
@@ -357,7 +369,9 @@ def _claim_select_sql(id_count: int = 0, exclude_count: int = 0) -> str:
         now_epoch, worker, now_epoch, *excluded_ids, limit
     Without it the string is exactly CLAIM_SELECT_SQL, whose plan is pinned.
     """
-    body = _CLAIM_SELECT_BODY
+    # The resume form finds its albums by id; the others read the whole queue.
+    body = _CLAIM_SELECT_BODY.replace(
+        "/*WANTED_INDEX*/", _WANTED_INDEX if id_count <= 0 else "")
     if id_count <= 0 and exclude_count > 0:
         placeholders = ", ".join("?" for _ in range(exclude_count))
         return (body.replace("/*OWN_CLAIM_FILTER*/", "")
@@ -388,7 +402,7 @@ _CLAIM_SELECT_BODY = f"""
                        ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
                            AS artist_added
-                FROM albums al
+                FROM albums al /*WANTED_INDEX*/
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
@@ -652,8 +666,54 @@ class Database:
     # big the library gets: 0.6 s over 1.27M albums on the production
     # snapshot. The estimates are approximate by design; all the planner
     # needs is the ORDER of magnitude between one artist's albums and all the
-    # albums with a given `owned`.
+    # albums with a given `owned` -- and the second of those the sample gets
+    # wrong by 600x, so it is restated (_FLAG_LED_INDEXES, below).
     _ANALYSIS_LIMIT = 1000
+
+    # Indexes whose LEADING column is a flag. A sampled ANALYZE reads each
+    # index from its first entry, so on these it sees only the first flag
+    # value and records "every value has ~_ANALYSIS_LIMIT rows" -- `owned`
+    # looks as selective as `wanted`. On the production snapshot sqlite_stat1
+    # said `1274643 1001 2` where the truth is `1274643 637322 2`, and
+    # SQLite 3.46 (the image's) then drove the claim SELECT and /wanted
+    # through this index: 124 s and 93 s instead of 0.08 s and 0.009 s, the
+    # claim holding the write lock throughout. refresh_planner_stats restates
+    # their leading-column figure exactly.
+    _FLAG_LED_INDEXES = ("idx_albums_owned_release_key",)
+    # More distinct values than this and the column is no flag: leave the
+    # sample's figure rather than walk it.
+    _FLAG_MAX_VALUES = 16
+
+    def _restate_flag_led_index(self, conn: sqlite3.Connection,
+                                index: str) -> None:
+        """Rewrite `index`'s second sqlite_stat1 field (rows per leading
+        value) as ceil(rows / distinct values) -- what an unsampled ANALYZE
+        writes -- counting the distinct values with one index seek each."""
+        row = conn.execute(
+            "SELECT tbl, stat FROM sqlite_stat1 WHERE idx = ?", (index,)
+        ).fetchone()
+        info = conn.execute(
+            "SELECT name FROM pragma_index_info(?) WHERE seqno = 0", (index,)
+        ).fetchone()
+        if row is None or info is None or info[0] is None:
+            return
+        table, fields, column = row[0], row[1].split(), info[0]
+        if len(fields) < 2 or int(fields[0]) == 0:
+            return
+        distinct = 0
+        value = conn.execute(f'SELECT MIN("{column}") FROM "{table}"').fetchone()[0]
+        while value is not None:
+            distinct += 1
+            if distinct > self._FLAG_MAX_VALUES:
+                return
+            value = conn.execute(
+                f'SELECT MIN("{column}") FROM "{table}" WHERE "{column}" > ?',
+                (value,)).fetchone()[0]
+        if distinct == 0:
+            return
+        fields[1] = str(-(-int(fields[0]) // distinct))
+        conn.execute("UPDATE sqlite_stat1 SET stat = ? WHERE idx = ?",
+                     (" ".join(fields), index))
 
     def refresh_planner_stats(self) -> None:
         """Gather SQLite query-planner statistics (ANALYZE into sqlite_stat1).
@@ -669,10 +729,19 @@ class Database:
         Run at every startup, not once in a migration: a new install
         migrates an empty database, and statistics gathered then describe
         nothing; the library grows into the trap afterwards.
+
+        The sample is corrected for _FLAG_LED_INDEXES (see there), then
+        reloaded: ANALYZE loads what it wrote, not a later edit, and
+        `ANALYZE sqlite_schema` is SQLite's documented reload. Connections
+        opened before this keep the old statistics; at startup there are none
+        but this thread's.
         """
         with self._tx() as conn:
             conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
             conn.execute("ANALYZE")
+            for index in self._FLAG_LED_INDEXES:
+                self._restate_flag_led_index(conn, index)
+            conn.execute("ANALYZE sqlite_schema")
 
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
@@ -3214,7 +3283,7 @@ class Database:
         with self._ro() as conn:
             rows = conn.execute(
                 f"""
-                SELECT al.* FROM albums al
+                SELECT al.* FROM albums al {_WANTED_INDEX}
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
                   AND NOT {_blocked_predicate('ar')}
@@ -3896,7 +3965,7 @@ class Database:
                 SELECT ar.id, ar.name, ar.thumb, ar.priority,
                        COUNT(al.id) AS wanted_albums
                 FROM artists ar
-                JOIN albums al ON al.artist_id = ar.id
+                JOIN albums al {_WANTED_INDEX} ON al.artist_id = ar.id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
                   AND NOT {_blocked_predicate('ar')}
@@ -4065,7 +4134,7 @@ class Database:
                        ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
                            AS artist_added
-                FROM albums al
+                FROM albums al {_WANTED_INDEX if artist_id is None else ""}
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
