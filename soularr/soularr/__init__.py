@@ -394,6 +394,20 @@ reap_interval = None
 # that lets a transient failure be retried, and lets an operator who is watching
 # see what is about to go.
 reap_min_age = None
+# === Overflow offload (soularr/offload.py; spec 2026-09-26) ===
+# Set by config_loader from [Offload]. No sftp_host = the feature is off.
+offload_enabled = False
+offload_sftp_host = None
+offload_sftp_port = 22
+offload_sftp_user = None
+offload_sftp_key_file = None
+offload_known_hosts_file = None
+offload_host_key_fingerprint = None
+offload_path = None
+offload_margin_gb = 10.0
+offload_max_gb_per_pass = 25.0
+offload_remote_min_free_gb = 50.0
+offload_retry_interval = 600
 # === Phase 4.2: continuous mid-cycle Seekr refresh ===
 # Seconds between background re-fetches of the wanted list in daemon continuous
 # mode: a refresher thread merges newly-wanted albums into the live backlog and
