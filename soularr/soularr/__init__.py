@@ -50,6 +50,15 @@ slskd_incomplete_dir = None
 # so it's clear which albums have been completely processed. None = leave the
 # finished album in slskd_download_dir (original behaviour).
 processed_dir = None
+# === [Import] audio validation (soularr/audio_check.py) ===
+# off / log / enforce. log: check every staged audio file and record verdicts in
+# <beets_config_dir>/audio_validation.jsonl, changing no outcome. enforce: also
+# reject an album with a corrupt file (rollback, delete, re-search). Default log.
+validate_audio = "log"
+# Max concurrent decoder subprocesses across all import threads (1..8).
+validate_audio_workers = 1
+# Seconds per file before a check is abandoned as "unknown" (>= 10).
+validate_audio_timeout = 120
 # === [Import] optional beets backend ===
 # When use_beets is True, process_completed_album drives `beet import -q` to
 # autotag/rename each completed album (writing the MusicBrainz IDs Seekr's scan
@@ -608,6 +617,9 @@ from soularr import tasks  # noqa: E402,F401
 # Same reasoning as tasks: reached as soularr.reaper.x. Imported AFTER tasks
 # because the reaper drives the download sweep through it.
 from soularr import reaper  # noqa: E402,F401
+# Audio validation. A pure module (no soularr imports), exposed as an attribute
+# so config_loader and importer call soularr.audio_check.* and tests can patch it.
+from soularr import audio_check  # noqa: E402,F401
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.

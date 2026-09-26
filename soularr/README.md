@@ -241,6 +241,11 @@ discard_path_check = false
 discard_path_check_dry_run = true
 # Album-title score a candidate needs to match the folder name (0.0-1.0).
 discard_path_min_similarity = 0.8
+# Check every staged audio file before import: off / log / enforce. Default log
+# (record to audio_validation.jsonl, change nothing). See config.ini.
+validate_audio = log
+validate_audio_workers = 1
+validate_audio_timeout = 120
 # How long a discard survives in discard_dir before the reaper clears it (days).
 # Deliberately separate from [Maintenance] reap_min_age.
 discard_retention_days = 14

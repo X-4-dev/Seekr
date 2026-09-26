@@ -385,6 +385,31 @@ def load_settings(cfg):
     # candidate would be discarded as a mismatch; below 0.0 every title agrees.
     soularr.discard_path_min_similarity = min(1.0, max(0.0, cfg.getfloat(
         "Import", "discard_path_min_similarity", fallback=0.8)))
+    # === Audio validation before import (spec 2026-09-26) ===
+    # Default log: it cannot change an album's outcome, only spend ~2.4 s of CPU
+    # per FLAC album. An unknown value becomes log, loudly -- a typo of
+    # "enforce" must not silently switch checking off.
+    _mode = cfg.get("Import", "validate_audio", fallback="log").strip().lower()
+    if _mode not in ("off", "log", "enforce"):
+        logger.error(
+            f"[Import] validate_audio = {_mode!r} is not one of off / log / "
+            f"enforce; using log (verdicts recorded, nothing rejected).")
+        _mode = "log"
+    soularr.validate_audio = _mode
+    soularr.validate_audio_workers = min(8, max(1, cfg.getint(
+        "Import", "validate_audio_workers", fallback=1)))
+    soularr.validate_audio_timeout = max(10, cfg.getint(
+        "Import", "validate_audio_timeout", fallback=120))
+    soularr.audio_check.configure(soularr.validate_audio_workers)
+    if soularr.validate_audio != "off":
+        _formats = {"flac": "FLAC", "mp3val": "MP3"}
+        for _tool, _present in soularr.audio_check.preflight().items():
+            if not _present:
+                logger.error(
+                    f"[Import] validate_audio is {soularr.validate_audio}, but "
+                    f"`{_tool}` is not installed: {_formats[_tool]} files get "
+                    f"header-only checks and their decode stage reads 'unknown'. "
+                    f"The Soularr image installs it; a local run needs it on PATH.")
     # A move with no destination is a deletion by another name: the plugin reads
     # an empty `dest` as "delete outright". Refusing here rather than there means
     # an operator who wanted a recoverable discard dir and mistyped the key gets

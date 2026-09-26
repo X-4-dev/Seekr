@@ -162,6 +162,13 @@ _DEFAULT_GLOBALS = {
     "discard_path_check": False,
     "discard_path_check_dry_run": True,
     "discard_path_min_similarity": 0.8,
+    # Audio validation is OFF in the suite (production default is log): the
+    # existing tests stage text files named .flac, which mutagen would call
+    # corrupt, and they must see the pre-validation behaviour byte-for-byte.
+    # The validation tests set these explicitly.
+    "validate_audio": "off",
+    "validate_audio_workers": 1,
+    "validate_audio_timeout": 120,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a
     # leaked staging root makes the run-time overlay appear in tests that assert
