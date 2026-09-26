@@ -66,6 +66,22 @@ Describe 'Measure-PnRelPathCollision' {
         finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+    It 'counts batches with second-resolution ids alongside the older minute ones' {
+        $root = New-PnFakeBatchesDir -Batches @{
+            '2026-08-27T0725'   = @('A\One')
+            '2026-08-27T072531' = @('A\One')
+        }
+        try {
+            $rows = @(InModuleScope PnPipeline -Parameters @{ Root = $root } {
+                param($Root) Measure-PnRelPathCollision -BatchesDir $Root
+            })
+            $rows[0].Batches        | Should -Be 2
+            $rows[0].CollisionCount | Should -Be 1
+            @($rows[0].Collisions[0].BatchIds) | Should -Be @('2026-08-27T0725', '2026-08-27T072531')
+        }
+        finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
     It 'reports zero for a day whose albums are all distinct' {
         $root = New-PnFakeBatchesDir -Batches @{
             '2026-08-20T0100' = @('A\One', 'A\Two')

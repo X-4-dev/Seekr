@@ -7,7 +7,32 @@ Describe 'New-PnBatchId' {
         $r = InModuleScope PnPipeline {
             New-PnBatchId -Now ([datetime]'2026-08-18T21:40:07')
         }
-        $r | Should -Be '2026-08-18T2140'
+        $r | Should -Be '2026-08-18T214007'
+    }
+
+    It 'tells apart two batches inside one minute, and inside one second' {
+        # A batch can finish in seconds (one album, every album ceded at Pull). The next must
+        # not take its id: the once-per-id budget count would skip it, Assemble would write
+        # into the old directory, and both would share one claim directory on every stack.
+        $r = InModuleScope PnPipeline -Parameters @{ root = $TestDrive } {
+            param($root)
+            $c = @{ BatchesDir = [System.IO.Path]::Combine($root, 'batches') }
+            [void](New-Item -ItemType Directory -Path ([System.IO.Path]::Combine($c.BatchesDir, '2026-08-18T214007')))
+            [void](New-Item -ItemType Directory -Path ([System.IO.Path]::Combine($c.BatchesDir, '2026-08-18T214008')))
+            [PSCustomObject]@{
+                SameMinute = New-PnBatchId -Now ([datetime]'2026-08-18T21:40:31') -Config $c
+                SameSecond = New-PnBatchId -Now ([datetime]'2026-08-18T21:40:07.9') -Config $c
+            }
+        }
+        $r.SameMinute | Should -Be '2026-08-18T214031'
+        $r.SameSecond | Should -Be '2026-08-18T214009' -Because 'both taken seconds are stepped over'
+    }
+
+    It 'sorts a new id after an old minute-resolution id from the same minute' {
+        # Get-PnActiveManifest takes the newest batch by NAME. Directories written before ids
+        # carried seconds stay under batches/, so the two shapes must interleave in time order.
+        $ids = @('2026-08-18T2141', '2026-08-18T214059', '2026-08-18T2140', '2026-08-18T214100')
+        @($ids | Sort-Object) | Should -Be @('2026-08-18T2140', '2026-08-18T214059', '2026-08-18T2141', '2026-08-18T214100')
     }
 }
 

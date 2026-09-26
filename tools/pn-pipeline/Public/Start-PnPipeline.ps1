@@ -486,11 +486,23 @@ function Start-PnPipeline {
                 $budget = Get-PnBatchBudget -Config $Config
                 if ($budget.Active -and $budget.Remaining -le 0) {
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' `
-                        -Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"
+                        -Message "$(Get-PnBudgetName -Unit $budget.Unit) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"
                     break
                 }
 
-                $a = Invoke-PnAssemblePhase -Config $Config -TransferSet $transferSet `
+                # A TRACK BUDGET SIZES THE BATCH: never more than it has left, never more than
+                # BatchTargetTracks. Handed to Assemble as a COPY -- lowered in $Config it would
+                # stick, and a top-up would still get the small batch -- and a copy made per
+                # tick, so a live config reload is untouched. Assemble's `enumerating ... target
+                # N track(s)` line then names the capped figure, which is the one in force.
+                $assembleConfig = $Config
+                $batchTarget = Get-PnBudgetBatchTarget -Config $Config -Budget $budget
+                if ($batchTarget -ne [int]$Config.BatchTargetTracks) {
+                    $assembleConfig = $Config.Clone()
+                    $assembleConfig['BatchTargetTracks'] = $batchTarget
+                }
+
+                $a = Invoke-PnAssemblePhase -Config $assembleConfig -TransferSet $transferSet `
                                             -Fleet $fleet -Now (Get-Date)
                 # EVERY tick, logged or not: `status` and `watch` show the current figures
                 # from this, and the log says each reason only once.
@@ -549,17 +561,28 @@ function Start-PnPipeline {
             # written costs, at worst, one extra batch -- never a stopped pipeline.
             if ($r.Success) {
                 try {
-                    $spend = Add-PnBatchSpent -Config $Config -BatchId ([string]$manifest.BatchId)
+                    # Read back from DISK, which is what the batch RECORDED. Today every phase
+                    # mutates the object this loop holds, so the two agree; the disk copy keeps
+                    # the count right if a phase ever works on its own copy (the test double does),
+                    # and the in-memory one is the fallback. Only the tracks Platinum Notes saw
+                    # are spent (Get-PnManifestProcessedTracks).
+                    $finished = $null
+                    try { $finished = Get-PnManifest -Config $Config -BatchId ([string]$manifest.BatchId) } catch { $finished = $null }
+                    if ($null -eq $finished) { $finished = $manifest }
+                    $batchTracks = Get-PnManifestProcessedTracks -Manifest $finished
+                    $spend = Add-PnBatchSpent -Config $Config -BatchId ([string]$manifest.BatchId) -Tracks $batchTracks
                     if ($spend.JustSpent) {
+                        $budgetName = Get-PnBudgetName -Unit $spend.Budget.Unit
                         Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' -Batch $manifest.BatchId `
-                            -Message "batch budget spent after batch $($manifest.BatchId); the watcher stops before assembling another"
-                        Add-PnPendingAlert -Config $Config -Message ("Batch budget spent ($($spend.Budget.Used) of $($spend.Budget.Allotted)) " +
+                            -Message "$budgetName spent after batch $($manifest.BatchId); the watcher stops before assembling another"
+                        Add-PnPendingAlert -Config $Config -Message (
+                            "$($budgetName.Substring(0, 1).ToUpperInvariant())$($budgetName.Substring(1)) spent ($(Format-PnBudgetUsage -Budget $spend.Budget)) " +
                             "after batch $($manifest.BatchId); the watcher has stopped. Continue without a limit: pn-control.ps1 start, or top up: pn-control.ps1 budget -Add N")
                     }
                 }
                 catch {
                     Write-PnLog -Config $Config -Level 'WARN' -Event 'budget' -Batch $manifest.BatchId `
-                        -Message "could not count batch $($manifest.BatchId) against the batch budget: $($_.Exception.Message)"
+                        -Message "could not count batch $($manifest.BatchId) against the budget: $($_.Exception.Message)"
                 }
             }
 

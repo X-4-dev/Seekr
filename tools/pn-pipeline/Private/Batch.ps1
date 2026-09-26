@@ -1,7 +1,30 @@
 function New-PnBatchId {
+    <#
+        A sortable id from the clock, 'yyyy-MM-ddTHHmmss'.
+
+        TO THE SECOND, because a batch can take seconds: one album, or every album ceded at
+        Pull. Minute ids handed such a batch's id to the next one, which then wrote into the
+        old batch directory, shared its .pn-claim/<name>/<batch> on every stack, and was never
+        counted by the once-per-id Add-PnBatchSpent. Ids from before this were 'yyyy-MM-ddTHHmm';
+        that is a prefix of this shape, so old and new batch directories still sort in time
+        order (Get-PnActiveManifest depends on it) and Measure-PnRelPathCollision accepts both.
+
+        With -Config, an id already under BatchesDir is skipped by stepping a second forward,
+        so two batches inside one second are still told apart.
+    #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][datetime]$Now)
-    return $Now.ToString('yyyy-MM-ddTHHmm')
+    param(
+        [Parameter(Mandatory)][datetime]$Now,
+        [hashtable]$Config
+    )
+    $at = $Now
+    for ($i = 0; $i -lt 3600; $i++) {
+        $id = $at.ToString('yyyy-MM-ddTHHmmss')
+        if (-not $Config) { return $id }
+        if (-not (Test-Path -LiteralPath (Get-PnBatchDir -Config $Config -BatchId $id))) { return $id }
+        $at = $at.AddSeconds(1)
+    }
+    throw "No free batch id in the hour from $($Now.ToString('yyyy-MM-ddTHHmmss')) under $($Config.BatchesDir)."
 }
 
 function Select-PnBatchUnit {
@@ -1140,6 +1163,12 @@ function Set-PnAlbumStatus {
         if ($a.RelPath -ne $RelPath) { continue }
         if ($scoped -and ([string]$a.Source) -ne $Source) { continue }
         $a.Status = $Status
+        # WHERE it was quarantined, as the last phase that FINISHED: 'assembled' is a Pull
+        # quarantine, 'pulled' a Stage one, and anything later came after Platinum Notes had
+        # mastered it. The track budget counts only the last kind (Get-PnManifestProcessedTracks).
+        if ($Status -eq 'quarantined') {
+            $a | Add-Member -NotePropertyName QuarantinedAfterPhase -NotePropertyValue ([string]$Manifest.Phase) -Force
+        }
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
 }

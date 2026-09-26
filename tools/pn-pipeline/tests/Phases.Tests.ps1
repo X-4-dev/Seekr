@@ -64,6 +64,20 @@ Describe 'Pipeline phases' {
         $r.Manifest.Phase | Should -Be 'assembled'
     }
 
+    It 'gives the batch a fresh id when the previous batch took this second' {
+        # A batch can finish in the second it started (every album ceded at Pull). Reusing
+        # its id would overwrite its manifest and skip the next batch in the budget count.
+        $when = [datetime]'2026-09-26T14:05:12'
+        New-Item -ItemType Directory -Path (Join-Path $script:cfg.BatchesDir '2026-09-26T140512') -Force | Out-Null
+        $r = InModuleScope PnPipeline -Parameters @{ c = $script:cfg; when = $when } {
+            param($c, $when)
+            $t = New-PnTransfer -Config $c -Kind 'Local'
+            Invoke-PnAssemblePhase -Config $c -Transfer $t -Now $when
+        }
+        $r.Success | Should -BeTrue
+        $r.Manifest.BatchId | Should -Be '2026-09-26T140513'
+    }
+
     It 'assembles immediately even when every album was written a moment ago' {
         # There is no quiet period any more: beets only moves an album into /completed
         # once it is finished, so a fresh timestamp carries no information about whether

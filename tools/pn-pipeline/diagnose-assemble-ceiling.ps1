@@ -5,7 +5,12 @@
     It never lists a source, pulls, deletes or writes state. Safe against a
     running watcher.
 
-    There are only three things that can end a batch below both limits:
+    First, the target itself may have been lowered: under a TRACK BUDGET the watcher
+    hands Assemble min(BatchTargetTracks, tracks left), so the batch that finishes the
+    budget is cut to fit on purpose. That is not a ceiling, and the sections below say
+    so wherever it applied.
+
+    Past that, there are only three things that can end a batch below both limits:
 
       1. DISK HEADROOM. Invoke-PnAssemblePhase trims whole units off the TAIL
          until Test-PnDiskHeadroom passes. That trim writes NO log line, so a
@@ -50,6 +55,22 @@ $pnModule = Get-Module PnPipeline
     Write-Host ("  Root              : {0}" -f $cfg.Root)
     Write-Host ("  PnInputDir        : {0}" -f $cfg.PnInputDir)
     Write-Host ("  PnOutputDir       : {0}" -f $cfg.PnOutputDir)
+
+    # THE TARGET IN FORCE, which a track budget lowers per tick (Get-PnBudgetBatchTarget).
+    # No batch is counted until it is done, so while one is in flight this is still the
+    # target it was assembled against -- unless the budget was topped up since.
+    # The latches are set first: a corrupt budget file would otherwise earn a WARN in the
+    # pipeline log, and this script writes nothing.
+    $script:PnBudgetWarned = $true; $script:PnBudgetSpentWarned = $true; $script:PnBudgetTracksWarned = $true
+    $budget = Get-PnBatchBudget -Config $cfg
+    $target = Get-PnBudgetBatchTarget -Config $cfg -Budget $budget
+    $cfgTarget = [int]$cfg.BatchTargetTracks
+    if ($budget.Active -and $budget.Unit -eq 'tracks') {
+        Write-Host ("  track budget      : {0} of {1} track(s) left" -f $budget.Remaining, $budget.Allotted)
+    }
+    if ($target -ne $cfgTarget) {
+        Write-Host ("  TARGET IN FORCE   : {0} track(s) -- cut to what the track budget has left" -f $target)
+    }
 
     # ---------------------------------------------------------------- headroom
     # Mirrors Test-PnDiskHeadroom exactly: requirements are summed PER VOLUME, with
@@ -123,8 +144,11 @@ $pnModule = Get-Module PnPipeline
         Write-Host ("  BatchId : {0}   Phase: {1}" -f $m.BatchId, $m.Phase)
         Write-Host ("  albums  : {0}" -f $albums.Count)
         Write-Host ("  tracks  : {0}  of target {1}   ({2}% of target)" -f `
-            $tracks, $cfg.BatchTargetTracks,
-            [math]::Round(100.0 * $tracks / [math]::Max(1, [int]$cfg.BatchTargetTracks), 1))
+            $tracks, $target,
+            [math]::Round(100.0 * $tracks / [math]::Max(1, $target), 1))
+        if ($target -ne $cfgTarget) {
+            Write-Host ("            the track budget cut the target from {0}; a batch at {1} is not short" -f $cfgTarget, $target)
+        }
         Write-Host ("  bytes   : {0} GB  of max {1} GB" -f [math]::Round($bytes / 1GB, 2), $cfg.BatchMaxGB)
         Write-Host ("  per-source: {0}" -f ((@($albums | Group-Object -Property Source |
             ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ', ')))
@@ -147,6 +171,9 @@ $pnModule = Get-Module PnPipeline
                Where-Object { $_.LastWriteTime -ge $cut } | Sort-Object Name)
     if ($files.Count -eq 0) { Write-Host '  no log files in range' }
     $sizes = New-Object System.Collections.ArrayList
+    # The target each Assemble ran against, from its `enumerating ... - target N track(s)`
+    # line: under a track budget it is lower than BatchTargetTracks.
+    $tickTarget = $cfgTarget
     foreach ($f in $files) {
         # This whole block already runs INSIDE `& $pnModule { ... }`, so the parser is in
         # scope directly -- the field layout is ConvertFrom-PnLogLine's business now
@@ -158,13 +185,19 @@ $pnModule = Get-Module PnPipeline
             # Only the outcome lines and the loud ones; skip 'scanning:' progress and the
             # per-tick 'enumerating' entry line, which on an idle fleet is most of the file.
             if ($parts.Message -like 'scanning:*')    { continue }
-            if ($parts.Message -like 'enumerating *') { continue }
+            if ($parts.Message -like 'enumerating *') {
+                $tm = [regex]::Match([string]$parts.Message, ' - target (\d+) track\(s\)')
+                $tickTarget = $(if ($tm.Success) { [int]$tm.Groups[1].Value } else { $cfgTarget })
+                continue
+            }
             # Stamp can be $null on a line whose clock will not parse; the rest of the line
             # is still worth printing, so fall back to the raw first field rather than throw.
             $when = $(if ($null -ne $parts.Stamp) { $parts.Stamp.ToString('yyyy-MM-dd HH:mm:ss') } else { ($parts.Raw -split "`t")[0] })
-            Write-Host ("  {0}  {1,-5} {2}  {3}" -f $when, $parts.Level, $parts.Batch, $parts.Message)
-
             $m = [regex]::Match([string]$parts.Message, '^(\d+) album\(s\), (\d+) track\(s\), ([\d.]+)GB$')
+            $note = ''
+            if ($m.Success -and $tickTarget -lt $cfgTarget) { $note = "   [track budget: target $tickTarget]" }
+            Write-Host ("  {0}  {1,-5} {2}  {3}{4}" -f $when, $parts.Level, $parts.Batch, $parts.Message, $note)
+
             if ($m.Success) { [void]$sizes.Add([double]$m.Groups[3].Value) }
         }
     }
@@ -184,6 +217,8 @@ $pnModule = Get-Module PnPipeline
     }
 
     Write-Section 'how to read this'
+    Write-Host '  a line marked [track budget: target N]              -> cut to fit on purpose;'
+    Write-Host '    judge it against N, not BatchTargetTracks'
     Write-Host '  tracks below target AND bytes at the disk ceiling  -> disk trim (silent)'
     Write-Host '  tracks below target AND bytes below both ceilings  -> sources had no more'
     Write-Host '    to give: look for skipped/faulted/suspect/unstageable lines above.'
