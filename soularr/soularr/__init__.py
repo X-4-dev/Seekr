@@ -649,6 +649,7 @@ from soularr.importer import (  # noqa: E402,F401
     _block_rollback_peers,
     _relocate_album_folder,
     _coverage_ok,
+    _validation_ok,
     _discard_downloaded_sources,
     _import_with_music_tag,
     _import_with_beets,
