@@ -111,6 +111,28 @@ def test_window_runs_from_when_the_response_came_back(dp):
     assert clock.now == pytest.approx(back + dp.WINDOW)
 
 
+def test_a_wait_behind_an_in_flight_request_counts_from_its_response(dp):
+    """Another thread's request is still in flight when this one has to wait, so its
+    stamp is the send time. If it comes back during the wait, the minute runs from
+    then: waking at send + a minute would let this request in early, the same 429
+    a send-time window drew for a slow request."""
+    clock = FakeClock()
+    pacer = _pacer(dp, clock, headroom=0, limit=1)
+    in_flight = pacer.acquire()            # sent at 1000, not back yet
+    sleep = clock.sleep
+
+    def response_arrives_during_the_wait(seconds):
+        clock.sleep = sleep
+        clock.now += 5.0
+        pacer.settle(in_flight)            # back at 1005
+        sleep(seconds - 5.0)
+
+    clock.sleep = response_arrives_during_the_wait
+    pacer._sleep = lambda s: clock.sleep(s)
+    pacer.acquire()
+    assert clock.now == pytest.approx(1005.0 + dp.WINDOW)
+
+
 def test_steady_state_never_exceeds_budget_in_any_window(dp):
     clock = FakeClock()
     pacer = _pacer(dp, clock, headroom=2)
@@ -188,8 +210,8 @@ def test_unparseable_headers_are_ignored(dp):
 
 
 def test_concurrent_callers_share_one_budget(dp, monkeypatch):
-    """beets runs the metadata sources on a thread pool; slots are reserved under a
-    lock, so threads can't both take the last one."""
+    """beets runs the metadata sources on a thread pool; a slot is checked and taken
+    under one lock, so threads can't both take the last one."""
     monkeypatch.setattr(dp, "WINDOW", 0.6)
     pacer = dp.Pacer(headroom=0, limit=5)
     sent = []

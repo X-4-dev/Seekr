@@ -12,8 +12,9 @@ against a rolling 60s window, as Discogs counts them: a request goes at once whi
 fewer than `limit - headroom` went in the last minute, otherwise it waits until the
 oldest leaves the window. Discogs counts a request when it arrives, which this side
 can't see, so each request's minute runs from when its response came back: never
-earlier than its arrival, so a slow request can't let a later one in early. Bursts stay fast; only the request that would be refused
-waits, and only as long as it must. The limit is read from Discogs'
+earlier than its arrival, so a slow request can't let a later one in early. Bursts
+stay fast; only the request that would be refused waits, and only as long as it
+must. The limit is read from Discogs'
 `X-Discogs-Ratelimit` header, so a missing token (25/min) is paced too. When
 `X-Discogs-Ratelimit-Used` reports more requests than this process sent (a beet run
 that just ended, another process on the same IP), the pacer counts those as well.
@@ -47,27 +48,29 @@ class Pacer:
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
-        # Sorted. In flight: the send time (or a reserved future one); done: when
-        # the response came back.
+        # Sorted. In flight: the send time; done: when the response came back.
         self._stamps = []
 
     def acquire(self):
         """Block until a request may be sent, and count it. Returns the slot, for
         settle()."""
-        with self._lock:
-            now = self._clock()
-            self._expire(now)
-            budget = max(1, self.limit - self.headroom)
-            at = now
-            if len(self._stamps) >= budget:
-                # The slot frees when all but budget-1 of the stamps are a window old.
-                at = max(now, self._stamps[-budget] + WINDOW)
-            bisect.insort(self._stamps, at)
-        if at > now:
+        while True:
+            with self._lock:
+                now = self._clock()
+                self._expire(now)
+                budget = max(1, self.limit - self.headroom)
+                # A slot is free once all but budget-1 of the stamps are a window old.
+                free_at = now
+                if len(self._stamps) >= budget:
+                    free_at = self._stamps[-budget] + WINDOW
+                if free_at <= now:
+                    bisect.insort(self._stamps, now)
+                    return now
+            # Nothing is reserved while waiting: a request in flight may settle
+            # meanwhile and push the free slot later, so look again on waking.
             # time.sleep is looked up here, not bound at import, so beettiming's timed
             # sleep records the wait (as "beetsplug.discogspacer.acquire").
-            (self._sleep or time.sleep)(at - now)
-        return at
+            (self._sleep or time.sleep)(free_at - now)
 
     def settle(self, slot):
         """The request sent in `slot` is over: count it from now."""
