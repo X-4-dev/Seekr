@@ -816,7 +816,7 @@ async def lifespan(app: FastAPI):
     # owned = ?` query scans every album with that `owned` (14 s on the
     # production snapshot). Bounded at 0.6 s there; see
     # Database.refresh_planner_stats. Non-fatal: a failure leaves the old
-    # plans, slow but correct.
+    # plans, slow but correct, and the planner-stats loop retries it.
     try:
         _t0 = time.monotonic()
         db.refresh_planner_stats()
@@ -886,12 +886,20 @@ async def lifespan(app: FastAPI):
     _duration_backfill_stop.clear()
     threading.Thread(target=_duration_backfill_loop, args=(sources,),
                      name="duration-backfill", daemon=True).start()
+
+    # Re-gather planner statistics when the library outgrows the ones taken
+    # above -- a restart early in an import would otherwise plan for an almost
+    # empty library until the next restart.
+    _planner_stats_stop.clear()
+    threading.Thread(target=_planner_stats_loop, name="planner-stats",
+                     daemon=True).start()
     try:
         yield
     finally:
         _claim_reaper_stop.set()
         _fleet_alert_stop.set()
         _duration_backfill_stop.set()
+        _planner_stats_stop.set()
         sources.close()
 
 
@@ -2341,6 +2349,35 @@ def _duration_backfill_once(sources_registry) -> int:
 def _duration_backfill_loop(sources_registry) -> None:
     while not _duration_backfill_stop.wait(DURATION_BACKFILL_INTERVAL_SECONDS):
         _duration_backfill_once(sources_registry)
+
+
+# Planner statistics that have fallen behind the library
+# (Database.planner_stats_outgrown). A check is a few index seeks; a refresh,
+# which happens only when a table has doubled, holds the write lock ~1 s on
+# the production snapshot. A minute keeps an import from outrunning its
+# statistics for long.
+PLANNER_STATS_CHECK_INTERVAL_SECONDS = 60
+_planner_stats_stop = threading.Event()
+
+
+def _planner_stats_once() -> list[str]:
+    """One check, refreshing if a table outgrew its statistics. Never raises
+    (same rule as _reap_claims_once). Returns the tables that set it off."""
+    try:
+        t0 = time.monotonic()
+        grown = db.refresh_planner_stats_if_outgrown()
+    except Exception:
+        log.exception("planner statistics check failed")
+        return []
+    if grown:
+        log.info("planner statistics refreshed in %.1fs: %s outgrew them",
+                 time.monotonic() - t0, ", ".join(grown))
+    return grown
+
+
+def _planner_stats_loop() -> None:
+    while not _planner_stats_stop.wait(PLANNER_STATS_CHECK_INTERVAL_SECONDS):
+        _planner_stats_once()
 
 
 # ---------------------------------------------------------------------------

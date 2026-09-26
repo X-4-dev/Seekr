@@ -330,6 +330,18 @@ _WANTED_ORDER_BY = """
                  al.added_at ASC, al.year ASC, al.title ASC
 """
 
+# Pins a WHOLE-queue read to the partial index that holds exactly the queue.
+# Left to itself, SQLite 3.46 (the image's) reaches the wanted rows artist by
+# artist -- the window's PARTITION BY artist_id, or a GROUP BY ar.id, rewards
+# artist order -- walking all 16k artists through
+# idx_albums_artist_owned_monitored: 0.4-0.8 s on the production snapshot
+# even with exact statistics, and 124 s through idx_albums_owned_release_key
+# with sampled ones (see Database._FLAG_LED_INDEXES). Through this index:
+# 0.005 s. INDEXED BY is SQLite's tool for a time-sensitive plan: if the
+# index were ever dropped the statement fails to prepare instead of slowing
+# down. Not for the per-artist or by-id forms, which have a better index.
+_WANTED_INDEX = "INDEXED BY idx_albums_wanted"
+
 def _claim_select_sql(id_count: int = 0, exclude_count: int = 0) -> str:
     """The claim SELECT, optionally narrowed to specific album ids.
 
@@ -357,7 +369,9 @@ def _claim_select_sql(id_count: int = 0, exclude_count: int = 0) -> str:
         now_epoch, worker, now_epoch, *excluded_ids, limit
     Without it the string is exactly CLAIM_SELECT_SQL, whose plan is pinned.
     """
-    body = _CLAIM_SELECT_BODY
+    # The resume form finds its albums by id; the others read the whole queue.
+    body = _CLAIM_SELECT_BODY.replace(
+        "/*WANTED_INDEX*/", _WANTED_INDEX if id_count <= 0 else "")
     if id_count <= 0 and exclude_count > 0:
         placeholders = ", ".join("?" for _ in range(exclude_count))
         return (body.replace("/*OWN_CLAIM_FILTER*/", "")
@@ -388,7 +402,7 @@ _CLAIM_SELECT_BODY = f"""
                        ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
                            AS artist_added
-                FROM albums al
+                FROM albums al /*WANTED_INDEX*/
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
@@ -432,7 +446,8 @@ _CLAIM_SELECT_BODY = f"""
                         AND a2.normalized_title = al.normalized_title
                   )"""
 
-# The whole-queue form, unchanged, and still the string QueryPlanTest pins.
+# The whole-queue form (pinned to idx_albums_wanted), and still the string
+# QueryPlanTest pins.
 CLAIM_SELECT_SQL = _claim_select_sql()
 
 
@@ -473,29 +488,41 @@ def album_year_sort_key(album: Mapping) -> tuple:
             (album["title"] or "").lower(), album["id"])
 
 
-# "An owned artist similar to the seed": the identity rule shared by the
-# player's similar seed (queue_tracks) and auto-continue (next_owned_album),
-# and the same one get_owned_similar_artists uses. A neighbour matches when
-# its mbid matches an artist's mb_id OR its folded name matches
-# normalized_name. Expects the candidate artist aliased `ar`; binds the seed
-# artist id TWICE (its neighbour list, then "never the seed itself").
+# "An artist similar to the seed": the identity rule shared by the player's
+# similar seed (queue_tracks) and auto-continue (next_owned_album), and the
+# same join get_owned_related uses. A neighbour matches when its mbid matches
+# an artist's mb_id OR its folded name matches normalized_name. Binds the
+# seed artist id TWICE (its neighbour list, then "never the seed itself").
 #
-# EXISTS, not a JOIN onto artist_similar, and not for style: an artist can
-# satisfy BOTH arms (one neighbour row carrying its mbid, another carrying
-# its name) and a join then emits it once per matching row. m018 stores
-# neighbours by NAME, not by id, so the match runs outward from the seed's
-# neighbour list onto whichever artists match.
-_SIMILAR_TO_SEED_SQL = (
-    "EXISTS (SELECT 1 FROM artist_similar sim"
-    "         WHERE sim.artist_id = ?"
-    "           AND ((sim.neighbor_mbid IS NOT NULL"
-    "                 AND sim.neighbor_mbid <> ''"
-    "                 AND ar.mb_id = sim.neighbor_mbid)"
-    "             OR (sim.neighbor_norm <> ''"
-    "                 AND ar.normalized_name ="
-    "                     sim.neighbor_norm)))"
-    " AND ar.id <> ?"
-)
+# DISTINCT: an artist can satisfy BOTH arms (one neighbour row carrying its
+# mbid, another carrying its name), and the join emits it once per matching
+# row. The callers' `IN (...)` would absorb a repeat anyway -- a join onto
+# this once queued every track twice -- so it only keeps the list short.
+#
+# Resolved ON ITS OWN, before the albums are read, and not as a predicate
+# inside the album query. That predicate (an EXISTS per album) left the
+# planner to start from albums or files: 4.1 s on the production snapshot
+# under exact statistics, scanning all 1.9M albums, and past 30 s when the
+# statistics were 2x out of date, where it scanned 1.28M files and the
+# ORDER BY defeated the LIMIT. From the seed outward it is the seed's
+# neighbour list (40 rows at most in production) and an index seek per
+# neighbour; the album query then reads those artists' albums by artist id.
+_SIMILAR_ARTIST_IDS_SQL = """
+    SELECT DISTINCT a.id
+      FROM artist_similar s
+      JOIN artists a
+        ON (s.neighbor_mbid IS NOT NULL AND s.neighbor_mbid <> ''
+            AND a.mb_id = s.neighbor_mbid)
+        OR (s.neighbor_norm <> ''
+            AND a.normalized_name = s.neighbor_norm)
+     WHERE s.artist_id = ? AND a.id <> ?
+     ORDER BY a.id
+"""
+# ...and the album read it feeds goes by artist, pinned. Without statistics
+# SQLite prefers idx_albums_owned_release_key for any "these artists' owned
+# albums" read (see Database.refresh_planner_stats), and here that is every
+# owned album in the library, filtered afterwards.
+_SIMILAR_ALBUMS_INDEX = "INDEXED BY idx_albums_artist_owned_monitored"
 
 
 class Database:
@@ -563,6 +590,10 @@ class Database:
         # while this process wasn't running.
         self._artist_genres_gen = 0
         self._artist_genres_built = -1
+        # Per table, as of the last refresh_planner_stats: (max rowid seen,
+        # rows at that rowid, rows the statistics describe). See
+        # planner_stats_outgrown.
+        self._planner_stats_marks: dict[str, tuple[int, int, int]] = {}
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -652,8 +683,68 @@ class Database:
     # big the library gets: 0.6 s over 1.27M albums on the production
     # snapshot. The estimates are approximate by design; all the planner
     # needs is the ORDER of magnitude between one artist's albums and all the
-    # albums with a given `owned`.
+    # albums with a given `owned` -- and the second of those the sample gets
+    # wrong by 600x, so it is restated (_FLAG_LED_INDEXES, below).
     _ANALYSIS_LIMIT = 1000
+
+    # Indexes whose LEADING column is a flag. A sampled ANALYZE reads each
+    # index from its first entry, so on these it sees only the first flag
+    # value and records "every value has ~_ANALYSIS_LIMIT rows" -- `owned`
+    # looks as selective as `wanted`. On the production snapshot sqlite_stat1
+    # said `1274643 1001 2` where the truth is `1274643 637322 2`, and
+    # SQLite 3.46 (the image's) then drove the claim SELECT and /wanted
+    # through this index: 124 s and 93 s instead of 0.08 s and 0.009 s, the
+    # claim holding the write lock throughout. refresh_planner_stats restates
+    # their leading-column figure exactly.
+    _FLAG_LED_INDEXES = ("idx_albums_owned_release_key",)
+    # More distinct values than this and the column is no flag: leave the
+    # sample's figure rather than walk it.
+    _FLAG_MAX_VALUES = 16
+
+    def _restate_flag_led_index(self, conn: sqlite3.Connection,
+                                index: str) -> None:
+        """Rewrite `index`'s second sqlite_stat1 field (rows per leading
+        value) as ceil(rows / distinct values) -- what an unsampled ANALYZE
+        writes -- counting the distinct values with one index seek each.
+
+        ANALYZE counts NULL as one value, so a NULL group counts too. A
+        partial index is left alone: its rows are not the table's, and the
+        seeks below read the table's values."""
+        row = conn.execute(
+            "SELECT tbl, stat FROM sqlite_stat1 WHERE idx = ?", (index,)
+        ).fetchone()
+        info = conn.execute(
+            "SELECT name FROM pragma_index_info(?) WHERE seqno = 0", (index,)
+        ).fetchone()
+        if row is None or info is None or info[0] is None:
+            return
+        table, fields, column = row[0], row[1].split(), info[0]
+        if len(fields) < 2 or int(fields[0]) == 0:
+            return
+        partial = conn.execute(
+            "SELECT partial FROM pragma_index_list(?) WHERE name = ?",
+            (table, index)).fetchone()
+        if partial is None or partial[0]:
+            return
+        # Pinned to `index`: its leading column is `column`, so each MIN is
+        # one seek whatever the statistics just written say.
+        source = f'"{table}" INDEXED BY "{index}"'
+        distinct = 0 if conn.execute(
+            f'SELECT 1 FROM {source} WHERE "{column}" IS NULL LIMIT 1'
+        ).fetchone() is None else 1
+        value = conn.execute(f'SELECT MIN("{column}") FROM {source}').fetchone()[0]
+        while value is not None:
+            distinct += 1
+            if distinct > self._FLAG_MAX_VALUES:
+                return
+            value = conn.execute(
+                f'SELECT MIN("{column}") FROM {source} WHERE "{column}" > ?',
+                (value,)).fetchone()[0]
+        if distinct == 0:
+            return
+        fields[1] = str(-(-int(fields[0]) // distinct))
+        conn.execute("UPDATE sqlite_stat1 SET stat = ? WHERE idx = ?",
+                     (" ".join(fields), index))
 
     def refresh_planner_stats(self) -> None:
         """Gather SQLite query-planner statistics (ANALYZE into sqlite_stat1).
@@ -668,11 +759,128 @@ class Database:
 
         Run at every startup, not once in a migration: a new install
         migrates an empty database, and statistics gathered then describe
-        nothing; the library grows into the trap afterwards.
+        nothing; the library grows into the trap afterwards. Startup alone
+        is not enough either -- see planner_stats_outgrown.
+
+        The sample is corrected for _FLAG_LED_INDEXES (see there), then
+        reloaded: ANALYZE loads what it wrote, not a later edit, and
+        `ANALYZE sqlite_schema` is SQLite's documented reload.
+
+        Other connections -- every thread caches one -- never see a new
+        sqlite_stat1 by themselves: SQLite loads statistics with the schema,
+        and reloads them only when the schema changes. So the refresh makes
+        one: an empty table created and dropped, which moves the schema
+        cookie, and each connection reloads on its next statement, without
+        a lock and without disturbing a cursor it has open.
+        (`ANALYZE sqlite_schema` would not do: it takes the write lock, so a
+        reader would wait out busy_timeout behind any writer.)
+
+        All or nothing, in one savepoint: the legacy transaction mode opens
+        no transaction for ANALYZE, which would commit on its own, and a
+        restatement failing after it would leave the sample -- 600x wrong on
+        `owned` -- as the statistics. On failure the previous statistics are
+        kept, and reloaded, since the failed ANALYZE loaded its own.
         """
         with self._tx() as conn:
-            conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
-            conn.execute("ANALYZE")
+            conn.execute("SAVEPOINT planner_stats")
+            try:
+                conn.execute(f"PRAGMA analysis_limit={self._ANALYSIS_LIMIT}")
+                conn.execute("ANALYZE")
+                for index in self._FLAG_LED_INDEXES:
+                    self._restate_flag_led_index(conn, index)
+                conn.execute("CREATE TABLE _planner_stats_reload (x)")
+                conn.execute("DROP TABLE _planner_stats_reload")
+            except BaseException:
+                conn.execute("ROLLBACK TO planner_stats")
+                conn.execute("RELEASE planner_stats")
+                conn.execute("ANALYZE sqlite_schema")
+                raise
+            conn.execute("ANALYZE sqlite_schema")
+            conn.execute("RELEASE planner_stats")
+            # Still under the write lock: nothing has grown since the ANALYZE.
+            self._planner_stats_marks = self._planner_stats_marks_of(conn)
+
+    # When a table holds this many times the rows its statistics describe,
+    # they are gathered again. Measured on the production snapshot under
+    # SQLite 3.46: statistics describing a library 2-20x smaller than the
+    # real one cost at most 1.3 s (against 0.4 s) on any statement the suite
+    # runs (bar queue_tracks' similar-artist form, fragile under any drift);
+    # statistics from a near-empty one -- what a restart early in an import
+    # leaves until the next restart -- sent 43 statement shapes past seconds,
+    # many past 30 s: /wanted, the claim, the artists pages, search.
+    _STATS_GROWTH_FACTOR = 2
+    # ...and has gained at least this many rows, so a small table's normal
+    # churn is no reason to re-gather everything.
+    _STATS_GROWTH_MIN_ROWS = 1000
+
+    @staticmethod
+    def _planner_stats_marks_of(conn: sqlite3.Connection) -> dict:
+        """Per ordinary table: (max rowid, rows, rows the statistics
+        describe) as of now. The first field of a sqlite_stat1 row is the
+        rows its index holds: the table's exact count for a full index, fewer
+        for a partial one -- hence the largest. An empty table has no row."""
+        described: dict[str, int] = {}
+        for tbl, stat in conn.execute(
+                "SELECT tbl, stat FROM sqlite_stat1 WHERE stat <> ''"):
+            described[tbl] = max(described.get(tbl, 0), int(stat.split()[0]))
+        marks = {}
+        for (table,) in conn.execute(
+                "SELECT name FROM pragma_table_list"
+                " WHERE schema = 'main' AND type = 'table' AND wr = 0"
+                " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").fetchall():
+            top = conn.execute(
+                f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
+            rows = described.get(table, 0)
+            marks[table] = (top, rows, rows)
+        return marks
+
+    def planner_stats_outgrown(self) -> list[str]:
+        """Tables that now hold _STATS_GROWTH_FACTOR times the rows their
+        statistics describe (and _STATS_GROWTH_MIN_ROWS more).
+
+        Statistics are gathered at startup and describe the library as it
+        was then. A restart early in an import leaves statistics of an
+        almost empty library in force while it grows to millions of rows,
+        and SQLite 3.46 plans for the small one: one artist in the
+        statistics put 25k real artists on the outside of the claim, 4-5 s a
+        call holding the write lock.
+
+        Cheap to call every minute: rows now are estimated from the rowid
+        high-water mark (one index seek per table), and only a table the
+        estimate says has grown is counted exactly. A count that disagrees
+        -- rows inserted and deleted again, as claims are -- moves the mark
+        up instead, so the same churn is not counted twice.
+        """
+        marks = self._planner_stats_marks
+        grown = []
+        with self._ro() as conn:
+            for table, (mark, rows_at_mark, described) in list(marks.items()):
+                limit = max(described * self._STATS_GROWTH_FACTOR,
+                            described + self._STATS_GROWTH_MIN_ROWS)
+                try:
+                    top = conn.execute(
+                        f'SELECT max(rowid) FROM "{table}"').fetchone()[0] or 0
+                    if rows_at_mark + max(0, top - mark) < limit:
+                        continue
+                    rows = conn.execute(
+                        f'SELECT count(*) FROM "{table}"').fetchone()[0]
+                except sqlite3.OperationalError:
+                    continue  # dropped since the refresh
+                if rows >= limit:
+                    grown.append(table)
+                else:
+                    marks[table] = (top, rows, described)
+        return grown
+
+    def refresh_planner_stats_if_outgrown(self) -> list[str]:
+        """refresh_planner_stats when planner_stats_outgrown names a table,
+        or when no refresh has succeeded in this process yet (the startup one
+        failed); returns the tables that set it off, or ["(never gathered)"]."""
+        grown = (self.planner_stats_outgrown() if self._planner_stats_marks
+                 else ["(never gathered)"])
+        if grown:
+            self.refresh_planner_stats()
+        return grown
 
     def _genre_formula_params(self) -> list:
         """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
@@ -3214,7 +3422,7 @@ class Database:
         with self._ro() as conn:
             rows = conn.execute(
                 f"""
-                SELECT al.* FROM albums al
+                SELECT al.* FROM albums al {_WANTED_INDEX}
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1 AND al.monitored = 1 AND al.owned = 0
                   AND NOT {_blocked_predicate('ar')}
@@ -3896,7 +4104,7 @@ class Database:
                 SELECT ar.id, ar.name, ar.thumb, ar.priority,
                        COUNT(al.id) AS wanted_albums
                 FROM artists ar
-                JOIN albums al ON al.artist_id = ar.id
+                JOIN albums al {_WANTED_INDEX} ON al.artist_id = ar.id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
                   AND NOT {_blocked_predicate('ar')}
@@ -4065,7 +4273,7 @@ class Database:
                        ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
                            AS artist_added
-                FROM albums al
+                FROM albums al {_WANTED_INDEX if artist_id is None else ""}
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
@@ -5120,6 +5328,14 @@ class Database:
             ).fetchall()
         return {r["relpath"]: dict(r) for r in rows}
 
+    def _similar_artist_ids(self, seed: int) -> list[int]:
+        """Ids of the artists similar to `seed`, never `seed` itself (see
+        _SIMILAR_ARTIST_IDS_SQL). Any artist row: callers keep to owned
+        albums themselves."""
+        with self._ro() as conn:
+            return [r[0] for r in conn.execute(
+                _SIMILAR_ARTIST_IDS_SQL, (seed, seed))]
+
     def queue_tracks(
         self,
         *,
@@ -5159,6 +5375,7 @@ class Database:
         where = ["al.owned = 1"]
         params: list = []
         join = ""
+        albums_index = ""
         if album_id is not None:
             where.append("al.id = ?")
             params.append(album_id)
@@ -5179,11 +5396,14 @@ class Database:
             where.append("g.name = ?")
             params.append(genre)
         elif similar_to is not None:
-            # See _SIMILAR_TO_SEED_SQL for the identity rule and why it is
-            # EXISTS rather than a join. `ar` is already joined on
-            # al.artist_id, so no second copy of `artists` is needed.
-            where.append(_SIMILAR_TO_SEED_SQL)
-            params.extend([similar_to, similar_to])
+            # Resolved first; see _SIMILAR_ARTIST_IDS_SQL for why.
+            similar = self._similar_artist_ids(similar_to)
+            if not similar:
+                return []
+            where.append(
+                f"al.artist_id IN ({','.join('?' * len(similar))})")
+            params.extend(similar)
+            albums_index = _SIMILAR_ALBUMS_INDEX
         elif random_albums > 0:
             where.append(
                 "al.id IN (SELECT id FROM albums WHERE owned = 1 "
@@ -5211,7 +5431,7 @@ class Database:
                    COALESCE(t.track_artist, ar.name) AS artist,
                    al.title     AS album
               FROM album_files f
-              JOIN albums  al ON al.id = f.album_id
+              JOIN albums  al {albums_index} ON al.id = f.album_id
               JOIN artists ar ON ar.id = al.artist_id
               {join}
               LEFT JOIN album_track_tags t
@@ -5251,15 +5471,16 @@ class Database:
             if later:
                 return int(later[0]["id"])
         marks = ",".join("?" * len(skip))
+        similar = (self._similar_artist_ids(anchor["artist_id"])
+                   if anchor is not None else [])
         with self._ro() as conn:
-            if anchor is not None:
+            if similar:
                 row = conn.execute(
-                    "SELECT al.id FROM albums al"
-                    "  JOIN artists ar ON ar.id = al.artist_id"
-                    f" WHERE al.owned = 1 AND al.id NOT IN ({marks})"
-                    f"   AND {_SIMILAR_TO_SEED_SQL}"
+                    f"SELECT id FROM albums {_SIMILAR_ALBUMS_INDEX}"
+                    f" WHERE artist_id IN ({','.join('?' * len(similar))})"
+                    f"   AND owned = 1 AND id NOT IN ({marks})"
                     " ORDER BY RANDOM() LIMIT 1",
-                    [*skip, anchor["artist_id"], anchor["artist_id"]],
+                    [*similar, *skip],
                 ).fetchone()
                 if row is not None:
                     return int(row[0])
