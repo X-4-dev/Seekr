@@ -1075,6 +1075,15 @@ powershell.exe -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; In
   and new config keys before you start.
 - Keep `pipeline.old` until the first batch on the new code has retired, then delete it.
 
+**Upgrading to 2.48.0.** Nothing to do, and no new required keys. One addition:
+
+- **A track budget: `pn-control.ps1 start -Tracks N`** processes about N tracks and stops,
+  however many batches that takes, for boxes that may only burst on the CPU for so long a
+  day. Each batch is still at most `BatchTargetTracks`; the last is cut to what is left and
+  can overshoot by one artist. See README, "Running a fixed number of tracks". Existing
+  `batch-budget` files carry on as batch budgets. The watcher's counter starts counting
+  tracks from the upgrade, so `budget`'s lifetime track total begins at 0.
+
 **Upgrading to 2.47.1.** Nothing to do, and no new required keys. One fix:
 
 - **An album whose path holds a typographic apostrophe (’) is now counted.** PowerShell

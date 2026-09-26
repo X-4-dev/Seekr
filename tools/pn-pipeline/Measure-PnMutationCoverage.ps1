@@ -2,13 +2,13 @@
     .SYNOPSIS
         Measures how much of the pipeline's behaviour the tests are actually watching.
 
-        SCOPE, kept honest: **317 mutations across 31 files** at 2.47.1, heaviest first --
-        Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 17,
-        Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12, Reconnect-PnConsole 10,
-        StatusVerdict 9, Claims 9, Invoke-PnCommand 8, Budget 7, Config 7, State 8,
-        Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5, ClaimsLocal 5,
-        pn-control 4, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2, Progress 1,
-        Register-PnReconnectTask 1, drive-pn-live 1.
+        SCOPE, kept honest: **332 mutations across 31 files** at 2.48.0, heaviest first --
+        Transfer 35, Quarantine 32, Phases 29, ClaimFlow 23, Start-PnPipeline 20,
+        Budget 17, Atomic 13, PnWorker 17, Disk 13, Batch 13, Fleet 12,
+        Reconnect-PnConsole 10, StatusVerdict 10, Claims 9, Invoke-PnCommand 8, Config 7,
+        State 8, Albums 6, Logging 6, ConfigReload 6, PnErrors 7, WatcherProcess 5,
+        ClaimsLocal 5, pn-control 5, PnTemp 3, AssembleState 4, ClaimsRemote 3, Verify 2,
+        Progress 1, Register-PnReconnectTask 1, drive-pn-live 1.
 
         DO NOT TRUST THIS PARAGRAPH. It has been wrong four times: it began as
         disk-headroom/quarantine/condemned-sweep only, then said "213 across 18", then
@@ -796,11 +796,11 @@ $mutations = @(
     # ------------------------------------------------------------- batch budget (2.32.0)
     @{ F=$SP; N='budget: the watcher never checks it';          From='if ($budget.Active -and $budget.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
     @{ F=$SP; N='budget: a failed batch is counted';            From='if ($r.Success) {'; To='if ($true) {'; Tests=$tBudget }
-    @{ F=$SP; N='budget: every restart alerts';                 From='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"'; To='-Message "batch budget spent ($($budget.Used) of $($budget.Allotted)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
+    @{ F=$SP; N='budget: every restart alerts';                 From='-Message "$(Get-PnBudgetName -Budget $budget) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"'; To='-Message "$(Get-PnBudgetName -Budget $budget) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"; Add-PnPendingAlert -Config $Config -Message ''batch budget spent, stopping'''; Tests=$tBudget }
     @{ F=$BU; N='budget: the same batch is counted twice';      From='if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {'; To='if ($false) {'; Tests=$tBudget }
     @{ F=$BU; N='budget: JustSpent never fires';                From='JustSpent = ($after.Active -and $after.Remaining -eq 0 -and $before.Active -and $before.Remaining -gt 0)'; To='JustSpent = $false'; Tests=$tBudget }
     @{ F=$BU; N='budget: an already-spent budget alerts again'; From=' -and $before.Active -and $before.Remaining -gt 0)'; To=')'; Tests=$tBudget }
-    @{ F=$BU; N='budget: a corrupt counter hands back every batch'; From='if ($active -and $spent -lt $atSet) { $spent = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
+    @{ F=$BU; N='budget: a corrupt counter hands back every batch'; From='if ($active -and $unit -eq ''batches'' -and $spent -lt $atSet)  { $spent = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
     @{ F=$BU; N='budget: Set ignores the lifetime count';       From='-Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent'; To='-Granted $Batches -SpentAtSet 0'; Tests=$tBudget }
     @{ F=$BU; N='budget: a malformed file reads as zero';       From='catch { $active = $false }'; To='catch { $active = $true; $granted = 0; $atSet = 0 }'; Tests=$tBudget }
     @{ F=$BU; N='budget: the warn-once latch is dropped';       From='if (-not $active -and -not $script:PnBudgetWarned) {'; To='if (-not $active) {'; Tests=$tBudget }
@@ -812,6 +812,23 @@ $mutations = @(
        To  ="            Set-PnDrainRequested -Config `$Config -Requested `$false`n            `$null = Clear-PnBatchBudget -Config `$Config`n            Write-PnOperatorLine 'Pipeline enabled.'"
        Tests=$tBudget }
     @{ F=$CT; N='budget: start leaves a spent budget in place';       From='if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {'; To='if ($false) {'; Tests=$tBudget }
+
+    # ------------------------------------------------------------- track budget (2.48.0)
+    @{ F=$SP; N='tracks: the cap never reaches Assemble';        From='$batchTarget = Get-PnBudgetBatchTarget -Config $Config -Budget $budget'; To='$batchTarget = [int]$Config.BatchTargetTracks'; Tests=$tBudget }
+    @{ F=$SP; N='tracks: the cap lowers the running config';     From='$assembleConfig = $Config.Clone()'; To='$assembleConfig = $Config'; Tests=$tBudget }
+    @{ F=$SP; N='tracks: a batch spends no tracks';              From='-Tracks $batchTracks'; To='-Tracks 0'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: the cap can exceed BatchTargetTracks';  From=' -and [int]$Budget.Remaining -lt $target) {'; To=') {'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: a batch budget caps the batch';         From='$Budget.Unit -eq ''tracks'' -and [int]$Budget.Remaining -gt 0'; To='[int]$Budget.Remaining -gt 0'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: a corrupt counter hands back every track'; From='if ($active -and $unit -eq ''tracks''  -and $tracks -lt $atSet) { $tracks = $atSet }'; To='if ($false) { }'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: measured on batches';                   From='$counted   = $(if ($unit -eq ''tracks'') { $tracks } else { $spent })'; To='$counted   = $spent'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: Add mixes units';                       From='if (-not $now.Active -or $now.Unit -ne $unit) {'; To='if (-not $now.Active) {'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: Used hides the overshoot';              From='$used      = $counted - $atSet'; To='$used      = [math]::Max($allotted - $remaining, 0)'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: an unknown unit is a budget';           From='@(''batches'', ''tracks'') -contains $u'; To='$true'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: a pre-unit file is no budget';          From='if ([string]::IsNullOrEmpty($u)) { $u = ''batches'' }'; To=''; Tests=$tBudget }
+    @{ F=$BU; N='tracks: the lifetime count is not accumulated'; From='Tracks = $before.TracksSpent + $Tracks'; To='Tracks = $Tracks'; Tests=$tBudget }
+    @{ F=$BU; N='tracks: Set ignores the lifetime count';        From='-Granted ($now.TracksSpent + $Tracks) -SpentAtSet $now.TracksSpent'; To='-Granted $Tracks -SpentAtSet 0'; Tests=$tBudget }
+    @{ F=$CT; N='tracks: -Add on a track budget adds batches';   From='$addUnit = $(if ((Get-PnBudgetNow).Unit -eq ''tracks'') { ''track'' } else { ''batch'' })'; To='$addUnit = ''batch'''; Tests=$tBudget }
+    @{ F=$SV; N='tracks: the verdict always says batch budget';  From='$budgetName  = $(if ([string]$Status.BudgetUnit -eq ''tracks'') { ''track budget'' } else { ''batch budget'' })'; To='$budgetName  = ''batch budget'''; Tests=$tBudget }
 
     # ------------------------------------------------ pipeline identity (2026-09-14)
     @{ F=$CL; N='identity: the token ignores the hostname';    From='("pn-pipeline-token:$machine")'; To='("pn-pipeline-token:")'; Tests=$tIdentity }

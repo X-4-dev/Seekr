@@ -1,16 +1,27 @@
 <#
-    THE BATCH BUDGET: "run N batches, then stop" (hand-off 2026-09-13-pn-batch-budget-handoff.md).
+    THE BATCH BUDGET: "run N batches, then stop" (hand-off 2026-09-13-pn-batch-budget-handoff.md),
+    and THE TRACK BUDGET: "process about N tracks, then stop, however many batches that takes"
+    (2026-09-26: shared servers under fair-use policies may only burst for so long a day).
 
     Two files, ONE WRITER EACH. A top-up while the watcher is counting is a read-modify-write
     race if both touch one file: the watcher reads 2, the operator adds 3 and writes 5, the
     watcher writes 1, and the top-up is gone.
 
-      StateDir\batch-budget        pn-control.ps1 only   { Granted, SpentAtSet, SetUtc }
-      StateDir\batch-budget-spent  the watcher only      { Spent, LastBatchId, UpdatedUtc }
+      StateDir\batch-budget        pn-control.ps1 only   { Unit, Granted, SpentAtSet, SetUtc }
+      StateDir\batch-budget-spent  the watcher only      { Spent, Tracks, LastBatchId, UpdatedUtc }
 
-    Absent batch-budget = unlimited. Spent is a LIFETIME counter, bumped for every batch that
-    reaches 'done' whether or not a budget exists, so a budget set at any moment is measured
-    from that moment. SpentAtSet is what lets "1 of 1" be said at all.
+    Absent batch-budget = unlimited. Spent (batches) and Tracks are LIFETIME counters, bumped
+    for every batch that reaches 'done' whether or not a budget exists, so a budget set at any
+    moment is measured from that moment. SpentAtSet is what lets "1 of 1" be said at all.
+
+    ONE BUDGET AT A TIME. Unit says which counter Granted and SpentAtSet are measured on:
+    'batches' or 'tracks'. A file with no Unit was written before tracks existed and is a batch
+    budget. Setting or adding in the other unit REPLACES the budget; "3 batches + 700 tracks"
+    has no meaning to stop on.
+
+    A track budget also SIZES batches (Get-PnBudgetBatchTarget): the last one is cut to what is
+    left, never raised above BatchTargetTracks. An artist is never split, so the batch that
+    empties it can still overshoot by at most one artist; Used says by how much.
 
     A malformed or unreadable batch-budget reads as NO BUDGET, never as zero: zero would
     silently stop a production pipeline over a corrupt file.
@@ -50,14 +61,17 @@ function Write-PnBudgetWarning {
 
 function Get-PnBatchBudget {
     <#
-        Returns { Active; Granted; SpentAtSet; Spent; Remaining; Allotted; Used; LastBatchId }.
-        Granted, SpentAtSet, Remaining, Allotted and Used are $null when no budget is active.
-        Allotted is what the operator granted; Used is how much of it has gone.
+        Returns { Active; Unit; Granted; SpentAtSet; Spent; TracksSpent; Remaining; Allotted;
+        Used; LastBatchId }. Spent is lifetime BATCHES and TracksSpent lifetime tracks, whatever
+        the unit. Unit, Granted, SpentAtSet, Remaining, Allotted and Used are $null when no
+        budget is active; the last four are in the budget's unit. Allotted is what the operator
+        granted; Used is how much has gone, and exceeds Allotted when the last batch overshot.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
     $spent = 0
+    $tracks = 0
     $lastId = ''
     $spentPath = Get-PnBatchSpentPath -Config $Config
     $spentText = $null
@@ -67,7 +81,12 @@ function Get-PnBatchBudget {
         try {
             $spentObj = $spentText | ConvertFrom-Json -ErrorAction Stop
             $n = ConvertTo-PnBudgetCount -Value $spentObj.Spent
-            if ($null -ne $n) { $spent = $n; $lastId = [string]$spentObj.LastBatchId; $spentOk = $true }
+            if ($null -ne $n) {
+                $spent = $n; $lastId = [string]$spentObj.LastBatchId; $spentOk = $true
+                # Absent from a counter written before tracks were counted: none yet.
+                $t = ConvertTo-PnBudgetCount -Value $spentObj.Tracks
+                if ($null -ne $t) { $tracks = $t }
+            }
         }
         catch { $spentOk = $false }
         if (-not $spentOk -and -not $script:PnBudgetSpentWarned) {
@@ -78,6 +97,7 @@ function Get-PnBatchBudget {
     }
 
     $active = $false
+    $unit = $null
     $granted = $null
     $atSet = $null
     $budgetPath = Get-PnBatchBudgetPath -Config $Config
@@ -87,8 +107,13 @@ function Get-PnBatchBudget {
         try {
             $budgetObj = $budgetText | ConvertFrom-Json -ErrorAction Stop
             $g = ConvertTo-PnBudgetCount -Value $budgetObj.Granted
-            if ($null -ne $g) {
+            # No Unit = written before track budgets existed = a batch budget. An unknown one
+            # is a malformed file, and reads as no budget like any other.
+            $u = [string]$budgetObj.Unit
+            if ([string]::IsNullOrEmpty($u)) { $u = 'batches' }
+            if ($null -ne $g -and @('batches', 'tracks') -contains $u) {
                 $active = $true
+                $unit = $u.ToLowerInvariant()
                 $granted = $g
                 # A hand-written file without SpentAtSet measures the grant from zero.
                 $atSet = 0
@@ -100,28 +125,35 @@ function Get-PnBatchBudget {
         if (-not $active -and -not $script:PnBudgetWarned) {
             $script:PnBudgetWarned = $true
             Write-PnBudgetWarning -Config $Config -Message ("the batch budget '$budgetPath' could not be read; treating it " +
-                "as NO budget (unlimited). Fix it with: pn-control.ps1 budget -Batches N, or budget -Clear")
+                "as NO budget (unlimited). Fix it with: pn-control.ps1 budget -Batches N or -Tracks N, or budget -Clear")
         }
     }
 
     # A corrupt counter reads as 0 -- but never below where this budget was measured from.
     # Granted is lifetime + N, so a lifetime of 0 would hand back every batch ever run (500 of
     # them, for `-Batches 1` set after 500). Floored, the worst case is the allotment again.
-    if ($active -and $spent -lt $atSet) { $spent = $atSet }
+    # Only the counter the budget is measured on: the other one does not decide anything.
+    if ($active -and $unit -eq 'batches' -and $spent -lt $atSet)  { $spent = $atSet }
+    if ($active -and $unit -eq 'tracks'  -and $tracks -lt $atSet) { $tracks = $atSet }
 
     $remaining = $null
     $allotted = $null
     $used = $null
     if ($active) {
-        $remaining = [math]::Max($granted - $spent, 0)
+        $counted   = $(if ($unit -eq 'tracks') { $tracks } else { $spent })
+        $remaining = [math]::Max($granted - $counted, 0)
         $allotted  = $granted - $atSet
-        $used      = [math]::Max($allotted - $remaining, 0)
+        # What really ran since the budget was set -- past the allotment when the last batch
+        # overshot it, which a track budget does whenever an artist does not fit what is left.
+        $used      = $counted - $atSet
     }
     return [PSCustomObject]@{
         Active      = $active
+        Unit        = $unit
         Granted     = $granted
         SpentAtSet  = $atSet
         Spent       = $spent
+        TracksSpent = $tracks
         Remaining   = $remaining
         Allotted    = $allotted
         Used        = $used
@@ -130,42 +162,93 @@ function Get-PnBatchBudget {
 }
 
 function Write-PnBatchBudgetFile {
-    param([Parameter(Mandatory)][hashtable]$Config, [int]$Granted, [int]$SpentAtSet)
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Unit, [int]$Granted, [int]$SpentAtSet)
     $json = [PSCustomObject]@{
-        Granted = $Granted; SpentAtSet = $SpentAtSet; SetUtc = [DateTime]::UtcNow.ToString('o')
+        Unit = $Unit; Granted = $Granted; SpentAtSet = $SpentAtSet; SetUtc = [DateTime]::UtcNow.ToString('o')
     } | ConvertTo-Json
     Write-PnFileAtomic -Path (Get-PnBatchBudgetPath -Config $Config) -Content $json
 }
 
 function Set-PnBatchBudget {
     <#
-        N more batches from now: Granted = Spent + N. Reads the watcher's counter, so a set that
-        lands in the instant a batch completes can grant one fewer. Accepted, not locked against.
+        N more batches, or N more tracks, from now: Granted = lifetime count + N. Replaces any
+        budget, in either unit. Reads the watcher's counter, so a set that lands in the instant
+        a batch completes can grant one batch's worth fewer. Accepted, not locked against.
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Batches')]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][ValidateRange(0, 1000000)][int]$Batches
+        [Parameter(Mandatory, ParameterSetName = 'Batches')][ValidateRange(0, 1000000)][int]$Batches,
+        [Parameter(Mandatory, ParameterSetName = 'Tracks')][ValidateRange(0, 100000000)][int]$Tracks
     )
     $now = Get-PnBatchBudget -Config $Config
-    Write-PnBatchBudgetFile -Config $Config -Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent
+    if ($PSCmdlet.ParameterSetName -eq 'Tracks') {
+        Write-PnBatchBudgetFile -Config $Config -Unit 'tracks' -Granted ($now.TracksSpent + $Tracks) -SpentAtSet $now.TracksSpent
+    }
+    else {
+        Write-PnBatchBudgetFile -Config $Config -Unit 'batches' -Granted ($now.Spent + $Batches) -SpentAtSet $now.Spent
+    }
     return (Get-PnBatchBudget -Config $Config)
 }
 
 function Add-PnBatchBudget {
     <#
         Tops an active budget up by N. It writes back only what came from its own file, so it
-        cannot race the watcher. With no budget it is Set.
+        cannot race the watcher. With no budget, or one in the OTHER unit, it is Set.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Batches')]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory, ParameterSetName = 'Batches')][ValidateRange(1, 1000000)][int]$Batches,
+        [Parameter(Mandatory, ParameterSetName = 'Tracks')][ValidateRange(1, 100000000)][int]$Tracks
+    )
+    $unit = $PSCmdlet.ParameterSetName.ToLowerInvariant()
+    $n    = $(if ($unit -eq 'tracks') { $Tracks } else { $Batches })
+    $now = Get-PnBatchBudget -Config $Config
+    if (-not $now.Active -or $now.Unit -ne $unit) {
+        if ($unit -eq 'tracks') { return (Set-PnBatchBudget -Config $Config -Tracks $n) }
+        return (Set-PnBatchBudget -Config $Config -Batches $n)
+    }
+    Write-PnBatchBudgetFile -Config $Config -Unit $unit -Granted ($now.Granted + $n) -SpentAtSet $now.SpentAtSet
+    return (Get-PnBatchBudget -Config $Config)
+}
+
+function Get-PnBudgetBatchTarget {
+    <#
+        The BatchTargetTracks the next Assemble may use: what a track budget has left, when that
+        is less than the configured target, and the configured target otherwise. Never more --
+        BatchTargetTracks is sized to the box's storage, and a budget does not buy disk.
+
+        A spent budget returns the configured target: the watcher stops before Assembling, so
+        a 0 here would only ever reach Assemble through a bug, where it would mean "one artist".
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][ValidateRange(1, 1000000)][int]$Batches
+        # The budget the caller already read this tick, so the files are read once.
+        [object]$Budget = $null
     )
-    $now = Get-PnBatchBudget -Config $Config
-    if (-not $now.Active) { return (Set-PnBatchBudget -Config $Config -Batches $Batches) }
-    Write-PnBatchBudgetFile -Config $Config -Granted ($now.Granted + $Batches) -SpentAtSet $now.SpentAtSet
-    return (Get-PnBatchBudget -Config $Config)
+    $target = [int]$Config.BatchTargetTracks
+    if ($null -eq $Budget) { $Budget = Get-PnBatchBudget -Config $Config }
+    if ($Budget.Active -and $Budget.Unit -eq 'tracks' -and [int]$Budget.Remaining -gt 0 -and [int]$Budget.Remaining -lt $target) {
+        return [int]$Budget.Remaining
+    }
+    return $target
+}
+
+function Get-PnBudgetName {
+    # 'batch budget' or 'track budget', for log lines, alerts and status.
+    param([object]$Budget)
+    if ($Budget.Unit -eq 'tracks') { return 'track budget' }
+    return 'batch budget'
+}
+
+function Format-PnBudgetUsage {
+    # "1 of 1" for batches (unchanged since 2.32.0), "1200 of 1200 track(s)" for tracks.
+    param([object]$Budget)
+    $text = '{0} of {1}' -f $Budget.Used, $Budget.Allotted
+    if ($Budget.Unit -eq 'tracks') { $text += ' track(s)' }
+    return $text
 }
 
 function Clear-PnBatchBudget {
@@ -192,14 +275,18 @@ function Add-PnBatchSpent {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][string]$BatchId
+        [Parameter(Mandatory)][string]$BatchId,
+        # The batch's tracks: every album its manifest took, quarantined or not, because the
+        # box spent the time on them either way.
+        [ValidateRange(0, [int]::MaxValue)][int]$Tracks = 0
     )
     $before = Get-PnBatchBudget -Config $Config
     if ($before.LastBatchId -and $before.LastBatchId -eq $BatchId) {
         return [PSCustomObject]@{ Counted = $false; JustSpent = $false; Budget = $before }
     }
     $json = [PSCustomObject]@{
-        Spent = $before.Spent + 1; LastBatchId = $BatchId; UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+        Spent = $before.Spent + 1; Tracks = $before.TracksSpent + $Tracks
+        LastBatchId = $BatchId; UpdatedUtc = [DateTime]::UtcNow.ToString('o')
     } | ConvertTo-Json
     Write-PnFileAtomic -Path (Get-PnBatchSpentPath -Config $Config) -Content $json
     $after = Get-PnBatchBudget -Config $Config

@@ -46,25 +46,41 @@ BeforeAll {
 
     # Runs the real watcher loop over mocked phases. -Outcomes is what each successive
     # Invoke-PnBatchCycle call returns (the last one repeats); 'ok' marks the batch done.
+    #
+    # -Tracks makes each assembled batch hold that many tracks: one number per batch (the last
+    # repeats), and 0 means "exactly the target Assemble was handed", i.e. a full batch. Without
+    # it a batch holds no albums, as before. -TopUpTracks N adds N to a TRACK budget during the
+    # first cycle, as -TopUpOnFirstCycle adds a batch.
     function Invoke-BudgetWatcher {
         param([string]$ConfigPath, [string[]]$Outcomes = @('ok'), [int]$MaxTicks = 6,
-              [switch]$Idle, [switch]$TopUpOnFirstCycle)
-        InModuleScope PnPipeline -Parameters @{ p = $ConfigPath; o = $Outcomes; mt = $MaxTicks; idle = [bool]$Idle; top = [bool]$TopUpOnFirstCycle } {
-            param($p, $o, $mt, $idle, $top)
+              [switch]$Idle, [switch]$TopUpOnFirstCycle, [int[]]$Tracks = @(), [int]$TopUpTracks = 0)
+        InModuleScope PnPipeline -Parameters @{ p = $ConfigPath; o = $Outcomes; mt = $MaxTicks; idle = [bool]$Idle; top = [bool]$TopUpOnFirstCycle
+                                                tr = $Tracks; topT = $TopUpTracks } {
+            param($p, $o, $mt, $idle, $top, $tr, $topT)
             Mock Invoke-RestMethod { }
             $script:bwCfg = Get-PnConfig -Path $p
             Initialize-PnDirectories -Config $script:bwCfg
             Set-PnEnabled -Config $script:bwCfg -Enabled $true
-            $script:bw = [PSCustomObject]@{ Assembled = 0; AssembleCalls = 0; Cycles = 0; Alerts = (New-Object System.Collections.ArrayList) }
+            $script:bw = [PSCustomObject]@{ Assembled = 0; AssembleCalls = 0; Cycles = 0; Alerts = (New-Object System.Collections.ArrayList)
+                                            Targets = (New-Object System.Collections.ArrayList) }
             $script:bwOutcomes = @($o); $script:bwIdle = $idle; $script:bwTop = $top
+            $script:bwTracks = @($tr); $script:bwTopTracks = $topT
 
             Mock Add-PnPendingAlert { [void]$script:bw.Alerts.Add($Message) }
             Mock Invoke-PnAssemblePhase {
                 $script:bw.AssembleCalls++
+                [void]$script:bw.Targets.Add([int]$Config.BatchTargetTracks)
                 if ($script:bwIdle) { return (New-PnPhaseResult -Success $false -Outcome 'idle' -Message 'nothing to assemble') }
                 $script:bw.Assembled++
+                $units = @()
+                if ($script:bwTracks.Count -gt 0) {
+                    $n = [int]$script:bwTracks[[math]::Min($script:bw.Assembled, $script:bwTracks.Count) - 1]
+                    if ($n -eq 0) { $n = [int]$Config.BatchTargetTracks }
+                    $units = @([PSCustomObject]@{ Albums = @([PSCustomObject]@{
+                        RelPath = "Artist$($script:bw.Assembled)\Album"; TrackCount = $n; Bytes = [long]1MB }) })
+                }
                 # A DISTINCT id per batch, or the once-per-BatchId guard makes other tests pass by accident.
-                $m = New-PnManifest -BatchId ('B{0:D3}' -f $script:bw.Assembled) -Units @() -Now (Get-Date)
+                $m = New-PnManifest -BatchId ('B{0:D3}' -f $script:bw.Assembled) -Units $units -Now (Get-Date)
                 Save-PnManifest -Config $script:bwCfg -Manifest $m
                 New-PnPhaseResult -Success $true -Outcome 'ok' -Message 'ok' -Manifest $m
             }
@@ -73,6 +89,7 @@ BeforeAll {
                 $i = [math]::Min($script:bw.Cycles, $script:bwOutcomes.Count) - 1
                 $out = [string]$script:bwOutcomes[$i]
                 if ($script:bwTop -and $script:bw.Cycles -eq 1) { $null = Add-PnBatchBudget -Config $script:bwCfg -Batches 1 }
+                if ($script:bwTopTracks -gt 0 -and $script:bw.Cycles -eq 1) { $null = Add-PnBatchBudget -Config $script:bwCfg -Tracks $script:bwTopTracks }
                 if ($out -eq 'ok') {
                     Set-PnManifestPhase -Config $script:bwCfg -Manifest $Manifest -Phase 'done'
                     return [PSCustomObject]@{ Success = $true; Outcome = 'ok'; Message = 'complete' }
@@ -85,19 +102,22 @@ BeforeAll {
                 Assembled     = $script:bw.Assembled
                 AssembleCalls = $script:bw.AssembleCalls
                 Cycles        = $script:bw.Cycles
+                Targets       = @($script:bw.Targets)
                 BudgetAlerts  = @($script:bw.Alerts | Where-Object { $_ -match 'budget' }).Count
+                Alerts        = @($script:bw.Alerts)
                 Budget        = (Get-PnBatchBudget -Config $script:bwCfg)
             }
         }
     }
 
     function Set-TestBudget {
-        param([string]$ConfigPath, [int]$Batches)
-        InModuleScope PnPipeline -Parameters @{ p = $ConfigPath; n = $Batches } {
-            param($p, $n)
+        param([string]$ConfigPath, [int]$Batches = -1, [int]$Tracks = -1)
+        InModuleScope PnPipeline -Parameters @{ p = $ConfigPath; n = $Batches; t = $Tracks } {
+            param($p, $n, $t)
             $c = Get-PnConfig -Path $p
             Initialize-PnDirectories -Config $c
-            $null = Set-PnBatchBudget -Config $c -Batches $n
+            if ($t -ge 0) { $null = Set-PnBatchBudget -Config $c -Tracks $t }
+            else          { $null = Set-PnBatchBudget -Config $c -Batches $n }
         }
     }
 }
@@ -369,6 +389,234 @@ Describe 'The watcher honours the batch budget' {
     }
 }
 
+# THE TRACK BUDGET: "process about N files, then stop, however many batches that takes"
+# (operator, 2026-09-26: shared servers under fair-use policies may only burst for so long a
+# day). The same two files and the same one-writer rule; the budget file names its Unit, and
+# the watcher's counter carries a lifetime Tracks beside the lifetime batch count.
+Describe 'Track budget state' {
+    BeforeEach { $script:cfg = New-BudgetConfig }
+
+    It 'Set -Tracks grants N more tracks from now, however many ran before' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 300
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B2' -Tracks 250
+            Set-PnBatchBudget -Config $c -Tracks 1000
+        }
+        $b.Active | Should -BeTrue
+        $b.Unit | Should -Be 'tracks'
+        $b.Spent | Should -Be 2 -Because 'Spent stays the lifetime BATCH count whatever the unit'
+        $b.TracksSpent | Should -Be 550
+        $b.Remaining | Should -Be 1000
+        $b.Allotted | Should -Be 1000
+        $b.Used | Should -Be 0
+    }
+
+    It 'spends a batch''s tracks when it is counted, once per batch id' {
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Tracks 1000
+            $first  = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 400
+            $again  = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 400
+            [PSCustomObject]@{ First = $first.Budget.Remaining; Again = $again.Counted; After = (Get-PnBatchBudget -Config $c) }
+        }
+        $r.First | Should -Be 600
+        $r.Again | Should -BeFalse
+        $r.After.Remaining | Should -Be 600
+        $r.After.Used | Should -Be 400
+        $r.After.Spent | Should -Be 1
+    }
+
+    It 'a batch budget ignores tracks, and every counted batch still adds to the lifetime tracks' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Batches 2
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 400
+            Get-PnBatchBudget -Config $c
+        }
+        $b.Unit | Should -Be 'batches'
+        $b.Remaining | Should -Be 1
+        $b.TracksSpent | Should -Be 400
+    }
+
+    It 'reports JustSpent when a batch takes the track budget to zero or past it, and Used says how far' {
+        # An artist is never split, so the last batch can overshoot. Used is what really ran.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Tracks 500
+            $one = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 450
+            $two = Add-PnBatchSpent -Config $c -BatchId 'B2' -Tracks 80
+            [PSCustomObject]@{ One = $one.JustSpent; Two = $two.JustSpent; Remaining = $two.Budget.Remaining; Used = $two.Budget.Used }
+        }
+        $r.One | Should -BeFalse
+        $r.Two | Should -BeTrue
+        $r.Remaining | Should -Be 0
+        $r.Used | Should -Be 530
+    }
+
+    It 'Add -Tracks tops up a track budget' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Tracks 500
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 500
+            Add-PnBatchBudget -Config $c -Tracks 300
+        }
+        $b.Unit | Should -Be 'tracks'
+        $b.Remaining | Should -Be 300
+        $b.Allotted | Should -Be 800
+    }
+
+    It 'one budget at a time: a budget in the other unit is REPLACED, never mixed' {
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Batches 3
+            $toTracks = Add-PnBatchBudget -Config $c -Tracks 700
+            $toBatches = Set-PnBatchBudget -Config $c -Batches 2
+            [PSCustomObject]@{ T = $toTracks; B = $toBatches }
+        }
+        $r.T.Unit | Should -Be 'tracks'
+        $r.T.Remaining | Should -Be 700 -Because 'adding tracks to a BATCH budget cannot mean 3 batches + 700 tracks'
+        $r.B.Unit | Should -Be 'batches'
+        $r.B.Remaining | Should -Be 2
+    }
+
+    It 'reads a budget file written before units existed as a BATCH budget' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget'), '{ "Granted": 4, "SpentAtSet": 1 }')
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent'), '{ "Spent": 2, "LastBatchId": "OLD" }')
+            Get-PnBatchBudget -Config $c
+        }
+        $b.Active | Should -BeTrue
+        $b.Unit | Should -Be 'batches'
+        $b.Remaining | Should -Be 2
+        $b.TracksSpent | Should -Be 0 -Because 'a counter written before tracks were counted has none'
+    }
+
+    It 'reads an unknown unit as UNLIMITED, never as zero, and warns once' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $script:PnBudgetWarned = $false
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget'), '{ "Unit": "hours", "Granted": 4, "SpentAtSet": 0 }')
+            $null = Get-PnBatchBudget -Config $c
+            Get-PnBatchBudget -Config $c
+        }
+        $b.Active | Should -BeFalse
+        $warns = @((Get-BudgetLog -Root $script:cfg.Root) -split "`n" | Where-Object { $_ -match "`tWARN`t" -and $_ -match 'budget' })
+        $warns.Count | Should -Be 1
+    }
+
+    It 'a corrupt counter never lets a track budget run past its allotment' {
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 5000
+            $null = Set-PnBatchBudget -Config $c -Tracks 300
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent'), 'garbage')
+            Get-PnBatchBudget -Config $c
+        }
+        $r.Remaining | Should -Be 300 -Because 'read as 0 tracks, the grant of 5300 would hand back 5300'
+        $r.TracksSpent | Should -Be 5000
+    }
+
+    It 'caps the batch at what the track budget has left, never above BatchTargetTracks' {
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $none = Get-PnBudgetBatchTarget -Config $c
+            $null = Set-PnBatchBudget -Config $c -Batches 1
+            $batches = Get-PnBudgetBatchTarget -Config $c
+            $null = Set-PnBatchBudget -Config $c -Tracks 1200
+            $big = Get-PnBudgetBatchTarget -Config $c
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 1000
+            $small = Get-PnBudgetBatchTarget -Config $c
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B2' -Tracks 500
+            $spent = Get-PnBudgetBatchTarget -Config $c
+            @($none, $batches, $big, $small, $spent)
+        }
+        @($r) | Should -Be @(500, 500, 500, 200, 500) -Because 'a spent budget stops the watcher before Assemble, so the cap is moot there'
+    }
+
+    It 'status carries the unit and the lifetime track count' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 1000
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p) $null = Add-PnBatchSpent -Config (Get-PnConfig -Path $p) -BatchId 'B1' -Tracks 350
+        }
+        $st = Invoke-PnCommand -ConfigPath $script:cfg.Path -Command 'status'
+        $st.BudgetUnit | Should -Be 'tracks'
+        $st.BudgetRemaining | Should -Be 650
+        $st.BudgetUsed | Should -Be 350
+        $st.TracksCompleted | Should -Be 350
+        $st.BatchesCompleted | Should -Be 1
+    }
+
+    It 'the stopped verdict names the unit that was spent' {
+        $v = InModuleScope PnPipeline {
+            $st = [PSCustomObject]@{ BudgetActive = $true; BudgetRemaining = 0; BudgetUnit = 'tracks'; Enabled = $true; BatchId = $null
+                                     Draining = $false; DrainMode = 'none' }
+            @(Get-PnStatusVerdict -Status $st -WatcherCount 0) | ForEach-Object { $_.Message }
+        }
+        ($v -join "`n") | Should -Match 'STOPPED - track budget spent'
+    }
+}
+
+Describe 'The watcher honours a track budget' {
+    BeforeEach { $script:cfg = New-BudgetConfig }
+
+    It 'spans batches of BatchTargetTracks and sizes the last one to what is left' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 1200
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(0) -MaxTicks 8
+        @($r.Targets) | Should -Be @(500, 500, 200)
+        $r.Assembled | Should -Be 3
+        $r.Budget.Remaining | Should -Be 0
+        $r.Budget.Used | Should -Be 1200
+        $r.BudgetAlerts | Should -Be 1
+        (Get-BudgetLog -Root $script:cfg.Root) | Should -Match 'track budget spent \(1200 of 1200 track\(s\)\), stopping'
+    }
+
+    It 'lets a whole artist overshoot the last batch, then stops' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 100
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(145) -MaxTicks 6
+        @($r.Targets) | Should -Be @(100)
+        $r.Assembled | Should -Be 1
+        $r.Budget.Used | Should -Be 145
+        (Get-BudgetLog -Root $script:cfg.Root) | Should -Match 'track budget spent \(145 of 100 track\(s\)\), stopping'
+    }
+
+    It 'caps a COPY of the config, so a top-up mid-run gets full batches again' {
+        # Lowering the running config's BatchTargetTracks would stick: every later batch would
+        # be the first cap's size however much was added.
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 200
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(0) -TopUpTracks 1000 -MaxTicks 8
+        @($r.Targets) | Should -Be @(200, 500, 500)
+        $r.Budget.Used | Should -Be 1200
+    }
+
+    It 'leaves the batch size alone under a batch budget or none' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Batches 2
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(0) -MaxTicks 6
+        @($r.Targets) | Should -Be @(500, 500)
+        $r.Budget.TracksSpent | Should -Be 1000
+    }
+
+    It 'the alert names the track budget and how to top it up' {
+        Set-TestBudget -ConfigPath $script:cfg.Path -Tracks 300
+        $r = Invoke-BudgetWatcher -ConfigPath $script:cfg.Path -Tracks @(0) -MaxTicks 6
+        ($r.Alerts -join "`n") | Should -Match 'Track budget spent \(300 of 300 track\(s\)\)'
+        ($r.Alerts -join "`n") | Should -Match 'budget -Add N'
+    }
+}
+
 Describe 'pn-control.ps1 budget through powershell.exe -File' {
     BeforeAll {
         $script:psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -450,5 +698,40 @@ Describe 'pn-control.ps1 budget through powershell.exe -File' {
         $left = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } { param($p) Get-PnBatchBudget -Config (Get-PnConfig -Path $p) }
         $left.Active | Should -BeTrue
         $left.Remaining | Should -Be 2
+    }
+
+    It 'sets and tops up a TRACK budget, and prints it in tracks' {
+        $set = Invoke-Control -Arguments @('budget', '-Tracks', '1200', '-ConfigPath', $script:cfg.Path)
+        $set.ExitCode | Should -Be 0 -Because $set.Text
+        $set.Text | Should -Match 'track budget set to 1200'
+        $set.Text | Should -Match '1200 of 1200 track\(s\) remaining'
+
+        $add = Invoke-Control -Arguments @('budget', '-Add', '300', '-ConfigPath', $script:cfg.Path)
+        $add.ExitCode | Should -Be 0 -Because $add.Text
+        $add.Text | Should -Match '1500 of 1500 track\(s\) remaining' -Because '-Add tops up in the unit of the budget that is active'
+    }
+
+    It 'refuses to combine -Tracks with -Batches' {
+        $r = Invoke-Control -Arguments @('budget', '-Tracks', '100', '-Batches', '1', '-ConfigPath', $script:cfg.Path)
+        $r.ExitCode | Should -Not -Be 0
+        $r.Text | Should -Match 'cannot be combined'
+        Test-Path -LiteralPath $script:budgetFile | Should -BeFalse
+    }
+
+    It 'start -Tracks sets a track budget before starting' {
+        $r = Invoke-Control -Arguments @('start', '-Tracks', '2000', '-ConfigPath', $script:cfg.Path)
+        $r.Text | Should -Match 'track budget set to 2000'
+        $r.Text | Should -Match 'Register-PnScheduledTask' -Because 'start carried on to the scheduled task (a bogus one here)'
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } { param($p) Get-PnBatchBudget -Config (Get-PnConfig -Path $p) }
+        $b.Unit | Should -Be 'tracks'
+        $b.Remaining | Should -Be 2000
+    }
+
+    It 'status shows a spent track budget in tracks' {
+        $null = Invoke-Control -Arguments @('budget', '-Tracks', '0', '-ConfigPath', $script:cfg.Path)
+        $r = Invoke-Control -Arguments @('status', '-ConfigPath', $script:cfg.Path)
+        $r.ExitCode | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'Budget\s+SPENT \(0 of 0 track\(s\)\)'
+        $r.Text | Should -Match 'STOPPED - track budget spent'
     }
 }

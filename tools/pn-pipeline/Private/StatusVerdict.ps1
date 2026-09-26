@@ -142,15 +142,16 @@ function Get-PnStatusVerdict {
 
     # ---- the headline -------------------------------------------------------------
     $budgetSpent = ($Status.BudgetActive -and [int]$Status.BudgetRemaining -le 0)
+    $budgetName  = $(if ([string]$Status.BudgetUnit -eq 'tracks') { 'track budget' } else { 'batch budget' })
 
     if ($WatcherCount -eq 0 -and $budgetSpent) {
         [void]$out.Add((New-PnVerdict -Kind 'STOPPED' -Severity 'info' `
-            -Message '  STOPPED - batch budget spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N, or budget -Add N)'))
+            -Message "  STOPPED - $budgetName spent. Continue without a limit: .\pn-control.ps1 start   (or start -Batches N / -Tracks N, or budget -Add N)"))
     }
     elseif ($WatcherCount -gt 0 -and $Status.Enabled -and -not $Status.BatchId -and $budgetSpent) {
         # Also exactly what a watchdog restart looks like in the second before it exits again.
         [void]$out.Add((New-PnVerdict -Kind 'STOPPING' -Severity 'info' `
-            -Message '  STOPPING - batch budget spent; the watcher exits on its next tick'))
+            -Message "  STOPPING - $budgetName spent; the watcher exits on its next tick"))
     }
     elseif ($WatcherCount -eq 0 -and $Status.Enabled) {
         [void]$out.Add((New-PnVerdict -Kind 'STOPPED' -Severity 'info' `

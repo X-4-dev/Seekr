@@ -371,10 +371,13 @@ function Invoke-PnCommand {
                 AssembleMessage    = $(if ($asm) { [string]$asm.Message } else { '' })
                 AssembleCheckedUtc = $(if ($asm) { [string]$asm.CheckedUtc } else { '' })
                 BudgetActive     = $budget.Active
+                BudgetUnit       = $budget.Unit
                 BudgetGranted    = $budget.Granted
                 BudgetAllotted   = $budget.Allotted
                 BudgetRemaining  = $budget.Remaining
+                BudgetUsed       = $budget.Used
                 BatchesCompleted = $budget.Spent
+                TracksCompleted  = $budget.TracksSpent
                 Enabled     = (Get-PnEnabled -Config $Config)
                 Draining    = (Get-PnDrainRequested -Config $Config)
                 DrainMode   = (Get-PnDrainMode -Config $Config)

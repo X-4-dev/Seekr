@@ -489,6 +489,38 @@ which it stops on its own.
   `StateDir\batch-budget-spent` (written only by the watcher, a lifetime count). A corrupt
   `batch-budget` reads as **no budget**, with one `WARN`, never as zero.
 
+### Running a fixed number of tracks
+
+On a box with a daily CPU allowance (a shared server under a fair-use policy), a number of
+batches is the wrong measure: it runs too long or too short depending on the batch. A **track
+budget** says how many tracks (files) to process, however many batches that takes:
+
+```powershell
+.\pn-control.ps1 start -Tracks 2000   # about 2000 tracks, then stop
+.\pn-control.ps1 budget               # "N of M track(s) remaining"
+.\pn-control.ps1 budget -Add 500      # top up; -Add is in the unit of the active budget
+.\pn-control.ps1 budget -Tracks 0     # finish the current batch, start no other
+```
+
+- **Batches are still `BatchTargetTracks` at most, and the last one is cut to fit.** With a
+  target of 500 and `-Tracks 1200`, the batches are 500, 500 and 200. A budget never makes a
+  batch bigger than the config says, so the box's storage sizing still holds. `BatchMaxGB`
+  and the disk checks apply as always.
+- **It can overshoot by one artist, never more.** An artist is never split across batches, so
+  when the next artist in line holds more tracks than are left, the last batch takes it
+  whole: 30 tracks left and a 45-track artist is a 45-track batch. `budget` and the log then
+  say e.g. `SPENT (1215 of 1200 track(s))`. (An artist larger than `BatchTargetTracks` still
+  gets a batch of its own, budget or not, as it always did.)
+- **Every track the batch took counts**, including albums later quarantined: the box spent the
+  time on them. Counted when the batch reaches `done`, like the batch budget, and checked only
+  between batches, so a batch in flight always finishes.
+- **One budget at a time.** `-Tracks` replaces a batch budget and `-Batches` replaces a track
+  budget. Everything else is the batch budget's behaviour above: `start` after a spent budget
+  runs without a limit, the alert, the watchdog's log noise, `enable` never touches it. The
+  log and `status` say `track budget` where a batch budget says `batch budget`.
+- The capped target is visible in Assemble's `enumerating ... - target N track(s)` line.
+  Daily repetition is a scheduled `start -Tracks N`, not something the watcher does itself.
+
 ## First run
 
 Run it against mocks before pointing it at the real servers:
