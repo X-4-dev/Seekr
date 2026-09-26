@@ -314,6 +314,7 @@ Describe 'Batch budget state' {
             $c = Get-PnConfig -Path $p
             Initialize-PnDirectories -Config $c
             $script:PnBudgetSpentWarned = $false
+            $script:PnBudgetTracksWarned = $false
             $null = Set-PnBatchBudget -Config $c -Tracks 50
             [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent'),
                 '{ "Spent": 4, "Tracks": "lots", "LastBatchId": "B4" }')
@@ -324,6 +325,47 @@ Describe 'Batch budget state' {
         $b.TracksSpent | Should -Be 0
         $warns = @((Get-BudgetLog -Root $script:cfg.Root) -split "`n" | Where-Object { $_ -match "`tWARN`t" -and $_ -match 'track count' })
         $warns.Count | Should -Be 1
+    }
+
+    It 'a bad track count does not silence a later unreadable counter' {
+        # Each has its own latch: the next batch rewrites the track count, and the counter
+        # going bad after that must still be said once.
+        $null = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            $script:PnBudgetSpentWarned = $false
+            $script:PnBudgetTracksWarned = $false
+            $null = Set-PnBatchBudget -Config $c -Tracks 50
+            $spentPath = [System.IO.Path]::Combine($c.StateDir, 'batch-budget-spent')
+            [System.IO.File]::WriteAllText($spentPath, '{ "Spent": 4, "Tracks": "lots", "LastBatchId": "B4" }')
+            $null = Get-PnBatchBudget -Config $c
+            [System.IO.File]::WriteAllText($spentPath, 'garbage')
+            $null = Get-PnBatchBudget -Config $c
+        }
+        $log = @((Get-BudgetLog -Root $script:cfg.Root) -split "`n" | Where-Object { $_ -match "`tWARN`t" })
+        @($log | Where-Object { $_ -match 'track count' }).Count | Should -Be 1
+        @($log | Where-Object { $_ -match 'batch counter' }).Count | Should -Be 1
+    }
+
+    It 'a batch budget''s Used never passes its allotment, and -Add on it still gives N' {
+        # A hand-written file without SpentAtSet is measured from zero: { "Granted": 5 } on a
+        # lifetime of 7 is spent, and reads "5 of 5", not "7 of 5". Topped up, it gets what
+        # was asked for, not what is left after the 2 it was already past.
+        $r = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            Initialize-PnDirectories -Config $c
+            foreach ($i in 1..7) { $null = Add-PnBatchSpent -Config $c -BatchId "B$i" }
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($c.StateDir, 'batch-budget'), '{ "Granted": 5 }')
+            $spent = Get-PnBatchBudget -Config $c
+            $topped = Add-PnBatchBudget -Config $c -Batches 2
+            [PSCustomObject]@{ Spent = $spent; Topped = $topped; Usage = (Format-PnBudgetUsage -Budget $spent) }
+        }
+        $r.Spent.Remaining | Should -Be 0
+        $r.Spent.Used | Should -Be 5
+        $r.Usage | Should -Be '5 of 5'
+        $r.Topped.Remaining | Should -Be 2
     }
 
     It 'status carries the budget, and enable leaves it alone' {
@@ -511,6 +553,19 @@ Describe 'Track budget state' {
         $b.Unit | Should -Be 'tracks'
         $b.Remaining | Should -Be 300
         $b.Allotted | Should -Be 800
+    }
+
+    It 'Add -Tracks after an overshoot gives N more, not N less the overshoot' {
+        $b = InModuleScope PnPipeline -Parameters @{ p = $script:cfg.Path } {
+            param($p)
+            $c = Get-PnConfig -Path $p
+            $null = Set-PnBatchBudget -Config $c -Tracks 500
+            $null = Add-PnBatchSpent -Config $c -BatchId 'B1' -Tracks 530
+            Add-PnBatchBudget -Config $c -Tracks 300
+        }
+        $b.Remaining | Should -Be 300 -Because '"top up by N" means N more to run; the 30 over already ran'
+        $b.Used | Should -Be 530
+        $b.Allotted | Should -Be 830
     }
 
     It 'one budget at a time: a budget in the other unit is REPLACED, never mixed' {

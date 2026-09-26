@@ -113,7 +113,9 @@
 
 .PARAMETER Add
     budget only: top the budget up by N, in its own unit -- tracks for a track budget, batches
-    otherwise. Works while the watcher runs. A watcher that already stopped on a spent budget
+    otherwise: N more than it has left. A track budget that overshot (1215 of 1200) gets N
+    more from where it stands; the overshoot is not taken out of them. Works while the
+    watcher runs. A watcher that already stopped on a spent budget
     resumes at the next watchdog tick (within 5 minutes), or at once with `start`. With no
     budget set, -Add N is the same as -Batches N.
 
@@ -145,8 +147,8 @@
 .EXAMPLE
     .\pn-control.ps1 start
 
-    Start the watcher through the scheduled task and enable the pipeline. A SPENT batch budget
-    is cleared, so it runs until stopped; a budget with batches left is kept.
+    Start the watcher through the scheduled task and enable the pipeline. A SPENT budget (batch
+    or track) is cleared, so it runs until stopped; a budget with batches or tracks left is kept.
 
 .EXAMPLE
     .\pn-control.ps1 start -Batches 1
@@ -166,8 +168,8 @@
 .EXAMPLE
     .\pn-control.ps1 start -Tracks 2000
 
-    Process about 2000 tracks, then stop: with BatchTargetTracks 500, four batches of 500. A
-    target of 1200 would run 500, 500 and 200.
+    Process about 2000 tracks, then stop: with BatchTargetTracks 500, four batches of 500.
+    -Tracks 1200 would run 500, 500 and 200.
 
 .EXAMPLE
     .\pn-control.ps1 stop
@@ -347,6 +349,27 @@ function Format-PnBudgetText {
         return ("SPENT ({0}) - no new batch will start" -f $of)
     }
     return ("{0} of {1} {2} remaining" -f $Remaining, $Allotted, $noun)
+}
+
+function Set-PnBudgetFromFlags {
+    # -Batches or -Tracks SETS a budget, for `budget` and `start` alike. $true when either was
+    # passed (whether or not -WhatIf let it write), so the caller skips its other branches.
+    # $PSCmdlet is the script's: this function declares no CmdletBinding of its own.
+    if ($bound.ContainsKey('Batches')) {
+        if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
+            $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
+            Write-Host "batch budget set to $Batches more batch(es), counted from now."
+        }
+        return $true
+    }
+    if ($bound.ContainsKey('Tracks')) {
+        if ($PSCmdlet.ShouldProcess('track budget', "set to $Tracks track(s)")) {
+            $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Tracks
+            Write-Host "track budget set to $Tracks more track(s), counted from now; the last batch is cut to fit what is left."
+        }
+        return $true
+    }
+    return $false
 }
 
 # THE PROCESS MODEL NOW LIVES IN THE MODULE (Private/WatcherProcess.ps1, Phase C of the
@@ -664,19 +687,10 @@ switch ($Action) {
     }
 
     'budget' {
-        if ($bound.ContainsKey('Batches')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
-                Write-Host "batch budget set to $Batches more batch(es), counted from now."
-            }
-        }
-        elseif ($bound.ContainsKey('Tracks')) {
-            if ($PSCmdlet.ShouldProcess('track budget', "set to $Tracks track(s)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Tracks
-                Write-Host "track budget set to $Tracks more track(s), counted from now; the last batch is cut to fit what is left."
-            }
-        }
-        elseif ($bound.ContainsKey('Add')) {
+        # One flag at most (refused above otherwise), so -Batches/-Tracks and the two below
+        # never both apply.
+        $null = Set-PnBudgetFromFlags
+        if ($bound.ContainsKey('Add')) {
             # In the unit of the budget that is active: -Add on a track budget adds tracks.
             # With no budget it is a batch budget, as it always was.
             $addUnit = $(if ((Get-PnBudgetNow).Unit -eq 'tracks') { 'track' } else { 'batch' })
@@ -686,12 +700,8 @@ switch ($Action) {
                 throw "-Add $Add is in BATCHES here (there is no track budget to top up), and at most 100000 batches can be added. For tracks, set a track budget: budget -Tracks N."
             }
             if ($PSCmdlet.ShouldProcess("$addUnit budget", "top up by $Add")) {
-                if ($addUnit -eq 'track') {
-                    $null = & $script:pnModule { param($p, $n) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Add
-                }
-                else {
-                    $null = & $script:pnModule { param($p, $n) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Add
-                }
+                $addArgs = @{ $(if ($addUnit -eq 'track') { 'Tracks' } else { 'Batches' }) = $Add }
+                $null = & $script:pnModule { param($p, $a) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) @a } $configPath $addArgs
                 Write-Host "$addUnit budget topped up by $Add."
             }
         }
@@ -734,22 +744,10 @@ switch ($Action) {
         # and the clean-exit diagnosis below would blame the mutex or preflight. A budget with
         # batches (or tracks) LEFT is kept -- an interrupted `start -Batches 5` resumes its
         # remainder.
-        if ($bound.ContainsKey('Batches')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
-                Write-Host "batch budget set to $Batches more batch(es), counted from now."
-            }
-        }
-        elseif ($bound.ContainsKey('Tracks')) {
-            if ($PSCmdlet.ShouldProcess('track budget', "set to $Tracks track(s)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Tracks
-                Write-Host "track budget set to $Tracks more track(s), counted from now; the last batch is cut to fit what is left."
-            }
-        }
-        else {
+        if (-not (Set-PnBudgetFromFlags)) {
             $budgetNow = Get-PnBudgetNow
             if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {
-                $budgetName = & $script:pnModule { param($b) Get-PnBudgetName -Budget $b } $budgetNow
+                $budgetName = & $script:pnModule { param($u) Get-PnBudgetName -Unit $u } $budgetNow.Unit
                 if ($PSCmdlet.ShouldProcess($budgetName, 'clear the spent budget')) {
                     $null = & $script:pnModule { param($p) Clear-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
                     $usage = & $script:pnModule { param($b) Format-PnBudgetUsage -Budget $b } $budgetNow

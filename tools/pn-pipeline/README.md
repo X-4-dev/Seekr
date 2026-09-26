@@ -509,8 +509,9 @@ budget** says how many tracks (files) to process, however many batches that take
 - **It can overshoot by one artist, never more.** An artist is never split across batches, so
   when the next artist in line holds more tracks than are left, the last batch takes it
   whole: 30 tracks left and a 45-track artist is a 45-track batch. `budget` and the log then
-  say e.g. `SPENT (1215 of 1200 track(s))`. (An artist larger than `BatchTargetTracks` still
-  gets a batch of its own, budget or not, as it always did.)
+  say e.g. `SPENT (1215 of 1200 track(s))`. `budget -Add 500` then gives 500 more, not 485:
+  the overshoot already ran and is not taken out of the top-up. (An artist larger than
+  `BatchTargetTracks` still gets a batch of its own, budget or not, as it always did.)
 - **Only tracks Platinum Notes saw count**, because the budget stands in for CPU time: shipped
   albums, and albums quarantined after mastering (at Collect or Ship). Albums ceded to another
   pipeline and albums quarantined at Pull or Stage never reached Platinum Notes, so they spend

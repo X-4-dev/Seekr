@@ -486,7 +486,7 @@ function Start-PnPipeline {
                 $budget = Get-PnBatchBudget -Config $Config
                 if ($budget.Active -and $budget.Remaining -le 0) {
                     Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' `
-                        -Message "$(Get-PnBudgetName -Budget $budget) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"
+                        -Message "$(Get-PnBudgetName -Unit $budget.Unit) spent ($(Format-PnBudgetUsage -Budget $budget)), stopping"
                     break
                 }
 
@@ -572,7 +572,7 @@ function Start-PnPipeline {
                     $batchTracks = Get-PnManifestProcessedTracks -Manifest $finished
                     $spend = Add-PnBatchSpent -Config $Config -BatchId ([string]$manifest.BatchId) -Tracks $batchTracks
                     if ($spend.JustSpent) {
-                        $budgetName = Get-PnBudgetName -Budget $spend.Budget
+                        $budgetName = Get-PnBudgetName -Unit $spend.Budget.Unit
                         Write-PnLog -Config $Config -Level 'INFO' -Event 'budget' -Batch $manifest.BatchId `
                             -Message "$budgetName spent after batch $($manifest.BatchId); the watcher stops before assembling another"
                         Add-PnPendingAlert -Config $Config -Message (
