@@ -8,7 +8,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd \
     && useradd -m -s /bin/bash box \
-    && mkdir -p /home/box/.ssh /home/box/overflow \
+    && mkdir -p /home/box/.ssh /home/box/data \
     && chown -R box:box /home/box \
     && chmod 700 /home/box/.ssh
 COPY entrypoint.sh /entrypoint.sh

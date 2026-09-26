@@ -19,9 +19,10 @@ services:
       - "127.0.0.1:2222:22"
     volumes:
       - ./soularr/offload/keys:/keys:ro
-      # A real Linux filesystem for the overflow root, so rename/mv -T behave as
-      # on the real box. Named, so it survives a container rebuild.
-      - offload-box:/home/box/overflow
+      # A real Linux filesystem, mounted one level ABOVE the overflow root so a
+      # sibling scratch root for PN's verify-claims.ps1 is on the same filesystem
+      # (it refuses otherwise). Named, so it survives a container rebuild.
+      - offload-box:/home/box/data
     networks:
       - profile-net
 
