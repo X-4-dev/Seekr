@@ -620,6 +620,23 @@ class TestCheckForMatch:
         )
         assert found is True
 
+    def test_list_shape_read_off_the_response_not_the_version(self, s, mock_slskd):
+        # A self-built slskd reports the placeholder 0.0.1.65534-local, which
+        # parses as "older than 0.22.2", while serving the current list-wrapped
+        # shape. Trusting the version raised AttributeError in slim_directory
+        # for every browse (2026-09-27, slskd perf3), and a worker crash un-wants
+        # the album.
+        s.slskd_version_supported = None
+        mock_slskd.application.version.return_value = "0.0.1.65534-local"
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.return_value = [{"files": [{"filename": "Track One.flac"}]}]
+        found, _, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["d"], "u", "Album"
+        )
+        assert s.slskd_version_supported is False
+        assert found is True
+
 
 # --------------------------------------------------------------------------- #
 # The slskd version probe inside _fetch_directory

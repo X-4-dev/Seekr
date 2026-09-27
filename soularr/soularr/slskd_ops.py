@@ -325,8 +325,8 @@ def _fetch_directory(username, file_dir):
         probed_version = False
         try:
             # is_slskd_version_supported() is a network call too (it GETs
-            # /application/version once per process), and its answer decides whether
-            # the directory response is indexed with [0]. It used to be the first
+            # /application/version once per process); it tells the operator their
+            # slskd is old. It used to be the first
             # statement of this function, ABOVE the loop, so a blip on that endpoint
             # raised straight out of _fetch_directory: the folder never reached
             # failed_folders, user_fetch_failures was never tallied, and none of the
@@ -334,16 +334,21 @@ def _fetch_directory(username, file_dir):
             # (and on the sequential search path the whole cycle aborted). This
             # function is painstaking about transient failures everywhere else, so
             # the probe belongs inside the loop that provides that care.
-            version_check = soularr.is_slskd_version_supported()
+            soularr.is_slskd_version_supported()
             probed_version = True
             # Cap total simultaneous browse calls across all album workers so the
             # per-album fan-out can't overwhelm slskd. The semaphore is held only
             # around the network call, never during the back-off sleep below.
             with (soularr.directory_fetch_semaphore or contextlib.nullcontext()):
-                if version_check:
-                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
-                else:
-                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)
+                directory = soularr.slskd.users.directory(username=username, directory=file_dir)
+            # slskd after 0.22.2 wraps the listing in a list; older ones return it
+            # bare. Read the shape off the response, not off the version number:
+            # a self-built slskd reports the placeholder 0.0.1.65534, which parses
+            # as "old", so the version said dict while the payload was a list and
+            # every browse raised AttributeError in slim_directory -- a worker
+            # crash, which is accounted as a miss and UN-WANTS the album.
+            if isinstance(directory, list):
+                directory = directory[0]
         except requests.exceptions.HTTPError as e:
             if probed_version:
                 # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
