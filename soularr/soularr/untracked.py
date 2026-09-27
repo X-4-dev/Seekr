@@ -46,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import soularr
+from soularr.persistence import OK, UNREADABLE, read_json_file
 from soularr.staging_guard import _quarantine as _quarantine_file
 
 logger = logging.getLogger("soularr")
@@ -153,23 +154,39 @@ def hold_until_admitted(username, filenames):
     held.extend(keys)
 
 
-def local_file_for(remote_filename):
-    """Where slskd writes a download: <download dir>/<remote folder leaf>/<basename>."""
-    parts = (remote_filename or "").split("\\")
-    if len(parts) < 2 or not soularr.slskd_download_dir:
-        return None
-    return os.path.join(soularr.slskd_download_dir, parts[-2], parts[-1])
-
-
 def _norm(path):
     return os.path.normcase(os.path.normpath(path))
 
 
+def _parked_files():
+    """
+    The files of every album parked in place, or None when the parked store could
+    not be READ. load_parked_imports turns an unreadable file into {} (right for its
+    callers: the albums return to ordinary retrying), but here {} would make every
+    parked album's audio look untracked, and the sweep would dispose of it. Absent
+    and unparseable still mean none, as they do there. Read directly, so this
+    once-a-minute look neither sets nor lifts the store's save guard.
+    """
+    path = soularr.parked_imports_file_path
+    if not path:
+        return []
+    state, parked, error = read_json_file(path)
+    if state == UNREADABLE:
+        logger.warning(f"Could not read the parked imports at {path} ({error}); "
+                       f"leaving leftovers alone until it can be read.")
+        return None
+    if state != OK or not isinstance(parked, dict):
+        return []
+    return [f for entry in parked.values() if isinstance(entry, dict)
+            for f in entry.get("files") or []]
+
+
 def _owned(grab_list=None):
     """
-    (keys, paths) spoken for by tracked or in-flight transfers, or None when no
-    grab_list is given or registered. A path covers its "<stem>_<ticks>" renames too:
-    when a leftover holds the clean name, the tracked download IS the renamed copy.
+    (keys, paths) spoken for by tracked or in-flight transfers, or None when that
+    cannot be told: no grab_list given or registered, or the parked store unreadable.
+    A path covers its "<stem>_<ticks>" renames too: when a leftover holds the clean
+    name, the tracked download IS the renamed copy.
 
     Albums PARKED in place count as tracked too. They left grab_list for the parked
     store with their audio still in the download dir and their slskd records never
@@ -179,22 +196,31 @@ def _owned(grab_list=None):
         grab_list = _active["grab_list"]
     if grab_list is None:
         return None
+    parked = _parked_files()
+    if parked is None:
+        return None
     keys = set()
     with soularr.grab_list_lock:
         for entry in list(grab_list.values()):
             for f in entry.get("files") or []:
                 keys.add((f.get("username"), f.get("filename")))
-    for entry in soularr.load_parked_imports(soularr.parked_imports_file_path).values():
-        for f in entry.get("files") or []:
-            keys.add((f.get("username"), f.get("filename")))
+    for f in parked:
+        keys.add((f.get("username"), f.get("filename")))
     with _state_lock:
         keys.update(_in_flight)
     paths = set()
     for _user, name in keys:
-        local = local_file_for(name)
+        local = soularr.local_file_for(name)
         if local:
             paths.add(_norm(local))
     return keys, paths
+
+
+def tracked_keys():
+    """The (username, remote filename) keys tracked or in flight right now, or None
+    when that cannot be told (see _owned)."""
+    owned = _owned()
+    return None if owned is None else owned[0]
 
 
 def _is_owned_path(path, owned_paths):
@@ -274,6 +300,33 @@ def _force_import_active():
         return True
 
 
+def _finished_albums_in_download_dir():
+    """
+    Finished albums may be sitting in the download dir itself: the legacy (music_tag)
+    import files them there, as download_dir/<"Artist - Title">, when processed_dir
+    is unset (use_beets refuses to run without one). No grab_list entry owns them,
+    so "audio no album tracks" stops meaning "leftover". The sweep then disposes of
+    nothing in the download dir, and prepare_download_folder clears only the names
+    the grab is about to write.
+    """
+    return not soularr.processed_dir
+
+
+def _requested_leftovers(folder, names, requested_filenames):
+    """The files in `folder` a grab of `requested_filenames` would collide with: the
+    same names, and slskd's "<stem>_<ticks>" renames of them."""
+    wanted = {os.path.normcase(os.path.basename(soularr.local_file_for(r) or ""))
+              for r in requested_filenames or []}
+    wanted.discard("")
+    hits = []
+    for name in names:
+        m = soularr.importer._TICKS_RE.match(name)
+        clean = m.group("stem") + m.group("ext") if m else name
+        if os.path.normcase(clean) in wanted:
+            hits.append(os.path.join(folder, name))
+    return hits
+
+
 def _recently_ended_by_shutdown(records, now_wall):
     """
     True while slskd may still re-request a transfer it ended by restarting (it does,
@@ -335,6 +388,9 @@ def _sweep(index, now, grab_list):
     now_wall = time.time()
     grace = soularr.untracked_transfer_grace or 0
     disposing = not _force_import_active()
+    # Partials in slskd's incomplete dir are never a finished album; the download
+    # dir's files may be (_finished_albums_in_download_dir).
+    clearing_downloads = disposing and not _finished_albums_in_download_dir()
     disposed = 0
     folder_exists = {}
     emptied = set()
@@ -361,13 +417,13 @@ def _sweep(index, now, grab_list):
             continue
         with _state_lock:
             _first_seen.pop(key, None)
-        local = local_file_for(remote_filename)
+        local = soularr.local_file_for(remote_filename)
         if not local or not disposing or _recently_ended_by_shutdown(records, now_wall):
             continue
         folder = os.path.dirname(local)
-        if folder not in folder_exists:
+        if clearing_downloads and folder not in folder_exists:
             folder_exists[folder] = os.path.isdir(folder)
-        if folder_exists[folder]:
+        if clearing_downloads and folder_exists[folder]:
             candidates = ([local] if os.path.isfile(local) else []) + soularr.find_renamed_orphans(
                 folder, os.path.basename(local))
             leftovers = [p for p in candidates if not _is_owned_path(p, owned_paths)]
@@ -397,7 +453,7 @@ def _sweep(index, now, grab_list):
         # A confirmed cancel leaves the partial behind in slskd's incomplete dir, and
         # with remove=True no later sweep sees an ended record to clear it by.
         for (username, remote_filename, _record), ok in zip(to_cancel, results):
-            local = local_file_for(remote_filename)
+            local = soularr.local_file_for(remote_filename)
             if ok and local and not _is_owned_path(local, owned_paths):
                 _delete_partials(username, remote_filename)
     return sum(results), disposed
@@ -433,7 +489,16 @@ def _cancel_all(jobs):
 
 
 def maybe_sweep_untracked_transfers():
-    """Run a sweep if untracked_sweep_interval has elapsed since the last one (0 = off)."""
+    """
+    Run a sweep if untracked_sweep_interval has elapsed since the last one (0 = off).
+
+    The sweep reads slskd's list itself rather than reusing the poll's: a poll cycle
+    can run for minutes (serial requeues after an slskd restart block in enqueue),
+    and a list that old showed a finished transfer as live -- the sweep cancelled
+    it with remove=True, and its file was left with no record to dispose of it by
+    (seen on the test stack 2026-09-28). One extra read per interval is cheap
+    beside the poll's one every POLL_INTERVAL_SECONDS.
+    """
     interval = soularr.untracked_sweep_interval or 0
     if interval <= 0:
         return None
@@ -456,36 +521,46 @@ def prepare_download_folder(file_dir, requested_filenames):
     "<name>_<ticks>", and staging then finds the leftover under the tracked name.
     Non-audio files are left alone (beets ignores them). Without a registered
     grab_list, or with an unreadable slskd, nothing is touched and the grab proceeds.
+
+    Where finished albums may live in the download dir (_finished_albums_in_download_dir)
+    only `requested_filenames` and their renames are cleared: a leftover of another
+    edition then survives, but a finished album that shares the folder name does too.
     """
-    leaf = (file_dir or "").split("\\")[-1]
-    if not leaf or not soularr.slskd_download_dir:
+    if not soularr.remote_segments(file_dir) or not soularr.slskd_download_dir:
         return True
-    folder = os.path.join(soularr.slskd_download_dir, leaf)
+    folder = soularr.local_download_path({"file_dir": file_dir})
+    leaf = os.path.basename(folder)
     if not os.path.isdir(folder):
+        return True
+    # Unreadable slskd: nothing can be told apart, so touch nothing (the enqueue that
+    # follows will meet the same slskd and fail on its own). slskd's list AND the
+    # folder are read BEFORE what is tracked, for the reason _sweep gives: a transfer
+    # listed, or a file on disk, was registered before it was seen, so by the time
+    # _owned() reads, its admission is still held or already in grab_list.
+    index = soularr.fetch_downloads_index()
+    by_name = getattr(index, "by_name", None)
+    if by_name is None:
+        return True
+    try:
+        names = os.listdir(folder)
+    except OSError:
         return True
     owned = _owned()
     if owned is None:
         return True
     owned_keys, owned_paths = owned
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return True
-    leftovers = [os.path.join(folder, n) for n in names
-                 if soularr.beets_import._is_audio(n)
-                 and os.path.isfile(os.path.join(folder, n))
-                 and not _is_owned_path(os.path.join(folder, n), owned_paths)]
+    if _finished_albums_in_download_dir():
+        candidates = _requested_leftovers(folder, names, requested_filenames)
+    else:
+        candidates = [os.path.join(folder, n) for n in names
+                      if soularr.beets_import._is_audio(n)]
+    leftovers = [p for p in candidates
+                 if os.path.isfile(p) and not _is_owned_path(p, owned_paths)]
     # A live untracked transfer into this folder would land in it mid-grab: stop it.
-    # Unreadable slskd: nothing can be told apart, so touch nothing (the enqueue that
-    # follows will meet the same slskd and fail on its own).
-    index = soularr.fetch_downloads_index()
-    by_name = getattr(index, "by_name", None)
-    if by_name is None:
-        return True
     for (username, remote_filename), records in by_name.items():
         if (username, remote_filename) in owned_keys:
             continue
-        local = local_file_for(remote_filename)
+        local = soularr.local_file_for(remote_filename)
         if not local or _norm(os.path.dirname(local)) != _norm(folder):
             continue
         for record in (r for r in records if _is_live(r)):
@@ -519,6 +594,6 @@ def prepare_download_folder(file_dir, requested_filenames):
 
 __all__ = [
     "set_active_grab_list", "reset_untracked_state", "enqueue_in_flight", "admission_hold",
-    "hold_until_admitted", "local_file_for", "dispose_residue", "sweep_untracked_transfers",
+    "hold_until_admitted", "tracked_keys", "dispose_residue", "sweep_untracked_transfers",
     "maybe_sweep_untracked_transfers", "prepare_download_folder",
 ]

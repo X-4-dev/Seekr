@@ -49,11 +49,14 @@ def _tracked(name, username=USER, rid="t1", directory=DIR):
 
 @pytest.fixture
 def dl(s, monkeypatch, tmp_path):
-    """A real download dir with the album's local folder, and a quarantine dir."""
+    """A real download dir with the album's local folder, and a quarantine dir.
+    processed_dir is set, as it always is under beets: finished albums live elsewhere
+    (TestLegacyFinishedAlbumsInDownloadDir covers the other case)."""
     root = tmp_path / "downloads"
     folder = root / LEAF
     folder.mkdir(parents=True)
     monkeypatch.setattr(s, "slskd_download_dir", str(root))
+    monkeypatch.setattr(s, "processed_dir", str(tmp_path / "processed"))
     monkeypatch.setattr(s, "dupe_quarantine_dir", str(tmp_path / "quarantine"))
     monkeypatch.setattr(s, "untracked_transfer_grace", 100)
     return folder
@@ -309,6 +312,32 @@ class TestSweepDisposesOfLeftovers:
         assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
         assert (dl / "01.flac").exists()
 
+    def test_an_unreadable_parked_store_touches_nothing(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        # load_parked_imports reads an unreadable store as {}: every parked album's
+        # audio would look untracked. A directory at the path is a real OSError on
+        # open (PermissionError on Windows, IsADirectoryError on Linux).
+        parked_path = tmp_path / "parked.json"
+        parked_path.mkdir()
+        monkeypatch.setattr(s, "parked_imports_file_path", str(parked_path))
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r1"),
+                               _record("02.flac", "InProgress", "r2")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        assert s.sweep_untracked_transfers(index=index, now=150) == (0, 0)
+        assert (dl / "01.flac").exists()
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: index)
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
+        assert (dl / "01.flac").exists()
+        mock_slskd.transfers.cancel_download.assert_not_called()
+
+    def test_an_absent_parked_store_means_nothing_is_parked(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "parked_imports_file_path", str(tmp_path / "never-written.json"))
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r1")]))
+        assert s.sweep_untracked_transfers(index=index, now=0) == (0, 1)
+
     def test_nothing_is_disposed_of_while_a_force_import_is_on(self, s, mock_slskd, dl, monkeypatch):
         # Its disk half imports exactly the folders no album claims.
         monkeypatch.setattr(s.tasks, "snapshot", lambda: {"state": s.tasks.RUNNING})
@@ -339,6 +368,17 @@ class TestMaybeSweep:
         s.maybe_sweep_untracked_transfers()
         s.maybe_sweep_untracked_transfers()
         assert len(calls) == 1
+
+    def test_the_sweep_reads_slskd_itself(self, s, mock_slskd, dl, monkeypatch):
+        # Never an older list, such as the poll's: a poll cycle can run for minutes,
+        # and a stale list shows a finished transfer as live (cancelled with
+        # remove=True, its file left with no record to dispose of it by).
+        reads = []
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: reads.append(1) or _index())
+        monkeypatch.setattr(s, "untracked_sweep_interval", 60)
+        s.set_active_grab_list({})
+        s.maybe_sweep_untracked_transfers()
+        assert reads == [1]
 
 
 # --------------------------------------------------------------------------- #
@@ -411,6 +451,122 @@ class TestPrepareDownloadFolder:
         assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is False
         assert (dl / "01.flac").exists()
 
+    def test_what_is_tracked_is_read_after_slskds_list(self, s, mock_slskd, dl, monkeypatch):
+        # An admission registering while slskd's list is read: its transfer is in the
+        # list, so what is tracked must be read after, or it looks untracked.
+        grab_list = {}
+        s.set_active_grab_list(grab_list)
+
+        def fetch():
+            grab_list[7] = {"files": [_tracked("03.flac", rid="r3")]}
+            return _index((USER, [_record("03.flac", "InProgress", "r3")]))
+
+        monkeypatch.setattr(s, "fetch_downloads_index", fetch)
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
+        mock_slskd.transfers.cancel_download.assert_not_called()
+
+    def test_what_is_tracked_is_read_after_the_folder(self, s, mock_slskd, dl, monkeypatch):
+        # An admission that registers, and whose small file lands, while the folder
+        # is being listed: the file is on disk, so its claim must be read after.
+        self._no_transfers(s, monkeypatch)
+        grab_list = {}
+        s.set_active_grab_list(grab_list)
+        real_listdir = os.listdir
+
+        def listdir(path):
+            if os.path.normcase(str(path)) == os.path.normcase(str(dl)):
+                grab_list[7] = {"files": [_tracked("01.flac")]}
+                _write(dl, "01.flac")
+            return real_listdir(path)
+
+        monkeypatch.setattr(s.untracked.os, "listdir", listdir)
+        assert s.prepare_download_folder(DIR, [_remote("02.flac")]) is True
+        assert (dl / "01.flac").exists()
+
+
+class TestLocalPathRule:
+    """One rule for where slskd writes a remote path, shared by the sweep, staging
+    and the force import's busy-folder check. slskd splits remote paths on both
+    separators and drops empty segments (FileSafety.GetDirectoryNameSafely)."""
+
+    def test_either_separator_and_empty_segments(self, s, dl):
+        root = s.slskd_download_dir
+        want = os.path.join(root, LEAF, "01.flac")
+        for remote in (f"Music\\Artist\\{LEAF}\\01.flac", f"Music/Artist/{LEAF}/01.flac",
+                       f"Music\\Artist/{LEAF}\\\\01.flac", f"@@abc\\{LEAF}\\01.flac"):
+            assert s.local_file_for(remote) == want, remote
+        assert s.local_download_path({"file_dir": f"Music/Artist/{LEAF}"}) == os.path.join(root, LEAF)
+
+    def test_no_folder_or_no_download_dir_is_none(self, s, dl, monkeypatch):
+        assert s.local_file_for("01.flac") is None
+        assert s.local_file_for(None) is None
+        monkeypatch.setattr(s, "slskd_download_dir", None)
+        assert s.local_file_for(_remote("01.flac")) is None
+
+    def test_the_sweep_finds_a_forward_slash_transfers_leftover(self, s, mock_slskd, dl, tmp_path):
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = s.index_all_downloads([{"username": USER, "directories": [{
+            "directory": DIR, "files": [{"id": "r1", "filename": f"Music/Artist/{LEAF}/01.flac",
+                                         "state": "Completed, Succeeded"}]}]}])
+        assert s.sweep_untracked_transfers(index=index, now=0) == (0, 1)
+
+    def test_the_busy_folder_check_agrees(self, s, dl):
+        busy = s.tasks._busy_folders({("u", "1"): {"filename": f"Music/Artist/{LEAF}/01.flac",
+                                                    "state": "InProgress"}})
+        assert busy == {os.path.normcase(os.path.normpath(str(dl)))}
+
+
+class TestLegacyFinishedAlbumsInDownloadDir:
+    """
+    Legacy (music_tag) import with processed_dir unset files a finished album into
+    download_dir/<"Artist - Title">. No grab_list entry owns it, so it must not be
+    taken for a leftover by a later grab (or an untracked transfer) whose peer
+    folder has the same name.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _legacy(self, s, dl, monkeypatch):
+        # After dl, which sets processed_dir.
+        monkeypatch.setattr(s, "processed_dir", None)
+
+    def test_prepare_clears_only_the_names_the_grab_will_write(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: _index())
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        _write(dl, "01_639193163838853764.flac")
+        _write(dl, "02 - Finished Track.flac")
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
+        assert sorted(p.name for p in dl.iterdir()) == ["02 - Finished Track.flac"]
+        assert _quarantined(tmp_path) == ["01.flac", "01_639193163838853764.flac"]
+
+    def test_prepare_still_cancels_a_live_untracked_transfer(self, s, mock_slskd, dl, monkeypatch):
+        monkeypatch.setattr(s, "fetch_downloads_index",
+                            lambda: _index((USER, [_record("03.flac", "InProgress", "r3")])))
+        s.set_active_grab_list({})
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
+        mock_slskd.transfers.cancel_download.assert_called_once_with(
+            username=USER, id="r3", remove=True)
+
+    def test_the_sweep_disposes_of_nothing_in_the_download_dir(self, s, mock_slskd, dl, tmp_path):
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r1")]))
+        assert s.sweep_untracked_transfers(index=index, now=0) == (0, 0)
+        assert (dl / "01.flac").exists()
+
+    def test_the_sweep_still_cancels_and_clears_partials(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        incomplete = tmp_path / "incomplete" / USER / "Music" / "Artist" / LEAF
+        incomplete.mkdir(parents=True)
+        _write(incomplete, "01.flac", size=3)
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        s.set_active_grab_list({})
+        index = _index((USER, [_record("01.flac", "Completed, Errored", "r1"),
+                               _record("02.flac", "InProgress", "r2")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        assert s.sweep_untracked_transfers(index=index, now=150) == (1, 0)
+        assert not (incomplete / "01.flac").exists()
+
 
 # --------------------------------------------------------------------------- #
 # slskd_do_enqueue
@@ -419,17 +575,31 @@ class TestEnqueue:
     def _files(self, *names):
         return [{"filename": _remote(n), "size": 10} for n in names]
 
-    def test_a_raised_enqueue_cancels_what_slskd_registered(self, s, mock_slskd, dl):
+    def _registered_by_slskd(self, mock_slskd):
         mock_slskd.transfers.enqueue.side_effect = RuntimeError("500 database is locked")
         mock_slskd.transfers.get_downloads.return_value = {"directories": [{
             "directory": DIR, "files": [
                 {"id": "r1", "filename": _remote("01.flac"), "state": "Queued, Remotely"},
                 {"id": "r2", "filename": _remote("02.flac"), "state": "Queued, Remotely"},
+                {"id": "r8", "filename": _remote("tracked.flac"), "state": "Queued, Remotely"},
                 {"id": "r9", "filename": _remote("other.flac"), "state": "Queued, Remotely"},
             ]}]}
+
+    def _cancelled(self, mock_slskd):
+        return sorted(c.kwargs["id"] for c in mock_slskd.transfers.cancel_download.call_args_list)
+
+    def test_a_raised_enqueue_cancels_what_slskd_registered(self, s, mock_slskd, dl):
+        # slskd enqueues whole directories: an unrequested sibling no album tracks
+        # (r9) goes too, one another album tracks (r8) stays.
+        self._registered_by_slskd(mock_slskd)
+        s.set_active_grab_list({7: {"files": [_tracked("tracked.flac", rid="r8")]}})
         assert s.slskd_do_enqueue(USER, self._files("01.flac", "02.flac"), DIR) is None
-        cancelled = sorted(c.kwargs["id"] for c in mock_slskd.transfers.cancel_download.call_args_list)
-        assert cancelled == ["r1", "r2"]
+        assert self._cancelled(mock_slskd) == ["r1", "r2", "r9"]
+
+    def test_only_the_requested_set_when_what_is_tracked_cannot_be_told(self, s, mock_slskd, dl):
+        self._registered_by_slskd(mock_slskd)
+        assert s.slskd_do_enqueue(USER, self._files("01.flac", "02.flac"), DIR) is None
+        assert self._cancelled(mock_slskd) == ["r1", "r2"]
 
     def test_the_admission_keys_are_released_either_way(self, s, mock_slskd, dl):
         mock_slskd.transfers.enqueue.side_effect = RuntimeError("timeout")

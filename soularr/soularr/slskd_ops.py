@@ -42,9 +42,28 @@ def _ended_by_shutdown(record):
             or SHUTDOWN_EXCEPTION in (record.get("exception") or ""))
 
 
+def remote_segments(remote):
+    """
+    A remote Soulseek path's segments. The one place the local-path rule splits a
+    remote path: peers' clients write either separator, and slskd splits on both and
+    drops empty segments (FileSafety.GetDirectoryNameSafely), so this does too.
+    """
+    return [p for p in str(remote or "").replace("/", "\\").split("\\") if p]
+
+
 def local_download_path(file):
     """The local directory slskd downloads `file` into (its remote folder basename)."""
-    return os.path.join(soularr.slskd_download_dir, file["file_dir"].split("\\")[-1])
+    segments = remote_segments(file["file_dir"])
+    return os.path.join(soularr.slskd_download_dir, segments[-1] if segments else "")
+
+
+def local_file_for(remote_filename):
+    """Where slskd writes a download: <download dir>/<remote folder leaf>/<basename>,
+    or None for a path with no folder, or with no download dir configured."""
+    segments = remote_segments(remote_filename)
+    if len(segments) < 2 or not soularr.slskd_download_dir:
+        return None
+    return os.path.join(soularr.slskd_download_dir, segments[-2], segments[-1])
 
 
 def remove_local_file_and_orphans(folder, local_name):
@@ -750,18 +769,31 @@ def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_
     a timeout after it had written some of them): cancel whatever of the requested
     set it now holds. Best-effort; what this cannot reach, the untracked-transfer
     sweep cancels once it has stayed untracked for its grace period.
+
+    slskd enqueues whole directories, so it may hold unrequested siblings too. Those
+    go as well unless some album tracks them (the same peer folder can be another
+    album's grab); when what is tracked cannot be told, only the requested set goes.
+    The requested files themselves are in flight, hence "tracked", until this returns.
     """
     try:
         download_list = soularr.slskd.transfers.get_downloads(username=username)
     except Exception:
         logger.debug(f"Could not read {username}'s downloads after a failed enqueue", exc_info=True)
         return
+    tracked = soularr.tracked_keys()
+
+    def doomed_name(name):
+        if name in keep_filenames:
+            return False
+        if name in requested_filenames:
+            return True
+        return tracked is not None and (username, name) not in tracked
+
     for directory in (download_list or {}).get("directories", []):
         if directory.get("directory") != file_dir:
             continue
         doomed = [dict(f, username=username) for f in directory.get("files", [])
-                  if f.get("filename") in requested_filenames
-                  and f.get("filename") not in keep_filenames]
+                  if doomed_name(f.get("filename"))]
         if not doomed:
             return
         logger.warning(f"The enqueue call for {username} failed after slskd registered "
