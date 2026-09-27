@@ -1244,6 +1244,18 @@ a box, confirm that the probe's `INFO effective free` matches the account's plan
 declaring the box to Seekr, so PN keeps draining it. Deleting the keys (or forgetting the
 worker row in Seekr) strands whatever the box still holds.
 
+**Changing `path` or `worker_name` strands work too.** Neither setting is moved for you:
+- **`path`.** The next check-in declares only the new path, so PN stops draining the old
+  one, and whatever is still there stays on the box. First set `enabled = false` and wait
+  until the panel shows the box holding nothing. Then change `path`, and update
+  `OverflowBoxes` in every PN pipeline to match.
+- **`worker_name`.** Incoming copies on the box are named `<worker_name>+…`, and the
+  stale-copy sweep only removes those carrying the current name. Copies under the old name
+  stay under `<path>/.pn-incoming/` until someone removes them. Before renaming, let any
+  `offload stuck` claim finish. Afterwards, delete `.pn-incoming/<old name>+*` on the box by
+  hand. The old worker row stays in Seekr as departed, still declaring the box, so PN keeps
+  draining what that stack moved there.
+
 **On the panel.** Each stack's row adds `offloading x/yGB`, `overflow full`,
 `overflow unreachable`, `offload stuck: …` or `offload off: …`, and the page shows the
 **overflow backlog** — albums on storage boxes, summed over distinct boxes. Those albums are
