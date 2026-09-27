@@ -1230,7 +1230,11 @@ refuses to answer rather than guess:
 - later, the pass reports `unreachable`, with the reason in the detail.
 
 A box that is itself a Docker container refuses the quota call (`EPERM`, seccomp). Run such
-a box with `seccomp:unconfined`, or use a box that is not a container.
+a box with `seccomp:unconfined`, or use a box that is not a container. **Check any
+containerised box by hand.** Some sandboxes answer the quota call with `ENOSYS` rather than
+`EPERM`, and on a 5.14+ kernel the helper cannot tell that from a filesystem with no quota
+support. It then reports `quota … none (ENOSYS …)` and uses the host's free space. So on such
+a box, confirm that the probe's `INFO effective free` matches the account's plan.
 
 **Retiring a box.** Set `enabled = false` and **keep the connection keys**: the stack keeps
 declaring the box to Seekr, so PN keeps draining it. Deleting the keys (or forgetting the
