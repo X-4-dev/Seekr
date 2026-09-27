@@ -574,7 +574,7 @@ _last_kind = ["refresh"]          # list: mutated by the worker thread
 _stop = threading.Event()
 _full_logged = [False]
 _invalid_logged = [""]
-_probed = [False]                 # the box probe passed in this process
+_probed = [None]                  # the box (_box_id) whose probe passed in this process
 
 
 def reset():
@@ -587,7 +587,7 @@ def reset():
     _stop.clear()
     _full_logged[0] = False
     _invalid_logged[0] = ""
-    _probed[0] = False
+    _probed[0] = None
     _oversize_logged.clear()
     with _status_lock:
         _status.clear()
@@ -750,13 +750,22 @@ def _local_ids():
         return set()
 
 
+def _box_id():
+    """Which box a probe vouches for. [Offload] reloads live, so a pass for one
+    box must not carry over to the next one configured."""
+    return (soularr.offload_sftp_host, soularr.offload_sftp_port,
+            soularr.offload_sftp_user, soularr.offload_path)
+
+
 def _probe(remote):
     """True once the box probe has passed in this process (spec 2026-09-27 §6).
 
     A box that answers and fails a check is `invalid` (one latched ERROR, the
     same line an invalid configuration logs); a box that cannot be reached is
-    `unreachable` and simply retried. Only a PASS is latched."""
-    if _probed[0]:
+    `unreachable` and simply retried. Only a PASS is latched, and only for the
+    box it ran against."""
+    box = _box_id()
+    if _probed[0] == box:
         return True
     try:
         lines = remote.probe()
@@ -775,7 +784,7 @@ def _probe(remote):
         kind, _, text = line.partition(" ")
         (logger.warning if kind == "WARN" else logger.info)(
             "offload: box probe: %s", text)
-    _probed[0] = True
+    _probed[0] = box
     return True
 
 

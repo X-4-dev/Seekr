@@ -357,6 +357,24 @@ def test_probe_lines_are_logged_at_their_level(probing, caplog):
 
 def test_reset_forgets_a_passed_probe(probing):
     offload._work()
-    assert offload._probed[0] is True
+    assert offload._probed[0]
     offload.reset()
-    assert offload._probed[0] is False
+    assert not offload._probed[0]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("offload_sftp_host", "other-box"),
+    ("offload_sftp_port", 2222),
+    ("offload_sftp_user", "someone"),
+    ("offload_path", "/home/elsewhere"),
+])
+def test_a_box_changed_by_a_config_reload_is_probed_again(probing, s, key, value):
+    # Final review I1: [Offload] reloads live, so a passed probe vouches only
+    # for the box it ran against, never for the next one configured.
+    offload._work()
+    assert probing.box.probes == 1
+    setattr(s, key, value)
+    offload._work()
+    assert probing.box.probes == 2
+    offload._work()
+    assert probing.box.probes == 2                   # latched for the new box
