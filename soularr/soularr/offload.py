@@ -574,6 +574,7 @@ _last_kind = ["refresh"]          # list: mutated by the worker thread
 _stop = threading.Event()
 _full_logged = [False]
 _invalid_logged = [""]
+_probed = [False]                 # the box probe passed in this process
 
 
 def reset():
@@ -586,6 +587,7 @@ def reset():
     _stop.clear()
     _full_logged[0] = False
     _invalid_logged[0] = ""
+    _probed[0] = False
     _oversize_logged.clear()
     with _status_lock:
         _status.clear()
@@ -748,6 +750,35 @@ def _local_ids():
         return set()
 
 
+def _probe(remote):
+    """True once the box probe has passed in this process (spec 2026-09-27 §6).
+
+    A box that answers and fails a check is `invalid` (one latched ERROR, the
+    same line an invalid configuration logs); a box that cannot be reached is
+    `unreachable` and simply retried. Only a PASS is latched."""
+    if _probed[0]:
+        return True
+    try:
+        lines = remote.probe()
+    except BoxRefused as exc:
+        problem = f"box {exc}"            # exc reads "probe: <reason>"
+        if problem != _invalid_logged[0]:
+            _invalid_logged[0] = problem
+            logger.error("offload is OFF: %s", problem)
+        _set_status(state="invalid", detail=problem)
+        return False
+    except RemoteError as exc:
+        _set_status(state="unreachable", detail=str(exc))
+        logger.warning("offload: the storage box is unreachable: %s", exc)
+        return False
+    for line in lines:
+        kind, _, text = line.partition(" ")
+        (logger.warning if kind == "WARN" else logger.info)(
+            "offload: box probe: %s", text)
+    _probed[0] = True
+    return True
+
+
 def _work():
     try:
         remote = make_remote() if configured() else None
@@ -761,6 +792,11 @@ def _work():
             # "held", not "refresh": only a HEALTHY refresh arms the immediate
             # re-run on a pause, or an invalid/stuck offloader would ssh to the
             # box on every 5s poll for as long as the stack is paused (review I1).
+            _last_kind[0] = "held"
+            return
+        if not _probe(remote):
+            # Parent review I1: an unusable box waits retry_interval, never
+            # the next 5s poll.
             _last_kind[0] = "held"
             return
         _invalid_logged[0] = ""

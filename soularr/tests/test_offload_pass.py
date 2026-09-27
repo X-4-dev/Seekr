@@ -1,6 +1,7 @@
 """The pass: target, caps, box full, unreachable; service gating; validation."""
 import base64
 import hashlib
+import logging
 import os
 import threading
 import types
@@ -229,7 +230,8 @@ def test_a_stuck_or_invalid_pass_waits_the_interval_even_while_paused(valid, mon
     s.disk_pause_event.set()
     monkeypatch.setattr(offload, "reconcile", lambda remote: 1)     # stuck
     monkeypatch.setattr(offload, "make_remote", lambda: types.SimpleNamespace(
-        sweep=lambda *a: 0, held=lambda: (0, 0), free_bytes=lambda: 0))
+        sweep=lambda *a: 0, held=lambda: (0, 0), free_bytes=lambda: 0,
+        probe=lambda: []))
     assert offload.service(now=1000) is True
     offload.join(5)
     assert offload.status_fields()["offload"]["state"] == "stuck"
@@ -244,3 +246,117 @@ def test_shutdown_does_not_hold_the_stop_grace_period(monkeypatch):
     monkeypatch.setattr(offload, "join", lambda timeout=None: seen.update(t=timeout))
     offload.shutdown()
     assert seen["t"] is not None and seen["t"] <= 10
+
+
+# --- the box probe (spec 2026-09-27 §6) ----------------------------------------
+class ProbeBox:
+    """Just enough remote for _work(): a scripted probe, and a quiet rest."""
+    def __init__(self, probe):
+        self.probe_answer = probe          # lines to return, or an exception to raise
+        self.probes = 0
+
+    def probe(self):
+        self.probes += 1
+        if isinstance(self.probe_answer, Exception):
+            raise self.probe_answer
+        return list(self.probe_answer)
+
+    def sweep(self, *a):
+        return 0
+
+    def held(self):
+        return (0, 0)
+
+    def free_bytes(self):
+        return 10 ** 12
+
+
+@pytest.fixture
+def probing(valid, monkeypatch):
+    """A valid, enabled, disk-paused stack whose passes are counted, not run."""
+    valid.offload_enabled = True
+    valid.disk_pause_event.set()
+    seen = types.SimpleNamespace(passes=0, reconciles=0, box=ProbeBox(["INFO ok"]))
+    monkeypatch.setattr(offload, "make_remote", lambda: seen.box)
+
+    def reconcile(remote):
+        seen.reconciles += 1
+        return 0
+
+    def run_pass(remote):
+        seen.passes += 1
+    monkeypatch.setattr(offload, "reconcile", reconcile)
+    monkeypatch.setattr(offload, "run_pass", run_pass)
+    return seen
+
+
+def test_no_pass_runs_until_the_probe_passes(probing):
+    probing.box.probe_answer = offload.BoxRefused("probe: find is not GNU findutils")
+    offload._work()
+    st = offload.status_fields()["offload"]
+    assert probing.passes == 0
+    assert st["state"] == "invalid"
+    assert st["detail"] == "box probe: find is not GNU findutils"
+
+
+def test_a_refused_probe_is_logged_once_and_waits_the_interval(probing, caplog):
+    probing.box.probe_answer = offload.BoxRefused("probe: quota user: cannot read it (EPERM)")
+    with caplog.at_level(logging.ERROR, logger="soularr"):
+        assert offload.service(now=1000) is True
+        offload.join(5)
+        offload._work()                                # a later pass, same answer
+    errors = [r for r in caplog.records if "box probe" in r.getMessage()]
+    assert len(errors) == 1
+    # Parent review I1: paused, yet NOT re-run on the next 5s poll.
+    assert offload.service(now=1005) is False
+
+
+def test_an_unreachable_probe_is_retried_then_lets_passes_through(probing, caplog):
+    probing.box.probe_answer = offload.RemoteError("probe: no sentinel (empty reply)")
+    with caplog.at_level(logging.WARNING, logger="soularr"):
+        offload._work()
+    st = offload.status_fields()["offload"]
+    assert st["state"] == "unreachable" and probing.passes == 0
+    assert not [r for r in caplog.records if "offload is OFF" in r.getMessage()]
+    probing.box.probe_answer = ["INFO effective free 1"]
+    offload._work()
+    assert probing.passes == 1
+    offload._work()
+    assert probing.box.probes == 2                   # latched: not re-probed
+    assert probing.passes == 2
+
+
+def test_reconcile_still_runs_while_the_probe_fails(probing):
+    probing.box.probe_answer = offload.BoxRefused("probe: bash 3.2.57 is older than 4")
+    offload._work()
+    assert probing.reconciles == 1
+
+
+def test_a_refused_probe_is_visible_while_offloading_is_disabled(probing, caplog, s):
+    # Review Focus 2 / DEPLOY step 5: the operator looks for `offload is OFF:`
+    # with enabled = false, BEFORE enabling.
+    s.offload_enabled = False
+    probing.box.probe_answer = offload.BoxRefused(
+        "probe: mv is not GNU coreutils (finalize needs mv -T)")
+    with caplog.at_level(logging.ERROR, logger="soularr"):
+        offload._work()
+    assert offload.status_fields()["offload"]["state"] == "invalid"
+    assert any("offload is OFF: box probe: mv is not GNU" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_probe_lines_are_logged_at_their_level(probing, caplog):
+    probing.box.probe_answer = ["INFO effective free 42",
+                                "WARN quota user has an inode limit"]
+    with caplog.at_level(logging.INFO, logger="soularr"):
+        offload._work()
+    got = {(r.levelno, r.getMessage()) for r in caplog.records}
+    assert (logging.INFO, "offload: box probe: effective free 42") in got
+    assert (logging.WARNING, "offload: box probe: quota user has an inode limit") in got
+
+
+def test_reset_forgets_a_passed_probe(probing):
+    offload._work()
+    assert offload._probed[0] is True
+    offload.reset()
+    assert offload._probed[0] is False
