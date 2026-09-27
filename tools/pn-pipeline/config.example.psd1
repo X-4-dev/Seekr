@@ -105,7 +105,10 @@
     #
     # A hand-written `Sources` inventory WITHOUT SeekrUrl still works exactly as it
     # did before: each entry names its own SshHost and fingerprint, and CompletedPath
-    # is inherited from the top level unless the entry states its own.
+    # is inherited from the top level unless the entry states its own. An entry may
+    # also state Tier: 0 (the default) is a download stack, 1 is an overflow box, which
+    # a batch draws from only when the tier-0 sources cannot fill it. In the fleet form
+    # Seekr's registry sets Tier itself.
 
     # `Artist/Album` is not a unique key -- two different releases can arrive under one
     # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
