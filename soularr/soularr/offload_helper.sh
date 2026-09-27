@@ -58,18 +58,23 @@ PY="${OFFLOAD_PYTHON:-python3}"
 # where the stubbed tests reach it. No single quotes in here (bash quoting).
 QUOTA_PY='
 import ctypes, errno, os, struct, sys
-print("KERNEL " + os.uname().release)
-libc = ctypes.CDLL(None, use_errno=True)
-fd = os.open(sys.argv[1], os.O_RDONLY)
-for name, typ, qid in (("user", 0, os.getuid()), ("group", 1, os.getgid())):
-    buf = ctypes.create_string_buffer(72)
-    # 443 = quotactl_fd on every architecture but alpha; Q_GETQUOTA = 0x800007.
-    if libc.syscall(443, fd, (0x800007 << 8) | typ, qid, buf) != 0:
-        e = ctypes.get_errno()
-        print("Q %s errno %s" % (name, errno.errorcode.get(e, "E%d" % e)))
-        continue
-    bh, bs, cur, ih, isf, ic, bt, it, valid = struct.unpack("QQQQQQQQI", buf.raw[:68])
-    print("Q %s ok %d %d %d %d %d %d" % (name, bs, bh, cur, isf, ih, ic))
+try:
+    print("KERNEL " + os.uname().release)
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = os.open(sys.argv[1], os.O_RDONLY)
+    for name, typ, qid in (("user", 0, os.getuid()), ("group", 1, os.getgid())):
+        buf = ctypes.create_string_buffer(72)
+        # 443 = quotactl_fd on every architecture but alpha; Q_GETQUOTA = 0x800007.
+        if libc.syscall(443, fd, (0x800007 << 8) | typ, qid, buf) != 0:
+            e = ctypes.get_errno()
+            print("Q %s errno %s" % (name, errno.errorcode.get(e, "E%d" % e)))
+            continue
+        bh, bs, cur, ih, isf, ic, bt, it, valid = struct.unpack("QQQQQQQQI", buf.raw[:68])
+        print("Q %s ok %d %d %d %d %d %d" % (name, bs, bh, cur, isf, ih, ic))
+except Exception as exc:
+    # On stdout: bash reads only stdout, and names this in its refusal.
+    print("ERR %s: %s" % (type(exc).__name__, exc))
+    sys.exit(3)
 '
 
 # fs_free ROOT: the filesystem's available bytes (what df alone would say).
@@ -100,7 +105,11 @@ quota_scan() {
     Q_ROOM=""; Q_LINES=(); Q_ERR=""
     out="$("$PY" -c "$QUOTA_PY" "$1" 2>/dev/null)"; rc=$?
     if [ "$rc" -ne 0 ]; then
-        Q_ERR="quota: cannot read it ($PY exited $rc; python3 is required on the box)"
+        case "$rc" in
+          126|127) Q_ERR="quota: cannot read it ($PY exited $rc: not found or not executable; python3 is required on the box)" ;;
+          *) why="$(sed -n 's/^ERR //p' <<<"$out" | tail -n 1)"
+             Q_ERR="quota: cannot read it ($PY exited $rc${why:+: $why})" ;;
+        esac
         return 1
     fi
     while IFS= read -r line; do
@@ -120,7 +129,10 @@ quota_scan() {
                     Q_ERR="quota: unexpected answer '$line'"; return 1 ;; esac
             done
             # a=soft KiB, b=hard KiB, c=used bytes, d/e=inode soft/hard, f=inodes
-            lim="$a"; [ "$lim" -gt 0 ] || lim="$b"
+            # The tightest limit that is set: soft, unless a (misconfigured)
+            # hard limit sits below it. 0 means not set.
+            lim="$a"
+            if [ "$lim" -eq 0 ] || { [ "$b" -gt 0 ] && [ "$b" -lt "$lim" ]; }; then lim="$b"; fi
             if [ "$lim" -gt 0 ]; then
                 room=$((lim * 1024 - c)); [ "$room" -ge 0 ] || room=0
                 if [ -z "$Q_ROOM" ] || [ "$room" -lt "$Q_ROOM" ]; then Q_ROOM="$room"; fi

@@ -124,6 +124,8 @@ def test_df_reports_bytes(box):
     (q("Q user ok 100 200 1024 0 0 1", "Q group errno ESRCH"), 100 * 1024 - 1024),
     # no soft limit: the hard one applies
     (q("Q user ok 0 200 1024 0 0 1", "Q group errno ESRCH"), 200 * 1024 - 1024),
+    # soft set ABOVE hard (misconfigured): the hard one still binds
+    (q("Q user ok 300 200 1024 0 0 1", "Q group errno ESRCH"), 200 * 1024 - 1024),
     # past soft (in grace): full, never negative
     (q("Q user ok 1 2 999999 0 0 1", "Q group errno ESRCH"), 0),
     # user and group both limited: the smaller room wins
@@ -182,6 +184,18 @@ def test_a_missing_python_fails_closed(box):
     lines = run("df", box, python="/nonexistent/python3")
     assert len(lines) == 1 and lines[0].startswith("OFFLOAD_ERR")
     assert "python3 is required" in lines[0]
+
+
+def test_a_python_that_fails_names_its_error_not_a_missing_python(box, tmp_path):
+    # Final review M3: python IS there but the snippet failed (here it could not
+    # open the root). Saying "python3 is required" would send the operator to
+    # install something they already have.
+    stub = write_stub(tmp_path, ["KERNEL 6.1.0",
+                                 "ERR PermissionError: [Errno 13] Permission denied"], rc=3)
+    lines = run("df", box, python=stub)
+    assert len(lines) == 1 and lines[0].startswith("OFFLOAD_ERR")
+    assert "exited 3: PermissionError: [Errno 13] Permission denied" in lines[0]
+    assert "required" not in lines[0]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"),
