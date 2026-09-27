@@ -3,6 +3,12 @@ library: /home/debian/beets/library.db
 
 plugins: duplicates fetchart embedart musicbrainz deezer discogs missing mbsync lyrics
 
+# The plugins in this directory (see README.md) load from a pluginpath directory,
+# which also holds the lyrics fork so a beets reinstall cannot wipe it. Copy the
+# .py files there, then add each name to `plugins:` above:
+#   discard_weak  indexedpaths  beettiming  discogspacer
+# pluginpath: [/home/debian/beets/plugins]
+
 import:
     move: yes
     copy: no
@@ -74,7 +80,30 @@ lyrics:
     dist_thresh: 0.20
     sources: [irclib] #, genius]
     synced: no
-    # genius_api_keys_file: ~/beets/genius_keys.txt
+    # Options of the lyrics fork (soularr/beets/pluginpath/lyrics.py), at their
+    # defaults. Source names: lrclib lrcmux genius google tekstowo musixmatch.
+    # per_item_timeout: 30             # seconds per track across all sources; 0 = none
+    # lrcmux:
+    #     url: https://api.lrcmux.dev
+    #     sources: []
+    # proxy:                           # HTTP(S) proxy for every lyrics source
+    # genius_api_key:
+    # genius_api_keys_file: ~/beets/genius_keys.txt   # one key per line; wins over the key
+    # genius_proxy:                    # Genius only; else `proxy`
+    # genius_rotations: 8
+    # genius_min_interval: 0.5
+    # google_API_key:
+    # google_engine_ID: 009217259823014548361:lndtuqkycfu
+    # auto_ignore:
+    # force: no
+    # keep_synced: no
+    # local: no
+    # print: no
+    # rest_directory:
+    # translate:
+    #     api_key:
+    #     from_languages: []
+    #     to_language:
 
 
 fetchart:
@@ -91,6 +120,34 @@ fetchart:
 embedart:
     auto: yes
     ifempty: yes
+
+# discard_weak (README.md, "discard_weak on the music server"). Inert unless
+# `enabled`. ALWAYS set dest -- an empty dest deletes outright -- and keep it out
+# of the inbox and out of /mnt/data/music.
+# discard_weak:
+#     enabled: no
+#     sources: [/mnt/data/uploaded_music]
+#     dest: /mnt/data/discarded
+#     log: /home/debian/import_tracks/scripts/discarded.log
+#     max_distance: 0.85
+#     no_candidates: park         # park | discard; keep park (a mirror outage looks like this)
+#     track_count: discard        # park | discard
+#     dry_run: no
+#     path_check: no
+#     path_check_dry_run: yes
+#     path_min_similarity: 0.8
+
+# beettiming (README.md, "beettiming"): import profiler + requests timeout guard.
+# beettiming:
+#     path: /home/debian/beets/beettiming.jsonl   # default <beets config dir>/beettiming.jsonl
+#     max_bytes: 209715200        # rotation ceiling, checked at start-up
+#     http_timeout: [10, 30]      # (connect, read) for requests with none; null = off
+
+# discogspacer: requests per minute kept spare under Discogs' limit.
+# discogspacer:
+#     headroom: 2
+
+# indexedpaths has no options.
 
 paths:
     default: $albumartist/$album%if{$original_year, ($original_year),%if{$year, ($year)}}/$disc-$track $title

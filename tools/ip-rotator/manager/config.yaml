@@ -51,3 +51,21 @@ http_timeout_seconds: 10
 # and drains them when they fail, but it never swaps, restarts or regenerates
 # them. Empty disables the cadence.
 static_lanes: [la1, la2]
+
+# Paths and names (defaults shown; each must match docker-compose.yaml, so change
+# them only together with the compose file). Any key in this file can also be set
+# from the environment as ROTATOR_<KEY>, which wins over this file.
+# haproxy_socket: /var/lib/haproxy/admin.sock
+# haproxy_backend: web_backend
+# state_path: /state/rotator-state.json
+# wg_dir: /wireguard
+# template_path: /vpn-confs/wg0.conf
+# endpoints_path: /vpn-confs/endpoints.txt
+# Not under /vpn-confs: that mount is read-only and holds the WireGuard private key.
+# rotating_list_path: /state/endpoints-rotating.txt
+# lane_container_prefix: ip_rotator-vpn
+# lane_server_prefix: vpn
+# probe_container: ip_rotator-vpn-probe
+# probe_proxy_url: http://vpn-probe:8888
+# Port of the manager's status HTTP endpoint.
+# status_port: 9101
