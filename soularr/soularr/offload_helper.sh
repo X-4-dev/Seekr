@@ -171,6 +171,45 @@ case "$cmd" in
     echo "$U_FREE"
     ok ;;
 
+  probe)
+    # Everything the offload (and PN's claims) need from the box, checked
+    # before the first pass (spec 2026-09-27 §5). The first failure wins.
+    [ "${BASH_VERSINFO[0]}" -ge 4 ] || err "bash $BASH_VERSION is older than 4"
+    find --version 2>/dev/null | head -n 1 | grep -q GNU \
+        || err "find is not GNU findutils (the offload and PN need find -printf)"
+    [ "$(find "$root" -maxdepth 0 -printf x 2>/dev/null)" = x ] \
+        || err "find -printf does not work"
+    stat -c %d -- "$root" >/dev/null 2>&1 || err "stat -c does not work (need GNU coreutils)"
+    mv --version 2>/dev/null | head -n 1 | grep -q GNU \
+        || err "mv is not GNU coreutils (finalize needs mv -T)"
+    command -v sha256sum >/dev/null 2>&1 || command -v md5sum >/dev/null 2>&1 \
+        || err "neither sha256sum nor md5sum: rclone could not verify its copies"
+    mkdir -p -- "$inc" 2>/dev/null || err "cannot create $inc"
+    # NOT $$: each ssh session on a jailshell box has its own PID namespace, so
+    # two stacks probing one box at once would both be PID 1. mkdir is the
+    # exclusive create, so a clash just tries another name.
+    scratch=""
+    for _ in 1 2 3 4 5; do
+        cand="$inc/.probe-$(date +%s%N)-$RANDOM"
+        if mkdir -- "$cand" 2>/dev/null; then scratch="$cand"; break; fi
+    done
+    [ -n "$scratch" ] || err "cannot create a directory under $inc"
+    du_ok=0; du -sb -- "$scratch" >/dev/null 2>&1 && du_ok=1
+    dev_root="$(stat -c %d -- "$root")"; dev_inc="$(stat -c %d -- "$scratch")"
+    # Removed BEFORE any verdict, so no failure below can leave it behind.
+    rmdir -- "$scratch" 2>/dev/null || err "cannot remove $scratch"
+    [ "$du_ok" = 1 ] || err "du -sb does not work (need GNU coreutils)"
+    [ "$dev_root" = "$dev_inc" ] \
+        || err "$inc is on a different filesystem from $root, so finalize's mv -T would not be atomic"
+    usable_free "$root" || err "$U_ERR"
+    echo "INFO bash $BASH_VERSION"
+    echo "INFO $(find --version | head -n 1)"
+    echo "INFO $(mv --version | head -n 1)"
+    echo "INFO filesystem free $U_FS"
+    for l in "${Q_LINES[@]}"; do echo "$l"; done
+    echo "INFO effective free $U_FREE"
+    ok ;;
+
   state)
     oid="${3:-}"; [ -n "$oid" ] || err "no id"
     d="$inc/$oid"

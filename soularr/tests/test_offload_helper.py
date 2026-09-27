@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -191,6 +192,9 @@ def test_the_real_snippet_answers_on_this_filesystem(box):
     lines = run("df", box, python="")
     assert lines[-1] == "OFFLOAD_OK", lines
     assert int(lines[0]) > 0
+    lines = run("probe", box, python="")
+    assert lines[-1] == "OFFLOAD_OK", lines
+    assert any(l.startswith("INFO quota user ") for l in lines)
 
 
 def test_state(box):
@@ -321,3 +325,60 @@ def test_prepare_clears_the_receipt_and_stale_siblings_but_keeps_the_unit(box):
 def test_prepare_creates_the_incoming_dir(box):
     assert run("prepare", box, "s+2", "B")[-1] == "OFFLOAD_OK"
     assert (box / ".pn-incoming" / "s+2").is_dir()
+
+
+# --- probe (spec 2026-09-27 §5) ------------------------------------------------
+def test_probe_passes_on_a_plain_directory_and_leaves_nothing(box):
+    lines = run("probe", box)
+    assert lines[-1] == "OFFLOAD_OK", lines
+    assert "INFO quota user none (ESRCH)" in lines
+    assert "INFO quota group none (ESRCH)" in lines
+    assert any(l.startswith("INFO bash ") for l in lines)
+    assert any(l.startswith("INFO filesystem free ") for l in lines)
+    assert any(l.startswith("INFO effective free ") for l in lines)
+    assert os.listdir(box / ".pn-incoming") == []          # no .probe-* left
+
+
+def test_probe_reports_the_effective_quota_figure(box, tmp_path):
+    lines = run("probe", box, python=write_stub(
+        tmp_path, q("Q user ok 100 0 24 0 0 1", "Q group errno ESRCH")))
+    assert lines[-1] == "OFFLOAD_OK"
+    assert "INFO quota user limit 102400 used 24" in lines
+    assert "INFO effective free 102376" in lines
+
+
+def test_probe_fails_closed_on_an_unreadable_quota(box, tmp_path):
+    lines = run("probe", box, python=write_stub(
+        tmp_path, q("Q user errno EPERM", "Q group errno ESRCH")))
+    assert len(lines) == 1
+    assert lines[0].startswith("OFFLOAD_ERR quota user: cannot read it (EPERM")
+    assert os.listdir(box / ".pn-incoming") == []
+
+
+def test_probe_warns_about_an_inode_limit_and_still_passes(box, tmp_path):
+    lines = run("probe", box, python=write_stub(
+        tmp_path, q("Q user ok 0 0 5 100 200 7", "Q group errno ESRCH")))
+    assert lines[-1] == "OFFLOAD_OK"
+    assert any(l.startswith("WARN quota user has an inode limit") for l in lines)
+
+
+def test_probe_needs_the_root_to_exist(box):
+    assert run("probe", box / "missing")[-1].startswith("OFFLOAD_ERR")
+
+
+def test_concurrent_probes_all_pass_and_leave_nothing(box):
+    # Review Focus 1: on a jailshell box every ssh session is PID 1 in its own
+    # namespace, so stacks sharing a box probe with the SAME $$. The scratch
+    # name must not rely on it.
+    results = [None] * 6
+
+    def one(i):
+        results[i] = run("probe", box)[-1]
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert results == ["OFFLOAD_OK"] * 6
+    assert os.listdir(box / ".pn-incoming") == []
