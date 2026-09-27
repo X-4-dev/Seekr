@@ -23,10 +23,18 @@ inc="$root/.pn-incoming"
 # "BASE (2)" ... "BASE (MAX_SUFFIX)". mkdir is the exclusive reservation, so two
 # stacks finalising into one shared box can never pick the same name.
 reserve() {
-    local base="$1" cand="$1" n=2
+    local base="$1" cand="$1" n=2 try
     while :; do
-        mkdir -p -- "${cand%/*}" 2>/dev/null
-        if mkdir -- "$cand" 2>/dev/null; then printf '%s\n' "$cand"; return 0; fi
+        for try in 1 2 3; do
+            mkdir -p -- "${cand%/*}" 2>/dev/null
+            if mkdir -- "$cand" 2>/dev/null; then printf '%s\n' "$cand"; return 0; fi
+            # TAKEN: move on to the next suffix. NOT taken: the parent vanished
+            # between the two mkdirs -- PN's empty-directory sweep removes an
+            # artist folder that is still empty -- so the SAME name is retried,
+            # never a spurious " (2)".
+            [ -e "$cand" ] && break
+        done
+        [ -e "$cand" ] || return 1
         [ "$n" -gt "$MAX_SUFFIX" ] && return 1
         cand="$base ($n)"
         n=$((n + 1))
@@ -45,6 +53,18 @@ place() {
 }
 
 has_files() { [ -n "$(find "$1" -mindepth 1 -maxdepth 1 -type f -print -quit)" ]; }
+
+# is_album DIR: DIR is one album, not an artist folder of albums. It directly
+# holds audio (PN's own test: an album is a directory holding tracks), or it
+# holds files and no subdirectories. A loose artist.jpg or .DS_Store beside
+# album folders does not make it one album. Soularr's offload._is_album is the
+# same rule; the extensions are beets_import._AUDIO_EXTENSIONS.
+AUDIO_RE='.*\.(flac|mp3|m4a|aac|alac|ogg|oga|opus|wav|wma|ape|wv|aiff|aif|mpc|dsf)'
+is_album() {
+    [ -n "$(find "$1" -mindepth 1 -maxdepth 1 -type f -regextype posix-extended \
+            -iregex "$AUDIO_RE" -print -quit)" ] && return 0
+    has_files "$1" && [ -z "$(find "$1" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]
+}
 
 # --- capacity (spec 2026-09-27 §4) -------------------------------------------
 # A hosting account's real limit is a filesystem QUOTA, which df and SFTP statvfs
@@ -256,14 +276,25 @@ case "$cmd" in
     [ -d "$d" ] || err "nothing to finalize for $oid"
     while IFS= read -r -d '' unitdir; do
         unit="${unitdir##*/}"
-        if has_files "$unitdir"; then
-            # Audio directly in the unit: the unit IS the album.
+        if is_album "$unitdir"; then
+            # The unit IS the album.
             place "$unitdir" "$root/$unit" || err "cannot place $unit"
         else
             while IFS= read -r -d '' albumdir; do
                 album="${albumdir##*/}"
                 place "$albumdir" "$root/$unit/$album" || err "cannot place $unit/$album"
             done < <(find "$unitdir" -mindepth 1 -maxdepth 1 -type d -print0)
+            # Loose files beside the albums belong to the artist folder: desktop
+            # junk is dropped, anything else (artist.jpg) joins the box's own
+            # artist folder, a clash kept as a numbered backup, never overwritten.
+            while IFS= read -r -d '' f; do
+                case "${f##*/}" in
+                  .DS_Store|._*|Thumbs.db|desktop.ini) rm -f -- "$f"; continue ;;
+                esac
+                mkdir -p -- "$root/$unit" \
+                    && mv -f --backup=numbered -- "$f" "$root/$unit/" \
+                    || err "cannot place $unit/${f##*/}"
+            done < <(find "$unitdir" -mindepth 1 -maxdepth 1 ! -type d -print0)
             rmdir -- "$unitdir" 2>/dev/null || err "$unit still holds entries after its albums moved"
         fi
     done < <(find "$d" -mindepth 1 -maxdepth 1 -type d -print0)
@@ -303,7 +334,7 @@ case "$cmd" in
   held)
     albums=0; bytes=0
     while IFS= read -r -d '' u; do
-        if [ -d "$u" ] && ! has_files "$u"; then
+        if [ -d "$u" ] && ! is_album "$u"; then
             c="$(find "$u" -mindepth 1 -maxdepth 1 -type d -printf . | wc -c)"
             albums=$((albums + c))
         else

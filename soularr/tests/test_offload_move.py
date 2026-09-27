@@ -172,3 +172,108 @@ def test_a_unit_pn_emptied_before_the_claim_is_gone_not_stuck(stack):
     assert offload.move_unit(box, unit, _never) == "gone"
     assert box.calls == []
     assert os.listdir(offload.offload_dir()) == []
+
+
+# --- review minors (2026-09-27) -----------------------------------------------
+def test_a_failed_put_back_is_stuck_and_on_the_panel(stack, monkeypatch):
+    # Minor 2: a put-back that fails must not escape as "pass failed" with
+    # nothing on the panel. The unit stays claimed (whole) for the operator.
+    unit = _album(stack, "Artist", "Album", b"precious")
+    real_rename = os.rename
+
+    def rename(a, b):
+        if offload.OFFLOAD_DIR in str(a):          # the put-back, not the claim
+            raise OSError("read-only file system")
+        return real_rename(a, b)
+
+    monkeypatch.setattr(offload.os, "rename", rename)
+    box = FakeBox(str(stack / "box"), fail={"copy"})
+    assert offload.move_unit(box, unit, _never) == "stuck"
+    st = offload.status_fields()["offload"]
+    assert st["state"] == "stuck"
+    assert "Artist" in st["detail"] and "put it back" in st["detail"]
+    oid = offload.unit_id("Artist")
+    assert (stack / "completed" / ".pn-offload" / oid / "Artist" / "Album" / "01.flac").read_bytes() == b"precious"
+
+
+def test_a_kill_before_the_state_file_leaves_no_claim_dir(stack, monkeypatch):
+    # Minor 3: the state file is written BEFORE the claim dir exists, so a kill
+    # between the two can never leave a directory reconcile cannot account for.
+    unit = _album(stack, "Artist", "Album")
+
+    def killed(*a, **kw):
+        raise KeyboardInterrupt("SIGKILL stand-in")
+    monkeypatch.setattr(offload, "_write_state", killed)
+    with pytest.raises(KeyboardInterrupt):
+        offload.claim(unit)
+    leftovers = os.listdir(offload.offload_dir()) if os.path.isdir(offload.offload_dir()) else []
+    assert leftovers == []
+    assert (stack / "completed" / "Artist" / "Album" / "01.flac").exists()
+
+
+def test_a_claim_never_overwrites_an_existing_state_file(stack):
+    # Minor 6: a same-named unit published while an earlier claim of that name
+    # is still stuck in `finalizing` must not replace the record of that claim.
+    unit = _album(stack, "Artist", "Album")
+    oid = offload.unit_id("Artist")
+    state = stack / "completed" / ".pn-offload" / f"{oid}.json"
+    state.parent.mkdir()
+    state.write_text('{"id": "%s", "unit": "Artist", "phase": "finalizing"}' % oid)
+    assert offload.claim(unit) is None
+    assert '"finalizing"' in state.read_text()
+    assert (stack / "completed" / "Artist" / "Album" / "01.flac").exists()
+
+
+def test_a_name_that_is_not_valid_utf8_has_a_stable_id(s):
+    # Minor 4: os.listdir hands such a name back with surrogate escapes, and a
+    # plain .encode("utf-8") raised on it -- aborting every pass.
+    s.worker_name = "stack1"
+    raw = b"Caf\xe9".decode("utf-8", "surrogateescape")
+    assert offload.unit_id(raw) == offload.unit_id(raw)
+    assert offload.unit_id(raw) != offload.unit_id("Café")
+
+
+@pytest.mark.skipif(os.name == "nt",
+                    reason="a non-UTF-8 file name needs a POSIX filesystem")
+def test_a_unit_named_in_latin1_is_offloaded(stack):
+    d = os.path.join(os.fsencode(str(stack / "completed")), b"Caf\xe9", b"Album")
+    os.makedirs(d)
+    with open(os.path.join(d, b"01.flac"), "wb") as fh:
+        fh.write(b"audio")
+    unit = offload.list_units(str(stack / "completed"))[0]
+    assert offload.move_unit(FakeBox(str(stack / "box")), unit, _never) == "moved"
+
+
+def test_a_put_back_merges_by_album_despite_loose_artist_files(stack):
+    # Minor 5: artist.jpg or .DS_Store beside the albums does not make the
+    # artist folder ONE album. Put back onto a name published meanwhile, it
+    # still merges album by album instead of landing as "Artist (2)".
+    unit = _album(stack, "Artist", "Album", b"mine")
+    (stack / "completed" / "Artist" / "artist.jpg").write_bytes(b"img")
+    (stack / "completed" / "Artist" / ".DS_Store").write_bytes(b"junk")
+    unit = offload.list_units(str(stack / "completed"))[0]
+
+    def publish_same_artist():
+        d = stack / "completed" / "Artist" / "Other"
+        d.mkdir(parents=True)
+        (d / "01.flac").write_bytes(b"other")
+
+    box = FakeBox(str(stack / "box"), fail={"copy"}, on_copy=publish_same_artist)
+    assert offload.move_unit(box, unit, _never) == "restored"
+    art = stack / "completed" / "Artist"
+    assert (art / "Album" / "01.flac").read_bytes() == b"mine"
+    assert (art / "Other" / "01.flac").read_bytes() == b"other"
+    assert (art / "artist.jpg").read_bytes() == b"img"
+    assert not (stack / "completed" / "Artist (2)").exists()
+
+
+def test_a_claim_is_skipped_when_the_space_came_back_while_waiting(stack):
+    # Minor 7: the claim can wait on the beets lock; if space was freed
+    # meanwhile, the unit must not be claimed at all.
+    unit = _album(stack, "Artist", "Album")
+    box = FakeBox(str(stack / "box"))
+    assert offload.move_unit(box, unit, _never, still_needed=lambda: False) == "not_needed"
+    assert box.calls == []
+    assert (stack / "completed" / "Artist" / "Album" / "01.flac").exists()
+    if os.path.isdir(offload.offload_dir()):
+        assert os.listdir(offload.offload_dir()) == []

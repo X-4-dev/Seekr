@@ -32,7 +32,7 @@ import soularr
 from soularr import diskguard
 # Imported, not re-implemented: the claim rename and Soularr's own publish into
 # processed_dir must be mutually exclusive, and publish holds exactly this lock.
-from soularr.beets_import import _beets_lock
+from soularr.beets_import import _beets_lock, _is_audio
 from soularr.persistence import _atomic_write
 
 logger = logging.getLogger("soularr")
@@ -402,7 +402,9 @@ def unit_id(name):
     """<worker_name>+<12 hex>. Derived from the unit NAME so a retry of the same
     unit resumes into the same incoming dir. '+' is the separator because names
     may contain '-' (PN's rule)."""
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    # surrogateescape: os.listdir hands back a name that is not valid UTF-8 with
+    # surrogate escapes, which a strict encode raises on -- every pass, for ever.
+    digest = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:12]
     return f"{soularr.worker_name}+{digest}"
 
 
@@ -440,17 +442,34 @@ def _discard_claim(oid):
         pass
 
 
-def claim(unit):
-    """Rename the unit into .pn-offload/<oid>/. Returns oid, or None if it is
-    already gone (PN, or anything else, took it first). The state file is written
-    BEFORE the rename, so a crash never leaves a claimed unit without one."""
+_NOT_NEEDED = object()
+
+
+def claim(unit, still_needed=None):
+    """Rename the unit into .pn-offload/<oid>/. Returns oid; None if it is
+    already gone (PN, or anything else, took it first) or an unfinished claim of
+    the same name is still there; _NOT_NEEDED if still_needed() says the space
+    came back while this waited for the beets lock.
+
+    The state file is written BEFORE the claim dir exists, and both before the
+    rename, so a crash never leaves a claim dir or a claimed unit without one."""
     oid = unit_id(unit.name)
     parent = os.path.join(offload_dir(), oid)
     with _beets_lock:
+        # Re-checked HERE: the lock may have been held by an import for minutes.
+        if still_needed is not None and not still_needed():
+            return _NOT_NEEDED
         if not os.path.isdir(unit.path):
             return None
-        os.makedirs(parent, exist_ok=True)
+        if os.path.lexists(_state_path(oid)) or os.path.lexists(parent):
+            # A claim of this NAME that is not finished (stuck finalizing, say).
+            # Overwriting its state would lose the record of where it stands.
+            logger.warning("offload: not claiming %s: an unfinished claim of that "
+                           "name (%s) is still in %s", unit.name, oid, offload_dir())
+            return None
+        os.makedirs(offload_dir(), exist_ok=True)
         _write_state(oid, unit.name, "claimed")
+        os.makedirs(parent)
         try:
             os.rename(unit.path, os.path.join(parent, unit.name))
         except FileNotFoundError:
@@ -474,35 +493,63 @@ def _holds_files(path):
     return False
 
 
-def _has_files(path):
-    return any(e.is_file(follow_symlinks=False) for e in os.scandir(path))
+def _is_album(path):
+    """Whether a unit directory IS one album rather than an artist folder of
+    albums: it directly holds audio (PN's own test -- an album is a directory
+    holding tracks), or it holds files and no subdirectories at all. A loose
+    artist.jpg or .DS_Store beside album folders does NOT make it one album.
+    The box-side helper's is_album applies the same rule."""
+    files = dirs = False
+    for e in os.scandir(path):
+        if e.is_dir(follow_symlinks=False):
+            dirs = True
+        elif e.is_file(follow_symlinks=False):
+            if _is_audio(e.name):
+                return True
+            files = True
+    return files and not dirs
 
 
 def restore(oid):
     """Put a claimed unit back into processed_dir. Only ever called before
     finalize began, so the local copy is whole. A name published meanwhile is
-    merged album by album, the same ' (n)' rule Soularr's publish uses."""
+    merged album by album, the same ' (n)' rule Soularr's publish uses.
+
+    True when the claim is gone. False when it could not be put back: it stays
+    claimed, whole, and is shown as stuck (review minor 2) -- never raised into
+    the pass, where it read as "pass failed" with nothing on the panel."""
     st = _read_state(oid)
     if st is None:
         logger.error("offload: cannot restore %s: its state file is unreadable", oid)
-        return
+        _set_status(state="stuck", detail=f"{oid}.json is unreadable; the claim "
+                                           "is left for the operator")
+        return False
     unit = st["unit"]
     claimed = os.path.join(offload_dir(), oid, unit)
     target = os.path.join(soularr.processed_dir, unit)
-    with _beets_lock:
-        if os.path.isdir(claimed):
-            if not os.path.exists(target):
-                os.rename(claimed, target)
-            elif _has_files(claimed):
-                os.rename(claimed, _free_name(target))
-            else:
-                for entry in os.listdir(claimed):
-                    dest = os.path.join(target, entry)
-                    if os.path.exists(dest):
-                        dest = _free_name(dest)
-                    os.rename(os.path.join(claimed, entry), dest)
-                os.rmdir(claimed)
+    try:
+        with _beets_lock:
+            if os.path.isdir(claimed):
+                if not os.path.exists(target):
+                    os.rename(claimed, target)
+                elif _is_album(claimed):
+                    os.rename(claimed, _free_name(target))
+                else:
+                    for entry in os.listdir(claimed):
+                        dest = os.path.join(target, entry)
+                        if os.path.exists(dest):
+                            dest = _free_name(dest)
+                        os.rename(os.path.join(claimed, entry), dest)
+                    os.rmdir(claimed)
+    except OSError as exc:
+        logger.error("offload: cannot put %s back into %s (%s); it stays claimed, "
+                     "whole, in %s", unit, soularr.processed_dir, exc,
+                     os.path.join(offload_dir(), oid))
+        _set_status(state="stuck",
+                    detail=f"{unit}: cannot put it back into processed_dir ({exc})")
+        return False
     _discard_claim(oid)
+    return True
 
 
 def _delete_local(oid):
@@ -539,8 +586,10 @@ def finish(remote, oid, unit_name):
     return "moved"
 
 
-def move_unit(remote, unit, should_stop):
-    oid = claim(unit)
+def move_unit(remote, unit, should_stop, still_needed=None):
+    oid = claim(unit, still_needed)
+    if oid is _NOT_NEEDED:
+        return "not_needed"
     if oid is None:
         return "gone"
     claimed = os.path.join(offload_dir(), oid, unit.name)
@@ -548,8 +597,7 @@ def move_unit(remote, unit, should_stop):
         # PN emptied it between our listing and our claim (final review I3). An
         # empty unit copies nothing and finalizes nothing -- claimed, it would be
         # stuck for ever. Hand the shell back; PN's sweep removes it.
-        restore(oid)
-        return "gone"
+        return "gone" if restore(oid) else "stuck"
     try:
         _write_state(oid, unit.name, "copying")
         remote.copy(claimed, oid, unit.name, should_stop)
@@ -557,8 +605,7 @@ def move_unit(remote, unit, should_stop):
         # COPY, NOT MOVE: the local unit is still whole, so undo is one rename.
         logger.warning("offload: copying %s failed (%s); returning it to %s",
                        unit.name, exc, soularr.processed_dir)
-        restore(oid)
-        return "restored"
+        return "restored" if restore(oid) else "stuck"
     # Written BEFORE finalize is called: from here on, never restore locally.
     _write_state(oid, unit.name, "finalizing")
     return finish(remote, oid, unit.name)
@@ -614,6 +661,15 @@ def _overflow_acknowledged():
     return soularr.registration.overflow_acknowledged()
 
 
+def _has_joined():
+    return soularr.registration.has_joined()
+
+
+# Not a fault: every startup runs a pass before the first check-in answers.
+# Logged at INFO, not as "offload is OFF" (review minor 1).
+AWAITING_CHECKIN = "waiting for this stack's first check-in with Seekr"
+
+
 def _same_device(a, b):
     return os.stat(a).st_dev == os.stat(b).st_dev
 
@@ -647,6 +703,8 @@ def validate():
         return ("[Offload] host_key_fingerprint does not match any key in "
                 "known_hosts_file; Soularr and PN would pin different machines")
     if not _overflow_acknowledged():
+        if not _has_joined():
+            return AWAITING_CHECKIN
         return ("Seekr has not acknowledged this stack's overflow box at check-in "
                 "(an older Seekr, or this stack has not joined the fleet); PN "
                 "could not see anything moved there")
@@ -669,6 +727,15 @@ def status_fields():
 
 def _stopping():
     return _stop.is_set() or soularr.shutdown_event.is_set()
+
+
+def _space_still_short():
+    """Whether local free space is still below the target. Asked again inside
+    the claim, under the beets lock: an import may have held that lock for
+    minutes and freed the space meanwhile (review minor 7). An unmeasurable
+    disk reads as "no": never claim on a guess."""
+    free = diskguard.disk_free_bytes(soularr.slskd_download_dir)
+    return free is not None and free < target_free_bytes()
 
 
 def run_pass(remote):
@@ -711,7 +778,9 @@ def run_pass(remote):
         if unit is None:
             break
         skip.add(unit.name)
-        outcome = move_unit(remote, unit, _stopping)
+        outcome = move_unit(remote, unit, _stopping, still_needed=_space_still_short)
+        if outcome == "not_needed":
+            break             # the space came back while the claim waited on beets
         if outcome == "moved":
             moved += unit.bytes
             logger.info("offload: moved %s (%.1fGB) to the storage box", unit.name,
@@ -810,7 +879,10 @@ def _work():
         if problem:
             if problem != _invalid_logged[0]:
                 _invalid_logged[0] = problem
-                logger.error("offload is OFF: %s", problem)
+                if problem == AWAITING_CHECKIN:
+                    logger.info("offload: %s; not offloading until it answers", problem)
+                else:
+                    logger.error("offload is OFF: %s", problem)
             _set_status(state="invalid" if configured() else "off", detail=problem)
             # "held", not "refresh": only a HEALTHY refresh arms the immediate
             # re-run on a pause, or an invalid/stuck offloader would ssh to the
@@ -920,11 +992,14 @@ def reconcile(remote):
         if st is None:
             logger.error("offload: %s is unreadable; leaving %s for the operator",
                          name, os.path.join(offload_dir(), oid))
+            _set_status(state="stuck", detail=f"{name} is unreadable; the claim "
+                                              "is left for the operator")
             stuck += 1
             continue
         phase, unit = st.get("phase"), st["unit"]
         if phase in ("claimed", "copying"):
-            restore(oid)
+            if not restore(oid):
+                stuck += 1
         elif phase == "finalizing":
             if remote is None:
                 _set_status(state="stuck",
@@ -944,10 +1019,18 @@ def reconcile(remote):
         else:
             logger.error("offload: %s has unknown phase %r; leaving it", name, phase)
             stuck += 1
-    # A claim directory with no state file cannot come from this module (the
-    # state is written first); name it rather than touch it.
+    # A claim directory with no state file. This module writes the state first,
+    # but an older build made the directory first, so a kill could leave one
+    # EMPTY: nothing to lose, so it is removed (it was logged every pass for
+    # ever). One that holds anything is named, never touched.
     for name in names:
         if not name.endswith(".json") and f"{name}.json" not in names:
-            logger.error("offload: %s has no state file; leaving it for the operator",
-                         os.path.join(offload_dir(), name))
+            path = os.path.join(offload_dir(), name)
+            try:
+                os.rmdir(path)
+                logger.info("offload: removed %s, an empty claim directory with "
+                            "no state file", path)
+            except OSError:
+                logger.error("offload: %s has no state file; leaving it for the "
+                             "operator", path)
     return stuck

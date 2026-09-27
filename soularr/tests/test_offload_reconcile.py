@@ -97,3 +97,31 @@ def test_shutdown_mid_copy_restores_the_unit(stack, s):
     t.join(5)
     assert (stack / "completed" / "Artist" / "Album" / "01.flac").exists()
     assert os.listdir(stack / "completed" / ".pn-offload") == []
+
+
+# --- review minors (2026-09-27) -----------------------------------------------
+def test_an_unreadable_state_file_shows_on_the_panel(stack):
+    # Minor 2: logged AND visible, like any other stuck claim.
+    oid = _leftover(stack, "Artist", "copying")
+    (stack / "completed" / ".pn-offload" / f"{oid}.json").write_text("{torn")
+    offload.reconcile(None)
+    st = offload.status_fields()["offload"]
+    assert st["state"] == "stuck" and f"{oid}.json" in st["detail"]
+
+
+def test_an_empty_claim_dir_with_no_state_is_removed(stack, caplog):
+    # Minor 3: an empty directory with no state file holds nothing to lose; an
+    # older build could leave one on a kill. It was logged every pass for ever.
+    d = stack / "completed" / ".pn-offload" / "stack1+0123456789ab"
+    d.mkdir(parents=True)
+    offload.reconcile(None)
+    assert not d.exists()
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_a_stateless_claim_dir_that_holds_files_is_kept(stack):
+    d = stack / "completed" / ".pn-offload" / "stack1+0123456789ab" / "Artist"
+    d.mkdir(parents=True)
+    (d / "01.flac").write_bytes(b"audio")
+    offload.reconcile(None)
+    assert (d / "01.flac").exists()

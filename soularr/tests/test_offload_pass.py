@@ -411,3 +411,47 @@ def test_a_box_changed_by_a_config_reload_is_probed_again(probing, s, key, value
     assert probing.box.probes == 2
     offload._work()
     assert probing.box.probes == 2                   # latched for the new box
+
+
+def test_a_pass_stops_when_the_space_came_back_during_the_claim(stack, monkeypatch):
+    # Review minor 7: the claim waits on the beets lock; an import that held it
+    # may have freed the space meanwhile. Nothing is claimed, the pass ends.
+    _unit(stack, "A", 100, 1)
+    box = Box(free=10 ** 9, disk=stack.disk)
+
+    class FreesSpace:
+        def __enter__(self):
+            stack.disk["free"] = 10 ** 9            # beets moved things out
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(offload, "_beets_lock", FreesSpace())
+    offload.run_pass(box)
+    assert box.moved == []
+    assert (stack.root / "completed" / "A").exists()
+
+
+def test_no_error_while_the_stack_waits_for_its_first_checkin(valid, monkeypatch, caplog):
+    # Review minor 1: at every startup the offloader ran before the first
+    # check-in answered and logged "offload is OFF: Seekr has not acknowledged"
+    # at ERROR -- the line DEPLOY step 5 tells the operator to look for.
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: False)
+    monkeypatch.setattr(offload, "_has_joined", lambda: False)
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 0)
+    with caplog.at_level(logging.INFO, logger="soularr"):
+        offload._work()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not [r for r in caplog.records if "offload is OFF" in r.getMessage()]
+    assert any("first check-in" in r.getMessage() for r in caplog.records)
+    assert "first check-in" in offload.status_fields()["offload"]["detail"]
+
+
+def test_a_joined_stack_whose_box_seekr_ignored_is_still_an_error(valid, monkeypatch, caplog):
+    # Joined, but Seekr dropped the overflow field (an older Seekr): that IS
+    # the operator's problem, and stays an ERROR.
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: False)
+    monkeypatch.setattr(offload, "_has_joined", lambda: True)
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 0)
+    with caplog.at_level(logging.INFO, logger="soularr"):
+        offload._work()
+    assert any(r.levelno == logging.ERROR and "offload is OFF: Seekr has not acknowledged"
+               in r.getMessage() for r in caplog.records)

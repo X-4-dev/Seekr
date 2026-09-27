@@ -227,6 +227,62 @@ def test_finalize_places_each_album_of_a_nested_unit(box):
     assert run("state", box, "s+1")[0] == "done"
 
 
+def test_loose_artist_files_do_not_make_an_artist_folder_one_album(box):
+    # Review minor 5: an artist.jpg or .DS_Store beside the album folders made
+    # the whole unit "an album" -- placed as "Björk (2)" beside the Björk the
+    # box already held, so PN pulled "Björk (2)/Post" under the wrong artist.
+    mk(str(box / "Björk" / "Homogenic" / "01.flac"), b"old")
+    unit = incoming(box, "s+1", "Björk")
+    mk(str(unit / "Post" / "01.flac"))
+    mk(str(unit / "artist.jpg"), b"img")
+    mk(str(unit / ".DS_Store"), b"junk")
+    lines = run("finalize", box, "s+1")
+    assert lines[-1] == "OFFLOAD_OK", lines
+    assert (box / "Björk" / "Post" / "01.flac").exists()
+    assert (box / "Björk" / "artist.jpg").read_bytes() == b"img"
+    assert not (box / "Björk (2)").exists()
+    assert not (box / "Björk" / ".DS_Store").exists()      # junk is dropped
+
+
+def test_a_loose_artist_file_never_overwrites_the_boxs_own(box):
+    mk(str(box / "Björk" / "artist.jpg"), b"theirs")
+    mk(str(incoming(box, "s+1", "Björk") / "Post" / "01.flac"))
+    mk(str(incoming(box, "s+1", "Björk") / "artist.jpg"), b"mine")
+    assert run("finalize", box, "s+1")[-1] == "OFFLOAD_OK"
+    kept = sorted(p.read_bytes() for p in (box / "Björk").iterdir() if p.is_file())
+    assert kept == [b"mine", b"theirs"]
+
+
+def test_a_unit_of_files_without_audio_or_subfolders_is_still_one_album(box):
+    mk(str(incoming(box, "s+1", "Booklet") / "scan.pdf"), b"pdf")
+    assert run("finalize", box, "s+1")[-1] == "OFFLOAD_OK"
+    assert (box / "Booklet" / "scan.pdf").exists()
+
+
+def test_a_parent_swept_away_mid_reservation_keeps_its_name(box, tmp_path):
+    # Review minor 9: PN's empty-directory sweep can remove the artist folder
+    # reserve() just created, between its `mkdir -p` and the album's `mkdir`.
+    # That failure is not "name taken"; it must retry the SAME name, never
+    # fall through to "Homogenic (2)".
+    hook = tmp_path / "sweep_hook.sh"
+    with open(hook, "w", newline="\n") as fh:
+        fh.write('mkdir() {\n'
+                 '  if [ -z "${_SWEPT:-}" ] && [ "$1" = "--" ] && [ "${2##*/}" = "Homogenic" ]; then\n'
+                 '    _SWEPT=1; command rmdir -- "${2%/*}"\n'
+                 '  fi\n'
+                 '  command mkdir "$@"\n'
+                 '}\n')
+    mk(str(incoming(box, "s+1", "Björk") / "Homogenic" / "01.flac"))
+    _ENV["BASH_ENV"] = bp(hook)
+    try:
+        lines = run("finalize", box, "s+1")
+    finally:
+        _ENV.pop("BASH_ENV")
+    assert lines[-1] == "OFFLOAD_OK", lines
+    assert (box / "Björk" / "Homogenic" / "01.flac").exists()
+    assert not (box / "Björk" / "Homogenic (2)").exists()
+
+
 def test_a_taken_album_name_gets_a_suffix_never_a_merge(box):
     mk(str(box / "Artist" / "Album" / "01.flac"), b"old")
     mk(str(incoming(box, "s+1", "Artist") / "Album" / "01.flac"), b"new")
@@ -313,6 +369,13 @@ def test_held_counts_albums_and_bytes_visible_to_pn(box):
     assert lines[-1] == "OFFLOAD_OK"
     assert "ALBUMS 3" in lines
     assert int([l for l in lines if l.startswith("BYTES ")][0].split()[1]) >= 15
+
+
+def test_held_counts_an_artist_folder_with_loose_files_by_album(box):
+    mk(str(box / "Artist" / "One" / "01.flac"))
+    mk(str(box / "Artist" / "Two" / "01.flac"))
+    mk(str(box / "Artist" / "artist.jpg"))
+    assert "ALBUMS 2" in run("held", box)
 
 
 # --- final review C1/C2: one incoming dir is reused by every claim of a name ---
