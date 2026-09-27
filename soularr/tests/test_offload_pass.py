@@ -455,3 +455,29 @@ def test_a_joined_stack_whose_box_seekr_ignored_is_still_an_error(valid, monkeyp
         offload._work()
     assert any(r.levelno == logging.ERROR and "offload is OFF: Seekr has not acknowledged"
                in r.getMessage() for r in caplog.records)
+
+
+# --- merge review (2026-09-27) ------------------------------------------------
+@pytest.mark.parametrize("key", ["offload_sftp_user", "offload_path",
+                                 "offload_host_key_fingerprint"])
+def test_a_half_filled_section_is_not_declared(valid, key):
+    # Seekr 422s an incomplete declaration and registration treats that as
+    # fatal: an [Offload] still being filled in must not stop the stack.
+    setattr(valid, key, "")
+    assert offload.declaration() is None
+
+
+def test_waiting_for_the_first_checkin_does_not_hold_a_paused_stack(valid, monkeypatch):
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: False)
+    monkeypatch.setattr(offload, "_has_joined", lambda: False)
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 0)
+    offload._work()
+    assert offload._last_kind[0] == "refresh"
+
+
+def test_stuck_claims_while_waiting_for_the_checkin_stay_held(valid, monkeypatch):
+    monkeypatch.setattr(offload, "_overflow_acknowledged", lambda: False)
+    monkeypatch.setattr(offload, "_has_joined", lambda: False)
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 1)
+    offload._work()
+    assert offload._last_kind[0] == "held"

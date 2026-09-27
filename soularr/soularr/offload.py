@@ -553,17 +553,30 @@ def restore(oid):
 
 
 def _delete_local(oid):
-    """Delete a claim whose unit the box holds (phase finalized)."""
+    """Delete a claim whose unit the box holds (phase finalized). False when
+    the local copy is still there: the claim stays finalized and is STUCK, so
+    the pass does not re-arm the immediate re-run and retry it every poll."""
     path = os.path.join(offload_dir(), oid)
     if os.path.isdir(path):
         if not soularr._safe_to_delete(path):
             logger.error("offload: refusing to delete %s", path)
-            return
-        shutil.rmtree(path)
+            _set_status(state="stuck", detail=f"refusing to delete {path}")
+            return False
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            # Raised, this aborted every later pass at reconcile() -- before
+            # validate, the sweep and the figures -- with nothing on the panel.
+            # The state stays "finalized", so the next pass simply retries.
+            logger.error("offload: cannot delete %s (%s); retried next pass",
+                         path, exc)
+            _set_status(state="stuck", detail=f"cannot delete {path} ({exc})")
+            return False
     try:
         os.remove(_state_path(oid))
     except FileNotFoundError:
         pass
+    return True
 
 
 def finish(remote, oid, unit_name):
@@ -577,7 +590,8 @@ def finish(remote, oid, unit_name):
         _set_status(state="stuck", detail=f"{unit_name}: {exc}")
         return "stuck"
     _write_state(oid, unit_name, "finalized")
-    _delete_local(oid)
+    if not _delete_local(oid):
+        return "stuck"        # the box holds it; the next pass retries the delete
     try:
         remote.ack(oid)
     except Exception as exc:                              # noqa: BLE001
@@ -649,6 +663,13 @@ def declaration():
     """What check-in declares to Seekr. Sent whenever a host is configured,
     REGARDLESS of `enabled`, so a retired box keeps being drained by PN."""
     if not configured():
+        return None
+    # A half-filled section is not declared. Seekr answers an incomplete
+    # declaration with a 422, which registration treats as FATAL -- so a
+    # disabled [Offload] still being filled in would stop the whole stack at
+    # the next check-in. validate() names the missing key at ERROR instead.
+    if not (soularr.offload_sftp_user and soularr.offload_path
+            and soularr.offload_host_key_fingerprint):
         return None
     return {"host": soularr.offload_sftp_host,
             "port": int(soularr.offload_sftp_port or 22),
@@ -888,6 +909,12 @@ def _work():
             # re-run on a pause, or an invalid/stuck offloader would ssh to the
             # box on every 5s poll for as long as the stack is paused (review I1).
             _last_kind[0] = "held"
+            if problem == AWAITING_CHECKIN and not stuck:
+                # Not a fault, and nothing here touched the box: let the next
+                # poll after the check-in answers start a pass on a pause,
+                # rather than holding a stack that restarted FULL for a whole
+                # retry_interval.
+                _last_kind[0] = "refresh"
             return
         # A failing probe refuses new MOVES only: the sweep and the held
         # figures below still run, because PN keeps draining a box the stack
@@ -1010,8 +1037,9 @@ def reconcile(remote):
             elif finish(remote, oid, unit) == "stuck":
                 stuck += 1
         elif phase == "finalized":
-            _delete_local(oid)
-            if remote is not None:
+            if not _delete_local(oid):
+                stuck += 1
+            elif remote is not None:
                 try:
                     remote.ack(oid)
                 except Exception:                         # noqa: BLE001
@@ -1026,6 +1054,15 @@ def reconcile(remote):
     for name in names:
         if not name.endswith(".json") and f"{name}.json" not in names:
             path = os.path.join(offload_dir(), name)
+            if name.endswith(".tmp") and os.path.isfile(path):
+                # A temp file _atomic_write left when killed mid-write. Only this
+                # thread writes here, so none is live. Not a claim directory:
+                # rmdir on it failed and was logged as one every pass for ever.
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
             try:
                 os.rmdir(path)
                 logger.info("offload: removed %s, an empty claim directory with "

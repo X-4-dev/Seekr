@@ -125,3 +125,37 @@ def test_a_stateless_claim_dir_that_holds_files_is_kept(stack):
     (d / "01.flac").write_bytes(b"audio")
     offload.reconcile(None)
     assert (d / "01.flac").exists()
+
+
+# --- merge review (2026-09-27) ------------------------------------------------
+def test_a_finalized_leftover_that_cannot_be_deleted_is_stuck_not_fatal(
+        stack, monkeypatch):
+    # rmtree raising used to abort the whole pass at reconcile(); uncounted, it
+    # would re-arm the immediate re-run and re-ack the box on every 5s poll.
+    oid = _leftover(stack, "Artist", "finalized")
+
+    real_rmtree, fail = offload.shutil.rmtree, [True]
+
+    def refuse(path):
+        if fail[0]:
+            raise PermissionError(13, "denied", path)
+        real_rmtree(path)
+    monkeypatch.setattr(offload.shutil, "rmtree", refuse)
+    box = OkBox()
+    assert offload.reconcile(box) == 1
+    assert box.calls == []
+    assert offload._read_state(oid)["phase"] == "finalized"
+    assert offload.status_fields()["offload"]["state"] == "stuck"
+    fail[0] = False
+    assert offload.reconcile(box) == 0
+    assert box.calls == [("ack", oid)]
+
+
+def test_a_leftover_temp_file_is_removed_silently(stack, caplog):
+    d = stack / "completed" / ".pn-offload"
+    d.mkdir()
+    (d / "abc.json.tmp").write_text("{torn")
+    with caplog.at_level("INFO", logger="soularr"):
+        assert offload.reconcile(None) == 0
+    assert os.listdir(d) == []
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
