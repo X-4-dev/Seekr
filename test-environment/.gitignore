@@ -91,6 +91,15 @@ media/music_download/*
 media/beets_staging/
 media2/beets_staging/
 
+# slskd's incomplete files (in the media mount since 2026-09-27, as on prod) and the
+# albums discard_weak files away (config.ini discard_dir). Both audio, both created at
+# runtime by prepare-env.sh, so ignore the whole directories.
+media/slskd_incomplete/
+media2/slskd_incomplete/
+media/discarded/
+media2/discarded/
+media2/_orphans/
+
 # Somewhere to park a stale download rather than delete it while working out
 # whether it is a real one (see the mtime trap in the fleet notes). Audio.
 media/_orphans/

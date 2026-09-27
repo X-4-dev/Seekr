@@ -11,15 +11,20 @@ the download-failure and import paths the claim lifecycle hangs off.
 Runs INSIDE the seekr container:
     docker compose exec -T seekr python < unown-popular.py
 """
+import os
 import sqlite3
 
+# Not Gorillaz: every Gorillaz search returns 0 responses in ~18s (2026-09-27, the
+# name looks filtered by the Soulseek server's excluded phrases), so its albums
+# could only ever be misses.
 ARTISTS = [
     "Pink Floyd", "The Beatles", "Radiohead", "Daft Punk", "Nirvana",
     "Metallica", "Led Zeppelin", "David Bowie", "Fleetwood Mac",
     "Michael Jackson", "Queen", "The Rolling Stones", "Oasis", "Portishead",
-    "Massive Attack", "Beastie Boys", "The Prodigy", "Gorillaz",
+    "Massive Attack", "Beastie Boys", "The Prodigy",
 ]
-PER_ARTIST = 4
+# docker compose exec -e PER_ARTIST=2 -T seekr python < unown-popular.py
+PER_ARTIST = int(os.environ.get("PER_ARTIST", "4"))
 
 # SEEKR_DB_PATH, not /data/seekr.db -- /data holds a stale copy and a
 # seed backup, and writing there changes nothing the running Seekr reads.

@@ -63,7 +63,7 @@ for entry in $STACKS; do
     echo "==> Preparing $MEDIA/ for uid 1000"
     MSYS_NO_PATHCONV=1 docker run --rm -v "$HERE/$MEDIA:/media"         --user 0:0 --entrypoint sh "$IMAGE" -c '
 set -e
-for d in slskd_downloads completed to_review duplicates; do
+for d in slskd_downloads slskd_incomplete completed to_review duplicates discarded; do
     mkdir -p "/media/$d"
     chown 1000:1000 "/media/$d" 2>/dev/null || true
     chmod 0775 "/media/$d" 2>/dev/null || true
@@ -80,7 +80,7 @@ done
 '
     MSYS_NO_PATHCONV=1 docker run --rm -v "$HERE/$MEDIA:/media"         --user 1000:1000 --entrypoint sh "$IMAGE" -c '
 fail=0
-for d in slskd_downloads completed to_review duplicates; do
+for d in slskd_downloads slskd_incomplete completed to_review duplicates discarded; do
     if touch "/media/$d/.writetest" 2>/dev/null; then
         rm -f "/media/$d/.writetest"
         echo "    ok       /media/$d"

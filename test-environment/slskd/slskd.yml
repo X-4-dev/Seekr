@@ -11,9 +11,9 @@ web:
         key: example-slskd-api-key-for-local-testing
         cidr: 0.0.0.0/0,::/0
 soulseek:
-  username: my_test_user1984
-  # Quoted: a leading '*' is a YAML alias reference, which fails to parse.
-  password: 'test-password'
+  # No username/password here: the account comes from .env (SLSKD1_SLSK_*) and
+  # start-test-env.sh rotates it every run. slskd reads this file AFTER the
+  # environment, so a username here would override the rotated one.
 
   connection:
     timeout:

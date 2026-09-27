@@ -14,26 +14,48 @@ name: seekr-profile
 
 services:
   # --------------------------------------------------------------------------
-  # slskd — Soulseek daemon. Reuses the real test Soulseek account + api key in
-  # slskd/slskd.yml. Internal-only: no host port publish (WinNAT reserved ranges
-  # + an existing slskd on this host make host binds fail). Soularr reaches it at
+  # slskd — Soulseek daemon. The api key is in slskd/slskd.yml; the Soulseek
+  # account comes from .env (SLSKD1_SLSK_*), which start-test-env.sh rotates to
+  # a fresh disposable username every run: Soulseek is P2P, and a test account
+  # that downloads without sharing gets blocked by peers. slskd loads the YAML
+  # AFTER the environment, so slskd.yml must NOT carry soulseek.username or
+  # soulseek.password -- they would win over the rotated ones.
+  #
+  # Image: the perf fork (Projects/slskd, what production runs), about a third of
+  # stock slskd's CPU. SLSKD_IMAGE in .env overrides it, e.g. with a locally built
+  # image or slskd/slskd:latest for a stock comparison.
+  #
+  # Storage, both learned the hard way on this Docker Desktop box:
+  #   /app/data (slskd's SQLite databases) is a NAMED VOLUME. On the Windows
+  #     bind mount, two stacks under Soularr load reported "database is locked"
+  #     hundreds of times per 10 minutes (30 s timeouts, API 500s, failed
+  #     enqueues and searches) on stock and fork alike; on a volume, none.
+  #   Downloads and incomplete files live in the stack's ONE media mount, as on
+  #     prod, so slskd's final move is a rename, not a cross-mount copy (which
+  #     left files "not whole" for minutes after slskd reported them done).
+  #
+  # Internal-only: no host port publish (WinNAT reserved ranges + an existing
+  # slskd on this host make host binds fail). Soularr reaches it at
   # http://slskd:5030 over profile-net; inspect via `docker exec slskd ...`.
   # --------------------------------------------------------------------------
   slskd:
-    image: slskd/slskd:latest
+    image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
     container_name: slskd
     hostname: slskd
     environment:
       - TZ=Etc/UTC
       - SLSKD_REMOTE_CONFIGURATION=true
-      - SLSKD_DOWNLOADS_DIR=/app/downloads
-      - SLSKD_INCOMPLETE_DIR=/app/incomplete
+      - SLSKD_DOWNLOADS_DIR=/media/slskd_downloads
+      - SLSKD_INCOMPLETE_DIR=/media/slskd_incomplete
       - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
+      - SLSKD_SLSK_USERNAME=${SLSKD1_SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSKD1_SLSK_PASSWORD:-}
     user: "1000:1000"
+    stop_grace_period: 60s
     volumes:
       - ./slskd:/app:rw
-      - ./media/slskd_downloads:/app/downloads
-      - ./slskd/incomplete:/app/incomplete
+      - slskd1-data:/app/data
+      - ./media:/media
     restart: unless-stopped
     networks:
       - profile-net
@@ -88,13 +110,11 @@ services:
       # Single parent mount so download_dir/processed_dir/needs_review_dir all live
       # under ONE mount point — moves between them become intra-mount renames instead
       # of cross-mount (EXDEV) copy+delete. Mirrors the recommended prod layout.
+      # slskd's incomplete dir is media/slskd_incomplete, inside this same mount,
+      # so [Slskd] incomplete_dir = /media/slskd_incomplete and the reaper can
+      # sweep the empty <peer>/<folder> directories slskd never removes.
       - ./media:/media
       - ./soularr:/data
-      # slskd's incomplete dir, read-write and pointed at the SAME host directory
-      # slskd gets as /app/incomplete. slskd never removes the <peer>/<folder>
-      # directories it makes here, so the reaper sweeps the empty ones — see
-      # [Slskd] incomplete_dir. Without this mount that sweep is a no-op.
-      - ./slskd/incomplete:/incomplete
     depends_on:
       - slskd
       - seekr
@@ -118,29 +138,29 @@ services:
   # PN pipeline to gather.
   #
   # SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD are slskd's environment names for
-  # soulseek.username / soulseek.password. VERIFY the login in the log after
-  # first boot; if slskd does not log in as the second account, put the
-  # credentials in slskd2/slskd.yml's soulseek: block instead. Do not leave it
-  # half-configured — slskd runs happily while logged out, and every search
+  # soulseek.username / soulseek.password, rotated per run like stack 1's (see
+  # the slskd service for that, the image and the storage layout). VERIFY the
+  # login in the log: slskd runs happily while logged out, and every search
   # simply returns nothing, which reads as "the fleet found no matches".
   # --------------------------------------------------------------------------
   slskd2:
-    image: slskd/slskd:latest
+    image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
     container_name: slskd2
     hostname: slskd2
     environment:
       - TZ=Etc/UTC
       - SLSKD_REMOTE_CONFIGURATION=true
-      - SLSKD_DOWNLOADS_DIR=/app/downloads
-      - SLSKD_INCOMPLETE_DIR=/app/incomplete
+      - SLSKD_DOWNLOADS_DIR=/media/slskd_downloads
+      - SLSKD_INCOMPLETE_DIR=/media/slskd_incomplete
       - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
       - SLSKD_SLSK_USERNAME=${SLSKD2_SLSK_USERNAME:-}
       - SLSKD_SLSK_PASSWORD=${SLSKD2_SLSK_PASSWORD:-}
     user: "1000:1000"
+    stop_grace_period: 60s
     volumes:
       - ./slskd2:/app:rw
-      - ./media2/slskd_downloads:/app/downloads
-      - ./slskd2/incomplete:/app/incomplete
+      - slskd2-data:/app/data
+      - ./media2:/media
     restart: unless-stopped
     networks:
       - profile-net
@@ -177,10 +197,10 @@ services:
       - "127.0.0.1:8266:8265"
     stop_grace_period: 60s
     volumes:
+      # This stack's slskd incomplete dir is media2/slskd_incomplete, inside this
+      # mount; see the note on soularr's.
       - ./media2:/media
       - ./soularr2:/data
-      # This stack's own slskd incomplete dir; see the note on soularr's mount.
-      - ./slskd2/incomplete:/incomplete
     depends_on:
       - slskd2
       - seekr
@@ -258,7 +278,6 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 2g
     pids_limit: 512
     cpus: 2.0
     networks:
@@ -277,3 +296,11 @@ volumes:
   seekr-profile-db:
     external: true
     name: seekr-profile-db
+  # slskd's SQLite databases, one volume per stack (see the slskd service).
+  # Disposable: start-test-env.sh recreates them every run, because a new
+  # Soulseek account must not inherit the last run's queued transfers -- slskd
+  # re-requests those on start, under new ids, with nothing tracking them.
+  slskd1-data:
+    name: slskd1-data
+  slskd2-data:
+    name: slskd2-data

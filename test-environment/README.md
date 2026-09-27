@@ -19,6 +19,47 @@ against the real prod server (a different host).
 
 ---
 
+## 0. Start here
+
+```bash
+./start-test-env.sh                 # clean start for an end-to-end drive (see --help)
+./sweep-output.sh --loop 300 &      # keep the disk from filling while it runs
+docker compose stop -t 90 soularr soularr2 && docker compose stop slskd slskd2   # end the drive
+```
+
+`start-test-env.sh` does the whole routine every time: checks the slskd image reports a real
+version, stops both download stacks, clears their download/incomplete/staging/output trees,
+Soularr's journals and slskd's database volumes, gives each slskd a **new disposable Soulseek
+account** (Soulseek is P2P: an account that downloads without sharing gets blocked by peers),
+starts Seekr (seeding its volume if missing), wants 4 albums each by household-name artists and
+removes those albums from both beets libraries so they are processed end to end, then starts
+both slskd, waits for their logins, and starts both Soularr.
+
+**This box is small** (2 vCPU, 6 GB RAM with 3 GB given to Docker, an 80 GB disk that is
+usually 75-90% full), and three rules follow from it:
+
+1. **Downloads fill the disk in about an hour.** Run `sweep-output.sh`, stop the stacks when
+   you are done, and restart with `start-test-env.sh` (which clears the download trees)
+   rather than letting them accumulate. The stacks download **MP3 only, at any bitrate**
+   (`allowed_filetypes` in `soularr*/config.ini`, which documents production's FLAC list;
+   test downloads are throwaway, so only their size matters):
+   switch to FLAC only for work that needs it.
+2. **SQLite databases go on named volumes, never on the Windows bind mounts.** Seekr's
+   (`seekr-profile-db`) and slskd's (`slskd1-data`, `slskd2-data`) do. On a bind mount, slskd
+   under Soularr load reported *database is locked* hundreds of times per 10 minutes
+   (failed enqueues, API 500s); on a volume, never. Never open a container's database from
+   Windows either.
+3. **Leave no crud.** Delete what you create outside the repo's own trees when you are done:
+   scratchpads and files under `%TEMP%`, database copies, backups, git worktrees, images
+   and build cache you built for one experiment (`docker builder prune`).
+
+The download stacks run the **perf slskd fork** (`C:\Users\Administrator\Projects\slskd`,
+`registry.example/slskd:perf3`), as production does: about a third of stock slskd's CPU.
+`SLSKD_IMAGE` in `.env` overrides the image. Downloads and incomplete files live in each
+stack's one media mount (`media/`, `media2/`), as on production.
+
+---
+
 ## 1. What the three services are
 
 If you've never seen this pipeline, here is the whole thing in one picture:
@@ -33,7 +74,7 @@ If you've never seen this pipeline, here is the whole thing in one picture:
 |---------|-----------|--------------------|
 | **Seekr** | This repo. A self-hosted music-library manager with a Lidarr-compatible API. Holds a catalogue of ~1.27M albums, each flagged `owned` / `monitored` / `wanted`. | The **source of truth for what to download**. Serves the "wanted but missing" album list to Soularr, and reads Soularr's live stats back into its downloader panel. |
 | **Soularr** | A bridge daemon (built from `../soularr`). | The **orchestrator**. Pulls the wanted list from Seekr, turns each album into Soulseek searches, picks the best peer/file matches, drives the downloads through slskd, then tags/imports finished albums. |
-| **slskd** | The [Soulseek daemon](https://github.com/slskd/slskd) (`slskd/slskd:latest`). | The **transport**. Logs into the Soulseek P2P network with a real test account and does the actual searching and file transfers. |
+| **slskd** | The [Soulseek daemon](https://github.com/slskd/slskd), as the perf fork (`registry.example/slskd:perf3`, see [§0](#0-start-here)). | The **transport**. Logs into the Soulseek P2P network with a disposable test account and does the actual searching and file transfers. |
 
 **The integration contract** (all pre-wired in the config here):
 
@@ -172,13 +213,13 @@ Everything runs on this Windows dev box; the notes below reflect that.
 3. **The real Seekr database** at `../data/seekr.db` (i.e. `<repo>/data/seekr.db`). This
    is the operator's ~1.3 GB, 1.27M-album library and is the seed for this env. It is
    **not** in git — you must already have it on the box. Without it, `seed-db.sh` aborts.
-4. **Disk space** — the seeded DB volume is ~1.3 GB, container images a few GB, and
-   downloaded audio grows `media/` without bound while the stack runs.
+4. **Disk space** — the seeded DB volume is ~3.7 GB, container images a few GB, and
+   downloaded audio grows `media/` without bound while the stack runs (see [§0](#0-start-here)).
 5. **Outbound internet** — slskd must reach the Soulseek network.
 
 You do **not** need a separate Seekr/Soularr image from any registry: this stack **builds
 both from your local source** (`Dockerfile` at the repo root for Seekr, `../soularr/Dockerfile`
-for Soularr) and pulls only `slskd/slskd:latest`. "Latest Seekr/Soularr" therefore means
+for Soularr) and pulls only the slskd image (`SLSKD_IMAGE`, default `registry.example/slskd:perf3`). "Latest Seekr/Soularr" therefore means
 *your current working tree*, which is exactly what makes this usable for build-testing.
 
 ---
@@ -386,6 +427,9 @@ design ([delta #2](#production-fidelity-deltas)).
 ---
 
 ## 5. Everyday use
+
+For a drive, use `./start-test-env.sh` ([§0](#0-start-here)); the commands below are for
+working on a running stack.
 
 ```bash
 docker compose up -d --build        # (re)build and (re)start; rebuilds changed source
@@ -895,10 +939,12 @@ Already points `[Seekr] host_url` at `http://seekr:8000`, `[Slskd] host_url` at
 transfer dirs (`download_dir`, `processed_dir`, `needs_review_dir`) all point at subdirs of the
 single `/media` mount — see [delta #8](#production-fidelity-deltas) for why that matters.
 
-### `slskd/slskd.yml` — real test Soulseek account
+### `slskd/slskd.yml` — slskd settings, no Soulseek account
 
-Soulseek user `my_test_user1984`; an API key Soularr authenticates with; download slots 100 /
-upload slots 5. Reused as-is.
+An API key Soularr authenticates with; download slots 100 / upload slots 5. The Soulseek
+account is NOT here: it comes from `.env` (`SLSKD1_SLSK_*`, `SLSKD2_SLSK_*`), which
+`start-test-env.sh` rotates every run. slskd reads this file after the environment, so a
+`soulseek.username` here would override the rotated one.
 
 ---
 
@@ -1332,7 +1378,8 @@ these manually. Items 1–3 are forced by this Windows test box.
    disabled (403). Add a `[WebUI] api_key` + a matching `SOULARR_API_KEY` on the seekr service
    if you need to exercise control from the Seekr UI. Confirm against prod.
 7. **Resource limits** — only Seekr's prod limits are visible in the repo (`docker-compose.yaml`:
-   mem 2g / pids 512 / cpus 2.0), replicated here. slskd/soularr limits, `TZ`, and
+   pids 512 / cpus 2.0), replicated here. Its `mem 2g` is NOT: the operator removed that limit
+   from production long ago (Seekr uses ~650 MB there). slskd/soularr limits, `TZ`, and
    `SCRIPT_INTERVAL` are replicated from repo prod-intent files — confirm against the real prod
    soularr/slskd compose.
 8. **Transfer dirs on a SINGLE parent mount** — soularr mounts `./media` once and `config.ini`
