@@ -136,7 +136,8 @@ def smoke(pw) -> None:
 
 
 def layout(pw) -> None:
-    print("\nlayout  a bar the width of the content, a mini card, real icons")
+    print("\nlayout  a centred bar narrower than the content, a mini card, "
+          "real icons")
     b = browser(pw)
     ctx, page = fresh(b, viewport={"width": 1920, "height": 1000})
     check("album 1 plays", play_album(page, DUMMY) == "ok")
@@ -161,10 +162,24 @@ def layout(pw) -> None:
       document.getElementById('player-icon-play').hasAttribute('hidden')"""))
 
     box = page.locator("#player").bounding_box()
-    check("the full bar is capped to the content width",
-          box["width"] <= 1082, f"width={box['width']}")
+    # 56rem, not the content column's 1080px: at full width most of the bar
+    # was empty space.
+    check("the full bar is capped at 56rem",
+          box["width"] <= 898, f"width={box['width']}")
     check("...and centred", abs(box["x"] - (1920 - box["width"]) / 2) < 2,
           f"x={box['x']}")
+
+    # Between the phone layout and 56rem the seek column was squeezed until
+    # its end time ran under the volume slider.
+    page.set_viewport_size({"width": 700, "height": 1000})
+    page.wait_for_timeout(300)
+    gap = page.evaluate("""() =>
+      document.querySelector('.player__right').getBoundingClientRect().left -
+      document.getElementById('player-duration').getBoundingClientRect().right""")
+    check("at 700px the seek bar's end time clears the controls beside it",
+          gap >= 0, f"gap={gap}")
+    page.set_viewport_size({"width": 1920, "height": 1000})
+    page.wait_for_timeout(300)
 
     if page.locator("#player-mode").count() == 0:
         check("minimise switches to the card", False, "no #player-mode")
@@ -925,7 +940,15 @@ _ROW = """(i) => {
   const art = q('.player__queue-art');
   return {
     title: q('.player__queue-title') ? q('.player__queue-title').textContent : null,
-    sub: q('.player__queue-sub') ? q('.player__queue-sub').textContent : null,
+    artist: q('.player__queue-artist') ? q('.player__queue-artist').textContent : null,
+    album: q('.player__queue-album') ? q('.player__queue-album').textContent : null,
+    // All three on one line: one row of text, not a title over a subline.
+    oneLine: (() => {
+      const tops = ['.player__queue-title', '.player__queue-artist',
+                    '.player__queue-album'].map(s => q(s))
+        .filter(Boolean).map(n => Math.round(n.getBoundingClientRect().top));
+      return tops.length === 3 && Math.max(...tops) - Math.min(...tops) <= 3;
+    })(),
     time: q('.player__queue-time') ? q('.player__queue-time').textContent : null,
     art: art ? getComputedStyle(art).backgroundImage : null,
     on: li.classList.contains('on'),
@@ -950,7 +973,9 @@ def queue(pw) -> None:
     check("a row shows the track title",
           bool(row) and row["title"] == "Sour Times", str(row))
     check("...the artist and album",
-          bool(row) and row["sub"] == "Portishead · Dummy", str(row))
+          bool(row) and row["artist"] == "Portishead"
+          and row["album"] == "Dummy", str(row))
+    check("...all on one line", bool(row) and row["oneLine"], str(row))
     check("...the duration", bool(row) and row["time"] == "0:30", str(row))
     check("...and the album's cover",
           bool(row) and "/ui/art/album/1" in (row["art"] or ""), str(row))
@@ -959,15 +984,21 @@ def queue(pw) -> None:
           bool(first) and first["on"] and not row["on"])
 
     # An entry the track index has not reached: no duration, no artist. It
-    # must not read "0:00", and the second line must not start with " · ".
+    # must not read "0:00", and the artist column is simply empty.
     page.evaluate("""() => seekrPlayer.enqueue([{albumId: 1,
       path: 'synthetic-x.wav', title: 'Untagged', album: 'Synthetic'}])""")
     page.wait_for_timeout(300)
     bare = page.evaluate(_ROW, 3)
     check("an unindexed entry shows no duration",
           bool(bare) and bare["time"] == "", str(bare))
-    check("...and just the album on the second line",
-          bool(bare) and bare["sub"] == "Synthetic", str(bare))
+    check("...and just the album",
+          bool(bare) and bare["artist"] == "" and bare["album"] == "Synthetic",
+          str(bare))
+    cols = page.evaluate("""() => [...document.querySelectorAll(
+        '#player-queue > li .player__queue-album')].slice(0, 4)
+        .map(n => Math.round(n.getBoundingClientRect().left))""")
+    check("...and its columns still line up with the other rows",
+          len(set(cols)) == 1, str(cols))
 
     # The cover, not the button's centre: a click on a child span must
     # still reach the row's play button.
@@ -1014,6 +1045,74 @@ def queue(pw) -> None:
     b.close()
 
 
+_TIMES = """() => [...document.querySelectorAll('#player-queue > li')]
+  .map(li => li.querySelector('.player__queue-time').textContent)"""
+
+
+def lengths(pw) -> None:
+    print("\nlengths  a queue entry the track index never reached learns its "
+          "length from the audio")
+    b = browser(pw)
+    ctx, page = fresh(b)
+    # Albums 2 and 3 with their indexed lengths stripped, as an album no
+    # --index-tracks scan has reached arrives -- except the last, which
+    # carries a WRONG one: a known length is never second-guessed.
+    status = page.evaluate("""async (ids) => {
+      const d = {tracks: []};
+      for (const id of ids) d.tracks = d.tracks.concat((await (await fetch(
+        '/ui/player/queue?seed=album&album_id=' + id)).json()).tracks || []);
+      if (d.tracks.length < 3) return 'need 3 tracks';
+      d.tracks.forEach(t => { t.durationS = null; });
+      d.tracks[d.tracks.length - 1].durationS = 999;
+      seekrPlayer.play(d.tracks, 0);
+      try { await document.getElementById('player-audio').play(); }
+      catch (e) { return 'play() rejected: ' + e.message; }
+      return 'ok';
+    }""", [PORTISHEAD, MEZZANINE])
+    check("albums 2 and 3 play with their lengths stripped", status == "ok", status)
+    page.click("#player-queue-toggle")
+
+    check("the playing row shows its length once the audio has loaded",
+          wait_until(page, "document.querySelector('#player-queue > li "
+                     ".player__queue-time').textContent === '0:04'", 5000),
+          str(page.evaluate(_TIMES)))
+    check("...and the queue entry keeps it",
+          page.evaluate("seekrPlayer.queue()[0].durationS") == 4)
+
+    # The prefetch of the next entry starts at 75% of a 4s track, so the
+    # next row learns its length while the first is still playing.
+    try:
+        learnt_at = page.wait_for_function("""() => {
+          const q = seekrPlayer.queue();
+          return q[1].durationS === 4 ? 'index ' + seekrPlayer.index() : false;
+        }""", timeout=8000).json_value()
+    except Exception as e:  # a FAIL, not a crash that skips what follows
+        learnt_at = type(e).__name__
+    check("the prefetched next entry learns its length before it plays",
+          learnt_at == "index 0", str(learnt_at))
+
+    wait_until(page, "seekrPlayer.index() === seekrPlayer.queue().length - 1",
+               20000)
+    page.wait_for_timeout(800)
+    times = page.evaluate(_TIMES)
+    check("a length the index gave is not overwritten",
+          times[-1] == "16:39" and
+          page.evaluate("seekrPlayer.queue().at(-1).durationS") == 999,
+          str(times))
+
+    # Wait on the queue save itself, not a fixed sleep: the saved queue is
+    # per user and outlives this context.
+    wait_until(page, """(async () => {
+      const s = (await (await fetch('/ui/player/state')).json()).state;
+      window.__lens = s && s.queue.map(t => t.durationS);
+    })() && window.__lens && window.__lens[0] === 4""", 5000)
+    lens = page.evaluate("window.__lens")
+    check("...and the learnt lengths are saved with the queue",
+          bool(lens) and lens[0] == 4 and lens[1] == 4, str(lens))
+    ctx.close()
+    b.close()
+
+
 SECTIONS = {
     "smoke": smoke,
     "layout": layout,
@@ -1028,6 +1127,7 @@ SECTIONS = {
     "minors": minors,
     "review2": review2,
     "queue": queue,
+    "lengths": lengths,
 }
 
 
