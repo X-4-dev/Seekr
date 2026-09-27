@@ -73,6 +73,41 @@ Describe 'Get-PnConfig' {
         }
     }
 
+    It 'defaults OverflowBoxes to an empty list, which allows no overflow box' {
+        $c = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p); Get-PnConfig -Path $p
+        }
+        @($c.OverflowBoxes).Count | Should -Be 0
+    }
+
+    It 'loads a well-formed OverflowBoxes entry' {
+        (Get-Content $script:cfgPath -Raw).Replace("}",
+            "    OverflowBoxes = @(@{ Host = 'box.example.net'; User = 'u1'; Path = '/home/u1/overflow'; Port = 23 })`n}") |
+            Set-Content -Path $script:cfgPath -Encoding UTF8
+        $c = InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p); Get-PnConfig -Path $p
+        }
+        @($c.OverflowBoxes).Count | Should -Be 1
+        $c.OverflowBoxes[0].Host | Should -Be 'box.example.net'
+    }
+
+    It 'refuses a malformed OverflowBoxes entry: <Why>' -ForEach @(
+        @{ Why = 'not a table';     Entry = "'box.example.net'" }
+        @{ Why = 'no Host';         Entry = "@{ User = 'u1'; Path = '/o' }" }
+        @{ Why = 'no User';         Entry = "@{ Host = 'b'; Path = '/o' }" }
+        @{ Why = 'no Path';         Entry = "@{ Host = 'b'; User = 'u1' }" }
+        @{ Why = 'relative Path';   Entry = "@{ Host = 'b'; User = 'u1'; Path = 'o' }" }
+        @{ Why = 'Port 0';          Entry = "@{ Host = 'b'; User = 'u1'; Path = '/o'; Port = 0 }" }
+        @{ Why = 'unknown key';     Entry = "@{ Host = 'b'; User = 'u1'; Path = '/o'; HostKey = 'x' }" }
+    ) {
+        (Get-Content $script:cfgPath -Raw).Replace("}", "    OverflowBoxes = @($Entry)`n}") |
+            Set-Content -Path $script:cfgPath -Encoding UTF8
+        InModuleScope PnPipeline -Parameters @{ p = $script:cfgPath } {
+            param($p)
+            { Get-PnConfig -Path $p } | Should -Throw '*OverflowBoxes*'
+        }
+    }
+
     It 'throws when the file does not exist' {
         InModuleScope PnPipeline -Parameters @{ p = (Join-Path $TestDrive 'nope.psd1') } {
             param($p)

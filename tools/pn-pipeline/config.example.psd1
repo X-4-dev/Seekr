@@ -52,20 +52,32 @@
     # from the rest. A stack that quietly stops answering is the one fleet failure
     # with no other symptom, so that line is worth watching for.
     #
-    # OVERFLOW STORAGE BOXES need nothing here either. A stack with an [Offload]
-    # section declares its box to Seekr, and PN builds one source per DISTINCT box
-    # (keyed on the host-key digest + path, so two stacks sharing a box give one
-    # source), named ovf-<8 hex>. PN connects with the SshKeyPath above and the user
-    # the stack declared. Those sources are TIER 1: a batch takes from them only
-    # what the stacks cannot fill. Before relying on a box, run verify-claims.ps1
-    # against it -- claims need GNU find/stat/mv and one filesystem under the path.
+    # OVERFLOW STORAGE BOXES. A stack with an [Offload] section declares its box to
+    # Seekr, and PN builds one source per DISTINCT box (keyed on the host-key digest
+    # + path, so two stacks sharing a box give one source), named ovf-<8 hex>. PN
+    # connects with the SshKeyPath above and the user the stack declared. Those
+    # sources are TIER 1: a batch takes from them only what the stacks cannot fill.
+    # Before relying on a box, run verify-claims.ps1 against it -- claims need GNU
+    # find/stat/mv and one filesystem under the path.
+    #
+    # PN gathers ONLY from a box listed in OverflowBoxes. The box is the stack's
+    # choice, and PN claims, pulls and deletes there with its own key, so a
+    # compromised stack could otherwise aim PN at any host that key opens. Host (any
+    # case), User and Path must match exactly (Path normalised, never a prefix); add
+    # Port = <n> to pin the port. A host reached by IP and by name needs an entry for
+    # each. Empty (the default) allows no box, and every refused declaration is
+    # logged as a WARN naming the entry to add. Restart the watcher after a change.
+    #
+    # OverflowBoxes = @(
+    #     @{ Host = 'box.example.net'; User = 'u123'; Path = '/home/u123/overflow' }
+    # )
     #
     # SeekrUrl            = 'http://100.64.10.10:8001'
     # SeekrApiKey         = 'CHANGE-ME'         # the same key the stacks use
     # SeekrTimeoutSeconds = 10
     # Destination = @{
     #     SshHost = 'store.tailnet.example'
-    #     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    #     SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'
     #     MusicDownloadPath = '/music_download'
     #     # Any SSH setting above can be given here for the destination alone --
     #     # SshUser, SshKeyPath, SshPort, SshPassword... Whatever is left out is
@@ -111,7 +123,7 @@
     # The server's host key, so its identity is verified on every connect. Get it with:
     #     .\pn-pipeline.ps1 scan-hostkey
     # then check it against the server before pasting it in here.
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'
 
     # Skips host-key verification entirely and accepts whatever host answers. Only for
     # a throwaway test on a trusted network -- never leave this on.

@@ -171,8 +171,9 @@ advertise_url = http://<this stack's TAILNET ip>:8265
 #    and paste it UNCHANGED. It is -SshHost, never -Host: $Host is a read-only
 #    automatic variable and a parameter of that name fails at call time.
 #    Do NOT use `ssh-keygen -lf` either: it renders ed25519 as 256 bits where
-#    WinSCP says 255, and the mismatch fails every gather.
-ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
+#    WinSCP says 255, and the mismatch fails every gather. There is NO `SHA256:`
+#    before the digest: WinSCP rejects that form.
+ssh_host_key_fingerprint = ssh-ed25519 255 <digest>
 
 [Slskd]
 # 4. This stack's OWN slskd, and its own key.
@@ -464,7 +465,11 @@ Order matters; each step is the precondition for the next. Details and the reaso
 `README.md` → *Overflow offload*.
 
 1. **Seekr first, then PN.** Seekr must acknowledge the box at check-in, and PN must know
-   about tiers, before any stack moves an album there.
+   about tiers, before any stack moves an album there. **List the box in every PN
+   pipeline's `OverflowBoxes`** (host, user and path exactly as `[Offload]` declares them)
+   and restart the watcher. PN refuses any box not listed there, and albums moved to it
+   would sit undrained. The watcher's `WARN` for a refused box gives the exact entry to
+   add.
 2. **Verify the box.** First run the helper's probe (`README.md` → *Setting up a storage
    box*, step 1): it must end `OFFLOAD_OK`, and `INFO effective free` must be the account's
    quota room, not the host's disk. Then run PN's `verify-claims.ps1`, using a scratch root on

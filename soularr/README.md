@@ -189,8 +189,9 @@ host_url = http://localhost:5000
 # passed to Seekr so the PN pipeline can pin this machine before gathering from
 # processed_dir. Get it with `pn-pipeline.ps1 scan-hostkey -SshHost <ip>` and
 # paste it unchanged; `ssh-keygen -lf` renders ed25519 as 256 bits where WinSCP
-# says 255, and the mismatch fails every gather.
-# ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
+# says 255, and the mismatch fails every gather. No `SHA256:` before the
+# digest: WinSCP rejects that form.
+# ssh_host_key_fingerprint = ssh-ed25519 255 <digest>
 
 [Import]
 # Optional beets import backend. When true, completed albums are autotagged and
@@ -1203,7 +1204,10 @@ half-published on the box is finished on the next pass, never returned.
    the host's disk. Soularr runs the same probe before its first pass and stays off
    (`offload is OFF: box probe: …`) until it passes.
 2. Its `authorized_keys` holds **this stack's** public key (for rclone and ssh) and **each PN
-   pipeline's** public key (PN gathers with its own key).
+   pipeline's** public key (PN gathers with its own key). Each PN pipeline must also **list
+   the box** in its `OverflowBoxes`, with host, user and path exactly as they appear here.
+   PN gathers from no box it has not been told about (`tools/pn-pipeline/README.md` →
+   *Overflow storage boxes*).
 3. Mount the private key and a `known_hosts` file into the container, e.g. `/data/offload/`,
    and point `sftp_key_file` / `known_hosts_file` at them. Build `known_hosts` with
    `ssh-keyscan -p <port> <box>` **without `-t`**, so it holds every key type the box

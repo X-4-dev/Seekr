@@ -28,7 +28,7 @@ SshHost               = 'downloadserver.example.net'
 SshPort               = 22
 SshUser               = 'debian'
 SshKeyPath            = 'C:\Users\you\.ssh\downloadserver.ppk'
-SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
 CompletedPath         = '/completed'          # pulled from
 MusicDownloadPath     = '/music_download'     # shipped to
 CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
@@ -167,7 +167,7 @@ SeekrTimeoutSeconds = 10
 CompletedPath       = '/completed'          # inherited by every stack
 Destination = @{
     SshHost = 'store.tailnet.example'
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
     MusicDownloadPath = '/music_download'
 }
 ```
@@ -269,8 +269,27 @@ differently depending on which stack won a download.
 #### Overflow storage boxes
 
 A stack with an `[Offload]` section moves completed albums to an SFTP storage box while its
-disk is full (see `soularr/README.md`). PN gathers from those boxes with **no config here**:
+disk is full (see `soularr/README.md`). PN gathers from those boxes with **one key of config
+here**:
 
+- **Only listed boxes.** A box is the *stack's* declaration, and PN connects to it with its
+  own key and claims, pulls and deletes there. A compromised stack could otherwise point
+  PN at any host its key opens (the music server, say). So PN gathers only from a box
+  listed in `OverflowBoxes`:
+  ```powershell
+  OverflowBoxes = @(
+      @{ Host = 'box2.example.net'; User = 'u456'; Path = '/home/u456/overflow' }
+  )
+  ```
+  - **Exact match.** Host (in any case), user and path must match exactly. The path is
+    normalised (no doubled or trailing `/`) but never matched as a prefix. Add `Port = <n>`
+    to pin the port too.
+  - **Each spelling of a host.** A box one stack reaches by IP and another by name needs
+    one entry for each.
+  - **Fail closed.** An empty or missing list allows no box. Each declaration left out is
+    logged as a `WARN` that names it and gives the entry to add. A malformed entry stops
+    the config from loading.
+  - **Restart to apply.** The watcher reads the list at startup.
 - **Derived from the registry.** The stack declares its box at check-in; PN reads the
   `overflow_*` fields off `GET /downloader/workers`, including departed rows, because a
   box still holds albums after its stack has gone.

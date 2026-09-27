@@ -13,6 +13,13 @@ BeforeAll {
     $script:Cfg = @{
         SshUser = 'pn'; SshKeyPath = 'C:\pn\key.ppk'; SshPort = 22
         CompletedPath = '/completed'; LogDir = $env:TEMP; StateDir = $env:TEMP
+        # Every box the tests below declare, so the allowlist admits them.
+        OverflowBoxes = @(
+            @{ Host = 'box.example.net'; User = 'u123'; Path = '/home/overflow' },
+            @{ Host = '100.64.0.40';     User = 'u123'; Path = '/home/overflow' },
+            @{ Host = 'box.example.net'; User = 'u123'; Path = '/a' },
+            @{ Host = 'box.example.net'; User = 'u123'; Path = '/b' }
+        )
     }
 
     function New-Row {
@@ -138,6 +145,85 @@ Describe 'New-PnFleetResult builds overflow sources' {
     It 'skips, with no source, an overflow whose host key is blank' {
         $r = Invoke-FleetResult -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvKey ''))
         @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+}
+
+Describe 'Only allowlisted overflow boxes are gathered from (review I4)' {
+    # The box is the STACK's declaration, and PN connects to it with its OWN key and
+    # claims, pulls and deletes there. A compromised stack could declare the music
+    # server -- where PN's key already works -- so PN gathers only from boxes its
+    # operator listed in OverflowBoxes.
+    BeforeAll {
+        function Invoke-WithBoxes {
+            param($Boxes, [array]$Workers, [switch]$NoKey)
+            $cfg = $script:Cfg.Clone()
+            if ($NoKey) { $cfg.Remove('OverflowBoxes') } else { $cfg['OverflowBoxes'] = $Boxes }
+            return (InModuleScope PnPipeline -Parameters @{ c = $cfg; w = $Workers } {
+                param($c, $w) New-PnFleetResult -Config $c -Workers $w -Ok $true -FromCache $false -FailureReason ''
+            })
+        }
+        $script:Box = @{ Host = 'box.example.net'; User = 'u123'; Path = '/home/overflow' }
+    }
+
+    It 'refuses a host that is not listed' {
+        $r = Invoke-WithBoxes -Boxes @($script:Box) -Workers @((New-Row -Name 'stack1' -OvHost 'music.example.net'))
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'refuses a listed host with another user' {
+        $row = New-Row -Name 'stack1' -OvHost 'box.example.net'
+        $row['overflow_user'] = 'root'
+        $r = Invoke-WithBoxes -Boxes @($script:Box) -Workers @($row)
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'refuses a listed host and user with another path' {
+        $r = Invoke-WithBoxes -Boxes @($script:Box) -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvPath '/home'))
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'refuses a path that only looks listed after ..' {
+        $r = Invoke-WithBoxes -Boxes @($script:Box) -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvPath '/home/overflow/..'))
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'gathers from nothing when OverflowBoxes is empty or missing (fail closed)' {
+        $w = @((New-Row -Name 'stack1' -OvHost 'box.example.net'))
+        @((Invoke-WithBoxes -Boxes @() -Workers $w).Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+        @((Invoke-WithBoxes -NoKey -Workers $w).Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'still builds the stack source of a stack whose box is refused' {
+        $r = Invoke-WithBoxes -Boxes @() -Workers @((New-Row -Name 'stack1' -OvHost 'music.example.net'))
+        @($r.Sources | Where-Object { $_.Name -eq 'stack1' }).Count | Should -Be 1
+    }
+    It 'matches the host case-insensitively and the path after normalising it' {
+        $r = Invoke-WithBoxes -Boxes @(@{ Host = 'BOX.example.NET'; User = 'u123'; Path = '/home//overflow/' }) `
+                              -Workers @((New-Row -Name 'stack1' -OvHost 'box.example.net' -OvPath '/home/overflow'))
+        @($r.Sources | Where-Object { $_.Tier -eq 1 }).Count | Should -Be 1
+    }
+    It 'refuses another port when the entry pins one' {
+        $pinned = @{ Host = 'box.example.net'; User = 'u123'; Path = '/home/overflow'; Port = 23 }
+        @((Invoke-WithBoxes -Boxes @($pinned) -Workers @((New-Row -Name 's' -OvHost 'box.example.net' -OvPort 23))).Sources |
+            Where-Object { $_.Tier -eq 1 }).Count | Should -Be 1
+        @((Invoke-WithBoxes -Boxes @($pinned) -Workers @((New-Row -Name 's' -OvHost 'box.example.net' -OvPort 2222))).Sources |
+            Where-Object { $_.Tier -eq 1 }).Count | Should -Be 0
+    }
+    It 'does not let a refused declaration take the slot of an allowed one for the same box key' {
+        # Same host key and path as the real box, but another host: listed FIRST, it
+        # must not occupy the dedupe key and push the genuine declaration out.
+        $r = Invoke-WithBoxes -Boxes @($script:Box) -Workers @(
+            (New-Row -Name 'rogue' -OvHost 'music.example.net'),
+            (New-Row -Name 'stack1' -OvHost 'box.example.net'))
+        $ov = @($r.Sources | Where-Object { $_.Tier -eq 1 })
+        $ov.Count | Should -Be 1
+        $ov[0].SshHost | Should -Be 'box.example.net'
+    }
+    It 'says which declaration it refused and what to add' {
+        InModuleScope PnPipeline -Parameters @{ c = ($script:Cfg.Clone()); w = @((New-Row -Name 'stack1' -OvHost 'music.example.net')) } {
+            param($c, $w)
+            $c['OverflowBoxes'] = @()
+            Mock Write-PnLog { }
+            New-PnFleetResult -Config $c -Workers $w -Ok $true -FromCache $false -FailureReason '' | Out-Null
+            Should -Invoke Write-PnLog -ParameterFilter {
+                $Level -eq 'WARN' -and $Message -like "*stack1*music.example.net*u123*/home/overflow*OverflowBoxes*"
+            } -Times 1 -Exactly
+        }
     }
 }
 
