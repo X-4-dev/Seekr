@@ -15,6 +15,12 @@ services:
     image: seekr-storagebox:latest
     container_name: storagebox
     hostname: storagebox
+    # Docker's default seccomp profile allows quotactl_fd only with
+    # CAP_SYS_ADMIN and answers EPERM otherwise, and the helper rightly refuses
+    # an EPERM quota (spec 2026-09-27 Q3). The real box is not a container, so
+    # it has no such filter. Test fixture only.
+    security_opt:
+      - seccomp:unconfined
     ports:
       - "127.0.0.1:2222:22"
     volumes:

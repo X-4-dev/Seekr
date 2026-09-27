@@ -1193,8 +1193,15 @@ half-published on the box is finished on the next pass, never returned.
 
 **Setting up a storage box:**
 
-1. A login user with bash, coreutils and findutils (GNU `find`/`stat`/`mv`), and the overflow
-   `path` created under it, on one filesystem. Nothing else is installed there.
+1. A login user with **bash 4+, GNU coreutils and findutils** (`find -printf`, `stat -c`,
+   `mv -T`) and **python3**, and the overflow `path` created under it, on one filesystem.
+   **Nothing is installed there** — no Docker, no daemon: Soularr pipes its helper over
+   `ssh … bash -s`. A restricted "jailshell" hosting login is fine if it has those tools.
+   Check a box before configuring anything:
+   `ssh -p <port> <user>@<box> bash -s -- probe <path> < soularr/soularr/offload_helper.sh`
+   must end `OFFLOAD_OK`, and its `INFO effective free` line must match the account's plan, not
+   the host's disk. Soularr runs the same probe before its first pass and stays off
+   (`offload is OFF: box probe: …`) until it passes.
 2. Its `authorized_keys` holds **this stack's** public key (for rclone and ssh) and **each PN
    pipeline's** public key (PN gathers with its own key).
 3. Mount the private key and a `known_hosts` file into the container, e.g. `/data/offload/`,
@@ -1213,6 +1220,17 @@ half-published on the box is finished on the next pass, never returned.
 **A full box.** Below `remote_min_free_gb` free, the stack stops offloading and waits to be
 drained normally; a box may stay full. When several stacks **share** a box, raise it to at
 least (stacks sharing it) × `max_gb_per_pass`, because each checks free space on its own.
+
+**Capacity is the account's quota.** On a hosting account, `df` and SFTP report the host's
+whole shared filesystem (tens of TB) while the account may hold a few hundred GB. The helper
+reads the account's user and group disk quota (python3, `quotactl_fd`) and uses the smaller
+of that and the filesystem's free space. `remote_min_free_gb` is measured against that figure. When the quota cannot be read, the helper
+refuses to answer rather than guess:
+- at startup, Soularr stays off (`offload is OFF: box probe: …`);
+- later, the pass reports `unreachable`, with the reason in the detail.
+
+A box that is itself a Docker container refuses the quota call (`EPERM`, seccomp). Run such
+a box with `seccomp:unconfined`, or use a box that is not a container.
 
 **Retiring a box.** Set `enabled = false` and **keep the connection keys**: the stack keeps
 declaring the box to Seekr, so PN keeps draining it. Deleting the keys (or forgetting the

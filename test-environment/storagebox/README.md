@@ -1,8 +1,14 @@
 # Storage box for the overflow-offload drive
 
-A Debian sshd with one non-root login (`box`), standing in for a real SFTP storage box
-(docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md). `atmoz/sftp`
-will not do: it is SFTP-only and cannot run `bash -s`, which the offload helper needs.
+**Test fixture only — never deployed.** A Debian sshd with one non-root login (`box`),
+standing in for a real SFTP storage box. The real box runs nothing but sshd: no Docker, no
+daemon (docs/superpowers/specs/2026-09-27-overflow-box-quota-probe-design.md). `atmoz/sftp` will
+not do: it is SFTP-only and cannot run `bash -s`, which the offload helper needs.
+
+The image includes python3 because the helper reads the box's disk quota with it. The
+compose file runs the container with `seccomp:unconfined`, because Docker's default profile
+refuses `quotactl_fd` with `EPERM` and the helper would then refuse the box. The volume has no
+quota, so the probe reports `quota … none`.
 
 ## Recipe
 
