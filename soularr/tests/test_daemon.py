@@ -501,6 +501,33 @@ class TestRunDaemon:
                             lambda sec, ev: s.shutdown_event.set())
         assert s.run_daemon() is True
 
+    def test_the_maintenance_tick_services_the_offloader(
+            self, s, monkeypatch, _daemon_deps):
+        # Overflow offload: like the reaper, the offloader's own gate decides
+        # whether a pass is due; the daemon only gives it a heartbeat.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        serviced = []
+        monkeypatch.setattr(s.offload, "service",
+                            lambda now=None: serviced.append(1))
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert serviced == [1]
+
+    def test_a_raising_offloader_does_not_kill_the_daemon(
+            self, s, monkeypatch, _daemon_deps):
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+
+        def boom(now=None):
+            raise RuntimeError("offload exploded")
+
+        monkeypatch.setattr(s.offload, "service", boom)
+        monkeypatch.setattr(s, "_interruptible_sleep",
+                            lambda sec, ev: s.shutdown_event.set())
+        assert s.run_daemon() is True
+
     def test_maintain_folder_cache_prunes_caps_and_flushes(self, s, monkeypatch):
         # Phase 4.5: the periodic maintenance prunes TTL-expired entries, caps, and
         # flushes a snapshot to disk under the folder_cache_lock.

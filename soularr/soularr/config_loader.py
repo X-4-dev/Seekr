@@ -866,6 +866,28 @@ def load_settings(cfg):
     soularr.reap_min_age = max(0, cfg.getint("Maintenance", "reap_min_age",
                                              fallback=86400))
 
+    # === Offload (overflow to a storage box; soularr/offload.py) ===
+    # With no sftp_host the feature is entirely off. `enabled` is separate from
+    # the connection keys ON PURPOSE: to retire a box, set enabled = false and
+    # keep the keys, so this stack keeps declaring the box to Seekr and PN keeps
+    # draining it. Deleting the keys strands whatever the box still holds.
+    def _opt(key):
+        return cfg.get("Offload", key, fallback="").strip() or None
+    soularr.offload_enabled = cfg.getboolean("Offload", "enabled", fallback=False)
+    soularr.offload_sftp_host = _opt("sftp_host")
+    soularr.offload_sftp_port = cfg.getint("Offload", "sftp_port", fallback=22)
+    soularr.offload_sftp_user = _opt("sftp_user")
+    soularr.offload_sftp_key_file = _opt("sftp_key_file")
+    soularr.offload_known_hosts_file = _opt("known_hosts_file")
+    soularr.offload_host_key_fingerprint = _opt("host_key_fingerprint")
+    soularr.offload_path = _opt("path")
+    soularr.offload_margin_gb = max(0.0, cfg.getfloat("Offload", "margin_gb", fallback=10.0))
+    # Floored at 1: a zero cap is a pass that can never move anything.
+    soularr.offload_max_gb_per_pass = max(1.0, cfg.getfloat("Offload", "max_gb_per_pass", fallback=25.0))
+    soularr.offload_remote_min_free_gb = max(0.0, cfg.getfloat("Offload", "remote_min_free_gb", fallback=50.0))
+    # Floored at 60 s: each pass and each refresh is an ssh round trip to the box.
+    soularr.offload_retry_interval = max(60, cfg.getint("Offload", "retry_interval", fallback=600))
+
     # === Chat (captcha auto-responder) ===
     load_chat_settings(cfg)
 

@@ -295,6 +295,18 @@ _DEFAULT_GLOBALS = {
     # mirrors production so a test that forgets to set it still gets a real
     # retention window rather than "delete everything".
     "reap_interval": 0,
+    "offload_enabled": False,
+    "offload_sftp_host": None,
+    "offload_sftp_port": 22,
+    "offload_sftp_user": None,
+    "offload_sftp_key_file": None,
+    "offload_known_hosts_file": None,
+    "offload_host_key_fingerprint": None,
+    "offload_path": None,
+    "offload_margin_gb": 10.0,
+    "offload_max_gb_per_pass": 25.0,
+    "offload_remote_min_free_gb": 50.0,
+    "offload_retry_interval": 600,
     "reap_min_age": 86400,
     "shutdown_drain_seconds": 60,
     # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
@@ -414,6 +426,12 @@ def reset_state(monkeypatch, tmp_path):
     soularr.disk_pause_event.clear()
     soularr.stop_event.clear()
     soularr.diskguard.reset()
+    # The offloader keeps a worker thread, a status dict and latches at module
+    # level; a pass started by one test must not report into the next.
+    soularr.offload.reset()
+    # Seekr's acknowledgement of the overflow box gates offloading; one test's
+    # ack must not let a later test's offloader through.
+    soularr.registration._state["overflow_ack"] = False
     # The refresher's "paused, not reading the wanted list" notice is latched per
     # pause, so a test that pauses would otherwise leave it armed and silence the
     # line in every later test that pauses.

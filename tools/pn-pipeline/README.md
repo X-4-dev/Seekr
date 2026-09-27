@@ -28,7 +28,7 @@ SshHost               = 'downloadserver.example.net'
 SshPort               = 22
 SshUser               = 'debian'
 SshKeyPath            = 'C:\Users\you\.ssh\downloadserver.ppk'
-SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
 CompletedPath         = '/completed'          # pulled from
 MusicDownloadPath     = '/music_download'     # shipped to
 CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
@@ -167,7 +167,7 @@ SeekrTimeoutSeconds = 10
 CompletedPath       = '/completed'          # inherited by every stack
 Destination = @{
     SshHost = 'store.tailnet.example'
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
     MusicDownloadPath = '/music_download'
 }
 ```
@@ -265,6 +265,43 @@ The destination rule is deliberately **source-blind**: both stacks' copies of on
 ship into the same `/music_download` and take `Album` / `Album (2)`, exactly as two local
 releases would. Putting the source name into the destination path would file the library
 differently depending on which stack won a download.
+
+#### Overflow storage boxes
+
+A stack with an `[Offload]` section moves completed albums to an SFTP storage box while its
+disk is full (see `soularr/README.md`). PN gathers from those boxes with **one key of config
+here**:
+
+- **Only listed boxes.** A box is the *stack's* declaration, and PN connects to it with its
+  own key and claims, pulls and deletes there. A compromised stack could otherwise point
+  PN at any host its key opens (the music server, say). So PN gathers only from a box
+  listed in `OverflowBoxes`:
+  ```powershell
+  OverflowBoxes = @(
+      @{ Host = 'box2.example.net'; User = 'u456'; Path = '/home/u456/overflow' }
+  )
+  ```
+  - **Exact match.** Host (in any case), user and path must match exactly. The path is
+    normalised (no doubled or trailing `/`) but never matched as a prefix. Add `Port = <n>`
+    to pin the port too.
+  - **Each spelling of a host.** A box one stack reaches by IP and another by name needs
+    one entry for each.
+  - **Fail closed.** An empty or missing list allows no box. Each declaration left out is
+    logged as a `WARN` that names it and gives the entry to add. A malformed entry stops
+    the config from loading.
+  - **Restart to apply.** The watcher reads the list at startup.
+- **Derived from the registry.** The stack declares its box at check-in; PN reads the
+  `overflow_*` fields off `GET /downloader/workers`, including departed rows, because a
+  box still holds albums after its stack has gone.
+- **Deduplicated.** One source per distinct box, keyed on the host-key digest plus the
+  normalised path — never the host name, which may be an IP on one stack and a name on
+  another. The source is named `ovf-<8 hex>`, stable across runs.
+- **Tier 1.** A batch takes overflow albums only when the stacks cannot fill it
+  (`Get-PnSourceTier`; the selection sorts by tier before age).
+- **PN's own key.** The source uses `SshKeyPath` from this config and the user the stack
+  declared, so the box's `authorized_keys` must hold PN's public key.
+- **Verify the box first.** Claims need GNU `find`/`stat`/`mv` and one filesystem under
+  the overflow path: run `verify-claims.ps1` against it before anything depends on it.
 
 ### Platinum Notes settings the pipeline depends on
 

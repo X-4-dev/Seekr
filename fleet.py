@@ -438,6 +438,45 @@ def validate_host_key(value) -> str:
     return text
 
 
+class OverflowRejected(ValueError):
+    """A stack's [Offload] declaration cannot be used. The message names the fix."""
+
+
+_OVERFLOW_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,255}$")
+
+
+def validate_overflow(decl: dict) -> dict:
+    """Shape-check a stack's storage-box declaration. Returns it normalised.
+
+    NOT allowlist-bound like base_url (D10), deliberately: a stack can already
+    put arbitrary files in its own /completed, which PN pulls, so naming another
+    SFTP host adds nothing a compromised stack lacks. What this does is move a
+    typo from PN's log on another machine, hours later, to this stack's startup.
+    """
+    host = str(decl.get("host") or "").strip()
+    if not _OVERFLOW_HOST_RE.match(host):
+        raise OverflowRejected(
+            f"[Offload] sftp_host {host!r} is not a host name or address. Give "
+            f"just the host -- no user@, no path, no spaces.")
+    path = str(decl.get("path") or "").strip()
+    if not path.startswith("/") or "\n" in path or "\0" in path:
+        raise OverflowRejected(
+            f"[Offload] path {path!r} must be an absolute path on the storage "
+            f"box, e.g. /home/overflow.")
+    user = str(decl.get("user") or "").strip()
+    if not user or any(c.isspace() for c in user) or "@" in user:
+        raise OverflowRejected(
+            f"[Offload] sftp_user {user!r} must be the storage box's login name.")
+    host_key = str(decl.get("host_key") or "").strip()
+    if not _HOST_KEY_RE.match(host_key):
+        raise OverflowRejected(
+            f"[Offload] host_key_fingerprint {host_key!r} is not a WinSCP "
+            f"fingerprint. Get it with `pn-pipeline.ps1 scan-hostkey -SshHost "
+            f"{host}` and paste the value it prints, with no quotes.")
+    return {"host": host, "port": int(decl.get("port") or 22), "user": user,
+            "path": path, "host_key": host_key}
+
+
 def _switch_on(db, settings_catalog, name: str) -> bool:
     """Is this boolean setting switched ON?
 

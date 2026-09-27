@@ -2048,6 +2048,30 @@ def _m045_symbol_album_keys(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m046_worker_overflow(conn: sqlite3.Connection) -> None:
+    """Where a download stack offloads completed albums when its disk fills.
+
+    Written by the STACK at check-in, exactly like host_key (m039), and read by
+    PN, which derives one gather source per DISTINCT storage box from these
+    columns. '' / 0 means the stack declares no overflow. See
+    docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md §4.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE download_workers
+            ADD COLUMN overflow_host TEXT NOT NULL DEFAULT '';
+        ALTER TABLE download_workers
+            ADD COLUMN overflow_port INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE download_workers
+            ADD COLUMN overflow_user TEXT NOT NULL DEFAULT '';
+        ALTER TABLE download_workers
+            ADD COLUMN overflow_path TEXT NOT NULL DEFAULT '';
+        ALTER TABLE download_workers
+            ADD COLUMN overflow_host_key TEXT NOT NULL DEFAULT '';
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -2097,6 +2121,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("043_album_durations_checked_at", _m043_album_durations_checked_at, False),
     ("044_player_state", _m044_player_state, False),
     ("045_symbol_album_keys", _m045_symbol_album_keys, False),
+    ("046_worker_overflow", _m046_worker_overflow, False),
 ]
 
 

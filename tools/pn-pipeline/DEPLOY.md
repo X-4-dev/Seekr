@@ -310,7 +310,7 @@ The loader decides the shape from the keys present (`Resolve-PnSourceTopology` i
 SshHost               = 'downloadserver.example.net'
 SshUser               = 'music'
 SshKeyPath            = 'C:\pn\keys\downloadserver.ppk'
-SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'   # filled at step 7
+SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'   # filled at step 7
 CompletedPath         = '/completed'                          # absolute path ON THE SERVER
 MusicDownloadPath     = '/music_download'                     # absolute path ON THE SERVER
 ```
@@ -333,7 +333,7 @@ SshKeyPath    = 'C:\pn\keys\fleet.ppk'
 
 Destination = @{
     SshHost               = 'store.tailnet.example'
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'
     MusicDownloadPath     = '/music_download'
 }
 ```

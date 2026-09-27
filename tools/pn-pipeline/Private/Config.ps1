@@ -130,6 +130,11 @@ function Get-PnConfig {
         ClaimReleaseMinutes      = 30
         PullChunkGB              = 10
         StackFailedRetentionDays = 7
+        # The overflow storage boxes this pipeline may gather from (review I4). A box
+        # is declared by a STACK, and PN connects to it with its own key, so only a box
+        # listed here is used. Empty = none (fail closed). Checked by
+        # Test-PnOverflowAllowed.
+        OverflowBoxes            = @()
     }
     foreach ($key in $defaults.Keys) {
         if (-not $raw.ContainsKey($key)) { $raw[$key] = $defaults[$key] }
@@ -144,6 +149,30 @@ function Get-PnConfig {
     }
     if ([int]$raw['ClaimReleaseMinutes'] -lt 0 -or [int]$raw['StackFailedRetentionDays'] -lt 0) {
         throw 'ClaimReleaseMinutes and StackFailedRetentionDays must not be negative.'
+    }
+    # Refused at load, never skipped: a typo here would otherwise just read as "no
+    # box allowed" and the overflow would silently stop draining.
+    $raw['OverflowBoxes'] = @(@($raw['OverflowBoxes']) | Where-Object { $null -ne $_ })
+    foreach ($e in $raw['OverflowBoxes']) {
+        $shape = "each OverflowBoxes entry is @{ Host = '...'; User = '...'; Path = '/...' } " +
+                 "with an optional Port"
+        if ($e -isnot [hashtable]) { throw "OverflowBoxes entry '$e' is not a table: $shape." }
+        foreach ($k in $e.Keys) {
+            if (@('Host', 'User', 'Path', 'Port') -notcontains $k) {
+                throw "OverflowBoxes entry has an unknown key '$k': $shape."
+            }
+        }
+        foreach ($k in @('Host', 'User', 'Path')) {
+            if ([string]::IsNullOrWhiteSpace([string]$e[$k])) {
+                throw "OverflowBoxes entry is missing $k`: $shape."
+            }
+        }
+        if (-not ([string]$e['Path']).Trim().StartsWith('/')) {
+            throw "OverflowBoxes entry Path '$($e['Path'])' is not absolute: $shape."
+        }
+        if ($e.ContainsKey('Port') -and [int]$e['Port'] -le 0) {
+            throw "OverflowBoxes entry Port '$($e['Port'])' is not a port number: $shape."
+        }
     }
 
     # AFTER the defaults, deliberately: a source inherits its connection from the top
@@ -442,6 +471,24 @@ function Get-PnSourceSummary {
         return ((@($sources) | ForEach-Object { "$($_.Name):$($_.CompletedPath)" }) -join ', ')
     }
     return [string]$Config['CompletedPath']
+}
+
+function Get-PnSourceTier {
+    <#
+        The selection tier of a source: 0 = a download stack, 1 = an overflow box.
+        Anything unknown is 0 -- the retry source, a hand-written inventory, a test
+        fake -- which is exactly the ordering every deployment had before tiers.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Name)
+    if (-not $Config.ContainsKey('Sources')) { return 0 }
+    foreach ($s in @($Config['Sources'])) {
+        if ($null -eq $s) { continue }
+        if ([string]$s['Name'] -ne $Name) { continue }
+        if ($s.ContainsKey('Tier') -and $null -ne $s['Tier']) { return [int]$s['Tier'] }
+        return 0
+    }
+    return 0
 }
 
 function Get-PnDestinationPath {

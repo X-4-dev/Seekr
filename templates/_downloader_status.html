@@ -9,6 +9,16 @@
    operator scoped it to one stack, and the control buttons would silently
    widen from that stack to the whole fleet. #}
 {% set scope = '?worker=' ~ (dl.selected_worker | urlencode) if dl.selected_worker else '' %}
+{# The offload clause appended to a stack's state (overflow offload spec §4).
+   Empty for 'off' and 'idle', so a stack without offload reads as before. #}
+{% macro offload_text(o) -%}
+  {%- if o and o.state == 'offloading' %} &middot; offloading {{ o.pass_moved_gb }}/{{ o.pass_target_gb }}GB
+  {%- elif o and o.state == 'overflow_full' %} &middot; overflow full
+  {%- elif o and o.state == 'stuck' %} &middot; offload stuck: {{ o.detail }}
+  {%- elif o and o.state == 'unreachable' %} &middot; overflow unreachable
+  {%- elif o and o.state == 'invalid' %} &middot; offload off: {{ o.detail }}
+  {%- endif -%}
+{%- endmacro %}
 <div id="downloader-status" class="env-section dl-status-section"
      data-selected-worker="{{ dl.selected_worker or '' }}"
      hx-get="/ui/partials/downloader-status{{ scope }}"
@@ -99,6 +109,7 @@
     free on the download volume. Downloads already in flight are finishing;
     new albums resume automatically once enough space is freed
     (see <code>disk_resume_gb</code> in Soularr's config).
+    {% if dl.offload and dl.offload.state not in ('off', 'idle') %}<br>Overflow{{ offload_text(dl.offload) }}.{% endif %}
   </div>
   {% endif %}
 
@@ -119,6 +130,17 @@
      one that claimed before an operator registered it are both things an
      operator needs to see, and a row that silently vanishes is worse than one
      reading "no URL set". #}
+  {# Albums on overflow storage boxes (spec O10). A wanted-list batch is done
+     only when the stacks are idle AND this reaches 0 -- until then those albums
+     are neither wanted nor owned, and re-loading them re-downloads them. #}
+  {% if dl.overflow_backlog %}
+  <p class="muted dl-overflow">
+    Overflow backlog: <strong>{{ dl.overflow_backlog.albums }} album(s)</strong>
+    ({{ dl.overflow_backlog.gb }}GB) on {{ dl.overflow_backlog.boxes }} storage box(es).
+    A batch is complete only when this is 0.
+  </p>
+  {% endif %}
+
   {% if dl.worker_rows %}
   <table class="fleet-workers">
     <thead>
@@ -142,9 +164,9 @@
           {%- elif not w.enabled %}disabled
           {%- elif not w.configured %}no URL set
           {%- elif not w.reachable %}{{ w.error or 'unreachable' }}
-          {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}
-          {%- elif w.paused %}paused
-          {%- else %}running{% endif -%}
+          {%- elif w.paused and w.disk_paused %}paused &mdash; low disk{% if w.disk_free_gb is not none %} ({{ w.disk_free_gb }}GB free){% endif %}{{ offload_text(w.offload) }}
+          {%- elif w.paused %}paused{{ offload_text(w.offload) }}
+          {%- else %}running{{ offload_text(w.offload) }}{% endif -%}
         </td>
         <td>{{ '%.0fs'|format(w.heartbeat_age) if w.heartbeat_age is not none else '—' }}</td>
         <td>{{ w.claims }}</td>

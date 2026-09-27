@@ -157,6 +157,97 @@ function Save-PnFleetCache {
     Write-PnFileAtomic -Path (Get-PnFleetCachePath -Config $Config) -Content $json
 }
 
+function Get-PnOverflowKey {
+    <#
+        The identity of an overflow storage box: host-key digest + normalised path.
+
+        NOT THE HOST NAME. One box can be a tailnet IP to one stack and a name to
+        another; keyed on the name, PN would build two sources over one directory.
+        Soularr computes the SAME key for its status (offload.overflow_key), and the
+        parity vector in FleetOverflow.Tests.ps1 is repeated in Soularr's tests.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$HostKey,
+          [Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $tokens = @($HostKey.Trim() -split '\s+' | Where-Object { $_ })
+    $digest = ''
+    if ($tokens.Count -gt 0) { $digest = [string]$tokens[$tokens.Count - 1] }
+    if ($digest.StartsWith('SHA256:')) { $digest = $digest.Substring(7) }
+    return "$digest|$(Get-PnOverflowPathNormal -Path $Path)"
+}
+
+function ConvertTo-PnWinScpFingerprint {
+    <#
+        A stack-declared host key in the form WinSCP accepts. WinSCP's form has no
+        'SHA256:' before the digest -- it is what scan-hostkey prints (ScanFingerprint
+        'SHA-256') -- and WinSCPnet 1.15's pattern REJECTS 'ssh-ed25519 255 SHA256:<d>'
+        (measured 2026-09-27). Soularr's docs once suggested exactly that form, so a
+        stack or overflow declaration may still carry it.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Fingerprint)
+    return ($Fingerprint.Trim() -replace '\sSHA256:', ' ')
+}
+
+function Get-PnOverflowPathNormal {
+    # One spelling per path: no doubled slashes, no trailing slash (the root stays '/').
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $p = $Path.Trim()
+    while ($p.Contains('//')) { $p = $p.Replace('//', '/') }
+    if ($p.Length -gt 1) { $p = $p.TrimEnd('/') }
+    return $p
+}
+
+function Test-PnOverflowAllowed {
+    <#
+        True when the operator listed this box in OverflowBoxes (final review I4).
+
+        The box is the STACK's declaration, and PN connects to it with its OWN key and
+        claims, pulls and deletes there -- so a compromised stack could otherwise point
+        PN at any host its key opens, the music server included. Host (any case), user
+        and normalised path must all match one entry, and the port too when the entry
+        states one. No entry, or no OverflowBoxes at all, allows nothing: fail closed.
+        An exact match, never a prefix: '/home/overflow/..' is not '/home/overflow'.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config,
+          [Parameter(Mandatory)][AllowEmptyString()][string]$OvHost,
+          [Parameter(Mandatory)][AllowEmptyString()][string]$User,
+          [Parameter(Mandatory)][AllowEmptyString()][string]$Path,
+          [int]$Port = 0)
+    $path = Get-PnOverflowPathNormal -Path $Path
+    foreach ($e in @($Config['OverflowBoxes'])) {
+        if ($e -isnot [hashtable]) { continue }
+        if (-not [string]::Equals(([string]$e['Host']).Trim(), $OvHost.Trim(),
+                                  [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not [string]::Equals(([string]$e['User']).Trim(), $User.Trim(),
+                                  [StringComparison]::Ordinal)) { continue }
+        if (-not [string]::Equals((Get-PnOverflowPathNormal -Path ([string]$e['Path'])), $path,
+                                  [StringComparison]::Ordinal)) { continue }
+        if ($e.ContainsKey('Port') -and [int]$e['Port'] -ne $Port) { continue }
+        return $true
+    }
+    return $false
+}
+
+function Get-PnOverflowSourceName {
+    <#
+        A stable source Name for an overflow box. STABLE ACROSS RUNS because a Name
+        scopes the _src_<name> staging directory and is recorded on every album in a
+        manifest; a name that changed between ticks would orphan a batch in flight.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Key)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Key))
+    }
+    finally { $sha.Dispose() }
+    $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    return ('ovf-' + $hex.Substring(0, 8))
+}
+
 function New-PnFleetResult {
     [CmdletBinding()]
     param(
@@ -234,13 +325,15 @@ function New-PnFleetResult {
         $source = @{
             Name                  = $name
             SshHost               = $sshHost
-            SshHostKeyFingerprint = $hostKey
+            SshHostKeyFingerprint = (ConvertTo-PnWinScpFingerprint -Fingerprint $hostKey)
             # NOT inherited, deliberately. Assert-PnConnectionConfig refuses a
             # config that states a fingerprint AND AcceptAnySshHostKey, and it
             # runs inside New-PnTransferSet -- so a top-level AcceptAnySshHostKey
             # left on would make every rebuild throw and take the watcher down,
             # over a fleet whose fingerprints are perfectly good.
             AcceptAnySshHostKey   = $false
+            # A download stack. Overflow boxes below are tier 1 (Get-PnSourceTier).
+            Tier                  = 0
         }
         # Inherit everything the operator wrote once at the top level --
         # including CompletedPath, which is standardised across the fleet.
@@ -266,6 +359,95 @@ function New-PnFleetResult {
                 -Message ("stack '$name' has no CompletedPath and there is no " +
                           "top-level CompletedPath to inherit, so it cannot be " +
                           "gathered from.")
+            continue
+        }
+
+        $seen[$name.ToLowerInvariant()] = $true
+        [void]$sources.Add($source)
+    }
+
+    # OVERFLOW STORAGE BOXES (overflow offload spec section 5). One source per
+    # DISTINCT box, from EVERY row that declares one -- departed rows included,
+    # because a box still holds albums after its stack has gone. Tier 1: selection
+    # takes them only when the stacks cannot fill a batch. Never in
+    # Present/Departed, so the drain and retirement rules, which are about stacks,
+    # never apply to a box.
+    $boxes = @{}
+    foreach ($w in @($Workers)) {
+        $ovHost = [string]$w.overflow_host
+        if ([string]::IsNullOrWhiteSpace($ovHost)) { continue }
+        $wname  = [string]$w.name
+        $ovKey  = [string]$w.overflow_host_key
+        $ovPath = [string]$w.overflow_path
+        if ([string]::IsNullOrWhiteSpace($ovKey) -or [string]::IsNullOrWhiteSpace($ovPath)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message (
+                "stack '$wname' declares an overflow box with no host key or path, " +
+                "so it cannot be gathered from. Check [Offload] in its config.ini.")
+            continue
+        }
+        # BEFORE the dedupe below: a refused declaration must not take the key of
+        # the genuine box and push the allowed declaration out.
+        $ovUser = [string]$w.overflow_user
+        $ovPort = 0
+        if ($null -ne $w.overflow_port) { $ovPort = [int]$w.overflow_port }
+        if (-not (Test-PnOverflowAllowed -Config $Config -OvHost $ovHost -User $ovUser `
+                                         -Path $ovPath -Port $ovPort)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message (
+                "stack '$wname' declares overflow box $ovUser@${ovHost}:$ovPort $ovPath, " +
+                "which is not in this config's OverflowBoxes, so it is not gathered from. " +
+                "If it is yours, add @{ Host = '$ovHost'; User = '$ovUser'; Path = '$ovPath' } " +
+                "to OverflowBoxes and restart the watcher.")
+            continue
+        }
+        $key = Get-PnOverflowKey -HostKey $ovKey -Path $ovPath
+        if ($boxes.ContainsKey($key)) { continue }
+        $boxes[$key] = $true
+
+        $name = Get-PnOverflowSourceName -Key $key
+        $problem = Get-PnSourceNameProblem -Name $name -Seen $seen
+        if (-not [string]::IsNullOrWhiteSpace($problem)) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' `
+                -Message ("overflow box of '$wname' cannot be gathered from: $problem")
+            continue
+        }
+
+        # The dedupe key above already reads either spelling.
+        $winscpKey = ConvertTo-PnWinScpFingerprint -Fingerprint $ovKey
+        $source = @{
+            Name                  = $name
+            SshHost               = $ovHost
+            SshUser               = [string]$w.overflow_user
+            SshHostKeyFingerprint = $winscpKey
+            AcceptAnySshHostKey   = $false
+            CompletedPath         = $ovPath
+            Tier                  = 1
+            OverflowKey           = $key
+        }
+        $port = 0
+        if ($null -ne $w.overflow_port) { $port = [int]$w.overflow_port }
+        if ($port -gt 0) { $source['SshPort'] = $port }
+        # Everything else -- SshKeyPath above all -- is PN's own (spec O9). EXCEPT
+        # two keys, because the host is the STACK's choice (final review I4): a
+        # password would be sent to it, and a WinSCP saved session would replace
+        # the host altogether.
+        foreach ($k in $script:PnConnectionKeys) {
+            if (@('SshPassword', 'DownloadSession') -contains $k) { continue }
+            if (-not $source.ContainsKey($k) -and $Config.ContainsKey($k)) {
+                $source[$k] = $Config[$k]
+            }
+        }
+        $source = Merge-PnSourceOverride -Config $Config -Source $source
+
+        # No key of PN's own to offer (a DownloadSession-only config, whose session
+        # cannot serve a host the stack chose): skip the box, loudly. A source with
+        # no credentials would fail New-PnTransferSet's up-front validation and
+        # stop the watcher over one stack's declaration.
+        if ([string]::IsNullOrWhiteSpace([string]$source['SshKeyPath']) -and
+            [string]::IsNullOrWhiteSpace([string]$source['SshPassword'])) {
+            Write-PnLog -Config $Config -Level 'WARN' -Event 'fleet' -Message (
+                "overflow box of '$wname' ($ovHost) cannot be gathered from: this " +
+                "config has no SshKeyPath to offer it. Set SshKeyPath, or a Sources " +
+                "override for '$name'.")
             continue
         }
 

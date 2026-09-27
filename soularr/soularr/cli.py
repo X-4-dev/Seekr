@@ -611,6 +611,13 @@ def main():
             sys.exit(1)
 
     finally:
+        # Stop the offloader FIRST: a copy in flight is killed and its unit
+        # renamed back into processed_dir before anything below can declare this
+        # stack done writing to /completed.
+        try:
+            soularr.offload.shutdown()
+        except Exception:                                 # noqa: BLE001
+            logger.exception("offload shutdown failed")
         # Stop the heartbeat BEFORE releasing, so it cannot re-renew a claim
         # between the release and the exit. Releasing on a clean stop means the
         # fleet does not have to wait out the full lease before this stack's

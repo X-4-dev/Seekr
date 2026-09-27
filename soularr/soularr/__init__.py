@@ -394,6 +394,20 @@ reap_interval = None
 # that lets a transient failure be retried, and lets an operator who is watching
 # see what is about to go.
 reap_min_age = None
+# === Overflow offload (soularr/offload.py; spec 2026-09-26) ===
+# Set by config_loader from [Offload]. No sftp_host = the feature is off.
+offload_enabled = False
+offload_sftp_host = None
+offload_sftp_port = 22
+offload_sftp_user = None
+offload_sftp_key_file = None
+offload_known_hosts_file = None
+offload_host_key_fingerprint = None
+offload_path = None
+offload_margin_gb = 10.0
+offload_max_gb_per_pass = 25.0
+offload_remote_min_free_gb = 50.0
+offload_retry_interval = 600
 # === Phase 4.2: continuous mid-cycle Seekr refresh ===
 # Seconds between background re-fetches of the wanted list in daemon continuous
 # mode: a refresher thread merges newly-wanted albums into the live backlog and
@@ -628,6 +642,9 @@ from soularr import tasks  # noqa: E402,F401
 # Same reasoning as tasks: reached as soularr.reaper.x. Imported AFTER tasks
 # because the reaper drives the download sweep through it.
 from soularr import reaper  # noqa: E402,F401
+# Overflow offload. Reached as soularr.offload.x like tasks and reaper. Imported
+# after them because it takes beets_import._beets_lock for its claim rename.
+from soularr import offload  # noqa: E402,F401
 # Audio validation. A pure module (no soularr imports), exposed as an attribute
 # so config_loader and importer call soularr.audio_check.* and tests can patch it.
 from soularr import audio_check  # noqa: E402,F401

@@ -1404,6 +1404,18 @@ class TestContinuousStartup:
         assert published[0]["state"] == "paused"
         assert published[0]["pause_reason"] == "disk"
 
+    def test_the_startup_status_carries_the_offload_block(
+            self, s, monkeypatch, free_space):
+        # Overflow offload: the panel reads `offload` off the same status write.
+        s.max_admitted_albums = 10
+        s.disk_headroom_gb = 10
+        free_space["free"] = 8 * GB
+        observed, published = {}, []
+        self._deps(s, monkeypatch, observed)
+        monkeypatch.setattr(s, "update_status", lambda **k: published.append(k))
+        s._run_continuous()
+        assert published[0]["offload"]["state"] == "off"
+
 
 # --------------------------------------------------------------------------- #
 # config
