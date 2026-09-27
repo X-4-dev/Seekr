@@ -124,6 +124,21 @@ def test_an_unreachable_box_is_reported(stack):
     assert st["state"] == "unreachable" and "unreachable" in st["detail"]
 
 
+def test_a_refusal_from_df_mid_pass_reads_as_unreachable(stack):
+    # Review Focus 4: the probe passed, then the quota became unreadable. The
+    # pass must stop, report it and move nothing -- never crash, never guess.
+    _unit(stack, "A", 100, 1)
+    box = Box(free=0, disk=stack.disk)
+
+    def refused():
+        raise offload.BoxRefused("df: quota user: cannot read it (EPERM)")
+    box.free_bytes = refused
+    offload.run_pass(box)
+    st = offload.status_fields()["offload"]
+    assert st["state"] == "unreachable" and "EPERM" in st["detail"]
+    assert box.moved == []
+
+
 # --- validation --------------------------------------------------------------
 @pytest.fixture
 def valid(s, tmp_path, monkeypatch):

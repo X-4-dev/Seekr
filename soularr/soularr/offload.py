@@ -2,7 +2,9 @@
 Overflow offload: while the disk-headroom pause is set, move just enough of
 processed_dir to an SFTP storage box that PN gathers from at a lower priority.
 
-Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md.
+Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md,
+amended by docs/superpowers/specs/2026-09-27-overflow-box-quota-probe-design.md
+(capacity is the box's quota; a probe gates the first pass).
 Plan deviations (phases instead of album comparison) are recorded in
 docs/superpowers/plans/2026-09-26-soularr-overflow-offload.md.
 
@@ -47,6 +49,12 @@ _HELD_TIMEOUT = 600
 
 class RemoteError(Exception):
     """The storage box did not give a usable answer."""
+
+
+class BoxRefused(RemoteError):
+    """The box ANSWERED, with OFFLOAD_ERR: it is reachable and says no. Distinct
+    from a transport failure so the probe gate can tell "this box cannot be
+    used" (invalid) from "cannot reach it right now" (unreachable)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -111,7 +119,7 @@ def parse_reply(text, command):
     if last == "OFFLOAD_OK":
         return lines[:-1]
     if last.startswith("OFFLOAD_ERR"):
-        raise RemoteError(f"{command}: {last[len('OFFLOAD_ERR'):].strip()}")
+        raise BoxRefused(f"{command}: {last[len('OFFLOAD_ERR'):].strip()}")
     raise RemoteError(f"{command}: no sentinel in reply {last[:200]!r}")
 
 
@@ -200,7 +208,7 @@ class SshRemote:
             return parse_reply(text, command)
         except RemoteError as exc:
             err = proc.stderr.decode("utf-8", "replace").strip()[-300:]
-            raise RemoteError(f"{exc}{' -- ' + err if err else ''}") from None
+            raise type(exc)(f"{exc}{' -- ' + err if err else ''}") from None
 
     def free_bytes(self):
         lines = self.helper("df")
@@ -229,6 +237,11 @@ class SshRemote:
             return int(vals["ALBUMS"]), int(vals["BYTES"])
         except (KeyError, ValueError):
             raise RemoteError(f"held: unreadable answer {lines!r}") from None
+
+    def probe(self):
+        """The box's requirements check (spec 2026-09-27 §5): its INFO/WARN
+        lines. BoxRefused when the box fails a check."""
+        return self.helper("probe")
 
     def copy(self, local_dir, oid, unit, should_stop):
         """rclone copy local_dir into the box's hidden incoming dir. Raises

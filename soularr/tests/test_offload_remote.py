@@ -48,6 +48,40 @@ def test_parse_reply():
         offload.parse_reply("123\n", "df")          # truncated: never a value
 
 
+def test_an_OFFLOAD_ERR_is_a_box_refusal_and_still_a_remote_error():
+    with pytest.raises(offload.BoxRefused, match="full"):
+        offload.parse_reply("OFFLOAD_ERR box is full\n", "df")
+    assert issubclass(offload.BoxRefused, offload.RemoteError)
+
+
+def test_a_missing_sentinel_is_not_a_box_refusal():
+    # A truncated reply means the TRANSPORT failed (unreachable), not that the
+    # box refused -- the probe gate treats the two differently.
+    with pytest.raises(offload.RemoteError) as caught:
+        offload.parse_reply("123\n", "df")
+    assert not isinstance(caught.value, offload.BoxRefused)
+
+
+def test_helper_keeps_the_refusal_class_through_its_stderr_rewrap():
+    def run(argv, **kw):
+        return types.SimpleNamespace(
+            stdout=b"OFFLOAD_ERR quota user: cannot read it (EPERM)\n",
+            stderr=b"a jailshell notice", returncode=0)
+    with pytest.raises(offload.BoxRefused, match="EPERM.*jailshell notice"):
+        _remote(run=run).probe()
+
+
+def test_probe_sends_probe_and_returns_its_lines():
+    seen = {}
+
+    def run(argv, **kw):
+        seen["cmd"] = argv[-1]
+        return types.SimpleNamespace(stdout=b"INFO a\nWARN b\nOFFLOAD_OK\n",
+                                     stderr=b"", returncode=0)
+    assert _remote(run=run).probe() == ["INFO a", "WARN b"]
+    assert seen["cmd"] == "bash -s -- probe /home/overflow"
+
+
 def _remote(run=None, popen=None):
     return offload.SshRemote(host="box.example.net", port=23, user="u123",
                              key_file="/k/id", known_hosts_file="/k/kh",
