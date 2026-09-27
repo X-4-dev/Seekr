@@ -211,6 +211,12 @@ _DEFAULT_GLOBALS = {
     # that cancels drives a MagicMock slskd, so a live settle wait would poll a
     # mock that never leaves the mid-enqueue window. The wait's own tests set it.
     "cancel_settle_grace": 0,
+    # The untracked-transfer sweep: off, so no monitor-loop test meets a sweep it did
+    # not ask for (it would read the MagicMock slskd's downloads). Its own tests
+    # (test_untracked_transfers.py) drive it directly and set these.
+    "untracked_sweep_interval": 0,
+    "untracked_transfer_grace": 120,
+    "residue_action": "quarantine",
     "max_admit_retries": 2,
     # Disk-headroom admission gate. 0 = off, so the existing suite never measures
     # a disk and never sees a disk pause; the gate's own tests set them explicitly.
@@ -353,6 +359,9 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "user_fetch_failures", {})
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "folder_claims", {})
+    # untracked.py's module state: the registered grab_list, in-flight enqueue keys,
+    # first-seen times. A leak would make one test's transfers "tracked" in another.
+    soularr.reset_untracked_state()
     monkeypatch.setattr(soularr, "user_rejections", {})
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)

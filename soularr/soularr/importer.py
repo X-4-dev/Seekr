@@ -184,6 +184,48 @@ def _failed_entry_from_album_data(album_data):
     }
 
 
+def _sized_source(src_folder, src_file, file):
+    """
+    The file to stage for tracked `file`: the one under its tracked name, unless that
+    holds the wrong number of bytes and exactly one slskd rename of it holds the size
+    slskd reported -- then that rename.
+
+    slskd never overwrites: when the tracked name is taken it writes the download as
+    "<stem>_<ticks><ext>". A leftover under the tracked name (an untracked transfer
+    from an earlier grab of the same folder, often another edition) was then staged
+    in place of the real download, and beets discarded a good album over the wrong
+    track (untracked.py). The leftover is disposed of per residue_action.
+
+    Anything else keeps the old behaviour: a matching size, an unknown size, no
+    unambiguous rename, or a missing file (the FileNotFoundError path handles that).
+
+    The size is slskd's own byte count, live record first -- the same one
+    slskd_ops.unlanded_files judges the album landed by, which it must agree with.
+    """
+    expected = soularr.slskd_ops._expected_local_size(file)
+    if not expected:
+        return src_file
+    try:
+        actual = os.path.getsize(src_file)
+    except OSError:
+        return src_file
+    if actual == expected:
+        return src_file
+    name = os.path.basename(src_file)
+    renamed = soularr.find_renamed_source(src_folder, name, expected)
+    if renamed is None:
+        logger.warning(
+            f"{name} is {actual} bytes, not the {expected} slskd reported, and no renamed "
+            f"copy has that size; staging it as it is.")
+        return src_file
+    logger.warning(
+        f"{name} under the tracked name is {actual} bytes, not {expected}: a leftover "
+        f"from an earlier download into this folder. Staging slskd's renamed copy "
+        f"{os.path.basename(renamed)} instead.")
+    soularr.dispose_residue([src_file], "wrong-sized file under a tracked name")
+    return renamed
+
+
 def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab, recovering=False):
     """
     Moves all album files into the staging import folder.
@@ -267,8 +309,11 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         claimed_dsts[dst_file] = file["filename"]
         file["import_path"] = dst_file
         try:
-            shutil.move(src_file, dst_file)
-            moved_files_history.append((src_file, dst_file))
+            # Its own name: src_file stays the tracked path, which the
+            # FileNotFoundError branch below looks renames up by.
+            source = _sized_source(src_folder, src_file, file)
+            shutil.move(source, dst_file)
+            moved_files_history.append((source, dst_file))
         except FileNotFoundError:
             # Phase 4.8 idempotency: re-running an import that was interrupted
             # mid-move (e.g. a shutdown-drain timeout killed the import thread), the

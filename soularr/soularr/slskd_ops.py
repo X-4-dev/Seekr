@@ -42,9 +42,28 @@ def _ended_by_shutdown(record):
             or SHUTDOWN_EXCEPTION in (record.get("exception") or ""))
 
 
+def remote_segments(remote):
+    """
+    A remote Soulseek path's segments. The one place the local-path rule splits a
+    remote path: peers' clients write either separator, and slskd splits on both and
+    drops empty segments (FileSafety.GetDirectoryNameSafely), so this does too.
+    """
+    return [p for p in str(remote or "").replace("/", "\\").split("\\") if p]
+
+
 def local_download_path(file):
     """The local directory slskd downloads `file` into (its remote folder basename)."""
-    return os.path.join(soularr.slskd_download_dir, file["file_dir"].split("\\")[-1])
+    segments = remote_segments(file["file_dir"])
+    return os.path.join(soularr.slskd_download_dir, segments[-1] if segments else "")
+
+
+def local_file_for(remote_filename):
+    """Where slskd writes a download: <download dir>/<remote folder leaf>/<basename>,
+    or None for a path with no folder, or with no download dir configured."""
+    segments = remote_segments(remote_filename)
+    if len(segments) < 2 or not soularr.slskd_download_dir:
+        return None
+    return os.path.join(soularr.slskd_download_dir, segments[-2], segments[-1])
 
 
 def remove_local_file_and_orphans(folder, local_name):
@@ -726,7 +745,67 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     _charge_unaccepted_peer). monitor.handle_failed_file passes none: its requeue is
     a single file, so a shortfall leaves `registered` empty and takes the other exit,
     which says nothing about the peer.
+
+    Two guards against untracked transfers (untracked.py) wrap the whole call: the
+    target folder is cleared of leftovers no tracked album owns before anything is
+    enqueued (a leftover under a tracked name is what the new download collides
+    with), and the requested files count as tracked until this returns, so the
+    untracked-transfer sweep never cancels an admission in progress.
     """
+    if files and not soularr.prepare_download_folder(file_dir, [f["filename"] for f in files]):
+        return None
+    with soularr.enqueue_in_flight(username, [f["filename"] for f in files or []]):
+        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+        if downloads:
+            # Taken before enqueue_in_flight lets go, so there is no gap: under an
+            # admission_hold these stay tracked until the album is in grab_list.
+            soularr.hold_until_admitted(username, [d["filename"] for d in downloads])
+        return downloads
+
+
+def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_filenames):
+    """
+    The enqueue call raised, but slskd may have registered the files anyway (a 500 or
+    a timeout after it had written some of them): cancel whatever of the requested
+    set it now holds. Best-effort; what this cannot reach, the untracked-transfer
+    sweep cancels once it has stayed untracked for its grace period.
+
+    slskd enqueues whole directories, so it may hold unrequested siblings too. Those
+    go as well unless some album tracks them (the same peer folder can be another
+    album's grab); when what is tracked cannot be told, only the requested set goes.
+    The requested files themselves are in flight, hence "tracked", until this returns.
+    """
+    try:
+        download_list = soularr.slskd.transfers.get_downloads(username=username)
+    except Exception:
+        logger.debug(f"Could not read {username}'s downloads after a failed enqueue", exc_info=True)
+        return
+    tracked = soularr.tracked_keys()
+
+    def doomed_name(name):
+        if name in keep_filenames:
+            return False
+        if name in requested_filenames:
+            return True
+        return tracked is not None and (username, name) not in tracked
+
+    for directory in (download_list or {}).get("directories", []):
+        if directory.get("directory") != file_dir:
+            continue
+        doomed = [dict(f, username=username) for f in directory.get("files", [])
+                  if doomed_name(f.get("filename"))]
+        if not doomed:
+            return
+        logger.warning(f"The enqueue call for {username} failed after slskd registered "
+                       f"{len(doomed)} of its file(s) (dir: {file_dir}); cancelling them.")
+        wait_out_mid_enqueue(doomed)
+        for slskd_file in doomed:
+            _cancel_slskd_file(username, slskd_file, "a failed enqueue's transfer")
+        return
+
+
+def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
+    """slskd_do_enqueue's body; see its docstring."""
     keep_filenames = keep_filenames or frozenset()
     downloads = []
     if not files:
@@ -741,6 +820,11 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
         enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
     except Exception:
         logger.debug("Enqueue failed", exc_info=True)
+        # Not "nothing was queued": observed 2026-09-27, a POST that took minutes under
+        # slskd database locks and then errored had registered the files, which slskd
+        # later downloaded with nothing tracking them.
+        _abandon_after_failed_enqueue(
+            username, file_dir, {f["filename"] for f in files}, keep_filenames)
         return None
     if not enqueue:
         return None
@@ -1343,12 +1427,16 @@ def unlanded_files(files):
     is what fills a folder with "<stem>_<ticks><ext>" files.
 
     The lookup mirrors move_files_to_import_folder exactly, including its order:
-    the clean remote basename first, and only when that is ABSENT the slskd
-    write-conflict rename. A partial file under the clean name is what shutil.move
-    would take, so it counts as not-landed no matter how whole a ticks variant
-    beside it looks. An unknown expected size falls back to mere existence --
-    there is nothing to compare against and inventing a reason to hold the album
-    would be worse than the race.
+    the clean remote basename first, and the slskd write-conflict rename when that
+    is ABSENT -- or holds the wrong size beside exactly one right-sized rename,
+    which is what importer._sized_source stages (a leftover under the clean name,
+    the real download renamed). Read as not-landed, that album waited out the
+    whole settle grace, and a same-named partial in the incomplete dir marked the
+    file stranded: the retry deleted the good rename and downloaded it again. A
+    wrong-sized clean-name file with no such rename still counts as not-landed. An
+    unknown expected size falls back to mere existence -- there is nothing to
+    compare against and inventing a reason to hold the album would be worse than
+    the race.
     """
     pending = []
     for file in files:
@@ -1358,7 +1446,8 @@ def unlanded_files(files):
         path = os.path.join(folder, basename)
         try:
             if os.path.isfile(path):
-                landed = not expected or os.path.getsize(path) == expected
+                landed = (not expected or os.path.getsize(path) == expected
+                          or soularr.find_renamed_source(folder, basename, expected) is not None)
             else:
                 landed = expected and soularr.find_renamed_source(
                     folder, basename, expected) is not None

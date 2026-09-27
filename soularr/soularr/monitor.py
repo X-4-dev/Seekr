@@ -1308,7 +1308,18 @@ def _remove_completed_downloads(grab_list=None):
         )
         return
     logger.info("All downloads complete.")
+    _final_untracked_sweep(grab_list)
     _sweep_completed_downloads("run finished")
+
+
+def _final_untracked_sweep(grab_list):
+    """
+    An untracked-transfer sweep just before slskd's finished records are cleared:
+    after that a leftover an untracked download wrote can no longer be traced to it
+    (untracked.py). Off with the periodic sweep (untracked_sweep_interval = 0).
+    """
+    if soularr.untracked_sweep_interval:
+        soularr.sweep_untracked_transfers(grab_list=grab_list)
 
 
 def _sweep_completed_downloads(why):
@@ -1373,6 +1384,9 @@ def monitor_downloads(grab_list, failed_grab):
     failed_grab_lock = threading.Lock()
     poll_count = 0
     shutting_down = False
+    # The untracked-transfer sweep (and the pre-enqueue folder check) tell tracked
+    # from untracked by this grab_list; registered only while this loop owns it.
+    soularr.set_active_grab_list(grab_list)
     try:
         while True:
             # A graceful-shutdown request stops the poll loop without cancelling
@@ -1395,6 +1409,7 @@ def monitor_downloads(grab_list, failed_grab):
             # Only finished threads are dropped, and nothing downstream reads the
             # list's length as a decision, so this is purely a memory bound.
             import_threads.prune_and_any_alive()
+            soularr.maybe_sweep_untracked_transfers()
             # Refresh the status heartbeat each poll (a no-op outside daemon mode).
             # A daemon running the batch path can sit in this loop for hours; the
             # windowed driver publishes per-poll, and without this the heartbeat
@@ -1441,6 +1456,7 @@ def monitor_downloads(grab_list, failed_grab):
         # the process past shutdown_drain_seconds; otherwise wait for every import.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
+        soularr.set_active_grab_list(None)
     _remove_completed_downloads(grab_list)
 
 
@@ -1791,6 +1807,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # this driver instead, so its first orphan pass runs on the first poll. Every
     # other caller has just run recover_pending_imports, so it waits an interval.
     last_orphan_redrive = None if continuous else run_started_at
+    # See monitor_downloads: the untracked-transfer sweep's view of what is tracked.
+    soularr.set_active_grab_list(grab_list)
     try:
         while True:
             shutting_down = event.is_set()
@@ -2048,6 +2066,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             _any_downloading, _read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
+            soularr.maybe_sweep_untracked_transfers()
             # Refresh the transferring count from this cycle's classifications for the
             # next top-up. Only cleanly-read albums appear in state_by_id. An album
             # that finished this cycle is classified "downloading" (no InProgress
@@ -2193,6 +2212,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 if stack_busy:
                     pause_swept = False
                 elif not pause_swept:
+                    _final_untracked_sweep(grab_list)
                     _sweep_completed_downloads("paused and drained")
                     pause_swept = True
             # --- NOT-STARTED GRACE (windowed only) ---
@@ -2306,5 +2326,6 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
         # background and their albums resume via reconcile next start.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
+        soularr.set_active_grab_list(None)
     _remove_completed_downloads(grab_list)
     return admitted_count

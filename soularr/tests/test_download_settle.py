@@ -69,12 +69,18 @@ class TestUnlandedFiles:
         _write(tmp_path, "song_639193163838853764.flac", 10)
         assert s.unlanded_files([_file(tmp_path)]) == []
 
-    def test_partial_clean_file_wins_over_whole_ticks_variant(self, s, tmp_path):
-        # Mirror the importer exactly: it only consults find_renamed_source when the
-        # CLEAN name is missing. A partial clean file is what shutil.move would
-        # actually take, so the album is not landed however good the variant looks.
+    def test_whole_ticks_variant_beside_a_wrong_sized_clean_file_has_landed(self, s, tmp_path):
+        # Mirror the importer exactly. It stages the one right-sized rename when the
+        # CLEAN name holds the wrong size (importer._sized_source: a leftover under
+        # the clean name, the real download renamed), so that album has landed.
         _write(tmp_path, "song.flac", 3)
         _write(tmp_path, "song_639193163838853764.flac", 10)
+        assert s.unlanded_files([_file(tmp_path)]) == []
+
+    def test_partial_clean_file_with_no_whole_variant_has_not_landed(self, s, tmp_path):
+        # ...and with no right-sized rename the importer takes the clean file as it is.
+        _write(tmp_path, "song.flac", 3)
+        _write(tmp_path, "song_639193163838853764.flac", 7)
         assert s.unlanded_files([_file(tmp_path)]) == ["song.flac"]
 
     def test_unknown_expected_size_falls_back_to_existence(self, s, tmp_path):

@@ -241,6 +241,12 @@ queued_grace_polls = None
 # copy behind for the re-download to collide with (monitor._album_bytes_landed).
 files_settle_grace = None
 cancel_settle_grace = None
+# The untracked-transfer sweep (untracked.py): seconds between sweeps (0 = off), how
+# long a live transfer must stay untracked before it is cancelled, and what happens
+# to the files untracked transfers leave behind ("quarantine" or "delete").
+untracked_sweep_interval = None
+untracked_transfer_grace = None
+residue_action = None
 
 # Local download folders currently spoken for: {normalised leaf: album_id}.
 # Guards H4 -- two different albums whose remote folders share a basename land in
@@ -595,6 +601,7 @@ from soularr.slskd_ops import *  # noqa: E402,F401,F403
 from soularr.importer import *  # noqa: E402,F401,F403
 from soularr.beets_import import *  # noqa: E402,F401,F403
 from soularr.staging_guard import *  # noqa: E402,F401,F403
+from soularr.untracked import *  # noqa: E402,F401,F403
 from soularr.search import *  # noqa: E402,F401,F403
 from soularr.failures import *  # noqa: E402,F401,F403
 from soularr.chat_captcha import *  # noqa: E402,F401,F403

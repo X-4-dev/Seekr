@@ -426,12 +426,10 @@ def _busy_folders(index):
         state = (transfer or {}).get("state") or ""
         if "Completed" in state:
             continue
-        remote = str((transfer or {}).get("filename") or "").replace("/", "\\")
-        parts = [p for p in remote.split("\\") if p]
-        if len(parts) < 2:
+        local = soularr.local_file_for((transfer or {}).get("filename"))
+        if not local:
             continue
-        busy.add(os.path.normcase(os.path.normpath(
-            os.path.join(soularr.slskd_download_dir, parts[-2]))))
+        busy.add(os.path.normcase(os.path.normpath(os.path.dirname(local))))
     return busy
 
 
