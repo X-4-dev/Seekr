@@ -722,18 +722,29 @@ def run_pass(remote):
 
 
 def _refresh_figures(remote):
+    # held first and on its own: a box whose df refuses (an unreadable quota)
+    # still shows what it holds -- PN is draining that backlog regardless.
     try:
         albums, nbytes = remote.held()
-        free = remote.free_bytes()
     except RemoteError as exc:
-        with _status_lock:
-            if _status.get("state") not in ("stuck",):
-                _status.update(state="unreachable", detail=str(exc))
+        _figures_failed(exc)
         return
     _set_status(held_albums=albums, held_gb=round(nbytes / _GB, 1),
-                remote_free_gb=round(free / _GB, 1),
                 key=overflow_key(soularr.offload_host_key_fingerprint,
                                  soularr.offload_path))
+    try:
+        free = remote.free_bytes()
+    except RemoteError as exc:
+        _figures_failed(exc)
+        return
+    _set_status(remote_free_gb=round(free / _GB, 1))
+
+
+def _figures_failed(exc):
+    # stuck and a refused probe are the more specific states; keep them.
+    with _status_lock:
+        if _status.get("state") not in ("stuck", "invalid"):
+            _status.update(state="unreachable", detail=str(exc))
 
 
 def _leftovers():
@@ -757,13 +768,14 @@ def _box_id():
             soularr.offload_sftp_user, soularr.offload_path)
 
 
-def _probe(remote):
+def _probe(remote, show=True):
     """True once the box probe has passed in this process (spec 2026-09-27 §6).
 
     A box that answers and fails a check is `invalid` (one latched ERROR, the
     same line an invalid configuration logs); a box that cannot be reached is
     `unreachable` and simply retried. Only a PASS is latched, and only for the
-    box it ran against."""
+    box it ran against. show=False logs but leaves the status alone (stuck
+    claims own it)."""
     box = _box_id()
     if _probed[0] == box:
         return True
@@ -774,10 +786,12 @@ def _probe(remote):
         if problem != _invalid_logged[0]:
             _invalid_logged[0] = problem
             logger.error("offload is OFF: %s", problem)
-        _set_status(state="invalid", detail=problem)
+        if show:
+            _set_status(state="invalid", detail=problem)
         return False
     except RemoteError as exc:
-        _set_status(state="unreachable", detail=str(exc))
+        if show:
+            _set_status(state="unreachable", detail=str(exc))
         logger.warning("offload: the storage box is unreachable: %s", exc)
         return False
     for line in lines:
@@ -803,14 +817,19 @@ def _work():
             # box on every 5s poll for as long as the stack is paused (review I1).
             _last_kind[0] = "held"
             return
-        if not _probe(remote):
-            # Parent review I1: an unusable box waits retry_interval, never
-            # the next 5s poll.
-            _last_kind[0] = "held"
-            return
-        _invalid_logged[0] = ""
+        # A failing probe refuses new MOVES only: the sweep and the held
+        # figures below still run, because PN keeps draining a box the stack
+        # may not move to (a retired one), and its backlog must stay visible.
+        # Stuck claims keep their own state and detail.
+        probed = _probe(remote, show=not stuck)
+        if probed:
+            _invalid_logged[0] = ""
         if stuck:
             _set_status(state="stuck")
+            _last_kind[0] = "held"
+        elif not probed:
+            # Parent review I1: an unusable box waits retry_interval, never
+            # the next 5s poll.
             _last_kind[0] = "held"
         elif soularr.offload_enabled and soularr.disk_pause_event.is_set():
             _last_kind[0] = "move"

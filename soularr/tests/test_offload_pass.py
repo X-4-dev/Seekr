@@ -254,6 +254,9 @@ class ProbeBox:
     def __init__(self, probe):
         self.probe_answer = probe          # lines to return, or an exception to raise
         self.probes = 0
+        self.sweeps = 0
+        self.held_answer = (0, 0)
+        self.free_answer = 10 ** 12        # bytes, or an exception to raise
 
     def probe(self):
         self.probes += 1
@@ -262,13 +265,16 @@ class ProbeBox:
         return list(self.probe_answer)
 
     def sweep(self, *a):
+        self.sweeps += 1
         return 0
 
     def held(self):
-        return (0, 0)
+        return self.held_answer
 
     def free_bytes(self):
-        return 10 ** 12
+        if isinstance(self.free_answer, Exception):
+            raise self.free_answer
+        return self.free_answer
 
 
 @pytest.fixture
@@ -353,6 +359,33 @@ def test_probe_lines_are_logged_at_their_level(probing, caplog):
     got = {(r.levelno, r.getMessage()) for r in caplog.records}
     assert (logging.INFO, "offload: box probe: effective free 42") in got
     assert (logging.WARNING, "offload: box probe: quota user has an inode limit") in got
+
+
+def test_a_refused_probe_still_sweeps_and_shows_what_the_box_holds(probing):
+    # Final review M2 / parent O10: a retired box (enabled = false, keys kept)
+    # is still drained by PN. If its probe starts failing -- here the quota
+    # became unreadable, so df refuses too -- its backlog must stay VISIBLE and
+    # its stale incoming copies swept; only new moves are refused.
+    probing.box.probe_answer = offload.BoxRefused("probe: quota user: cannot read it (EPERM)")
+    probing.box.held_answer = (3, 2 * 1024 ** 3)
+    probing.box.free_answer = offload.BoxRefused("df: quota user: cannot read it (EPERM)")
+    offload._work()
+    st = offload.status_fields()["offload"]
+    assert probing.passes == 0
+    assert probing.box.sweeps == 1
+    assert st["held_albums"] == 3 and st["held_gb"] == 2.0
+    assert st["state"] == "invalid"                  # not masked by df's refusal
+    assert st["detail"].startswith("box probe: ")
+
+
+def test_stuck_claims_show_over_a_failing_probe(probing, monkeypatch):
+    # Final review M2: `stuck` is the state that needs the operator's hands;
+    # a failing probe must not hide it (the probe's ERROR is still logged).
+    monkeypatch.setattr(offload, "reconcile", lambda remote: 1)
+    probing.box.probe_answer = offload.BoxRefused("probe: bash 3.2.57 is older than 4")
+    offload._work()
+    assert offload.status_fields()["offload"]["state"] == "stuck"
+    assert probing.passes == 0
 
 
 def test_reset_forgets_a_passed_probe(probing):
