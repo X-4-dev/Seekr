@@ -1337,6 +1337,16 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
     grab list), album (the full Seekr record, for re-admit on a not-started reclaim)
     and admit_retries (how many times this album has already been re-admitted).
     """
+    # Everything the enqueues register stays tracked (untracked.admission_hold) until
+    # the grab_list insert below: an admit worker runs beside the monitor's
+    # untracked-transfer sweep, and a multi-disc album's earlier discs are otherwise
+    # untracked for as long as its later discs take to register.
+    with soularr.admission_hold():
+        return _enqueue_plan(plan, grab_list, failed_grab, record_no_match)
+
+
+def _enqueue_plan(plan, grab_list, failed_grab, record_no_match):
+    """enqueue_plan's body; see its docstring."""
     album = plan["album"]
     album_id = plan["album_id"]
     artist_name = album["artistName"]

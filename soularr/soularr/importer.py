@@ -198,8 +198,11 @@ def _sized_source(src_folder, src_file, file):
 
     Anything else keeps the old behaviour: a matching size, an unknown size, no
     unambiguous rename, or a missing file (the FileNotFoundError path handles that).
+
+    The size is slskd's own byte count, live record first -- the same one
+    slskd_ops.unlanded_files judges the album landed by, which it must agree with.
     """
-    expected = file.get("size")
+    expected = soularr.slskd_ops._expected_local_size(file)
     if not expected:
         return src_file
     try:
@@ -306,9 +309,11 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         claimed_dsts[dst_file] = file["filename"]
         file["import_path"] = dst_file
         try:
-            src_file = _sized_source(src_folder, src_file, file)
-            shutil.move(src_file, dst_file)
-            moved_files_history.append((src_file, dst_file))
+            # Its own name: src_file stays the tracked path, which the
+            # FileNotFoundError branch below looks renames up by.
+            source = _sized_source(src_folder, src_file, file)
+            shutil.move(source, dst_file)
+            moved_files_history.append((source, dst_file))
         except FileNotFoundError:
             # Phase 4.8 idempotency: re-running an import that was interrupted
             # mid-move (e.g. a shutdown-drain timeout killed the import thread), the

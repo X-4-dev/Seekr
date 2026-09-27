@@ -158,6 +158,32 @@ class TestSweepCancelsLiveUntrackedTransfers:
         assert s.sweep_untracked_transfers(index=index, now=150) == (0, 0)
         assert s.sweep_untracked_transfers(index=index, now=200) == (1, 0)
 
+    def test_a_cancelled_transfers_partial_is_deleted(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        # remove=True drops the record, so no later sweep sees an ended one to clear
+        # the partial by: the cancel itself has to.
+        incomplete = tmp_path / "incomplete" / USER / "Music" / "Artist" / LEAF
+        incomplete.mkdir(parents=True)
+        _write(incomplete, "01.flac", size=3)
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        s.set_active_grab_list({})
+        index = _index((USER, [_record("01.flac", "InProgress", "r1")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        assert (incomplete / "01.flac").exists(), "not before the cancel"
+        assert s.sweep_untracked_transfers(index=index, now=150) == (1, 0)
+        assert not (incomplete / "01.flac").exists()
+
+    def test_a_partial_whose_cancel_failed_is_kept(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        incomplete = tmp_path / "incomplete" / USER / "Music" / "Artist" / LEAF
+        incomplete.mkdir(parents=True)
+        _write(incomplete, "01.flac", size=3)
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        mock_slskd.transfers.cancel_download.side_effect = RuntimeError("500")
+        s.set_active_grab_list({})
+        index = _index((USER, [_record("01.flac", "InProgress", "r1")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        s.sweep_untracked_transfers(index=index, now=150)
+        assert (incomplete / "01.flac").exists()
+
 
 # --------------------------------------------------------------------------- #
 # the sweep: what ended transfers left behind
@@ -241,6 +267,59 @@ class TestSweepDisposesOfLeftovers:
         s.sweep_untracked_transfers(index=index, now=0)
         assert (incomplete / "01.flac").exists()
 
+    def test_a_partial_is_deleted_when_nothing_reached_the_download_dir(
+            self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        # A transfer that never finished left its partial and NO download folder --
+        # the partial is the whole point, so the folder's absence must not skip it.
+        dl.rmdir()
+        incomplete = tmp_path / "incomplete" / USER / "Music" / "Artist" / LEAF
+        incomplete.mkdir(parents=True)
+        _write(incomplete, "01.flac", size=3)
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        s.set_active_grab_list({})
+        index = _index((USER, [_record("01.flac", "Completed, Errored", "r1")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        assert not (incomplete / "01.flac").exists()
+
+    def test_the_incomplete_dir_is_walked_once_per_ended_transfer(
+            self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        # slskd keeps ended records until they are swept, and each look is a walk of
+        # the whole incomplete dir.
+        monkeypatch.setattr(s, "slskd_incomplete_dir", str(tmp_path / "incomplete"))
+        walks = []
+        monkeypatch.setattr(s, "find_in_incomplete", lambda files: walks.append(files) or {})
+        s.set_active_grab_list({})
+        index = _index((USER, [_record("01.flac", "Completed, Errored", "r1")]))
+        for now in (0, 60, 120):
+            s.sweep_untracked_transfers(index=index, now=now)
+        assert len(walks) == 1
+
+    def test_a_parked_albums_files_are_untouched(self, s, mock_slskd, dl, tmp_path, monkeypatch):
+        # Parked in place: out of grab_list, audio still in the download dir, slskd
+        # records never removed -- and parking promises not to delete a byte.
+        parked_path = tmp_path / "parked.json"
+        monkeypatch.setattr(s, "parked_imports_file_path", str(parked_path))
+        assert s.save_parked_imports(str(parked_path), {9: {"files": [_tracked("01.flac")]}})
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r1")]))
+        assert s.sweep_untracked_transfers(index=index, now=0) == (0, 0)
+        assert (dl / "01.flac").exists()
+        monkeypatch.setattr(s, "fetch_downloads_index", lambda: index)
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
+        assert (dl / "01.flac").exists()
+
+    def test_nothing_is_disposed_of_while_a_force_import_is_on(self, s, mock_slskd, dl, monkeypatch):
+        # Its disk half imports exactly the folders no album claims.
+        monkeypatch.setattr(s.tasks, "snapshot", lambda: {"state": s.tasks.RUNNING})
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r1"),
+                               _record("02.flac", "InProgress", "r2")]))
+        s.sweep_untracked_transfers(index=index, now=0)
+        assert s.sweep_untracked_transfers(index=index, now=150) == (1, 0), "cancels still go"
+        assert (dl / "01.flac").exists()
+
 
 # --------------------------------------------------------------------------- #
 # interval gating
@@ -322,6 +401,16 @@ class TestPrepareDownloadFolder:
         assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is True
         assert (dl / "01.flac").exists()
 
+    def test_a_quarantine_that_fails_skips_the_candidate(self, s, mock_slskd, dl, monkeypatch):
+        # Same answer as a delete that fails: the leftover is still there to collide
+        # with. Only quarantine with NO dir configured proceeds (with a warning).
+        self._no_transfers(s, monkeypatch)
+        monkeypatch.setattr(s.untracked, "_quarantine_file", lambda *a: False)
+        s.set_active_grab_list({})
+        _write(dl, "01.flac")
+        assert s.prepare_download_folder(DIR, [_remote("01.flac")]) is False
+        assert (dl / "01.flac").exists()
+
 
 # --------------------------------------------------------------------------- #
 # slskd_do_enqueue
@@ -355,6 +444,67 @@ class TestEnqueue:
 
 
 # --------------------------------------------------------------------------- #
+# an admission: tracked until the album is in grab_list
+# --------------------------------------------------------------------------- #
+class TestAdmissionHold:
+    def _registers(self, mock_slskd, *names):
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = {"directories": [{
+            "directory": DIR, "files": [
+                {"id": f"r{i}", "filename": _remote(n), "size": 10, "state": "Queued, Remotely"}
+                for i, n in enumerate(names)]}]}
+
+    def test_what_an_enqueue_registered_stays_tracked_until_the_hold_ends(self, s, mock_slskd, dl):
+        # A multi-disc album enters grab_list only after its LAST disc registers; the
+        # first disc's transfers must not read untracked in between.
+        self._registers(mock_slskd, "01.flac")
+        s.set_active_grab_list({})
+        with s.admission_hold():
+            assert s.slskd_do_enqueue(USER, [{"filename": _remote("01.flac"), "size": 10}], DIR)
+            assert (USER, _remote("01.flac")) in s.untracked._in_flight
+            _write(dl, "01.flac")
+            index = _index((USER, [_record("01.flac", "Completed, Succeeded", "r0")]))
+            assert s.sweep_untracked_transfers(index=index, now=0) == (0, 0)
+            assert s.sweep_untracked_transfers(index=index, now=10_000) == (0, 0)
+            assert (dl / "01.flac").exists(), "a disc that already finished is not disposed of"
+        assert s.untracked._in_flight == {}
+
+    def test_outside_a_hold_the_enqueue_lets_go_on_return(self, s, mock_slskd, dl):
+        self._registers(mock_slskd, "01.flac")
+        assert s.slskd_do_enqueue(USER, [{"filename": _remote("01.flac"), "size": 10}], DIR)
+        assert s.untracked._in_flight == {}
+
+    def test_a_failed_enqueue_is_not_held(self, s, mock_slskd, dl):
+        # Its transfers are being walked away from; the sweep may cancel what that missed.
+        mock_slskd.transfers.enqueue.return_value = False
+        with s.admission_hold():
+            assert s.slskd_do_enqueue(USER, [{"filename": _remote("01.flac"), "size": 10}], DIR) is None
+            assert s.untracked._in_flight == {}
+
+    def test_enqueue_plan_inserts_inside_the_hold(self, s, monkeypatch):
+        seen = {}
+
+        class Recording(dict):
+            def __setitem__(self, key, value):
+                seen["held"] = dict(s.untracked._in_flight)
+                super().__setitem__(key, value)
+
+        def enqueue_single(album, candidates, filetype, match_info):
+            s.hold_until_admitted(USER, [_remote("01.flac")])
+            return True, [_tracked("01.flac")], []
+
+        monkeypatch.setattr(s, "_enqueue_single", enqueue_single)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda *a: None)
+        album = {"id": 5, "title": "T", "artistName": "A"}
+        plan = {"album": album, "album_id": 5, "track_count": 1,
+                "filetypes": [{"filetype": "flac", "single": [object()], "multi": None}]}
+        grab_list = Recording()
+        assert s.enqueue_plan(plan, grab_list, []) is True
+        assert seen["held"] == {(USER, _remote("01.flac")): 1}
+        assert s.untracked._in_flight == {}
+
+
+# --------------------------------------------------------------------------- #
 # staging: the leftover under the tracked name
 # --------------------------------------------------------------------------- #
 class TestStagingTakesTheRightSizedCopy:
@@ -382,6 +532,27 @@ class TestStagingTakesTheRightSizedCopy:
         assert s.importer._sized_source(str(dl), str(path), {}) == str(path)
         missing = str(dl / "02.flac")
         assert s.importer._sized_source(str(dl), missing, {"size": 10}) == missing
+
+    def test_the_live_records_size_decides(self, s, dl):
+        # The same byte count unlanded_files judges the album by: slskd's live record
+        # first (an adopted re-enqueued copy's journaled size predates the adoption).
+        leftover = _write(dl, "01.flac", size=5)
+        renamed = _write(dl, "01_639193163838853764.flac", size=10)
+        file = {"size": 7, "status": {"size": 10}}
+        assert s.importer._sized_source(str(dl), str(leftover), file) == str(renamed)
+
+    def test_the_album_reads_landed_when_staging_would_take_the_rename(self, s, dl):
+        # Read as not-landed, the album waited out files_settle_grace and a same-named
+        # partial marked it stranded: the retry deleted the good rename.
+        _write(dl, "01.flac", size=5)
+        _write(dl, "01_639193163838853764.flac", size=10)
+        tracked = dict(_tracked("01.flac"), size=10)
+        assert s.unlanded_files([tracked]) == []
+
+    def test_a_wrong_size_with_no_right_sized_rename_is_not_landed(self, s, dl):
+        _write(dl, "01.flac", size=5)
+        tracked = dict(_tracked("01.flac"), size=10)
+        assert s.unlanded_files([tracked]) == ["01.flac"]
 
 
 # --------------------------------------------------------------------------- #

@@ -27,7 +27,9 @@ This module closes that from three sides:
   prepare_download_folder    before any enqueue: clear the target folder of leftovers
                              no tracked album owns, so the grab cannot collide.
   enqueue_in_flight          what slskd_do_enqueue is registering right now counts as
-                             tracked, so the sweep never races an admission.
+                             tracked, so the sweep never races an admission;
+  admission_hold             and what it registered stays tracked until the album
+                             is in grab_list (every disc of a multi-disc album).
 
 "Tracked" means a file of an album in the active grab_list, or a key an enqueue is
 registering; with no grab_list registered (outside the monitor) nothing is touched,
@@ -54,8 +56,14 @@ _active = {"grab_list": None}
 _in_flight = {}
 # (username, remote filename) -> monotonic time the sweep first saw it live and untracked.
 _first_seen = {}
+# Ended untracked keys whose partial the sweep has already looked for: each look is a
+# walk of the whole incomplete dir, and slskd keeps ended records until they are swept.
+_partials_done = set()
 _state_lock = threading.Lock()
 _last_sweep = {"at": None}
+# Per admitting thread: the keys admission_hold keeps tracked until the album is in
+# grab_list (hold_until_admitted). None outside a hold.
+_admission = threading.local()
 
 
 def set_active_grab_list(grab_list):
@@ -64,12 +72,32 @@ def set_active_grab_list(grab_list):
 
 
 def reset_untracked_state():
-    """Forget everything; for tests and a fresh monitor run."""
+    """Forget everything; for tests."""
     with _state_lock:
         _in_flight.clear()
         _first_seen.clear()
+        _partials_done.clear()
     _last_sweep["at"] = None
     _active["grab_list"] = None
+    _admission.keys = None
+
+
+def _acquire(keys):
+    with _state_lock:
+        for key in keys:
+            _in_flight[key] = _in_flight.get(key, 0) + 1
+
+
+def _release(keys):
+    """Let go of `keys`; the sweep's grace for each restarts from now."""
+    with _state_lock:
+        for key in keys:
+            left = _in_flight.get(key, 0) - 1
+            if left > 0:
+                _in_flight[key] = left
+            else:
+                _in_flight.pop(key, None)
+            _first_seen.pop(key, None)
 
 
 @contextlib.contextmanager
@@ -78,25 +106,51 @@ def enqueue_in_flight(username, filenames):
     Hold (username, filename) for each of `filenames` as tracked while the block runs.
 
     slskd_do_enqueue wraps its whole registration in this: from the POST until it
-    returns, the transfers exist in slskd but no album holds them yet. The caller
-    inserts the album into grab_list moments after it returns; the sweep's grace
-    period covers that gap, and is restarted here so it is measured from the release.
+    returns, the transfers exist in slskd but no album holds them yet. What it
+    registered stays held past that return when an admission_hold is open
+    (hold_until_admitted); otherwise the sweep's grace period covers the gap to the
+    grab_list insert, and is restarted here so it is measured from the release.
     """
     keys = [(username, name) for name in filenames]
-    with _state_lock:
-        for key in keys:
-            _in_flight[key] = _in_flight.get(key, 0) + 1
+    _acquire(keys)
     try:
         yield
     finally:
-        with _state_lock:
-            for key in keys:
-                left = _in_flight.get(key, 0) - 1
-                if left > 0:
-                    _in_flight[key] = left
-                else:
-                    _in_flight.pop(key, None)
-                _first_seen.pop(key, None)
+        _release(keys)
+
+
+@contextlib.contextmanager
+def admission_hold():
+    """
+    Keep what this thread's enqueues register tracked until the block exits.
+
+    enqueue_in_flight ends when slskd_do_enqueue returns, but an album enters
+    grab_list only once its caller has enqueued EVERY folder of it. A multi-disc
+    album's first disc was untracked for as long as the other discs took to
+    register -- minutes under slskd lock storms, past the grace -- so the sweep
+    cancelled it, and disposed of any of its tracks that had already finished (the
+    ended-transfer branch has no grace). enqueue_plan wraps the whole admission, the
+    grab_list insert included, in this. Nested holds defer to the outermost.
+    """
+    if getattr(_admission, "keys", None) is not None:
+        yield
+        return
+    _admission.keys = []
+    try:
+        yield
+    finally:
+        keys, _admission.keys = _admission.keys, None
+        _release(keys)
+
+
+def hold_until_admitted(username, filenames):
+    """Keep these keys tracked until the enclosing admission_hold exits (no-op outside one)."""
+    held = getattr(_admission, "keys", None)
+    if held is None:
+        return
+    keys = [(username, name) for name in filenames]
+    _acquire(keys)
+    held.extend(keys)
 
 
 def local_file_for(remote_filename):
@@ -116,6 +170,10 @@ def _owned(grab_list=None):
     (keys, paths) spoken for by tracked or in-flight transfers, or None when no
     grab_list is given or registered. A path covers its "<stem>_<ticks>" renames too:
     when a leftover holds the clean name, the tracked download IS the renamed copy.
+
+    Albums PARKED in place count as tracked too. They left grab_list for the parked
+    store with their audio still in the download dir and their slskd records never
+    removed, and parking promises not to delete a byte: a force import un-parks them.
     """
     if grab_list is None:
         grab_list = _active["grab_list"]
@@ -126,6 +184,9 @@ def _owned(grab_list=None):
         for entry in list(grab_list.values()):
             for f in entry.get("files") or []:
                 keys.add((f.get("username"), f.get("filename")))
+    for entry in soularr.load_parked_imports(soularr.parked_imports_file_path).values():
+        for f in entry.get("files") or []:
+            keys.add((f.get("username"), f.get("filename")))
     with _state_lock:
         keys.update(_in_flight)
     paths = set()
@@ -198,6 +259,21 @@ def _is_live(record):
     return not str(record.get("state") or "").startswith("Completed")
 
 
+def _force_import_active():
+    """
+    A force import is queued or running. Its disk half imports exactly the folders
+    no album claims, so the sweep leaves their files alone meanwhile: disposing of
+    them would pull audio out from under a beets run, and the paused-and-drained
+    sweep that fires when the force import's drain completes would empty the folders
+    it is about to import.
+    """
+    try:
+        return soularr.tasks.snapshot().get("state") != soularr.tasks.IDLE
+    except Exception:
+        # Cannot tell: dispose of nothing this pass (the next one asks again).
+        return True
+
+
 def _recently_ended_by_shutdown(records, now_wall):
     """
     True while slskd may still re-request a transfer it ended by restarting (it does,
@@ -240,19 +316,26 @@ def sweep_untracked_transfers(index=None, now=None, grab_list=None):
 
 
 def _sweep(index, now, grab_list):
-    owned = _owned(grab_list)
-    if owned is None:
+    if grab_list is None and _active["grab_list"] is None:
         return 0, 0
-    owned_keys, owned_paths = owned
     if index is None:
         index = soularr.fetch_downloads_index()
     by_name = getattr(index, "by_name", None)
     if by_name is None:
         return 0, 0
+    # What is tracked is read AFTER slskd's list, never before: a transfer in that
+    # list was registered before it was read, so by now its admission is either
+    # still held or already in grab_list. Read first, an admission that registered
+    # (and finished a small file) during the read would look untracked.
+    owned = _owned(grab_list)
+    if owned is None:
+        return 0, 0
+    owned_keys, owned_paths = owned
     now = time.monotonic() if now is None else now
     now_wall = time.time()
     grace = soularr.untracked_transfer_grace or 0
-    cancelled = disposed = 0
+    disposing = not _force_import_active()
+    disposed = 0
     folder_exists = {}
     emptied = set()
     to_cancel = []
@@ -261,6 +344,7 @@ def _sweep(index, now, grab_list):
         if key in owned_keys:
             with _state_lock:
                 _first_seen.pop(key, None)
+                _partials_done.discard(key)
             continue
         live = [r for r in records if _is_live(r)]
         if live:
@@ -270,6 +354,7 @@ def _sweep(index, now, grab_list):
                 continue
             with _state_lock:
                 first = _first_seen.setdefault(key, now)
+                _partials_done.discard(key)
             if now - first < grace:
                 continue
             to_cancel.extend((username, remote_filename, record) for record in live)
@@ -277,21 +362,25 @@ def _sweep(index, now, grab_list):
         with _state_lock:
             _first_seen.pop(key, None)
         local = local_file_for(remote_filename)
-        if not local:
+        if not local or not disposing or _recently_ended_by_shutdown(records, now_wall):
             continue
         folder = os.path.dirname(local)
         if folder not in folder_exists:
             folder_exists[folder] = os.path.isdir(folder)
-        if not folder_exists[folder] or _recently_ended_by_shutdown(records, now_wall):
-            continue
-        candidates = ([local] if os.path.isfile(local) else []) + soularr.find_renamed_orphans(
-            folder, os.path.basename(local))
-        leftovers = [p for p in candidates if not _is_owned_path(p, owned_paths)]
-        if leftovers and dispose_residue(leftovers, f"untracked transfer from {username}"):
-            disposed += len([p for p in leftovers if not os.path.exists(p)])
-            emptied.add(folder)
-        if soularr.slskd_incomplete_dir and not _is_owned_path(local, owned_paths):
+        if folder_exists[folder]:
+            candidates = ([local] if os.path.isfile(local) else []) + soularr.find_renamed_orphans(
+                folder, os.path.basename(local))
+            leftovers = [p for p in candidates if not _is_owned_path(p, owned_paths)]
+            if leftovers and dispose_residue(leftovers, f"untracked transfer from {username}"):
+                disposed += len([p for p in leftovers if not os.path.exists(p)])
+                emptied.add(folder)
+        # NOT behind the download folder's existence: a transfer that never finished
+        # left nothing there, only its partial -- which is the case this is for.
+        if (soularr.slskd_incomplete_dir and key not in _partials_done
+                and not _is_owned_path(local, owned_paths)):
             _delete_partials(username, remote_filename)
+            with _state_lock:
+                _partials_done.add(key)
     for folder in emptied:
         # Only if nothing is left: rmdir refuses a non-empty directory.
         try:
@@ -302,8 +391,16 @@ def _sweep(index, now, grab_list):
         # Keys slskd no longer holds at all (removed): nothing left to time.
         for key in [k for k in _first_seen if k not in by_name]:
             del _first_seen[key]
-    cancelled = _cancel_all(to_cancel)
-    return cancelled, disposed
+        _partials_done.intersection_update(by_name)
+    results = _cancel_all(to_cancel)
+    if disposing and soularr.slskd_incomplete_dir:
+        # A confirmed cancel leaves the partial behind in slskd's incomplete dir, and
+        # with remove=True no later sweep sees an ended record to clear it by.
+        for (username, remote_filename, _record), ok in zip(to_cancel, results):
+            local = local_file_for(remote_filename)
+            if ok and local and not _is_owned_path(local, owned_paths):
+                _delete_partials(username, remote_filename)
+    return sum(results), disposed
 
 
 def _cancel_one(job):
@@ -325,13 +422,14 @@ def _cancel_all(jobs):
     Cancel concurrently. The sweep runs in the monitor loop, and slskd's cancel blocks
     until the transfer winds down (3-10s per file under load): after an slskd restart
     resurrects a few dozen, one at a time would stall polling for minutes. Same bound
-    as the operator Stop's cancel (backlog.STOP_CANCEL_WORKERS).
+    as the operator Stop's cancel (backlog.STOP_CANCEL_WORKERS). Returns one bool per
+    job: whether its cancel went through.
     """
     if len(jobs) <= 1:
-        return sum(_cancel_one(job) for job in jobs)
+        return [_cancel_one(job) for job in jobs]
     with ThreadPoolExecutor(max_workers=min(soularr.STOP_CANCEL_WORKERS, len(jobs)),
                             thread_name_prefix="untracked-cancel") as pool:
-        return sum(pool.map(_cancel_one, jobs))
+        return list(pool.map(_cancel_one, jobs))
 
 
 def maybe_sweep_untracked_transfers():
@@ -407,7 +505,9 @@ def prepare_download_folder(file_dir, requested_filenames):
     if leftovers:
         dispose_residue(leftovers, f"leftovers in {leaf!r} before a new grab")
         left = [p for p in leftovers if os.path.exists(p)]
-        if left and soularr.residue_action == "delete":
+        if left and (soularr.residue_action == "delete" or soularr.dupe_quarantine_dir):
+            # A delete or a quarantine move that failed: the grab would collide with
+            # what is still there, so try another candidate.
             return False
         if left:
             # quarantine without a quarantine dir: the files stay, and the grab would
@@ -418,7 +518,7 @@ def prepare_download_folder(file_dir, requested_filenames):
 
 
 __all__ = [
-    "set_active_grab_list", "reset_untracked_state", "enqueue_in_flight", "local_file_for",
-    "dispose_residue", "sweep_untracked_transfers", "maybe_sweep_untracked_transfers",
-    "prepare_download_folder",
+    "set_active_grab_list", "reset_untracked_state", "enqueue_in_flight", "admission_hold",
+    "hold_until_admitted", "local_file_for", "dispose_residue", "sweep_untracked_transfers",
+    "maybe_sweep_untracked_transfers", "prepare_download_folder",
 ]

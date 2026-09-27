@@ -736,7 +736,12 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     if files and not soularr.prepare_download_folder(file_dir, [f["filename"] for f in files]):
         return None
     with soularr.enqueue_in_flight(username, [f["filename"] for f in files or []]):
-        return _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+        downloads = _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+        if downloads:
+            # Taken before enqueue_in_flight lets go, so there is no gap: under an
+            # admission_hold these stay tracked until the album is in grab_list.
+            soularr.hold_until_admitted(username, [d["filename"] for d in downloads])
+        return downloads
 
 
 def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_filenames):
@@ -1390,12 +1395,16 @@ def unlanded_files(files):
     is what fills a folder with "<stem>_<ticks><ext>" files.
 
     The lookup mirrors move_files_to_import_folder exactly, including its order:
-    the clean remote basename first, and only when that is ABSENT the slskd
-    write-conflict rename. A partial file under the clean name is what shutil.move
-    would take, so it counts as not-landed no matter how whole a ticks variant
-    beside it looks. An unknown expected size falls back to mere existence --
-    there is nothing to compare against and inventing a reason to hold the album
-    would be worse than the race.
+    the clean remote basename first, and the slskd write-conflict rename when that
+    is ABSENT -- or holds the wrong size beside exactly one right-sized rename,
+    which is what importer._sized_source stages (a leftover under the clean name,
+    the real download renamed). Read as not-landed, that album waited out the
+    whole settle grace, and a same-named partial in the incomplete dir marked the
+    file stranded: the retry deleted the good rename and downloaded it again. A
+    wrong-sized clean-name file with no such rename still counts as not-landed. An
+    unknown expected size falls back to mere existence -- there is nothing to
+    compare against and inventing a reason to hold the album would be worse than
+    the race.
     """
     pending = []
     for file in files:
@@ -1405,7 +1414,8 @@ def unlanded_files(files):
         path = os.path.join(folder, basename)
         try:
             if os.path.isfile(path):
-                landed = not expected or os.path.getsize(path) == expected
+                landed = (not expected or os.path.getsize(path) == expected
+                          or soularr.find_renamed_source(folder, basename, expected) is not None)
             else:
                 landed = expected and soularr.find_renamed_source(
                     folder, basename, expected) is not None

@@ -938,5 +938,7 @@ The damage is to the **next** grab of that folder: it downloads into the same lo
 
 Leftovers go per new `[Download Settings] residue_action`: **`quarantine`** (default: under `[Import] dupe_quarantine_dir`, aged out by the reaper) or `delete`. Partials are always deleted.
 
+- **Review fixes (same branch):** an admission stays tracked until its album is in grab_list (`admission_hold` around `enqueue_plan`), so a multi-disc album's first disc is no longer cancelled, or its finished tracks disposed of, while later discs register; `unlanded_files` reads the right-sized rename beside a wrong-sized clean file as landed, as staging does (it used to wait out the settle grace, and could mark the file stranded and delete the good copy); staging judges size by slskd's live record; partials are deleted when no download folder exists and after a confirmed cancel, with one incomplete-dir walk per ended transfer; albums parked in place count as tracked; nothing is disposed of while a force import is queued or running; a failed quarantine skips the candidate like a failed delete.
+
 - **Verified live:** three untracked transfers that completed were deleted within 30-150s; three queued ones were cancelled 201s after they queued; after an slskd restart its two re-requested copies were cancelled while a tracked album's re-requested copies were adopted and left alone; 0 unclaimed folders after the drive. 37 new tests, every rule mutation-checked.
 - **Docker:** rebuild the soularr image. On by default; `untracked_sweep_interval = 0` turns the sweep off.
