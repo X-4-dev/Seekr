@@ -53,6 +53,11 @@ usually 75-90% full), and three rules follow from it:
    scratchpads and files under `%TEMP%`, database copies, backups, git worktrees, images
    and build cache you built for one experiment (`docker builder prune`).
 
+Docker's pruning frees space inside its disk file (`docker_data.vhdx`), which never shrinks by
+itself, so C: does not get it back. When C: is under ~15 GB free, prune, stop the download
+stacks, and run `tools\Compact-DockerDisk.ps1` from an elevated PowerShell (`-DryRun` first).
+It stops Docker for a minute or more and restarts it.
+
 The download stacks run the **perf slskd fork** (`C:\Users\Administrator\Projects\slskd`,
 `registry.example/slskd:perf3`), as production does: about a third of stock slskd's CPU.
 `SLSKD_IMAGE` in `.env` overrides the image. Downloads and incomplete files live in each
