@@ -726,7 +726,49 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
     _charge_unaccepted_peer). monitor.handle_failed_file passes none: its requeue is
     a single file, so a shortfall leaves `registered` empty and takes the other exit,
     which says nothing about the peer.
+
+    Two guards against untracked transfers (untracked.py) wrap the whole call: the
+    target folder is cleared of leftovers no tracked album owns before anything is
+    enqueued (a leftover under a tracked name is what the new download collides
+    with), and the requested files count as tracked until this returns, so the
+    untracked-transfer sweep never cancels an admission in progress.
     """
+    if files and not soularr.prepare_download_folder(file_dir, [f["filename"] for f in files]):
+        return None
+    with soularr.enqueue_in_flight(username, [f["filename"] for f in files or []]):
+        return _enqueue_and_register(username, files, file_dir, keep_filenames, album_id)
+
+
+def _abandon_after_failed_enqueue(username, file_dir, requested_filenames, keep_filenames):
+    """
+    The enqueue call raised, but slskd may have registered the files anyway (a 500 or
+    a timeout after it had written some of them): cancel whatever of the requested
+    set it now holds. Best-effort; what this cannot reach, the untracked-transfer
+    sweep cancels once it has stayed untracked for its grace period.
+    """
+    try:
+        download_list = soularr.slskd.transfers.get_downloads(username=username)
+    except Exception:
+        logger.debug(f"Could not read {username}'s downloads after a failed enqueue", exc_info=True)
+        return
+    for directory in (download_list or {}).get("directories", []):
+        if directory.get("directory") != file_dir:
+            continue
+        doomed = [dict(f, username=username) for f in directory.get("files", [])
+                  if f.get("filename") in requested_filenames
+                  and f.get("filename") not in keep_filenames]
+        if not doomed:
+            return
+        logger.warning(f"The enqueue call for {username} failed after slskd registered "
+                       f"{len(doomed)} of its file(s) (dir: {file_dir}); cancelling them.")
+        wait_out_mid_enqueue(doomed)
+        for slskd_file in doomed:
+            _cancel_slskd_file(username, slskd_file, "a failed enqueue's transfer")
+        return
+
+
+def _enqueue_and_register(username, files, file_dir, keep_filenames, album_id):
+    """slskd_do_enqueue's body; see its docstring."""
     keep_filenames = keep_filenames or frozenset()
     downloads = []
     if not files:
@@ -741,6 +783,11 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None, album_id=No
         enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
     except Exception:
         logger.debug("Enqueue failed", exc_info=True)
+        # Not "nothing was queued": observed 2026-09-27, a POST that took minutes under
+        # slskd database locks and then errored had registered the files, which slskd
+        # later downloaded with nothing tracking them.
+        _abandon_after_failed_enqueue(
+            username, file_dir, {f["filename"] for f in files}, keep_filenames)
         return None
     if not enqueue:
         return None

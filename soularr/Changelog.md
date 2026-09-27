@@ -916,3 +916,27 @@ It has its own dry run, separate from `discard_dry_run`: `would-path_mismatch` /
 - **Roll out:** `discard_path_check = True` (its dry run is already on), then read the `would-path_mismatch` and `would-spare` counts via `--summary`. 0.8 is unmeasured. Known blind spot: a folder title that is only part of the MusicBrainz title ("2001" vs "The Chronic 2001") scores low and would be discarded. A folder name of 240 bytes or more is treated as "cannot tell": `sanitize_folder_name` may have cut its title short, and a cut title would read as a mismatch.
 - **Also hardened:** the plugin clamps `path_min_similarity` itself (the music server has no Soularr loader to do it), and every difflib comparison runs with `autojunk=False` (from 200 characters on, the heuristic can score a near-identical pair 0.0).
 - **Docker:** rebuild the soularr image; no Dockerfile change. Off by default, so the rebuild changes nothing on its own.
+
+---
+
+### Fix: Transfers nothing tracked downloaded into the next grab's folder, and cost it the album (2026-09-27)
+
+Traced live on the test stack (twice: stock slskd and the perf fork). Three ways left slskd holding a transfer no album tracked:
+
+1. **A cancel that did not take was forgotten.** When an album is rolled back while slskd is restarting or erroring, `cancel_and_delete` rightly keeps the local bytes (H3), but the album was dropped anyway and nothing ever retried the cancel.
+2. **An enqueue call that raised was taken to have queued nothing.** Under slskd database locks a POST took minutes and then errored *after* slskd had registered the files; `slskd_do_enqueue`'s `except` branch returned without the `_abandon()` clean-up every other failure exit runs.
+3. **slskd re-requests still-queued transfers on start, under new ids.** So an slskd restart brings both kinds back to life, and they download with nothing tracking them: 568 MB of *In Rainbows* in one case, 8 unclaimed folders in a 90-minute drive with three restarts.
+
+The damage is to the **next** grab of that folder: it downloads into the same local folder name, slskd writes each file whose name is taken as `<name>_<ticks>`, and staging took the leftover under the tracked name (another edition, or a partial). beets was handed the wrong tracks and a good album was discarded.
+
+**The fix, `untracked.py`:**
+
+- **A broad untracked-transfer sweep** in both monitor loops (and once more just before the drained exit clears slskd's finished records). Every `untracked_sweep_interval` seconds (default 60; 0 = off) it cancels any **live** transfer whose `(username, filename)` no album in grab_list holds and that has stayed so for `untracked_transfer_grace` seconds (default 120), concurrently (slskd's cancel can block 3-10s a file). Keyed by filename, not id, so a tracked file's re-requested copy is never touched. It never cancels mid-enqueue (that strands a ghost), and never touches what an enqueue is registering right now (`enqueue_in_flight`). For **ended** untracked transfers it disposes of the files they left in the download dir, `_<ticks>` renames included, and deletes their partials in slskd's incomplete dir; a transfer slskd ended by shutting down is held for `REENQUEUE_GRACE_SECONDS` first. **Broad on purpose (operator's call): any transfer queued by hand in slskd's UI is cancelled too; do that with Soularr stopped.**
+- **Before every enqueue** (`prepare_download_folder`), the target folder is cleared of leftover audio no tracked album owns, and a live untracked transfer into it is cancelled; if that cannot be confirmed, the candidate is skipped.
+- **A raised enqueue cleans up** what slskd did register (`_abandon_after_failed_enqueue`).
+- **Staging checks sizes** (`importer._sized_source`): a file under the tracked name with the wrong size, beside exactly one rename that has slskd's size, stages the rename and disposes of the leftover. Anything else stages as before.
+
+Leftovers go per new `[Download Settings] residue_action`: **`quarantine`** (default: under `[Import] dupe_quarantine_dir`, aged out by the reaper) or `delete`. Partials are always deleted.
+
+- **Verified live:** three untracked transfers that completed were deleted within 30-150s; three queued ones were cancelled 201s after they queued; after an slskd restart its two re-requested copies were cancelled while a tracked album's re-requested copies were adopted and left alone; 0 unclaimed folders after the drive. 37 new tests, every rule mutation-checked.
+- **Docker:** rebuild the soularr image. On by default; `untracked_sweep_interval = 0` turns the sweep off.

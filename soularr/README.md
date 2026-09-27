@@ -468,6 +468,23 @@ files_settle_grace = 120
 # anyway and names the files it may have stranded. 0 = no wait. Default 15.
 cancel_settle_grace = 15
 
+# untracked_sweep_interval / untracked_transfer_grace: every interval seconds
+# (0 = off) cancel any live slskd transfer no album tracks that has stayed so for
+# grace seconds -- a cancel that did not take, an enqueue call that raised after
+# slskd had registered the files, or one slskd re-requested after restarting --
+# and dispose of the files ended untracked transfers left in the download dir.
+# Before every grab the target folder is also cleared of leftover audio. BROAD ON
+# PURPOSE: a transfer queued by hand in slskd's UI is cancelled too; download by
+# hand while Soularr is stopped. Defaults 60 and 120.
+untracked_sweep_interval = 60
+untracked_transfer_grace = 120
+
+# residue_action: what happens to those leftovers, and to a wrong-sized file
+# staging finds under a tracked name (it stages slskd's right-sized rename
+# instead): quarantine (under [Import] dupe_quarantine_dir, aged out by the
+# reaper) or delete. Partials in slskd's incomplete dir are always deleted.
+residue_action = quarantine
+
 # Disk-headroom gate: pause admission when free space on the download volume
 # falls to disk_headroom_gb, resume when it is back up to disk_resume_gb.
 # Both in GB, both 0 (off) by default. See "Disk headroom" below.
@@ -1316,7 +1333,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
-| `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved rather than deleted, then cleared by the [storage reaper](#storage-reaper) once older than `reap_min_age`. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
+| `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album, and the files untracked slskd transfers left behind (`[Download Settings] residue_action = quarantine`). Moved rather than deleted, then cleared by the [storage reaper](#storage-reaper) once older than `reap_min_age`. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
 | `beets/needs_review.log` | The needs-review queue index: one line per album beets left unimported (`skip` / `duplicate` / error), written via `beet -l`. Read by `import-missing`. Soularr never prunes it — **you** delete it when a review session is done. |
 | `beets/needs_review.progress.json` | Which albums a review session has already offered, by folder name. Written by `import-missing` on every run; read only under `import-missing --resume`. Delete it to walk the queue from the top again. |
 | `beets/verdicts.jsonl` | Import verdict telemetry: one JSON line per album beets decided on, written by the `soularr_verdict` plugin. Only written when `use_beets = true`. Rotated to `verdicts.jsonl.1` past 5 MB, one generation kept. Read by `import-missing --summary`. |

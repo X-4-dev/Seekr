@@ -661,6 +661,24 @@ def load_settings(cfg):
     # 0 disables the wait and restores the pre-fix behaviour.
     soularr.files_settle_grace = max(0, cfg.getint("Download Settings", "files_settle_grace", fallback=120))
     soularr.cancel_settle_grace = max(0, cfg.getint("Download Settings", "cancel_settle_grace", fallback=15))
+    # The untracked-transfer sweep (untracked.py). A transfer slskd holds that no
+    # album tracks -- a cancel that never took, an enqueue call that raised after slskd
+    # had registered the files, a queued transfer slskd re-requested under a new id
+    # when it restarted -- downloads into a folder no album owns, and its files then
+    # collide with the next grab of that folder. Every interval seconds (0 = off) the
+    # sweep cancels any live transfer that has stayed untracked for grace seconds, and
+    # disposes of the files untracked transfers leave in the download dir.
+    soularr.untracked_sweep_interval = max(0, cfg.getint("Download Settings", "untracked_sweep_interval", fallback=60))
+    soularr.untracked_transfer_grace = max(0, cfg.getint("Download Settings", "untracked_transfer_grace", fallback=120))
+    # What happens to those files, and to a wrong-sized file staging finds under a
+    # tracked name: "quarantine" moves them under dupe_quarantine_dir (the reaper ages
+    # them out), "delete" removes them. Partial files in slskd's incomplete dir are
+    # always deleted: nothing can use them.
+    residue_action = cfg.get("Download Settings", "residue_action", fallback="quarantine").strip().lower()
+    if residue_action not in ("quarantine", "delete"):
+        logger.warning(f"Unknown residue_action {residue_action!r}; using 'quarantine'.")
+        residue_action = "quarantine"
+    soularr.residue_action = residue_action
     # Phase 4.1: split the single Phase 1 window into a transferring target + an
     # admit ceiling. max_transferring_albums is the number of albums we want
     # actively moving bytes (refill pauses once reached); max_admitted_albums is the
