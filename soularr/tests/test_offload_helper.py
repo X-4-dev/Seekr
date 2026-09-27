@@ -42,11 +42,48 @@ def bp(p):
     return f"/{m.group(1).lower()}/{m.group(2)}" if m else p
 
 
-def run(cmd, root, *args):
+NO_QUOTA = ["KERNEL 6.1.0", "Q user errno ESRCH", "Q group errno ESRCH"]
+_ENV = {}
+_stub_seq = [0]
+
+
+def q(*lines, kernel="6.1.0"):
+    """The quota snippet's raw output (spec 2026-09-27 §4) for a stub to print."""
+    return [f"KERNEL {kernel}", *lines]
+
+
+def write_stub(directory, lines, rc=0):
+    """A stand-in for python3 that prints LINES and exits RC. LF only: a CRLF
+    heredoc terminator is 'EOF\\r' to bash and the stub would never end."""
+    _stub_seq[0] += 1
+    path = os.path.join(str(directory), f"py_stub_{_stub_seq[0]}")
+    body = "#!/usr/bin/env bash\ncat <<'EOF'\n" + "\n".join(lines) + "\nEOF\n"
+    if rc:
+        body += f"exit {rc}\n"
+    with open(path, "w", newline="\n") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+    return bp(path)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_python(tmp_path, monkeypatch):
+    # Every helper call gets a no-quota stub unless the test passes python=.
+    monkeypatch.setitem(_ENV, "OFFLOAD_PYTHON", write_stub(tmp_path, NO_QUOTA))
+
+
+def run(cmd, root, *args, python=None):
+    """Run the helper. python=None: the no-quota stub; python="": the box's own
+    python3 (the real snippet); anything else: that interpreter path."""
+    env = dict(os.environ, **_ENV)
+    if python == "":
+        env.pop("OFFLOAD_PYTHON", None)
+    elif python is not None:
+        env["OFFLOAD_PYTHON"] = python
     with open(HELPER, "rb") as fh:
         script = fh.read().replace(b"\r\n", b"\n")
     proc = subprocess.run([BASH, "-s", "--", cmd, bp(root), *args],
-                          input=script, capture_output=True, timeout=60)
+                          input=script, capture_output=True, timeout=60, env=env)
     return proc.stdout.decode("utf-8").splitlines()
 
 
@@ -75,6 +112,84 @@ def test_every_reply_ends_with_a_sentinel(box):
 
 def test_df_reports_bytes(box):
     lines = run("df", box)
+    assert int(lines[0]) > 0
+
+
+# --- capacity: the quota, not the filesystem (spec 2026-09-27 §4) ------------
+# The test directory's real filesystem has GBs free, so these small stub limits
+# are always the binding figure.
+@pytest.mark.parametrize("stub,want", [
+    # soft limit wins over hard: 100KiB soft - 1024 used
+    (q("Q user ok 100 200 1024 0 0 1", "Q group errno ESRCH"), 100 * 1024 - 1024),
+    # no soft limit: the hard one applies
+    (q("Q user ok 0 200 1024 0 0 1", "Q group errno ESRCH"), 200 * 1024 - 1024),
+    # past soft (in grace): full, never negative
+    (q("Q user ok 1 2 999999 0 0 1", "Q group errno ESRCH"), 0),
+    # user and group both limited: the smaller room wins
+    (q("Q user ok 100 0 0 0 0 1", "Q group ok 50 0 0 0 0 1"), 50 * 1024),
+    (q("Q user ok 100 0 0 0 0 1", "Q group errno EOPNOTSUPP"), 100 * 1024),
+    (q("Q user ok 100 0 0 0 0 1", "Q group errno ENOTSUP"), 100 * 1024),
+])
+def test_df_is_bounded_by_the_quota(box, tmp_path, stub, want):
+    assert run("df", box, python=write_stub(tmp_path, stub)) == [str(want), "OFFLOAD_OK"]
+
+
+def test_df_without_any_limit_is_the_filesystem_figure(box, tmp_path):
+    lines = run("df", box, python=write_stub(
+        tmp_path, q("Q user ok 0 0 5 0 0 1", "Q group errno ESRCH")))
+    assert lines[-1] == "OFFLOAD_OK"
+    assert int(lines[0]) > 100 * 1024 * 1024          # the fs, not a stub limit
+
+
+@pytest.mark.parametrize("kernel,none", [
+    ("6.1.0-49-amd64", True),
+    ("5.14.0-362.el9.x86_64", True),                  # the boundary
+    ("5.15.0", True),
+    ("5.9.0", False),                                 # 9 < 14: numeric, not string
+    ("4.19.0-27-amd64", False),
+])
+def test_enosys_means_none_only_on_a_kernel_with_quotactl_fd(box, tmp_path, kernel, none):
+    lines = run("df", box, python=write_stub(tmp_path, q(
+        "Q user errno ENOSYS", "Q group errno ENOSYS", kernel=kernel)))
+    if none:
+        assert lines[-1] == "OFFLOAD_OK" and int(lines[0]) > 100 * 1024 * 1024
+    else:
+        assert len(lines) == 1 and lines[0].startswith("OFFLOAD_ERR")
+        assert "ENOSYS" in lines[0] and kernel in lines[0]
+
+
+@pytest.mark.parametrize("stub,rc,why", [
+    # Review Focus 5: a box that is itself a container -- named, not guessed
+    (q("Q user errno EPERM", "Q group errno ESRCH"), 0, "seccomp"),
+    (q("Q user errno ESRCH", "Q group errno EACCES"), 0, "quota group: cannot read it (EACCES)"),
+    (["hello"], 0, "unexpected answer"),
+    (q("Q user errno ESRCH"), 0, "no answer for group"),
+    (q("Q group errno ESRCH"), 0, "no answer for user"),
+    (q("Q user ok x 0 0 0 0 1", "Q group errno ESRCH"), 0, "unexpected answer"),
+    (q("Q other errno ESRCH", "Q group errno ESRCH"), 0, "unexpected answer"),
+    (NO_QUOTA, 1, "exited 1"),                        # python crashed after printing
+])
+def test_an_unknowable_quota_fails_closed(box, tmp_path, stub, rc, why):
+    # Spec Q3: NEVER a number -- the filesystem figure is exactly the wrong
+    # answer a quota'd box gives (62TB on a 500GiB account).
+    lines = run("df", box, python=write_stub(tmp_path, stub, rc=rc))
+    assert len(lines) == 1 and lines[0].startswith("OFFLOAD_ERR")
+    assert why in lines[0]
+
+
+def test_a_missing_python_fails_closed(box):
+    lines = run("df", box, python="/nonexistent/python3")
+    assert len(lines) == 1 and lines[0].startswith("OFFLOAD_ERR")
+    assert "python3 is required" in lines[0]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="quotactl_fd is Linux-only")
+def test_the_real_snippet_answers_on_this_filesystem(box):
+    # CI's filesystem has no quota: ESRCH (ext4/xfs) or ENOSYS (old tmpfs),
+    # both "none" on a 5.14+ kernel -- this runs the REAL syscall.
+    lines = run("df", box, python="")
+    assert lines[-1] == "OFFLOAD_OK", lines
     assert int(lines[0]) > 0
 
 

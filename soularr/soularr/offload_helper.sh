@@ -4,7 +4,8 @@
 # so NOTHING is installed on the storage box. Every reply ends with a sentinel
 # line -- OFFLOAD_OK, or OFFLOAD_ERR <reason> -- and a reply without one is a
 # failure, never an empty answer (PN's claim replies follow the same rule).
-# Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md
+# Spec: docs/superpowers/specs/2026-09-26-soularr-overflow-offload-design.md,
+# amended by docs/superpowers/specs/2026-09-27-overflow-box-quota-probe-design.md
 set -u
 MAX_SUFFIX=20
 
@@ -45,11 +46,129 @@ place() {
 
 has_files() { [ -n "$(find "$1" -mindepth 1 -maxdepth 1 -type f -print -quit)" ]; }
 
+# --- capacity (spec 2026-09-27 §4) -------------------------------------------
+# A hosting account's real limit is a filesystem QUOTA, which df and SFTP statvfs
+# do not see: on the production box they report the host's shared 655TB while
+# the account may hold 500GiB. The quota is read with python3's quotactl_fd(2)
+# (quota(1) is broken inside a jailshell: it cannot see the device node).
+#
+# The interpreter can be overridden for TESTS only; ssh forwards no environment.
+PY="${OFFLOAD_PYTHON:-python3}"
+# Raw facts only, no decisions: every classification rule lives in bash below,
+# where the stubbed tests reach it. No single quotes in here (bash quoting).
+QUOTA_PY='
+import ctypes, errno, os, struct, sys
+print("KERNEL " + os.uname().release)
+libc = ctypes.CDLL(None, use_errno=True)
+fd = os.open(sys.argv[1], os.O_RDONLY)
+for name, typ, qid in (("user", 0, os.getuid()), ("group", 1, os.getgid())):
+    buf = ctypes.create_string_buffer(72)
+    # 443 = quotactl_fd on every architecture but alpha; Q_GETQUOTA = 0x800007.
+    if libc.syscall(443, fd, (0x800007 << 8) | typ, qid, buf) != 0:
+        e = ctypes.get_errno()
+        print("Q %s errno %s" % (name, errno.errorcode.get(e, "E%d" % e)))
+        continue
+    bh, bs, cur, ih, isf, ic, bt, it, valid = struct.unpack("QQQQQQQQI", buf.raw[:68])
+    print("Q %s ok %d %d %d %d %d %d" % (name, bs, bh, cur, isf, ih, ic))
+'
+
+# fs_free ROOT: the filesystem's available bytes (what df alone would say).
+fs_free() {
+    local kb
+    kb="$(df -Pk -- "$1" 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "$kb" in ''|*[!0-9]*) return 1 ;; esac
+    echo "$((kb * 1024))"
+}
+
+# kernel_has_quotactl_fd RELEASE: true on 5.14 or later, compared NUMERICALLY
+# (5.9 is older than 5.14). Below 5.14 an ENOSYS means "no such syscall", which
+# says nothing about whether a quota applies.
+kernel_has_quotactl_fd() {
+    local maj="${1%%.*}" rest="${1#*.}" min
+    min="${rest%%[!0-9]*}"
+    case "$maj" in ''|*[!0-9]*) return 1 ;; esac
+    case "$min" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$maj" -gt 5 ] || { [ "$maj" -eq 5 ] && [ "$min" -ge 14 ]; }
+}
+
+# quota_scan ROOT: sets Q_ROOM (bytes left under the tightest limit; "" when no
+# limit applies), Q_LINES (INFO/WARN lines for probe) and Q_ERR. Returns 1 when
+# the quota state cannot be KNOWN -- the caller must then fail closed, never
+# fall back to fs_free, which is exactly the wrong answer a quota'd box gives.
+quota_scan() {
+    local out rc kernel="" line tag typ status a b c d e f lim room seen=""
+    Q_ROOM=""; Q_LINES=(); Q_ERR=""
+    out="$("$PY" -c "$QUOTA_PY" "$1" 2>/dev/null)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        Q_ERR="quota: cannot read it ($PY exited $rc; python3 is required on the box)"
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in KERNEL\ *) kernel="${line#KERNEL }" ;; esac
+    done <<<"$out"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in KERNEL\ *) continue ;; esac
+        read -r tag typ status a b c d e f <<<"$line"
+        case "$tag:$typ" in Q:user|Q:group) ;; *)
+            Q_ERR="quota: unexpected answer '$line'"; return 1 ;; esac
+        seen="$seen $typ"
+        case "$status" in
+          ok)
+            for v in "$a" "$b" "$c" "$d" "$e" "$f"; do
+                case "$v" in ''|*[!0-9]*)
+                    Q_ERR="quota: unexpected answer '$line'"; return 1 ;; esac
+            done
+            # a=soft KiB, b=hard KiB, c=used bytes, d/e=inode soft/hard, f=inodes
+            lim="$a"; [ "$lim" -gt 0 ] || lim="$b"
+            if [ "$lim" -gt 0 ]; then
+                room=$((lim * 1024 - c)); [ "$room" -ge 0 ] || room=0
+                if [ -z "$Q_ROOM" ] || [ "$room" -lt "$Q_ROOM" ]; then Q_ROOM="$room"; fi
+                Q_LINES+=("INFO quota $typ limit $((lim * 1024)) used $c")
+            else
+                Q_LINES+=("INFO quota $typ no limit, used $c")
+            fi
+            if [ "$d" -gt 0 ] || [ "$e" -gt 0 ]; then
+                Q_LINES+=("WARN quota $typ has an inode limit (soft $d, hard $e, used $f); the offload does not act on it")
+            fi ;;
+          errno)
+            case "$a" in
+              ESRCH|EOPNOTSUPP|ENOTSUP) Q_LINES+=("INFO quota $typ none ($a)") ;;
+              ENOSYS)
+                if kernel_has_quotactl_fd "$kernel"; then
+                    Q_LINES+=("INFO quota $typ none (ENOSYS: the filesystem has no quota support)")
+                else
+                    Q_ERR="quota: ENOSYS on kernel '$kernel' (quotactl_fd needs 5.14+), so whether a quota applies cannot be told"
+                    return 1
+                fi ;;
+              # Reading one's OWN quota needs no privilege, so EPERM means a
+              # sandbox refused the syscall: Docker's default seccomp profile
+              # allows quotactl_fd only with CAP_SYS_ADMIN (moby/profiles).
+              EPERM) Q_ERR="quota $typ: cannot read it (EPERM: a sandbox blocks quotactl_fd; Docker's default seccomp profile does without CAP_SYS_ADMIN)"; return 1 ;;
+              *) Q_ERR="quota $typ: cannot read it (${a:-no errno})"; return 1 ;;
+            esac ;;
+          *) Q_ERR="quota: unexpected answer '$line'"; return 1 ;;
+        esac
+    done <<<"$out"
+    case "$seen" in *user*) ;; *) Q_ERR="quota: no answer for user"; return 1 ;; esac
+    case "$seen" in *group*) ;; *) Q_ERR="quota: no answer for group"; return 1 ;; esac
+    return 0
+}
+
+# usable_free ROOT: min(fs_free, quota room); sets U_FS and U_FREE. Returns 1
+# with U_ERR set when either cannot be known.
+usable_free() {
+    U_ERR=""
+    U_FS="$(fs_free "$1")" || { U_ERR="df gave no answer for $1"; return 1; }
+    quota_scan "$1" || { U_ERR="$Q_ERR"; return 1; }
+    U_FREE="$U_FS"
+    if [ -n "$Q_ROOM" ] && [ "$Q_ROOM" -lt "$U_FREE" ]; then U_FREE="$Q_ROOM"; fi
+}
+
 case "$cmd" in
   df)
-    kb="$(df -Pk -- "$root" | awk 'NR==2 {print $4}')"
-    case "$kb" in ''|*[!0-9]*) err "df gave no answer for $root" ;; esac
-    echo "$((kb * 1024))"
+    usable_free "$root" || err "$U_ERR"
+    echo "$U_FREE"
     ok ;;
 
   state)
