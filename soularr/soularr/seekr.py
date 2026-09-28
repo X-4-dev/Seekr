@@ -195,8 +195,13 @@ def delete_from_wanted(album_id, reason="reason not recorded"):
 def get_records(raise_on_error=False) -> list:
     """
     Fetches the full wanted list from Seekr. The endpoint returns the
-    entire list in a single JSON response with no pagination; if max_albums_per_run
-    is configured we truncate the result locally.
+    entire list in a single JSON response with no pagination.
+
+    NEVER truncated by max_albums_per_run. The one caller is the refresher's
+    EVICTION read, which drops every pending album missing from this list: cut
+    to Seekr's global first N (usually other stacks' leases), it evicted this
+    stack's own pending work at every refresh (config drive 2026-09-28, F-14).
+    max_albums_per_run caps what is CLAIMED, in cli._claim_limit.
 
     raise_on_error: by default a fetch failure returns [] so a Seekr blip never
     crashes a run — but that makes an outage indistinguishable from a genuinely
@@ -225,9 +230,6 @@ def get_records(raise_on_error=False) -> list:
             raise ValueError(f"Seekr returned unexpected payload type {type(records).__name__}")
         return []
     logger.info(f"Fetched {len(records)} wanted record(s) from Seekr")
-    if soularr.max_albums_per_run > 0 and len(records) > soularr.max_albums_per_run:
-        logger.info(f"Truncating to first {soularr.max_albums_per_run} record(s) per max_albums_per_run setting")
-        records = records[:soularr.max_albums_per_run]
     # The wanted list is the main door albums come through, and the name is the
     # only thing that makes the id-keyed log lines downstream (removals, denylist
     # entries, per-peer blocks) greppable. See albumnames.

@@ -349,8 +349,9 @@ search_timeout = 5000
 maximum_peer_queue = 50
 minimum_peer_upload_speed = 0
 
-# Maximum records to process per run (0 = unlimited; Seekr returns all
-# wanted albums in a single response, so this truncates locally).
+# Maximum albums one claim from Seekr may take (0 = unlimited). Per run in
+# the discrete cycle; in the continuous daemon stream it is the batch size of
+# each claim, not a total.
 max_albums_per_run = 0
 
 # Comma-separated words stripped from SLSKD search queries.
