@@ -63,6 +63,34 @@ The download stacks run the **perf slskd fork** (`C:\Users\Administrator\Project
 `SLSKD_IMAGE` in `.env` overrides the image. Downloads and incomplete files live in each
 stack's one media mount (`media/`, `media2/`), as on production.
 
+**Both slskd share a fake tree, as production does.** Many hosts run an anti-leecher Nicotine+
+plugin (ProveIt and work-alikes) that refuses uploads to users sharing too few files or
+folders; an account sharing nothing is refused by every one of them, which skews a drive
+against production. The one-shot `fake-share` service in `docker-compose.yml`
+(`fake-share-build.sh`) builds the same tree as `fake-soulseek-share.sh` on the operator's
+desktop (a folder chain 100 levels deep, then 2000 folders holding one empty `.txt` each) in
+the named volume `slskd-fake-share`, mounted read-only at `/shares` in both slskd
+(`SLSKD_SHARED_DIR`). Both slskd depend on it, so **every launch builds or checks it first**:
+any `docker compose up` of an slskd, and `start-test-env.sh` (which starts slskd with
+`--no-deps` and so runs `make-fake-share.sh` itself). It is kept between runs;
+`./make-fake-share.sh --force` rebuilds it. It is a volume rather than a folder here because the
+deepest path is ~800 characters, which most Windows tools cannot delete. The other half of
+the workaround, answering those plugins' chat codewords, is Soularr's `[Chat]
+enable_chat_captcha`, on in both test configs.
+
+To check what peers see, read the counts the Soulseek server holds for the account (slskd
+re-reads them after its share scan). Expect `directoryCount: 2100, fileCount: 2000`:
+
+```bash
+KEY=$(awk '/api_keys:/{f=1} f && /^[[:space:]]+key:/{print $2; exit}' slskd/slskd.yml)
+docker exec slskd sh -c "wget -q -O - --header='X-API-Key: $KEY' \
+  http://localhost:5030/api/v0/application" | grep -o '"statistics":{[^}]*}'
+```
+
+One stack cannot browse the other to check this: both sit behind the same NAT with no inbound
+port, so neither can open a peer connection to the other (a 500, "Failed to establish a direct
+or indirect message connection"). Peers with an open port are unaffected.
+
 ---
 
 ## 1. What the three services are

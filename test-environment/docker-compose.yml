@@ -14,6 +14,24 @@ name: seekr-profile
 
 services:
   # --------------------------------------------------------------------------
+  # fake-share -- one-shot: builds the fake share both slskd offer (named volume
+  # slskd-fake-share, read-only at /shares), or checks it is complete, then exits.
+  # Both slskd depend on it finishing, so EVERY `docker compose up` of an slskd
+  # builds or checks it first. Hosts running an anti-leecher Nicotine+ plugin
+  # refuse users who share too little; this is the tree production shares from
+  # the operator's desktop (fake-soulseek-share.sh): 2100 folders, 2000 empty
+  # files. Script: fake-share-build.sh; by hand: make-fake-share.sh [--force].
+  # --------------------------------------------------------------------------
+  fake-share:
+    image: alpine
+    container_name: fake-share
+    command: ["sh", "/build.sh"]
+    volumes:
+      - slskd-fake-share:/shares
+      - ./fake-share-build.sh:/build.sh:ro
+    restart: "no"
+
+  # --------------------------------------------------------------------------
   # slskd — Soulseek daemon. The api key is in slskd/slskd.yml; the Soulseek
   # account comes from .env (SLSKD1_SLSK_*), which start-test-env.sh rotates to
   # a fresh disposable username every run: Soulseek is P2P, and a test account
@@ -33,6 +51,8 @@ services:
   #   Downloads and incomplete files live in the stack's ONE media mount, as on
   #     prod, so slskd's final move is a rename, not a cross-mount copy (which
   #     left files "not whole" for minutes after slskd reported them done).
+  #   /shares is the fake share (named volume slskd-fake-share, read-only, the
+  #     same for both stacks), built by the fake-share one-shot above.
   #
   # Internal-only: no host port publish (WinNAT reserved ranges + an existing
   # slskd on this host make host binds fail). Soularr reaches it at
@@ -42,6 +62,9 @@ services:
     image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
     container_name: slskd
     hostname: slskd
+    depends_on:
+      fake-share:
+        condition: service_completed_successfully
     environment:
       - TZ=Etc/UTC
       - SLSKD_REMOTE_CONFIGURATION=true
@@ -50,12 +73,14 @@ services:
       - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
       - SLSKD_SLSK_USERNAME=${SLSKD1_SLSK_USERNAME:-}
       - SLSKD_SLSK_PASSWORD=${SLSKD1_SLSK_PASSWORD:-}
+      - SLSKD_SHARED_DIR=/shares
     user: "1000:1000"
     stop_grace_period: 60s
     volumes:
       - ./slskd:/app:rw
       - slskd1-data:/app/data
       - ./media:/media
+      - slskd-fake-share:/shares:ro
     restart: unless-stopped
     networks:
       - profile-net
@@ -147,6 +172,9 @@ services:
     image: ${SLSKD_IMAGE:-registry.example/slskd:perf3}
     container_name: slskd2
     hostname: slskd2
+    depends_on:
+      fake-share:
+        condition: service_completed_successfully
     environment:
       - TZ=Etc/UTC
       - SLSKD_REMOTE_CONFIGURATION=true
@@ -155,12 +183,14 @@ services:
       - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
       - SLSKD_SLSK_USERNAME=${SLSKD2_SLSK_USERNAME:-}
       - SLSKD_SLSK_PASSWORD=${SLSKD2_SLSK_PASSWORD:-}
+      - SLSKD_SHARED_DIR=/shares
     user: "1000:1000"
     stop_grace_period: 60s
     volumes:
       - ./slskd2:/app:rw
       - slskd2-data:/app/data
       - ./media2:/media
+      - slskd-fake-share:/shares:ro
     restart: unless-stopped
     networks:
       - profile-net
@@ -304,3 +334,7 @@ volumes:
     name: slskd1-data
   slskd2-data:
     name: slskd2-data
+  # The fake share both slskds offer, filled by the one-shot fake-share service
+  # that both depend on (so an empty one is never shared). Kept between runs.
+  slskd-fake-share:
+    name: slskd-fake-share

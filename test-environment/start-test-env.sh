@@ -22,7 +22,9 @@
 #   5. unless --keep-wanted: un-owns and wants PER_ARTIST albums each by household
 #      names (unown-popular.py), and removes those albums from both stacks' beets
 #      libraries so beets imports them instead of diverting them as duplicates
-#   6. starts both slskd, waits for each to log in, then starts both Soularr
+#   6. builds the fake share both slskd offer, if missing (make-fake-share.sh: hosts
+#      with an anti-leecher plugin refuse users who share too little), starts
+#      both slskd, waits for each to log in, then starts both Soularr
 #
 # Then keep the disk from filling:  ./sweep-output.sh --loop 300  (in the background)
 # See README.md "Everyday use" and the notes at the top of docker-compose.yml.
@@ -38,7 +40,7 @@ while [ $# -gt 0 ]; do
     --per-artist) PER_ARTIST=$2; shift 2 ;;
     --keep-wanted) KEEP_WANTED=1; shift ;;
     --build) BUILD=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -167,6 +169,9 @@ for artist, title in rows:
 fi
 
 # --- 6. the download stacks ----------------------------------------------------
+step "Fake share (for anti-leecher hosts)"
+./make-fake-share.sh
+
 step "Starting both slskd"
 # a new named volume is owned by root, and slskd runs as uid 1000: create the volumes
 # (with their containers) first and hand them over, or slskd cannot write its databases
