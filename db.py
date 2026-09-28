@@ -4651,7 +4651,8 @@ class Database:
             )
 
     def checkin_worker(self, name: str, *, instance_id: str, base_url: str,
-                       api_key: str, host_key: str, now=None) -> str:
+                       api_key: str, host_key: str,
+                       overflow: Optional[dict] = None, now=None) -> str:
         """A stack registering itself. Design D7/D9. Returns what happened.
 
         The collision rule lives HERE rather than in the endpoint so it is
@@ -4680,8 +4681,17 @@ class Database:
         written base_url would be the lateral-movement path D10 exists to close.
         Hence the SELECT-then-decide inside one transaction rather than an
         INSERT ... ON CONFLICT.
+
+        ALSO WRITES the overflow_* columns (m046) from `overflow`, and None
+        CLEARS them: a check-in states everything about the stack at once, so a
+        stack that stopped declaring its storage box must not leave PN
+        gathering from it on the strength of an old row.
         """
         stamp = now or _now()
+        ov = overflow or {}
+        ov_vals = (str(ov.get("host") or ""), int(ov.get("port") or 0),
+                   str(ov.get("user") or ""), str(ov.get("path") or ""),
+                   str(ov.get("host_key") or ""))
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT instance_id FROM download_workers WHERE name = ?",
@@ -4691,11 +4701,13 @@ class Database:
                     """
                     INSERT INTO download_workers
                         (name, base_url, api_key, enabled, first_seen,
-                         last_seen, instance_id, host_key, last_checkin)
-                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+                         last_seen, instance_id, host_key, last_checkin,
+                         overflow_host, overflow_port, overflow_user,
+                         overflow_path, overflow_host_key)
+                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (name, base_url, api_key, stamp, stamp, instance_id,
-                     host_key, stamp),
+                     host_key, stamp, *ov_vals),
                 )
                 return "created"
 
@@ -4707,10 +4719,13 @@ class Database:
                 """
                 UPDATE download_workers
                    SET base_url = ?, api_key = ?, host_key = ?,
-                       instance_id = ?, last_checkin = ?, departed_at = NULL
+                       instance_id = ?, last_checkin = ?, departed_at = NULL,
+                       overflow_host = ?, overflow_port = ?, overflow_user = ?,
+                       overflow_path = ?, overflow_host_key = ?
                  WHERE name = ?
                 """,
-                (base_url, api_key, host_key, instance_id, stamp, name),
+                (base_url, api_key, host_key, instance_id, stamp, *ov_vals,
+                 name),
             )
             return "adopted" if not held else "updated"
 

@@ -4,6 +4,8 @@ folder, tagging audio files, and rolling back on failure.
 """
 import os
 import re
+import json
+import time
 import shutil
 import functools
 import logging
@@ -418,6 +420,15 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         _rollback(block_peers=False)
         soularr._discard_downloaded_sources(album_data)
         return rm_dirs, False
+    # Validation: every staged audio file must decode (spec 2026-09-26). A
+    # rejection is handled exactly like a short grab -- roll back, delete every
+    # tracked file (good discs from other peers too: the retry's downloads must
+    # not collide with stale bytes), re-search. _validation_ok has already
+    # charged the peers that supplied the corrupt files, so no rollback block.
+    if not soularr._validation_ok(album_data):
+        _rollback(block_peers=False)
+        soularr._discard_downloaded_sources(album_data)
+        return rm_dirs, False
     return rm_dirs, True
 
 
@@ -522,6 +533,124 @@ def _coverage_ok(album_data):
             )
         soularr.save_download_blocklist(
             soularr.download_blocklist_path, soularr.download_blocklist)
+    return False
+
+
+def validation_log_path():
+    """<beets_config_dir>/audio_validation.jsonl -- one line per album checked,
+    beside verdicts.jsonl and discarded.log on the /data mount."""
+    return os.path.join(soularr.beets_config_dir or "/data/beets", "audio_validation.jsonl")
+
+
+def _append_validation_log(album_data, mode, pairs, seconds, action):
+    """Telemetry, never a gate: a failure to write is logged and ignored."""
+    counts = {"ok": 0, "corrupt": 0, "warning": 0, "unknown": 0}
+    problems = []
+    for file, result in pairs:
+        counts[result.verdict] = counts.get(result.verdict, 0) + 1
+        if result.verdict != "ok":
+            problems.append({
+                "file": os.path.basename(result.path), "user": file.get("username"),
+                "verdict": result.verdict, "stage": result.stage, "detail": result.detail,
+            })
+    record = {
+        "ts": int(time.time()), "album_id": album_data.get("album_id"),
+        "artist": album_data.get("artist"), "title": album_data.get("title"),
+        "mode": mode, "files": len(pairs), **counts,
+        "action": action, "seconds": round(seconds, 2), "problems": problems,
+    }
+    path = validation_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:  # noqa: BLE001 -- telemetry must never gate an import
+        # Not only OSError: a surrogate-escaped filename (undecodable bytes on
+        # disk) raises UnicodeEncodeError writing UTF-8 with ensure_ascii=False.
+        logger.warning(f"Could not append to the audio validation log {path}: {exc!r}")
+
+
+def _validation_ok(album_data):
+    """
+    True unless audio validation is enforcing and a staged audio file of this
+    album failed to decode. Spec 2026-09-26, section 4.3.
+
+    Runs after _coverage_ok, on the files now in staging. `off` checks nothing;
+    `log` checks, records, and always passes; `enforce` rejects on any
+    `corrupt` verdict. `unknown` (a check that could not run) and `warning`
+    never reject: "we could not check" must not become "it is corrupt".
+
+    On rejection the peers that supplied a corrupt file -- and only those; the
+    attribution is exact -- are charged the way a rejecting peer is: ONE
+    ordinary failure for this album (not the full threshold: a grace, by
+    operator decision) and one strike on the global corrupt tally
+    (record_corrupt_peers). The caller rolls the album back and deletes every
+    tracked file, exactly as for a coverage failure.
+    """
+    mode = soularr.validate_audio
+    if mode == "off":
+        return True
+    audio = [f for f in album_data["files"]
+             if _is_audio(f.get("filename", "")) and not f.get("beets_consumed")
+             and f.get("import_path")]
+    if not audio:
+        return True
+    label = soularr.album_label(album_data, album_data.get("album_id"))
+    started = time.monotonic()
+    try:
+        results = soularr.audio_check.check_files(
+            [f["import_path"] for f in audio], soularr.validate_audio_timeout)
+    except Exception:  # noqa: BLE001 -- "could not check" is never "corrupt" (D5)
+        # check_file already turns its own failures into `unknown`; this guards
+        # the rest. Escaping here would leave the album staged but un-imported,
+        # and every re-drive would raise again until it was parked.
+        logger.exception(
+            f"Audio validation of {label} failed unexpectedly; letting it through unchecked")
+        return True
+    pairs = list(zip(audio, results))
+    corrupt = [(f, r) for f, r in pairs if r.verdict == "corrupt"]
+    for file, result in pairs:
+        name = os.path.basename(result.path)
+        if result.verdict == "corrupt":
+            logger.warning(
+                f"Audio validation: {name} of {label} from "
+                f"{file.get('username') or 'unknown peer'} is corrupt "
+                f"({result.stage}: {result.detail})")
+        elif result.verdict == "unknown":
+            logger.warning(
+                f"Audio validation could not check {name} of {label} "
+                f"({result.stage}: {result.detail}); letting it through")
+        elif result.verdict == "warning":
+            logger.info(f"Audio validation: {name} of {label}: {result.detail}")
+    reject = mode == "enforce" and bool(corrupt)
+    _append_validation_log(album_data, mode, pairs, time.monotonic() - started,
+                           "rejected" if reject else "none")
+    if not reject:
+        return True
+    peers = sorted({f["username"] for f, _ in corrupt if f.get("username")})
+    logger.error(
+        f"Audio validation failed for {label}: {len(corrupt)} of {len(pairs)} "
+        f"audio file(s) are corrupt"
+        f"{' (from ' + ', '.join(peers) + ')' if peers else ''}. Rolling it back, "
+        f"deleting its files and failing it for re-search.")
+    # The album is rejected whatever happens below: charging peers is
+    # bookkeeping, and a failure in it must neither escape (leaving the album
+    # staged, re-driven and re-charged every cycle) nor un-reject the album.
+    album_data["validation_rejected"] = True
+    try:
+        if peers and soularr.enable_download_blocklist:
+            for username in peers:
+                soularr.block_album_user(
+                    soularr.download_blocklist, album_data.get("album_id"), username,
+                    soularr.max_peer_download_failures, failures=1)
+            soularr.save_download_blocklist(
+                soularr.download_blocklist_path, soularr.download_blocklist)
+    except Exception:  # noqa: BLE001
+        logger.exception(f"Could not record the per-album failure for {label}'s corrupt peers")
+    try:
+        soularr.record_corrupt_peers(peers, album_label=label)
+    except Exception:  # noqa: BLE001
+        logger.exception(f"Could not record corrupt-file strikes for {label}'s peers")
     return False
 
 
@@ -849,7 +978,12 @@ def process_completed_album(album_data, failed_grab, recovering=False, on_beets_
         # Downloaded fully but couldn't be staged (missing source file / failed
         # move). It's rolled back into failed_grab and re-searched next run, so
         # record it as a download failure rather than leaving it absent from stats.
-        soularr.stats_record_grab(album_data, "download_failed")
+        # Two literal calls, not a conditional expression: TestOutcomeCoverage
+        # source-scans the outcome literals handed to stats_record_grab.
+        if album_data.get("validation_rejected"):
+            soularr.stats_record_grab(album_data, "corrupt")
+        else:
+            soularr.stats_record_grab(album_data, "download_failed")
         return
     soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
     # The staging folder is only guaranteed to CONTAIN every tracked file, never to

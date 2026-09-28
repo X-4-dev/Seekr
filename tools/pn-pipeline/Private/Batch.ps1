@@ -1,7 +1,30 @@
 function New-PnBatchId {
+    <#
+        A sortable id from the clock, 'yyyy-MM-ddTHHmmss'.
+
+        TO THE SECOND, because a batch can take seconds: one album, or every album ceded at
+        Pull. Minute ids handed such a batch's id to the next one, which then wrote into the
+        old batch directory, shared its .pn-claim/<name>/<batch> on every stack, and was never
+        counted by the once-per-id Add-PnBatchSpent. Ids from before this were 'yyyy-MM-ddTHHmm';
+        that is a prefix of this shape, so old and new batch directories still sort in time
+        order (Get-PnActiveManifest depends on it) and Measure-PnRelPathCollision accepts both.
+
+        With -Config, an id already under BatchesDir is skipped by stepping a second forward,
+        so two batches inside one second are still told apart.
+    #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][datetime]$Now)
-    return $Now.ToString('yyyy-MM-ddTHHmm')
+    param(
+        [Parameter(Mandatory)][datetime]$Now,
+        [hashtable]$Config
+    )
+    $at = $Now
+    for ($i = 0; $i -lt 3600; $i++) {
+        $id = $at.ToString('yyyy-MM-ddTHHmmss')
+        if (-not $Config) { return $id }
+        if (-not (Test-Path -LiteralPath (Get-PnBatchDir -Config $Config -BatchId $id))) { return $id }
+        $at = $at.AddSeconds(1)
+    }
+    throw "No free batch id in the hour from $($Now.ToString('yyyy-MM-ddTHHmmss')) under $($Config.BatchesDir)."
 }
 
 function Select-PnBatchUnit {
@@ -287,6 +310,7 @@ function Get-PnBatchSelection {
             [void]$routes.Add([string]$picked.Source)
         }
         $at = 0
+        $tier = Get-PnSourceTier -Config $Config -Name ([string]$name)
         foreach ($u in @($picked.Units)) {
             if ($ExcludeAlbums.Count -gt 0) {
                 $keepAlbums = @(@($u.Albums) | Where-Object {
@@ -297,7 +321,7 @@ function Get-PnBatchSelection {
             $at++
             [void]$candidates.Add([PSCustomObject]@{
                 Unit = $u; Retry = $isRetry; SourceIndex = $sourceIndex; Index = $at
-                OldestWrite = $u.OldestWrite })
+                OldestWrite = $u.OldestWrite; Tier = $tier })
         }
         foreach ($b in @($picked.Unstageable)) { [void]$unstageable.Add($b) }
 
@@ -367,11 +391,13 @@ function Get-PnBatchSelection {
     }
 
     # THE MERGE. Retry candidates first, in their own order; then every stack's, oldest
-    # first. Sort-Object is not stable in Windows PowerShell 5.1, so source and position
-    # break ties explicitly and a tie can never reorder between two Assembles.
+    # first -- but TIER FIRST (overflow offload spec O7): an overflow box's unit enters
+    # only a batch the stacks cannot fill, however old it is. Sort-Object is not stable
+    # in Windows PowerShell 5.1, so source and position break ties explicitly and a tie
+    # can never reorder between two Assembles.
     $ordered = @(@($candidates | Where-Object { $_.Retry }) +
                  @($candidates | Where-Object { -not $_.Retry } |
-                   Sort-Object -Property OldestWrite, SourceIndex, Index))
+                   Sort-Object -Property Tier, OldestWrite, SourceIndex, Index))
 
     # An oversized unit comes in only as the FIRST thing in the batch. A refill round
     # (claims spec 5.4 step 7) starts from what the first round won, so it never can.
@@ -1140,6 +1166,12 @@ function Set-PnAlbumStatus {
         if ($a.RelPath -ne $RelPath) { continue }
         if ($scoped -and ([string]$a.Source) -ne $Source) { continue }
         $a.Status = $Status
+        # WHERE it was quarantined, as the last phase that FINISHED: 'assembled' is a Pull
+        # quarantine, 'pulled' a Stage one, and anything later came after Platinum Notes had
+        # mastered it. The track budget counts only the last kind (Get-PnManifestProcessedTracks).
+        if ($Status -eq 'quarantined') {
+            $a | Add-Member -NotePropertyName QuarantinedAfterPhase -NotePropertyValue ([string]$Manifest.Phase) -Force
+        }
     }
     Save-PnManifest -Config $Config -Manifest $Manifest
 }

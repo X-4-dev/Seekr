@@ -52,12 +52,32 @@
     # from the rest. A stack that quietly stops answering is the one fleet failure
     # with no other symptom, so that line is worth watching for.
     #
+    # OVERFLOW STORAGE BOXES. A stack with an [Offload] section declares its box to
+    # Seekr, and PN builds one source per DISTINCT box (keyed on the host-key digest
+    # + path, so two stacks sharing a box give one source), named ovf-<8 hex>. PN
+    # connects with the SshKeyPath above and the user the stack declared. Those
+    # sources are TIER 1: a batch takes from them only what the stacks cannot fill.
+    # Before relying on a box, run verify-claims.ps1 against it -- claims need GNU
+    # find/stat/mv and one filesystem under the path.
+    #
+    # PN gathers ONLY from a box listed in OverflowBoxes. The box is the stack's
+    # choice, and PN claims, pulls and deletes there with its own key, so a
+    # compromised stack could otherwise aim PN at any host that key opens. Host (any
+    # case), User and Path must match exactly (Path normalised, never a prefix); add
+    # Port = <n> to pin the port. A host reached by IP and by name needs an entry for
+    # each. Empty (the default) allows no box, and every refused declaration is
+    # logged as a WARN naming the entry to add. Restart the watcher after a change.
+    #
+    # OverflowBoxes = @(
+    #     @{ Host = 'box.example.net'; User = 'u123'; Path = '/home/u123/overflow' }
+    # )
+    #
     # SeekrUrl            = 'http://100.64.10.10:8001'
     # SeekrApiKey         = 'CHANGE-ME'         # the same key the stacks use
     # SeekrTimeoutSeconds = 10
     # Destination = @{
     #     SshHost = 'store.tailnet.example'
-    #     SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    #     SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'
     #     MusicDownloadPath = '/music_download'
     #     # Any SSH setting above can be given here for the destination alone --
     #     # SshUser, SshKeyPath, SshPort, SshPassword... Whatever is left out is
@@ -85,7 +105,10 @@
     #
     # A hand-written `Sources` inventory WITHOUT SeekrUrl still works exactly as it
     # did before: each entry names its own SshHost and fingerprint, and CompletedPath
-    # is inherited from the top level unless the entry states its own.
+    # is inherited from the top level unless the entry states its own. An entry may
+    # also state Tier: 0 (the default) is a download stack, 1 is an overflow box, which
+    # a batch draws from only when the tier-0 sources cannot fill it. In the fleet form
+    # Seekr's registry sets Tier itself.
 
     # `Artist/Album` is not a unique key -- two different releases can arrive under one
     # name. MusicDownloadPath is a beets inbox and beets reads one directory as one album,
@@ -103,7 +126,7 @@
     # The server's host key, so its identity is verified on every connect. Get it with:
     #     .\pn-pipeline.ps1 scan-hostkey
     # then check it against the server before pasting it in here.
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:CHANGE-ME'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 CHANGE-ME'
 
     # Skips host-key verification entirely and accepts whatever host answers. Only for
     # a throwaway test on a trusted network -- never leave this on.

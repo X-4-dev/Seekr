@@ -189,8 +189,9 @@ host_url = http://localhost:5000
 # passed to Seekr so the PN pipeline can pin this machine before gathering from
 # processed_dir. Get it with `pn-pipeline.ps1 scan-hostkey -SshHost <ip>` and
 # paste it unchanged; `ssh-keygen -lf` renders ed25519 as 256 bits where WinSCP
-# says 255, and the mismatch fails every gather.
-# ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
+# says 255, and the mismatch fails every gather. No `SHA256:` before the
+# digest: WinSCP rejects that form.
+# ssh_host_key_fingerprint = ssh-ed25519 255 <digest>
 
 [Import]
 # Optional beets import backend. When true, completed albums are autotagged and
@@ -241,6 +242,11 @@ discard_path_check = false
 discard_path_check_dry_run = true
 # Album-title score a candidate needs to match the folder name (0.0-1.0).
 discard_path_min_similarity = 0.8
+# Check every staged audio file before import: off / log / enforce. Default log
+# (record to audio_validation.jsonl, change nothing). See config.ini.
+validate_audio = log
+validate_audio_workers = 1
+validate_audio_timeout = 120
 # How long a discard survives in discard_dir before the reaper clears it (days).
 # Deliberately separate from [Maintenance] reap_min_age.
 discard_retention_days = 14
@@ -363,6 +369,12 @@ ignored_users =
 max_user_rejections = 3
 rejection_decay_hours = 168
 rejection_ban_decay_hours = 720
+
+# The same tally for peers that serve corrupt files (validate_audio = enforce):
+# one strike per album, banned to corrupt_users.txt at the threshold.
+max_user_corruptions = 3
+corruption_decay_hours = 168
+corruption_ban_decay_hours = 720
 
 # remove_wanted_on_failure: remove an album from Seekr's wanted list after
 # repeated failures (see max_search_failures / max_download_failures). No
@@ -1172,6 +1184,102 @@ the stacks that can work it. See **Disk headroom** under [Daemon Mode](#daemon-m
 A paused, disabled or disk-gated stack is still **gathered from** by the PN pipeline: none
 of those stop it downloading, so it still holds completed albums only PN can move.
 
+### Overflow offload (`[Offload]`)
+
+While the disk-headroom pause is set, Soularr moves **just enough** of `processed_dir`
+(the stack's `completed/`) to an SFTP storage box to reach `disk_resume_gb + margin_gb`:
+newest albums first, at most `max_gb_per_pass` per pass, whole top-level folders only (PN
+never splits an artist, and neither does this). PN gathers from the box too, but only once
+the stacks themselves cannot fill a batch. Off unless `sftp_host` is set and `enabled = true`.
+
+**How it stays out of PN's way.** A folder is *claimed by rename* into
+`completed/.pn-offload/<id>/` before anything is copied — the same trick PN's own claims
+use, so exactly one of the two gets it (PN records the loser as `lost` and refills). rclone
+**copies** it to the box's hidden `.pn-incoming/`, and a small script piped over ssh then
+makes each album visible with one rename. The local copy is deleted only after that. A
+failure before the box has it returns the folder to `completed/` at once; a folder that is
+half-published on the box is finished on the next pass, never returned.
+
+**Requirements** — offloading stays OFF, with an `offload is OFF: <reason>` line, until all hold:
+
+- `[Download Settings] disk_headroom_gb` > 0 (nothing else starts a pass);
+- the stack has joined the fleet (`[Seekr] advertise_url`) and Seekr **acknowledged the box**
+  at check-in (an older Seekr cannot, so upgrade Seekr first);
+- `processed_dir` and `download_dir` are on **one device** (else freeing one does not move
+  the free space the gate measures);
+- the key in `known_hosts_file` matches `host_key_fingerprint`.
+
+**Setting up a storage box:**
+
+1. A login user with **bash 4+, GNU coreutils and findutils** (`find -printf`, `stat -c`,
+   `mv -T`) and **python3**, and the overflow `path` created under it, on one filesystem.
+   **Nothing is installed there** — no Docker, no daemon: Soularr pipes its helper over
+   `ssh … bash -s`. A restricted "jailshell" hosting login is fine if it has those tools.
+   Check a box before configuring anything:
+   `ssh -p <port> <user>@<box> bash -s -- probe <path> < soularr/soularr/offload_helper.sh`
+   must end `OFFLOAD_OK`, and its `INFO effective free` line must match the account's plan, not
+   the host's disk. Soularr runs the same probe before its first pass and stays off
+   (`offload is OFF: box probe: …`) until it passes.
+2. Its `authorized_keys` holds **this stack's** public key (for rclone and ssh) and **each PN
+   pipeline's** public key (PN gathers with its own key). Each PN pipeline must also **list
+   the box** in its `OverflowBoxes`, with host, user and path exactly as they appear here.
+   PN gathers from no box it has not been told about (`tools/pn-pipeline/README.md` →
+   *Overflow storage boxes*).
+3. Mount the private key and a `known_hosts` file into the container, e.g. `/data/offload/`,
+   and point `sftp_key_file` / `known_hosts_file` at them. Build `known_hosts` with
+   `ssh-keyscan -p <port> <box>` **without `-t`**, so it holds every key type the box
+   offers: rclone's Go ssh negotiates its own preferred type and fails with
+   `knownhosts: key mismatch` if that type is missing. Check the keys against the box.
+   The key file must be mode 600 (OpenSSH refuses a readable one).
+4. `host_key_fingerprint` is the same key in WinSCP form, for PN: run
+   `pn-pipeline.ps1 scan-hostkey -SshHost <box>` and paste the value, with no quotes
+   (`ssh-ed25519 255 <digest>`, no `SHA256:` before the digest).
+   PN's WinSCP also needs its private key as a `.ppk`: convert it with
+   `WinSCP.com /keygen <key> /output=<key>.ppk`.
+5. Run PN's `verify-claims.ps1` against the box before anything depends on it.
+
+**A full box.** Below `remote_min_free_gb` free, the stack stops offloading and waits to be
+drained normally; a box may stay full. When several stacks **share** a box, raise it to at
+least (stacks sharing it) × `max_gb_per_pass`, because each checks free space on its own.
+
+**Capacity is the account's quota.** On a hosting account, `df` and SFTP report the host's
+whole shared filesystem (tens of TB) while the account may hold a few hundred GB. The helper
+reads the account's user and group disk quota (python3, `quotactl_fd`) and uses the smaller
+of that and the filesystem's free space. `remote_min_free_gb` is measured against that figure. When the quota cannot be read, the helper
+refuses to answer rather than guess:
+- at startup, Soularr stays off (`offload is OFF: box probe: …`);
+- later, the pass reports `unreachable`, with the reason in the detail.
+
+A box that is itself a Docker container refuses the quota call (`EPERM`, seccomp). Run such
+a box with `seccomp:unconfined`, or use a box that is not a container. **Check any
+containerised box by hand.** Some sandboxes answer the quota call with `ENOSYS` rather than
+`EPERM`, and on a 5.14+ kernel the helper cannot tell that from a filesystem with no quota
+support. It then reports `quota … none (ENOSYS …)` and uses the host's free space. So on such
+a box, confirm that the probe's `INFO effective free` matches the account's plan.
+
+**Retiring a box.** Set `enabled = false` and **keep the connection keys**: the stack keeps
+declaring the box to Seekr, so PN keeps draining it. Deleting the keys (or forgetting the
+worker row in Seekr) strands whatever the box still holds.
+
+**Changing `path` or `worker_name` strands work too.** Neither setting is moved for you:
+- **`path`.** The next check-in declares only the new path, so PN stops draining the old
+  one, and whatever is still there stays on the box. First set `enabled = false` and wait
+  until the panel shows the box holding nothing. Then change `path`, and update
+  `OverflowBoxes` in every PN pipeline to match.
+- **`worker_name`.** Incoming copies on the box are named `<worker_name>+…`, and the
+  stale-copy sweep only removes those carrying the current name. Copies under the old name
+  stay under `<path>/.pn-incoming/` until someone removes them. Before renaming, let any
+  `offload stuck` claim finish. Afterwards, delete `.pn-incoming/<old name>+*` on the box by
+  hand. The old worker row stays in Seekr as departed, still declaring the box, so PN keeps
+  draining what that stack moved there.
+
+**On the panel.** Each stack's row adds `offloading x/yGB`, `overflow full`,
+`overflow unreachable`, `offload stuck: …` or `offload off: …`, and the page shows the
+**overflow backlog** — albums on storage boxes, summed over distinct boxes. Those albums are
+neither wanted nor owned yet: **a wanted-list batch is done only when the stacks are idle and
+the overflow backlog is 0**. Load the next batch before that and the in-transit albums are
+downloaded again.
+
 ---
 
 ## Daemon Mode
@@ -1319,6 +1427,8 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `folder_cache.json` | Cached peer directory listings. Entries expire per `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`, one `username<TAB>banned_at` line each. Loaded on startup and merged with `ignored_users` from config; bans older than `rejection_ban_decay_hours` are ignored. Delete a line to release a peer early. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` / `rejection_decay_hours`. Entries age out automatically. |
+| `corrupt_users.txt` | Peers auto-blocked after `max_user_corruptions` corrupt downloads, one `username<TAB>banned_at` line each; merged into `ignored_users` until `corruption_ban_decay_hours` pass. Delete a line to release a peer early. |
+| `corruptions.json` | Per-user corrupt-download timestamps backing `max_user_corruptions` / `corruption_decay_hours`. Entries age out automatically. |
 | `search_denylist.json` | Albums with too many search failures. Only consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. |
 | `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Reset at the start of each process invocation. |

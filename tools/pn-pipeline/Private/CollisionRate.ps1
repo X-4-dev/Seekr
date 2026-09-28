@@ -19,10 +19,11 @@ function Measure-PnRelPathCollision {
         throw "Batches directory not found: $BatchesDir"
     }
 
-    # New-PnBatchId is 'yyyy-MM-ddTHHmm'. Anything else under batches/ (quarantine dirs,
-    # an operator's scratch copy) is not a batch and must not be counted as an unreadable
-    # one -- that number is a data-quality signal and a false entry devalues it.
-    $batchIdPattern = '^\d{4}-\d{2}-\d{2}T\d{4}$'
+    # New-PnBatchId is 'yyyy-MM-ddTHHmmss' ('yyyy-MM-ddTHHmm' before 2.48.0; both are kept
+    # in batches/). Anything else under batches/ (quarantine dirs, an operator's scratch
+    # copy) is not a batch and must not be counted as an unreadable one -- that number is a
+    # data-quality signal and a false entry devalues it.
+    $batchIdPattern = '^\d{4}-\d{2}-\d{2}T\d{4}(\d{2})?$'
 
     $days = @{}
     function Get-Day([string]$day) {

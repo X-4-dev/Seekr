@@ -1839,6 +1839,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                     soularr.reaper.service()
                 except Exception:
                     logger.exception("Reaper service failed; the stream is unaffected.")
+                # Overflow offload: same shape, its own thread, never blocks.
+                try:
+                    soularr.offload.service()
+                except Exception:
+                    logger.exception("Offload service failed; the stream is unaffected.")
             # Disk-headroom gate: re-evaluated every poll like the slskd probe
             # below, so a disk that fills mid-stream stops admission within one poll
             # and one that frees up starts it again without a restart. ORed with the
@@ -2135,6 +2140,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # reason a disk pause is indistinguishable from an operator one and
                 # the panel offers a Resume that cannot help.
                 **soularr.disk_pause_fields(),
+                # Overflow offload state and the box's backlog, for the panel.
+                **soularr.offload.status_fields(),
                 # Republished every poll, not just at daemon startup. A continuous
                 # stream never returns to run_daemon's loop, so without this the
                 # startup's slskd_healthy=True stands for the life of the process —

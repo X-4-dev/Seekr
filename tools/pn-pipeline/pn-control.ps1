@@ -9,9 +9,10 @@
     with a dead watcher looks exactly like a healthy idle pipeline. This wraps both halves.
 
     start   Make sure a watcher is running (starting the scheduled task if not), then
-            enable. `enable` also clears any stale drain flag. A SPENT batch budget is
-            cleared, so a plain start after "run N batches" runs without a limit; a budget
-            with batches left is kept. -Batches N sets a new budget instead.
+            enable. `enable` also clears any stale drain flag. A SPENT budget is cleared,
+            so a plain start after "run N batches" runs without a limit; a budget with
+            batches (or tracks) left is kept. -Batches N or -Tracks N sets a new budget
+            instead.
 
     stop    Request a stop, of which there are THREE, in order of how much work they let
             finish:
@@ -37,11 +38,11 @@
     watch   A live view of the batch, redrawn every -RefreshSeconds. It only reads, so
             Ctrl+C stops the watching and never the pipeline.
 
-    budget  Show or change the BATCH BUDGET: how many more batches the watcher assembles
-            before it stops on its own. With no budget it runs until stopped. The budget is
-            consulted only BETWEEN batches, so a batch in flight always finishes. Only a
-            batch that reaches 'done' spends it; idle polls, retries and abandoned batches
-            do not.
+    budget  Show or change the BUDGET: how many more batches -- or TRACKS -- the watcher
+            processes before it stops on its own. With no budget it runs until stopped. The
+            budget is consulted only BETWEEN batches, so a batch in flight always finishes.
+            Only a batch that reaches 'done' spends it; idle polls, retries and abandoned
+            batches do not. A track budget also cuts the last batch to what is left.
 
     ONE INTERACTION MATTERS MORE THAN ANY OTHER, and it is why this script exists:
 
@@ -100,14 +101,27 @@
     count, so a set that lands in the instant a batch completes can grant one batch fewer.
     -Add has no such race.
 
+.PARAMETER Tracks
+    budget: set a TRACK budget of N more tracks (files), counted from now, however many
+    batches that takes. start: the same, then start -- so `start -Tracks 2000` is "process
+    about 2000 tracks, then stop", for a box that may only burst on the CPU for so long a day.
+
+    Each batch is still at most BatchTargetTracks, and the last one is cut to what is left.
+    An artist is never split, so that last batch can overshoot by one artist. Only tracks
+    Platinum Notes saw are counted: not albums ceded to another pipeline, nor albums
+    quarantined at Pull or Stage. It replaces a batch budget; 0 means the same as -Batches 0.
+
 .PARAMETER Add
-    budget only: top the budget up by N. Works while the watcher runs. A watcher that already
-    stopped on a spent budget resumes at the next watchdog tick (within 5 minutes), or at once
-    with `start`. With no budget set, -Add N is the same as -Batches N.
+    budget only: top the budget up by N, in its own unit -- tracks for a track budget, batches
+    otherwise: N more than it has left. A track budget that overshot (1215 of 1200) gets N
+    more from where it stands; the overshoot is not taken out of them. Works while the
+    watcher runs. A watcher that already stopped on a spent budget
+    resumes at the next watchdog tick (within 5 minutes), or at once with `start`. With no
+    budget set, -Add N is the same as -Batches N.
 
 .PARAMETER Clear
     budget only: remove the budget, so the watcher runs until stopped. The count of completed
-    batches is kept. A plain `start` does this itself when the budget is spent.
+    batches and tracks is kept. A plain `start` does this itself when the budget is spent.
 
 .PARAMETER RefreshSeconds
     watch only. Seconds between redraws, 1 to 60. Default 2.
@@ -133,8 +147,8 @@
 .EXAMPLE
     .\pn-control.ps1 start
 
-    Start the watcher through the scheduled task and enable the pipeline. A SPENT batch budget
-    is cleared, so it runs until stopped; a budget with batches left is kept.
+    Start the watcher through the scheduled task and enable the pipeline. A SPENT budget (batch
+    or track) is cleared, so it runs until stopped; a budget with batches or tracks left is kept.
 
 .EXAMPLE
     .\pn-control.ps1 start -Batches 1
@@ -150,6 +164,12 @@
     .\pn-control.ps1 start -Batches 0
 
     Start the watcher so a batch already in flight finishes, but start no new one.
+
+.EXAMPLE
+    .\pn-control.ps1 start -Tracks 2000
+
+    Process about 2000 tracks, then stop: with BatchTargetTracks 500, four batches of 500.
+    -Tracks 1200 would run 500, 500 and 200.
 
 .EXAMPLE
     .\pn-control.ps1 stop
@@ -200,8 +220,9 @@
 .EXAMPLE
     .\pn-control.ps1 budget
 
-    Show the budget ("unlimited", "N of M batch(es) remaining" or "SPENT") and how many
-    batches this pipeline has completed in total. Changes nothing.
+    Show the budget ("unlimited", "N of M batch(es) remaining", "N of M track(s) remaining" or
+    "SPENT") and how many batches and tracks this pipeline has completed in total. Changes
+    nothing.
 
 .EXAMPLE
     .\pn-control.ps1 budget -Batches 3
@@ -217,13 +238,15 @@
 .EXAMPLE
     .\pn-control.ps1 budget -Add 2
 
-    Top the budget up by 2, even mid-batch. A watcher already stopped on a spent budget
-    resumes at the next watchdog tick (within 5 minutes), or at once with start.
+    Top the budget up by 2, even mid-batch: 2 batches, or 2 tracks on a track budget. A
+    watcher already stopped on a spent budget resumes at the next watchdog tick (within 5
+    minutes), or at once with start.
 
 .EXAMPLE
     .\pn-control.ps1 budget -Clear
 
-    Remove the budget, so the watcher runs until stopped. The completed-batch count is kept.
+    Remove the budget, so the watcher runs until stopped. The completed-batch and -track
+    counts are kept.
 
 .EXAMPLE
     .\pn-control.ps1 start -WhatIf
@@ -266,10 +289,11 @@ param(
     # one-off long wait needs no config edit. Up to 7 days for a very large batch.
     [ValidateRange(0, 10080)][int]$TimeoutMinutes = 0,
 
-    # budget / start -Batches. No defaults: "not passed" is read from $PSBoundParameters,
-    # because 0 is a meaningful -Batches.
+    # budget / start -Batches or -Tracks. No defaults: "not passed" is read from
+    # $PSBoundParameters, because 0 is a meaningful -Batches and -Tracks.
     [ValidateRange(0, 100000)][int]$Batches,
-    [ValidateRange(1, 100000)][int]$Add,
+    [ValidateRange(0, 100000000)][int]$Tracks,
+    [ValidateRange(1, 100000000)][int]$Add,
     [switch]$Clear,
 
     [string]$TaskName   = 'PnPipeline',
@@ -299,15 +323,15 @@ $script:pnModule = @(Get-Module PnPipeline)[-1]
 # The batch budget's flags: one per call, and only where they mean something. Captured into
 # $bound because inside a Where-Object block $PSBoundParameters is that block's own, empty one.
 $bound = $PSBoundParameters
-$budgetFlags = @(@('Batches', 'Add', 'Clear') | Where-Object { $bound.ContainsKey($_) })
+$budgetFlags = @(@('Batches', 'Tracks', 'Add', 'Clear') | Where-Object { $bound.ContainsKey($_) })
 if ($budgetFlags.Count -gt 1) {
-    throw '-Batches, -Add and -Clear cannot be combined; pass one of them.'
+    throw '-Batches, -Tracks, -Add and -Clear cannot be combined; pass one of them.'
 }
 if ($budgetFlags.Count -gt 0 -and @('stop', 'status', 'watch') -contains $Action) {
-    Write-Warning "-$($budgetFlags[0]) applies to budget (and -Batches to start); ignored."
+    Write-Warning "-$($budgetFlags[0]) applies to budget (and -Batches/-Tracks to start); ignored."
 }
 if ($Action -eq 'start' -and ($bound.ContainsKey('Add') -or $bound.ContainsKey('Clear'))) {
-    Write-Warning '-Add and -Clear apply to budget only; ignored. start -Batches N sets a budget and starts.'
+    Write-Warning '-Add and -Clear apply to budget only; ignored. start -Batches N or -Tracks N sets a budget and starts.'
 }
 
 function Get-PnBudgetNow {
@@ -315,10 +339,37 @@ function Get-PnBudgetNow {
 }
 
 function Format-PnBudgetText {
-    param($Active, $Remaining, $Allotted)
+    param($Active, $Unit, $Remaining, $Allotted, $Used)
     if (-not $Active) { return 'unlimited' }
-    if ([int]$Remaining -le 0) { return ("SPENT ({0} of {0}) - no new batch will start" -f $Allotted) }
-    return ("{0} of {1} batch(es) remaining" -f $Remaining, $Allotted)
+    $noun = $(if ($Unit -eq 'tracks') { 'track(s)' } else { 'batch(es)' })
+    if ([int]$Remaining -le 0) {
+        # Used, not Allotted twice: a track budget's last batch can overshoot (a whole artist).
+        # The module's wording, so this, the log and the alert cannot drift apart.
+        $of = & $script:pnModule { param($b) Format-PnBudgetUsage -Budget $b } ([PSCustomObject]@{ Unit = $Unit; Used = $Used; Allotted = $Allotted })
+        return ("SPENT ({0}) - no new batch will start" -f $of)
+    }
+    return ("{0} of {1} {2} remaining" -f $Remaining, $Allotted, $noun)
+}
+
+function Set-PnBudgetFromFlags {
+    # -Batches or -Tracks SETS a budget, for `budget` and `start` alike. $true when either was
+    # passed (whether or not -WhatIf let it write), so the caller skips its other branches.
+    # $PSCmdlet is the script's: this function declares no CmdletBinding of its own.
+    if ($bound.ContainsKey('Batches')) {
+        if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
+            $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
+            Write-Host "batch budget set to $Batches more batch(es), counted from now."
+        }
+        return $true
+    }
+    if ($bound.ContainsKey('Tracks')) {
+        if ($PSCmdlet.ShouldProcess('track budget', "set to $Tracks track(s)")) {
+            $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Tracks $n } $configPath $Tracks
+            Write-Host "track budget set to $Tracks more track(s), counted from now; the last batch is cut to fit what is left."
+        }
+        return $true
+    }
+    return $false
 }
 
 # THE PROCESS MODEL NOW LIVES IN THE MODULE (Private/WatcherProcess.ps1, Phase C of the
@@ -395,7 +446,7 @@ function Show-PnState {
     # that is still shipping needs to be able to tell those apart.
     Write-Host ("  {0,-12} {1}" -f 'Draining', $(
         if ($st.Draining) { "True ($($st.DrainMode) stop pending)" } else { $st.Draining }))
-    Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $st.BudgetActive -Remaining $st.BudgetRemaining -Allotted $st.BudgetAllotted))
+    Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $st.BudgetActive -Unit $st.BudgetUnit -Remaining $st.BudgetRemaining -Allotted $st.BudgetAllotted -Used $st.BudgetUsed))
     Write-Host ("  {0,-12} {1}" -f 'BatchId',  $(if ($st.BatchId) { $st.BatchId } else { '(none)' }))
     Write-Host ("  {0,-12} {1}" -f 'Phase',    $(if ($st.Phase) { $st.Phase } else { '(none)' }))
     Write-Host ("  {0,-12} {1} album(s), {2} track(s), {3} quarantined" -f 'Batch', $st.Albums, $st.Tracks, $st.Quarantined)
@@ -636,29 +687,36 @@ switch ($Action) {
     }
 
     'budget' {
-        if ($bound.ContainsKey('Batches')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
-                Write-Host "batch budget set to $Batches more batch(es), counted from now."
+        # One flag at most (refused above otherwise), so -Batches/-Tracks and the two below
+        # never both apply.
+        $null = Set-PnBudgetFromFlags
+        if ($bound.ContainsKey('Add')) {
+            # In the unit of the budget that is active: -Add on a track budget adds tracks.
+            # With no budget it is a batch budget, as it always was.
+            $addUnit = $(if ((Get-PnBudgetNow).Unit -eq 'tracks') { 'track' } else { 'batch' })
+            # -Add takes up to a track budget's range; in batches it gets -Batches' own limit,
+            # said plainly rather than as the module's parameter-binding error.
+            if ($addUnit -eq 'batch' -and $Add -gt 100000) {
+                throw "-Add $Add is in BATCHES here (there is no track budget to top up), and at most 100000 batches can be added. For tracks, set a track budget: budget -Tracks N."
             }
-        }
-        elseif ($bound.ContainsKey('Add')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', "top up by $Add batch(es)")) {
-                $null = & $script:pnModule { param($p, $n) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Add
-                Write-Host "batch budget topped up by $Add."
+            if ($PSCmdlet.ShouldProcess("$addUnit budget", "top up by $Add")) {
+                $addArgs = @{ $(if ($addUnit -eq 'track') { 'Tracks' } else { 'Batches' }) = $Add }
+                $null = & $script:pnModule { param($p, $a) Add-PnBatchBudget -Config (Get-PnConfig -Path $p) @a } $configPath $addArgs
+                Write-Host "$addUnit budget topped up by $Add."
             }
         }
         elseif ($bound.ContainsKey('Clear')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', 'clear')) {
+            if ($PSCmdlet.ShouldProcess('budget', 'clear')) {
                 $null = & $script:pnModule { param($p) Clear-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
-                Write-Host 'batch budget cleared: the watcher runs until stopped.'
+                Write-Host 'budget cleared: the watcher runs until stopped.'
             }
         }
 
         $budgetNow = Get-PnBudgetNow
         Write-Host ''
-        Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $budgetNow.Active -Remaining $budgetNow.Remaining -Allotted $budgetNow.Allotted))
-        Write-Host ("  {0,-12} {1} batch(es) completed by this pipeline in total" -f 'Completed', $budgetNow.Spent)
+        Write-Host ("  {0,-12} {1}" -f 'Budget', (Format-PnBudgetText -Active $budgetNow.Active -Unit $budgetNow.Unit `
+            -Remaining $budgetNow.Remaining -Allotted $budgetNow.Allotted -Used $budgetNow.Used))
+        Write-Host ("  {0,-12} {1} batch(es), {2} track(s) completed by this pipeline in total" -f 'Completed', $budgetNow.Spent, $budgetNow.TracksSpent)
         if ($budgetNow.Active -and [int]$budgetNow.Remaining -gt 0 -and (Get-PnWatcherProcess).Count -eq 0) {
             Write-Host ''
             # The watchdog only restarts a REGISTERED task, and a watcher it starts only works
@@ -677,29 +735,26 @@ switch ($Action) {
     'start' {
         if ($Now -or $Wait -or $NoWait -or $Phase) { Write-Warning '-Now, -Phase, -Wait and -NoWait apply to stop only; ignored.' }
 
-        # THE BATCH BUDGET, before anything else is touched. -Batches sets it.
+        # THE BUDGET, before anything else is touched. -Batches or -Tracks sets it.
         #
-        # Without -Batches, a SPENT budget is CLEARED and start carries on: "run N batches,
+        # Without either, a SPENT budget is CLEARED and start carries on: "run N batches,
         # then stop" is finished, and a plain start means run again without a limit (operator,
         # 2026-09-14). It used to refuse, which made continuing two commands. It must not be
         # left in place either: the watcher would log "budget spent" and exit within a second,
         # and the clean-exit diagnosis below would blame the mutex or preflight. A budget with
-        # batches LEFT is kept -- an interrupted `start -Batches 5` resumes its remainder.
-        if ($bound.ContainsKey('Batches')) {
-            if ($PSCmdlet.ShouldProcess('batch budget', "set to $Batches batch(es)")) {
-                $null = & $script:pnModule { param($p, $n) Set-PnBatchBudget -Config (Get-PnConfig -Path $p) -Batches $n } $configPath $Batches
-                Write-Host "batch budget set to $Batches more batch(es), counted from now."
-            }
-        }
-        else {
+        # batches (or tracks) LEFT is kept -- an interrupted `start -Batches 5` resumes its
+        # remainder.
+        if (-not (Set-PnBudgetFromFlags)) {
             $budgetNow = Get-PnBudgetNow
             if ($budgetNow.Active -and [int]$budgetNow.Remaining -le 0) {
-                if ($PSCmdlet.ShouldProcess('batch budget', 'clear the spent budget')) {
+                $budgetName = & $script:pnModule { param($u) Get-PnBudgetName -Unit $u } $budgetNow.Unit
+                if ($PSCmdlet.ShouldProcess($budgetName, 'clear the spent budget')) {
                     $null = & $script:pnModule { param($p) Clear-PnBatchBudget -Config (Get-PnConfig -Path $p) } $configPath
+                    $usage = & $script:pnModule { param($b) Format-PnBudgetUsage -Budget $b } $budgetNow
                     # Parenthesised WHOLE: in command mode `Write-Host (a) + b` passes '+' and b
                     # as extra arguments instead of joining them.
-                    Write-Host (("the batch budget was spent ({0} of {1}) and is now cleared: the watcher runs until stopped. " -f `
-                        $budgetNow.Used, $budgetNow.Allotted) + "Use 'start -Batches N' for another limited run.")
+                    Write-Host (("the $budgetName was spent ({0}) and is now cleared: the watcher runs until stopped. " -f $usage) +
+                        "Use 'start -Batches N' or 'start -Tracks N' for another limited run.")
                 }
             }
         }
@@ -755,7 +810,7 @@ switch ($Action) {
                         Write-Warning 'It started and exited CLEANLY. That is one of three things:'
                         Write-Warning '  - the Global\PnPipelineWatcher mutex is already held by another watcher,'
                         Write-Warning '  - preflight failed (Windows long paths off, or Platinum Notes misconfigured), which alerts and returns by design, or'
-                        Write-Warning '  - the batch budget is spent (start -Batches 0 does exactly that).'
+                        Write-Warning '  - the batch or track budget is spent (start -Batches 0 or -Tracks 0 does exactly that).'
                         Write-Warning 'Check the log for a `preflight` or `budget` line to tell them apart.'
                     }
                     else {

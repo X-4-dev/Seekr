@@ -972,5 +972,132 @@ class TestInstanceIdIsNotPublished(_APIFixture):
         self.assertTrue(row["has_api_key"])
 
 
+_OVERFLOW = {"host": "box.example.net", "port": 23, "user": "u123",
+             "path": "/home/overflow",
+             "host_key": "ssh-ed25519 255 SHA256:BBBB"}
+
+
+class TestM046(unittest.TestCase):
+    def test_m046_adds_the_overflow_columns_with_empty_defaults(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        migrations.run(conn)
+        cols = {r["name"]: r for r in
+                conn.execute("PRAGMA table_info(download_workers)").fetchall()}
+        for name in ("overflow_host", "overflow_user", "overflow_path",
+                     "overflow_host_key"):
+            self.assertIn(name, cols)
+            self.assertEqual(cols[name]["notnull"], 1)
+            self.assertEqual(cols[name]["dflt_value"], "''")
+        self.assertEqual(cols["overflow_port"]["notnull"], 1)
+        self.assertEqual(cols["overflow_port"]["dflt_value"], "0")
+
+
+class TestCheckinOverflow(_DBFixture):
+    def _checkin(self, instance_id="uuid-a", overflow=None):
+        return self.db.checkin_worker(
+            "stack1", instance_id=instance_id,
+            base_url="http://100.64.10.12:8265", api_key="k",
+            host_key="ssh-ed25519 255 SHA256:AAA", overflow=overflow)
+
+    def test_a_first_checkin_stores_the_overflow(self):
+        self._checkin(overflow=_OVERFLOW)
+        row = self.row()
+        self.assertEqual(row["overflow_host"], "box.example.net")
+        self.assertEqual(row["overflow_port"], 23)
+        self.assertEqual(row["overflow_user"], "u123")
+        self.assertEqual(row["overflow_path"], "/home/overflow")
+        self.assertEqual(row["overflow_host_key"],
+                         "ssh-ed25519 255 SHA256:BBBB")
+
+    def test_a_checkin_without_overflow_clears_a_stored_one(self):
+        # A check-in states everything about the stack at once. A stack that
+        # stopped declaring its box must not leave PN gathering from it on the
+        # strength of an old row.
+        self._checkin(overflow=_OVERFLOW)
+        self._checkin(overflow=None)
+        row = self.row()
+        self.assertEqual(row["overflow_host"], "")
+        self.assertEqual(row["overflow_port"], 0)
+        self.assertEqual(row["overflow_path"], "")
+
+    def test_a_refused_checkin_writes_no_overflow(self):
+        self._checkin(overflow=_OVERFLOW)
+        with self.assertRaises(db_module.WorkerIdentityConflict):
+            self._checkin(instance_id="uuid-b",
+                          overflow=dict(_OVERFLOW, host="evil.example.net"))
+        self.assertEqual(self.row()["overflow_host"], "box.example.net")
+
+
+_BOX = {"host": "u123.your-storagebox.de", "port": 23, "user": "u123",
+        "path": "/home/overflow", "host_key": _GOOD_KEY}
+
+
+class TestCheckinOverflowEndpoint(_APIFixture):
+    def _checkin(self, overflow, instance_id="uuid-a"):
+        body = {"instance_id": instance_id,
+                "base_url": "http://100.64.10.12:8265",
+                "api_key": "soularr-key", "host_key": _GOOD_KEY}
+        if overflow is not None:
+            body["overflow"] = overflow
+        return self.client.post("/downloader/workers/stack1/checkin",
+                                headers=_HEADERS, json=body)
+
+    def test_a_declared_overflow_is_stored_and_acknowledged(self):
+        r = self._checkin(_BOX)
+        self.assertEqual(r.status_code, 200)
+        self.assertIs(r.json()["overflow_registered"], True)
+        row = self.row()
+        self.assertEqual(row["overflow_host"], "u123.your-storagebox.de")
+        self.assertEqual(row["overflow_port"], 23)
+
+    def test_no_overflow_is_acknowledged_as_false(self):
+        # Soularr offloads ONLY on a true here. An old Seekr says nothing at
+        # all, and FastAPI drops the unknown field, so absence must read as no.
+        r = self._checkin(None)
+        self.assertEqual(r.status_code, 200)
+        self.assertIs(r.json()["overflow_registered"], False)
+
+    def test_the_registry_listing_carries_the_overflow_for_pn(self):
+        # PN builds its overflow sources from exactly these five keys. Asserted
+        # absolutely, not by comparison with another payload, so that a listing
+        # that silently dropped them fails even if something else degrades too.
+        self._checkin(_BOX)
+        rows = self.client.get("/downloader/workers",
+                               headers=_HEADERS).json()["workers"]
+        row = [w for w in rows if w["name"] == "stack1"][0]
+        self.assertEqual(row["overflow_host"], "u123.your-storagebox.de")
+        self.assertEqual(row["overflow_port"], 23)
+        self.assertEqual(row["overflow_user"], "u123")
+        self.assertEqual(row["overflow_path"], "/home/overflow")
+        self.assertEqual(row["overflow_host_key"], _GOOD_KEY)
+
+    def test_a_malformed_overflow_host_key_is_422_naming_the_setting(self):
+        r = self._checkin(dict(_BOX, host_key="nonsense"))
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("[Offload] host_key_fingerprint", r.json()["detail"])
+
+    def test_a_relative_overflow_path_is_422(self):
+        r = self._checkin(dict(_BOX, path="overflow"))
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("[Offload] path", r.json()["detail"])
+
+    def test_a_host_with_a_user_or_a_path_in_it_is_422(self):
+        for bad in ("u123@box", "box/dir", "box name"):
+            r = self._checkin(dict(_BOX, host=bad))
+            self.assertEqual(r.status_code, 422, bad)
+
+    def test_forgetting_a_row_with_an_overflow_warns(self):
+        self._checkin(_BOX)
+        r = self.client.delete("/downloader/workers/stack1", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("overflow", r.json().get("warning", ""))
+
+    def test_forgetting_a_row_without_one_does_not(self):
+        self._checkin(None)
+        r = self.client.delete("/downloader/workers/stack1", headers=_HEADERS)
+        self.assertNotIn("warning", r.json())
+
+
 if __name__ == "__main__":
     unittest.main()

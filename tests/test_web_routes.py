@@ -6542,6 +6542,34 @@ class RoleAccessTest(_RouteFixture):
             r = self.client.get("/ui/partials/downloader-stats")
         self.assertIn("<strong>1</strong>", r.text)
 
+    def _stats_with_totals(self, totals):
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            return {
+                "configured": True, "reachable": True, "ok": True,
+                "exists": True, "window": window, "totals": totals,
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+            }
+        return _fake_stats
+
+    def test_corrupt_downloads_shown_when_nonzero(self):
+        self._login("admin", "adminpass1")
+        totals = {"imported": 3, "failed": 1, "corrupt": 4, "bytes_downloaded": 1}
+        with patch.object(web.downloader, "stats", self._stats_with_totals(totals)):
+            r = self.client.get("/ui/partials/downloader-stats")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Corrupt downloads", r.text)
+        self.assertIn("<strong>4</strong>", r.text)
+
+    def test_corrupt_downloads_hidden_when_zero_or_absent(self):
+        self._login("admin", "adminpass1")
+        for totals in ({"imported": 3, "failed": 1, "corrupt": 0, "bytes_downloaded": 1},
+                       {"imported": 3, "failed": 1, "bytes_downloaded": 1}):
+            with patch.object(web.downloader, "stats", self._stats_with_totals(totals)):
+                r = self.client.get("/ui/partials/downloader-stats")
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("Corrupt downloads", r.text)
+
     def test_downloader_stats_rejects_invalid_window(self):
         self._login("admin", "adminpass1")
         seen = {}
@@ -8799,6 +8827,31 @@ class FleetPanelTest(_RouteFixture):
         self.assertIn('hx-post="/ui/downloader/run"', html)
         self.assertIn('data-selected-worker=""', html)
 
+    def test_the_panel_shows_the_overflow_backlog(self):
+        off = {"state": "idle", "key": "K1", "held_albums": 7, "held_gb": 3.2}
+        with self._two_stacks(alpha={"offload": off}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("Overflow backlog", html)
+        self.assertIn("7 album(s)", html)
+
+    def test_the_row_names_an_offload_in_progress(self):
+        off = {"state": "offloading", "pass_moved_gb": 4.0,
+               "pass_target_gb": 20.0, "key": "K1", "held_albums": 1,
+               "held_gb": 4.0}
+        with self._two_stacks(alpha={"state": "paused",
+                                     "pause_reason": "disk",
+                                     "offload": off}):
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertIn("offloading 4.0/20.0GB", html)
+
+    def test_a_panel_with_no_offload_anywhere_says_nothing_about_it(self):
+        with self._two_stacks():
+            html = self.client.get("/ui/partials/downloader-status",
+                                   headers=_HEADERS).text
+        self.assertNotIn("Overflow backlog", html)
+
     def test_a_scoped_command_targets_only_that_stack(self):
         seen = []
 
@@ -9011,11 +9064,18 @@ class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
         result = {"workers": {
             "soularr": {"reachable": True, "state": "paused",
                         "pause_reason": "disk", "disk_free_gb": 17.3,
-                        "heartbeat_age": 3.0},
+                        "heartbeat_age": 3.0,
+                        "offload": {"state": "offloading", "pass_moved_gb": 4.0,
+                                    "pass_target_gb": 20.0}},
             "soularr2": {"reachable": True, "state": "running",
                          "heartbeat_age": 2.0},
         }}
         return {r["name"]: r for r in web._fleet_worker_rows(self._DB(), result)}
+
+    def test_the_row_carries_the_stacks_offload(self):
+        rows = self._rows()
+        self.assertEqual(rows["soularr"]["offload"]["state"], "offloading")
+        self.assertIsNone(rows["soularr2"]["offload"])
 
     def test_the_disk_paused_stack_is_marked(self):
         rows = self._rows()
@@ -9027,6 +9087,35 @@ class DownloaderWorkerRowDiskPauseTest(unittest.TestCase):
         rows = self._rows()
         self.assertFalse(rows["soularr2"]["paused"])
         self.assertFalse(rows["soularr2"]["disk_paused"])
+
+
+class OverflowBacklogTest(unittest.TestCase):
+    """The O10 figure: a wanted-list batch is done only when the stacks are
+    idle AND this is 0. A box shared by two stacks must count ONCE."""
+
+    def _src(self, key, albums, gb):
+        return {"offload": {"state": "idle", "key": key,
+                            "held_albums": albums, "held_gb": gb}}
+
+    def test_sums_distinct_boxes(self):
+        b = web._overflow_backlog([self._src("K1", 3, 1.5),
+                                   self._src("K2", 2, 1.0)])
+        self.assertEqual(b, {"albums": 5, "gb": 2.5, "boxes": 2})
+
+    def test_a_shared_box_counts_once(self):
+        b = web._overflow_backlog([self._src("K1", 3, 1.5),
+                                   self._src("K1", 3, 1.5)])
+        self.assertEqual(b, {"albums": 3, "gb": 1.5, "boxes": 1})
+
+    def test_none_when_nobody_reports_figures(self):
+        self.assertIsNone(web._overflow_backlog([{}, {"offload": None},
+                                                 {"offload": {"state": "off"}}]))
+
+    def test_zero_is_reported_not_hidden(self):
+        # 0 is the answer an operator is waiting for before loading the next
+        # batch; hiding it would read the same as "not configured".
+        b = web._overflow_backlog([self._src("K1", 0, 0.0)])
+        self.assertEqual(b["albums"], 0)
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

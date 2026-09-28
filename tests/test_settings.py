@@ -427,6 +427,10 @@ class EnvExampleContractTest(unittest.TestCase):
     BOOT_ONLY = {"SEEKR_ALLOW_OPEN_API", "SEEKR_ENABLE_DOCS",
                  "SEEKR_SESSION_MAX_AGE"}
 
+    #: Read by seekr-diag (diagnostics/), not by the server: a thresholds knob
+    #: for an operator's check run, with nothing for the settings page to apply.
+    DIAG_ONLY = {"SEEKR_DIAG_WANTED_STALE_DAYS"}
+
     @classmethod
     def _env_names(cls):
         path = Path(__file__).resolve().parent.parent / "env.example"
@@ -442,7 +446,7 @@ class EnvExampleContractTest(unittest.TestCase):
 
     def test_env_example_has_no_undocumented_extras(self):
         catalog = {s.name for sec in settings.SECTIONS for s in sec["vars"]}
-        extra = sorted(self._env_names() - catalog - self.BOOT_ONLY)
+        extra = sorted(self._env_names() - catalog - self.BOOT_ONLY - self.DIAG_ONLY)
         self.assertEqual(
             extra, [],
             f"in env.example but in no catalog section: {extra}. Either add a "

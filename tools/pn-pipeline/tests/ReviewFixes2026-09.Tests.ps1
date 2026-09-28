@@ -126,6 +126,7 @@ Describe 'A1: a pull counter is cleared when the album leaves CompletedPath' {
                 -Because 'the album is in .pn-failed now, so its counter guards nothing and must not strand'
             Test-PnAnyAttemptRecorded -Config $c | Should -BeFalse
             $album.Status | Should -Be 'quarantined' -Because 'giving up must still retire it'
+            $album.QuarantinedAfterPhase | Should -Be 'assembled' -Because 'a PULL quarantine, which a track budget must not spend'
         }
     }
 
@@ -775,6 +776,7 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
                     Count     = $e.Count
                     Permanent = $(if ($e.Count -gt 0) { [bool]$e[0].Permanent } else { $null })
                     Reason    = $(if ($e.Count -gt 0) { [string]$e[0].Reason } else { '' })
+                    After     = [string]@($a.Manifest.Albums | Where-Object { $_.RelPath -like '*Bad*' })[0].QuarantinedAfterPhase
                 }
 '@
         }
@@ -789,6 +791,7 @@ Describe "A5: Platinum Notes' own error log names the file and the reason" {
             # "passed" while Collect was returning 'systemic' and quarantining nothing.
             $v.Count     | Should -Be 1 -Because 'Bad went short, so Collect must have quarantined exactly it'
             $v.Permanent | Should -BeFalse -Because 'with no window, an event of any age could condemn'
+            $v.After     | Should -Be 'processed' -Because 'a COLLECT quarantine came after mastering, which a track budget spends'
         }
 
         It 'but WITH a CreatedUtc it still condemns on an in-window event, so the guard is not just OFF' {

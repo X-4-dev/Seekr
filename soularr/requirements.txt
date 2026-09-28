@@ -33,3 +33,11 @@ typing_extensions==4.12.2
 # beets/config.yaml) imports bs4 at load time. Without it beets logs an error,
 # skips the plugin and imports go on with no lyrics -- silently.
 beautifulsoup4==4.15.0
+# Pinned, and load-bearing like the beets pin: mutagen now decides whether a
+# downloaded album is rejected as corrupt (soularr/audio_check.py reads every
+# file's header through it), so a transitive upgrade via beets or music-tag must
+# not change that silently. It was already installed as their dependency; this
+# is the version they resolved on 2026-09-26. To bump it, run
+# `py -3.14 -m pytest -o addopts= tests/test_audio_check.py` and read any
+# failure as "mutagen changed".
+mutagen==1.48.1

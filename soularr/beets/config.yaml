@@ -149,6 +149,39 @@ lyrics:
     # says nothing cannot eat the import timeout. A source that fails three
     # times in a row is then skipped for five minutes anyway.
     per_item_timeout: 30
+    # Other options of the fork, at their defaults:
+    # lrcmux:
+    #     url: https://api.lrcmux.dev
+    #     sources: []                  # upstreams lrcmux should ask; [] = its own choice
+    # proxy:                           # HTTP(S) proxy for every lyrics source
+    # Genius, when listed in `sources`: a key, or a file of keys one per line (the
+    # file wins, and its clients are rotated), and its own proxy (else `proxy`).
+    # genius_api_key:
+    # genius_api_keys_file:
+    # genius_proxy:
+    # genius_rotations: 8              # fresh connections one track may try
+    # genius_min_interval: 0.5         # seconds between requests per client
+    # Google, when listed in `sources`:
+    # google_API_key:
+    # google_engine_ID: 009217259823014548361:lndtuqkycfu
+    # Stock beets lyrics options (see the beets docs):
+    # auto_ignore:
+    # force: no
+    # keep_synced: no
+    # local: no
+    # print: no
+    # rest_directory:
+    # translate:
+    #     api_key:
+    #     from_languages: []
+    #     to_language:
+
+# soularr_verdict (diagnostics; see the `plugins:` note above). All optional:
+# soularr_verdict:
+#     path:              # default <beets config dir>/verdicts.jsonl -- Soularr's
+#                        # review and needs-review tooling read THAT path, so leave it
+#     candidates: 3      # candidates recorded per album
+#     max_bytes: 5000000 # rotate to <path>.1 past this size; 0 = never
 
 paths:
   default: $albumartist/$album%aunique{}/$track $title

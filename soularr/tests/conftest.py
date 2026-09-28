@@ -162,6 +162,13 @@ _DEFAULT_GLOBALS = {
     "discard_path_check": False,
     "discard_path_check_dry_run": True,
     "discard_path_min_similarity": 0.8,
+    # Audio validation is OFF in the suite (production default is log): the
+    # existing tests stage text files named .flac, which mutagen would call
+    # corrupt, and they must see the pre-validation behaviour byte-for-byte.
+    # The validation tests set these explicitly.
+    "validate_audio": "off",
+    "validate_audio_workers": 1,
+    "validate_audio_timeout": 120,
     "beets_config_dir": "/data/beets",
     # Must be reset per test for the same reason as musicbrainz_host below: a
     # leaked staging root makes the run-time overlay appear in tests that assert
@@ -273,6 +280,9 @@ _DEFAULT_GLOBALS = {
     # Auto-ban decay mirrors production (30 days), so bans recorded during a test
     # are still in force when it asserts on them.
     "rejection_ban_decay_hours": 720,
+    "max_user_corruptions": 3,
+    "corruption_decay_hours": 168,
+    "corruption_ban_decay_hours": 720,
     "allowed_filetypes": ["flac", "mp3"],
     "search_blacklist": [],
     "title_blacklist": [],
@@ -291,6 +301,18 @@ _DEFAULT_GLOBALS = {
     # mirrors production so a test that forgets to set it still gets a real
     # retention window rather than "delete everything".
     "reap_interval": 0,
+    "offload_enabled": False,
+    "offload_sftp_host": None,
+    "offload_sftp_port": 22,
+    "offload_sftp_user": None,
+    "offload_sftp_key_file": None,
+    "offload_known_hosts_file": None,
+    "offload_host_key_fingerprint": None,
+    "offload_path": None,
+    "offload_margin_gb": 10.0,
+    "offload_max_gb_per_pass": 25.0,
+    "offload_remote_min_free_gb": 50.0,
+    "offload_retry_interval": 600,
     "reap_min_age": 86400,
     "shutdown_drain_seconds": 60,
     # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
@@ -363,6 +385,8 @@ def reset_state(monkeypatch, tmp_path):
     # first-seen times. A leak would make one test's transfers "tracked" in another.
     soularr.reset_untracked_state()
     monkeypatch.setattr(soularr, "user_rejections", {})
+    monkeypatch.setattr(soularr, "user_corruptions", {})
+    monkeypatch.setattr(soularr, "user_corruptions_lock", threading.Lock())
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)
     # Phase 4.4: a fresh grab_list_lock per test so a pooled-enqueue test that holds
@@ -385,6 +409,8 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))
     monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
     monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
+    monkeypatch.setattr(soularr, "corrupt_users_path", str(tmp_path / "corrupt_users.txt"))
+    monkeypatch.setattr(soularr, "corruptions_path", str(tmp_path / "corruptions.json"))
     monkeypatch.setattr(soularr, "chat_captcha_path", str(tmp_path / "chat_captcha.json"))
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
@@ -409,6 +435,12 @@ def reset_state(monkeypatch, tmp_path):
     soularr.disk_pause_event.clear()
     soularr.stop_event.clear()
     soularr.diskguard.reset()
+    # The offloader keeps a worker thread, a status dict and latches at module
+    # level; a pass started by one test must not report into the next.
+    soularr.offload.reset()
+    # Seekr's acknowledgement of the overflow box gates offloading; one test's
+    # ack must not let a later test's offloader through.
+    soularr.registration._state["overflow_ack"] = False
     # The refresher's "paused, not reading the wanted list" notice is latched per
     # pause, so a test that pauses would otherwise leave it armed and silence the
     # line in every later test that pauses.

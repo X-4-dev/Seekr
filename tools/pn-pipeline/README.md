@@ -28,7 +28,7 @@ SshHost               = 'downloadserver.example.net'
 SshPort               = 22
 SshUser               = 'debian'
 SshKeyPath            = 'C:\Users\you\.ssh\downloadserver.ppk'
-SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
 CompletedPath         = '/completed'          # pulled from
 MusicDownloadPath     = '/music_download'     # shipped to
 CleanEmptySourceDirs  = $true                 # tidy emptied shells out of /completed
@@ -167,7 +167,7 @@ SeekrTimeoutSeconds = 10
 CompletedPath       = '/completed'          # inherited by every stack
 Destination = @{
     SshHost = 'store.tailnet.example'
-    SshHostKeyFingerprint = 'ssh-ed25519 255 SHA256:...'
+    SshHostKeyFingerprint = 'ssh-ed25519 255 <digest>'
     MusicDownloadPath = '/music_download'
 }
 ```
@@ -265,6 +265,43 @@ The destination rule is deliberately **source-blind**: both stacks' copies of on
 ship into the same `/music_download` and take `Album` / `Album (2)`, exactly as two local
 releases would. Putting the source name into the destination path would file the library
 differently depending on which stack won a download.
+
+#### Overflow storage boxes
+
+A stack with an `[Offload]` section moves completed albums to an SFTP storage box while its
+disk is full (see `soularr/README.md`). PN gathers from those boxes with **one key of config
+here**:
+
+- **Only listed boxes.** A box is the *stack's* declaration, and PN connects to it with its
+  own key and claims, pulls and deletes there. A compromised stack could otherwise point
+  PN at any host its key opens (the music server, say). So PN gathers only from a box
+  listed in `OverflowBoxes`:
+  ```powershell
+  OverflowBoxes = @(
+      @{ Host = 'box2.example.net'; User = 'u456'; Path = '/home/u456/overflow' }
+  )
+  ```
+  - **Exact match.** Host (in any case), user and path must match exactly. The path is
+    normalised (no doubled or trailing `/`) but never matched as a prefix. Add `Port = <n>`
+    to pin the port too.
+  - **Each spelling of a host.** A box one stack reaches by IP and another by name needs
+    one entry for each.
+  - **Fail closed.** An empty or missing list allows no box. Each declaration left out is
+    logged as a `WARN` that names it and gives the entry to add. A malformed entry stops
+    the config from loading.
+  - **Restart to apply.** The watcher reads the list at startup.
+- **Derived from the registry.** The stack declares its box at check-in; PN reads the
+  `overflow_*` fields off `GET /downloader/workers`, including departed rows, because a
+  box still holds albums after its stack has gone.
+- **Deduplicated.** One source per distinct box, keyed on the host-key digest plus the
+  normalised path — never the host name, which may be an IP on one stack and a name on
+  another. The source is named `ovf-<8 hex>`, stable across runs.
+- **Tier 1.** A batch takes overflow albums only when the stacks cannot fill it
+  (`Get-PnSourceTier`; the selection sorts by tier before age).
+- **PN's own key.** The source uses `SshKeyPath` from this config and the user the stack
+  declared, so the box's `authorized_keys` must hold PN's public key.
+- **Verify the box first.** Claims need GNU `find`/`stat`/`mv` and one filesystem under
+  the overflow path: run `verify-claims.ps1` against it before anything depends on it.
 
 ### Platinum Notes settings the pipeline depends on
 
@@ -372,7 +409,7 @@ The raw commands, which the above wrap:
 .\pn-pipeline.ps1 drain             # finish the batch in flight, then exit cleanly
 .\pn-pipeline.ps1 drain -Phase      # exit when the current phase returns, holding the batch
 .\pn-pipeline.ps1 retry -Album 'Artist\Album'
-.\pn-pipeline.ps1 retry -Batch '2026-08-27T0728'   # revive a batch the watcher abandoned
+.\pn-pipeline.ps1 retry -Batch '2026-08-27T072814'   # revive a batch the watcher abandoned
 .\pn-pipeline.ps1 scan-hostkey      # read the server's host key for SshHostKeyFingerprint
 ```
 
@@ -488,6 +525,41 @@ which it stops on its own.
 - State lives in `StateDir\batch-budget` (written only by `pn-control.ps1`) and
   `StateDir\batch-budget-spent` (written only by the watcher, a lifetime count). A corrupt
   `batch-budget` reads as **no budget**, with one `WARN`, never as zero.
+
+### Running a fixed number of tracks
+
+On a box with a daily CPU allowance (a shared server under a fair-use policy), a number of
+batches is the wrong measure: it runs too long or too short depending on the batch. A **track
+budget** says how many tracks (files) to process, however many batches that takes:
+
+```powershell
+.\pn-control.ps1 start -Tracks 2000   # about 2000 tracks, then stop
+.\pn-control.ps1 budget               # "N of M track(s) remaining"
+.\pn-control.ps1 budget -Add 500      # top up; -Add is in the unit of the active budget
+.\pn-control.ps1 budget -Tracks 0     # finish the current batch, start no other
+```
+
+- **Batches are still `BatchTargetTracks` at most, and the last one is cut to fit.** With a
+  target of 500 and `-Tracks 1200`, the batches are 500, 500 and 200. A budget never makes a
+  batch bigger than the config says, so the box's storage sizing still holds. `BatchMaxGB`
+  and the disk checks apply as always.
+- **It can overshoot by one artist, never more.** An artist is never split across batches, so
+  when the next artist in line holds more tracks than are left, the last batch takes it
+  whole: 30 tracks left and a 45-track artist is a 45-track batch. `budget` and the log then
+  say e.g. `SPENT (1215 of 1200 track(s))`. `budget -Add 500` then gives 500 more, not 485:
+  the overshoot already ran and is not taken out of the top-up. (An artist larger than
+  `BatchTargetTracks` still gets a batch of its own, budget or not, as it always did.)
+- **Only tracks Platinum Notes saw count**, because the budget stands in for CPU time: shipped
+  albums, and albums quarantined after mastering (at Collect or Ship). Albums ceded to another
+  pipeline and albums quarantined at Pull or Stage never reached Platinum Notes, so they spend
+  nothing. Counted when the batch reaches `done`, like the batch budget, and checked only
+  between batches, so a batch in flight always finishes.
+- **One budget at a time.** `-Tracks` replaces a batch budget and `-Batches` replaces a track
+  budget. Everything else is the batch budget's behaviour above: `start` after a spent budget
+  runs without a limit, the alert, the watchdog's log noise, `enable` never touches it. The
+  log and `status` say `track budget` where a batch budget says `batch budget`.
+- The capped target is visible in Assemble's `enumerating ... - target N track(s)` line.
+  Daily repetition is a scheduled `start -Tracks N`, not something the watcher does itself.
 
 ## First run
 

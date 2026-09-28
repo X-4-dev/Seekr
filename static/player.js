@@ -97,6 +97,7 @@
 
   var state = {queue: [], index: -1, loop: "off", closed: false, volume: 1};
   var prefetched = null;   // the src the hidden element is holding
+  var prefetchedEntry = null;  // ...and the queue entry it is for
   var seeking = false;     // true while the user drags the seek bar
   var revision = 0;        // the server revision this tab last saved/loaded
   // False until the server state has loaded, or the user has acted. A
@@ -417,23 +418,26 @@
     state.queue.forEach(function (t, i) {
       var li = document.createElement("li");
       li.className = "player__queue-item" + (i === state.index ? " on" : "");
-      // The whole row is the play button: art, title over artist · album,
-      // and the length. Spans, because a <button> may only hold phrasing
-      // content. The art is a background for the same reason the bar's is
-      // (see _player.html); rows out of view are skipped by
+      // The whole row is the play button: art, then title, artist and album
+      // side by side on one line, and the length. Separate spans, not one
+      // "Artist · Album" string, so app.css can line the three up as
+      // columns down the list. Spans, because a <button> may only hold
+      // phrasing content. The art is a background for the same reason the
+      // bar's is (see _player.html); rows out of view are skipped by
       // content-visibility, so their covers are not fetched until scrolled to.
       var play = document.createElement("button");
       play.type = "button";
       play.className = "link player__queue-play";
       play.dataset.index = String(i);
+      // One line clips long names; the tooltip has them whole.
+      play.title = [t.title || t.path, subline(t)].filter(Boolean).join(" — ");
       var art = span("player__queue-art");
       if (t.artUrl) art.style.backgroundImage = artCss(t);
       var text = span("player__queue-text");
       text.append(span("player__queue-title", t.title || t.path),
-                  span("player__queue-sub muted", subline(t)));
-      // Blank, not "0:00", for a track the index has not reached yet.
-      var time = span("player__queue-time muted",
-                      t.durationS > 0 ? mmss(t.durationS) : "");
+                  span("player__queue-artist muted", t.artist),
+                  span("player__queue-album muted", t.album));
+      var time = span("player__queue-time muted", queueTime(t));
       play.append(art, text, time);
       var drop = document.createElement("button");
       drop.type = "button";
@@ -446,7 +450,33 @@
     });
   }
 
-  // The bar and the queue rows describe an entry the same way.
+  // Blank, not "0:00", for a length nobody knows yet.
+  function queueTime(t) {
+    return t.durationS > 0 ? mmss(t.durationS) : "";
+  }
+
+  // An entry's length, from the audio element that has just loaded it.
+  // Queue rows take their length from the track index (m041), and an album
+  // no --index-tracks scan has reached has none: its rows used to stay
+  // blank for good. The browser learns the real length the moment it reads
+  // a track's header -- the playing track, and the prefetched next one --
+  // so the entry keeps it, the row shows it, and the saved queue carries it
+  // from then on. Only a missing length is filled: the index's is not
+  // second-guessed.
+  function learnDuration(t, media) {
+    var dur = media.duration;
+    if (!t || t.durationS > 0 || !isFinite(dur) || dur <= 0) return;
+    t.durationS = Math.round(dur);
+    // The entry is edited in place, so renderQueue's same-array fast path
+    // would never redraw its row: write the one cell here.
+    var i = state.queue.indexOf(t);
+    var row = i >= 0 && !el.queuePanel.hidden ? el.queue.children[i] : null;
+    var cell = row && row.querySelector(".player__queue-time");
+    if (cell) cell.textContent = queueTime(t);
+    save();
+  }
+
+  // The bar's second line: artist · album.
   function subline(t) {
     return [t.artist, t.album].filter(Boolean).join(" · ");
   }
@@ -687,6 +717,7 @@
   function abortPrefetch() {
     if (!prefetched) return;
     prefetched = null;
+    prefetchedEntry = null;
     el.pre.removeAttribute("src");
     el.pre.load();
   }
@@ -716,6 +747,7 @@
     var src = srcFor(state.queue[i]);
     if (prefetched === src) return;
     prefetched = src;
+    prefetchedEntry = state.queue[i];
     el.pre.preload = "auto";
     el.pre.src = src;
   }
@@ -978,6 +1010,14 @@
     }
   });
   el.audio.addEventListener("loadedmetadata", updatePositionState);
+  // A new src drops the old one's pending media events, so metadata always
+  // belongs to the entry the element was last pointed at.
+  el.audio.addEventListener("loadedmetadata", function () {
+    learnDuration(current(), el.audio);
+  });
+  el.pre.addEventListener("loadedmetadata", function () {
+    learnDuration(prefetchedEntry, el.pre);
+  });
   el.audio.addEventListener("ended", next);
   el.audio.addEventListener("error", onError);
   el.audio.addEventListener("play", render);

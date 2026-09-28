@@ -64,9 +64,26 @@ Describe 'Get-PnFleet' {
             $fleet.Ok | Should -BeTrue
             $fleet.Sources[0].Name | Should -Be 'stack1'
             $fleet.Sources[0].SshHost | Should -Be '100.64.10.12'
+            # WinSCP's form: WinSCPnet 1.15 REJECTS 'ssh-ed25519 255 SHA256:<digest>'
+            # (measured 2026-09-27), which the docs used to suggest, so a stack
+            # declaring it must still be gatherable.
             $fleet.Sources[0].SshHostKeyFingerprint |
-                Should -Be 'ssh-ed25519 255 SHA256:AAA'
+                Should -Be 'ssh-ed25519 255 AAA'
             $fleet.Sources[0].CompletedPath | Should -Be '/completed'
+        }
+    }
+
+    It 'keeps a stack host key given in WinSCP form as it is' {
+        InModuleScope PnPipeline -Parameters @{ c = $script:cfg } {
+            param($c)
+            Mock Invoke-RestMethod {
+                @{ workers = @(
+                    @{ name = 'stack1'; base_url = 'http://100.64.10.12:8265'
+                       host_key = 'ssh-ed25519 255 AAA'
+                       enabled = 1; departed_at = $null }
+                ) } }
+            (Get-PnFleet -Config $c).Sources[0].SshHostKeyFingerprint |
+                Should -Be 'ssh-ed25519 255 AAA'
         }
     }
 

@@ -136,6 +136,10 @@ def check_in():
         "base_url": soularr.advertise_url,
         "api_key": soularr.fanout_api_key or "",
         "host_key": soularr.ssh_host_key_fingerprint or "",
+        # The storage box (overflow offload spec section 4), or None. Declared
+        # whenever [Offload] names a host, REGARDLESS of `enabled`, so a retired
+        # box keeps being drained by PN.
+        "overflow": soularr.offload.declaration(),
     }
     try:
         response = _post(
@@ -147,6 +151,16 @@ def check_in():
         return False
 
     if response.status_code < 300:
+        # Offloading is gated on this. An OLD Seekr drops the unknown field and
+        # says nothing, which must read as "not registered", never as yes.
+        try:
+            body = response.json() or {}
+        except Exception:                                 # noqa: BLE001
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        _state["overflow_ack"] = bool(payload["overflow"]) and bool(
+            body.get("overflow_registered"))
         return True
 
     if 400 <= response.status_code < 500:
@@ -211,7 +225,7 @@ REASSERT_INTERVAL_SECONDS = 300
 _BACKOFF_START = 5
 _BACKOFF_CAP = 60
 
-_state = {"joined": False, "fatal": None}
+_state = {"joined": False, "fatal": None, "overflow_ack": False}
 _stop = threading.Event()
 _thread = None
 
@@ -237,6 +251,12 @@ def has_joined():
 def fatal_error():
     """The RegistrationRefused that ended this stack's membership, or None."""
     return _state["fatal"]
+
+
+def overflow_acknowledged():
+    """Whether Seekr stored this stack's overflow box at the last check-in.
+    offload.validate() refuses to offload without it."""
+    return bool(_state.get("overflow_ack"))
 
 
 def wait_until_joined(timeout_seconds):

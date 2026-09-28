@@ -226,7 +226,7 @@ def _run_continuous():
     soularr.update_status(
         state=("paused" if (soularr.pause_event.is_set() or disk_paused)
                else "running"),
-        cycle=1, **soularr.disk_pause_fields()
+        cycle=1, **soularr.disk_pause_fields(), **soularr.offload.status_fields()
     )
     try:
         soularr.reset_failure_list()
@@ -415,7 +415,8 @@ def run_daemon():
         # fetch the wanted list at all (see `wanted` below).
         paused = soularr.pause_event.is_set() or soularr.check_disk_gate()
         soularr.update_status(state="paused" if paused else "running", cycle=cycle,
-                              **soularr.disk_pause_fields())
+                              **soularr.disk_pause_fields(),
+                              **soularr.offload.status_fields())
         # Pick up any config.ini edits made since the last cycle (mtime watch), so a
         # long-lived daemon honours edits without a restart — as the old run-once
         # path did by relaunching each cycle.
@@ -529,6 +530,13 @@ def run_daemon():
             soularr.reaper.service(now=now)
         except Exception:
             logger.exception("Reaper service failed; the daemon is unaffected.")
+
+        # Overflow offload (soularr/offload.py). Non-blocking; the pass runs on
+        # the offloader's own thread. Wrapped for the same reason as the reaper.
+        try:
+            soularr.offload.service()
+        except Exception:
+            logger.exception("Offload service failed; the daemon is unaffected.")
 
         if soularr.shutdown_event.is_set():
             break

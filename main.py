@@ -2706,6 +2706,16 @@ class WorkerUpsertRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
+class OverflowDeclaration(BaseModel):
+    """A stack's storage box (its [Offload] section). Overflow offload spec §4.
+    No secrets: PN connects with its OWN key."""
+    host: str = Field(max_length=255)
+    port: int = Field(default=22, ge=1, le=65535)
+    user: str = Field(max_length=64)
+    path: str = Field(max_length=1024)
+    host_key: str = Field(max_length=512)
+
+
 class WorkerCheckinRequest(BaseModel):
     """A stack registering itself. Design D7.
 
@@ -2718,6 +2728,10 @@ class WorkerCheckinRequest(BaseModel):
     base_url: str = Field(max_length=2048)
     api_key: str = Field(max_length=512)
     host_key: str = Field(max_length=512)
+    # OPTIONAL, unlike every field above, because a stack with no storage box
+    # is the normal case. None still MEANS something -- "no overflow" -- and
+    # clears a stored one, so this stays a statement of everything at once.
+    overflow: Optional[OverflowDeclaration] = None
 
 
 class WorkerCheckoutRequest(BaseModel):
@@ -2808,10 +2822,18 @@ def checkin_download_worker(name: str, body: WorkerCheckinRequest):
         log.warning("refused check-in from %s: %s", worker, exc)
         raise HTTPException(422, str(exc)) from None
 
+    overflow = None
+    if body.overflow is not None:
+        try:
+            overflow = fleet.validate_overflow(body.overflow.model_dump())
+        except fleet.OverflowRejected as exc:
+            log.warning("refused check-in from %s: %s", worker, exc)
+            raise HTTPException(422, str(exc)) from None
+
     try:
         outcome = db.checkin_worker(worker, instance_id=instance_id,
                                     base_url=base_url, api_key=body.api_key,
-                                    host_key=host_key)
+                                    host_key=host_key, overflow=overflow)
     except WorkerIdentityConflict as exc:
         message = (
             f"worker name {worker!r} is already held by a different "
@@ -2826,7 +2848,11 @@ def checkin_download_worker(name: str, body: WorkerCheckinRequest):
         raise HTTPException(409, message) from None
 
     log.info("worker %s checked in (%s) at %s", worker, outcome, base_url)
-    return {"status": "ok", "name": worker, "outcome": outcome}
+    # overflow_registered is what Soularr gates offloading on. FastAPI silently
+    # drops an unknown body field, so a new Soularr checking in to an OLD Seekr
+    # would otherwise move albums to a box no PN can see.
+    return {"status": "ok", "name": worker, "outcome": outcome,
+            "overflow_registered": overflow is not None}
 
 
 @app.post("/downloader/workers/{name}/checkout")
@@ -2859,9 +2885,19 @@ def forget_download_worker(name: str):
     frees them on expiry exactly as it would for a worker that went quiet, and
     deleting them here would hand the albums to another stack while the
     forgotten one may still be downloading them."""
+    row = next((r for r in db.list_workers() if r["name"] == name), None)
     if not db.forget_worker(name):
         raise HTTPException(404, "no such download worker")
-    return {"status": "ok", "name": name}
+    out = {"status": "ok", "name": name}
+    if row is not None and (row.get("overflow_host") or "").strip():
+        # PN derives its overflow sources from registry rows, so forgetting the
+        # only row that declared this box stops PN draining it.
+        out["warning"] = (
+            f"{name} declared an overflow storage box "
+            f"({row['overflow_host']}:{row['overflow_path']}). PN stops "
+            f"gathering from it unless another stack declares it; any albums "
+            f"still there are stranded until one does.")
+    return out
 
 
 @app.get("/downloader/status")

@@ -171,8 +171,9 @@ advertise_url = http://<this stack's TAILNET ip>:8265
 #    and paste it UNCHANGED. It is -SshHost, never -Host: $Host is a read-only
 #    automatic variable and a parameter of that name fails at call time.
 #    Do NOT use `ssh-keygen -lf` either: it renders ed25519 as 256 bits where
-#    WinSCP says 255, and the mismatch fails every gather.
-ssh_host_key_fingerprint = ssh-ed25519 255 SHA256:...
+#    WinSCP says 255, and the mismatch fails every gather. There is NO `SHA256:`
+#    before the digest: WinSCP rejects that form.
+ssh_host_key_fingerprint = ssh-ed25519 255 <digest>
 
 [Slskd]
 # 4. This stack's OWN slskd, and its own key.
@@ -455,6 +456,35 @@ departure without starting the stack.
 The one exception: a PUT with `enabled: false` does **not** clear it. Disabling is the
 operator saying "take this stack out", which is the opposite of "configured and current" —
 and clearing it there would resume SSH to a machine PN had finished with.
+
+---
+
+## Adding an overflow storage box to a stack
+
+Order matters; each step is the precondition for the next. Details and the reasons are in
+`README.md` → *Overflow offload*.
+
+1. **Seekr first, then PN.** Seekr must acknowledge the box at check-in, and PN must know
+   about tiers, before any stack moves an album there. **List the box in every PN
+   pipeline's `OverflowBoxes`** (host, user and path exactly as `[Offload]` declares them)
+   and restart the watcher. PN refuses any box not listed there, and albums moved to it
+   would sit undrained. The watcher's `WARN` for a refused box gives the exact entry to
+   add.
+2. **Verify the box.** First run the helper's probe (`README.md` → *Setting up a storage
+   box*, step 1): it must end `OFFLOAD_OK`, and `INFO effective free` must be the account's
+   quota room, not the host's disk. Then run PN's `verify-claims.ps1`, using a scratch root on
+   the SAME filesystem as the overflow path. Do not continue on a failure.
+3. **Keys.** Put the stack's public key and every PN pipeline's public key in the box's
+   `authorized_keys`. Mount the stack's private key and a checked `known_hosts` into the
+   container.
+4. **Configure `[Offload]` with `enabled = false`**, all connection keys set.
+5. **Rebuild and restart the stack.** In the log, confirm there is **no**
+   `offload is OFF:` line (the fingerprint cross-check, one-device check, Seekr's
+   acknowledgement and the box probe all passed; the log shows
+   `offload: box probe: effective free …`), and on the Seekr panel that the stack reports its offload
+   state.
+6. **Set `enabled = true`.** The next disk pause starts a pass; watch for
+   `offload: moved <folder>` and the panel's `offloading x/yGB`.
 
 ---
 
