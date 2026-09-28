@@ -125,6 +125,11 @@ services:
       # secret.
       - SOULARR_API_KEY=drive-test-key
     user: "1000:1000"
+    # Lets py-spy (pyspy-soularr.sh) read the daemon's stacks: without it,
+    # "Permission denied (os error 13)". Test environment only (F-16 of the
+    # 2026-09-28 config drive).
+    cap_add:
+      - SYS_PTRACE
     # Loopback publish for host-side profiling/verification (curl /api/stats).
     # Seekr itself reaches Soularr over profile-net at http://soularr:8265, not
     # via this host port.
@@ -232,6 +237,9 @@ services:
       # key, so a request that reaches the wrong stack fails loudly.
       - SOULARR_API_KEY=test-soularr-api-key
     user: "1000:1000"
+    # py-spy, as on soularr.
+    cap_add:
+      - SYS_PTRACE
     # 8266 on the host, 8265 in the container: Seekr reaches it over profile-net
     # at http://soularr2:8265, and this publish is for host-side verification
     # only, exactly as soularr's 8265 is.

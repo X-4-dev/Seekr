@@ -687,6 +687,24 @@ The container **CPU-attribution ladder** works unchanged against these container
    the ready-to-paste thread-sampler one-liner.
 4. In-container `process_time` micro-benchmarks for a suspected hot function.
 
+**Where a thread is blocked: py-spy.** Both Soularr containers carry `cap_add: [SYS_PTRACE]`
+(test environment only), so `py-spy` can read the daemon's stacks. `pyspy-soularr.sh` installs
+it into a container on first use and finds the daemon's pid:
+
+```bash
+./pyspy-soularr.sh dump                 # every thread of both daemons, now
+./pyspy-soularr.sh dump soularr2        # one stack
+./pyspy-soularr.sh watch 30 40 &        # dump a stack whenever its /api/status heartbeat is
+                                        # >30 s old (every 20 s while it stays stale, 40 max)
+ls pyspy-dumps/                         # gitignored; delete when done
+```
+
+The heartbeat is published by the driver's 5 s poll, so a stale one means the driver thread
+is stuck, and the `monitor_downloads_windowed` thread in the dump names the call it is stuck
+in. This is how F-16 of `docs/superpowers/reports/2026-09-28-test-env-config-drive.md` was
+chased. The host's `.venv` also has `py-spy` (for a hung local pytest run: `.venv/Scripts/py-spy
+dump --pid <pid>`); it cannot attach to processes inside the Docker VM.
+
 This is the clean stack to reproduce transfer-path CPU work such as the bulk-transfer
 polling and folder-cache issues documented in the project memories
 (`soularr-bulk-transfer-polling`, `soularr-idle-cpu-folder-cache`).
