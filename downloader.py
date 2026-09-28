@@ -245,6 +245,19 @@ def queue(
     }
 
 
+def registered_key_error(stack: str, key_sent: bool) -> str:
+    """The key advice for a REGISTERED stack, whose key is the one it declared
+    at check-in -- so "set SOULARR_API_KEY", the stand-in's advice, sends the
+    operator to a Seekr setting that changes nothing (config drive 2026-09-28,
+    F-02). No key sent means the stack declared none; a key sent and refused
+    means the stack enforces a different key from the one it declared."""
+    if not key_sent:
+        return (f"stack {stack} declared no control key: set [API] api_key "
+                f"(or SOULARR_API_KEY) on that stack and restart it")
+    return (f"stack {stack} rejected the key it declared at check-in: restart "
+            f"it so the key it enforces is the one it declares ([API] api_key)")
+
+
 def command(
     base_url: Optional[str],
     api_key: Optional[str],
@@ -426,6 +439,7 @@ def log_stream(
     api_key: Optional[str],
     *,
     http=requests,
+    stack: Optional[str] = None,
 ):
     """Generator that proxies Soularr's ``GET /stream`` SSE endpoint. Yields
     raw bytes chunks. Never raises — yields a terminal error event and returns
@@ -453,7 +467,12 @@ def log_stream(
             timeout=(_STREAM_CONNECT_TIMEOUT, _STREAM_READ_TIMEOUT),
         )
         if resp.status_code == 401:
-            yield _fatal("API key required for log stream: set SOULARR_API_KEY")
+            # `stack` names a registered stack, whose key advice differs.
+            yield _fatal(
+                "API key required for log stream: set SOULARR_API_KEY"
+                if stack is None else
+                f"API key required for log stream: "
+                f"{registered_key_error(stack, bool(api_key))}")
             return
         if resp.status_code != 200:
             yield _fatal(f"Soularr stream returned HTTP {resp.status_code}")

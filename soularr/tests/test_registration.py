@@ -532,7 +532,7 @@ class TestShutdownOrdering:
 
     def test_check_out_comes_after_claims_are_released(self):
         body = self._finally_body()
-        assert body.index("claims.release_all()") < \
+        assert body.index("claims.release_all(") < \
             body.index("registration.check_out()")
 
     def test_check_out_comes_after_the_folder_cache_is_saved(self):

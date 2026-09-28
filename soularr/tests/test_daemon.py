@@ -293,6 +293,24 @@ class TestRunDaemon:
         s.run_daemon()
         assert ran == []
 
+    def test_the_retry_sleeps_the_health_check_cadence(
+            self, s, monkeypatch, _daemon_deps):
+        """F-18 (config drive 2026-09-28): the retry slept daemon_poll_interval,
+        so a slskd back 8s into a 300s sleep was noticed 284s late."""
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        monkeypatch.setattr(s, "daemon_poll_interval", 300)
+        monkeypatch.setattr(s, "slskd_health_interval", 15)
+        slept = []
+
+        def sleep(sec, ev):
+            slept.append(sec)
+            if len(slept) == 2:
+                s.shutdown_event.set()
+
+        monkeypatch.setattr(s, "_interruptible_sleep", sleep)
+        s.run_daemon()
+        assert slept == [15, 15]
+
     def test_retries_instead_of_exiting_when_slskd_is_not_up_yet(
             self, s, monkeypatch, _daemon_deps):
         # The bug: an slskd that is down AT STARTUP exited the process, which took
@@ -349,10 +367,12 @@ class TestRunDaemon:
         assert waiting[0]["state"] == "idle"
         assert waiting[0]["slskd_healthy"] is False
 
-    def test_the_retry_sleeps_the_poll_interval(self, s, monkeypatch, _daemon_deps):
-        # Not a tight loop: the wait itself already backs off to 15s, but between
-        # waits the daemon idles like any other cycle it had nothing to do in.
+    def test_the_retry_is_never_a_tight_loop(self, s, monkeypatch, _daemon_deps):
+        # With health checks off (health_check_interval = 0) there is no
+        # cadence to borrow, so the retry idles a full poll interval rather than
+        # probing continuously. (With it on, see the test above: F-18.)
         s.daemon_poll_interval = 300
+        monkeypatch.setattr(s, "slskd_health_interval", 0)
         monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
         slept = []
 

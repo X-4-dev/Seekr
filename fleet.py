@@ -33,6 +33,33 @@ class Worker(NamedTuple):
     name: str
     base_url: str
     api_key: str
+    # False only for the SOULARR_URL / SOULARR_API_KEY stand-in, whose key IS
+    # Seekr's own setting. A registered stack's key is the one it declared.
+    registered: bool = True
+
+
+def _registered_key_advice(w: Worker, result):
+    """A worker's result with the key advice fixed for a registered stack.
+
+    downloader.py's wording ("set SOULARR_API_KEY") is right for the
+    single-stack stand-in, whose key IS Seekr's setting, and wrong for a
+    registered stack, whose key is the one it declared at check-in (config
+    drive 2026-09-28, F-02). One place for queue, stats and command, so the
+    three cannot drift. Recognises a key failure by its structured fields
+    (auth_error, configured False, upstream_status 401), never by the text.
+    """
+    if not w.registered or not isinstance(result, dict):
+        return result
+    if result.get("auth_error") or result.get("upstream_status") == 401:
+        return {**result, "error": downloader.registered_key_error(
+            w.name, bool(w.api_key))}
+    # A registered worker always has a base_url (resolve_workers drops rows
+    # without one), so `configured: False` can only be the missing key.
+    if result.get("configured") is False and not w.api_key:
+        return {**result, "error": (
+            downloader.registered_key_error(w.name, False)
+            + " (status polling works without it; control needs it)")}
+    return result
 
 
 def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
@@ -98,7 +125,7 @@ def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     if not base_url:
         return []
     api_key = settings_catalog.resolve_effective(db, "SOULARR_API_KEY") or ""
-    return [Worker("default", base_url, api_key)]
+    return [Worker("default", base_url, api_key, registered=False)]
 
 
 def fan_out(workers: list[Worker], call: Callable[[Worker], dict]) -> dict:
@@ -802,7 +829,8 @@ def queue(db, settings_catalog, *, queue_fn=None) -> dict:
         result.setdefault("albums", [])
         result.update({"workers": {}, "worker_count": 0})
         return result
-    results = fan_out(workers, lambda w: queue_fn(w.base_url, w.api_key))
+    results = fan_out(workers, lambda w: _registered_key_advice(
+        w, queue_fn(w.base_url, w.api_key)))
     albums = []
     for name in sorted(results):
         for album in (results[name].get("albums") or []):
@@ -883,6 +911,7 @@ def command(db, settings_catalog, action, *, worker=None,
 
     def _call(w: Worker) -> dict:
         code, body = command_fn(w.base_url, w.api_key, action)
+        body = _registered_key_advice(w, body)
         return {"code": code, "body": body}
 
     results = fan_out(workers, _call)
@@ -1062,7 +1091,8 @@ def stats(db, settings_catalog, *, window=None, limit=None,
         return result
     results = fan_out(
         workers,
-        lambda w: stats_fn(w.base_url, w.api_key, window=window, limit=limit))
+        lambda w: _registered_key_advice(
+            w, stats_fn(w.base_url, w.api_key, window=window, limit=limit)))
     up = sorted(n for n, r in results.items() if r.get("reachable"))
     down = sorted(n for n in results if n not in up)
 

@@ -233,6 +233,9 @@ def _run_continuous():
         in_flight = soularr.reconcile_in_flight(
             soularr.load_grab_list(soularr.grab_list_file_path)
         )
+        # Take the resumed albums' leases back so the heartbeat renews them
+        # (F-12); see claims.adopt_resumed.
+        soularr.claims.adopt_resumed(in_flight.keys())
         # The continuous stream is one long stats run; open it before recovery so
         # the recovered outcomes recorded via stats_record_grab aren't dropped.
         soularr.stats_start_run()
@@ -337,6 +340,12 @@ def run_daemon():
     # slskd_startup_timeout is unchanged in meaning for anyone who set 0 ("wait
     # forever"): the wait then only returns False on shutdown, so this loop body
     # never executes.
+    # Between probes, sleep the mid-run health-check cadence, not
+    # daemon_poll_interval: that sleep ran out before this loop looked again, so
+    # a slskd that came back 8s into a 300s sleep was noticed 284s late (config
+    # drive 2026-09-28, F-18), where the mid-run gate recovers in seconds. The
+    # ERROR is repeated at most once per daemon_poll_interval, as before.
+    last_logged = None
     while not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
         if soularr.shutdown_event.is_set():
             logger.info("Shutdown requested during startup; exiting daemon.")
@@ -347,11 +356,17 @@ def run_daemon():
             soularr._status_enabled = False
             # Being told to stop while waiting is a clean stop, not a failure.
             return True
-        logger.error(
-            "slskd is not available; not starting cycles yet. Retrying in %ss. "
-            "Nothing was fetched or searched, and the wanted list is untouched.",
-            soularr.daemon_poll_interval,
-        )
+        retry = soularr.daemon_poll_interval
+        if soularr.slskd_health_interval and soularr.slskd_health_interval > 0:
+            retry = min(retry, soularr.slskd_health_interval)
+        now = soularr.time.monotonic()
+        if last_logged is None or now - last_logged >= soularr.daemon_poll_interval:
+            last_logged = now
+            logger.error(
+                "slskd is not available; not starting cycles yet. Checking again "
+                "every %ss. Nothing was fetched or searched, and the wanted list "
+                "is untouched.", retry,
+            )
         # The same payload the mid-run gate publishes, so Seekr renders one state
         # for one condition however the daemon arrived at it.
         soularr.update_status(
@@ -379,8 +394,7 @@ def run_daemon():
         # unreachable, and the moment it answers this loop exits straight into
         # cycle 1 anyway.
         soularr.wake_event.clear()
-        soularr._interruptible_sleep(
-            soularr.daemon_poll_interval, soularr.shutdown_event)
+        soularr._interruptible_sleep(retry, soularr.shutdown_event)
     soularr.update_status(state="running", slskd_healthy=True)
 
     # Captcha responder: started only after slskd is proven healthy, so it never
@@ -455,6 +469,9 @@ def run_daemon():
             in_flight = soularr.reconcile_in_flight(
                 soularr.load_grab_list(soularr.grab_list_file_path)
             )
+            # Take the resumed albums' leases back so the heartbeat renews them
+            # (F-12); see claims.adopt_resumed.
+            soularr.claims.adopt_resumed(in_flight.keys())
             # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
             # Recovery records terminal outcomes via stats_record_grab, which drops
             # records while no run is open — open the run first (start_run is

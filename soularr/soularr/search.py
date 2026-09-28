@@ -375,12 +375,26 @@ def _index_responses(search_results):
 
 
 def _build_search_query(raw_query):
-    """Apply the configured search_blacklist stripping and double-space cleanup."""
+    """Apply the configured search_blacklist stripping and double-space cleanup.
+
+    WHOLE WORDS ONLY. The docs call search_blacklist "words", and a bare
+    substring match stripped them out of the middle of other words: with
+    `EP`, "Depeche Mode Violator" became "Deche Mode Violator" and "Def Leppard"
+    "Def Lpard" (config drive 2026-09-28, F-05). A mangled query returns
+    nothing, and enough empty searches un-want the album.
+
+    The boundary is required only at an edge that is itself a word character:
+    an entry that starts or ends with punctuation ("(Remastered)", "[FLAC]",
+    "Vol.") already ends a word there, and demanding a non-word neighbour as
+    well would stop "Album(Remastered)" or "Vol.2" matching at all.
+    """
     query = raw_query
     original_query = query
     for word in soularr.search_blacklist:
         if word:
-            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            left = r"(?<!\w)" if re.match(r"\w", word[0]) else ""
+            right = r"(?!\w)" if re.match(r"\w", word[-1]) else ""
+            pattern = re.compile(left + re.escape(word) + right, re.IGNORECASE)
             query = pattern.sub("", query)
     # Clean up double spaces
     query = " ".join(query.split())
@@ -393,11 +407,13 @@ def search_for_album(album):
     album_title = album["title"]
     artist_name = album["artistName"]
     album_id = album["id"]
-    if len(album_title) == 1:
-        raw_query = artist_name + " " + album_title
+    # The blacklist strips words from the TITLE only, never from the artist name
+    # prepended to it: an artist is not release-type noise (F-05).
+    title_query = soularr._build_search_query(album_title)
+    if len(album_title) == 1 or soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False):
+        query = " ".join(f"{artist_name} {title_query}".split())
     else:
-        raw_query = artist_name + " " + album_title if soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
-    query = soularr._build_search_query(raw_query)
+        query = title_query
     try:
         results = soularr._run_search(query, search_timeout=soularr.config.getint("Search Settings", "search_timeout", fallback=5000))
     except soularr.SearchDisrupted as ex:
@@ -442,8 +458,12 @@ def search_for_artist(artist_name):
     the indexed result set (the same shape as a search_cache entry). Returns None
     on timeout/failure/empty. Does NOT touch search_cache — the caller shares the
     returned dict across all of the artist's albums.
+
+    search_blacklist is NOT applied: it strips words from album titles only,
+    never from an artist name (F-05). Applied here, `Live` blanked the artist
+    "Live" to an empty query, so every one of its albums went unsearched.
     """
-    query = soularr._build_search_query(artist_name)
+    query = " ".join(artist_name.split())
     results = soularr._run_search(
         query,
         search_timeout=soularr.artist_search_timeout,
@@ -1496,7 +1516,9 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     inline and pooled paths so accounting parity (Invariant C) is preserved
     regardless of admit concurrency.
 
-      - failed_search: like the batch path, recorded in failed_search.
+      - failed_search: like the batch path, recorded in failed_search, AND in
+        no_match_ids so the claim loop does not ask for it straight back (see
+        below).
       - no_match: _match_album already accounted it (denylist/Seekr); record it like
         the batch path (failed_grab) and as a no_match so it isn't treated as a
         per-peer download failure.
@@ -1507,8 +1529,10 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
       - stopped: the operator stopped the stack mid-admission. Also NOTHING,
         for the same reason; the release below hands the album straight back.
       - unreadable: no candidate matched, but most candidate folders could not
-        be fetched (search._folders_unreadable). NOTHING: a miss nobody could
-        check is not evidence the album is absent.
+        be fetched (search._folders_unreadable). Not accounted: a miss nobody
+        could check is not evidence the album is absent. But it is put in
+        no_match_ids, which only keeps THIS stack from re-claiming it until the
+        next wanted-list refresh (see below).
       - failed_grab (worker crash): record + account as a miss.
     """
     if outcome == "queued":
@@ -1529,7 +1553,19 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
     # "abandoned" is harmless to include: _abandon has already dropped the local
     # hold, so release_if_held finds nothing and makes no call.
     soularr.claims.release_if_held([album["id"]])
-    if outcome in ("abandoned", "stopped", "unreadable"):
+    # no_match_ids is the claim loop's exclusion (claim_on_demand's `accounted`)
+    # until the refresher's _resolve_stale_failures clears it, once per
+    # wanted_refresh_interval. That clearing is what spaces retries in time.
+    # MEASURED 2026-09-28: failed_search and unreadable used to skip it, so the
+    # same stack re-claimed the album within a minute (Seekr's queue order is
+    # deterministic) -- a 0-result album spent all max_search_failures strikes
+    # in ~3 minutes and was un-wanted, and an unreadable one was searched every
+    # 1-2 minutes for ever. Both must wait for a refresh like a no_match does.
+    if outcome == "unreadable":
+        # Excluded here only; still accounted as nothing (see the next branch).
+        no_match_ids.add(album["id"])
+        return 0
+    if outcome in ("abandoned", "stopped"):
         # Deliberately accounted as nothing at all: no failed_grab, no
         # no_match_ids, no account_failed_album. Nothing was learned about
         # whether the album is obtainable, only that this stack lost contact
@@ -1542,6 +1578,7 @@ def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_i
         return 0
     if outcome == "failed_search":
         failed_search.append(album)
+        no_match_ids.add(album["id"])
     elif outcome == "no_match":
         failed_grab.append(album)
         no_match_ids.add(album["id"])

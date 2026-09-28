@@ -586,9 +586,16 @@ def chat_captcha_worker():
     The wait blocks on shutdown_event, so a stop is honoured immediately rather
     than at the end of a poll interval.
     """
+    enabled = bool(soularr.enable_chat_captcha)
     logger.info(
-        f"Chat captcha responder started (polling every {soularr.chat_poll_interval}s)")
+        f"Chat captcha responder started (polling every {soularr.chat_poll_interval}s"
+        + ("" if enabled else "; idle until [Chat] enable_chat_captcha is True") + ")")
     while not soularr.shutdown_event.is_set():
+        now_enabled = bool(soularr.enable_chat_captcha)
+        if now_enabled != enabled:
+            enabled = now_enabled
+            logger.info("Chat captcha responder "
+                        + ("enabled" if enabled else "disabled") + " by config reload.")
         try:
             poll_conversations_once()
         except Exception:
@@ -601,9 +608,13 @@ def chat_captcha_worker():
 
 
 def start_chat_captcha_thread():
-    """Start the responder if it is enabled. Returns the thread, or None."""
-    if not soularr.enable_chat_captcha:
-        return None
+    """Start the responder. Returns the thread.
+
+    ALWAYS started, enabled or not: poll_conversations_once does nothing while
+    [Chat] enable_chat_captcha is False, and this is the only place the thread
+    is created. Started only when enabled, a False -> True hot reload did
+    nothing at all until a restart (config drive 2026-09-28, F-13).
+    """
     thread = threading.Thread(
         target=chat_captcha_worker, name="chat-captcha", daemon=True)
     thread.start()

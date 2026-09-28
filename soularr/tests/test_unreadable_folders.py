@@ -168,7 +168,7 @@ class TestAdmitOutcome:
         outcome, _ = s._admit_one(_album(), {}, [], {})
         assert outcome == "unreadable"
 
-    def test_unreadable_records_nothing_and_releases_the_claim(self, s, monkeypatch):
+    def test_unreadable_accounts_nothing_and_releases_the_claim(self, s, monkeypatch):
         released = []
         monkeypatch.setattr(s.claims, "release_if_held", lambda ids: released.extend(ids))
         accounted = []
@@ -177,4 +177,7 @@ class TestAdmitOutcome:
         assert s._record_admit_outcome("unreadable", _album(), failed_grab,
                                        failed_search, no_match_ids) == 0
         assert released == [7]
-        assert (failed_grab, failed_search, no_match_ids, accounted) == ([], [], set(), [])
+        assert (failed_grab, failed_search, accounted) == ([], [], [])
+        # Excluded from this stack's re-claim until the next refresh (F-10,
+        # 2026-09-28): it used to be claimed straight back every 1-2 minutes.
+        assert no_match_ids == {7}

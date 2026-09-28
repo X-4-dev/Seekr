@@ -105,6 +105,22 @@ class TestReapDirectoryContents:
         assert report["removed"] == 1
         assert report["errors"] == 0
 
+    def test_dotfiles_survive_and_are_not_counted(self, s, tmp_path):
+        """F-17 (config drive 2026-09-28): the reaper deleted the repo's
+        .gitkeep placeholders and reported each as "1 duplicate album"."""
+        s.duplicates_dir = str(tmp_path / "dupes")
+        os.makedirs(s.duplicates_dir)
+        keep = tmp_path / "dupes" / ".gitkeep"
+        keep.write_text("")
+        marker = tmp_path / "dupes" / ".stfolder"
+        marker.mkdir()
+        _aged(str(keep), 30 * DAY)
+        _aged(str(marker), 30 * DAY)
+        report = s.reaper.reap_directory_contents(
+            s.duplicates_dir, time.time() - DAY, "duplicates")
+        assert keep.exists() and marker.exists()
+        assert report == {"removed": 0, "bytes": 0, "errors": 0}
+
     def test_keeps_an_entry_newer_than_the_cutoff(self, s, tmp_path):
         s.duplicates_dir = str(tmp_path / "dupes")
         album = _album(tmp_path / "dupes", "Artist - Album", age=0)
@@ -741,6 +757,19 @@ class TestReapUntrackedDownloads:
         report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
         assert not stray.exists()
         assert report["removed"] == 1
+
+    def test_a_dotfile_in_the_download_root_is_not_residue(
+            self, s, tmp_path, monkeypatch):
+        """F-17: /media/slskd_downloads/.gitkeep was removed as a "download
+        entry" once it aged past reap_min_age."""
+        s.slskd_download_dir = str(tmp_path)
+        self._salvage_nothing(s, monkeypatch)
+        keep = tmp_path / ".gitkeep"
+        keep.write_text("")
+        _aged(str(keep), 30 * DAY)
+        report = s.reaper.reap_untracked_downloads({}, time.time() - DAY)
+        assert keep.exists()
+        assert report["removed"] == 0
 
     def test_residue_newer_than_the_cutoff_is_kept(self, s, tmp_path, monkeypatch):
         # A download that has created its folder but not yet written a track

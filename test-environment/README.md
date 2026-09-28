@@ -450,8 +450,8 @@ Then confirm it's actually working — see [§8 Verifying end-to-end](#8-verifyi
 | Seekr web UI | http://127.0.0.1:8000/ui | user `admin` / password `seekr-dev-admin` |
 | Seekr API docs | http://127.0.0.1:8000/docs | — (`SEEKR_ENABLE_DOCS=1`) |
 | Seekr API | `http://127.0.0.1:8000` | header `X-API-Key: example-seekr-api-key` |
-| Soularr API/UI (stack 1) | http://127.0.0.1:8265 | keyless (see [delta #6](#production-fidelity-deltas)) |
-| Soularr API/UI (stack 2) | http://127.0.0.1:8266 | keyless — same daemon, second stack ([§1.1](#11-the-fleet-more-than-one-download-stack)) |
+| Soularr API/UI (stack 1) | http://127.0.0.1:8265 | `/api/status` open; control, `/api/queue`, `/api/stats`: header `X-API-Key: drive-test-key` (see [delta #6](#production-fidelity-deltas)) |
+| Soularr API/UI (stack 2) | http://127.0.0.1:8266 | as stack 1, key `test-soularr-api-key` — same daemon, second stack ([§1.1](#11-the-fleet-more-than-one-download-stack)) |
 | slskd | **not published** — `docker exec slskd ...` / `docker exec slskd2 ...` only | web login `slskd`/`slskd` |
 
 All host ports bind to `127.0.0.1` (loopback), matching prod. slskd is internal-only by
@@ -686,6 +686,24 @@ The container **CPU-attribution ladder** works unchanged against these container
    (works on these containers and on prod). See the `container-cpu-attribution` memory for
    the ready-to-paste thread-sampler one-liner.
 4. In-container `process_time` micro-benchmarks for a suspected hot function.
+
+**Where a thread is blocked: py-spy.** Both Soularr containers carry `cap_add: [SYS_PTRACE]`
+(test environment only), so `py-spy` can read the daemon's stacks. `pyspy-soularr.sh` installs
+it into a container on first use and finds the daemon's pid:
+
+```bash
+./pyspy-soularr.sh dump                 # every thread of both daemons, now
+./pyspy-soularr.sh dump soularr2        # one stack
+./pyspy-soularr.sh watch 30 40 &        # dump a stack whenever its /api/status heartbeat is
+                                        # >30 s old (every 20 s while it stays stale, 40 max)
+ls pyspy-dumps/                         # gitignored; delete when done
+```
+
+The heartbeat is published by the driver's 5 s poll, so a stale one means the driver thread
+is stuck, and the `monitor_downloads_windowed` thread in the dump names the call it is stuck
+in. This is how F-16 of `docs/superpowers/reports/2026-09-28-test-env-config-drive.md` was
+chased. The host's `.venv` also has `py-spy` (for a hung local pytest run: `.venv/Scripts/py-spy
+dump --pid <pid>`); it cannot attach to processes inside the Docker VM.
 
 This is the clean stack to reproduce transfer-path CPU work such as the bulk-transfer
 polling and folder-cache issues documented in the project memories
@@ -1406,10 +1424,11 @@ these manually. Items 1–3 are forced by this Windows test box.
    `MAX_WORKERS` unset auto-tracks `PROXY_IP_COUNT`, which is what you want.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
-6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's
-   status/stats are open (what Seekr reads) and the mutating run/pause/resume controls are
-   disabled (403). Add a `[WebUI] api_key` + a matching `SOULARR_API_KEY` on the seekr service
-   if you need to exercise control from the Seekr UI. Confirm against prod.
+6. **Soularr control keys are fixed test values** — `config.ini` has no `[API] api_key`; each
+   stack takes its key from `SOULARR_API_KEY` in `docker-compose.yml` (`drive-test-key` on
+   soularr, `test-soularr-api-key` on soularr2) and declares it to Seekr at check-in, so Seekr's
+   fan-out can pause/stop/resume/import both. `/api/status` stays open; control, `/api/queue` and
+   `/api/stats` need the key. Prod uses real secrets.
 7. **Resource limits** — only Seekr's prod limits are visible in the repo (`docker-compose.yaml`:
    pids 512 / cpus 2.0), replicated here. Its `mem 2g` is NOT: the operator removed that limit
    from production long ago (Seekr uses ~650 MB there). slskd/soularr limits, `TZ`, and

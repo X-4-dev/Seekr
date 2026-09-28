@@ -120,6 +120,19 @@ _STUCK_WINDOW_POLLS = 120
 # the ones that need several polls used to reach for stdlib time.sleep instead.
 POLL_INTERVAL_SECONDS = 5
 
+# Wall-clock budget for file requeues within ONE poll. A requeue runs on the
+# driver thread and costs 3-7 s (a download-folder scan, the enqueue, and
+# _enqueue_and_register's registration wait, which sleeps 2 s before its first
+# look), more while beets saturates the box. When a peer stalls a whole album,
+# queued_grace_polls fails every track in the same poll and all their retries
+# fall due together, so the driver used to requeue them back to back: MEASURED
+# 2026-09-28, 17 requeues in 52 s with no heartbeat, operator pause/stop
+# unapplied and the graces not counting (config drive F-16; up to 323 s in the
+# original drive). Past the budget, due retries wait for the next poll (their
+# back-off has already elapsed, so they are simply next). At least one requeue
+# runs per poll, so a slow poll can delay retries but never starve them.
+REQUEUE_BUDGET_SECONDS = 10
+
 # Seconds between the windowed driver's passes over albums journaled "importing"
 # that no thread owns (see _redrive_orphaned_imports). Long enough that a
 # transient cause (a full disk, an unmounted review dir) gets time to clear before
@@ -639,6 +652,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         mutates the stall counter and must run exactly once per
                         album per cycle).
     """
+    requeue_budget = {"deadline": time.monotonic() + REQUEUE_BUDGET_SECONDS,
+                      "started": 0, "deferred": 0}
+
     def block_failing_peers(usernames, failures=1):
         """
         Temporarily block the given peer(s) for the current album so they aren't
@@ -737,6 +753,13 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 # Back-off not elapsed yet — leave it for a future poll cycle.
                 if now < download_file["retry_after"]:
                     return False
+                # Back-off elapsed, but this poll's requeue budget may be spent
+                # (see REQUEUE_BUDGET_SECONDS): then it goes next poll.
+                if (requeue_budget["started"]
+                        and time.monotonic() >= requeue_budget["deadline"]):
+                    requeue_budget["deferred"] += 1
+                    return False
+                requeue_budget["started"] += 1
                 # Back-off elapsed: perform the requeue.
                 del download_file["retry_after"]
                 size = file["size"]
@@ -1203,6 +1226,11 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # tracked here was "downloading" and needs another cycle.
         if album_id in grab_list:
             any_downloading = True
+    if requeue_budget["deferred"]:
+        logger.info(
+            f"Requeued {requeue_budget['started']} file(s) this poll; "
+            f"{requeue_budget['deferred']} more due wait for the next poll "
+            f"(requeue budget {REQUEUE_BUDGET_SECONDS}s per poll).")
     return any_downloading, read_failed_ids, state_by_id
 
 
@@ -1576,6 +1604,31 @@ def _importing_counts(grab_list, since):
             if entry.get("import_state") == "importing"
         ]
     return total, len(stamps), sum(1 for stamp in stamps if stamp >= since)
+
+
+def _window_counts(grab_list, since, state_by_id):
+    """_importing_counts plus `transferring`, all from ONE read of grab_list.
+
+    transferring = albums this poll classified "downloading" that are still in
+    grab_list and not yet importing. Counting them from a separate read let an
+    album finish between the two and be counted as transferring but not admitted,
+    so /api/status showed `transferring > admitted` for a poll (config drive
+    2026-09-28, F-07). One snapshot keeps transferring <= admitted, which the
+    window arithmetic in _resolve_window relies on.
+    """
+    with soularr.grab_list_lock:
+        total = len(grab_list)
+        stamps = [
+            entry.get("import_started_at") or 0
+            for entry in grab_list.values()
+            if entry.get("import_state") == "importing"
+        ]
+        transferring = sum(
+            1 for aid, st in state_by_id.items()
+            if st == "downloading" and aid in grab_list
+            and grab_list[aid].get("import_state") != "importing"
+        )
+    return total, len(stamps), sum(1 for stamp in stamps if stamp >= since), transferring
 
 
 def _import_backlogged(active_importing, ceiling):
@@ -2079,10 +2132,9 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # returns, so it lingers in state_by_id; exclude anything no longer in
             # grab_list so a just-completed album doesn't inflate the transferring
             # count and wrongly pause refill.
-            transferring = sum(
-                1 for aid, st in state_by_id.items()
-                if st == "downloading" and aid in grab_list
-            )
+            #
+            # Counted in the same grab_list read as admitted/importing below
+            # (_window_counts), so the two can never disagree (F-07).
             # Phase 4.3: publish the live window counts + heartbeat (a no-op outside
             # daemon mode). Reflects this cycle's admitted/transferring/pending.
             # `admitted` counts only albums still occupying an slskd slot, matching
@@ -2092,8 +2144,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # is the same ceiling — see _import_backlogged). It is the JOURNALED
             # count, not the active one: an album stuck in the tail is exactly what an
             # operator needs to see, so residuals are shown rather than filtered out.
-            total_now, importing_now, active_importing_now = soularr._importing_counts(
-                grab_list, run_started_at)
+            total_now, importing_now, active_importing_now, transferring = (
+                soularr._window_counts(grab_list, run_started_at, state_by_id))
             admitted_now = total_now - importing_now
             # Publish the same numbers to _claim_limit, every poll -- including
             # the polls that skipped the top-up. A pause, a shutdown or an slskd

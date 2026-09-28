@@ -502,3 +502,157 @@ class TestAdmissionFence:
         monkeypatch.setattr(s, "enqueue_plan", MagicMock(return_value=True))
         outcome, _ = search._admit_one(album, {}, [], {})
         assert outcome == "queued"
+
+
+class TestCleanStopKeepsResumableClaims:
+    """F-12 (config drive 2026-09-28): a clean restart released the claims of the
+    albums whose transfers it left in slskd to resume. Another stack claimed
+    them within seconds and downloaded them again, and the restarted stack
+    refused to import its own finished copy."""
+
+    def test_kept_ids_are_not_released(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        claims.track([1, 2, 3])
+        release = MagicMock(return_value=True)
+        monkeypatch.setattr(s, "release_claims_remote", release)
+        claims.release_all(keep={2, 3})
+        assert sorted(release.call_args.args[0]) == [1]
+        assert claims.held() == set()
+
+    def test_all_kept_makes_no_request(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        claims.track([2])
+        release = MagicMock()
+        monkeypatch.setattr(s, "release_claims_remote", release)
+        claims.release_all(keep={2})
+        release.assert_not_called()
+
+    def test_resumable_ids_are_the_persisted_grab_list(self, s, monkeypatch, tmp_path):
+        from soularr import cli
+        path = tmp_path / "grab_list.json"
+        path.write_text('{"7": {"album_id": 7}, "9": {"album_id": 9}}', encoding="utf-8")
+        monkeypatch.setattr(s, "grab_list_file_path", str(path))
+        monkeypatch.setattr(s, "remember_grab_list", lambda loaded: None)
+        assert cli._resumable_album_ids() == {7, 9}
+
+    def test_an_unreadable_grab_list_keeps_every_claim(self, s, monkeypatch, tmp_path):
+        from soularr import claims, cli
+        claims.reset()
+        claims.track([4, 5])
+        path = tmp_path / "grab_list.json"
+        path.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(s, "grab_list_file_path", str(path))
+        assert cli._resumable_album_ids() == {4, 5}
+        claims.reset()
+
+
+class TestRestartTakesResumedLeasesBack:
+    """F-12's other half: a kept lease is useless unless the restarted stack
+    renews it. Untracked, it lapsed at the TTL and another stack downloaded the
+    album again -- F-12, ten minutes later."""
+
+    def test_first_call_adopts_and_tracks_what_was_granted(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        adopt = MagicMock(return_value=[{"id": 7}])
+        monkeypatch.setattr(s, "adopt_claims_remote", adopt)
+        claims.adopt_resumed([7, 8])
+        assert adopt.call_args.args[0] == [7, 8]
+        # Held means the heartbeat renews it.
+        assert claims.held() == {7}
+        # 8 was refused; may_import asks again at import time.
+        assert claims._pending_resume == set()
+
+    def test_resuming_nothing_still_adopts(self, s, monkeypatch):
+        """An empty adopt is what releases a crash's or a deleted journal's
+        leftover leases."""
+        from soularr import claims
+        claims.reset()
+        adopt = MagicMock(return_value=[])
+        monkeypatch.setattr(s, "adopt_claims_remote", adopt)
+        claims.adopt_resumed([])
+        adopt.assert_called_once_with([])
+
+    def test_later_calls_only_resume(self, s, monkeypatch):
+        """The release-the-rest half is safe only before this process has
+        claimed anything; the batch daemon reconciles every cycle."""
+        from soularr import claims
+        claims.reset()
+        monkeypatch.setattr(s, "adopt_claims_remote", MagicMock(return_value=[]))
+        claims.adopt_resumed([])
+        claims.track([1])
+        adopt = MagicMock()
+        resume = MagicMock(return_value=[{"id": 5}])
+        monkeypatch.setattr(s, "adopt_claims_remote", adopt)
+        monkeypatch.setattr(s, "resume_claims_remote", resume)
+        claims.adopt_resumed([1, 5])
+        adopt.assert_not_called()
+        # 1 is already held: not asked again.
+        assert resume.call_args.args[0] == [5]
+        assert claims.held() == {1, 5}
+
+    def test_an_outage_is_retried_by_the_heartbeat(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        monkeypatch.setattr(s, "adopt_claims_remote", MagicMock(
+            side_effect=requests.exceptions.ConnectionError("down")))
+        claims.adopt_resumed([7])
+        assert claims.held() == set()
+        monkeypatch.setattr(s, "resume_claims_remote",
+                            MagicMock(return_value=[{"id": 7}]))
+        renew = MagicMock(return_value=[])
+        monkeypatch.setattr(s, "renew_claims_remote", renew)
+        claims.heartbeat_once()
+        assert claims.held() == {7}
+        assert set(renew.call_args.args[0]) == {7}
+
+    def test_a_finished_album_is_not_reclaimed_by_the_retry(self, s, monkeypatch):
+        from soularr import claims
+        claims.reset()
+        monkeypatch.setattr(s, "adopt_claims_remote", MagicMock(
+            side_effect=requests.exceptions.ConnectionError("down")))
+        claims.adopt_resumed([7])
+        claims.release_if_held([7])
+        resume = MagicMock()
+        monkeypatch.setattr(s, "resume_claims_remote", resume)
+        claims.heartbeat_once()
+        resume.assert_not_called()
+
+
+class TestAdoptClaimsRemote:
+    def _resp(self, status, body=None):
+        resp = MagicMock()
+        resp.status_code = status
+        resp.json.return_value = body
+        if status >= 400:
+            resp.raise_for_status.side_effect = requests.exceptions.HTTPError(str(status))
+        return resp
+
+    def test_posts_even_an_empty_list(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.worker_name = "stack1"
+        post = MagicMock(return_value=self._resp(200, {"albums": []}))
+        monkeypatch.setattr(s.requests, "post", post)
+        assert s.adopt_claims_remote([]) == []
+        assert post.call_args.args[0] == "http://seekr:8001/wanted/claim/adopt"
+        assert post.call_args.kwargs["json"] == {"worker": "stack1", "album_ids": []}
+
+    def test_an_older_seekr_falls_back_to_resume(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.worker_name = "stack1"
+        monkeypatch.setattr(s.requests, "post",
+                            MagicMock(return_value=self._resp(404)))
+        resume = MagicMock(return_value=[{"id": 7}])
+        monkeypatch.setattr(s, "resume_claims_remote", resume)
+        assert s.adopt_claims_remote([7]) == [{"id": 7}]
+        resume.assert_called_once_with([7])
+
+    def test_a_server_error_raises(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.worker_name = "stack1"
+        monkeypatch.setattr(s.requests, "post",
+                            MagicMock(return_value=self._resp(500)))
+        with pytest.raises(requests.exceptions.HTTPError):
+            s.adopt_claims_remote([7])

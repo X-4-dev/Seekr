@@ -107,3 +107,6 @@ media/_orphans/
 # Genius API keys (one per line) for testing the lyrics plugin's Genius backend.
 # Real credentials: never commit. Pass as lyrics.genius_api_keys_file.
 genius-keys.txt
+
+# py-spy dumps written by pyspy-soularr.sh.
+pyspy-dumps/

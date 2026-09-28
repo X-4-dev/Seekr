@@ -137,6 +137,40 @@ class TestSetupLogging:
         assert "previous run line" in contents
         assert "new run line" in contents
 
+    def test_filemode_w_truncates(self, s, tmp_path, monkeypatch):
+        """F-08 (config drive 2026-09-28): RotatingFileHandler forces mode "a"
+        whenever maxBytes > 0, so the documented filemode = w did nothing."""
+        log_path = tmp_path / "soularr.log"
+        log_path.write_text("previous run line\n", encoding="utf-8")
+        monkeypatch.setattr(s, "log_file_path", str(log_path))
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg["Logging"] = {"filemode": "w"}
+        try:
+            s.setup_logging(cfg)
+            logging.getLogger("soularr").warning("new run line")
+        finally:
+            root = logging.getLogger()
+            for h in list(root.handlers):
+                root.removeHandler(h)
+                h.close()
+        contents = log_path.read_text(encoding="utf-8")
+        assert "previous run line" not in contents
+        assert "new run line" in contents
+
+    @pytest.mark.parametrize("raw, expected", [
+        ("debug", "DEBUG"), (" Warning ", "WARNING"), ("INFO", "INFO"),
+        ("verbose", "INFO"),
+    ])
+    def test_level_is_case_insensitive_and_safe(self, s, monkeypatch, raw, expected):
+        """F-09: `level = debug` raised ValueError in basicConfig at startup and
+        the container restart-looped. Now it is upper-cased, and an unknown
+        name falls back to INFO."""
+        captured = self._capture(s, monkeypatch)
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg["Logging"] = {"level": raw}
+        s.setup_logging(cfg)
+        assert captured["level"] == expected
+
     def test_falls_back_to_console_when_file_unopenable(self, s, monkeypatch):
         captured = self._capture(s, monkeypatch)
         # Point the log at a path whose parent is a file, so the directory can't
