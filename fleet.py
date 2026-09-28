@@ -33,6 +33,9 @@ class Worker(NamedTuple):
     name: str
     base_url: str
     api_key: str
+    # False only for the SOULARR_URL / SOULARR_API_KEY stand-in, whose key IS
+    # Seekr's own setting. A registered stack's key is the one it declared.
+    registered: bool = True
 
 
 def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
@@ -98,7 +101,7 @@ def resolve_workers(db, settings_catalog, *, rows=None) -> list[Worker]:
     if not base_url:
         return []
     api_key = settings_catalog.resolve_effective(db, "SOULARR_API_KEY") or ""
-    return [Worker("default", base_url, api_key)]
+    return [Worker("default", base_url, api_key, registered=False)]
 
 
 def fan_out(workers: list[Worker], call: Callable[[Worker], dict]) -> dict:
@@ -883,6 +886,16 @@ def command(db, settings_catalog, action, *, worker=None,
 
     def _call(w: Worker) -> dict:
         code, body = command_fn(w.base_url, w.api_key, action)
+        if (w.registered and not w.api_key and isinstance(body, dict)
+                and body.get("configured") is False and w.base_url):
+            # downloader.command says "set SOULARR_API_KEY", which is right for
+            # the single-stack stand-in and wrong here: this key is the one
+            # the STACK declared at check-in, and setting Seekr's variable
+            # changes nothing (config drive 2026-09-28, F-02).
+            body = {**body, "error": (
+                f"stack {w.name} declared no control key: set [API] api_key "
+                f"(or SOULARR_API_KEY) on that stack and restart it "
+                f"(status polling works without it; control needs it)")}
         return {"code": code, "body": body}
 
     results = fan_out(workers, _call)

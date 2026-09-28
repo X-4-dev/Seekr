@@ -2910,7 +2910,8 @@ def downloader_status():
 
 
 def _downloader_command(action: str, worker: Optional[str]) -> JSONResponse:
-    """200 every stack took it, 207 some did, 502 none did, 404 no such worker.
+    """200 every stack took it, 207 some did, 502 none did, 400 none did and
+    every one reported a configuration fault, 404 no such worker.
     A mistyped ?worker= must never read as success — an operator would believe
     a stack was paused while it carried on downloading.
 
