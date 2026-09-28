@@ -66,13 +66,15 @@ case "$cmd" in
     stacks=("$@"); [ ${#stacks[@]} -gt 0 ] || stacks=(soularr soularr2)
     for s in "${stacks[@]}"; do echo "=== $s ($(date -u +%H:%M:%S)Z)"; dump "$s"; done ;;
   watch)
+    # A watch runs for a whole drive: one failed curl or docker exec must not end it.
+    set +e
     stale=${1:-30}; max=${2:-40}; n=0
     mkdir -p pyspy-dumps
     declare -A last=([soularr]=0 [soularr2]=0)
     echo "watching both stacks: dump when a heartbeat is older than ${stale}s (max ${max} dumps)"
     while [ "$n" -lt "$max" ]; do
       for s in soularr soularr2; do
-        age=$(heartbeat_age "$s")
+        age=$(heartbeat_age "$s"); [ -n "$age" ] || age=-1
         now=$(date +%s)
         if [ "$age" -gt "$stale" ] && [ $((now - last[$s])) -ge 20 ]; then
           f="pyspy-dumps/$s-$(date -u +%Y%m%dT%H%M%SZ)-age${age}.txt"
