@@ -136,6 +136,7 @@ embedart:
 #     path_check: no
 #     path_check_dry_run: yes
 #     path_min_similarity: 0.8
+#     relabel_import_log: yes   # beets' `skip` line in skipped.log -> discarded-<class>
 
 # beettiming (README.md, "beettiming"): import profiler + requests timeout guard.
 # beettiming:

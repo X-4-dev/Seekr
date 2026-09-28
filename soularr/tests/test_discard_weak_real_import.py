@@ -99,6 +99,7 @@ discard_weak:
   log: {log}
   sources: [{sources}]
   dry_run: {dry_run}
+  relabel_import_log: {relabel}
 import:
   move: yes
   write: yes
@@ -141,11 +142,13 @@ _DEFAULT_ALBUMS = (("101", "Strong Folder", "Strong Album"),
 
 def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
                 albums=_DEFAULT_ALBUMS, max_distance=0.85, path_check=False,
-                path_dry=False, min_similarity=0.8):
+                path_dry=False, min_similarity=0.8, relabel=False,
+                import_log=None):
     """Import `albums` ((album id, folder, album tag), ...), by default one
     strong and one weak album. Returns (result, paths dict).
 
     `directory` overrides beets' library root, which is what rail 1 guards.
+    `import_log` is handed to beets as `-l`, the way autotag.sh runs it.
     """
     beetsdir = root / "beetsdir"
     fakedir = root / "fakeplugs"
@@ -170,6 +173,7 @@ def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
             path_check="yes" if path_check else "no",
             path_dry_line=_path_dry_line(path_dry),
             min_similarity=min_similarity,
+            relabel="yes" if relabel else "no",
         ),
         encoding="utf-8",
     )
@@ -182,7 +186,9 @@ def _run_import(root, *, sources=None, dry_run=False, dest=None, directory=None,
             _write_track(str(d / f"0{n}.wav"), n, album)
         folders[folder] = d
     result = subprocess.run(
-        [sys.executable, "-m", "beets", "import"] + [str(p) for p in folders.values()],
+        [sys.executable, "-m", "beets", "import"]
+        + (["-l", str(import_log)] if import_log is not None else [])
+        + [str(p) for p in folders.values()],
         env={**os.environ, "BEETSDIR": str(beetsdir), "PYTHONUTF8": "1"},
         capture_output=True, text=True, timeout=180,
     )
@@ -441,7 +447,8 @@ def _import_inbox(root, layout):
             plugins=_posix(_PLUGINPATH), fakedir=_posix(fakedir),
             dest=_posix(discarded), log=_posix(log), sources=_posix(inbox),
             dry_run="no", max_distance=0.85, path_check="no",
-            path_dry_line=_path_dry_line(False), min_similarity=0.8),
+            path_dry_line=_path_dry_line(False), min_similarity=0.8,
+            relabel="no"),
         encoding="utf-8")
     for rel, album in layout.items():
         folder = inbox / rel
@@ -490,3 +497,42 @@ class TestAWholeInboxImport:
         assert sorted(p.name for p in (discarded / "Weak").iterdir()) == [
             ".discarded-at", "01.wav", "02.wav"]
         assert (inbox / "Artist" / "Parked" / "01.wav").exists()
+
+
+class TestRelabelImportLog:
+    """beets writes `skip <path>` into its `-l` log before import_task_choice
+    fires, so a discarded album is listed there as a skip. On the music server
+    the script that works through that log then chases a folder that is gone."""
+
+    def _skip_lines(self, log):
+        return [l for l in log.read_text(encoding="utf-8").splitlines()
+                if not l.startswith("import started")]
+
+    def test_the_skip_line_of_a_discarded_album_is_relabelled(self, tmp_path):
+        root = tmp_path / "on"
+        root.mkdir()
+        # Written earlier, like the append-only log Soularr keeps: untouched.
+        skipped = root / "skipped.log"
+        weak = root / "downloads" / ".staging" / "102" / "Weak Folder"
+        skipped.write_text("skip %s\n" % weak, encoding="utf-8")
+        _result, paths = _run_import(root, relabel=True, import_log=skipped)
+        assert not paths["folders"]["Weak Folder"].exists()
+        assert self._skip_lines(skipped) == [
+            "skip %s" % weak, "discarded-track_count %s" % weak]
+
+    def test_off_by_default_beets_line_stays(self, tmp_path):
+        """Soularr leaves it off: its review already skips a folder that is gone."""
+        skipped = tmp_path / "skipped.log"
+        tmp_path.joinpath("off").mkdir()
+        _result, paths = _run_import(tmp_path / "off", import_log=skipped)
+        assert self._skip_lines(skipped) == [
+            "skip %s" % paths["folders"]["Weak Folder"]]
+
+    def test_a_dry_run_keeps_the_skip(self, tmp_path):
+        """The album is still in the inbox, so `skip` is still true."""
+        skipped = tmp_path / "skipped.log"
+        tmp_path.joinpath("dry").mkdir()
+        _result, paths = _run_import(tmp_path / "dry", dry_run=True, relabel=True,
+                                     import_log=skipped)
+        assert self._skip_lines(skipped) == [
+            "skip %s" % paths["folders"]["Weak Folder"]]

@@ -294,7 +294,17 @@ decide from the dry run's `would-` lines.
        path_check: yes         # see "The path check": depends on folder names
        path_check_dry_run: yes # keep until the would-path_mismatch lines look right
        path_min_similarity: 0.8
+       relabel_import_log: yes # beets' `skip` line in skipped.log -> discarded-<class>
    ```
+
+   `relabel_import_log` matters because beets writes `skip <path>` into
+   `skipped.log` (autotag.sh's `-l`) *before* the plugin sees the album, so
+   without it every album the plugin disposes of is still listed there as a
+   skip, and whatever works through `skipped.log` chases a folder that is
+   gone. With it on, the plugin rewrites that line to
+   `discarded-<class> <path>` at the end of the run, for real disposals only
+   (a dry run leaves the album in the inbox, so `skip` stays true). The
+   plugin's own `discarded.log` is unchanged. Soularr leaves it off.
 
    `dest` must be outside the inbox (the next import would pick the albums up
    again) and outside `/mnt/data/music` (Seekr and Navidrome scan it). Keep it on

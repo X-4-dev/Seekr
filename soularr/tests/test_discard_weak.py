@@ -762,9 +762,13 @@ class TestDisposePending:
             self.log_path = str(tmp_path / "discarded.log")
             self.dest = dest
             self.dry_run = dry_run
+            self.relabelled = []
 
         def _cfg(self):
             return (self.log_path, self.dest, self.dry_run)
+
+        def _relabel(self, disposed):
+            self.relabelled.append(list(disposed))
 
     def _run(self, plug):
         # Bind the real, unmodified method to the stand-in.
@@ -902,3 +906,94 @@ class TestDisposePending:
         plug._pending = [("path_mismatch", str(artist), True)]
         self._run(plug)
         assert not (tmp_path / "discarded.log").exists()
+
+    def test_only_real_disposals_are_handed_to_the_relabel(self, tmp_path):
+        """A dry run, a spare and a refusal all leave the album in the inbox,
+        where beets' own `skip` line about it is still true."""
+        gone = self._album(tmp_path, "Gone")
+        dry = self._album(tmp_path, "Dry")
+        spared = self._album(tmp_path, "Spared")
+        artist = self._artist_with_parked_album(tmp_path)
+        plug = self._Plug(tmp_path, dest="")
+        plug._pending = [("distance", str(gone), False),
+                         ("path_mismatch", str(dry), True),
+                         ("spare", str(spared), False),
+                         ("track_count", str(artist), False)]
+        self._run(plug)
+        assert plug.relabelled == [[("distance", str(gone))]]
+
+
+class TestRelabelImportLog:
+    """beets writes `skip <path>` into its `-l` log BEFORE the plugin sees the
+    album (choose_match logs, then import_task_choice fires), so an album the
+    plugin disposes of is still listed there as a skip. A script that works
+    through that log then chases a folder that is gone."""
+
+    def _log(self, tmp_path, text):
+        log = tmp_path / "skipped.log"
+        log.write_bytes(text.encode("utf-8"))
+        return str(log)
+
+    def test_the_skip_line_of_a_disposed_album_is_relabelled(self, tmp_path):
+        log = self._log(tmp_path, "skip /in/A\nskip /in/B\n")
+        n = discard_weak.relabel_import_log(log, 0, [("distance", "/in/A")])
+        assert n == 1
+        assert (tmp_path / "skipped.log").read_text(encoding="utf-8") == \
+            "discarded-distance /in/A\nskip /in/B\n"
+
+    def test_the_new_label_does_not_contain_skip(self, tmp_path):
+        """A script that greps for `skip` anywhere in the line must not match."""
+        log = self._log(tmp_path, "skip /in/A\n")
+        discard_weak.relabel_import_log(log, 0, [("track_count", "/in/A")])
+        assert "skip" not in (tmp_path / "skipped.log").read_text(encoding="utf-8")
+
+    def test_lines_before_this_runs_offset_are_left_alone(self, tmp_path):
+        """An append-only log can hold the same path from an earlier run."""
+        earlier = "skip /in/A\n"
+        log = self._log(tmp_path, earlier + "skip /in/A\n")
+        discard_weak.relabel_import_log(
+            log, len(earlier.encode("utf-8")), [("distance", "/in/A")])
+        assert (tmp_path / "skipped.log").read_text(encoding="utf-8") == \
+            "skip /in/A\ndiscarded-distance /in/A\n"
+
+    def test_other_tags_for_the_same_path_are_left_alone(self, tmp_path):
+        log = self._log(tmp_path, "duplicate-skip /in/A\nasis /in/A\n")
+        assert discard_weak.relabel_import_log(
+            log, 0, [("distance", "/in/A")]) == 0
+        assert (tmp_path / "skipped.log").read_text(encoding="utf-8") == \
+            "duplicate-skip /in/A\nasis /in/A\n"
+
+    def test_a_path_that_only_starts_the_same_is_left_alone(self, tmp_path):
+        log = self._log(tmp_path, "skip /in/A B\n")
+        assert discard_weak.relabel_import_log(
+            log, 0, [("distance", "/in/A")]) == 0
+
+    def test_non_utf8_bytes_survive(self, tmp_path):
+        log = tmp_path / "skipped.log"
+        log.write_bytes(b"skip /in/\xff\nskip /in/A\n")
+        discard_weak.relabel_import_log(str(log), 0, [("distance", "/in/A")])
+        assert log.read_bytes() == b"skip /in/\xff\ndiscarded-distance /in/A\n"
+
+    def test_crlf_lines_are_matched_and_kept(self, tmp_path):
+        log = tmp_path / "skipped.log"
+        log.write_bytes(b"skip /in/A\r\n")
+        discard_weak.relabel_import_log(str(log), 0, [("distance", "/in/A")])
+        assert log.read_bytes() == b"discarded-distance /in/A\r\n"
+
+    def test_unknown_offset_changes_nothing(self, tmp_path):
+        log = self._log(tmp_path, "skip /in/A\n")
+        assert discard_weak.relabel_import_log(
+            log, None, [("distance", "/in/A")]) == 0
+        assert (tmp_path / "skipped.log").read_text(encoding="utf-8") == "skip /in/A\n"
+
+    def test_the_file_is_rewritten_in_place(self, tmp_path):
+        """Same inode: beets' FileHandler still holds it open in append mode, and
+        autotag.sh creates it with the music user's ownership."""
+        log = self._log(tmp_path, "skip /in/A\n")
+        before = os.stat(log).st_ino
+        discard_weak.relabel_import_log(log, 0, [("distance", "/in/A")])
+        assert os.stat(log).st_ino == before
+
+    def test_a_missing_log_changes_nothing(self, tmp_path):
+        assert discard_weak.relabel_import_log(
+            str(tmp_path / "nope.log"), 0, [("distance", "/in/A")]) == 0

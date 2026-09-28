@@ -37,6 +37,8 @@ Config keys (all under a top-level `discard_weak:` block):
     path_check     compare candidates with the FOLDER PATH    (default no)
     path_check_dry_run  log the path check's changes only      (default YES)
     path_min_similarity album-title score needed to agree     (default 0.8)
+    relabel_import_log  rewrite beets' `skip` line in the `-l` log
+                   to `discarded-<class>` for each disposal   (default no)
 
 The path check compares every candidate's artist (a case-insensitive
 substring, else a fuzzy match, after folding punctuation and accents) and album
@@ -712,6 +714,60 @@ def append_log(log_path, tag, path):
         fh.write("%s %s\n" % (tag, path))
 
 
+def import_log_offset(log_path):
+    """Byte size of beets' `-l` import log, or None when it cannot be sized.
+
+    Taken when the import begins, so the relabel touches only the lines THIS run
+    wrote. None is "unknown", never 0: reading an append-only log from 0 would
+    relabel an earlier run's line about the same path.
+    """
+    try:
+        return os.path.getsize(log_path)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+
+
+def relabel_import_log(log_path, offset, disposed):
+    """Rewrite beets' `skip <path>` line for each disposed album, after `offset`.
+
+    beets writes that line BEFORE the plugin sees the album (`choose_match`
+    logs the choice, then `import_task_choice` fires), so an album this plugin
+    later disposes of is still listed in the import log as a skip, and whatever
+    works through that log chases a folder that is gone. The line becomes
+    `discarded-<class> <path>`, which no longer contains "skip".
+
+    `disposed` is (class, path) pairs. Rewritten in place (r+b, same inode):
+    beets' FileHandler still holds the file open in append mode, and on the
+    music server autotag.sh creates it with the music user's ownership, which a
+    replace-by-rename would not keep. Returns the number of lines relabelled.
+    """
+    if offset is None or not disposed:
+        return 0
+    labels = {"skip " + path: "discarded-%s %s" % (klass, path)
+              for klass, path in disposed}
+    try:
+        with open(log_path, "r+b") as fh:
+            fh.seek(offset)
+            # surrogateescape: a path beets could not decode round-trips as
+            # the same bytes instead of failing the whole rewrite.
+            lines = fh.read().decode("utf-8", "surrogateescape").split("\n")
+            changed = 0
+            for i, line in enumerate(lines):
+                body = line[:-1] if line.endswith("\r") else line
+                if body in labels:
+                    lines[i] = labels[body] + line[len(body):]
+                    changed += 1
+            if changed:
+                fh.seek(offset)
+                fh.write("\n".join(lines).encode("utf-8", "surrogateescape"))
+                fh.truncate()
+            return changed
+    except OSError:
+        return 0
+
+
 def default_log_path():
     """<beets config dir>/discarded.log — beside needs_review.log and the beets
     library, so it lands on the same persistent mount."""
@@ -742,10 +798,43 @@ class DiscardWeakPlugin(BeetsPlugin):
             # adds `path_check: yes` previews the check before it deletes.
             "path_check_dry_run": True,
             "path_min_similarity": 0.8,
+            "relabel_import_log": False,
         })
         self._pending = []
+        # (path, offset) of beets' `-l` log, set on import_begin only when
+        # relabel_import_log is on and the import has a log.
+        self._import_log = None
+        self.register_listener("import_begin", self.note_import_log)
         self.register_listener("import_task_choice", self.consider)
         self.register_listener("cli_exit", self.dispose_pending)
+
+    def note_import_log(self, session=None):
+        """Remember where beets' `-l` log ends before this run writes to it."""
+        try:
+            if not (self.config["enabled"].get(bool)
+                    and self.config["relabel_import_log"].get(bool)):
+                return
+            view = beets.config["import"]["log"]
+            if view.get() is None:
+                return
+            path = view.as_filename()
+            self._import_log = (path, import_log_offset(path))
+        except Exception:
+            self._log.debug("discard_weak: could not locate the import log",
+                            exc_info=True)
+
+    def _relabel(self, disposed):
+        """Relabel beets' `skip` lines for what this run disposed of. Best
+        effort: the albums are already gone, so a failure here only leaves the
+        import log saying `skip` as it did before this option existed."""
+        if not disposed or self._import_log is None:
+            return
+        path, offset = self._import_log
+        try:
+            n = relabel_import_log(path, offset, disposed)
+            self._log.debug("discard_weak: relabelled %d line(s) in %s", n, path)
+        except Exception:
+            self._log.debug("discard_weak: relabel failed", exc_info=True)
 
     def _policy(self):
         return {
@@ -828,6 +917,7 @@ class DiscardWeakPlugin(BeetsPlugin):
                 "successful import. %d album(s) park as usual.",
                 log_path, len(pending))
             return
+        disposed = []
         for klass, path, entry_dry in pending:
             try:
                 dry = dry_run or entry_dry
@@ -854,8 +944,10 @@ class DiscardWeakPlugin(BeetsPlugin):
                         "is and will be parked as usual.", path)
                     continue
                 append_log(log_path, klass, path)
+                disposed.append((klass, path))
                 self._log.info(
                     "discard_weak: discarded %s (%s) -> %s", path, klass,
                     landed or "deleted")
             except Exception:
                 self._log.debug("discard_weak: disposal failed", exc_info=True)
+        self._relabel(disposed)
