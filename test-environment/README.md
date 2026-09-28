@@ -450,8 +450,8 @@ Then confirm it's actually working — see [§8 Verifying end-to-end](#8-verifyi
 | Seekr web UI | http://127.0.0.1:8000/ui | user `admin` / password `seekr-dev-admin` |
 | Seekr API docs | http://127.0.0.1:8000/docs | — (`SEEKR_ENABLE_DOCS=1`) |
 | Seekr API | `http://127.0.0.1:8000` | header `X-API-Key: example-seekr-api-key` |
-| Soularr API/UI (stack 1) | http://127.0.0.1:8265 | keyless (see [delta #6](#production-fidelity-deltas)) |
-| Soularr API/UI (stack 2) | http://127.0.0.1:8266 | keyless — same daemon, second stack ([§1.1](#11-the-fleet-more-than-one-download-stack)) |
+| Soularr API/UI (stack 1) | http://127.0.0.1:8265 | `/api/status` open; control, `/api/queue`, `/api/stats`: header `X-API-Key: drive-test-key` (see [delta #6](#production-fidelity-deltas)) |
+| Soularr API/UI (stack 2) | http://127.0.0.1:8266 | as stack 1, key `test-soularr-api-key` — same daemon, second stack ([§1.1](#11-the-fleet-more-than-one-download-stack)) |
 | slskd | **not published** — `docker exec slskd ...` / `docker exec slskd2 ...` only | web login `slskd`/`slskd` |
 
 All host ports bind to `127.0.0.1` (loopback), matching prod. slskd is internal-only by
@@ -1406,10 +1406,11 @@ these manually. Items 1–3 are forced by this Windows test box.
    `MAX_WORKERS` unset auto-tracks `PROXY_IP_COUNT`, which is what you want.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
-6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's
-   status/stats are open (what Seekr reads) and the mutating run/pause/resume controls are
-   disabled (403). Add a `[WebUI] api_key` + a matching `SOULARR_API_KEY` on the seekr service
-   if you need to exercise control from the Seekr UI. Confirm against prod.
+6. **Soularr control keys are fixed test values** — `config.ini` has no `[API] api_key`; each
+   stack takes its key from `SOULARR_API_KEY` in `docker-compose.yml` (`drive-test-key` on
+   soularr, `test-soularr-api-key` on soularr2) and declares it to Seekr at check-in, so Seekr's
+   fan-out can pause/stop/resume/import both. `/api/status` stays open; control, `/api/queue` and
+   `/api/stats` need the key. Prod uses real secrets.
 7. **Resource limits** — only Seekr's prod limits are visible in the repo (`docker-compose.yaml`:
    pids 512 / cpus 2.0), replicated here. Its `mem 2g` is NOT: the operator removed that limit
    from production long ago (Seekr uses ~650 MB there). slskd/soularr limits, `TZ`, and

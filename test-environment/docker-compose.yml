@@ -225,6 +225,12 @@ services:
       - SCRIPT_INTERVAL=300
       - API_ENABLED=true
       - DISCOGS_TOKEN=${DISCOGS_TOKEN:-}
+      # Control API key, as on soularr (see the comment there). Without it this
+      # stack checks in with has_api_key: false and every Seekr pause/stop/
+      # resume/import sent to it fails, so a fleet-wide Pause returns 207 and
+      # leaves stack 2 downloading (config drive 2026-09-28, F-01). A distinct
+      # key, so a request that reaches the wrong stack fails loudly.
+      - SOULARR_API_KEY=test-soularr-api-key
     user: "1000:1000"
     # 8266 on the host, 8265 in the container: Seekr reaches it over profile-net
     # at http://soularr2:8265, and this publish is for host-side verification
