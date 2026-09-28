@@ -199,6 +199,24 @@ CLAIM_EMPTY_BACKOFF_SECONDS = 60
 
 _last_empty_claim_at = None
 
+# Albums filter_list dropped from a claim (title_blacklist, the search denylist,
+# a claim that could not be renewed), sent as `exclude` on every later
+# on-demand claim until the refresher forgets them.
+#
+# MEASURED 2026-09-28 (config drive F-11): without this, a stack whose claim
+# limit was filled by title-blacklisted albums that sort first in Seekr's
+# deterministic queue claimed, filtered and released THE SAME albums every ~5s
+# and never received anything else -- three wanted Radiohead albums stayed
+# unclaimed for minutes while both stacks sat idle, and 49 "Skipping
+# blacklisted" lines a claim rotated the log in about an hour.
+#
+# Forgotten once per refresh (_backlog_refresher, after the config reload), so a
+# blacklist edit or a denylist entry that ages out is honoured within one
+# wanted_refresh_interval. Written by the claim thread AND the refresher, hence
+# the lock.
+_filtered_ids = set()
+_filtered_lock = threading.Lock()
+
 # Transition latch for the "paused, so not reading the wanted list" notice below.
 # A one-element list rather than a bare global so the gate can clear it without a
 # `global` declaration in the hot path. Announced ONCE per pause rather than once
@@ -211,9 +229,32 @@ _paused_skip_logged = [False]
 
 
 def reset_claim_backoff():
-    """Forget the empty-claim backoff. For tests, and for a fresh stream."""
+    """Forget the empty-claim backoff and the filtered ids. For tests, and for a
+    fresh stream."""
     global _last_empty_claim_at
     _last_empty_claim_at = None
+    forget_filtered()
+
+
+def forget_filtered():
+    """Let the albums filter_list dropped be claimed (and filtered) again."""
+    with _filtered_lock:
+        _filtered_ids.clear()
+
+
+def _filtered_snapshot():
+    with _filtered_lock:
+        return set(_filtered_ids)
+
+
+def _remember_filtered(candidates, eligible):
+    """Record the candidates filter_list dropped. Returns how many are new."""
+    dropped = ({a["id"] for a in candidates if a.get("id") is not None}
+               - {a["id"] for a in eligible if a.get("id") is not None})
+    with _filtered_lock:
+        new = dropped - _filtered_ids
+        _filtered_ids.update(new)
+    return len(new)
 
 
 def _log_paused_skip():
@@ -254,6 +295,9 @@ def _merge_claimed(claimed, backlog, in_flight_ids, accounted):
     Shared by the refresher and the demand-driven claim loop so the two cannot
     disagree about what is eligible -- the exclusion set and filter_list are the
     rules for "should this stack work it", and a second copy would rot.
+
+    Returns (added, newly_filtered): newly_filtered counts the albums
+    filter_list dropped that were not already remembered as filtered.
     """
     exclude = in_flight_ids | backlog.snapshot_ids() | accounted
     # Over CLAIMED, not over `wanted`. Pre-filtered to genuinely-new ids before
@@ -261,7 +305,8 @@ def _merge_claimed(claimed, backlog, in_flight_ids, accounted):
     # candidates, not the whole library.
     new_candidates = [album for album in claimed if album["id"] not in exclude]
     eligible = soularr.filter_list(new_candidates) or []
-    return backlog.merge(eligible)
+    newly_filtered = _remember_filtered(new_candidates, eligible)
+    return backlog.merge(eligible), newly_filtered
 
 
 def _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted):
@@ -317,23 +362,31 @@ def claim_on_demand(backlog, grab_list, no_match_ids, failed_grab):
     accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
         lambda: {album["id"] for album in list(failed_grab)}
     )
-    claimed = _claim_tracked(limit, exclude=accounted)
+    # Plus what filter_list dropped from earlier claims (F-11): asking for those
+    # again only buys the same claim-filter-release round trip.
+    claimed = _claim_tracked(limit, exclude=accounted | _filtered_snapshot())
     if not claimed:
         _last_empty_claim_at = now
         return 0
     _last_empty_claim_at = None
     with soularr.grab_list_lock:
         in_flight_ids = set(grab_list)
-    added = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
+    added, newly_filtered = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
     _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted)
     # A Seekr that predates `exclude` hands them back anyway. Release them now
-    # rather than leaving them to the heartbeat, and if that was all it offered,
-    # back off exactly as for an empty claim -- or the next poll asks again.
+    # rather than leaving them to the heartbeat.
     refused = {a["id"] for a in claimed if a.get("id") is not None} & accounted
     if refused:
         claims.release_if_held(refused)
-        if not added:
-            _last_empty_claim_at = now
+    # A claim that added nothing backs off exactly as an empty claim does, or the
+    # next poll asks again in 5s. The one exception is a claim that taught this
+    # stack something: albums newly filtered are excluded from the next ask, which
+    # can then reach the real work behind them without waiting out the backoff.
+    # That cannot loop, since each such claim grows the filtered set; one that
+    # only returns albums already filtered (a Seekr ignoring exclude, or ids past
+    # CLAIM_EXCLUDE_MAX) backs off.
+    if not added and not newly_filtered:
+        _last_empty_claim_at = now
     if added:
         logger.info(
             f"Claimed {added} album(s) on demand; {len(backlog)} pending.")
@@ -604,7 +657,7 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
         lambda: {album["id"] for album in list(failed_grab)}
     )
-    added = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
+    added, _newly_filtered = _merge_claimed(claimed, backlog, in_flight_ids, accounted)
     _release_orphaned_claims(claimed, backlog, in_flight_ids, accounted)
     # Evict still-pending albums that have since left the wanted list.
     removed = backlog.retain_ids(wanted_ids)
@@ -822,6 +875,10 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
             soularr.maybe_reload_config()
         except Exception:
             logger.exception("Config reload check failed; will retry next interval.")
+        # After the reload, so a title_blacklist edit applies to the next claim,
+        # and once per interval, so a denylist entry that aged out is claimed
+        # again. Costs one claim-filter-release of those albums per interval.
+        soularr.forget_filtered()
         # Release peer auto-bans that have decayed. A continuous stream never runs
         # the discrete loop, so without this a weeks-long session would hold every
         # ban for its whole life regardless of the configured decay. Self-guarding.

@@ -614,9 +614,25 @@ def is_blacklisted(title: str) -> bool:
     title_lower = title.lower()
     for word in soularr.title_blacklist:
         if word in title_lower:
-            logger.info(f"Skipping {title} due to blacklisted word: {word}")
+            # DEBUG: filter_list announces the skip itself, once per album.
+            logger.debug(f"Skipping {title} due to blacklisted word: {word}")
             return True
     return False
+
+
+# (reason, album id) pairs filter_list has already announced at INFO. A claim in
+# the continuous stream can offer the same blacklisted or denylisted albums again
+# (once per refresh even after F-11's exclusion), and a line per album per claim
+# buried the log: 49 lines a claim, 1,116 in one minute (config drive
+# 2026-09-28). Repeats go to DEBUG.
+_skip_announced = set()
+
+
+def _log_skip(reason, album, message):
+    key = (reason, album.get("id"))
+    level = logging.DEBUG if key in _skip_announced else logging.INFO
+    _skip_announced.add(key)
+    logger.log(level, message)
 
 
 def filter_list(albums, in_flight_ids=None):
@@ -634,8 +650,8 @@ def filter_list(albums, in_flight_ids=None):
             if not soularr.is_search_denylisted(denylist, album["id"], soularr.max_search_failures):
                 candidates.append(album)
             else:
-                logger.info(
-                    f"Skipping denylisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
+                _log_skip("denylisted", album,
+                          f"Skipping denylisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
     else:
         candidates = albums
     list_to_download = []
@@ -659,7 +675,8 @@ def filter_list(albums, in_flight_ids=None):
                 f"{album['artistName']} - {album['title']} (ID: {album['id']})")
             continue
         if soularr.is_blacklisted(album["title"]):
-            logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
+            _log_skip("blacklisted", album,
+                      f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
             continue
         list_to_download.append(album)
     if len(list_to_download) > 0:
