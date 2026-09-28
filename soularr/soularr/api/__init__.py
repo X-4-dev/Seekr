@@ -17,6 +17,7 @@ import configparser
 from flask import Flask, Response, jsonify, request
 
 from soularr import stats, control, beets_import, status
+from soularr import control_key
 
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
@@ -41,25 +42,20 @@ def resolve_control_config(config_dir):
     Resolve the inbound control secret and the open opt-in for the mutating control
     API, in the API server's own process (it doesn't run soularr's config_loader).
 
-    Reads ``[API] api_key`` / ``allow_unauthenticated_control`` from config.ini,
-    expanding env vars like soularr's EnvInterpolation, and falls back to the
-    ``SOULARR_API_KEY`` env var for the key (so the secret can be env-only). Returns
-    ``(api_key_or_None, allow_open_bool)``.
+    Reads ``[API] api_key`` / ``allow_unauthenticated_control`` from config.ini
+    and falls back to the ``SOULARR_API_KEY`` env var for the key (so the secret
+    can be env-only). The key goes through control_key, exactly as the daemon's
+    declared key does, so what this enforces is what the stack told Seekr.
+    Returns ``(api_key_or_None, allow_open_bool)``.
     """
     api_key = os.environ.get("SOULARR_API_KEY", "").strip() or None
     allow_open = False
     config_path = _get_config_path(config_dir)
     if os.path.exists(config_path):
-        parser = configparser.ConfigParser(interpolation=None)
+        parser = configparser.ConfigParser(interpolation=control_key.EnvOnRead())
         try:
             parser.read(config_path)
-            # Accept [API] api_key (new name) or [WebUI] api_key (old name from the
-            # webui module this replaced) so existing configs don't silently lose auth.
-            raw = os.path.expandvars(parser.get("API", "api_key", fallback="")).strip()
-            if not raw:
-                raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
-            if raw:
-                api_key = raw
+            api_key = control_key.control_key(parser) or None
             allow_open = parser.getboolean(
                 "API", "allow_unauthenticated_control", fallback=False
             )

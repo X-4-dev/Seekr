@@ -11,6 +11,7 @@ import socket
 import threading
 
 import soularr
+from soularr import control_key
 
 logger = logging.getLogger("soularr")
 
@@ -314,7 +315,11 @@ def load_settings(cfg):
     """Read all user-facing settings from the config into global variables."""
     soularr.config = cfg
 
-    soularr.slskd_api_key = cfg["Slskd"]["api_key"]
+    # The three api_key values are read RAW (control_key.read_key): a `$` in a
+    # key is an ordinary character, not ExtendedInterpolation syntax. F-04.
+    if not cfg.has_option("Slskd", "api_key"):
+        raise KeyError("api_key")  # still required, as before
+    soularr.slskd_api_key = control_key.read_key(cfg, "Slskd")
     soularr.slskd_download_dir = cfg["Slskd"]["download_dir"]
     # Optional. slskd's incomplete dir AS SEEN FROM THIS CONTAINER, which is not
     # the path slskd itself is configured with: it is a separate volume, and the
@@ -512,7 +517,7 @@ def load_settings(cfg):
     # Optional. Sent as X-API-Key on every outbound Seekr call. Empty/whitespace ->
     # None so an unset key preserves the original no-auth behaviour. Required once
     # Seekr enforces SEEKR_API_KEY, or every wanted-list call 403s.
-    soularr.seekr_api_key = cfg.get("Seekr", "api_key", fallback="").strip() or None
+    soularr.seekr_api_key = control_key.read_key(cfg, "Seekr") or None
     soularr.worker_name = _resolve_worker_name(cfg)
     # SELF-REGISTRATION (design D7). Setting advertise_url turns it on; leaving
     # it unset keeps this stack behaving exactly as it did before the feature,
@@ -538,18 +543,14 @@ def load_settings(cfg):
     # fault. There is no existing global for this: api.resolve_control_config
     # reads the file itself, and the FILE wins over the env var.
     #
-    # THE SAME PRECEDENCE api.resolve_control_config USES, INCLUDING THE
-    # [WebUI] FALLBACK. That fallback exists there so a config predating the
-    # section rename "doesn't silently lose auth" -- and reading only [API]
-    # here reintroduced the loss by another route: the stack would register the
-    # env value or an empty string while the API server enforced the [WebUI]
-    # one, so every fan-out queue and command call 403s. That is the exact
-    # symptom the paragraph above warns about, arriving without anyone having
-    # swapped anything.
-    soularr.fanout_api_key = (
-        cfg.get("API", "api_key", fallback="").strip()
-        or cfg.get("WebUI", "api_key", fallback="").strip()
-        or os.environ.get("SOULARR_API_KEY", "").strip())
+    # THE SAME RESOLVER api.resolve_control_config USES (control_key), so the
+    # key this stack declares is the key its API server enforces. Two copies of
+    # the precedence rule drifted twice: once over the [WebUI] fallback (the
+    # stack registered one key while the API server enforced another), once
+    # over `$` in the value (F-04: `abc$$def` was declared as `abc$def`, and
+    # every fan-out call 401ed; `${SOULARR_API_KEY}` with the env var unset
+    # stopped the daemon from starting).
+    soularr.fanout_api_key = control_key.control_key(cfg)
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.
